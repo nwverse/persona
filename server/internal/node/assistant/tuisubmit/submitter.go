@@ -26,6 +26,11 @@ type Submitter struct {
 	transcript  func() string
 	outcomes    func([]devicewire.ModelInputReport)
 	undelivered func(err error, count int)
+	waiting     *Waiting
+	expire      func(context.Context)
+
+	retiring      bool
+	preserveDraft bool
 }
 
 // NewSubmitter tracks messages in journal, for the process in pane. journal is nil in a process that could not open
@@ -44,6 +49,12 @@ func (s *Submitter) Typing(dir string, typeText func(context.Context, string) er
 // Following connects the serial paste loop to the transcript reader.
 func (s *Submitter) Following(tr *Translator) *Submitter {
 	s.tr = tr
+	return s
+}
+
+// Withdrawing lets the owner take back the messages in w that wait for their typing.
+func (s *Submitter) Withdrawing(w *Waiting) *Submitter {
+	s.waiting = w
 	return s
 }
 
@@ -81,6 +92,26 @@ func (s *Submitter) path() string {
 	return s.file
 }
 
+// KeepPending also covers inputs accepted by the producer between the
+// writer's last drain and the producer noticing the retirement.
+func (s *Submitter) KeepPending(inputs <-chan []byte) {
+	for len(inputs) > 0 {
+		s.keepUntyped(<-inputs)
+	}
+}
+
+func (s *Submitter) keepUntyped(line []byte) {
+	if s.retiring {
+		if _, tracked := ownedInput(line); !tracked || s.path() == "" {
+			if _, user := userContent(line); user && s.undelivered != nil {
+				s.undelivered(errCompactRetired, 1)
+			}
+			return
+		}
+	}
+	s.waiting.keep(s.path(), line)
+}
+
 // Loop types the messages one at a time, in order, the replays first. A message it cannot type fails its turn, and so
 // do the ones already waiting behind it: typed after it, they would be answered as if it had been said. One from before
 // a Stop fails alone. What waits when Claude Code ends stays accepted for the next process.
@@ -88,11 +119,9 @@ func (s *Submitter) Loop(ctx context.Context, replay [][]byte, inputs <-chan []b
 	var queued [][]byte
 	defer func() {
 		for _, line := range queued {
-			_ = AcceptInput(s.path(), line)
+			s.keepUntyped(line)
 		}
-		for len(inputs) > 0 {
-			_ = AcceptInput(s.path(), <-inputs)
-		}
+		s.KeepPending(inputs)
 	}()
 	n := 0
 	for i, line := range replay {
@@ -163,6 +192,7 @@ func (s *Submitter) answerQueued(ctx context.Context, err error, lines [][]byte,
 			lines = append(lines, line)
 		}
 	}
+	lines = s.waiting.giveUp(lines)
 	s.GiveUp(lines)
 	s.undelivered(err, len(lines))
 	return false
@@ -208,9 +238,12 @@ func (s *Submitter) submit(ctx context.Context, line []byte, index int, replay b
 	}
 	if ctx.Err() != nil { // not typed: it stays accepted
 		if !replay {
-			_ = AcceptInput(s.path(), line)
+			s.keepUntyped(line)
 		}
 		return ctx.Err()
+	}
+	if !s.waiting.take(line) {
+		return nil
 	}
 	content, ok := userContent(line)
 	if !ok {
@@ -221,7 +254,18 @@ func (s *Submitter) submit(ctx context.Context, line []byte, index int, replay b
 	if err != nil {
 		return err
 	}
+	if s.preserveDraft {
+		ctx = context.WithValue(ctx, preserveDraftKey{}, &s.preserveDraft)
+	}
+	if s.tr != nil && isCompactCommandText(text) {
+		if _, owned := ownedInput(line); !owned {
+			return s.compact(ctx, text, inputs, queued)
+		}
+	}
 	if s.journal == nil {
+		if s.skipStopped(line) {
+			return nil
+		}
 		ReleaseInput(s.file, line) // nothing tracks it from here
 		return s.typeText(ctx, text)
 	}

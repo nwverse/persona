@@ -64,7 +64,7 @@ func TestDirectPromptProfileMainSupervisionFlow(t *testing.T) {
 func TestDirectPromptProfilePrepareAndContext(t *testing.T) {
 	f := claudeMDHub(Device{ID: "server", Name: "Server", Kind: "local"})
 	s, ctx, call := newTestService(t, f), t.Context(), ToolCall{MachineID: "server", SessionID: "main-1"}
-	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: "<hub>/data"})
+	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: t.TempDir()})
 	f.setSessions("server", proto.Session{SessionID: "main-1", MachineID: "server", Assistant: true}, proto.Session{SessionID: "side-1", MachineID: "server", Assistant: true})
 	setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main-1", "server" })
 	prepared := func(policy string, direct *bool) (map[string]any, string) {
@@ -102,8 +102,8 @@ func TestDirectPromptProfilePrepareAndContext(t *testing.T) {
 	if logged, _ := s.live.profiles.Load("main-1"); logged != "direct main" {
 		t.Fatalf("logged prompt profile %v", logged)
 	}
-	if p, md := prepared(orchestrationAutonomous, &off); md != slim || p["prompt_profile"] != nil || p["supervision_reference"] != nil {
-		t.Fatal("prompt_direct = false under autonomous did not prepare the standard profile")
+	if p, md := prepared(orchestrationAutonomous, &off); md != slim || p["prompt_profile"] != settings.PromptProfileStandard || p["supervision_reference"] != ref {
+		t.Fatalf("prompt_direct = false under autonomous did not prepare standard profile with reference: profile=%v ref=%v", p["prompt_profile"], p["supervision_reference"] != nil)
 	}
 	if p, md := prepared(orchestrationGuided, nil); md != guided || p["prompt_profile"] != nil || p["supervision_reference"] != guidedRef {
 		t.Fatal("stepping down to guided did not restore the standard instructions")

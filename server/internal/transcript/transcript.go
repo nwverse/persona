@@ -177,6 +177,8 @@ type Meta struct {
 	// ContextCompacted: a compaction came after the latest reply, so the context is not known (ContextTokens 0) until
 	// the next one; the size before it no longer stands (#9207).
 	ContextCompacted bool
+	// LastCompactAt is the newest non-sidechain compaction timestamp observed in the transcript.
+	LastCompactAt time.Time
 	// ContextAt dates the native request usage behind ContextTokens: a Claude reply or a new Codex token_count.
 	// CacheTTL is the lifetime of the latest Claude prompt-cache write (#18249); Codex reports none.
 	ContextAt time.Time
@@ -852,6 +854,9 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 			// What the latest reply saw was compacted away, and the boundary's postTokens leaves out the system prompt
 			// and tools (the next reply sees about four times as much, #9207): unknown until that reply.
 			meta.ContextTokens, meta.ContextCompacted = 0, true
+			if !e.Timestamp.IsZero() && e.Timestamp.After(meta.LastCompactAt) {
+				meta.LastCompactAt = e.Timestamp
+			}
 			meta.ContextStats.ResetCompacted()
 		}
 	case e.Type == "system" && !e.IsSidechain && e.ContextBreakdown != nil:
@@ -950,11 +955,13 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 		// A message with pictures, sent while the agent worked: its prompt is blocks. Newer Claude Code puts the
 		// pictures first: the text's items count from its first block, after them, so no two items share an id.
 		var before, images []proto.Item
+		var beforeOrigIdx, imagesOrigIdx []int
 		at := 0
 		if json.Unmarshal(a.Prompt, &text) != nil {
 			var blocks []block
 			if json.Unmarshal(a.Prompt, &blocks) == nil {
 				var parts []string
+				userImgIdx := 0
 				for i, b := range blocks {
 					switch b.Type {
 					case "text":
@@ -963,13 +970,17 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 						}
 						parts = append(parts, b.Text)
 					case "image":
+						origIdx := userImgIdx
+						userImgIdx++
 						if img := imageOf(b); img != nil {
 							it := mk(i, "user", proto.KindImage)
 							it.Image, it.Queued = img, true
 							if len(parts) == 0 {
 								before = append(before, it)
+								beforeOrigIdx = append(beforeOrigIdx, origIdx)
 							} else {
 								images = append(images, it)
+								imagesOrigIdx = append(imagesOrigIdx, origIdx)
 							}
 						}
 					}
@@ -994,7 +1005,25 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 			}
 		}
 		meta.noteFirst(items)
-		return append(append(before, items...), images...) // the pictures dropped here once: the phone showed the message without them
+		all := append(append(before, items...), images...) // the pictures dropped here once: the phone showed the message without them
+		if len(before) > 0 || len(images) > 0 {
+			var prov userLineProvenance
+			prov.observeItems(items)
+			if len(items) == 0 {
+				prov.observeEmptyOrca(meta, text)
+			}
+			prov.applyToImages(all)
+			imageIndexByItem := make(map[int]int, len(beforeOrigIdx)+len(imagesOrigIdx))
+			for idx, origIdx := range beforeOrigIdx {
+				imageIndexByItem[idx] = origIdx
+			}
+			afterOffset := len(before) + len(items)
+			for idx, origIdx := range imagesOrigIdx {
+				imageIndexByItem[afterOffset+idx] = origIdx
+			}
+			applyAttachedImageOriginals(all, ParseAttachedImageOriginals(text), imageIndexByItem)
+		}
+		return all
 	case "system":
 		if strings.HasPrefix(e.Subtype, "model_refusal_") {
 			return meta.claudeModelRefusal(e.Subtype, line, mk(0, "system", proto.KindNotice))
@@ -1134,6 +1163,11 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 			return nil
 		}
 		var out []proto.Item
+		hasImage := !e.IsMeta && slices.ContainsFunc(blocks, func(b block) bool { return b.Type == "image" })
+		var prov userLineProvenance
+		var originals map[int]string
+		var imageIndexByItem map[int]int
+		userImgIdx := 0
 		// The line's record of a call (toolUseResult, toolDenialKind) is its result's when it holds only one.
 		record, denial := &noToolResult, ""
 		if oneToolResult(blocks) {
@@ -1149,6 +1183,14 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 				if e.IsMeta {
 					continue
 				}
+				if hasImage {
+					for idx, p := range ParseAttachedImageOriginals(b.Text) {
+						if originals == nil {
+							originals = map[int]string{}
+						}
+						originals[idx] = p
+					}
+				}
 				items, paseo := paseoInput(mk, i, b.Text)
 				if !paseo {
 					items = meta.userItems(mk, i, b.Text, true)
@@ -1157,15 +1199,27 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 					markWake(items)
 				}
 				meta.noteFirst(items)
+				if hasImage {
+					prov.observeItems(items)
+					if len(items) == 0 {
+						prov.observeEmptyOrca(meta, b.Text)
+					}
+				}
 				out = append(out, items...)
 			case "image":
 				if e.IsMeta {
 					continue
 				}
+				origIdx := userImgIdx
+				userImgIdx++
 				if img := imageOf(b); img != nil {
 					meta.ContextStats.ConversationBytes += imageTokenBytesEstimate
 					it := mk(i, "user", proto.KindImage)
 					it.Image = img
+					if imageIndexByItem == nil {
+						imageIndexByItem = map[int]int{}
+					}
+					imageIndexByItem[len(out)] = origIdx
 					out = append(out, it)
 				}
 			case "tool_result":
@@ -1191,13 +1245,18 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 				}
 			}
 		}
+		if hasImage {
+			prov.applyToImages(out)
+			applyAttachedImageOriginals(out, originals, imageIndexByItem)
+		}
 		return out
 	case "assistant":
 		if e.Message == nil {
 			return nil
 		}
 		model := e.Message.Model
-		if model == "<synthetic>" { // Claude Code's own lines (an API error, an interruption): no model wrote them
+		runtimePlaceholder := model == "<synthetic>"
+		if runtimePlaceholder { // Claude Code's own lines (an API error, an interruption): no model wrote them
 			model = ""
 		}
 		if model != "" {
@@ -1291,6 +1350,7 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 				out[i].AssistantRound = round
 			}
 			out[i].Model = model
+			out[i].RuntimePlaceholder = runtimePlaceholder
 		}
 		if len(out) > 0 {
 			meta.replyUsage(&e, &out[0])

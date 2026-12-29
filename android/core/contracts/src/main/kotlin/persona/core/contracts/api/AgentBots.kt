@@ -1,6 +1,7 @@
 package persona.core.contracts.api
 
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonArray
@@ -98,6 +99,9 @@ fun interface AgentBotsApi {
 interface AgentBots {
     /** As last listed, kept on this phone, so a page draws them before any answer. */
     val bots: Flow<List<AgentBot>>
+
+    /** True once this phone's cached bot snapshot has finished restoring, so startup never flashes bot Home Chats twice. */
+    val restored: Flow<Boolean> get() = flowOf(true)
 
     /**
      * Keeps [bots] current for as long as it runs, while a page shows them: it reads the list now, after a reconnect and

@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -521,6 +522,31 @@ func TestRestoreFailureRollsBackFilesAndBothDatabases(t *testing.T) {
 		for name := range server {
 			if strings.HasPrefix(name, "persona_previous_") {
 				errorf(t, "previous database %s was not renamed back", name)
+			}
+		}
+	}
+}
+
+func TestCreateSkipsSnapshotOnly(t *testing.T) {
+	fixture := newBackupFixture(t, "persona_manager")
+	dirs := []string{"extensions/demo/checkpoints/", "managers/assistant/plugins/demo/checkpoints/"}
+	for _, dir := range dirs {
+		for _, name := range []string{"stage1-snapshot.json.gz", "state.json", "stage1-snapshot.json.gz.old"} {
+			writeFixtureFile(t, filepath.Join(fixture.home, dir, name), []byte("fixture"))
+		}
+	}
+	if _, err := fixture.operator().Create(context.Background(), fixture.options()); err != nil {
+		fatal(t, err)
+	}
+	members := listArchiveMembers(t, fixture.output)
+	for _, dir := range dirs {
+		prefix := "runtime/" + dir
+		if slices.Contains(members, prefix+"stage1-snapshot.json.gz") {
+			errorf(t, "bundle included snapshot under %s", dir)
+		}
+		for _, name := range []string{"state.json", "stage1-snapshot.json.gz.old"} {
+			if !slices.Contains(members, prefix+name) {
+				errorf(t, "bundle omitted %s", prefix+name)
 			}
 		}
 	}

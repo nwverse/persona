@@ -2,6 +2,7 @@ package orcahost
 
 import (
 	"cmp"
+	"encoding/base64"
 	"fmt"
 	"slices"
 	"strings"
@@ -18,9 +19,29 @@ import (
 // background work and Orca's notes people care about (journal_notes.go). Turns, prompts (cards) and Orca's own
 // bookkeeping make no item, and neither do the rows a subagent wrote: they are not the chat's own conversation.
 //
-// An item is "<seq>#<n>": the row's sequence, which a later revision of the row keeps, and its place among the row's
-// items. A row always gives the same items the same numbers (a call is n, its result n+1), so what a client merges by
-// id is one call and its one result, however often the row was written again in between.
+// Most items use "<seq>#<n>". A call is n and its result n+1, however often the row is revised. A submitted
+// message can move even after the first handover. Its row id survives those moves (#48621).
+
+// itemsVersion is raised when rows an app may hold become other items, so that it reads its pages again: .items2 read
+// Orca's envelopes and NO_REPLY quiet ends, .items3 added user pictures and .items4 identifies submitted messages by row.
+const itemsVersion = ".items4"
+
+const sentItemPrefix = "orca-msg-"
+
+// Orca names a submitted row "orca:<escaped clientMessageId>". Keep that identity separate from its current
+// position and encode the opaque part for use in item URLs. The suffix counts items within this row alone.
+func journalItemID(row *orcart.JournalItem, block int) string {
+	if row.Body.Kind == journalwire.KindMessage && row.Body.Role == journalwire.RoleUser {
+		if key, ok := strings.CutPrefix(row.ItemID, "orca:"); ok && key != "" {
+			return fmt.Sprintf("%s%s#%d", sentItemPrefix, base64.RawURLEncoding.EncodeToString([]byte(key)), block)
+		}
+	}
+	return positionID(row, block)
+}
+
+func positionID(row *orcart.JournalItem, block int) string {
+	return fmt.Sprintf("%d#%d", row.Sequence, int(row.SequenceIndex)*rowItemsMost+block)
+}
 
 // rowItemsMost keeps the numbers of rows written together (one sequence) apart: more than any row gives.
 const rowItemsMost = 10_000
@@ -34,13 +55,17 @@ type itemOptions struct {
 	from int64
 	// whole: long texts are not cut as a page cuts them.
 	whole bool
+	// again: for a reader who may have the rows as they were before: an item a row does not have any more is taken back.
+	again bool
+	// images: when non-nil, records each emitted user KindImage item's source block by item ID (for session.image).
+	images map[string]orcart.JournalBlock
 }
 
 // chatItems are the items of a stretch of a chat's journal, oldest first.
 func chatItems(rows []orcart.JournalItem, opts itemOptions) []proto.Item {
 	rows = ownRows(rows)
 	of, taken := callChanges(rows)
-	w := itemWriter{items: []proto.Item{}, whole: opts.whole}
+	w := itemWriter{items: []proto.Item{}, whole: opts.whole, again: opts.again, images: opts.images}
 	shown := func(i int) bool { return opts.shown == nil || opts.shown(rows[i]) }
 	for i, row := range rows {
 		w.row, w.n = row, 0
@@ -76,21 +101,26 @@ func ownRows(rows []orcart.JournalItem) []orcart.JournalItem {
 
 // itemWriter numbers the items of a row and gives them its place and time.
 type itemWriter struct {
-	items []proto.Item
-	row   orcart.JournalItem
-	n     int  // the row's items so far
-	muted bool // the row is only there to pair others
-	whole bool
-	open  []string // calls in their block form not answered yet, oldest first
+	items  []proto.Item
+	row    orcart.JournalItem
+	n      int  // the row's items so far
+	muted  bool // the row is only there to pair others
+	whole  bool
+	again  bool
+	open   []string // calls in their block form not answered yet, oldest first
+	images map[string]orcart.JournalBlock
 }
 
 func (w *itemWriter) add(it proto.Item) {
-	n := int(w.row.SequenceIndex)*rowItemsMost + w.n
+	n := w.n
 	w.n++
 	if w.muted {
 		return
 	}
-	it.ID, it.Seq = fmt.Sprintf("%d#%d", w.row.Sequence, n), int(w.row.Sequence)
+	it.ID, it.Seq = journalItemID(&w.row, n), int(w.row.Sequence)
+	if strings.HasPrefix(it.ID, sentItemPrefix) {
+		it.PreviousID = proto.UserInputItemID(positionID(&w.row, n))
+	}
 	if it.TS.IsZero() {
 		it.TS = w.observed()
 	}
@@ -109,12 +139,23 @@ func (w *itemWriter) notice(text string) {
 	w.add(proto.Item{Role: "system", Kind: proto.KindNotice, Text: text})
 }
 
-// message writes a message's words, and the tool calls and results older rows hold as its blocks.
+// message writes a message's words, and the tool calls and results older rows hold as its blocks. A reply that only says
+// there is nothing to say is the quiet end it is in a transcript (docs/integrations/orca.md "A quiet end").
 func (w *itemWriter) message(body orcart.JournalBody) {
+	if body.Role == journalwire.RoleAssistant {
+		if _, quiet := replyWords(body); quiet {
+			w.add(transcript.OrcaQuietReply(proto.Item{Role: "assistant", Kind: proto.KindText}))
+			return
+		}
+	}
 	for i, block := range body.Blocks {
 		switch block.Type {
 		case journalwire.BlockText:
 			w.words(body, block)
+		case journalwire.BlockImage:
+			if body.Role == journalwire.RoleUser {
+				w.userImage(body, block)
+			}
 		case journalwire.BlockToolCall:
 			if block.Name == codexAsyncQuestion {
 				continue
@@ -131,8 +172,8 @@ func (w *itemWriter) message(body orcart.JournalBody) {
 	}
 }
 
-// codexAsyncQuestion is a question Codex asks without waiting. The reply it is a block of says the question and its
-// choices in words, as it does in a Codex terminal's chat; as a call it would never get a result.
+// codexAsyncQuestion is a question Codex asks without waiting. The journal keeps the accompanying words.
+// async_questions.go presents the live question separately. No tool result follows this block.
 const codexAsyncQuestion = "request_user_input_async"
 
 // words is one text block of a message.
@@ -152,14 +193,20 @@ func (w *itemWriter) words(body orcart.JournalBody, block orcart.JournalBlock) {
 	}
 }
 
-// reply is what the agent said, and after its words the pages it shows in them (visual.go). A page has the number after the
-// one before it and the words the first, also while a reply that begins with a page has none yet.
+// reply is what the agent said, without Orca's quiet marker, and after its words the pages it shows in them (visual.go). A
+// page has the number after the one before it and the words the first, also while a reply that begins with a page has none
+// yet. While it was written, the line that asks for its first page was words as far as it went, and so was the marker:
+// whoever has those has them taken back.
 func (w *itemWriter) reply(text string) {
 	words, pages := transcript.OrcaVisuals(text)
-	if words == "" {
-		w.n++
-	} else {
+	words, _ = transcript.ReadOrcaReply(words)
+	switch {
+	case words != "":
 		w.add(proto.Item{Role: "assistant", Kind: proto.KindText, Text: words})
+	case w.again && w.row.Revision > 1:
+		w.add(proto.Item{Role: "assistant", Kind: proto.KindText, Withdrawn: true})
+	default:
+		w.n++
 	}
 	for _, page := range pages {
 		w.add(proto.Item{Role: "assistant", Kind: proto.KindVisualization, Visualization: &proto.Visualization{Path: page.Path, Title: page.Title}})

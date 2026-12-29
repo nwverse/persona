@@ -25,6 +25,7 @@ function Harness({
   getOpener,
   renderPanel,
   main,
+  isPhone = true,
 }: {
   narrow?: boolean;
   panel?: Panel;
@@ -32,6 +33,7 @@ function Harness({
   getOpener?: () => Element | null;
   renderPanel?: (panel: Panel) => ReactNode;
   main?: ReactNode;
+  isPhone?: boolean;
 }) {
   const [open, setOpen] = useState(true);
   return (
@@ -43,7 +45,7 @@ function Harness({
           narrow,
           maximized: false,
           canGoBack: false,
-          isPhone: true,
+          isPhone,
           getOpener: getOpener ?? (() => opener),
           closePanel: () => {
             onClose();
@@ -176,15 +178,46 @@ describe("narrow side panel modal focus", () => {
     const A: Panel = { ...PANEL, cwd: "/work/a" };
     const B: Panel = { ...PANEL, cwd: "/work/b" };
     const renderPanel = (p: Panel) =>
-      p.kind === "files" && p.cwd === "/work/a" ? <button type="button">Alpha action</button> : <button type="button">Beta action</button>;
+      p.kind === "files" && p.cwd === "/work/a"
+        ? <button key="a" type="button">Alpha action</button>
+        : <button key="b" type="button">Beta action</button>;
     act(() => root.render(<Harness panel={A} onClose={vi.fn()} renderPanel={renderPanel} />));
-    expect(document.activeElement?.textContent).toBe("Alpha action");
+    const focused = document.activeElement;
+    expect(focused?.textContent).toBe("Alpha action");
     await act(async () => {
       root.render(<Harness panel={B} onClose={vi.fn()} renderPanel={renderPanel} />);
       await Promise.resolve();
     });
     expect(aside()).not.toBeNull();
+    // The distinct keys unmount the focused control; the observer puts focus on the replacement's first control.
+    expect(focused?.isConnected).toBe(false);
+    expect(document.activeElement).not.toBe(focused);
     expect(document.activeElement?.textContent).toBe("Beta action");
+  });
+
+  it("does not recover focus on an unmounted content swap when MutationObserver is unavailable", async () => {
+    const A: Panel = { ...PANEL, cwd: "/work/a" };
+    const B: Panel = { ...PANEL, cwd: "/work/b" };
+    const renderPanel = (p: Panel) =>
+      p.kind === "files" && p.cwd === "/work/a"
+        ? <button key="a" type="button">Alpha action</button>
+        : <button key="b" type="button">Beta action</button>;
+    const RealObserver = globalThis.MutationObserver;
+    vi.stubGlobal("MutationObserver", class { observe() {} disconnect() {} takeRecords() { return []; } });
+    try {
+      act(() => root.render(<Harness panel={A} onClose={vi.fn()} renderPanel={renderPanel} />));
+      expect(document.activeElement?.textContent).toBe("Alpha action");
+      await act(async () => {
+        root.render(<Harness panel={B} onClose={vi.fn()} renderPanel={renderPanel} />);
+        await Promise.resolve();
+      });
+      // Without the observer the focused node was unmounted and focus drops to the document, proving the positive
+      // content-swap test above exercises the observer rather than a reused DOM node.
+      expect(document.activeElement?.textContent).not.toBe("Beta action");
+      expect(aside()!.contains(document.activeElement)).toBe(false);
+    } finally {
+      vi.stubGlobal("MutationObserver", RealObserver);
+    }
   });
 
   it("keeps an outside SearchableSelect popover or listbox focused while it is open", () => {
@@ -231,6 +264,22 @@ describe("narrow side panel modal focus", () => {
     }
   });
 
+  it.each([
+    { isPhone: true, state: "disabled" },
+    { isPhone: true, state: "hidden" },
+    { isPhone: false, state: "disabled" },
+    { isPhone: false, state: "hidden" },
+  ] as const)("falls back to a visible page control when the opener becomes $state (phone: $isPhone)", ({ isPhone, state }) => {
+    act(() => root.render(<Harness isPhone={isPhone} onClose={vi.fn()} />));
+    if (state === "disabled") opener.disabled = true;
+    else opener.hidden = true;
+    key("Escape");
+    expect(aside()).toBeNull();
+    expect(document.activeElement).not.toBe(opener);
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement).toBe(host.querySelector("main button"));
+  });
+
   it("when the page has no usable control, focuses <main> with a temporary tabindex that is removed on blur", () => {
     act(() => root.render(
       <Harness onClose={vi.fn()} getOpener={() => null} main={<button type="button" className="hidden">Hidden action</button>} />,
@@ -240,6 +289,35 @@ describe("narrow side panel modal focus", () => {
     expect(document.activeElement).toBe(main());
     expect(main().getAttribute("tabindex")).toBe("-1");
     act(() => main().blur());
+    expect(main().hasAttribute("tabindex")).toBe(false);
+  });
+
+  it("does not steal focus on narrow mount or wide-to-narrow resize when no panel was ever open", () => {
+    const closed = (narrow: boolean) => (
+      <div data-app-shell>
+        <main><button type="button">Main action</button></main>
+        <SidePanel deps={{
+          panel: null,
+          narrow,
+          maximized: false,
+          canGoBack: false,
+          isPhone: true,
+          getOpener: () => null,
+          closeOnBack: false,
+          room: 1200,
+          readStoredWidth: () => 600,
+          renderPanel: () => null,
+        }} />
+      </div>
+    );
+    act(() => root.render(closed(true)));
+    expect(document.activeElement).toBe(opener);
+    expect(main().hasAttribute("tabindex")).toBe(false);
+
+    act(() => outside.focus());
+    act(() => root.render(closed(false)));
+    act(() => root.render(closed(true)));
+    expect(document.activeElement).toBe(outside);
     expect(main().hasAttribute("tabindex")).toBe(false);
   });
 

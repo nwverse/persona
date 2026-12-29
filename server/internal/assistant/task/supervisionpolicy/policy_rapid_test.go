@@ -77,9 +77,9 @@ func rapidHasCall(f *fake, want string) bool {
 }
 
 // rapidPolicyOracle computes the expected role and error from the scenario fields using the documented
-// precedence: main (same machine) > background (setting on this machine, or caller) > leader > side (open
-// supervision, assistant conversation); runtime-lacking sessions and guests get no policy; unreadable
-// ownership or guest registries fail closed with their error.
+// precedence: main (same machine) > background (setting on this machine, or caller) > leader > side (eligible
+// assistant conversation, independent of its open tasks); runtime-lacking sessions, non-assistant sessions and
+// guests get no policy; an unreadable guest registry fails closed with its error.
 func rapidPolicyOracle(f *fake, machine, id string) (role supervisionrole.Role, reachable bool, wantErr error) {
 	if id == "" {
 		return supervisionrole.RoleSide(), false, nil
@@ -103,10 +103,10 @@ func rapidPolicyOracle(f *fake, machine, id string) (role supervisionrole.Role, 
 		if known && !c.Assistant {
 			return supervisionrole.RoleSide(), false, nil
 		}
-		if f.ownsErr != nil {
-			return supervisionrole.RoleSide(), false, f.ownsErr
+		if f.eligErr != nil {
+			return supervisionrole.RoleSide(), false, f.eligErr
 		}
-		if !f.owns[id] {
+		if f.noSide[machine+"/"+id] {
 			return supervisionrole.RoleSide(), false, nil
 		}
 	}
@@ -166,22 +166,31 @@ func rapidCheckPolicyResult(tb rapidPolicyTB, f *fake, machine, id string) {
 		return
 	}
 
+	// rapidRolePolicy is the role's complete policy, except a side conversation's fixed conditional safety
+	// instruction (#41245): task facts ride the dynamic context and calls are authorized live.
+	rapidRolePolicy := func(r supervisionrole.Role) string {
+		if r == supervisionrole.RoleSide() {
+			return prompts.RenderSupervisionSafety()
+		}
+		return fmt.Sprintf("policy %s #1", word(r))
+	}
+
 	c, known := f.sessions[machine+"/"+id]
 	idle := !known || !f.busy[c.SessionID]
 	policyRole := wantRole
 	idleArg := idle
-	policy := fmt.Sprintf("policy %s #1", word(wantRole))
+	policy := rapidRolePolicy(wantRole)
 	recordExpected := idle
 	switch {
 	case idle && f.recordErr != nil:
 		policy = prompts.RenderSupervisionInstructions()
 		idleArg = false
 	case idle:
-		policy = fmt.Sprintf("policy %s #1", word(wantRole))
+		// The role policy is already selected above; a side role carries the fixed safety fragment.
 	case known && !idle:
 		if held, ok := f.working[machine+"/"+id]; ok {
 			policyRole = held
-			policy = fmt.Sprintf("policy %s #1", word(held))
+			policy = rapidRolePolicy(held)
 		} else {
 			policy = prompts.RenderSupervisionInstructions()
 		}
@@ -251,12 +260,11 @@ func rapidRunRoleScenario(tb rapidPolicyTB, scenario int, tg rapidRoleToggles, h
 		f.leaders = map[string]bool{id: true}
 		f.directions = map[string]string{id: home}
 		f.sessions = map[string]proto.Session{home + "/" + id: rapidPolicySession(home, id, true)}
-	case 5: // side conversation that owns open supervision
-		id, machine, key = "side-1", home, "side_owns"
-		f.owns = map[string]bool{id: true}
+	case 5: // side conversation on the assistant machine, eligible regardless of open tasks
+		id, machine, key = "side-1", home, "side_eligible"
 		f.sessions = map[string]proto.Session{home + "/" + id: rapidPolicySession(home, id, true)}
-	default: // ordinary conversation without supervision
-		id, machine, key = "other-1", home, "side_none"
+	default: // ordinary conversation on the assistant machine, also eligible as a side conversation
+		id, machine, key = "other-1", home, "side_plain"
 		f.sessions = map[string]proto.Session{home + "/" + id: rapidPolicySession(home, id, true)}
 	}
 	if tg.busy {
@@ -323,7 +331,7 @@ func TestRapidSupervisionPolicyRoleSelection(t *testing.T) {
 		}, nil)
 	})
 	for _, key := range []string{"main_ok", "main_wrong_machine", "background_ok", "background_caller",
-		"leader_ok", "side_owns", "side_none", "idle_record_ok", "idle_record_err", "busy_held_working",
+		"leader_ok", "side_eligible", "side_plain", "idle_record_ok", "idle_record_err", "busy_held_working",
 		"busy_no_working", "leader_policy_error"} {
 		if hits[key] == 0 {
 			t.Fatalf("branch %q was never exercised by the deterministic witnesses", key)
@@ -340,15 +348,13 @@ func rapidRunGateScenario(tb rapidPolicyTB, gate int, hits map[string]int) {
 	switch gate {
 	case 0: // guest conversation
 		f.guests = map[string]bool{home + "/" + id: true}
-		f.owns = map[string]bool{id: true}
 		key = "guest"
 	case 1: // unreadable guest registry fails closed
 		f.guestErr = errors.New("guests unreadable")
-		f.owns = map[string]bool{id: true}
 		key = "guest_err"
-	case 2: // unreadable ownership registry fails closed
-		f.ownsErr = errors.New("to-do book unavailable")
-		key = "owns_err"
+	case 2: // an unlisted conversation is still eligible (start before the session is listed)
+		delete(f.sessions, home+"/"+id)
+		key = "side_unlisted"
 	case 3: // runtime session without the supervision policy capability
 		id = main
 		f.sessions = map[string]proto.Session{home + "/" + main: {
@@ -362,12 +368,11 @@ func rapidRunGateScenario(tb rapidPolicyTB, gate int, hits map[string]int) {
 			Capabilities: &proto.SessionCapabilities{SupervisionPolicy: true},
 		}}
 		key = "runtime_with_capability"
-	case 5: // known non-assistant side chat is not a supervisor even if it owns tasks
+	case 5: // known non-assistant side chat is no side supervisor
 		f.sessions[home+"/"+id] = rapidPolicySession(home, id, false)
-		f.owns = map[string]bool{id: true}
 		key = "side_not_assistant"
-	default: // side chat without open supervision
-		key = "side_not_owns"
+	default: // plain listed assistant side conversation is eligible without open tasks
+		key = "side_plain"
 	}
 	if hits != nil {
 		hits[key]++
@@ -383,8 +388,8 @@ func TestRapidSupervisionPolicyFailClosedGates(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		rapidRunGateScenario(t, rapid.IntRange(0, 6).Draw(t, "gate"), nil)
 	})
-	for _, key := range []string{"guest", "guest_err", "owns_err", "runtime_lacks", "runtime_with_capability",
-		"side_not_assistant", "side_not_owns"} {
+	for _, key := range []string{"guest", "guest_err", "side_unlisted", "runtime_lacks", "runtime_with_capability",
+		"side_not_assistant", "side_plain"} {
 		if hits[key] == 0 {
 			t.Fatalf("gate branch %q was never exercised by the deterministic witnesses", key)
 		}
@@ -395,7 +400,6 @@ func rapidRunBusyCase(tb rapidPolicyTB, caseIdx int, held supervisionrole.Role, 
 	tb.Helper()
 	f := rapidPolicyFake()
 	id, machine := "side-1", home
-	f.owns = map[string]bool{id: true}
 	f.sessions = map[string]proto.Session{home + "/" + id: rapidPolicySession(home, id, true)}
 	var key string
 	switch caseIdx {
@@ -420,7 +424,6 @@ func rapidRunBusyCase(tb rapidPolicyTB, caseIdx int, held supervisionrole.Role, 
 		key = "leader_err"
 	default: // busy main conversation holding a different working role
 		id = main
-		f.owns = nil
 		f.sessions = map[string]proto.Session{home + "/" + main: rapidPolicySession(home, main, true)}
 		f.busy = map[string]bool{main: true}
 		f.working = map[string]supervisionrole.Role{home + "/" + main: supervisionrole.RoleSide()}
@@ -473,9 +476,8 @@ func rapidRunPutInstructionsCase(tb rapidPolicyTB, caseIdx int, startupRole supe
 	invalidStartup := false
 	var key string
 	switch caseIdx {
-	case 0: // non-leader overwrite
+	case 0: // side conversation carries the fixed safety instruction
 		id, key = "side-1", "non_leader"
-		f.owns = map[string]bool{id: true}
 		f.sessions = map[string]proto.Session{home + "/" + id: rapidPolicySession(home, id, true)}
 	case 1: // leader with direct launch
 		id, key, direct = "leader-1", "leader_direct", true
@@ -486,9 +488,9 @@ func rapidRunPutInstructionsCase(tb rapidPolicyTB, caseIdx int, startupRole supe
 		id, key = "leader-2", "leader_standard"
 		f.leaders = map[string]bool{id: true}
 		f.directions = map[string]string{id: home}
-	case 3: // demotion clears every caller-supplied field
+	case 3: // demotion: a non-assistant session gets no role policy and clears the caller's
 		id, key = "other-1", "demotion"
-		f.sessions = map[string]proto.Session{home + "/" + id: rapidPolicySession(home, id, true)}
+		f.sessions = map[string]proto.Session{home + "/" + id: rapidPolicySession(home, id, false)}
 	case 4: // start without an id takes the authorized startup role
 		id, key = "", "startup_role"
 		role := startupRole
@@ -538,6 +540,9 @@ func rapidRunPutInstructionsCase(tb rapidPolicyTB, caseIdx int, startupRole supe
 	switch {
 	case id == "" && guest == nil && startup != nil:
 		wantText := fmt.Sprintf("policy %s #2", word(*startup))
+		if *startup == supervisionrole.RoleSide() {
+			wantText = prompts.RenderSupervisionSafety()
+		}
 		if p["supervision_instructions"] != wantText {
 			tb.Fatalf("startup instructions = %v, want %q", p["supervision_instructions"], wantText)
 		}
@@ -575,7 +580,7 @@ func rapidRunPutInstructionsCase(tb rapidPolicyTB, caseIdx int, startupRole supe
 		if p["supervision_role"] != word(supervisionrole.RoleSide()) {
 			tb.Fatalf("side role = %v", p["supervision_role"])
 		}
-		if p["supervision_instructions"] != "led: policy side #1" {
+		if p["supervision_instructions"] != "led: "+prompts.RenderSupervisionSafety() {
 			tb.Fatalf("side instructions = %v", p["supervision_instructions"])
 		}
 		if _, has := p["direct_leader"]; has {
@@ -619,7 +624,6 @@ func rapidRunToneCase(tb rapidPolicyTB, toneCase int, hits map[string]int) {
 	tb.Helper()
 	f := rapidPolicyFake()
 	id := "side-1"
-	f.owns = map[string]bool{id: true}
 	f.sessions = map[string]proto.Session{home + "/" + id: rapidPolicySession(home, id, true)}
 	f.block = "tone card"
 	var key string
@@ -838,12 +842,12 @@ func rapidRunCodeModeCase(tb rapidPolicyTB, caseIdx int, hits map[string]int) {
 	f := rapidPolicyFake()
 	ctx := context.Background()
 	id := "side-1"
-	f.owns = map[string]bool{id: true}
 	f.sessions = map[string]proto.Session{home + "/" + id: rapidPolicySession(home, id, true)}
 	p := map[string]any{}
 	level := assistantwire.CodeModeLevelRead
 	wantGuidance := false
-	plain := "led: policy side #1"
+	safety := prompts.RenderSupervisionSafety()
+	plain := "led: " + safety
 	var key string
 	switch caseIdx {
 	case 0: // start with an allowed origin gets guidance
@@ -851,18 +855,18 @@ func rapidRunCodeModeCase(tb rapidPolicyTB, caseIdx int, hits map[string]int) {
 		ctx = context.WithValue(ctx, Startup{}, supervisionrole.RoleSide())
 		p["origin"] = "task"
 		wantGuidance = true
-		plain = fmt.Sprintf("policy %s #2", word(supervisionrole.RoleSide()))
+		plain = safety
 	case 1: // start from the inbox is denied
 		id, key = "", "startup_inbox"
 		ctx = context.WithValue(ctx, Startup{}, supervisionrole.RoleSide())
 		p["origin"] = "inbox"
-		plain = fmt.Sprintf("policy %s #2", word(supervisionrole.RoleSide()))
+		plain = safety
 	case 2: // task execution worker is denied
 		id, key = "", "startup_task_execution"
 		ctx = context.WithValue(ctx, Startup{}, supervisionrole.RoleSide())
 		p["origin"] = "task"
 		p["task_execution"] = true
-		plain = fmt.Sprintf("policy %s #2", word(supervisionrole.RoleSide()))
+		plain = safety
 	case 3: // listed assistant conversation with allowed origin gets guidance
 		key = "listed_allowed"
 		f.origins = nil
@@ -913,7 +917,6 @@ func rapidRunPutErrorCase(tb rapidPolicyTB, caseIdx int, hits map[string]int) {
 	f := rapidPolicyFake()
 	ctx := context.Background()
 	id := "side-1"
-	f.owns = map[string]bool{id: true}
 	f.sessions = map[string]proto.Session{home + "/" + id: rapidPolicySession(home, id, true)}
 	p := map[string]any{"supervision_instructions": "stale", "supervision_role": "main", "other": "keep"}
 	var key string
@@ -922,8 +925,8 @@ func rapidRunPutErrorCase(tb rapidPolicyTB, caseIdx int, hits map[string]int) {
 		f.guestErr = errors.New("guests unreadable")
 		key = "guest_err"
 	case 1:
-		f.ownsErr = errors.New("to-do book unavailable")
-		key = "owns_err"
+		f.leaderErr = errors.New("notes unreadable")
+		key = "leader_err"
 	case 2:
 		id, key = "", "startup_tone_set"
 		ctx = context.WithValue(ctx, Startup{}, supervisionrole.RoleSide())
@@ -943,7 +946,7 @@ func rapidRunPutErrorCase(tb rapidPolicyTB, caseIdx int, hits map[string]int) {
 	}
 	before := maps.Clone(p)
 	err := New(f).PutInstructions(ctx, home, id, p, nil, "")
-	if f.guestErr != nil || f.ownsErr != nil {
+	if f.guestErr != nil || f.leaderErr != nil {
 		if err == nil {
 			tb.Fatal("PutInstructions succeeded despite a failing host read")
 		}
@@ -958,7 +961,7 @@ func rapidRunPutErrorCase(tb rapidPolicyTB, caseIdx int, hits map[string]int) {
 	if p["other"] != "keep" {
 		tb.Fatalf("unrelated param changed: %v", p)
 	}
-	if p["supervision_instructions"] != fmt.Sprintf("policy %s #2", word(supervisionrole.RoleSide())) {
+	if p["supervision_instructions"] != prompts.RenderSupervisionSafety() {
 		tb.Fatalf("startup instructions = %v", p["supervision_instructions"])
 	}
 	got, has := p["style_instructions"]
@@ -979,7 +982,7 @@ func TestRapidSupervisionPolicyPutInstructionsErrorsAndStartupTone(t *testing.T)
 	rapid.Check(t, func(t *rapid.T) {
 		rapidRunPutErrorCase(t, rapid.IntRange(0, 3).Draw(t, "case"), nil)
 	})
-	for _, key := range []string{"guest_err", "owns_err", "startup_tone_set", "startup_tone_no_carry"} {
+	for _, key := range []string{"guest_err", "leader_err", "startup_tone_set", "startup_tone_no_carry"} {
 		if hits[key] == 0 {
 			t.Fatalf("branch %q was never exercised by the deterministic witnesses", key)
 		}

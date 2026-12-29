@@ -44,9 +44,9 @@ func procEnviron(ctx context.Context, pid int) []byte {
 	return env
 }
 
-// ProbeLSHealth: addr answers agy's language server health check over plain HTTP (its other port speaks HTTPS).
+// probeLSHealth: addr answers agy's language server health check over plain HTTP (its other port speaks HTTPS).
 // No token goes with it.
-func ProbeLSHealth(ctx context.Context, addr string) bool {
+func probeLSHealth(ctx context.Context, addr string) bool {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/healthz", nil)
@@ -195,7 +195,7 @@ func OutsideLS(ctx context.Context, conversation string, p OutsideHoldersPorts,
 		return LS{}, false
 	}
 	if healthy == nil {
-		healthy = ProbeLSHealth
+		healthy = probeLSHealth
 	}
 	for _, l := range listeners(ctx, h.PID) {
 		if l.PID != h.PID {
@@ -224,8 +224,8 @@ func (c *OutsideCache) Seed(at time.Time, scan map[string]OutsideHolder) {
 	c.mu.Unlock()
 }
 
-// Expire clears the cached timestamp while retaining the last whole scan until refreshed.
-func (c *OutsideCache) Expire() {
+// expire clears the cached timestamp while retaining the last whole scan until refreshed.
+func (c *OutsideCache) expire() {
 	c.mu.Lock()
 	c.at = time.Time{}
 	c.mu.Unlock()

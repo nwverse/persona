@@ -32,6 +32,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/maintenance"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/link"
@@ -221,17 +222,19 @@ type Devices struct {
 	ownMu   sync.Mutex
 	ownSaid string // the last trouble keeping the list said (ownMu)
 	// ownHeld: the list running is the own list, held as its own in manager.json (reported: States.OwnList).
-	ownHeld bool
-	ownWait time.Duration // ownListWait as New found it
+	ownHeld   bool
+	ownWait   time.Duration // ownListWait as New found it
+	noteStall time.Duration // for this instance only, set before any notes are queued
 	// ready is closed once the machines of the first config are made (the hub's, or the own list's: ownlist.go):
 	// nothing is reported before (an empty list would have the hub forget them). The hello's config is taken before
 	// BusUp reports, so the hub is reported its own list.
-	ready     chan struct{}
-	readyOnce sync.Once
-	ctx       context.Context
-	entries   []*Machine // hub.json's, in order
-	byID      map[string]*Machine
-	warm      *savedWarm // taken at start, for the machines when they come
+	ready       chan struct{}
+	readyOnce   sync.Once
+	ctx         context.Context
+	entries     []*Machine // hub.json's, in order
+	byID        map[string]*Machine
+	warm        *savedWarm    // taken at start, for the machines when they come
+	sessionsSeq atomic.Uint64 // monotonic version bumped on machine session/connection state changes
 
 	fleet fleet
 	// fleetUpdates: the automatic node updates waiting for their turn, one machine at a time (fleet_updates.go).
@@ -239,11 +242,11 @@ type Devices struct {
 	tailcat      tailcatDialer
 	engines      engineChoices
 	// clipboard: the machines the user turned clipboard sharing on for (clipboard.go).
-	clipboard clipboardSwitches
+	clipboard machineSwitches
 	// fileTransfer: the machines the user turned file transfer on for (transfer_settings.go).
-	fileTransfer fileTransferSwitches
+	fileTransfer machineSwitches
 	// orcaChats: the machines the user turned "Start new Agents as Orca chats" on for (orca_chat_starts.go).
-	orcaChats       orcaChatSwitches
+	orcaChats       machineSwitches
 	links           linkSet
 	revoked         revokedBook      // compromised-node revocation blacklist (revoke.go)
 	centerStreams   centerStreamBook // active center-relayed node streams (relay.go, revoke.go)
@@ -278,6 +281,7 @@ type Devices struct {
 	// with singleflight coalescing (usage_task_cache.go). Checked only after
 	// usageTaskOutcomesEnabled succeeds.
 	usageTaskCache usageTaskCache
+	tidy           maintenance.Gate
 
 	packages nodePackages // the node builds for the machines' platforms (packages.go)
 	switches linkSwitches // the switches of ssh computers to Persona Link (link_switch.go)
@@ -595,6 +599,9 @@ func (d *Devices) startMachines(ctx context.Context) {
 	}
 	d.entries = keep
 	d.mu.Unlock()
+	if len(started) > 0 || len(gone) > 0 || len(replaced) > 0 {
+		d.bumpSessionsSeq()
+	}
 	d.netCutBeforeStop(gone, replaced)
 	for _, m := range gone {
 		d.logf("[%s] no longer in the list: let go", m.cfg.ID)
@@ -1017,12 +1024,9 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (_ json.R
 	}
 	d.observeQuotaCheck(p.Method, out)
 	if p.Method == "sessions.list" { // the hub had the node list them again (its agent filters): the manager's list
-		var list struct {
-			Sessions   []proto.Session `json:"sessions"`
-			Incomplete bool            `json:"incomplete"`
-		}
-		if json.Unmarshal(out, &list) == nil && list.Sessions != nil {
-			sessions, accepted := m.acceptSessionsListWithCompleteness(snapshot, list.Sessions, !list.Incomplete, true)
+		var list devicewire.SessionsListReply
+		if json.Unmarshal(out, &list) == nil && list.SessionsPresent {
+			sessions, accepted := m.acceptSessionsListWithCompleteness(snapshot, list.Sessions, list.Complete(), true)
 			if accepted && m.hasRouteLeaseAnnotations() {
 				if raw, merr := json.Marshal(map[string]any{"sessions": sessions}); merr == nil {
 					out = raw
@@ -1076,8 +1080,8 @@ func wireError(err error) error {
 		return &rpc.Error{Code: devicewire.CodeNodeClosed, Message: err.Error()}
 	case errors.Is(err, rpc.ErrNotSent):
 		switch {
-		case errors.Is(err, context.DeadlineExceeded):
-			return &rpc.Error{Code: devicewire.CodeDeadline, Message: err.Error()}
+		case apierr.NodeCode(err) == "timeout":
+			return &rpc.Error{Code: devicewire.CodeDeadline, Message: err.Error(), Data: json.RawMessage(`{"delivered":"none","retryable":true}`)}
 		case errors.Is(err, context.Canceled):
 			return &rpc.Error{Code: devicewire.CodeNodeClosed, Message: err.Error()}
 		case errors.Is(err, errOffline), errors.Is(err, rpc.ErrClosed), isTransportError(err):
@@ -1087,13 +1091,9 @@ func wireError(err error) error {
 		return &rpc.Error{Code: devicewire.CodeNodeClosed, Message: err.Error()}
 	case errors.Is(err, errOffline), errors.Is(err, rpc.ErrClosed): // closed before it went out
 		return &rpc.Error{Code: devicewire.CodeMachineOffline, Message: err.Error()}
-	case errors.Is(err, context.DeadlineExceeded):
+	case apierr.NodeCode(err) == "timeout":
 		return &rpc.Error{Code: devicewire.CodeDeadline, Message: err.Error()}
 	case isTransportError(err):
-		var ne net.Error
-		if errors.As(err, &ne) && ne.Timeout() {
-			return &rpc.Error{Code: devicewire.CodeDeadline, Message: err.Error()}
-		}
 		// Any raw transport write/stream failure not marked ErrNotSent may have partially reached the node.
 		return &rpc.Error{Code: devicewire.CodeNodeClosed, Message: err.Error()}
 	}
@@ -1173,6 +1173,7 @@ func (d *Devices) summaryOf(m *Machine) Summary {
 		TodoCreationID:      m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.TodoCreationID),
 		BoundaryConstraints: m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.BoundaryConstraints),
 		GoalSync:            m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.GoalSync)}
+	s.StatusTimedOut = !s.Online && proto.MachineStatusTimedOut(m.err)
 	m.mu.Unlock()
 	s.Reachable = m.reachable()
 	s.HubOwn = d.hubOwn(m)
@@ -1263,15 +1264,12 @@ func (d *Devices) Relist(ctx context.Context, id string) error {
 	if m == nil {
 		return ErrNoMachine
 	}
-	var list struct {
-		Sessions   []proto.Session `json:"sessions"`
-		Incomplete bool            `json:"incomplete"`
-	}
+	var list devicewire.SessionsListReply
 	snapshot := new(sessionSnapshot)
 	if err := m.callWithSnapshot(ctx, "sessions.list", json.RawMessage(`{}`), &list, snapshot); err != nil {
 		return err
 	}
-	m.acceptSessionsListWithCompleteness(snapshot, list.Sessions, !list.Incomplete, true)
+	m.acceptSessionsListWithCompleteness(snapshot, list.Sessions, list.Complete(), true)
 	return nil
 }
 
@@ -1285,6 +1283,7 @@ type Summary struct {
 	// the Agents there without asking the node again (assistant/task_handoff.go, nodeExecutable).
 	Executable          string
 	Online, Reachable   bool
+	StatusTimedOut      bool
 	RepoAdapters        bool // the online node advertised a local repository adapter
 	TodoCreationID      bool
 	BoundaryConstraints bool
@@ -1353,8 +1352,38 @@ func (d *Devices) CurrentConnectionListComplete(id string) bool {
 	return m.currentConnectionListCompleteLocked(time.Now())
 }
 
+// CurrentConnectionState reports whether id exists in d, whether its current live
+// connection outside warm/reload grace has completed at least one sessions.list, and
+// whether its latest accepted session list is complete, using one lock acquisition
+// without cloning sessions.
+func (d *Devices) CurrentConnectionState(id string) (found, listed, complete bool) {
+	m := d.machineByID(id)
+	if m == nil {
+		return false, false, false
+	}
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return true, m.currentConnectionListedLocked(now), m.currentConnectionListCompleteLocked(now)
+}
+
 // Has reports whether id is one of the machines (an entry another one absorbed included).
 func (d *Devices) Has(id string) bool { return d.machineByID(id) != nil }
+
+// FleetSessionsVersion returns a monotonic version counter advanced whenever any
+// machine's session list, revisions, or connection completeness state changes.
+func (d *Devices) FleetSessionsVersion() uint64 {
+	if d == nil {
+		return 0
+	}
+	return d.sessionsSeq.Load() + 1
+}
+
+func (d *Devices) bumpSessionsSeq() {
+	if d != nil {
+		d.sessionsSeq.Add(1)
+	}
+}
 
 // NodeAnnounced reports whether machine id's node is connected and announced capability in its handshake, never
 // assumed for an older node: the assistant checks secret_env before it shows a hand-off card.
@@ -1539,6 +1568,46 @@ func (d *Devices) Sessions(id string) ([]proto.Session, bool) {
 		return nil, false
 	}
 	return m.sessionList(), true
+}
+
+// SessionDeltaSince returns the merged SessionDelta since sinceRev for machine id; false when no such machine exists.
+func (d *Devices) SessionDeltaSince(id string, sinceRev uint64) (SessionDelta, bool) {
+	m := d.machineByID(id)
+	if m == nil {
+		return NewFullSessionDelta(0), false
+	}
+	return m.sessionDeltaSince(sinceRev), true
+}
+
+// SessionDeltaUntil returns the merged SessionDelta from sinceRev+1 through untilRev. A zero untilRev reads the current
+// revision. It lets a projection consume exactly the delta of the list snapshot captured when its event arrived.
+func (d *Devices) SessionDeltaUntil(id string, sinceRev, untilRev uint64) (SessionDelta, bool) {
+	m := d.machineByID(id)
+	if m == nil {
+		return NewFullSessionDelta(0), false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if untilRev == 0 {
+		untilRev = m.deltaRevision
+	}
+	return m.sessionDeltaBetweenLocked(sinceRev, untilRev), true
+}
+
+// SessionListSnapshotState reads the list, connection identity and delta revision under one machine lock. The list is
+// copied into a new slice, so the caller can bind a projection to exactly this event snapshot.
+func (d *Devices) SessionListSnapshotState(id string) (list []proto.Session, found, listed, complete bool, connectedAt time.Time, generation *byte, deltaRevision uint64) {
+	m := d.machineByID(id)
+	if m == nil {
+		return nil, false, false, false, time.Time{}, nil, 0
+	}
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	list = append([]proto.Session(nil), m.sessions...)
+	listed = m.currentConnectionListedLocked(now)
+	complete = listed && m.initialListDone && m.sessionsComplete
+	return list, true, listed, complete, m.connectedAt, m.sessionGeneration, m.deltaRevision
 }
 
 // SessionsSnapshot returns machine id's sessions together with whether that exact snapshot

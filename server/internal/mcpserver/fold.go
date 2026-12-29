@@ -39,7 +39,7 @@ const (
 )
 
 // foldAliasMode reports whether this process is the legacy alias MCP registration
-// (the node injects compat.FoldAliasEnv=1 only on the alias entry, #23568).
+// (older nodes inject compat.FoldAliasEnv=1 only on the alias entry, #23568).
 // In alias mode tools/list advertises exactly the two meta-tools and every
 // permitted tool is kept in the local fold snapshot, so the old namespace never
 // duplicates the full catalog while search/call by original name still work.
@@ -94,6 +94,9 @@ func foldGroup(name string) string {
 		return "imessage"
 	case strings.HasPrefix(name, "kb_"):
 		return "knowledge"
+	case strings.HasPrefix(name, "repository") || strings.HasPrefix(name, "repositories_") ||
+		strings.HasPrefix(name, "todo_repository") || strings.HasPrefix(name, "todo_repositories"):
+		return "repositories"
 	case strings.HasPrefix(name, "personal_todo_") || strings.HasPrefix(name, "todo_") || name == "concern_report":
 		return "todo"
 	case strings.HasPrefix(name, "task_"):
@@ -103,14 +106,12 @@ func foldGroup(name string) string {
 	case strings.HasPrefix(name, "conversation"):
 		return "conversations"
 	case strings.HasPrefix(name, "schedule_") || strings.HasSuffix(name, "_followup") ||
-		name == "list_followups" || name == "cancel_followup":
+		name == "list_followups" || name == "cancel_followup" || name == "delete_routine":
 		return "schedule"
 	case strings.HasPrefix(name, "a2a_"):
 		return "a2a"
 	case strings.HasPrefix(name, "resource_"):
 		return "resources"
-	case strings.HasPrefix(name, "repository") || strings.HasPrefix(name, "todo_repository"):
-		return "repositories"
 	case strings.HasPrefix(name, "agent"):
 		return "agents"
 	case strings.HasPrefix(name, "dispatch_"):
@@ -148,7 +149,7 @@ func foldGroup(name string) string {
 		name == "propose_external_actions" || name == "ask_user" || name == "ask_user_withdraw" || name == "notify_user" || name == "ask_escalate" ||
 		name == "bot_group_reply" || name == "expand_event":
 		return "assistant"
-	case name == "search_knowledge" || name == "list_agents" || name == "send_to_agent" ||
+	case strings.HasPrefix(name, "voice_") || name == "search_knowledge" || name == "list_agents" || name == "send_to_agent" ||
 		name == "ask_persona" || name == "delegate_task":
 		return "voice"
 	default:
@@ -357,7 +358,6 @@ func withSearchableCore(st *foldState, tools []map[string]any) *foldState {
 type foldRoute struct {
 	matched        bool           // the request name is a fold meta-tool or accepted alias
 	answer         map[string]any // a complete tool result (search output or a refusal)
-	deferredAnswer bool           // the connection renders the search result after fencing the promotion
 	rpcErr         *rpcError      // a JSON-RPC invalid-params error (-32602)
 	inner          string         // validated original tool name to continue the ordinary mcp.call chain
 	args           json.RawMessage
@@ -418,17 +418,11 @@ func foldSearchRoute(ctx context.Context, rawArgs json.RawMessage, alias bool) f
 	}
 	searched := st
 	if len(in.Names) > 0 || strings.TrimSpace(in.Query) != "" {
-		searched = withSearchableCore(st, snap.Tools)
+		searched = withSearchableCore(st, snap.direct())
 	}
-	render := func(promoted []string) map[string]any {
-		result := renderFoldSearchWithPromotion(searched, in.Query, in.Names, in.Limit, compact, promoted)
-		stageSearch(ctx, result, snap.SOTA != nil)
-		return result
-	}
-	if stageFoldPromotion(ctx, snap, searched, in.Query, in.Names, in.Limit, compact, render) {
-		return foldRoute{matched: true, deferredAnswer: true}
-	}
-	return foldRoute{matched: true, answer: render(nil)}
+	result := renderFoldSearch(searched, in.Query, in.Names, in.Limit, compact)
+	stageSearch(ctx, result, snap.SOTA != nil)
+	return foldRoute{matched: true, answer: result}
 }
 
 const foldCallEnvelopeExample = `{"name": "<tool_name>", "arguments": {...}}`
@@ -702,7 +696,7 @@ func foldCallRoute(ctx context.Context, metaName string, rawArgs json.RawMessage
 				inner+" is a discovery or dispatch meta-tool and cannot be invoked through persona_tool_call; call it directly.", true))}
 		}
 		if hasAdvertisedTool(snap.Tools, inner) {
-			return foldRoute{matched: true, inner: inner, args: innerArgs, schema: advertisedSchema(snap.Tools, inner), via: assistantwire.MCPCallViaFold,
+			return foldRoute{matched: true, inner: inner, args: innerArgs, schema: advertisedSchema(snap.direct(), inner), via: assistantwire.MCPCallViaFold,
 				compactSurface: snap.SOTA != nil}
 		}
 		return foldRoute{matched: true, answer: toolResult(proto.TextResult(
@@ -711,7 +705,7 @@ func foldCallRoute(ctx context.Context, metaName string, rawArgs json.RawMessage
 	if inner == "" {
 		searched := st
 		if strings.TrimSpace(env.Query) != "" {
-			searched = withSearchableCore(st, snap.Tools)
+			searched = withSearchableCore(st, snap.direct())
 		}
 		result := renderFoldSearch(searched, env.Query, nil, 0, true)
 		stageSearch(ctx, result, snap.SOTA != nil)
@@ -729,7 +723,7 @@ func foldCallRoute(ctx context.Context, metaName string, rawArgs json.RawMessage
 			inner+" is a core tool advertised directly in tools/list; call "+inner+" directly instead of through persona_tool_call. "+
 				"Search results mark it \"direct\": true; a wrapper retry is refused again.", true))}
 	} else if st.core[inner] {
-		return foldRoute{matched: true, inner: inner, args: innerArgs, schema: advertisedSchema(snap.Tools, inner), via: assistantwire.MCPCallViaFold,
+		return foldRoute{matched: true, inner: inner, args: innerArgs, schema: advertisedSchema(snap.direct(), inner), via: assistantwire.MCPCallViaFold,
 			compactSurface: snap.SOTA != nil}
 	}
 	// ③ The inner name must be in this session's permitted folded set.
@@ -930,18 +924,12 @@ func schemaSampleValue(raw json.RawMessage) any {
 // query discovery so runtime ~10 KB output caps do not spill to disk) or exact Portable schemas (<= 24 KiB, default
 // for exact names lookup or when full=true).
 func renderFoldSearch(st *foldState, query string, names []string, limit int, compact bool) map[string]any {
-	return renderFoldSearchWithPromotion(st, query, names, limit, compact, nil)
-}
-
-func renderFoldSearchWithPromotion(st *foldState, query string, names []string, limit int, compact bool, promoted []string) map[string]any {
-	result, _ := renderFoldSearchReply(st, query, names, limit, compact, promoted)
+	result, _ := renderFoldSearchReply(st, query, names, limit, compact)
 	return result
 }
 
-// renderFoldSearchReply returns the reply and the folded tool names that survive its limit and byte cap. Promotion
-// must use these names, not a separate search over the folded entries: direct core hits share the same limit and
-// budget, and a promoted tool must always be one the reply actually returned.
-func renderFoldSearchReply(st *foldState, query string, names []string, limit int, compact bool, promoted []string) (map[string]any, []string) {
+// renderFoldSearchReply returns the reply and the folded tool names that survive its limit and byte cap.
+func renderFoldSearchReply(st *foldState, query string, names []string, limit int, compact bool) (map[string]any, []string) {
 	q := strings.TrimSpace(query)
 	if len(names) == 0 && q == "" {
 		// Deterministic group -> names index, bounded to GroupIndexMaxBytes by the library (whole groups drop last).
@@ -975,7 +963,7 @@ func renderFoldSearchReply(st *foldState, query string, names []string, limit in
 	if len(names) == 0 {
 		more = max(0, toolfold.MatchCount(st.entries, query)-len(hits))
 	}
-	encoded, kept := encodeFoldSearchReply(tools, more, compact, maxBytes, promoted...)
+	encoded, kept := encodeFoldSearchReply(tools, more, compact, maxBytes)
 	folded := make([]string, 0, kept)
 	for _, e := range hits[:kept] {
 		if st == nil || !st.core[e.Name()] {
@@ -985,28 +973,13 @@ func renderFoldSearchReply(st *foldState, query string, names []string, limit in
 	return toolResult(proto.TextResult(encoded, false)), folded
 }
 
-// foldSearchPromotionCandidates accounts for the promoted field itself before staging. The accepted promotion is a
-// subset of the first candidate list, so its field is no larger than the trial render; any folded hit retained by that
-// render therefore remains in the final reply. A second expansion is never requested for an unreturned tool.
-func foldSearchPromotionCandidates(st *foldState, query string, names []string, limit int, compact bool) []string {
-	_, candidates := renderFoldSearchReply(st, query, names, limit, compact, nil)
-	if len(candidates) == 0 {
-		return nil
-	}
-	_, returned := renderFoldSearchReply(st, query, names, limit, compact, candidates)
-	return returned
-}
-
 // encodeFoldSearchReply marshals the {"tools":[…],"more":n} text (with "compact":true in compact mode) and trims
 // trailing entries if the framing ever exceeds maxBytes. It also reports how many leading entries remain.
-func encodeFoldSearchReply(tools []map[string]any, more int, compact bool, maxBytes int, promoted ...string) (string, int) {
+func encodeFoldSearchReply(tools []map[string]any, more int, compact bool, maxBytes int) (string, int) {
 	build := func(items []map[string]any, remaining int) map[string]any {
 		m := map[string]any{"tools": items, "more": remaining}
 		if compact {
 			m["compact"] = true
-		}
-		if len(promoted) > 0 {
-			m["promoted"] = promoted
 		}
 		return m
 	}

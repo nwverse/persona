@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -175,7 +176,7 @@ func TestGateBodyLiteralFollowsTheShell(t *testing.T) {
 		{`ssh host "ex POST /conversations/X/messages '{\"text\":\"$MSG\"}'"`, false},
 		{`ex POST /conversations/X/messages '{"text":"no dollar"}'`, false}, // nothing to prove: bound as before
 	} {
-		v := classifyLark(c.cmd, gates, t.TempDir(), nil)
+		v := larkgate.ClassifyLark(c.cmd, gates, t.TempDir(), nil)
 		if len(v.Calls) != 1 {
 			t.Errorf("%s: %d calls (deny %q)", c.cmd, len(v.Calls), v.Deny)
 			continue

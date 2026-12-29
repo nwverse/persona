@@ -61,7 +61,7 @@ func collectCodexAppUsage(ctx context.Context, lookup func() (string, error), ho
 	}
 	_ = reads.Wait()
 	for _, account := range accounts {
-		if len(account.Windows) > 0 {
+		if len(account.Windows) > 0 || account.Balance != nil {
 			found["codex:"+account.SourceKey] = account
 		}
 	}

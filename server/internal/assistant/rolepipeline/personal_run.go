@@ -128,6 +128,7 @@ func ClaimTurn(ctx context.Context, h PersonalHost, p *assistantwire.RolePipelin
 		}
 	}
 	p = Clone(p)
+	p.HandoffPending = false
 	p.PersonalTurn = turn
 	saved, err := h.Save(ctx, p, p.Revision, now)
 	if err != nil {
@@ -355,6 +356,13 @@ func FinishTurn(ctx context.Context, h PersonalHost, p *assistantwire.RolePipeli
 	}
 }
 
+func ordinaryPendingTurnReady(turn *assistantwire.RolePersonalTurn, now time.Time) bool {
+	if turn == nil || turn.StartedAt.IsZero() {
+		return true
+	}
+	return !now.Before(turn.StartedAt.Add(recoveryClaimLease))
+}
+
 // PollTurn reads one to-do's live turn and applies its receipt, or saves a change to its waiting flag.
 func PollTurn(ctx context.Context, h PersonalHost, now time.Time) {
 	p, err := h.Load(ctx)
@@ -363,7 +371,8 @@ func PollTurn(ctx context.Context, h PersonalHost, now time.Time) {
 	}
 	if p.PersonalTurn.SendPending && p.PersonalTurn.SessionKey == "" {
 		if p.PersonalTurn.RecoveryKey == "" && !p.HandedOffToSupervisor &&
-			p.Stages[p.Current].PersonalAgent.Background && !factsBlockAuto(taskFactsOf(h, ctx)) {
+			p.Stages[p.Current].PersonalAgent.Background &&
+			ordinaryPendingTurnReady(p.PersonalTurn, now) && !factsBlockAuto(taskFactsOf(h, ctx)) {
 			reclaimOrdinaryPendingTurn(ctx, h, p, now)
 		}
 		return
@@ -389,7 +398,8 @@ func reclaimOrdinaryPendingTurn(ctx context.Context, h PersonalHost, observed *a
 		}
 		if !delivering(live) || !PersonalStage(live) || live.PersonalTurn == nil || live.PersonalTurn.ID == "" ||
 			!live.PersonalTurn.SendPending || live.PersonalTurn.SessionKey != "" || live.PersonalTurn.RecoveryKey != "" ||
-			!live.Stages[live.Current].PersonalAgent.Background || factsBlockAuto(taskFactsOf(h, ctx)) {
+			!live.Stages[live.Current].PersonalAgent.Background || !ordinaryPendingTurnReady(live.PersonalTurn, now) ||
+			factsBlockAuto(taskFactsOf(h, ctx)) {
 			return
 		}
 		next := Clone(live)
@@ -428,6 +438,7 @@ func HotSwapPersonal(p *assistantwire.RolePipeline, idx int, from assistantwire.
 		stage.PersonalAgent.SessionKey = key
 	}
 	p.PersonalTurn = &assistantwire.RolePersonalTurn{}
+	p.HandoffPending = false
 	recordHotSwap(p, assistantwire.RolePipelineHotSwap{StageIndex: idx, FromRole: from, ToRole: in.Role, At: now,
 		Reason: hotSwapReason(in.Reason), RequestKey: key, RequestFingerprint: hotSwapFingerprint(in)})
 	return nil

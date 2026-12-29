@@ -46,6 +46,11 @@ func TestKeptTab(t *testing.T) {
 			t.Errorf("%s: %q is kept past its time", code, pane)
 		}
 	}
+	kept["reason"] = "hooks_review"
+	if pane, _ := KeptTab(proto.CodeAgentStartStalled, kept, now); pane != "" {
+		t.Error("an owner-only review entered general terminal recovery")
+	}
+	delete(kept, "reason")
 	if pane, _ := KeptTab(proto.CodeStartLineRejected, kept, now); pane != "" {
 		t.Errorf("a start that keeps no tab has %q", pane)
 	}
@@ -62,5 +67,30 @@ func TestRemedyReason(t *testing.T) {
 		if _, err := RemedyReason(bad); err == nil {
 			t.Errorf("%d bytes accepted", len(bad))
 		}
+	}
+}
+
+func TestNextStepInFlightAlwaysWaits(t *testing.T) {
+	retry, wait := NextStep(true, false, false, false, false, false, 0, 3)
+	if retry || !wait {
+		t.Fatalf("NextStep(inFlight=true, unkeyed) = (retry=%v, wait=%v), want (false, true)", retry, wait)
+	}
+	if why := PlanRefusal(true, false, false, false, false, false, 0, 3); why != StartingAgain {
+		t.Fatalf("PlanRefusal(inFlight=true, unkeyed) = %q, want %q", why, StartingAgain)
+	}
+	if got := ReuseStartPendingReason(false, false, false, true, StartingAgain, true); got != "another plan is starting an agent on it" {
+		t.Fatalf("ReuseStartPendingReason(reusing=true) = %q, want reusing reason", got)
+	}
+	if got := ReuseStartPendingReason(false, false, false, false, "", true); got != StartingAgain {
+		t.Fatalf("ReuseStartPendingReason(inFlight=true) = %q, want %q", got, StartingAgain)
+	}
+}
+
+func TestWithDefaultLauncher(t *testing.T) {
+	if got := WithDefaultLauncher(nil, "codex"); got["launcher"] != "codex" {
+		t.Fatalf("WithDefaultLauncher(nil) = %v, want launcher=codex", got)
+	}
+	if got := WithDefaultLauncher(map[string]string{"launcher": "claude"}, "codex"); got["launcher"] != "claude" {
+		t.Fatalf("WithDefaultLauncher(existing) = %v, want launcher=claude", got)
 	}
 }

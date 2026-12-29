@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 
 	"github.com/nwverse/persona-extensions/extensions/spaces/internal/templates"
+	"github.com/nwverse/persona-extensions/extensions/spaces/internal/travel"
 	"github.com/nwverse/persona-extensions/pluginkit/spaces/kernel"
 )
 
@@ -59,6 +60,8 @@ type state struct {
 	D string `json:"d,omitempty"` // schema editor for this type ("+" = a new type)
 	F string `json:"f,omitempty"` // the one open fold
 	C string `json:"c,omitempty"` // a new space: its template's key ("?" = the template list)
+
+	J *journeyState `json:"journey,omitempty"` // opt-in itinerary of E
 }
 
 // ctx is one request: its state, the time, the time zone and, once a base is read, the space and entity shown.
@@ -95,6 +98,10 @@ var actions = map[string]func(c *ctx, arg string) (*wire.ActionResult, error){
 	"save":   actSave,
 	"drop":   actDrop,
 	"back":   actBack,
+	// Itinerary changes. Reads and navigation use View.
+	"trip_pack":  actPack,
+	"trip_apply": actMove,
+	"trip_undo":  actMove,
 	// The entity page.
 	"status": actStatus,
 	"update": actUpdate,
@@ -115,6 +122,14 @@ var actions = map[string]func(c *ctx, arg string) (*wire.ActionResult, error){
 	"cardsave":  actCardSave,
 	"viewsave":  actViewSave,
 	"viewdrop":  actViewDrop,
+}
+
+// readActions only move through pages and change the page state they send
+// back. They read one snapshot instead of taking the write lock and
+// serializing the whole base.
+var readActions = map[string]bool{
+	"tab": true, "view": true, "search": true, "more": true, "fold": true,
+	"space": true, "new": true, "cancel": true, "back": true,
 }
 
 // Page draws the nav page for the request.
@@ -143,6 +158,9 @@ func (a *App) Card(_ context.Context, r *ext.UIRequest) (*wire.View, error) {
 func (a *App) Act(_ context.Context, r *ext.UIRequest) (*wire.ActionResult, error) {
 	c := newCtx(a, r)
 	key, arg, _ := strings.Cut(r.Action, ":")
+	if key == "itinerary" {
+		return a.navigateTrip(c, arg)
+	}
 	fn, ok := actions[key]
 	if !ok {
 		v, err := a.render(c)
@@ -157,27 +175,37 @@ func (a *App) Act(_ context.Context, r *ext.UIRequest) (*wire.ActionResult, erro
 		changed bool
 	)
 	st0 := c.st
-	err := a.st.Update(func(b *kernel.Base, _ time.Time) error {
-		c.b = b
-		c.resolve()
-		before, err := json.Marshal(b)
-		if err != nil {
-			return err
-		}
-		res, refused = fn(c, arg)
-		if refused != nil {
-			return errKeep
-		}
-		after, err := json.Marshal(b)
-		if err != nil {
-			return err
-		}
-		if bytes.Equal(before, after) {
-			return errKeep
-		}
-		changed = true
-		return nil
-	})
+	var err error
+	if readActions[key] {
+		err = a.st.View(func(b *kernel.Base) error {
+			c.b = b
+			c.resolve()
+			res, refused = fn(c, arg)
+			return nil
+		})
+	} else {
+		err = a.st.Update(func(b *kernel.Base, _ time.Time) error {
+			c.b = b
+			c.resolve()
+			before, err := json.Marshal(b)
+			if err != nil {
+				return err
+			}
+			res, refused = fn(c, arg)
+			if refused != nil {
+				return errKeep
+			}
+			after, err := json.Marshal(b)
+			if err != nil {
+				return err
+			}
+			if bytes.Equal(before, after) {
+				return errKeep
+			}
+			changed = true
+			return nil
+		})
+	}
 	switch {
 	case refused != nil:
 		c.st = st0
@@ -205,6 +233,9 @@ func (a *App) Act(_ context.Context, r *ext.UIRequest) (*wire.ActionResult, erro
 const maxStateToken = 64
 
 func (st *state) clean() {
+	if st.J != nil {
+		st.J.clean()
+	}
 	st.S = cut(strings.TrimSpace(st.S), maxStateToken)
 	st.T = cut(strings.TrimSpace(st.T), maxStateToken)
 	st.E = cut(strings.TrimSpace(st.E), maxStateToken)
@@ -273,6 +304,9 @@ func location(name string) *time.Location {
 // space's overview or the type's tab. A stale id falls through to the next screen.
 func (c *ctx) route() (*wire.View, error) {
 	c.resolve()
+	if c.st.J != nil {
+		return c.itinerary(), nil
+	}
 	if c.e != nil {
 		return c.entityPage()
 	}
@@ -318,7 +352,7 @@ func (c *ctx) open(sp *kernel.Space) {
 		return
 	}
 	c.st.S = sp.ID
-	c.w = kernel.Open(sp)
+	c.w = kernel.Open(travel.PublicSpace(sp))
 }
 
 // pickSpace is the space the state names, else the first space; nil when there is none.

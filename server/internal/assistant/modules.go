@@ -9,11 +9,13 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
+	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/modruntime"
 	"github.com/nwverse/persona/server/internal/assistant/reviews"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
-	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
+	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -24,7 +26,6 @@ import (
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/toolfold"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The built-in feature modules (docs/architecture/core-and-modules.md): the assistant reaches them only through its
@@ -35,23 +36,25 @@ const modulesKey = db.ModulesSettingKey
 // ModuleSwitch is the value of the modules settings row.
 type ModuleSwitch = settings.ModuleSwitch
 
-// ReadModuleSwitch reads the modules settings row: the ids of the modules switched off, built-in ones, client-only
-// ones (modapi.ClientModules) and those installed extensions may supply (modapi.ExtensionModules). The manager reads it
-// when it starts (main.go) and hands it to New, which reads
-// no database. The running manager can also apply hot choices when the row changes.
-func ReadModuleSwitch(ctx context.Context, st Store, logf func(format string, args ...any)) []string {
-	return readModuleSwitchFor(ctx, st, kernel.Builtin(), logf)
+// ReadStartupModules reads the modules settings row: the ids of the modules switched off, client-only and extensions'
+// ones too. The manager reads it when it starts (main.go), with its knowledge base's directory, and hands it to New.
+func ReadStartupModules(ctx context.Context, st Store, kbDir string, logf func(string, ...any)) []string {
+	return readModuleSwitchFor(ctx, st, kernel.Builtin(), kbDir, logf)
 }
 
-// readModuleSwitchFor is ReadModuleSwitch evaluated against an explicit module list (including any module whose
-// manifest declares "default": "off").
-func readModuleSwitchFor(ctx context.Context, st Store, mods []modapi.Module, logf func(format string, args ...any)) []string {
+// ReadModuleSwitch is ReadStartupModules without a knowledge base.
+func ReadModuleSwitch(ctx context.Context, st Store, logf func(string, ...any)) []string {
+	return ReadStartupModules(ctx, st, "", logf)
+}
+
+// readModuleSwitchFor is ReadStartupModules for an explicit module list, "default": "off" manifests included.
+func readModuleSwitchFor(ctx context.Context, st Store, mods []modapi.Module, kbDir string, logf func(format string, args ...any)) []string {
 	return settings.StartupSwitch(ctx, st, func(ctx context.Context) (bool, error) {
 		var profile Settings
 		_, err := st.Setting(ctx, settingsKey, &profile)
 		on, _ := profile.hasTaskWorkspaceSettings()
 		return on, err
-	}, logf).Off(mods)
+	}, modruntime.SavedData(st, kbDir), logf).Off(mods)
 }
 
 func (host settingsHost) ModuleSnapshot(ctx context.Context) settings.ModuleSnapshot {
@@ -97,18 +100,15 @@ func (s *Service) moduleKernel(ctx context.Context) *kernel.Kernel {
 	return s.moduleRuntime.For(ctx).Kernel()
 }
 
-// reservedCoreToolNames are names a module may not take, whether a conditional core tool is enabled now or later.
+// reservedCoreToolNames are names a module may not take, whether a conditional core tool is enabled now or later;
+// the original history tools are reserved before installation discovery.
 func reservedCoreToolNames() map[string]bool {
 	out := map[string]bool{}
-	for _, name := range slices.Concat(agentKnowledgeToolNames, toolfold.TaskKernelToolNames) {
+	for _, name := range slices.Concat(agentKnowledgeToolNames, toolfold.TaskKernelToolNames, knowledgeuihost.Tools(moduleswitch.Set{})) {
 		out[name] = true
 	}
-	for _, name := range slices.Concat(append(slices.Clone(toolNames), ownerActionPrepareTool, "todo_split", "todo_merge", "todo_external_run", "todo_evidence_add", "health_intake", "health_strength", "urgent_call", knowledge.FolderSearchTool, knowledge.FolderReadTool, spaceStateTool, externalSourcesReadTool, externalSourcesWriteTool, "kb_graph", "kb_relations", "direction_get",
+	for _, name := range slices.Concat(append(assembly.ToolNames(toolNames), ownerActionPrepareTool, "todo_split", "todo_merge", "todo_external_run", "todo_evidence_add", "health_intake", "health_strength", "urgent_call", knowledge.FolderSearchTool, knowledge.FolderReadTool, spaceStateTool, externalSourcesReadTool, externalSourcesWriteTool, "kb_graph", "memory_remember", "kb_relations", "direction_get",
 		"resource_acquire", "resource_get", "resource_renew", "resource_release", "resource_cancel", assistantwire.ResourceLaneTool, assistantwire.ResourceLaneControlTool, expandEventTool, channelroute.ReplyTool, "outbound_doc_prepare"), healthhost.DeviceToolNames()) {
-		out[name] = true
-	}
-	// Reserve the original history tools before installation discovery.
-	for _, name := range knowledgeuihost.Tools(moduleswitch.Set{}) {
 		out[name] = true
 	}
 	return out
@@ -139,37 +139,13 @@ func (s *Service) moduleFeatures() []string {
 	return healthhost.ProjectModuleFeatures(features, s.healthProjection(s.runCtx(), true))
 }
 
-// moduleTools are the loaded modules' MCP definitions. Off modules and unavailable tools contribute none.
 func (s *Service) moduleTools(ctx context.Context) []proto.Tool {
-	var out []proto.Tool
-	for _, tool := range s.moduleKernel(ctx).MCPTools() {
-		if !healthhost.LegacyToolAvailable(tool.Name, s.legacyHealthOn()) || tool.Available != nil && !tool.Available(ctx) {
-			continue
-		}
-		out = append(out, proto.Tool{Name: tool.Name, Description: tool.Description, InputSchema: json.RawMessage(tool.InputSchema)})
-	}
+	out := toolscope.ModuleTools(ctx, s.moduleKernel(ctx), false)
 	return append(out, s.origins.publishing.Tools(ctx)...)
 }
 
-// runModuleTool dispatches a loaded module's tool; ok is false for an off, unavailable, or unknown tool. The caller's bare machine
-// and session strings become the contract's ID types here, once, and the module's result becomes the text every
-// tool returns.
-func (s *Service) runModuleTool(ctx context.Context, machine, self, name string, args json.RawMessage) (out string, err error, ok bool) {
-	if webpublishadapt.IsTool(name) {
-		if _, ok := s.origins.publishing.Tool(ctx, name); !ok {
-			return "", nil, false
-		}
-		tooltelemetry.RecognizeTool(ctx, name)
-		out, err := s.origins.publishing.Call(ctx, machine, self, name, args)
-		return out, err, true
-	}
-	tool, ok := s.moduleKernel(ctx).MCPTool(name)
-	if !healthhost.LegacyToolAvailable(name, s.legacyHealthOn()) || !ok || (tool.Available != nil && !tool.Available(ctx)) {
-		return "", nil, false
-	}
-	tooltelemetry.RecognizeTool(ctx, name)
-	res, err := tool.Run(ctx, modapi.ToolCall{Machine: wireids.MachineID(machine), Session: wireids.SessionID(self), Args: modapi.ToolArgs(args)})
-	return res.Text, err, true
+func (s *Service) runModuleTool(ctx context.Context, machine, self, name string, args json.RawMessage) (string, error, bool) {
+	return toolscope.RunModuleTool(ctx, s.moduleKernel(ctx), s.origins.publishing, false, machine, self, name, args, s.reactions().Tool)
 }
 
 type moduleValue = settings.ModuleValue
@@ -217,6 +193,8 @@ func (host settingsHost) UpdateModuleValue(ctx context.Context, key string, assi
 	}
 	return err
 }
+
+func (host settingsHost) SettingsChanged(ctx context.Context) { host.s.settingsChanged(ctx) }
 
 func unavailableModuleSetting(key string) error { return settings.UnavailableModuleSetting(key) }
 

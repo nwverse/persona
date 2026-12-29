@@ -74,3 +74,70 @@ func TestApplyActivityAndTurnEvidence(t *testing.T) {
 		t.Fatalf("Done session missed TurnError fields: (%q, %q, afterWork=%v)", done.TurnError, done.TurnErrorKind, done.TurnErrorAfterWork)
 	}
 }
+
+func TestSummarizeTurnAndEvidenceErrorsAndCancellation(t *testing.T) {
+	t.Run("cancelled_error_clears_activity_and_drops_working_verification", func(t *testing.T) {
+		raw := `{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2025-01-01T00:00:00Z","content":"Run checks"}` + "\n" +
+			`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2025-01-01T00:00:01Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"sleep 60"}}]}` + "\n" +
+			`{"step_index":2,"type":"ERROR_MESSAGE","source":"MODEL","status":"CANCELLED","created_at":"2025-01-01T00:00:02Z","error":"Cancelled"}` + "\n"
+		steps, _ := agytranscript.ParseSteps([]byte(raw), "conv-1")
+		turn := agytranscript.SummarizeTurn(steps)
+		var s proto.Session
+		s.Status = proto.StatusWorking
+		report := agytranscript.TurnReport{
+			Conversation:    "conv-1",
+			Event:           "PreInvocation",
+			PromptDigest:    turn.InputDigest(),
+			InvocationSteps: 1,
+			At:              time.Date(2025, 1, 1, 0, 0, 3, 0, time.UTC),
+		}
+		agytranscript.ApplyTurnEvidence(&s, "conv-1", turn, false, report)
+		if s.NativeTurnVerified || s.Activity != "" || s.TurnError != "" {
+			t.Fatalf("cancelled turn retained verification/activity/error: %+v", s)
+		}
+	})
+
+	t.Run("stop_verification_requires_settled_and_newer_final_reply", func(t *testing.T) {
+		raw := `{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2025-01-01T00:00:00Z","content":"Hi"}` + "\n" +
+			`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2025-01-01T00:00:01Z","content":"Done."}` + "\n"
+		steps, _ := agytranscript.ParseSteps([]byte(raw), "conv-1")
+		turn := agytranscript.SummarizeTurn(steps)
+		base := agytranscript.TurnReport{
+			Conversation:    "conv-1",
+			Event:           "Stop",
+			PromptDigest:    turn.InputDigest(),
+			InvocationSteps: 1,
+			At:              time.Date(2025, 1, 1, 0, 0, 2, 0, time.UTC),
+		}
+		unsettled := proto.Session{Status: proto.StatusDone}
+		agytranscript.ApplyTurnEvidence(&unsettled, "conv-1", turn, false, base)
+		if unsettled.NativeTurnVerified {
+			t.Fatal("unsettled Stop was verified")
+		}
+		base.Settled = true
+		settled := proto.Session{Status: proto.StatusDone}
+		agytranscript.ApplyTurnEvidence(&settled, "conv-1", turn, false, base)
+		if !settled.NativeTurnVerified || settled.LastText != "Done." {
+			t.Fatalf("settled Stop not verified: %+v", settled)
+		}
+	})
+
+	t.Run("quota_and_media_budget_turn_error_classification", func(t *testing.T) {
+		quotaRaw := `{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2025-01-01T00:00:00Z","content":"Run tests"}` + "\n" +
+			`{"step_index":1,"type":"ERROR_MESSAGE","source":"MODEL","status":"DONE","created_at":"2025-01-01T00:00:01Z","error":"⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 2h30m."}` + "\n"
+		qSteps, _ := agytranscript.ParseSteps([]byte(quotaRaw), "conv-1")
+		qTurn := agytranscript.SummarizeTurn(qSteps)
+		if qTurn.TurnErrorKind() != proto.TurnErrorUsageLimit || qTurn.TurnErrorAfterWork() {
+			t.Fatalf("quota turn = (%q, afterWork=%v)", qTurn.TurnErrorKind(), qTurn.TurnErrorAfterWork())
+		}
+
+		mediaRaw := `{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2025-01-01T00:00:00Z","content":"Inspect clips"}` + "\n" +
+			`{"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"2025-01-01T00:00:01Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"ffprobe clip.mov"}}]}` + "\n" +
+			`{"step_index":2,"type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE","created_at":"2025-01-01T00:00:02Z","error":"resolving message[261] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824"}` + "\n"
+		mSteps, _ := agytranscript.ParseSteps([]byte(mediaRaw), "conv-1")
+		mTurn := agytranscript.SummarizeTurn(mSteps)
+		if mTurn.TurnErrorKind() != proto.TurnErrorUser || mTurn.TurnErrorCode() != proto.TurnErrorMediaBudgetExceeded || !mTurn.TurnErrorAfterWork() {
+			t.Fatalf("media turn = (%q, %q, afterWork=%v)", mTurn.TurnErrorKind(), mTurn.TurnErrorCode(), mTurn.TurnErrorAfterWork())
+		}
+	})
+}

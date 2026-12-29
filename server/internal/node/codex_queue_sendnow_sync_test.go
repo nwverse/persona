@@ -35,11 +35,7 @@ func TestCodexSendNowUnderAppServerRouteWithoutPaneAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := n.codices.remotes["one"]
-	c.mu.Lock()
-	th := c.threads[remoteRaw]
-	th.status, th.turn = proto.StatusWorking, "review-turn"
-	c.threads[remoteRaw] = th
-	c.mu.Unlock()
+	changeThread(c, func(t *remoteThread) { t.status, t.turn = proto.StatusWorking, "review-turn" })
 
 	deleted := false
 	f.mu.Lock()
@@ -61,7 +57,7 @@ func TestCodexSendNowUnderAppServerRouteWithoutPaneAgent(t *testing.T) {
 	}
 	f.mu.Unlock()
 
-	// Pure app-server session (no entry in n.agents) must still dispatch send_now directly to sendCodexQueuedNow.
+	// Pure app-server session (no entry in the live rows) must still dispatch send_now directly to sendCodexQueuedNow.
 	ctx := withSessionRoute(t.Context(), proto.SessionRouteRef{
 		Kind: proto.SessionRouteAppServer, ID: "one",
 	})
@@ -91,11 +87,7 @@ func TestCodexSendNowSerializesConcurrentCallsWithInputTurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := n.codices.remotes["one"]
-	c.mu.Lock()
-	th := c.threads[remoteRaw]
-	th.status, th.turn = proto.StatusWorking, "review-turn"
-	c.threads[remoteRaw] = th
-	c.mu.Unlock()
+	changeThread(c, func(t *remoteThread) { t.status, t.turn = proto.StatusWorking, "review-turn" })
 
 	var qMu sync.Mutex
 	deleted := false
@@ -173,11 +165,7 @@ func TestCodexSendNowConsecutiveSendsIgnoreStaleLastCodexRow(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := n.codices.remotes["one"]
-	c.mu.Lock()
-	th := c.threads[remoteRaw]
-	th.status, th.turn = proto.StatusWorking, "review-turn"
-	c.threads[remoteRaw] = th
-	c.mu.Unlock()
+	changeThread(c, func(t *remoteThread) { t.status, t.turn = proto.StatusWorking, "review-turn" })
 
 	// Stale sessions.list snapshot still holds both items across consecutive Send-now calls.
 	n.codices.mu.Lock()
@@ -263,11 +251,7 @@ func TestCodexQueueEditUpdatesProjectionCacheSynchronouslyAndUnblocksSendNow(t *
 		t.Fatal(err)
 	}
 	c := n.codices.remotes["one"]
-	c.mu.Lock()
-	th := c.threads[remoteRaw]
-	th.status, th.turn = proto.StatusWorking, "review-turn"
-	c.threads[remoteRaw] = th
-	c.mu.Unlock()
+	changeThread(c, func(t *remoteThread) { t.status, t.turn = proto.StatusWorking, "review-turn" })
 
 	n.rememberCodexQueueTexts(remoteRaw, []string{"drop me", "send me next"})
 	n.codices.mu.Lock()

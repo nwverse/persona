@@ -26,9 +26,9 @@ func postHub(t *testing.T) *inboxHub {
 }
 
 func postItems(h *inboxHub) (out []*InboxItem) {
-	h.Service.inbox.mu.Lock()
-	defer h.Service.inbox.mu.Unlock()
-	for _, it := range h.Service.inbox.items {
+	h.Service.inbox.Hold()
+	defer h.Service.inbox.Release()
+	for _, it := range h.Service.inbox.look().Items() {
 		if it.Source == inboxPostSource {
 			out = append(out, it)
 		}
@@ -49,7 +49,7 @@ func TestInboxPostMakesAGenericRow(t *testing.T) {
 	}
 	it := items[0]
 	if it.Connector == nil || it.Connector.Thread != "m1/s1" || it.Account != inboxPostSource || it.Tier != TierAction || it.Title != "Price drop" ||
-		it.Reason != "you asked to hear about drops" || !it.open() || it.Count != 1 || it.Summary == "" {
+		it.Reason != "you asked to hear about drops" || !it.Open() || it.Count != 1 || it.Summary == "" {
 		t.Fatalf("row %+v connector %+v", it, it.Connector)
 	}
 	if it.Sender != "" || it.Summary != "20% off until Sunday" || it.Context != "Price drop\n20% off until Sunday" {
@@ -95,7 +95,7 @@ func TestInboxPostKeepsMarkdownInBody(t *testing.T) {
 	if len(said) != 1 || said[0] != plain {
 		t.Fatalf("the chain's received message says the words: %q", said)
 	}
-	raw, err := json.Marshal(it.listed())
+	raw, err := json.Marshal(it.Listed())
 	if err != nil || !strings.Contains(string(raw), `"body":"**Morning briefing`) {
 		t.Fatalf("the list carries body, so the detail draws it at once: %s %v", raw, err)
 	}
@@ -125,20 +125,20 @@ func TestInboxPostRepeatUpdatesOneRow(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Handled meanwhile: the repeat opens it again with the newest content.
-	h.Service.inbox.mu.Lock()
-	for _, it := range h.Service.inbox.items {
+	h.Service.inbox.Hold()
+	for _, it := range h.Service.inbox.look().Items() {
 		if it.Source == inboxPostSource {
-			it.done(now, "user")
+			it.Done(now, "user")
 		}
 	}
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	a.Summary = "second"
 	got, err := h.Service.postToInbox(ctx, "m1", "s1", a, now.Add(10*time.Minute))
 	if err != nil || !got.updated {
 		t.Fatalf("repeat: %+v %v", got, err)
 	}
 	items := postItems(h)
-	if len(items) != 1 || !items[0].open() || !strings.Contains(items[0].Context, "second") || items[0].Read {
+	if len(items) != 1 || !items[0].Open() || !strings.Contains(items[0].Context, "second") || items[0].Read {
 		t.Fatalf("one row, open, newest content: %d %+v", len(items), items)
 	}
 	// Past the window: a row of its own; another conversation: another row.
@@ -184,10 +184,10 @@ func TestInboxPostEveryAfterARun(t *testing.T) {
 	sc.Mu.Unlock()
 	h.f.known["run-1"], h.f.known["run-2"] = true, true
 	rows := func() []*InboxItem {
-		h.s.inbox.mu.Lock()
-		defer h.s.inbox.mu.Unlock()
+		h.s.inbox.Hold()
+		defer h.s.inbox.Release()
 		var out []*InboxItem
-		for _, it := range h.s.inbox.items {
+		for _, it := range h.s.inbox.look().Items() {
 			if it.Source == inboxPostSource {
 				out = append(out, it)
 			}
@@ -235,14 +235,14 @@ func TestInboxPostEveryKeepsTheWholeReply(t *testing.T) {
 	h.f.setSessions("server", h.parent, proto.Session{SessionID: "run-1", MachineID: "server", Assistant: true, Status: proto.StatusIdle,
 		LastText: clip(oneLine(reply), 200)})
 	h.s.assistantTurnSettled(ctx, "server", "run-1")
-	h.s.inbox.mu.Lock()
+	h.s.inbox.Hold()
 	var got []InboxItem
-	for _, it := range h.s.inbox.items {
+	for _, it := range h.s.inbox.look().Items() {
 		if it.Source == inboxPostSource {
 			got = append(got, *it)
 		}
 	}
-	h.s.inbox.mu.Unlock()
+	h.s.inbox.Release()
 	if len(got) != 1 || got[0].Body != reply || strings.Contains(got[0].Summary, "**") || !strings.HasPrefix(got[0].Summary, "早报 · 周一 结论：上午一节辅导课。 今天的课 辅导课") {
 		t.Fatalf("rows: %+v", got)
 	}

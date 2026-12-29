@@ -24,8 +24,13 @@ MAX_AGENT_TRUSTED_PREFIXES_PER_RULE = 20
 MIN_TRUSTED_PREFIX_LEN = 2
 MAX_TRUSTED_PREFIX_LEN = 100
 
+AGENT_TRUSTED_WILDCARD_SENDER = "*"
 AGENT_TRUSTED_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
-TRUSTED_RULE_FIELDS = frozenset(("sender_id", "scope", "chat_id", "prefixes", "allow_mention", "require_mention"))
+AGENT_TRUSTED_SENDER_ID_RE = re.compile(r"^(\*|[A-Za-z0-9_.:-]+)$")
+TRUSTED_RULE_FIELDS = frozenset((
+    "sender_id", "scope", "chat_id", "prefixes", "allow_mention", "require_mention", "allow_bot",
+))
+BOT_SENDER_TYPES = frozenset(("bot", "agent"))
 STOP_COMMANDS = ("/stop", "/停止", "/停")
 RESERVED_TRUSTED_PREFIXES = frozenset(("/stop", "/停止", "/停", "/help", "/new", "/main", "/status"))
 DIRECT_CHAT_KINDS = frozenset(("dm", "direct", "p2p"))
@@ -43,6 +48,7 @@ class TrustedRule:
     prefixes: tuple = (DEFAULT_TRUSTED_PREFIX,)
     allow_mention: bool = False
     require_mention: bool = False
+    allow_bot: bool = False
 
     def matches_chat(self, chat_id, chat_kind):
         if not chat_id:
@@ -182,8 +188,16 @@ def normalize_agent_trusted_rules(values, suffix=""):
             raise ValueError(f"agent_trusted_rules[{index}] contains unknown field {unknown[0]!r}")
 
         sender_raw = raw.get("sender_id")
-        if not isinstance(sender_raw, str) or not sender_raw or len(sender_raw) > MAX_AGENT_TRUSTED_ID_LEN or not AGENT_TRUSTED_ID_RE.fullmatch(sender_raw):
-            raise ValueError(f"agent_trusted_rules[{index}].sender_id must be an exact ID without spaces or wildcards")
+        if (
+            not isinstance(sender_raw, str)
+            or not sender_raw
+            or len(sender_raw) > MAX_AGENT_TRUSTED_ID_LEN
+            or not AGENT_TRUSTED_SENDER_ID_RE.fullmatch(sender_raw)
+        ):
+            raise ValueError(
+                f'agent_trusted_rules[{index}].sender_id must be an exact ID or "*" without spaces or other wildcards'
+            )
+        is_wildcard_sender = sender_raw == AGENT_TRUSTED_WILDCARD_SENDER
 
         scope_raw = raw.get("scope")
         if not isinstance(scope_raw, str) or scope_raw not in AGENT_TRUSTED_SCOPES:
@@ -234,7 +248,26 @@ def normalize_agent_trusted_rules(values, suffix=""):
         if allow_mention and require_mention:
             raise ValueError(f"agent_trusted_rules[{index}] cannot enable both allow_mention and require_mention")
 
-        sig = (sender_raw, scope_raw, chat_id, tuple(sorted(norm_prefixes)), allow_mention, require_mention)
+        allow_bot_raw = raw.get("allow_bot")
+        if allow_bot_raw is None:
+            allow_bot = False
+        elif isinstance(allow_bot_raw, bool):
+            allow_bot = allow_bot_raw
+        else:
+            raise ValueError(f"agent_trusted_rules[{index}].allow_bot must be a boolean")
+
+        if is_wildcard_sender:
+            if allow_mention:
+                raise ValueError(f'agent_trusted_rules[{index}] cannot enable allow_mention when sender_id is "*"')
+            if not require_mention:
+                raise ValueError(f'agent_trusted_rules[{index}] must enable require_mention when sender_id is "*"')
+            if allow_bot:
+                raise ValueError(f'agent_trusted_rules[{index}] cannot enable allow_bot when sender_id is "*"')
+
+        sig = (
+            sender_raw, scope_raw, chat_id, tuple(sorted(norm_prefixes)),
+            allow_mention, require_mention, allow_bot,
+        )
         if sig in seen_rules:
             raise ValueError(f"agent_trusted_rules[{index}] duplicates an earlier rule")
         seen_rules.add(sig)
@@ -246,11 +279,12 @@ def normalize_agent_trusted_rules(values, suffix=""):
             prefixes=tuple(prefixes),
             allow_mention=allow_mention,
             require_mention=require_mention,
+            allow_bot=allow_bot,
         ))
     return tuple(out)
 
 
-def _normalize_kind_token(raw):
+def _normalize_kind_token(raw, *, allow_bot_chat=False):
     token = str(raw or "").strip().lower()
     if not token:
         return "", False
@@ -258,27 +292,32 @@ def _normalize_kind_token(raw):
         return "dm", False
     if token in GROUP_CHAT_KINDS:
         return "group", False
+    if allow_bot_chat and token == "bot":
+        return "dm", False
     if token in NON_HUMAN_CHAT_KINDS:
         return "", True
     return "", False
 
 
-def classify_trusted_chat_kind(msg_kind="", *, msg_unknown=False, store_kind="", store_bot=False, info_kind=""):
+def classify_trusted_chat_kind(
+    msg_kind="", *, msg_unknown=False, store_kind="", store_bot=False, info_kind="", allow_bot_chat=False,
+):
     """Fail-closed conversation type classification for trusted-sender scope evaluation.
 
     Returns (kind, blocked):
     - kind is "dm", "group", or "" (unknown/conflicting).
-    - blocked is True when the conversation is positively identified as a bot, official, or system chat.
+    - blocked is True when the conversation is positively identified as a bot, official, or system chat
+      (unless allow_bot_chat=True permits a 1:1 bot chat, in which case official/system chats remain blocked).
     """
-    if store_bot:
+    if store_bot and not allow_bot_chat:
         return "", True
 
-    s_kind, s_blocked = _normalize_kind_token(store_kind)
-    i_kind, i_blocked = _normalize_kind_token(info_kind)
+    s_kind, s_blocked = _normalize_kind_token(store_kind, allow_bot_chat=allow_bot_chat)
+    i_kind, i_blocked = _normalize_kind_token(info_kind, allow_bot_chat=allow_bot_chat)
     if msg_unknown:
         m_kind, m_blocked = "", False
     else:
-        m_kind, m_blocked = _normalize_kind_token(msg_kind)
+        m_kind, m_blocked = _normalize_kind_token(msg_kind, allow_bot_chat=allow_bot_chat)
 
     if s_blocked or i_blocked or m_blocked:
         return "", True

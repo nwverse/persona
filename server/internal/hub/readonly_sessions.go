@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"slices"
 
 	"github.com/coder/websocket"
 
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -111,7 +111,7 @@ func (h *Hub) readOnlySessionDeps() httpauth.ReadOnlyDeps {
 		Logf:              h.logf,
 		Revoked:           h.revoked,
 		DisconnectClients: h.disconnectReadOnlyClients,
-		SendRevocations:   func() { h.sendRevocations(newlyReachable(nil, h.meshView())) },
+		SendRevocations:   func() { h.peerComponent().SendRevocations(federation.NewlyReachable(nil, h.topologyView())) },
 	}
 }
 
@@ -181,20 +181,7 @@ func (h *Hub) authorizeReadOnly(w http.ResponseWriter, r *http.Request, p princi
 	if r.Method == http.MethodPost && r.URL.Path == "/api/v1/auth/url-sign" && !signedURLOf(r.Context()) {
 		return true
 	}
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		httpauth.WriteReadOnlyError(w, http.StatusForbidden, "readonly_forbidden", "this read-only session allows GET and HEAD only", "")
-		return false
-	}
-	allowed, missing := httpauth.ReadOnlyAccess(h.apiMux, r, p.Scopes)
-	if allowed {
-		return true
-	}
-	if missing != "" {
-		httpauth.WriteReadOnlyError(w, http.StatusForbidden, "readonly_scope_required", "this read-only session lacks the required scope", missing)
-	} else {
-		httpauth.WriteReadOnlyError(w, http.StatusForbidden, "readonly_forbidden", "this read-only session cannot access this route", "")
-	}
-	return false
+	return httpauth.AuthorizeReadOnly(w, r, h.apiMux, p.Scopes)
 }
 
 // hiddenFromReadOnly returns true when an interaction card must not be disclosed to a read-only session
@@ -209,39 +196,6 @@ func (h *Hub) hiddenFromReadOnly(ix proto.Interaction) bool {
 	return h.hiddenFromExtensions(ix)
 }
 
-// readOnlyAllowedSocketEvents is the default-deny allowlist of core WebSocket event types
-// forwarded unchanged to roleReadOnly clients. Event types that require scope, space-session,
-// or private-card filtering are handled explicitly in readOnlySocketFrame; every unlisted
-// event type (including custom third-party extension events and non-core manager broadcasts)
-// is dropped by default.
-var readOnlyAllowedSocketEvents = map[string]bool{
-	// Transport / protocol
-	"hello":            true,
-	"client_hello_ack": true,
-	"pong":             true,
-	"error":            true,
-	"hub_restarting":   true,
-
-	// Shell bootstrap (Group A)
-	"machines":   true,
-	"managers":   true,
-	"endpoints":  true,
-	"navigation": true,
-	"fleet":      true,
-	"desktops":   true,
-
-	// Core views (Group B)
-	"directions":           true,
-	"todos":                true,
-	"inbox":                true,
-	"agents":               true,
-	"agents.prefs":         true,
-	"agents.triage":        true,
-	"mutes":                true,
-	"pins":                 true,
-	"interaction_resolved": true,
-}
-
 // readOnlySocketFrame filters outbound WS frames for roleReadOnly clients using a strict
 // default-deny allowlist before writing to the socket. Returning nil drops the frame completely.
 func (c *client) readOnlySocketFrame(data []byte) []byte {
@@ -253,8 +207,11 @@ func (c *client) readOnlySocketFrame(data []byte) []byte {
 	if json.Unmarshal(frame["type"], &typ) != nil || typ == "" {
 		return nil
 	}
-	if readOnlyAllowedSocketEvents[typ] {
-		return data
+	if allowed, scoped := httpauth.ReadOnlySocketEventAccess(typ, c.scopes); allowed || scoped {
+		if allowed {
+			return data
+		}
+		return nil
 	}
 	switch typ {
 	case "sessions_list":
@@ -270,11 +227,6 @@ func (c *client) readOnlySocketFrame(data []byte) []byte {
 			return nil
 		}
 		return out
-	case "health_intake", "health_items", "health_strength":
-		if !slices.Contains(c.scopes, readOnlyScopeHealth) {
-			return nil
-		}
-		return data
 	case "interaction":
 		var ix proto.Interaction
 		if json.Unmarshal(frame["interaction"], &ix) != nil {
@@ -357,7 +309,7 @@ func (c *client) readOnlySocketFrame(data []byte) []byte {
 			}
 		}
 		return data
-	case "items", "delta", "live", "screen", "hook_event":
+	case "assistant_message_reactions", "items", "delta", "live", "screen", "hook_event":
 		if c.hub != nil {
 			var mid, sid string
 			_ = json.Unmarshal(frame["machine_id"], &mid)

@@ -183,3 +183,138 @@ describe("the personal list by account", () => {
     expect(heading(grokSec).querySelector<HTMLElement>("[data-agent-mark]")?.dataset.agentMark).toBe("letter");
   });
 });
+
+describe("the personal list by account reports visible rows when filtered (#42034)", () => {
+  type BotRow = Row & { state: "unread" | "idle"; title: string };
+  const BOT_ROWS: BotRow[] = [
+    { id: "bot_research:endpoint", accountId: "acct-research", provider: "bot", state: "idle", title: "Research bot" },
+    { id: "bot_travel:endpoint", accountId: "acct-travel", provider: "bot", state: "unread", title: "Travel desk" },
+    { id: "bot_release:endpoint", accountId: "acct-release", provider: "bot", state: "idle", title: "Release bot" },
+  ];
+  const tallyOf = (rows: readonly BotRow[], key: (r: BotRow) => string): Record<string, number> => {
+    const out: Record<string, number> = {};
+    for (const r of rows) out[key(r)] = (out[key(r)] ?? 0) + 1;
+    return out;
+  };
+  const matchRows = (q: URLSearchParams) => BOT_ROWS.filter((r) => {
+    const group = q.get("group");
+    if (group && r.accountId !== group) return false;
+    const state = q.get("state");
+    if (state && r.state !== state) return false;
+    const provider = q.get("provider");
+    if (provider && r.provider !== provider) return false;
+    const term = q.get("q")?.toLowerCase();
+    if (term && !`${r.title} ${r.id}`.toLowerCase().includes(term)) return false;
+    return true;
+  });
+  const wait = async (ms = 20) => {
+    for (let i = 0; i < 4; i++) await act(async () => { await new Promise((r) => setTimeout(r, ms)); });
+  };
+
+  async function mountGroupedBots(onVisibleRows: (ids: ReadonlySet<string> | null) => void) {
+    agents.sources = [
+      {
+        source: "bots",
+        enabled: true,
+        accounts: [
+          { accountId: "acct-research", provider: "bot", displayName: "Research" },
+          { accountId: "acct-travel", provider: "bot", displayName: "Travel" },
+          { accountId: "acct-release", provider: "bot", displayName: "Release" },
+        ],
+      },
+    ];
+    agents.sessions = BOT_ROWS;
+    vi.mocked(api).mockReset().mockImplementation((path) => {
+      const q = params(path as string);
+      const rows = matchRows(q);
+      const counts: ListCounts = {
+        total: rows.length,
+        revision: "r",
+        group: tallyOf(rows, (r) => r.accountId),
+        state: tallyOf(rows, (r) => r.state),
+        machine: {},
+        project: {},
+      };
+      return Promise.resolve(q.has("counts") ? counts : { sessions: rows, remove: [], has_more: false, total: rows.length, revision: "r" }) as ReturnType<typeof api>;
+    });
+    const botList = new SessionList<BotRow>("/agents/sessions", (r) => r.id, (a, b) => a.id.localeCompare(b.id));
+    await botList.load();
+    function PersonalBots() {
+      const accounts = useAccountGroups();
+      return <PagedSessionList root={botList} path="/agents/sessions" identity={(r) => r.id} compare={(a, b) => a.id.localeCompare(b.id)}
+        event="agents" personal label={accounts.label} accountMark={accounts.accountMark} providerOptions={accounts.providerOptions}
+        onVisibleRows={onVisibleRows} renderRow={(r) => <span data-row={r.id}>{r.title}</span>} />;
+    }
+    await act(async () => root.render(<PersonalBots />));
+    const accountTab = [...host.querySelectorAll<HTMLButtonElement>(`[aria-label="${t("paged-agents.group_by")}"] [role="radio"]`)].find((b) => b.textContent === t("paged-agents.account"))!;
+    await act(async () => accountTab.click());
+    await wait();
+  }
+
+  it("reports the ids drawn by open account sections under search, fold/unfold, no match, and reset", async () => {
+    const reported: (ReadonlySet<string> | null)[] = [];
+    const latest = () => reported[reported.length - 1];
+    await mountGroupedBots((ids) => reported.push(ids));
+    expect(latest()).toBeNull();
+
+    const searchInput = host.querySelector<HTMLInputElement>(`input[aria-label="${t("paged-agents.search")}"]`)!;
+    const setSearch = async (value: string) => {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(searchInput, value);
+        searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await wait(90);
+    };
+
+    // Searching while browsed by account (no account picked) reports the drawn section rows, never an empty set.
+    await setSearch("research");
+    expect([...host.querySelectorAll<HTMLElement>("[data-row]")].map((el) => el.dataset.row)).toEqual(["bot_research:endpoint"]);
+    expect(latest()).toEqual(new Set(["bot_research:endpoint"]));
+
+    // Folding that section hides its row and removes its id; unfolding restores it.
+    const researchSection = sections().find((s) => s.dataset.sessionGroup === "acct-research")!;
+    await act(async () => heading(researchSection).click());
+    await wait();
+    expect(latest()).toEqual(new Set());
+    await act(async () => heading(researchSection).click());
+    await wait();
+    expect(latest()).toEqual(new Set(["bot_research:endpoint"]));
+
+    // A query with no matching accounts reports an empty set.
+    await setSearch("zzz-no-match");
+    expect(latest()).toEqual(new Set());
+
+    // Clearing the search returns to unfiltered (null).
+    await setSearch("");
+    expect(latest()).toBeNull();
+  });
+
+  it("reports the ids drawn by open account sections under a state filter and clears back to null on All", async () => {
+    const reported: (ReadonlySet<string> | null)[] = [];
+    const latest = () => reported[reported.length - 1];
+    await mountGroupedBots((ids) => reported.push(ids));
+    expect(latest()).toBeNull();
+
+    const stateChip = (prefix: string) =>
+      [...host.querySelectorAll<HTMLButtonElement>(`[aria-label="${t("sidebar.quick_filters")}"] [role="radio"]`)]
+        .find((b) => (b.getAttribute("aria-label") ?? "").startsWith(prefix))!;
+
+    // Choosing Unread keeps Travel desk drawn under its account section and reports its id.
+    await act(async () => stateChip(t("lib-state-labels.unread")).click());
+    await wait();
+    expect([...host.querySelectorAll<HTMLElement>("[data-row]")].map((el) => el.dataset.row)).toEqual(["bot_travel:endpoint"]);
+    expect(latest()).toEqual(new Set(["bot_travel:endpoint"]));
+
+    // Switching to Idle reports both drawn idle bots across their open account sections.
+    await act(async () => stateChip(t("lib-state-labels.idle")).click());
+    await wait();
+    expect(new Set([...host.querySelectorAll<HTMLElement>("[data-row]")].map((el) => el.dataset.row)))
+      .toEqual(new Set(["bot_research:endpoint", "bot_release:endpoint"]));
+    expect(latest()).toEqual(new Set(["bot_research:endpoint", "bot_release:endpoint"]));
+
+    // Returning to All reports null (unfiltered).
+    await act(async () => stateChip(t("paged-agents.all")).click());
+    await wait();
+    expect(latest()).toBeNull();
+  });
+});

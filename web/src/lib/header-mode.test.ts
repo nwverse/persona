@@ -29,7 +29,7 @@ describe("header mode", () => {
     expect(permissionModeLook("bypassPermissions")).toEqual({ icon: "warning", tone: "neutral" });
     // a waiting switch paints it red; the menu's asking state is encoded separately via MenuItem.confirmDanger
     expect(permissionModeLook("bypassPermissions", { pending: true })).toEqual({ icon: "warning", tone: "danger" });
-    // the shield belongs solely to a listed session's own approval ("Launcher default"), not Full access or unknown modes
+    // the shield belongs solely to a listed session's own approval ("Computer's setting"), not Full access or unknown modes
     expect(permissionModeLook("default", { listedDefault: true })).toEqual({ icon: "shield", tone: "neutral" });
     expect(permissionModeLook("default")).toEqual({ icon: "palm", tone: "neutral" });
     expect(permissionModeLook("dontAsk")).toEqual({ icon: "info", tone: "neutral" });
@@ -77,7 +77,7 @@ describe("header mode", () => {
 });
 
 // A session of an agent that is not Claude Code lists the modes it takes (#8261, Paseo's Grok, OpenCode, Codex): its own
-// approval ("Launcher default": no mode reported is it) and Full access, a switch both ways; only going into Full access asks.
+// approval ("Computer's setting": no mode reported is it) and Full access, a switch both ways; only going into Full access asks.
 describe("the modes a session lists", () => {
   const grok = (permission_mode?: string, extra: Partial<Session> = {}): Session => claude(permission_mode, {
     agent: "paseo", agent_label: "Grok", source_kind: "runtime", capabilities: { read: true, send: true, modes: false, permission_modes: ["default", "bypassPermissions"] }, ...extra });
@@ -85,7 +85,7 @@ describe("the modes a session lists", () => {
   it("are offered alone, by these names, the one it runs in checked", () => {
     expect(listedModesOf(grok())).toEqual(["default", "bypassPermissions"]);
     const rows = modeMenuItems(grok(), () => {});
-    expect(rows.map((r) => [r.key, r.label, r.checked])).toEqual([["default", "跟随启动器", true], ["bypassPermissions", "完全访问", false]]);
+    expect(rows.map((r) => [r.key, r.label, r.checked])).toEqual([["default", "沿用电脑设置", true], ["bypassPermissions", "完全访问", false]]);
     expect(modeMenuItems(grok("bypassPermissions"), () => {}).map((r) => r.checked)).toEqual([false, true]);
     expect(listedModeNow(grok("plan"), ["default", "bypassPermissions"])).toBe("default");
   });

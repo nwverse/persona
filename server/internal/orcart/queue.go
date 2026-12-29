@@ -64,17 +64,9 @@ func (p queuePage) waiting() []JournalItem {
 // taken are the messages on their way to the agent, which has not answered to them yet, by the id they waited under (one
 // that never waited, by its own). Orca's journal has them already. True: the agent's own record cannot, because Orca still
 // holds the message (the turn ends first, or the agent starts) or gave it to the turn that runs, which reads it when it
-// gets there. False: the agent starts a turn with it.
-func (p queuePage) taken() map[string]bool {
-	var submissions []struct {
-		ClientMessageID string  `json:"clientMessageId"`
-		QueuedMessageID string  `json:"queuedMessageId"` // the waiting message it was
-		DispatchState   string  `json:"dispatchState"`
-		SubmittedAt     float64 `json:"submittedAt"` // when Orca took it up
-		// HandedOverAt is when the agent got it, on an Orca that keeps note of that (HandoverRecorded).
-		HandoverRecorded bool    `json:"handoverRecorded"`
-		HandedOverAt     float64 `json:"handedOverAt"`
-	}
+// gets there. False: the agent starts a turn with it. held are those of them Orca still holds.
+func (p queuePage) taken() (taken, held map[string]bool) {
+	var submissions []sentMessage
 	var latest struct {
 		Turn struct {
 			State     string  `json:"state"`
@@ -83,15 +75,18 @@ func (p queuePage) taken() map[string]bool {
 	}
 	readLoosely(p.Submissions, &submissions)
 	readLoosely(p.LatestTurn, &latest)
-	out := map[string]bool{}
+	taken, held = map[string]bool{}, map[string]bool{}
 	for _, s := range submissions {
-		if s.DispatchState == "pending" {
-			held := s.HandoverRecorded && s.HandedOverAt == 0
-			joins := latest.Turn.State == "running" && latest.Turn.StartedAt < s.SubmittedAt
-			out[cmp.Or(s.QueuedMessageID, s.ClientMessageID)] = held || joins
+		if s.DispatchState != "pending" {
+			continue
+		}
+		id := cmp.Or(s.QueuedMessageID, s.ClientMessageID)
+		joins := latest.Turn.State == "running" && latest.Turn.StartedAt < s.SubmittedAt
+		if taken[id] = s.held() || joins; s.held() {
+			held[id] = true
 		}
 	}
-	return out
+	return taken, held
 }
 
 // SendChat is agentSession.send: text and images (files on this machine) as the user's next message. While a turn runs it

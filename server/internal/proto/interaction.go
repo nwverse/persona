@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -58,6 +60,10 @@ const DismissedWithdrawn = "withdrawn"
 // (Resolution.Outcome). Only the manager sets it.
 const DismissedCleared = "cleared"
 
+// DismissedUnreadable is the Reason of a Dismiss for a terminal's card taken down because that terminal cannot be read:
+// nobody answered it, and it may still be asked there. Only the manager sets it.
+const DismissedUnreadable = "unreadable"
+
 // AskedWithoutWaiting: ix is the assistant's ask_user raised with wait false (#4928, docs/assistant/assistant.md
 // "Asking without holding the turn"): its turn ended when the card went up, so no turn is held behind it. It is the
 // one ask_user card that is Resumable (a waiting one lives in the manager's memory and is not).
@@ -77,13 +83,13 @@ func (ix Interaction) UnwaitedAcrossRestart() bool {
 
 // OneTapQuestion is the question ix asks when one tap may answer it without opening the app (a notification's
 // options, a to-do's row): a question card with exactly one question, options to choose from and no fields or context,
-// not raised in a Just me turn (whose push says nothing of what it asks), and whose asker did not say going ahead
-// cannot be undone (cannotUndo: an answer that cannot be taken back needs a look first). A space conversation's card
-// is never answered so either; only the hub and the manager can tell one (identity.InSpace on its cwd), and each
-// checks it beside this. False otherwise.
+// not raised in a Just me turn (whose push says nothing of what it asks) nor only to read (TerminalOnly), and whose
+// asker did not say going ahead cannot be undone (cannotUndo: an answer that cannot be taken back needs a look first).
+// A space conversation's card is never answered so either; only the hub and the manager can tell one (identity.InSpace
+// on its cwd), and each checks it beside this. False otherwise.
 func (ix Interaction) OneTapQuestion() (Question, bool) {
 	if ix.Kind != IxQuestion || ix.ToolName == "persona_session_review" || len(ix.Questions) != 1 || len(ix.Fields) > 0 || len(ix.Questions[0].Options) == 0 ||
-		len(ix.ContextView) > 0 || ix.HasQuestionBody() || ix.HasOptionPreview() || ix.HasVoiceLintHardBlocks() || ix.Private || ix.cannotUndo() {
+		ix.TerminalOnly || len(ix.ContextView) > 0 || ix.HasQuestionBody() || ix.HasOptionPreview() || ix.HasVoiceLintHardBlocks() || ix.Private || ix.cannotUndo() {
 		return Question{}, false
 	}
 	return ix.Questions[0], true
@@ -202,17 +208,101 @@ const (
 	ApprovalMessageTargetTopic ApprovalMessageTargetKind = "topic"
 )
 
+// Truncation reasons carried by ApprovalMessagePreview.TruncationReason.
+const (
+	MessagePreviewTruncationTransport = "transport_cap"
+	MessagePreviewTruncationPreview   = "preview_cap"
+	MessagePreviewTruncationSummary   = "summary_cap"
+	MessagePreviewTruncationCard      = "card_cap"
+)
+
 // ApprovalMessagePreview is the human-readable content of one outward message a permission card asks to send.
 // Every field is optional; a nil preview means the call could not be parsed unambiguously and the card keeps its
 // ordinary detail rendering. The node's gate decides nothing by it. The manager does: with the setting
 // assistant.outbound_user_confirm off, a send whose whole text is here may go out with no card.
 type ApprovalMessagePreview struct {
-	TargetName string                    `json:"target_name,omitempty"` // resolved chat/group/DM name when available
-	TargetID   ApprovalMessageTargetID   `json:"target_id,omitempty"`
-	TargetKind ApprovalMessageTargetKind `json:"target_kind,omitempty"`
-	Mentions   []string                  `json:"mentions,omitempty"`  // extracted @mentions when present
-	Body       string                    `json:"body,omitempty"`      // message body preserving newlines
-	Truncated  bool                      `json:"truncated,omitempty"` // true only if body exceeded the transport cap
+	Channel          string                    `json:"channel,omitempty"`
+	Operation        string                    `json:"operation,omitempty"`
+	TargetName       string                    `json:"target_name,omitempty"` // resolved chat/group/DM name when available
+	TargetID         ApprovalMessageTargetID   `json:"target_id,omitempty"`
+	TargetKind       ApprovalMessageTargetKind `json:"target_kind,omitempty"`
+	Subject          string                    `json:"subject,omitempty"`
+	ReplyTo          string                    `json:"reply_to,omitempty"`
+	ReplyPreview     string                    `json:"reply_preview,omitempty"`
+	Mentions         []string                  `json:"mentions,omitempty"`    // extracted @mentions when present
+	Attachments      []string                  `json:"attachments,omitempty"` // attachment names when present
+	SenderKey        SenderKey                 `json:"sender_key,omitempty"`
+	SenderLabel      string                    `json:"sender_label,omitempty"`
+	SenderIdentity   string                    `json:"sender_identity,omitempty"`
+	BodyFormat       string                    `json:"body_format,omitempty"`
+	Body             string                    `json:"body,omitempty"` // message body preserving newlines
+	BodySHA256       string                    `json:"body_sha256,omitempty"`
+	Editable         bool                      `json:"editable,omitempty"`
+	Truncated        bool                      `json:"truncated,omitempty"` // true only if body exceeded the transport cap
+	TruncationReason string                    `json:"truncation_reason,omitempty"`
+	OriginalRunes    int                       `json:"original_runes,omitempty"`
+}
+
+// OutwardMessageChannel reports whether channel names one of the eight outward preview channels.
+func OutwardMessageChannel(channel string) bool {
+	switch strings.ToLower(strings.TrimSpace(channel)) {
+	case "message_send", "larkx_send", "larkx_send_dm", "larkx_edit", "mail_send", "collab_send", "mcp_outward", "larkcli":
+		return true
+	}
+	return false
+}
+
+// IsOutwardCard reports whether ix is an outward message card by its outward flag, preview, channel or tool name.
+func (ix Interaction) IsOutwardCard() bool {
+	if ix.OutwardWrite || ix.MessagePreview != nil {
+		return true
+	}
+	return OutwardMessageChannel(ix.ToolName)
+}
+
+// messagePreviewMentionCap is how many mention labels a preview may carry before it hides one.
+const messagePreviewMentionCap = 20
+
+var everyoneMentionTag = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(?i)<at\b[^>]*\ball\b`)
+})
+
+// MessagePreviewMentionsEveryone reports whether a preview names everyone: a full mention list, an
+// everyone label in any supported locale, an ellipsis-truncated label (U+2026 or ASCII ...), or a raw
+// <at ... all> tag in the body or subject.
+func MessagePreviewMentionsEveryone(p *ApprovalMessagePreview) bool {
+	if p == nil {
+		return false
+	}
+	if len(p.Mentions) >= messagePreviewMentionCap {
+		return true
+	}
+	if everyoneMentionTag().MatchString(p.Body) || everyoneMentionTag().MatchString(p.Subject) {
+		return true
+	}
+	for _, label := range p.Mentions {
+		label = strings.ToLower(strings.TrimLeft(strings.TrimSpace(label), "@"))
+		switch label {
+		case "all", "everyone", "\u6240\u6709\u4eba", "\u5168\u4f53\u6210\u5458", "\u5168\u54e1": // i18n-ignore: the node's labels (larkgate.IsAllMentionLabel)
+			return true
+		}
+		if strings.HasSuffix(label, "(all)") || strings.HasSuffix(label, "\u2026") || strings.HasSuffix(label, "...") {
+			return true
+		}
+	}
+	return false
+}
+
+// EnforceMessagePreviewReviewFloor marks an outward card for full review when its canonical preview is
+// missing, truncated or empty and the card carries no editable text. It is the additive U1-V3 fail-closed floor.
+func (ix *Interaction) EnforceMessagePreviewReviewFloor() {
+	if ix == nil || !ix.IsOutwardCard() {
+		return
+	}
+	p := ix.MessagePreview
+	if (p == nil || p.Truncated || strings.TrimSpace(p.Body) == "") && strings.TrimSpace(ix.EditableText) == "" {
+		ix.RequiresReview = true
+	}
 }
 
 // GatedCommandSummary describes the command text examined by a node's command gate. References are clues from
@@ -333,8 +423,13 @@ func editTodoIDs(key string, v any, edit func(id string) string) any {
 
 type Interaction struct {
 	// CanAttachReceipt advertises a tool-result hook for this specific card.
-	CanAttachReceipt          bool            `json:"can_attach_receipt,omitempty"`
-	TerminalOnly              bool            `json:"terminal_only,omitempty"`
+	CanAttachReceipt bool `json:"can_attach_receipt,omitempty"`
+	// TerminalOnly marks a card to read: only the place that asked takes its answer. The apps lock it and the hub
+	// refuses an answer (terminal_only).
+	TerminalOnly bool `json:"terminal_only,omitempty"`
+	// AnswerIn names the app that takes the answer of a TerminalOnly card, for the line that says where to give it.
+	// Absent: the agent's own terminal or app.
+	AnswerIn                  AnswerApp       `json:"answer_in,omitempty"`
 	NodeQuestionID            CodexQuestionID `json:"node_question_id,omitempty"` // hub-assigned original id when two machines report the same native card
 	NativeQuestionIndices     []int           `json:"native_question_indices,omitempty"`
 	QuestionSourceUnavailable bool            `json:"question_source_unavailable,omitempty"`
@@ -460,6 +555,9 @@ type Interaction struct {
 	// CanClarify advertises an assistant-owned prepared approval whose owner may ask a question without resolving it.
 	// Only the authoritative creation path sets it; older clients ignore it and keep their existing Allow/Deny behavior.
 	CanClarify bool `json:"can_clarify,omitempty"`
+	// RequiresReview marks a manager-owned approval whose complete card must be opened before a quick Allow action.
+	// Older clients ignore the additive field and keep their existing behavior.
+	RequiresReview bool `json:"requires_review,omitempty"`
 	// NoHandBack marks a card that has no interactive computer terminal or UI to hand back to (manager-owned approvals,
 	// headless assistant conversations and command gates, and headless ACP companions such as Antigravity (agy),
 	// Grok (grok / grok-chat), and the builtin OpenCode companion (opencode, distinct from the opencode-<pid> TUI
@@ -734,4 +832,27 @@ type Resolution struct {
 	ApprovalID string `json:"approval_id,omitempty"`
 	// Values are the card's Fields as filled in on the phone, by key.
 	Values map[string]string `json:"values,omitempty"`
+}
+
+// ValidSupervisorPermissionDecision reports whether an attributed assistant
+// answer is a one-shot allow or a non-interrupting decline. In particular, a
+// cancel action is never a decline, and a decline is valid only when the
+// runtime explicitly offered that decision.
+func (r Resolution) ValidSupervisorPermissionDecision(declineSupported bool) bool {
+	if r.AnsweredBy != AnsweredByAssistant || r.Allow == nil || r.Always || r.AlwaysAllow != nil ||
+		r.Remembered || r.Cancel || r.Dismiss || r.Late || r.Feedback != "" || len(r.Values) != 0 ||
+		len(r.Answers) != 0 || len(r.Content) != 0 || len(r.Keys) != 0 || len(r.Options) != 0 ||
+		r.Option != "" || r.Text != "" || r.EditedText != "" || r.SelectedSender != "" || r.Approve != nil {
+		return false
+	}
+	switch r.Action {
+	case "":
+		return *r.Allow || declineSupported
+	case "accept":
+		return *r.Allow
+	case "decline":
+		return !*r.Allow && declineSupported
+	default:
+		return false
+	}
 }

@@ -169,8 +169,13 @@ func (f *fakeBackend) SendText(ctx context.Context, chatJID, text string, replyT
 	return f.SendTextWithID(ctx, chatJID, "", text, replyTo)
 }
 
-func (f *fakeBackend) SendTextWithID(_ context.Context, chatJID, messageID, text string, replyTo *Message) (SendReceipt, error) {
+func (f *fakeBackend) SendTextWithID(ctx context.Context, chatJID, messageID, text string, replyTo *Message) (SendReceipt, error) {
+	expected := NormalizeJID(expectedAccountFromContext(ctx))
 	f.mu.Lock()
+	if expected != "" && NormalizeJID(f.jid) != "" && NormalizeJID(f.jid) != expected {
+		f.mu.Unlock()
+		return SendReceipt{}, errRunInvalidated
+	}
 	cbWith := f.onSendTextWith
 	cb := f.onSendText
 	sendErr := f.sendErr
@@ -222,8 +227,13 @@ func (f *fakeBackend) SendTextWithID(_ context.Context, chatJID, messageID, text
 	return SendReceipt{ID: id, At: time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)}, nil
 }
 
-func (f *fakeBackend) EditText(_ context.Context, chatJID, messageID, text string) error {
+func (f *fakeBackend) EditText(ctx context.Context, chatJID, messageID, text string) error {
+	expected := NormalizeJID(expectedAccountFromContext(ctx))
 	f.mu.Lock()
+	if expected != "" && NormalizeJID(f.jid) != "" && NormalizeJID(f.jid) != expected {
+		f.mu.Unlock()
+		return errRunInvalidated
+	}
 	cb := f.onEditText
 	editErr := f.editErr
 	if cb == nil && editErr != nil {

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -59,16 +60,26 @@ func DeliverWake(ctx context.Context, e db.SessionWork, kind string, now time.Ti
 	}
 	attempt := max(e.Retries, e.Wakes)
 	if err := send(ctx, WakeID(e, kind)); err != nil {
+		deadTerminal := assistantwire.DeadTerminalRefusal(err)
 		update(func(latest db.SessionWork, ok bool) (db.SessionWork, bool) {
 			if !sameActiveTurn(latest, ok, e.TurnAt) {
 				return db.SessionWork{}, false
 			}
 			next := e
+			if deadTerminal {
+				// The agent/terminal is gone, so replaying this wake two minutes later cannot help. Keep the attempt
+				// counters as they were and disarm both wake timestamps; the same CAS check above still protects a
+				// concurrent cancellation, deferral, retirement or newer turn (#42881).
+				next.WakeAt, next.Work.WakeAt = nil, time.Time{}
+				return next, true
+			}
 			at := now.Add(2 * time.Minute).UTC()
 			next.WakeAt, next.Work.WakeAt = &at, at
 			if kind == "woke" {
-				next.Wakes--
-			} else {
+				if next.Wakes > 0 {
+					next.Wakes--
+				}
+			} else if next.Retries > 0 {
 				next.Retries--
 			}
 			return next, true
@@ -97,12 +108,23 @@ func sameActiveTurn(latest db.SessionWork, ok bool, turnAt time.Time) bool {
 	return ok && latest.TurnAt.Equal(turnAt) && latest.WakeAt != nil && latest.Work.RetiredAt.IsZero() && !latest.Work.Deferred
 }
 
+func retryPending(e db.SessionWork) bool {
+	return e.Work.On == proto.WaitTransient || e.Work.On == proto.WaitUser && e.Retries > 0
+}
+
+// RetrySession reads the latest session only for work that can retire a retry.
+func RetrySession(e db.SessionWork, lookup func(string, string) (proto.Session, bool)) (proto.Session, bool) {
+	if !retryPending(e) {
+		return proto.Session{}, false
+	}
+	return lookup(e.MachineID, e.SessionID)
+}
+
 // RetiredRetry retires a transient retry when a later stopped row no longer carries its model failure. The node has
 // already required closing evidence before dropping an old error-only preview; an offline or running row is not recovery.
 // With no newer words the work stays unsure rather than becoming an invented textual conclusion.
 func RetiredRetry(c proto.Session, e db.SessionWork, failure string, rateLimited bool) (db.SessionWork, bool) {
-	retry := e.Work.On == proto.WaitTransient || e.Work.On == proto.WaitUser && e.Retries > 0
-	if !retry || c.Status != proto.StatusDone || !c.UpdatedAt.After(e.TurnAt) || failure != "" || rateLimited {
+	if !retryPending(e) || c.Status != proto.StatusDone || !c.UpdatedAt.After(e.TurnAt) || failure != "" || rateLimited {
 		return e, false
 	}
 	e.TurnAt = c.UpdatedAt
@@ -132,6 +154,9 @@ func WorkSendWait(row proto.Session, ok bool, sid string) time.Duration {
 
 // ClearWake resets pending wake scheduling and transient attempt counters on e.
 func ClearWake(e *db.SessionWork) {
+	if e == nil {
+		return
+	}
 	e.WakeAt, e.Work.WakeAt = nil, time.Time{}
 	if e.Work.On == proto.WaitTransient {
 		e.Work.Attempts, e.Work.Max = 0, 0
@@ -169,7 +194,9 @@ func PersistWakeIfDue(runCtx context.Context, st any, next db.SessionWork,
 		PutSessionWorkIfWakeDue(context.Context, db.SessionWork) (bool, error)
 	})
 	if !ok {
-		fallback(next)
+		if fallback != nil {
+			fallback(next)
+		}
 		return
 	}
 	ctx, cancel := context.WithTimeout(runCtx, db.BackgroundWriteTimeout)
@@ -210,12 +237,18 @@ func ReanswerKey(id, canonicalText string) string {
 // ReanswerMessageID is the hub once-only identity of a changed answer.
 func ReanswerMessageID(key string) string { return "reanswer:" + key }
 
+const maxCompletedReservations = 4096
+
 // Reservations serializes identical reanswer delivery within one manager. The
-// zero value is ready for use. A successful reservation remains marked; a real
-// failure releases it, while process recovery relies on ReanswerMessageID.
+// zero value is ready for use. Completed reservations remain marked up to a
+// bounded FIFO window while in-flight keys are never evicted; a real failure
+// releases the key, and process recovery or evicted keys rely on ReanswerMessageID.
 type Reservations struct {
-	mu   sync.Mutex
-	keys map[string]struct{}
+	mu       sync.Mutex
+	keys     map[string]struct{}
+	inFlight map[string]struct{}
+	order    []string
+	head     int
 }
 
 // Do reserves key before deliver. It reports whether this call attempted
@@ -230,12 +263,17 @@ func (r *Reservations) Do(key string, deliver func() error) (bool, error) {
 	if r.keys == nil {
 		r.keys = map[string]struct{}{}
 	}
+	if r.inFlight == nil {
+		r.inFlight = map[string]struct{}{}
+	}
 	r.keys[key] = struct{}{}
+	r.inFlight[key] = struct{}{}
 	r.mu.Unlock()
 	completed := false
 	defer func() {
 		if !completed {
 			r.mu.Lock()
+			delete(r.inFlight, key)
 			delete(r.keys, key)
 			r.mu.Unlock()
 		}
@@ -243,7 +281,23 @@ func (r *Reservations) Do(key string, deliver func() error) (bool, error) {
 	if err := deliver(); err != nil {
 		return true, err
 	}
+	r.mu.Lock()
+	delete(r.inFlight, key)
+	r.order = append(r.order, key)
+	for len(r.order)-r.head > maxCompletedReservations {
+		old := r.order[r.head]
+		r.order[r.head] = ""
+		r.head++
+		if _, active := r.inFlight[old]; !active {
+			delete(r.keys, old)
+		}
+	}
+	if r.head >= maxCompletedReservations {
+		r.order = append([]string(nil), r.order[r.head:]...)
+		r.head = 0
+	}
 	completed = true
+	r.mu.Unlock()
 	return true, nil
 }
 

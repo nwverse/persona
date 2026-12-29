@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,16 +14,22 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/actionbatchhost"
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
+	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/telemetry"
 )
 
 // The apps' routes on the interactions and the sessions' states that are the manager's, relayed by the hub (as
@@ -61,7 +68,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 			by = db.EndedByExtension
 		}
 		answerer, occurrence := cardanswer.Of(r.Header), expected // kept once taken, on the occurrence answered (#22663)
-		if ix, open := s.openForAnswer(id); open && occurrence == nil {
+		if ix, open := s.fleet.cards.ForAnswer(id); open && occurrence == nil {
 			occurrence = &ix.CreatedAt
 		}
 		if cardanswer.NotOwner(r.Header) {
@@ -70,7 +77,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 			// alone decides (owner_only_cards.go); /choose comes here as a resolve too. Refused before anything is
 			// claimed: the card stays pending for the owner.
 			res.Always, res.AlwaysAllow = false, nil
-			if ix, open := s.openForAnswer(id); open {
+			if ix, open := s.fleet.cards.ForAnswer(id); open {
 				if card := extensionAnswerRefused(ix, res); card.ownerOnly() {
 					s.refuseOwnerOnly(w, r, ix, card, "resolve")
 					return
@@ -93,7 +100,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 					// A client without the queued receipt would close the card on any 2xx.
 					apierr.WriteCode(w, http.StatusConflict, "answer_queued", i18n.Err("assistant-codex_delivery.queued"))
 				}
-			case errors.Is(err, errCodexTerminalReview), errors.Is(err, errCodexTerminalOnly):
+			case cardanswer.IsReadOnly(err):
 				apierr.WriteCode(w, http.StatusConflict, "terminal_only", err)
 			case errors.Is(err, errNativeQuestionUnavailable):
 				apierr.WriteCode(w, http.StatusConflict, "question_source_unavailable", i18n.Err("assistant-codex_delivery.unavailable_source"))
@@ -109,16 +116,16 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 				apierr.WriteCode(w, http.StatusBadRequest, "voice_lint_ack_required", err)
 			case errors.Is(err, outboundvoice.ErrInvalidEditReason):
 				apierr.WriteCode(w, http.StatusBadRequest, "invalid_edit_reason", err)
-			case errors.Is(err, errOutboundOwnerAnswer):
+			case errors.Is(err, cardbook.ErrOwnerOutbound):
 				apierr.Write(w, http.StatusForbidden, err)
-			case errors.Is(err, errHandoffElsewhere):
+			case errors.Is(err, cardbook.ErrHandoffElsewhere):
 				apierr.WriteCode(w, http.StatusForbidden, proto.CodeSecretHandoffElsewhere, err)
-			case errors.Is(err, errSecretRunEnv):
+			case errors.Is(err, cardbook.ErrSecretRunEnv):
 				apierr.WriteCode(w, http.StatusForbidden, proto.CodeSecretRunEnvElsewhere, err)
-			case errors.Is(err, errNotPending):
+			case errors.Is(err, cardanswer.ErrNotPending):
 				s.writeEnded(r.Context(), w, id, res, err, r.Header.Get(RoleHeader) == roleExtension)
-			case errors.Is(err, errInvalidElicitation), errors.Is(err, cardanswer.ErrInvalidQuestionCancel), errors.Is(err, errInvalidEditedAnswer),
-				errors.Is(err, errInvalidSenderSelection), errors.Is(err, cardanswer.ErrMissingAllow), errors.Is(err, cardanswer.ErrMissingApprove), errors.Is(err, errMissingInteractionField):
+			case errors.Is(err, cardanswer.ErrInvalidElicitation), errors.Is(err, cardanswer.ErrInvalidQuestionCancel), errors.Is(err, cardanswer.ErrInvalidEditedAnswer),
+				errors.Is(err, cardanswer.ErrInvalidSenderSelection), errors.Is(err, cardanswer.ErrMissingAllow), errors.Is(err, cardanswer.ErrMissingApprove), errors.Is(err, cardanswer.ErrMissingField):
 				apierr.Write(w, http.StatusBadRequest, err)
 			default:
 				var refusal *commandInputRefusal
@@ -155,9 +162,9 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		if err := clarifyFlow.ClarifyAt(clarifyPortFor(s), r.Context(), r.PathValue("id"), in.Text, strings.TrimSpace(in.ClientMsgID), nil, expected); err != nil {
+		if err := clarifyFlow.ClarifyAt(resolvePortFor(s), r.Context(), r.PathValue("id"), in.Text, strings.TrimSpace(in.ClientMsgID), nil, expected); err != nil {
 			switch {
-			case errors.Is(err, errClarifyUnavailable):
+			case errors.Is(err, cardbook.ErrCannotAsk):
 				apierr.Write(w, http.StatusGone, err)
 			case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 				apierr.Call(w, err)
@@ -184,12 +191,16 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 		apierr.WriteJSON(w, map[string]any{"ok": true, "recorded": recorded})
 	})
 	mux.Handle("/", next)
+	serve := func(w http.ResponseWriter, r *http.Request) {
+		mux.ServeHTTP(w, r)
+		telemetry.RelayedRoute(r.Context(), r.Pattern)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/v1/interactions/") {
-			s.serveTold(w, r, mux.ServeHTTP) // the rest is a run's own words, or next's, which does so itself
+			s.serveTold(w, r, serve) // the rest is a run's own words, or next's, which does so itself
 			return
 		}
-		mux.ServeHTTP(w, r)
+		serve(w, r)
 	})
 }
 
@@ -259,7 +270,7 @@ func (s *Service) localSessionsComplete(machine string) (list []proto.Session, m
 		if list, _, aerr = s.archiveInventory(context.Background(), m.ID, raw, mark); aerr != nil {
 			s.logf("load agent archives: %v", aerr)
 		}
-		list = s.withoutHubDeleted(m.ID, list)
+		list = s.filterHubDeletedInPlace(m.ID, list)
 	}
 	muted = map[string]bool{}
 	for i := range list {
@@ -307,12 +318,11 @@ func (s *Service) localFleetDeviceCall(ctx context.Context, p DeviceCall) (json.
 		err := s.follow(ctx, m.ID, a.SessionID, p.Method == DeviceSessionFollow)
 		return json.RawMessage(`{}`), true, err
 	case p.Method == DeviceSessionsList:
-		m, ok := s.fleetMachine(p.Device)
-		if !ok {
-			return nil, true, ErrNoDevice
+		list, muted, complete, _, err := s.localSessionsComplete(p.Device)
+		if err != nil {
+			return nil, true, err
 		}
-		list := s.decorated(m.ID)
-		out, err := json.Marshal(map[string]any{"sessions": list, "muted": s.mutedSessions(m.ID, list)})
+		out, err := fleetinventory.MarshalSessionsListReply(list, muted, complete)
 		return out, true, err
 	case p.Method == DeviceSessionGet:
 		m, ok := s.fleetMachine(p.Device)
@@ -360,7 +370,7 @@ func (s *Service) fleetSessionRow(ctx context.Context, m fleetMachine, id string
 		return proto.Session{}, false, err
 	}
 	if !sess.LogicalPlaceholder {
-		sess.Assistant = m.isAssistant(sess) || s.isStartedAssistant(ctx, m.ID, m, &sess)
+		sess.Assistant = fleetIsAssistant(m, sess) || s.isStartedAssistant(ctx, m.ID, m, &sess)
 	}
 	if sess.Assistant && sess.Space == "" {
 		if sess.LogicalPlaceholder {
@@ -465,10 +475,10 @@ func (s *Service) channelResolveAt(ctx context.Context, ch, id string, r proto.R
 			return nil, i18n.Err("assistant-channels_plugin.fill_in_app")
 		}
 	}
-	if !editedAnswerAllowed(ix, r) {
-		return nil, errInvalidEditedAnswer
+	if !cardanswer.EditedAnswerAllowed(ix, r, outboundtext.MaxMessageBytes) {
+		return nil, cardanswer.ErrInvalidEditedAnswer
 	}
-	if err := validateSenderSelection(ix, r); err != nil {
+	if err := cardanswer.ValidateSenderSelection(ix, r); err != nil {
 		return nil, err
 	}
 	var sourceFacts string
@@ -477,13 +487,7 @@ func (s *Service) channelResolveAt(ctx context.Context, ch, id string, r proto.R
 		sourceFacts = q.sourceFacts
 	}
 	s.questions.mu.Unlock()
-	s.fleet.mu.Lock()
-	if p := s.fleet.interactions[id]; p != nil {
-		if sf := approvaldurable.SourceFacts(p.prepared); sf != "" {
-			sourceFacts = sf
-		}
-	}
-	s.fleet.mu.Unlock()
+	sourceFacts = cmp.Or(s.fleet.cards.SourceFactsOf(id), sourceFacts)
 	if err := outboundvoice.ValidateVoiceGateResolution(ix, r, sourceFacts); err != nil {
 		return nil, err
 	}
@@ -498,7 +502,7 @@ func (s *Service) channelResolveAt(ctx context.Context, ch, id string, r proto.R
 	if ownerActionProposal(ix) {
 		expectation := &interactionExpectation{occurrence: &ix}
 		if err := s.resolveOwnerProposalAt(ctx, ix, r, ownerActionCardProof(ix, ch), expectation); err != nil {
-			if errors.Is(err, errNotPending) {
+			if errors.Is(err, cardanswer.ErrNotPending) {
 				return endedReceipt(s, ctx, id, err), nil
 			}
 			return nil, err
@@ -517,7 +521,7 @@ func (s *Service) channelResolveAt(ctx context.Context, ch, id string, r proto.R
 		return map[string]any{"ok": true, "status": proto.AnswerQueued}, nil
 	}
 	if err != nil {
-		if errors.Is(err, errNotPending) {
+		if errors.Is(err, cardanswer.ErrNotPending) {
 			return endedReceipt(s, ctx, id, err), nil
 		}
 		return nil, err
@@ -549,7 +553,7 @@ func (s *Service) channelClarifyAt(ctx context.Context, ch, id, text, clientMsgI
 		return map[string]any{"ok": false, "status": "stale"}, nil
 	}
 	if ch != channel.Feishu || !ix.CanClarify || ix.Private {
-		return nil, errClarifyUnavailable
+		return nil, cardbook.ErrCannotAsk
 	}
 	var proof struct {
 		Token string `json:"clarification_proof"`
@@ -567,15 +571,38 @@ func (s *Service) channelClarifyAt(ctx context.Context, ch, id, text, clientMsgI
 	}
 	var err error
 	if expected == nil {
-		err = clarifyFlow.ClarifyAt(clarifyPortFor(s), ctx, id, text, clientMsgID, origin, nil)
+		err = clarifyFlow.ClarifyAt(resolvePortFor(s), ctx, id, text, clientMsgID, origin, nil)
 	} else {
-		err = clarifyFlow.ClarifyAt(clarifyPortFor(s), ctx, id, text, clientMsgID, origin, expected)
+		err = clarifyFlow.ClarifyAt(resolvePortFor(s), ctx, id, text, clientMsgID, origin, expected)
 	}
 	if err != nil {
-		if errors.Is(err, errClarifyUnavailable) {
+		if errors.Is(err, cardbook.ErrCannotAsk) {
 			return map[string]any{"ok": false, "status": s.interactionOutcome(ctx, id)}, nil
 		}
 		return nil, err
 	}
 	return map[string]any{"ok": true, "pending": true}, nil
+}
+
+func (s *Service) reactionGate() toolscope.ReactionEligibility {
+	return toolscope.ReactionEligibility{
+		Visitor: s.visitor, Aside: s.asideAuthority, InboxModel: s.isInboxModelCall,
+		Guest: s.guestOf, IsRoom: s.isRoom, Session: s.session, MeetingRoomCwd: isMeetingRoomCwd,
+		VisibilityRole: s.toolVisibilityRole, FoldingScene: s.toolFoldingScene,
+	}
+}
+
+func (s *Service) reactions() agentdelivery.Reactions {
+	gate := s.reactionGate()
+	return agentdelivery.Reactions{
+		Store: func() any { return s.currentStore() }, Session: s.session, Call: s.call, Log: s.logf, NotSent: sendNotTaken,
+		Eligible: func(ctx context.Context, m, id string) bool { _, _, ok := gate.Allowed(ctx, m, id, ""); return ok },
+		Broadcast: func(ctx context.Context, m, id, h string, rev int64) {
+			s.conversationEvent(ctx, id, map[string]any{"type": "assistant_message_reactions", "machine_id": m, "session_id": id, "history": h, "revision": rev})
+		},
+		Silent: func(ctx context.Context, m, id string) { s.conversationAttention().TrackReaction(ctx, m, id) },
+		Prepare: func(ctx context.Context, m, id string, p map[string]any) error {
+			return s.models().ApplyRelay(ctx, m, id, s.conversationModelPurpose(ctx, m, id), false, s.supervisionRoleOf(ctx, id).IsLeader(), p)
+		},
+	}
 }

@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -61,12 +62,14 @@ func (n *Node) assistantCheckFor(ctx context.Context, launcher string, o launche
 		return assistantCheck{}, err
 	}
 	c := assistantCheck{on: true, configDir: n.assistantConfigDir(launcher, selected), configPath: n.assistantConfigPath(selected)}
-	if slices.Contains(effortLevels, o.effort) {
-		c.args = modeFlags("", o.effort) // an effort the chat could not run is left to the model's default
+	if modelpool.IsClaudeEffort(o.effort) {
+		c.args = modelpool.ModeFlags("", o.effort) // an effort the chat could not run is left to the model's default
 	}
 	// Its personad mcp names the check's directory, no conversation of the assistant's: the node answers its tool
 	// list as an Agent's, which loads every Persona tool, while Claude Code still defers its own built-ins.
-	flags := personaMCPOnly(n.claudeAssistantMCPAndToolsFor(filepath.Base(dir), dir, !n.hubSupportsPersonaContracts(), ""))
+	id := filepath.Base(dir)
+	flags, _ := n.claudeAssistantMCPFlags(id, dir, "", n.assistantOrigin(id) == originInbox, n.preparedMCPMounts(dir), false)
+	flags = personaMCPOnly(flags)
 	flags, cleanup, err := nodeassistant.CLIMCPFlags(flags)
 	if err != nil {
 		return assistantCheck{}, err
@@ -162,7 +165,7 @@ func (n *Node) checkProfile(ctx context.Context, launcher, conversation, asked s
 	return filepath.Clean(proto.ExpandHome(selected, n.home)), nil
 }
 
-// personaMCPOnly narrows a conversation's MCP and tool flags (claudeAssistantMCPAndToolsFor) to Persona's own server,
+// personaMCPOnly narrows a conversation's MCP and tool flags to Persona's own server,
 // with --strict-mcp-config: the extensions' servers may be slow to start or act as they start, which a check must not
 // wait for or set off. The tool flags stay the chat's.
 func personaMCPOnly(flags []string) []string {

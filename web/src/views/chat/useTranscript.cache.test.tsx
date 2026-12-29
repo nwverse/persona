@@ -39,17 +39,17 @@ let histories: (string | undefined)[]; // each render's
 let scope: string;
 const item = (id: string, seq: number, text = id, role: Item["role"] = "assistant"): Item => ({ id, seq, role, kind: "text", text });
 const saved = (patch: Partial<FeedCache> = {}): FeedCache => ({
-  machineID: "m", sessionID: "main", items: [item("question", 10, "Question", "user"), item("answer", 11, "Cached answer")], hasMore: true, history: "v1", ...patch,
+  machineID: "m", sessionID: "main", items: [item("question", 10, "Question", "user"), item("answer", 11, "Cached answer")], hasMore: true, history: "v1", whole: true, ...patch,
 });
-function Probe({ sid = "main", main = true, manager = "", isFollowing, readOnly, updatedAt, rev, clearFloorSeq, cachedAssistant, cacheMain, foldBackground, timeline, skipCacheSave }: {
-  sid?: string; main?: boolean; manager?: string; isFollowing?: () => boolean; readOnly?: boolean;
+function Probe({ sid = "main", main = true, manager = "", isFollowing, viewsDown, readOnly, updatedAt, rev, clearFloorSeq, cachedAssistant, cacheMain, foldBackground, timeline, skipCacheSave }: {
+  sid?: string; main?: boolean; manager?: string; isFollowing?: () => boolean; viewsDown?: (block: string) => number | undefined; readOnly?: boolean;
   updatedAt?: string; rev?: number; clearFloorSeq?: number; cachedAssistant?: boolean; cacheMain?: boolean;
   foldBackground?: boolean; timeline?: TranscriptTimelineRead; skipCacheSave?: boolean;
 }) {
   const cache = cachedAssistant ? { scope, manager, main: false }
     : cacheMain !== undefined ? { scope, manager, main: cacheMain }
     : main ? { scope, manager } : undefined;
-  shown = useTranscript("m", sid, { cache, isFollowing, readOnly, updatedAt, rev, clearFloorSeq, foldBackground, timeline, skipCacheSave });
+  shown = useTranscript("m", sid, { cache, isFollowing, viewsDown, readOnly, updatedAt, rev, clearFloorSeq, foldBackground, timeline, skipCacheSave });
   renders.push({ loading: shown.loading, ids: shown.items.map((row) => row.id) });
   histories.push(shown.history);
   return <div>{shown.items.map((row) => row.text).join("|")}</div>;
@@ -89,6 +89,7 @@ describe("main conversation first-screen cache", () => {
     let following = true;
     render({ isFollowing: () => following });
     await answer({ history: "v1", items: [item("first", 1)], to_seq: 1, has_more: false });
+    await settle(); // the rule that cuts a followed chat
     const turns = Array.from({ length: 66 }, (_, index) => {
       const seq = index + 2;
       return [item(`${seq}#0`, seq, "Question", "user"), item(`${seq}#1`, seq, "Reply")];
@@ -114,6 +115,7 @@ describe("main conversation first-screen cache", () => {
     let following = true;
     render({ isFollowing: () => following });
     await answer({ history: "v1", items: [item("first", 1)], to_seq: 1, has_more: false });
+    await settle(); // the rule that cuts a followed chat
     const rows = Array.from({ length: 140 }, (_, index) => item(`long-${index}#${index}`, 2, `part-${index}`));
     push({ history: "v1", items: rows, from_seq: 1, to_seq: 2 });
     expect(shown.items).toHaveLength(128);
@@ -151,6 +153,7 @@ describe("main conversation first-screen cache", () => {
     let following = true;
     render({ isFollowing: () => following });
     await answer({ history: "v1", items: [item("first", 1)], to_seq: 1, has_more: false });
+    await settle(); // the rule that cuts a followed chat
     const rows = Array.from({ length: 140 }, (_, index) => item(`long-${index}#${index}`, 2));
     push({ history: "v1", items: rows, from_seq: 1, to_seq: 2 });
     expect(shown.items).toHaveLength(128);
@@ -241,6 +244,65 @@ describe("main conversation first-screen cache", () => {
     push({ history: "v1", items: [item("next", 141)], from_seq: 140, to_seq: 141 });
     expect(shown.items).toHaveLength(128);
     expect(shown.hasMore).toBe(true);
+  });
+
+  const picture = (id: string, seq: number): Item => ({ ...item(id, seq, "", "user"), kind: "image", text: undefined });
+  /** `count` steps after `seq`. */
+  const steps = (seq: number, count: number) => Array.from({ length: count }, (_, step) => item(`step-${seq}-${step}`, seq + 1 + step));
+  const oneMore = (seq: number) => push({ history: "v1", items: [item(`note-${seq}`, seq, "Noted", "system")], from_seq: seq - 1, to_seq: seq });
+
+  it("lets older turns go only whole, leaves a view of them above the newest one, and lets many go at a time", async () => {
+    const down: Record<string, number> = { "ask-1": 0, "ask-2": 0.2, "ask-3": 0.4, "ask-5": 1.1 };
+    render({ isFollowing: () => true, viewsDown: (block) => down[block] });
+    await answer({ history: "v1", items: [item("first", 1)], to_seq: 1, has_more: false });
+    const ask = (n: number, seq: number, wake = false): Item => ({ ...item(`ask-${n}`, seq, "Question", "user"), ...(wake && { wake }) });
+    const rows = [ask(1, 2), ...steps(2, 30), ask(2, 33), ...steps(33, 60), ask(3, 94), ...steps(94, 60), ask(4, 155, true), ...steps(155, 20), ask(5, 176), ...steps(176, 90)];
+    push({ history: "v1", items: rows, from_seq: 1, to_seq: 266 });
+    expect(shown.items).toHaveLength(rows.length + 1); // only what is before turn 1 could go
+    down["ask-5"] = 1.25; // before turn 2: 32 items
+    oneMore(267);
+    expect(shown.items[0]!.id).toBe("first");
+    down["ask-5"] = 1.5; // before turn 3: 93. The scheduled check (4) is no place to start from.
+    oneMore(268);
+    expect(shown.items[0]!.id).toBe("ask-3");
+    expect(shown.hasMore).toBe(true);
+  });
+
+  it.each<[string, Item[], string]>([
+    ["a picture and its words", [picture("ask#0", 300), item("ask#1", 300, "Question", "user")], "ask#0"],
+    ["a picture alone", [picture("ask#0", 300)], "ask#0"],
+    ["view errors and its words", [item("ask#0", 300, "<persona-view-errors>\nBroken\n</persona-view-errors>", "user"), item("ask#1", 300, "Question", "user")], "ask#1"],
+    ["a message taken back", [{ ...item("ask#0", 300, "Question", "user"), withdrawn: true } as Item], ""],
+  ])("finds the newest turn drawn: %s", async (_what, blocks, row) => {
+    // Without a row of its own the newest message belongs to the turn before it.
+    const down: Record<string, number> = { "old#0": 0, "mid#0": 1, "last#0": 2, ...(row && { [row]: 3 }) };
+    render({ isFollowing: () => true, viewsDown: (block) => down[block] });
+    await answer({ history: "v1", items: [item("first", 1)], to_seq: 1, has_more: false });
+    push({ history: "v1", items: [picture("old#0", 2), item("old#1", 2, "Question", "user"), ...steps(2, 80), picture("mid#0", 100), ...steps(100, 80), item("last#0", 200, "Question", "user"), ...steps(200, 80), ...blocks], from_seq: 1, to_seq: 300 });
+    expect(shown.items[0]!.id).toBe(row ? "last#0" : "mid#0");
+  });
+
+  it("lets a few items go too once more than 2,048 are loaded", async () => {
+    const down: Record<string, number> = { "ask-1": 0, "ask-2": 1, "ask-3": 2 };
+    render({ isFollowing: () => true, viewsDown: (block) => down[block] });
+    await answer({ history: "v1", items: [item("ask-1", 1, "Question", "user")], to_seq: 1, has_more: false });
+    push({ history: "v1", items: [item("say-1", 2), item("ask-2", 3, "Question", "user"), item("say-2", 4), item("ask-3", 5, "Question", "user"), ...steps(5, 2043)], from_seq: 1, to_seq: 2048 });
+    expect(shown.items).toHaveLength(2048);
+    oneMore(2049);
+    expect(shown.items[0]!.id).toBe("ask-2");
+    expect(shown.items).toHaveLength(2047);
+  });
+
+  it.each([
+    ["when no turn can go", 1, [item("ask#0", 1, "Question", "user"), item("say", 1)]],
+    ["when only the first loaded one could, a picture and its words", 2, [picture("ask#0", 1), item("ask#1", 1, "Question", "user")]],
+  ])("cuts to the newest items past 2,048 %s", async (_when, next, first) => {
+    render({ isFollowing: () => true, viewsDown: (block) => (({ "ask#0": 0.5, "next#0": next }) as Record<string, number>)[block] });
+    await answer({ history: "v1", items: first, to_seq: 1, has_more: false });
+    push({ history: "v1", items: [item("next#0", 2, "Question", "user"), ...steps(2, 2045)], from_seq: 1, to_seq: 2047 });
+    expect(shown.items).toHaveLength(2048);
+    oneMore(2048);
+    expect(shown.items).toHaveLength(128);
   });
 
   it("keeps a reader's window when new turns first cross the limit", async () => {
@@ -1391,6 +1453,59 @@ describe("stale-while-revalidate freshness", () => {
         await fail();
         expect(ids()).toEqual(["question", "answer"]);
         expect(shown.hasMore).toBe(true);
+      });
+    });
+
+    // The saved turns are on screen at once, the older ones and the hub's answer are both on their way (#42166).
+    describe("with older history in IndexedDB, left a moment ago", () => {
+      let deeper: ((page: FeedCache | null) => void)[] = [];
+      let written: FeedCache[] = [];
+      const deep = (patch: Partial<FeedCache> = {}) => saved({
+        items: [item("old-q", 1, "Older", "user"), item("old-a", 2), item("question", 10, "Question", "user"), item("answer", 11, "Cached answer")],
+        coveredSeq: 11, hasMore: false, ...patch,
+      });
+      const hydrate = (page: FeedCache | null) => act(async () => { deeper.pop()!(page); await Promise.resolve(); await Promise.resolve(); });
+      const later: ItemsPage = { history: "v1", items: [item("q20", 20, "Later", "user"), item("a21", 21)], to_seq: 21, has_more: true };
+      beforeEach(() => {
+        vi.stubGlobal("indexedDB", {});
+        deeper = [];
+        written = [];
+        const runner = feedCacheRunner as Required<typeof feedCacheRunner>;
+        const run = runner.run;
+        vi.spyOn(runner, "run").mockImplementation((op: number, ...args: unknown[]) => {
+          if (op === 5) return new Promise<FeedCache | null>((done) => { deeper.push(done); });
+          if (op === 4) { written.push(args[1] as FeedCache); return undefined; }
+          return run(op, ...args);
+        });
+        writeFeedCache(scope, saved({ coveredSeq: 11 }));
+        clearMemoryPages(); // a reload: only localStorage and IndexedDB are left
+        render();
+        expect(ids()).toEqual(["question", "answer"]);
+      });
+
+      it("takes in all that is new when the hub says it answers from the saved end, and joins the older ones", async () => {
+        expect(calls[0].path).toContain("after_seq=11");
+        await answer({ history: "v1", items: [item("q13", 13, "Next", "user"), item("a14", 14), item("q20", 20, "Later", "user"), item("a21", 21)], from_seq: 11, to_seq: 21 });
+        await settle();
+        await hydrate(deep());
+        expect(ids()).toEqual(["old-q", "old-a", "question", "answer", "q13", "a14", "q20", "a21"]);
+        expect(shown.hasMore).toBe(false);
+        expect(written.at(-1)).toMatchObject({ whole: true });
+      });
+
+      it("does not hide the turns between when only the newest page came: paging brings them", async () => {
+        await answer({ history: "v1", items: [item("q13", 13, "Next", "user"), item("a21", 21)], to_seq: 21 }); // an older hub: from where, it does not say
+        await settle();
+        expect(calls[0].path).toContain("turns=2");
+        await answer(later);
+        await hydrate(deep());
+        expect(ids()).toEqual(["q20", "a21"]);
+        expect(shown.hasMore).toBe(true);
+        act(() => { void shown.loadEarlier(); });
+        expect(calls[0].path).toContain("before_seq=20");
+        await answer({ history: "v1", items: [item("question", 10, "Question", "user"), item("answer", 11), item("q13", 13, "Next", "user"), item("a14", 14)], has_more: true });
+        expect(ids()).toEqual(["question", "answer", "q13", "a14", "q20", "a21"]);
+        expect(written.every((page) => page.whole)).toBe(true);
       });
     });
 

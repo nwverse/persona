@@ -18,13 +18,16 @@
 <link rel="icon" href="/favicon.png" media="(prefers-color-scheme: light)">
 <link rel="icon" href="/favicon-dark.png" media="(prefers-color-scheme: dark)">
 <link rel="apple-touch-icon" href="/img/apple-touch-icon.png">
-<link rel="preload" href="/fonts/persona-serif.woff" as="font" type="font/woff" crossorigin>
+<link rel="preload" href="/fonts/persona-serif.woff2" as="font" type="font/woff2" crossorigin>
 <script>document.documentElement.classList.add('js')</script>
 <style>
-@font-face{font-family:"Persona Serif";src:url(/fonts/persona-serif.woff) format("woff");font-weight:700;font-display:swap}
+@font-face{font-family:"Persona Serif";src:url(/fonts/persona-serif.woff2) format("woff2");font-weight:700;font-display:swap}
 @font-face{font-family:"JetBrains Mono";src:url(/fonts/jetbrains-mono-latin-400-normal.woff2) format("woff2");font-weight:400;font-display:swap}
 @font-face{font-family:"JetBrains Mono";src:url(/fonts/jetbrains-mono-latin-600-normal.woff2) format("woff2");font-weight:600;font-display:swap}
 @font-face{font-family:"Unbounded";src:url(/fonts/unbounded-latin-800-normal.woff2) format("woff2");font-weight:800;font-display:swap}
+@font-face{font-family:"Persona Serif Fallback";src:local("Noto Serif CJK SC Bold"),local("Source Han Serif SC Bold"),local("Songti SC Bold");font-weight:700;size-adjust:100%;ascent-override:115.1%;descent-override:28.6%;line-gap-override:0%}
+@font-face{font-family:"JetBrains Mono Fallback";src:local("Courier New"),local("Liberation Mono"),local("DejaVu Sans Mono");font-weight:400 600;size-adjust:100%;ascent-override:102%;descent-override:30%;line-gap-override:0%}
+@font-face{font-family:"Unbounded Fallback";src:local("Helvetica Bold"),local("Arial Bold"),local("Liberation Sans Bold");font-weight:800;size-adjust:134.6%;ascent-override:73.92%;descent-override:18.2%;line-gap-override:0%}
 
 :root{
   /* palette: the mascot and the paper it sits on in the app icon */
@@ -44,10 +47,10 @@
   --go:#1E9C5F;         /* done */
   --go-text:#146B41;
 
-  --serif:"Persona Serif","Noto Serif CJK SC","Source Han Serif SC","Songti SC",serif;
+  --serif:"Persona Serif","Persona Serif Fallback","Noto Serif CJK SC","Source Han Serif SC","Songti SC",serif;
   --sans:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC",sans-serif;
-  --mono:"JetBrains Mono","Noto Sans Mono CJK SC",ui-monospace,SFMono-Regular,Menlo,monospace;
-  --mark:"Unbounded",var(--sans);
+  --mono:"JetBrains Mono","JetBrains Mono Fallback","Noto Sans Mono CJK SC",ui-monospace,SFMono-Regular,Menlo,monospace;
+  --mark:"Unbounded","Unbounded Fallback",var(--sans);
 
   --stroke:2.5px solid var(--ink);
   --lift:0 22px 34px -22px rgba(23,22,29,.45);
@@ -59,7 +62,10 @@ html{-webkit-text-size-adjust:100%;scroll-behavior:smooth}
 body{margin:0;background:var(--sky);color:var(--ink);font:400 17px/1.75 var(--sans);-webkit-font-smoothing:antialiased}
 a{color:inherit}
 img{display:block;max-width:100%;height:auto}
-code{font-family:var(--mono)}
+h1,h2,h3{text-wrap:balance}
+p,.lede,.sec-lede,.cta-note{text-wrap:pretty}
+code{font-family:var(--mono);font-size:0.875em}
+pre code{font-size:inherit}
 button{font:inherit;color:inherit}
 :focus-visible{outline:3px solid var(--ink);outline-offset:3px;border-radius:6px}
 .wrap{width:var(--page);margin:0 auto}
@@ -89,7 +95,7 @@ button{font:inherit;color:inherit}
 
 /* ---------- type ---------- */
 h1,h2{font-family:var(--serif);font-weight:700;font-feature-settings:"palt";letter-spacing:-.01em;margin:0}
-h2{font-size:clamp(32px,4vw,52px);line-height:1.15;text-wrap:balance}
+h2{font-size:clamp(32px,4vw,52px);line-height:1.15}
 .sec-lede{max-width:36em;margin:18px 0 0;color:var(--body)}
 section.block{padding:88px 0;border-top:2px solid var(--sky-line)}
 .two{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:56px;align-items:start}
@@ -204,7 +210,6 @@ h1 .say path{fill:none;stroke:var(--cheek);stroke-width:7;stroke-linecap:round}
 .src{display:grid;grid-template-columns:112px minmax(0,1fr);gap:20px;align-items:start;padding:20px 22px;background:var(--paper);border:var(--stroke);border-radius:var(--r);box-shadow:var(--lift)}
 .src .tag{justify-self:start;padding:5px 11px;border-radius:999px;background:var(--ink);color:var(--paper);font:600 13px/1.2 var(--sans);white-space:nowrap}
 .src p{margin:0;font-size:16px;line-height:1.7;color:var(--body)}
-.src code{font-size:14px}
 
 /* ---------- machines ---------- */
 .net{display:grid;grid-template-columns:minmax(0,220px) 1fr minmax(0,240px) 1fr minmax(0,270px);align-items:center;margin:48px 0 0}
@@ -256,7 +261,7 @@ h1 .say path{fill:none;stroke:var(--cheek);stroke-width:7;stroke-linecap:round}
 .ext.yours{background:transparent;border-style:dashed;box-shadow:none}
 .ext.yours .kind{background:var(--paper)}
 .market{display:flex;flex-wrap:wrap;align-items:center;gap:12px 18px;margin:36px 0 0;font-size:16px;color:var(--body)}
-.market code{padding:6px 12px;border-radius:10px;background:var(--ink);color:#E9E8F0;font-size:14px;white-space:nowrap}
+.market code{padding:6px 12px;border-radius:10px;background:var(--ink);color:#E9E8F0;white-space:nowrap}
 
 /* ---------- screens ---------- */
 .shots{margin:40px 0 0}
@@ -287,7 +292,7 @@ h1 .say path{fill:none;stroke:var(--cheek);stroke-width:7;stroke-linecap:round}
 .steps b{display:block;font-size:16px;line-height:1.6}
 .steps li > span{display:block;font-size:14.5px;line-height:1.7;color:var(--body)}
 .steps .cmd{margin:10px 0 0}
-.steps li > span code,.faq p code{padding:1px 6px;border-radius:6px;background:var(--sky-tint);color:var(--ink);font-size:.9em;white-space:nowrap}
+.steps li > span code,.faq p code{padding:1px 6px;border-radius:6px;background:var(--sky-tint);color:var(--ink);white-space:nowrap}
 
 /* ---------- privacy ---------- */
 .lockmark{display:block;width:66px;height:66px;margin-bottom:24px;padding:13px;background:var(--paper);border:var(--stroke);border-radius:18px;box-shadow:var(--lift)}
@@ -493,6 +498,8 @@ html:not(.js) .sw::after,.ext.in .sw::after{transform:translateX(16px)}
   .run,.bus .node::after,.node.hubnode::after,.online::after,.timeline li.needs::after,.typing::after{display:none}
   .js h1 .say path{stroke-dashoffset:0}
 }
+
+.top nav a.ver,.status,#badge,.timeline time,.steps li::before,.dl-btn small,.mc .ln,.tasks li small{font-variant-numeric:tabular-nums}
 </style>
 </head>
 <body>

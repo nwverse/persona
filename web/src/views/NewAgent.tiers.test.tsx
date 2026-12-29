@@ -436,7 +436,7 @@ describe("New agent: presets (#2225)", () => {
     // Pick a listed-mode preset, then explicitly reset to Follow launcher: must NOT fall back to tier.permission_mode.
     await pick("preset:grok-bypass");
     const followBtn = [...document.body.querySelectorAll<HTMLButtonElement>('[data-testid="new-agent-provider-modes"] button')]
-      .find((b) => b.textContent?.trim() === "跟随启动器")!;
+      .find((b) => b.textContent?.trim() === "沿用电脑设置")!;
     act(() => followBtn.click());
     await flush();
     act(() => button("启动").click());
@@ -478,7 +478,7 @@ describe("New agent: presets (#2225)", () => {
     await open();
     await pick("preset:grok-default");
     const followBtn = [...document.body.querySelectorAll<HTMLButtonElement>('[data-testid="new-agent-provider-modes"] button')]
-      .find((b) => b.textContent?.trim() === "跟随启动器")!;
+      .find((b) => b.textContent?.trim() === "沿用电脑设置")!;
     act(() => followBtn.click());
     await flush();
     act(() => button("启动").click());
@@ -567,7 +567,7 @@ describe("New agent: presets (#2225)", () => {
     await flush();
     await open();
     await pick("preset:agy-accept");
-    act(() => button("跟随启动器").click());
+    act(() => button("沿用电脑设置").click());
     await flush();
     act(() => button("启动").click());
     expect(launched[3]).toMatchObject({ launcher: "agy" });

@@ -7,6 +7,7 @@ import { CONTEXT_NAMES, MCP_SERVER_NAMES } from '../../runtime-sdk/lib/compat.js
 import { page } from '../../runtime-sdk/index.js'
 import {
   agyModeToPersona,
+  canonicalizeManagedBrainPath,
   cleanAssistantText,
   cleanGenericOutput,
   cleanUserText,
@@ -2118,44 +2119,94 @@ describe('antigravity transcript and tool mapping', () => {
     assert.equal(thinkAndText[2].id, thinkOnly[1].id)
   })
 
-  it('preserves trailingSupervision and ownerModel across /compact following a supervision turn', () => {
-    const supInput = '<persona-context kind="message-source" title="">\n{"kind":"supervision","relay_id":"r-compact"}\n</persona-context>\nCheck task progress.'
-    const steps = [
-      { step_index: 0, type: 'USER_INPUT', content: 'Owner request', status: 'DONE', created_at: '2026-12-24T10:00:00Z' },
-      { step_index: 1, type: 'PLANNER_RESPONSE', content: 'Owner reply', model: 'gemini-neon-low', status: 'DONE', created_at: '2026-12-24T10:00:01Z' },
-      { step_index: 2, type: 'USER_INPUT', content: supInput, status: 'DONE', created_at: '2026-12-24T10:01:00Z' },
-      { step_index: 3, type: 'PLANNER_RESPONSE', content: 'Supervision reply', model: 'gemini-helium-high', status: 'DONE', created_at: '2026-12-24T10:01:01Z' },
-      { step_index: 4, type: 'USER_INPUT', content: '/compact', status: 'DONE', created_at: '2026-12-24T10:02:00Z' },
-      { step_index: 5, type: 'PLANNER_RESPONSE', content: 'Compacted summary', model: 'gemini-helium-high', status: 'DONE', created_at: '2026-12-24T10:02:01Z' },
-    ]
-    const full = stepsToItems(steps)
-    assert.equal(full.usage.ownerModel, 'gemini-neon-low')
-    assert.equal(full.usage.hasSupervision, true)
-    assert.equal(full.usage.trailingSupervision, true)
+  it('canonicalizes managed Antigravity profile brain paths across tool inputs and file links while preserving off-limits paths (#45523)', () => {
+    const profileBrain = '/home/demo/.persona/agy-profiles/oauth/home/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/scratch/preview.png'
+    const sharedBrain = '/home/demo/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/scratch/preview.png'
 
-    const summary = stepsToItems(steps, { summaryOnly: true })
-    assert.equal(summary.usage.ownerModel, 'gemini-neon-low')
-    assert.equal(summary.usage.hasSupervision, true)
-    assert.equal(summary.usage.trailingSupervision, true)
+    assert.equal(canonicalizeManagedBrainPath(profileBrain), sharedBrain)
+    assert.equal(
+      canonicalizeManagedBrainPath('/home/demo/.persona/agy-profiles/work_1/home/.gemini/antigravity-cli/brain'),
+      '/home/demo/.gemini/antigravity-cli/brain',
+    )
+    assert.equal(
+      canonicalizeManagedBrainPath('/home/demo/.persona/agy-profiles/work-1/home/.gemini/antigravity-cli/brain/'),
+      '/home/demo/.gemini/antigravity-cli/brain/',
+    )
+    assert.equal(
+      canonicalizeManagedBrainPath('C:\\Users\\demo\\.persona\\agy-profiles\\oauth\\home\\.gemini\\antigravity-cli\\brain\\sid\\scratch\\a.png'),
+      'C:\\Users\\demo\\.gemini\\antigravity-cli\\brain\\sid\\scratch\\a.png',
+    )
+    assert.equal(
+      canonicalizeManagedBrainPath('C:/Users/demo/.persona/agy-profiles/oauth/home/.gemini/antigravity-cli/brain/sid/scratch/a.png'),
+      'C:/Users/demo/.gemini/antigravity-cli/brain/sid/scratch/a.png',
+    )
 
-    const targeted = stepsToItems(steps, { targetItemId: '5#0' })
-    assert.equal(targeted.usage.ownerModel, 'gemini-neon-low')
-    assert.equal(targeted.usage.hasSupervision, true)
-    assert.equal(targeted.usage.trailingSupervision, true)
+    // Non-brain profile files, traversal, invalid profile IDs, and malformed paths stay untouched so pathguard blocks them.
+    for (const untouched of [
+      '/home/demo/.persona/agy-profiles/oauth/home/.gemini/antigravity-cli/antigravity-oauth-token-unified',
+      '/home/demo/.persona/agy-profiles/oauth/home/.gemini/antigravity-cli/settings.json',
+      '/home/demo/.persona/agy-profiles/oauth/home/.gemini/antigravity-cli/brain/../antigravity-oauth-token-unified',
+      '/home/demo/.persona/agy-profiles/oauth/home/.gemini/antigravity-cli/brain/sid/../../settings.json',
+      '/home/demo/.persona/agy-profiles/oauth/home/.gemini/antigravity-cli/brain/./sid/a.png',
+      '/home/demo/.persona/agy-profiles/oauth/home/.gemini/antigravity-cli/brain//sid/a.png',
+      '/home/demo/.persona/agy-profiles/oauth/home/.gemini/antigravity-cli/brain/sid/a.png//',
+      '/home/demo/.persona/agy-profiles/default/home/.gemini/antigravity-cli/brain/sid/a.png',
+      '/home/demo/.persona/agy-profiles/native/home/.gemini/antigravity-cli/brain/sid/a.png',
+      '/home/demo/.persona/agy-profiles/OAuth/home/.gemini/antigravity-cli/brain/sid/a.png',
+      '/.persona/agy-profiles/oauth/home/.gemini/antigravity-cli/brain/sid/a.png',
+      '/home/demo/project/output/teaser.png',
+    ]) {
+      assert.equal(canonicalizeManagedBrainPath(untouched), untouched, `untouched: ${untouched}`)
+    }
 
-    const windowed = stepsToItems(steps, { minSeq: 3 })
-    assert.equal(windowed.usage.ownerModel, 'gemini-neon-low')
-    assert.equal(windowed.usage.hasSupervision, true)
-    assert.equal(windowed.usage.trailingSupervision, true)
+    // Tool inputs (working live steps + exported transcript + permission cards) project the canonical shared brain path.
+    assert.deepEqual(mapToolInput('read_file', { Path: profileBrain }), { file_path: sharedBrain })
+    assert.deepEqual(mapToolInput('view_file', { AbsolutePath: profileBrain }), { file_path: sharedBrain })
+    assert.deepEqual(mapToolInput('write_file', { Path: profileBrain, Content: 'ok' }), { file_path: sharedBrain, content: 'ok' })
+    assert.deepEqual(mapToolInput('edit_file', { Path: profileBrain, Target: 'a', Replacement: 'b' }), { file_path: sharedBrain, old_string: 'a', new_string: 'b' })
+    assert.deepEqual(mapToolInput('grep_search', { Query: 'x', SearchPath: '/home/demo/.persona/agy-profiles/oauth/home/.gemini/antigravity-cli/brain/sid' }), {
+      pattern: 'x',
+      path: '/home/demo/.gemini/antigravity-cli/brain/sid',
+    })
+    assert.deepEqual(mapToolInput('find_by_name', { Pattern: '*.png', SearchDirectory: '/home/demo/.persona/agy-profiles/oauth/home/.gemini/antigravity-cli/brain/sid' }), {
+      pattern: '*.png',
+      path: '/home/demo/.gemini/antigravity-cli/brain/sid',
+    })
+    assert.equal(
+      mapToolCall('write_file', {
+        Path: '/home/demo/.persona/agy-profiles/oauth/home/.gemini/antigravity-cli/brain/sid/plan.md',
+        Content: '# Plan',
+        ArtifactMetadata: { RequestFeedback: true, Summary: 'Plan', UserFacing: true },
+      }).toolInput.file_path,
+      '/home/demo/.gemini/antigravity-cli/brain/sid/plan.md',
+    )
+    assert.equal(
+      mapPermissionToolCall({ name: 'read_file', rawInput: { Path: profileBrain } }).toolInput.file_path,
+      sharedBrain,
+    )
 
-    const withNextOwner = [
-      ...steps,
-      { step_index: 6, type: 'USER_INPUT', content: 'Next owner turn', status: 'DONE', created_at: '2026-12-24T10:03:00Z' },
-      { step_index: 7, type: 'PLANNER_RESPONSE', content: 'Next owner reply', model: 'gemini-neon-high', status: 'DONE', created_at: '2026-12-24T10:03:01Z' },
-    ]
-    const afterOwner = stepsToItems(withNextOwner, { summaryOnly: true })
-    assert.equal(afterOwner.usage.ownerModel, 'gemini-neon-high')
-    assert.equal(afterOwner.usage.hasSupervision, true)
-    assert.equal(afterOwner.usage.trailingSupervision, undefined)
+    // Live overlay and exported transcript both emit the identical canonical file_path.
+    const step = {
+      step_index: 1,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      tool_calls: [{ name: 'read_file', args: { Path: profileBrain } }],
+    }
+    assert.equal(stepsToItems([step]).items[0].tool_input.file_path, sharedBrain)
+
+    // Assistant file:// links and inline images rewrite managed brain paths while rejecting encoded traversal.
+    assert.equal(
+      cleanAssistantText(`See [preview](file://${profileBrain}#L1) and ![img](file:///C%3a/Users/demo/.persona/agy-profiles/work-1/home/.gemini/antigravity-cli/brain/sid/a.png).`),
+      `See [preview](${sharedBrain}#L1) and ![img](C:/Users/demo/.gemini/antigravity-cli/brain/sid/a.png).`,
+    )
+    assert.equal(
+      cleanAssistantText('[encoded-escape](file:///home/demo/.persona/agy-profiles/oauth/home/.gemini/antigravity-cli/brain/%2e%2e/antigravity-oauth-token-unified)'),
+      '[encoded-escape](/home/demo/.persona/agy-profiles/oauth/home/.gemini/antigravity-cli/brain/%2e%2e/antigravity-oauth-token-unified)',
+    )
+    assert.equal(
+      cleanAssistantText('[token](file:///home/demo/.persona/agy-profiles/oauth/home/.gemini/antigravity-cli/antigravity-oauth-token-unified)'),
+      '[token](/home/demo/.persona/agy-profiles/oauth/home/.gemini/antigravity-cli/antigravity-oauth-token-unified)',
+    )
   })
 })

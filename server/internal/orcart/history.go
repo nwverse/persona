@@ -91,8 +91,8 @@ func historyErr(r *historyRefusal) error {
 // Journal reads one page of agentSession.history: direction "tail" (the newest limit items, no cursor), "before" (the
 // items before cursor) or "after" (the items written or revised after cursor, a catch-up; each as it is now, in its
 // first place). limit is 1–200; Orca counts the rows of the chat's own agent by it, its subagents' come on top, and it
-// gives fewer when they are long. The error of a cursor Orca cannot go on from is a JournalReset; one past the journal's
-// end is refused too, so its newest rows are only in a "tail".
+// gives fewer when they are long. A message Orca still holds is not among them yet (placed). The error of a cursor Orca
+// cannot go on from is a JournalReset; one past the journal's end is refused too, so its newest rows are only in a "tail".
 func (c *Client) Journal(ctx context.Context, sessionID, direction string, cursor *HistoryCursor, limit int) (*HistoryPage, error) {
 	if sessionID == "" {
 		return nil, fmt.Errorf("orca history: session id is required")
@@ -119,7 +119,8 @@ func (c *Client) Journal(ctx context.Context, sessionID, direction string, curso
 			Window    struct {
 				NextCursor *HistoryCursor `json:"nextCursor"`
 			} `json:"window"`
-			LiveCursor *HistoryCursor `json:"liveCursor"`
+			LiveCursor  *HistoryCursor  `json:"liveCursor"`
+			Submissions json.RawMessage `json:"submissions"`
 		} `json:"page"`
 	}
 	if err := c.Call(ctx, HistoryTimeout, "agentSession.history", params, &res); err != nil {
@@ -148,6 +149,7 @@ func (c *Client) Journal(ctx context.Context, sessionID, direction string, curso
 	for _, it := range p.Items {
 		p.Live = max(p.Live, it.Sequence)
 	}
+	p.Items = placed(p.Items, res.Page.Submissions)
 	return p, nil
 }
 

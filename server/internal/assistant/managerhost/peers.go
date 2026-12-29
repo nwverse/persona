@@ -22,7 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/recordinghost"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
 type LocalBus interface {
@@ -43,7 +43,7 @@ type SecretFill interface {
 
 type Recording interface {
 	ServeSocket(http.ResponseWriter, *http.Request)
-	RecordingCapture() recordinghost.Capture
+	RecordingCapture() recordingwire.Capture
 }
 
 type Assistant interface {
@@ -85,14 +85,16 @@ func (peers *Peers) NewExtensions(opts extmgr.Options, bus LocalBus, assistant A
 	opts.DispatchCollabTurn = assistant.DispatchCollabTurn
 	opts.Ask, opts.AskPrepared = assistant.AskCard, assistant.AskPreparedCard
 	opts.SecretFillReady, opts.ApproveSecretFill = assistant.SecretFillReady, assistant.ApproveSecretFill
-	opts.AssistantSocket, opts.RecordingCapture = assistant.ServeSocket, assistant.RecordingCapture
+	opts.AssistantSocket = assistant.ServeSocket
+	opts.RecordingCapture = func() any { return assistant.RecordingCapture() }
 	if bridge, ok := assistant.(interface{ RecordingBridge() any }); ok {
 		opts.RecordingBridge = bridge.RecordingBridge
 	}
+	var recordingWriter *meetingbook.RecordingRuntime
 	if runtime, ok := assistant.(interface {
 		RecordingRuntime() *meetingbook.RecordingRuntime
 	}); ok {
-		opts.RecordingRuntime = runtime.RecordingRuntime()
+		recordingWriter = runtime.RecordingRuntime()
 	}
 	if opts.ClaimedModule == nil {
 		if store, ok := opts.Store.(healthhost.OwnershipStore); ok {
@@ -132,7 +134,13 @@ func (peers *Peers) NewExtensions(opts extmgr.Options, bus LocalBus, assistant A
 		}
 		return healthSpace.Admit(ctx, extensionID, toolID, call, binding)
 	}
+	// The recording module owns its private bridges and run credentials; this
+	// is the single composition registration the extension manager reaches
+	// through the generic Runtime seam.
+	var currentManager *extmgr.Manager
+	AttachRecording(&opts, recordingWriter, func() *extmgr.Manager { return currentManager })
 	healthManager = extmgr.New(opts)
+	currentManager = healthManager
 	host := healthManager
 	healthSpace = healthtell.NewSpacePolicy(host)
 	peers.host.Store(&generation{host, host.Run})

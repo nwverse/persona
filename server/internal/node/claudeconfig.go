@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -28,42 +27,22 @@ type ClaudeSetting struct {
 	IgnoredValue string   `json:"ignored_value,omitempty"` // stored but not applied by Claude Code
 }
 
-// claudeSettings is the node-shaped view of the sink catalog, kept as a package var because launcher model selection
-// and the config RPCs iterate it.
-var claudeSettings = func() []ClaudeSetting {
-	specs := claude.SettingsCatalog()
-	out := make([]ClaudeSetting, len(specs))
-	for i, s := range specs {
-		out[i] = ClaudeSetting{
-			Key: s.Key(), Title: s.Title(), Detail: s.Detail(), Type: s.Type(),
-			Options: s.Options(), Default: s.Default(),
-		}
-	}
-	return out
-}()
-
 // claudeSettingsPath is settings.json of the config directory most running claudes use (claudedirs.go).
-func (n *Node) claudeSettingsPath() string { return settingsFile(n.primaryClaudeDir()) }
+func (n *Node) claudeSettingsPath() string { return claude.ResolveSettingsFile(n.primaryClaudeDir()) }
 
 // claudeSettingsPaths: settings.json of every config directory, each file once. A machine setting applies to all of
 // them, whichever profile a claude runs with.
 func (n *Node) claudeSettingsPaths() []string {
 	var out []string
 	for _, d := range n.claudeConfigDirs() {
-		if p := settingsFile(d); !slices.Contains(out, p) {
+		if p := claude.ResolveSettingsFile(d); !slices.Contains(out, p) {
 			out = append(out, p)
 		}
 	}
 	return out
 }
 
-func settingsFile(dir string) string {
-	p := claude.SettingsFilePath(dir)
-	if real, err := filepath.EvalSymlinks(p); err == nil {
-		return real // the file may be a symlink into a dotfiles repo; edit the target
-	}
-	return p
-}
+func settingsFile(dir string) string { return claude.ResolveSettingsFile(dir) }
 
 func (n *Node) readClaudeSettings() (map[string]any, error) {
 	return readSettingsFile(n.claudeSettingsPath())

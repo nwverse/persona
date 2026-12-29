@@ -71,12 +71,19 @@ that statement whenever the cookie behavior changes.
   the diagrams.
 - **Assets** come from `scripts/assets/make_site_assets.py`: `site/public/img/recording.webp` and
   `recording-en.webp` (copies of `docs/assets/readme/hero-dark.zh-CN.webp` and `hero-dark.webp` for the matching page
-  language), `site/public/img/paper.webp` (the mascot cut from the Apple Vision Pro icon's front layer) and `site/public/fonts/persona-serif.woff`, Noto Serif CJK SC Bold cut down to the characters of
-  the **Chinese** pages' `h1`, `h2` and `.hello`. English headings use the system serif stack (`Iowan Old Style`,
-  Palatino, Georgia), so they need no downloaded CJK or new Latin font and are deliberately not inputs to the subsetter.
+  language), `site/public/img/paper.webp` (the mascot cut from the Apple Vision Pro icon's front layer) and `site/public/fonts/persona-serif.woff2`, Noto Serif CJK SC Bold cut down to the characters of
+  the **Chinese** pages' `h1`, `h2` and `.hello`. Chinese pages preload the WOFF2 file; English pages skip preloading it
+  and restrict the subset and its fallback to CJK via `unicode-range` so the few Latin letters in the subset cannot split
+  English words across typefaces. English headings keep their system serifs (Iowan Old Style, Palatino, Georgia).
+  Subsetting requires fontTools with Brotli support (`fonttools[woff]`).
   **After editing any Chinese text in those elements, run `python3 scripts/assets/make_site_assets.py serif`**, or the
   new characters fall back to the visitor's own serif. The source font is not in the repository; the script finds a
   system copy or takes `--serif-font`.
+- **Font fallbacks** use hhea ascent and absolute descent divided by units per em and by the size adjustment.
+  All four faces have 1000 units per em and zero line gap. Noto Serif CJK matches Persona Serif's full-em Han
+  advances (1151/286 ascent/descent). Courier matches both JetBrains Mono weights at 600 units (1020/300).
+  For Unbounded (995/245), the mean advance of A–Z and a–z is 825.52 units versus 613.31 for Helvetica Bold,
+  giving a 134.6% size adjustment. Keep the inline declarations in sync across all six pages.
 - **Motion** only starts with JavaScript; without it every section is visible and static, and with reduced motion
   the page shows its finished state (the switches on, the underline drawn, no moving packets).
 - **The version in the top bar** is the latest stable GitHub release from `/releases/data.json` ("最新 v0.4.0"), the

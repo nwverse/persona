@@ -376,6 +376,9 @@ func TestUnrestrictedFullSessionStartsWithoutVisitorMark(t *testing.T) {
 	w.restart(w.db)
 	peer := w.overBus()
 	ctx := t.Context()
+	w.hub.vmu.Lock()
+	before := len(w.hub.guests) // the world's own conversations started before this turn
+	w.hub.vmu.Unlock()
 
 	var out map[string]any
 	if err := peer.Call(ctx, assistantwire.MethodLarkxDMGuest, assistantwire.LarkxDMGuestTurn{
@@ -386,22 +389,6 @@ func TestUnrestrictedFullSessionStartsWithoutVisitorMark(t *testing.T) {
 		ExpiresAt: time.Now().Add(time.Hour),
 	}, &out); err != nil {
 		t.Fatalf("unrestricted full turn failed: %v", err)
-	}
-
-	w.hub.vmu.Lock()
-	var send map[string]any
-	for _, candidate := range w.hub.starts {
-		if _, ok := candidate["new_session_id"]; ok {
-			send = candidate
-			break
-		}
-	}
-	w.hub.vmu.Unlock()
-	if send == nil {
-		t.Fatal("assistant.send start was not recorded")
-	}
-	if value, exists := send["visitor"]; exists {
-		t.Fatalf("unrestricted start carried visitor=%v: %+v", value, send)
 	}
 
 	var book map[string]struct {
@@ -416,12 +403,28 @@ func TestUnrestrictedFullSessionStartsWithoutVisitorMark(t *testing.T) {
 	if rec.SessionID == "" || !rec.FullSession || !rec.Unrestricted {
 		t.Fatalf("unrestricted record = %+v", rec)
 	}
+
+	// The start of this turn's session: started after the turn began, under the id the DM record keeps.
+	w.hub.vmu.Lock()
+	var sends []map[string]any
+	for _, candidate := range w.hub.guests[before:] {
+		if candidate["new_session_id"] == rec.SessionID {
+			sends = append(sends, candidate)
+		}
+	}
+	w.hub.vmu.Unlock()
+	if len(sends) != 1 {
+		t.Fatalf("assistant.send starts of %s in this turn = %d, want 1", rec.SessionID, len(sends))
+	}
+	if value, exists := sends[0]["visitor"]; exists {
+		t.Fatalf("unrestricted start carried visitor=%v: %+v", value, sends[0])
+	}
 	if c := w.on("unrestricted session", rec.SessionID, true); len(c.Tools()) == 0 || !slices.Contains(c.Tools(), "mail_list") {
 		t.Fatalf("unrestricted session should expose ordinary Persona tools: %v", c.Tools())
 	}
 }
 
-// ADV-8: while assistant.origins is unreadable, VisitorOf answers larkxdm.Unsure; the manager must
+// ADV-8: while assistant.origins is unreadable, requestrole.VisitorTree answers larkxdm.Unsure; the manager must
 // never vouch visitor=true onto the owner's main conversation or owner's Agent (existing-session
 // SendParams strips and omits visitor; AgentStartParams resume refuses retryably without marking).
 func TestVisitorUnsureDoesNotMarkOwnerSessions(t *testing.T) {

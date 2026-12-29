@@ -90,3 +90,81 @@ func ReadOnlySocketCommand(command string) bool {
 		return false
 	}
 }
+
+// readOnlyAllowedSocketEvents is the default-deny allowlist of core WebSocket event types
+// forwarded unchanged to roleReadOnly clients. Event types that require scope, space-session,
+// or private-card filtering are handled explicitly in the hub's readOnlySocketFrame; every unlisted
+// event type (including custom third-party extension events and non-core manager broadcasts)
+// is dropped by default.
+var readOnlyAllowedSocketEvents = map[string]bool{
+	// Transport / protocol
+	"hello":            true,
+	"client_hello_ack": true,
+	"features_changed": true, // the features its hello had, never the placements owner
+	"pong":             true,
+	"error":            true,
+	"hub_restarting":   true,
+
+	// Shell bootstrap (Group A)
+	"machines":   true,
+	"managers":   true,
+	"endpoints":  true,
+	"navigation": true,
+	"fleet":      true,
+	"desktops":   true,
+
+	// Core views (Group B)
+	"directions":           true,
+	"todos":                true,
+	"inbox":                true,
+	"agents":               true,
+	"agents.prefs":         true,
+	"agents.triage":        true,
+	"mutes":                true,
+	"pins":                 true,
+	"interaction_resolved": true,
+}
+
+// ReadOnlySocketEvent reports whether a core event goes to a roleReadOnly socket unchanged.
+func ReadOnlySocketEvent(event string) bool { return readOnlyAllowedSocketEvents[event] }
+
+// readOnlyScopedSocketEvents declares events that reach a read-only socket only with the named scope.
+var readOnlyScopedSocketEvents = map[string]string{
+	"health_intake":   ReadOnlyScopeHealth,
+	"health_items":    ReadOnlyScopeHealth,
+	"health_strength": ReadOnlyScopeHealth,
+}
+
+// ReadOnlySocketEventAccess classifies an event for a read-only socket: allowed is true when it may be sent, and
+// scoped is true when the event is scope-gated (a missing scope drops it). Unknown events fall through to the
+// caller's event filtering.
+func ReadOnlySocketEventAccess(event string, scopes []string) (allowed, scoped bool) {
+	if readOnlyAllowedSocketEvents[event] {
+		return true, false
+	}
+	scope, ok := readOnlyScopedSocketEvents[event]
+	if !ok {
+		return false, false
+	}
+	return slices.Contains(scopes, scope), true
+}
+
+// ScopedSocketCommand: scoped sockets can follow conversations and check connectivity.
+func ScopedSocketCommand(command string) bool {
+	switch command {
+	case "subscribe", "unsubscribe", "ping":
+		return true
+	default:
+		return false
+	}
+}
+
+// ScopedSocketEvent recognizes frames supported by a scoped chat socket.
+func ScopedSocketEvent(event string) bool {
+	switch event {
+	case "hello", "pong", "sessions", "items", "delta", "live":
+		return true
+	default:
+		return false
+	}
+}

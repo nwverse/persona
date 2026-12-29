@@ -6,12 +6,19 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import persona.core.contracts.Session
+import persona.core.contracts.SessionChildren
 import persona.core.contracts.Supervision
 import persona.core.contracts.TaskReview
 import persona.core.contracts.Todo
 import persona.core.contracts.TodoAgent
 import persona.core.contracts.TodoAsk
+import persona.core.contracts.agentReadVersion
+import persona.core.contracts.generated.AgentPhase
+import persona.core.contracts.generated.AgentView
 import persona.core.contracts.generated.OwnerAsk
+import persona.core.contracts.generated.ReasonAsks
+import persona.core.contracts.generated.ReasonTurn
+import persona.core.contracts.generated.ReasonUnseen
 import persona.core.contracts.generated.TodoDecisionOption
 import persona.core.contracts.generated.TodoListSection
 import persona.core.contracts.generated.TodoReason
@@ -21,6 +28,57 @@ import persona.core.domain.inbox.InboxItem
 import persona.core.domain.sort.AgentPreferences
 
 class OverviewModelTest {
+
+    @Test fun twoReadRepliesClearBeforeTheListCatchesUpAndWorkingMovesToActive() {
+        val first = Session("laptop", "a", state = "unread", rev = 7, updatedAt = "2026-12-03T09:00:00Z",
+            view = AgentView(AgentPhase.Done, ReasonUnseen(), rank = 20))
+        val second = first.copy(sessionId = "b", view = null)
+        val active = first.copy(sessionId = "c", state = "working", view = AgentView(AgentPhase.Working, ReasonTurn(), rank = 30))
+        val seen = listOf(first, second).associate { it.key.path to it.agentReadVersion }
+        fun page(a: Session, b: Session, versions: Map<String, String> = seen) =
+            buildOverviewSnapshot(emptyList(), listOf(a, b, active), emptyList(), seenAgentVersions = versions)
+
+        assertEquals(2, page(first, second, emptyMap()).unread.size)
+        assertEquals("unread-agent:laptop/b", page(first, second, seen - second.key.path).unread.single().key)
+        assertTrue(page(first, second).unread.isEmpty())
+        val replied = page(active.copy(sessionId = "a"), second)
+        assertTrue(replied.unread.isEmpty())
+        assertEquals(setOf("active-agent:laptop/a", "active-agent:laptop/c"), replied.active.map { it.key }.toSet())
+        assertEquals(2, page(first.copy(rev = 8), second.copy(updatedAt = "2026-12-03T10:00:00Z")).unread.size)
+        assertEquals(2, page(first.copy(machineId = "desktop"), second.copy(runtimeMarkedUnread = true)).unread.size)
+    }
+
+    @Test fun readingAParentPreservesItsQuestionAndIndependentSideReply() {
+        val parent = Session("laptop", "a", state = "unread", rev = 7,
+            view = AgentView(AgentPhase.Done, ReasonAsks(question = "Which day?", unseen = true), rank = 20),
+            children = SessionChildren(sides = 1, sidesUnread = 1))
+        val snapshot = buildOverviewSnapshot(emptyList(), listOf(parent), emptyList(),
+            seenAgentVersions = mapOf(parent.key.path to parent.agentReadVersion))
+        val row = snapshot.unread.single() as OverviewUnreadItem.Agent
+        assertEquals(1, row.unreadSides)
+        assertEquals(ReasonAsks(question = "Which day?"), row.session.view?.reason)
+        assertEquals(true, (parent.view!!.reason as ReasonAsks).unseen)
+    }
+
+    @Test fun unreadCompletionsExpireIndividuallyAndOnlySeenSinceThisFinishCounts() {
+        val done = Instant.parse("2026-12-03T09:00:00Z")
+        val task = Todo(id = "first", itemType = "task", doneAt = done.toString())
+        val rows = listOf(
+            task,
+            task.copy(id = "again", doneAt = done.plusSeconds(60).toString(), seenAt = done.toString()),
+            task.copy(id = "seen", seenAt = done.toString()),
+            task.copy(id = "quiet", quiet = true),
+            task.copy(id = "cancelled", cancelledAt = done.toString()),
+            task.copy(id = "personal", itemType = "personal"),
+        )
+        fun at(time: Long) = buildOverviewSnapshot(rows, emptyList(), emptyList(), nowMs = time)
+        val expiry = done.toEpochMilli() + JUST_DONE_MS
+        assertEquals(listOf("unread-todo:again", "unread-todo:first"), at(expiry - 1).unread.map { it.key })
+        assertEquals(expiry, at(expiry - 1).nextFinishExpiryMs)
+        assertEquals("unread-todo:again", at(expiry).unread.single().key)
+        assertEquals(expiry + 60_000, at(expiry).nextFinishExpiryMs)
+        assertEquals(null, at(expiry + 60_000).nextFinishExpiryMs)
+    }
 
     @Test fun greetingBucketsCoverWholeDay() {
         assertEquals(OverviewGreetingBucket.LateNight, overviewGreetingBucket(2))

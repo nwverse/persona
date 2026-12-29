@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -89,8 +90,8 @@ f.register(h)'`},
 		{name: "command substitution", command: `example-api GET /accounts | jq "$(cat filter.jq)"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := larkReadFormattingPipeline(tc.command, gates); got != tc.want {
-				t.Fatalf("larkReadFormattingPipeline()=%v, want %v", got, tc.want)
+			if got := larkgate.LarkReadFormattingPipeline(tc.command, gates); got != tc.want {
+				t.Fatalf("LarkReadFormattingPipeline()=%v, want %v", got, tc.want)
 			}
 		})
 	}

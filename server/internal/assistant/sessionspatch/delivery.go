@@ -58,15 +58,19 @@ type Delivery struct {
 // Delivery rejects unready snapshots on a replacement connection so retained
 // pre-reconnect rows never clear the Hub's unknown states. When allowIncomplete
 // is true (the Hub advertised IncompleteSessions), a live partial snapshot
-// still delivers as a non-pruning whole list on a replacement connection so
-// healthy runtimes and new sessions keep syncing, while leaving full
-// convergence pending until a complete snapshot arrives. When allowIncomplete
-// is false (an older Hub that replaces its whole list on EventFleetSessions),
-// partial replacement snapshots are rejected and Incomplete is never sent.
+// still delivers as a non-pruning whole list so healthy runtimes and new
+// sessions keep syncing, while leaving full convergence pending until a
+// complete snapshot arrives. When allowIncomplete is false (an older Hub that
+// replaces its whole list on EventFleetSessions and prunes omitted IDs on
+// EventFleetSessionsPatch), any live partial snapshot (reconnect, same-generation
+// degradation, or post-reset) is rejected fail-closed and Incomplete is never sent.
 func (h *History) Delivery(machine string, generation *byte, readiness Readiness, segments map[string]*byte, allowIncomplete bool) (Delivery, bool) {
 	prior, published := h.sources[machine]
 	changed := published && prior.generation != generation
-	if changed && (!readiness.listed || (!allowIncomplete && !readiness.complete)) {
+	if changed && !readiness.listed {
+		return Delivery{}, false
+	}
+	if !allowIncomplete && readiness.listed && !readiness.complete {
 		return Delivery{}, false
 	}
 	// Logical roots can remain on the same connection (or have none)
@@ -116,6 +120,13 @@ func (d Delivery) Incomplete() bool { return d.next.incomplete }
 func (d Delivery) Prepare(msg assistantwire.FleetSessions, patches bool) (string, rpc.Marshaled) {
 	msg.Incomplete = d.next.incomplete
 	return d.history.Prepare(msg, patches)
+}
+
+// PrepareDirty attaches this delivery's wire completeness and prepares a
+// fleet.sessions_patch by encoding only dirty and newly added rows when safe.
+func (d Delivery) PrepareDirty(msg assistantwire.FleetSessions, patches bool, dirty map[string]struct{}) (string, rpc.Marshaled) {
+	msg.Incomplete = d.next.incomplete
+	return d.history.PrepareDirty(msg, patches, dirty)
 }
 
 // TellArchived sends this delivery's fleet.archived snapshot carrying its wire

@@ -67,9 +67,11 @@ func TestHealthEndpointsMultiManagerAndRemoteDumpAttribution(t *testing.T) {
 			return map[string]any{}, nil
 		})
 	}
+	h.traffic.flow.NoteDropSlow()
+	h.traffic.flow.NoteFullAbort()
 	resp, ok, err := h.probeDeepHealth(t.Context(), true)
 	resp2, ok2, err2 := h.probeDeepHealth(t.Context(), true)
-	requireThat(t, err == nil && err2 == nil && ok && ok2 && resp.Managers["m-carrier"].Unsupported && resp.Managers["m-carrier"].Circuit.Ready() && resp2.Managers["m-carrier"].Report == nil && carrierProbes.Load() == 1, "carrier: ok=%t/%t probes=%d", ok, ok2, carrierProbes.Load())
+	requireThat(t, err == nil && err2 == nil && ok && ok2 && resp.Backpressure.DropSlowTotal == 1 && resp.Backpressure.FullAbortTotal == 1 && resp.Managers["m-carrier"].Unsupported && resp.Managers["m-carrier"].Circuit.Ready() && resp2.Managers["m-carrier"].Report == nil && carrierProbes.Load() == 1, "carrier: ok=%t/%t probes=%d", ok, ok2, carrierProbes.Load())
 	get := func(addr, path string, fn http.HandlerFunc, want int) []byte {
 		req, rec := httptest.NewRequest(http.MethodGet, path, nil), httptest.NewRecorder()
 		req.RemoteAddr = addr

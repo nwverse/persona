@@ -32,6 +32,10 @@ func (h *docBriefStubHost) DocBriefMode(context.Context) outboundcompose.Mode {
 	return h.docBriefMode
 }
 
+func (*docBriefStubHost) DocPreparePrivate(context.Context, string, string, string) bool {
+	return false
+}
+
 // docBriefHookFixture is a deterministic proposal-brief hook provider: it
 // counts Prepare calls, captures the last neutral wire request, and returns a
 // fixed valid Core-ready brief candidate.
@@ -204,7 +208,7 @@ func TestRecordNodeDocWriteAndCheckLocalDocLinksModesAndIsolation(t *testing.T) 
 		stubHost:     sh,
 		docBriefMode: outboundcompose.ModeEnforce,
 	}
-	comp := New(host, WithClock(func() time.Time { return now }))
+	comp := New(host, WithDocPolicy(host), WithClock(func() time.Time { return now }))
 
 	// Record a node docx write (MethodLarkSent) and a legacy doc write.
 	docxParams := json.RawMessage(`{"command":"lark-cli","method":"POST","path":"/open-apis/docx/v1/documents/doxcnStale001/blocks/blk_1/children"}`)
@@ -285,7 +289,7 @@ func TestRunProposalDecisionBriefModesAndLedgerRecord(t *testing.T) {
 	hook := &docBriefHookFixture{text: adaptValidBrief}
 	src := &hookShadowSource{}
 	src.set(hook.provider())
-	comp := New(host, WithClock(func() time.Time { return now }), WithHookProviders(src), WithLegacyHookFallbackForTest())
+	comp := New(host, WithDocPolicy(host), WithClock(func() time.Time { return now }), WithHookProviders(src), WithLegacyHookFallbackForTest())
 
 	docURL := "https://team.feishu.cn/docx/doxcnProposal99"
 	req := NewDocBriefRequest(
@@ -352,7 +356,7 @@ func TestPass1HardeningDocLedgerPollutionPrivacyAndConcurrency(t *testing.T) {
 		sh := newStubHost(t)
 		sh.telemetryDir = kbDir
 		host := &docBriefStubHost{stubHost: sh, docBriefMode: outboundcompose.ModeEnforce}
-		comp := New(host)
+		comp := New(host, WithDocPolicy(host))
 
 		pollutingPayloads := []string{
 			`{"command":"lark-cli","method":"POST","path":"/open-apis/docx/v1/documents/blocks/convert"}`,
@@ -404,7 +408,7 @@ func TestPass1HardeningDocLedgerPollutionPrivacyAndConcurrency(t *testing.T) {
 		hook := &docBriefHookFixture{text: adaptValidBrief}
 		src := &hookShadowSource{}
 		src.set(hook.provider())
-		comp := New(host, WithHookProviders(src), WithLegacyHookFallbackForTest())
+		comp := New(host, WithDocPolicy(host), WithHookProviders(src), WithLegacyHookFallbackForTest())
 
 		// (a) Default PrivacyExternalShared MUST drop PrivacyInternalWorkspace Todo snippets before the provider.
 		reqExt := NewDocBriefRequest(
@@ -589,8 +593,10 @@ func TestAudienceRegisterPropagationCoreAdaptAndPrepareControlledDoc(t *testing.
 	} {
 		t.Run("doc_tier_"+reg.String(), func(t *testing.T) {
 			var capturedRegister string
+			docHost := &docBriefStubHost{stubHost: newStubHost(t), docBriefMode: outboundcompose.ModeEnforce}
 			comp := New(
-				&docBriefStubHost{stubHost: newStubHost(t), docBriefMode: outboundcompose.ModeEnforce},
+				docHost,
+				WithDocPolicy(docHost),
 				WithCompleter(&funcCompleter{fn: func(_ context.Context, req outboundcompose.CompletionRequest) (outboundcompose.CompletionResponse, error) {
 					var p struct {
 						Recipient struct {
@@ -699,8 +705,10 @@ func TestAudienceRegisterPropagationCoreAdaptAndPrepareControlledDoc(t *testing.
 	//    audience_register="bogus" is rejected with HTTP 400 / MCP error.
 	t.Run("engineer_fail_closed_pack_exec_and_invalid_register", func(t *testing.T) {
 		var capturedRegister string
+		docHost := &docBriefStubHost{stubHost: newStubHost(t), docBriefMode: outboundcompose.ModeEnforce}
 		comp := New(
-			&docBriefStubHost{stubHost: newStubHost(t), docBriefMode: outboundcompose.ModeEnforce},
+			docHost,
+			WithDocPolicy(docHost),
 			WithCompleter(&funcCompleter{fn: func(_ context.Context, req outboundcompose.CompletionRequest) (outboundcompose.CompletionResponse, error) {
 				var p struct {
 					Recipient struct {
@@ -827,8 +835,8 @@ func TestHookEnforceAudienceFailClosedAndMergedAlignment(t *testing.T) {
 	hook := &docBriefHookFixture{text: adaptValidBrief}
 	src := &hookShadowSource{}
 	src.set(hook.provider())
-	comp := New(&docBriefStubHost{stubHost: newStubHost(t), docBriefMode: outboundcompose.ModeEnforce},
-		WithHookProviders(src), WithLegacyHookFallbackForTest())
+	docHost := &docBriefStubHost{stubHost: newStubHost(t), docBriefMode: outboundcompose.ModeEnforce}
+	comp := New(docHost, WithDocPolicy(docHost), WithHookProviders(src), WithLegacyHookFallbackForTest())
 	docReq := NewDocBriefRequest("m1", "s1", visiblewrite.PurposeProposalReview, outboundcompose.DocOpNew, adaptProposalBody,
 		WithDocBriefAudienceRegister(visiblewrite.RegisterEngineer),
 		WithDocBriefChatTarget("", "", "Q2 Leadership Sync"),
@@ -841,7 +849,8 @@ func TestHookEnforceAudienceFailClosedAndMergedAlignment(t *testing.T) {
 }
 
 func TestAttachReadbackEmptyFinalDocNeverSettlesPlatformSent(t *testing.T) {
-	comp := New(&docBriefStubHost{stubHost: newStubHost(t), docBriefMode: outboundcompose.ModeEnforce})
+	docHost := &docBriefStubHost{stubHost: newStubHost(t), docBriefMode: outboundcompose.ModeEnforce}
+	comp := New(docHost, WithDocPolicy(docHost))
 	actionID := comp.BeginMessageSendIngress()
 	comp.ActionLedger().UpdateEligibility(actionID, "doc", "main", outboundreceipt.AudienceExternalHuman, true, outboundreceipt.EligibilityEligible)
 

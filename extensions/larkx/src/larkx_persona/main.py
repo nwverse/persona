@@ -9,7 +9,9 @@ from .command_routes import normalize_command_threads
 from .connector import (AGENT_SUFFIX, AGENT_SUFFIX_LEAST, AGENT_SUFFIX_MOST, ID, Connector,
                         normalize_agent_prefix, normalize_auto_react_emoji, normalize_exclude_chats,
                         normalize_guest_ids, normalize_quoted_reply_target, normalize_retention_days)
+from .guest_rules import GuestRules
 from .hooks import Hooks
+from .perspective import normalize_perspective_config
 from .routes import load_route_config, route_file_signature, routes_path
 from .store import Store
 from .wire import Peer, RpcError
@@ -100,6 +102,7 @@ class Plugin:
             self.connector.auto_react_enabled = config.get("auto_react_enabled", False) is True
             self.connector.auto_react_emoji = normalize_auto_react_emoji(config.get("auto_react_emoji"))
             self.connector.mention = config.get("agent_mention", True) is not False
+            self.connector.guest_rules = GuestRules(config)
             self.connector.guest_dm_plain = config.get("guest_dm_plain") is True
             self.connector.guest_group_scope = config.get("guest_group_scope", "allowlist")
             self.connector.guest_groups = normalize_guest_ids(config.get("guest_groups"))
@@ -117,6 +120,7 @@ class Plugin:
             self.connector.reply_in_thread = config.get("agent_reply_in_thread", True) is not False
             self.connector.quoted_reply_target = normalize_quoted_reply_target(config.get("agent_quoted_reply_target"))
             self.connector.retention_days = normalize_retention_days(config.get("message_retention_days"))
+            self.connector.perspective = normalize_perspective_config(config, allowed_roots=(data_dir,))
             self.connector.hooks = Hooks.from_config(config, params.get("secrets"), hub.log)
             if self.connector.hooks.replies:
                 self.connector.store.index_sent_messages()

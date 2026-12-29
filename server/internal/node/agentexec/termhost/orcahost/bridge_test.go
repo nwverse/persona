@@ -135,10 +135,12 @@ func TestOrcaBridgeWriteReplay(t *testing.T) {
 }
 
 func TestOrcaBridgeUnsupportedModes(t *testing.T) {
-	row := &orcawire.SessionRow{}
-	orcaControls(row, "pi", &orcart.Options{InteractionMode: ""}, nil)
-	if row.Capabilities.PermissionModes != nil {
-		t.Fatalf("pi offered %v", row.Capabilities.PermissionModes)
+	for _, takes := range []bool{true, false} {
+		row := &orcawire.SessionRow{}
+		orcaControls(row, "pi", &orcart.Options{InteractionMode: ""}, nil, takes)
+		if row.Capabilities.PermissionModes != nil {
+			t.Fatalf("pi (takes=%v) offered %v", takes, row.Capabilities.PermissionModes)
+		}
 	}
 }
 

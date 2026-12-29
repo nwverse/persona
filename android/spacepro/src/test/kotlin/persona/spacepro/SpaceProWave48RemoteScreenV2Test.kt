@@ -197,6 +197,53 @@ class SpaceProWave48RemoteScreenV2Test {
         assertTrue(setCookie.payload.redacted)
         assertFalse(setCookie.payload.text.contains("COOKIE_VAL_88"))
 
+        // Multi-value cookie header aliases (set_cookie, setCookie, cookie) must scrub the full header value.
+        listOf(
+            "set_cookie: a=1; session=MULTI_ALIAS_11; theme=dark",
+            "setCookie=a=1; session=MULTI_ALIAS_22; HttpOnly",
+            "cookie: a=1; session=MULTI_ALIAS_33; mode=full",
+        ).forEach { raw ->
+            val res = RemoteScreenClipboardSanitizer.prepare(raw) as ClipboardPrepareResult.Ready
+            assertTrue("Expected redaction for $raw", res.payload.redacted)
+            assertFalse("Secret leaked for $raw: ${res.payload.text}", res.payload.text.contains("MULTI_ALIAS_"))
+        }
+
+        // Equivalent JSON and KV alias normalization tested independently with multiple values.
+        listOf(
+            "api-key: a=1; key=KV_IND_11; mode=full",
+            "api_key=a=1; key=KV_IND_22; mode=full",
+            "apiKey: a=1; key=KV_IND_33; mode=full",
+            "x-api-key: a=1; key=KV_IND_44; mode=full",
+            "x_auth_token: a=1; tok=KV_IND_55; mode=full",
+            "x-access-token: a=1; tok=KV_IND_66; mode=full",
+            "Authorization: Bearer KV_IND_77; extra=KV_IND_88",
+            "id_token: KV_IND_91, KV_IND_92",
+            "accessToken: KV_IND_93, KV_IND_94",
+            "access_token=KV_IND_95; extra=KV_IND_96",
+            "refreshToken: KV_IND_97, KV_IND_98",
+            "refresh_token=KV_IND_99; extra=KV_IND_100",
+        ).forEach { raw ->
+            val res = RemoteScreenClipboardSanitizer.prepare(raw) as ClipboardPrepareResult.Ready
+            assertTrue("Expected redaction for $raw", res.payload.redacted)
+            assertFalse("Secret leaked for $raw: ${res.payload.text}", res.payload.text.contains("KV_IND_"))
+        }
+
+        // Turkish default locale must still fold API_KEY in JSON without dotless-i mismatch,
+        // and common auth fields (id_token, accessToken, refreshToken) must all be scrubbed.
+        val previousLocale = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale.forLanguageTag("tr-TR"))
+            val mixedAuthJson = """{"API_KEY":"TR_KEY_111","id_token":"ID_TOK_222","accessToken":"ACC_TOK_333","refreshToken":"REF_TOK_444"}"""
+            val mixedResult = RemoteScreenClipboardSanitizer.prepare(mixedAuthJson) as ClipboardPrepareResult.Ready
+            assertTrue(mixedResult.payload.redacted)
+            assertFalse(mixedResult.payload.text.contains("TR_KEY_111"))
+            assertFalse(mixedResult.payload.text.contains("ID_TOK_222"))
+            assertFalse(mixedResult.payload.text.contains("ACC_TOK_333"))
+            assertFalse(mixedResult.payload.text.contains("REF_TOK_444"))
+        } finally {
+            java.util.Locale.setDefault(previousLocale)
+        }
+
         // Bare standalone temporary pairing token (no JSON wrapper, no URL).
         val barePairResult = RemoteScreenClipboardSanitizer.prepare("code $syntheticPair ready") as ClipboardPrepareResult.Ready
         assertTrue(barePairResult.payload.redacted)

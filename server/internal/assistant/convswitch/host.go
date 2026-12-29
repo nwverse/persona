@@ -26,6 +26,7 @@ import (
 // The book journals an operation before Apply and observes that same operation after a restart.
 type ConversationSwitch interface {
 	Inspect(context.Context, OperationKey, proto.Session) (SwitchSnapshot, error)
+	Begin(context.Context, string, string, LogicalSwitchRequest) (Receipt, error)
 	Apply(context.Context, ConditionalSwitch) (Receipt, error)
 	Observe(context.Context, OperationKey) (Receipt, error)
 	CancelBeforeActivation(context.Context, OperationKey, string) (Receipt, error)
@@ -90,6 +91,13 @@ type Host interface {
 	Refusal(ctx context.Context, code string) error
 }
 
+// pendingClearedHost is an optional Host extension notified when a conversation leaves the
+// unsettled explicit-switch pending set so yielded relays can drain immediately without waiting
+// for retry backoff.
+type pendingClearedHost interface {
+	PendingBatchCleared(ctx context.Context, id string)
+}
+
 // Policy settles automatic batches on a private snapshot after the session steps.
 // It reports whether it changed the snapshot.
 type Policy func(context.Context, *ConversationSwitchState, time.Time) bool
@@ -100,6 +108,29 @@ type Component struct {
 	sameMachine          func(a, b string) bool
 	policies             []Policy
 	conversationSwitches conversationSwitchBook
+	followHandoffs       FollowHandoffs
+}
+
+// FollowHandoffs is the failed follow-defaults handoff cooldown book owned by the switch component.
+func (c *Component) FollowHandoffs() *FollowHandoffs { return &c.followHandoffs }
+
+// BatchOwnsOperation reports whether any durable batch in the switch book owns operation for machine/id.
+func (c *Component) BatchOwnsOperation(ctx context.Context, machine, id, operation string) (bool, error) {
+	if operation == "" {
+		return false, nil
+	}
+	state, _, err := c.Load(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, batch := range state.Batches {
+		for _, item := range batch.Items {
+			if item.Machine == machine && item.ConversationID == id && item.OperationID == operation {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // New runs policies in order on each working copy.

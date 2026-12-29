@@ -14,6 +14,10 @@ const RouteConversationBranch = "GET /api/v1/assistant/conversations/{mid}/{sid}
 // The manager asks the computer's node; the hub relays this route like the others.
 const RouteSessionCheckpoints = "GET /api/v1/sessions/{mid}/{sid}/checkpoints"
 
+// RouteSessionCheckpointPreview previews the working-tree diff between a turn's checkpoint and the current workspace
+// without modifying HEAD, the index, or any file on disk (Labs: workspace_checkpoint_rewind).
+const RouteSessionCheckpointPreview = "GET /api/v1/sessions/{mid}/{sid}/checkpoints/preview"
+
 // RouteSessionContextDetail reads the current segment on demand.
 const RouteSessionContextDetail = "GET /api/v1/sessions/{mid}/{sid}/context-detail"
 
@@ -27,6 +31,9 @@ const (
 	// DeviceCheckpointList lists a session's turn checkpoints (refs/persona/checkpoints/<session>/<turn>); the
 	// pre-check of an atomic code-and-conversation rewind and the rewind menu's source.
 	DeviceCheckpointList = "checkpoint.list"
+	// DeviceCheckpointPreview computes a bounded read-only file diff between one turn's checkpoint and the current
+	// working tree without touching HEAD, the real index, or disk.
+	DeviceCheckpointPreview = "checkpoint.preview"
 	// DeviceCheckpointRestore puts the working tree back to one turn's checkpoint after its conversation was
 	// rewound, writing a pre-restore safety ref first (node/checkpoint.go).
 	DeviceCheckpointRestore = "checkpoint.restore"
@@ -46,8 +53,30 @@ type CheckpointsResponse struct {
 	Checkpoints []CheckpointTurn `json:"checkpoints"`
 }
 
+// CheckpointPreviewRequest is the node checkpoint.preview RPC payload.
+type CheckpointPreviewRequest struct {
+	SessionID CheckpointForkSessionID `json:"session_id"`
+	Cwd       string                  `json:"cwd,omitempty"`
+	Turn      int64                   `json:"turn"`
+}
+
+// CheckpointPreviewResponse is GET /api/v1/sessions/{mid}/{sid}/checkpoints/preview and the node checkpoint.preview
+// answer. RestoreFiles and RemoveFiles are sorted relative path samples capped at Limit per list; Truncated is true
+// when either list omits entries beyond Limit.
+type CheckpointPreviewResponse struct {
+	Turn         int64    `json:"turn"`
+	Ref          string   `json:"ref"`
+	Hash         string   `json:"hash"`
+	RestoreCount int      `json:"restore_count"`
+	RemoveCount  int      `json:"remove_count"`
+	RestoreFiles []string `json:"restore_files"`
+	RemoveFiles  []string `json:"remove_files"`
+	Limit        int      `json:"limit"`
+	Truncated    bool     `json:"truncated"`
+}
+
 func init() {
-	Routes = append(Routes, RouteConversationBranch, RouteSessionCheckpoints, RouteSessionContextDetail)
+	Routes = append(Routes, RouteConversationBranch, RouteSessionCheckpoints, RouteSessionCheckpointPreview, RouteSessionContextDetail)
 }
 
 // ConversationBranchResponse is the wire response for GET /api/v1/assistant/conversations/{mid}/{sid}/branches/{branch_id}.
@@ -78,9 +107,23 @@ type RewindCut struct {
 	Keep bool   `json:"keep,omitempty"`
 }
 
+// RewindReport is what a rewind took out of the conversation, as the node that did it says in the answer ("cut", when it was asked for
+// with report_cut). It is the one record of it: the manager keeps the branch from it and reads nothing back.
+type RewindReport struct {
+	Items []proto.Item `json:"items"`
+	// Omitted are the ids of the items between the two halves of Items, when there are too many to say them all.
+	Omitted []proto.ItemID `json:"omitted,omitempty"`
+	// After is the item the conversation goes on after, "" for none in this transcript.
+	After proto.ItemID `json:"after,omitempty"`
+}
+
+// RewindHeldID names a message for as long as it is held, to the manager too. It is a UUID, the one Claude Code gets the message under.
+type RewindHeldID string
+
 // RewindHeld is a message a rewind took back from Claude Code before it had started: it goes in again after the rewind, ahead of
 // anything newer. The conversation's stored state keeps it until then, so neither a restart nor a lost connection drops it.
 type RewindHeld struct {
+	ID          RewindHeldID        `json:"id,omitempty"`
 	Text        string              `json:"text,omitempty"`
 	Images      []proto.Image       `json:"images,omitempty"`
 	Supervision bool                `json:"supervision,omitempty"`
@@ -88,6 +131,11 @@ type RewindHeld struct {
 	OnceID      RelayOnceID         `json:"once_id,omitempty"`
 	// SkillOwner: whose skills Text picks from. The manager says it with a send, and a picked skill is not found without it.
 	SkillOwner string `json:"skill_owner,omitempty"`
+	// FailedAt is when the first try that did not go in began (Unix seconds), 0 before that, and Failure is why it did not.
+	FailedAt int64  `json:"failed_at,omitempty"`
+	Failure  string `json:"failure,omitempty"`
+	// Refused is why it will never be sent: what is left is to give it to the manager.
+	Refused string `json:"refused,omitempty"`
 }
 
 // NodeHeldRefused: HeldRefused → {}. A node's word that a conversation refuses for good a message a rewind took back; the manager
@@ -117,6 +165,9 @@ type RewindPreview struct {
 	Supervision  int          `json:"supervision,omitempty"`   // of what goes: task supervision messages, not sent again
 	Relayed      int          `json:"relayed,omitempty"`       // and messages relayed from another conversation
 	Waiting      int          `json:"waiting,omitempty"`       // messages not started yet, sent again after the rewind
+	// ToldAgain is the manager's word that what those messages told is not lost: a task that still needs attention is brought up once
+	// more, and the conversation that sent one sees that it was rewound. An older manager does not do that, and does not say it.
+	ToldAgain bool `json:"told_again,omitempty"`
 	// Boundary is how far this looked: the rewind sends it back (expected_boundary) and is refused when more came since.
 	Boundary string `json:"boundary,omitempty"`
 }

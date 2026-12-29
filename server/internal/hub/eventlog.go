@@ -239,13 +239,15 @@ func (h *Hub) registerAndReplay(r *http.Request, c *client, hello wsHello) bool 
 	}
 	audience := h.audienceLocked()
 	h.clients[c] = struct{}{}
+	c.told.Update(hello.Features, hello.UIPlacementsOwner)
+	h.featuresChanged() // since the hello was written
 	audience.add(c)
 	if c.role == roleScoped || c.role == roleExtension {
 		c.sendJSON(hello)
 	} else {
 		h.helloLocked(c, hello, stream, after, resuming)
 	}
-	c.bootstrap.publish(c.out, false)
+	c.bootstrap.Publish(c.out, false)
 	return true
 }
 

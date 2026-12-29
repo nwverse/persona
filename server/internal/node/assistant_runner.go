@@ -54,6 +54,7 @@ var runnerInputs = handover.NewInSeqTracker()
 // that ends for a hot update hands it over (handOff) instead of stopping it, and the next one takes it over through
 // the handover state machine, re-dialing with the applied cursor (runner_handover.go).
 type runnerProcess struct {
+	trace     nodeassistant.RunnerTrace
 	conv      string               // the conversation it hosts ("" numbers no input)
 	runtime   string               // what its child is (runnerRuntimes), recorded in the runner's metadata
 	slot      string               // launch slot key, guarded by runnerSlotTable.mu
@@ -113,11 +114,7 @@ func (r *runnerProcess) beginRetire() { r.retiring.Store(true) }
 
 func (r *runnerProcess) signal(force bool) error {
 	r.beginRetire()
-	signal := "term"
-	if force {
-		signal = "kill"
-	}
-	return r.client.Send(runnerproto.Request{Type: runnerproto.RequestSignal, Signal: signal})
+	return r.trace.Signal(r.conv, r.childPID, r.client, force)
 }
 func (r *runnerProcess) wait() error { <-r.childDone; r.mu.Lock(); defer r.mu.Unlock(); return r.err }
 func (r *runnerProcess) start(ctx context.Context, child runnerproto.Child) error {
@@ -133,16 +130,10 @@ func (r *runnerProcess) start(ctx context.Context, child runnerproto.Child) erro
 }
 
 // attach makes c the runner's control connection and reads its events, the first one after cursor base.
-// attach makes c the runner's control connection and reads its events, the first one after cursor base.
 func (r *runnerProcess) attach(c *noderunner.Client, meta runnerproto.Metadata, base uint64) {
 	nodeassistant.W123RunnerAttach(r, c, meta, base)
 }
 
-// handOff leaves the runner, its CLI and its journal running for the next node process and stops this one reading
-// it: the control connection closes (the runner just loses its controller), whatever was read but not handed to the
-// line readers is dropped (it stays in the runner's journal), and the readers get no end. It returns the applied
-// cursor the next process re-dials with, and false when there is nothing to hand over: the CLI already ended, or the
-// control connection is gone. The process ends right after (a hot update's exec); nothing of this runner is used again.
 // handOff leaves the runner, its CLI and its journal running for the next node process and stops this one reading
 // it: the control connection closes (the runner just loses its controller), whatever was read but not handed to the
 // line readers is dropped (it stays in the runner's journal), and the readers get no end. It returns the applied
@@ -316,11 +307,11 @@ func (n *Node) prepareClaudeRunner(parent context.Context, id, launcher, cwd, se
 	}
 	b := n.cacheWarmPool()
 	process.onCacheTrip = func() {
-		if b.tripCacheWarm(route, stamp) {
-			n.logf("cache_proxy launcher=%s circuit=tripped cooldown=%s", launcher, cacheWarmCooldown)
+		if b.breaker.Trip(route, stamp) {
+			n.logf("cache_proxy launcher=%s circuit=tripped cooldown=%s", launcher, nodeassistant.CacheWarmCooldown)
 		}
 	}
-	upper, lower := addNoProxy(cacheProxyLoopbackNoProxy, func(k string) string { return resources.ProxyEnv[k] })
+	upper, lower := addNoProxy(nodeassistant.CacheProxyLoopbackNoProxy, func(k string) string { return resources.ProxyEnv[k] })
 	return process, nodeassistant.NewW123RunnerCache(w123RunnerCacheTransport{p: process}, process.endpoints().CacheBase), upper, lower, nil
 }
 
@@ -337,6 +328,15 @@ func (r *runnerProcess) childFinished() bool {
 	default:
 		return false
 	}
+}
+
+// cleanupDone closes once the runner is done with its files after its CLI ended. It is nil for a direct process and for
+// a runner that goes on with the conversation's cache until the pool closes it.
+func (r *runnerProcess) cleanupDone() <-chan struct{} {
+	if r == nil || r.ends.CacheBase != "" {
+		return nil
+	}
+	return r.done
 }
 func (r *runnerProcess) finishChild() {
 	r.childOnce.Do(func() { r.streams.CloseWrite(); close(r.childDone) })
@@ -404,17 +404,18 @@ func (p *assistantProc) registered() bool {
 func (p *assistantProc) snapshot(cursor uint64, gp runnerLeases) runnerRecord {
 	r := p.runner
 	rec := runnerRecord{Conv: p.id, RunnerPID: r.meta.PID, RunnerStart: r.meta.StartTime, LastSeq: cursor, Launcher: p.launcher, Cwd: p.cwd,
-		Born: p.born.UTC(), PersonaMCPOnly: p.personaMCPOnly, CodexRoutine: p.codexRoutine, Categories: p.categories.value, CategoriesSet: p.categories.known, Guest: p.guest, Visitor: p.visitor,
+		Born: p.born.UTC(), CodexRoutine: p.codexRoutine, CategoriesFile: p.categoriesFile, Guest: p.guest, Visitor: p.visitor,
 		WritePolicy: p.writeLaunchPolicy, Origin: p.origin, Endpoint: p.endpoint, TUI: p.tui, InputJournal: p.inputJournal, CacheBase: r.ends.CacheBase, Gate: r.ends.GateBase != ""}
 	p.mu.Lock()
 	rec.LastActive, rec.ParentTextAt = p.lastActive.UTC(), p.parentTextAt.UTC()
 	rec.Mode, rec.Effort, rec.Model, rec.Fingerprint, rec.ProcKey = p.mode, p.effort, p.model, p.fingerprint, p.procKey
 	rec.SupervisionRole, rec.CatalogDigest = p.model.SupervisionRole, p.catalogDigest
-	rec.Instructions, rec.CanBypass, rec.Busy, rec.FinalMessage = p.instructions, p.canBypass, p.busy, p.finalMessage
+	rec.CanBypass, rec.Busy, rec.FinalMessage = p.canBypass, p.busy, p.finalMessage
 	rec.Context, rec.CompactIdleAt, rec.DeclaredWindow = p.context, p.compactIdleAt, p.declaredWindow
 	rec.Tasks, rec.TasksObserved = slices.Clone(p.tasks), p.tasksObserved
 	rec.ClaudeVersion, rec.ReplyModel, rec.Partial = p.claudeVersion, p.replyModel, p.partial.String()
 	rec.InitSeen, rec.Lifecycle = p.initSeen, p.lifecycle
+	rec.Categories, rec.CategoriesSet, rec.CategoriesLive = p.categories.value, p.categories.known, p.categoriesLive
 	p.mu.Unlock()
 	rec.Model.StartupContext = nil
 	if gp != nil && rec.Gate {
@@ -623,14 +624,15 @@ func (claudeRunner) restore(ctx context.Context, n *Node, entry sessionhost.Host
 	}
 	rec.Model.SupervisionRole = rec.SupervisionRole
 	p := &assistantProc{runner: runner, cacheProxy: cacheProxy, id: id, agent: "claude", launcher: rec.Launcher, cwd: rec.Cwd, cmd: cmd, stdin: runner,
-		exited: make(chan struct{}), exitDone: make(chan struct{}), ready: make(chan struct{}), stderrDone: make(chan struct{}), born: rec.Born, lastActive: rec.LastActive, parentTextAt: rec.ParentTextAt,
+		exited: make(chan struct{}), cleaned: make(chan struct{}), exitDone: make(chan struct{}), ready: make(chan struct{}), stderrDone: make(chan struct{}), born: rec.Born, lastActive: rec.LastActive, parentTextAt: rec.ParentTextAt,
 		mode: rec.Mode, effort: rec.Effort, canBypass: rec.CanBypass, model: rec.Model, fingerprint: rec.Fingerprint, procKey: rec.ProcKey,
-		instructions: rec.Instructions, catalogDigest: rec.CatalogDigest, personaMCPOnly: rec.PersonaMCPOnly, categories: sessionCategoriesState{value: rec.Categories, known: rec.CategoriesSet},
+		catalogDigest: rec.CatalogDigest, categories: sessionCategoriesState{value: rec.Categories, known: rec.CategoriesSet}, categoriesFile: rec.CategoriesFile, categoriesLive: rec.CategoriesLive,
 		writeLaunchPolicy: rec.WritePolicy,
 		guest:             rec.Guest, visitor: rec.Visitor, origin: rec.Origin, compactIdleAt: rec.CompactIdleAt, declaredWindow: rec.DeclaredWindow, endpoint: rec.Endpoint, tui: rec.TUI, inputJournal: rec.InputJournal,
 		busy: rec.Busy, finalMessage: rec.FinalMessage, context: rec.Context, tasks: slices.Clone(rec.Tasks), tasksObserved: rec.TasksObserved,
 		claudeVersion: rec.ClaudeVersion, replyModel: rec.ReplyModel, initSeen: rec.InitSeen, lifecycle: rec.Lifecycle,
 		pidStart: meta.ChildStartTime}
+	p.runnerAdopted.Store(true) // reattached to a CLI the previous Node generation started (#41396)
 	if p.born.IsZero() {
 		p.born = time.Now()
 	}
@@ -779,11 +781,7 @@ func (r *runnerProcess) W123ForgetInput() {
 func (r *runnerProcess) W123StreamCloseWrite() { r.streams.CloseWrite() }
 
 func (r *runnerProcess) W123WaitPrepared() {
-	if r.prepared != nil {
-		r.prepared.Wait()
-	} else {
-		noderunner.Settle(r.meta)
-	}
+	nodeassistant.WaitRunner(r.prepared, r.meta)
 }
 
 func (r *runnerProcess) W123FinishChild() { r.finishChild() }
@@ -803,7 +801,7 @@ func (r *runnerProcess) W123RecordReadError(err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.childFinished() {
-		r.err = err
+		r.err = r.trace.ControlError(r.conv, r.childPID, err)
 	}
 }
 
@@ -822,11 +820,7 @@ func (r *runnerProcess) W123CacheEvent(token string, discarded, tripped bool) (c
 }
 
 func (r *runnerProcess) W123StreamHand(stderr bool, seq uint64, data []byte) error {
-	stream := sessionexec.RunnerStdout
-	if stderr {
-		stream = sessionexec.RunnerStderr
-	}
-	return r.streams.Hand(stream, seq, data)
+	return r.trace.Hand(r.conv, r.childPID, stderr, seq, r.streams, data)
 }
 
 func (r *runnerProcess) W123SignalForce(force bool) error { return r.signal(force) }
@@ -835,16 +829,12 @@ func (r *runnerProcess) W123RecordExit(code int, message string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.exitCode = code
-	if message != "" {
-		r.err = errors.New("runner child ended")
-	}
+	r.err = r.trace.Exit(r.conv, r.childPID, code, message)
 }
 
 func (r *runnerProcess) W123CacheBase() string { return r.endpoints().CacheBase }
 func (r *runnerProcess) W123RecordProtocolError() {
-	r.mu.Lock()
-	r.err = errors.New("runner protocol failed")
-	r.mu.Unlock()
+	r.W123RecordReadError(errors.New("runner protocol failed"))
 }
 
 func (r *runnerProcess) W123ChildFinished() bool   { return r.childFinished() }

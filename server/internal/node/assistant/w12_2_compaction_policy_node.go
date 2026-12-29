@@ -16,7 +16,6 @@ import (
 
 const (
 	toolSearchEnvName    = "ENABLE_TOOL_SEARCH"
-	promptCaching1hEnv   = "ENABLE_PROMPT_CACHING_1H"
 	loopbackNoProxyBase  = "127.0.0.1,localhost"
 	compactPolicyTimeout = 10 * time.Second
 )

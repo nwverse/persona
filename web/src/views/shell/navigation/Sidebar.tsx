@@ -1,9 +1,5 @@
 import { useSidebarDerivedNav } from "../../../lib/labs";
 import { countUse, withUse, wrapUseItem } from "../../../lib/ui-placement-activation";
-import {
-  setAgentReposLoaderForTest as setAgentChunkReposLoader,
-  setHighlightsLoaderForTest as setAgentChunkHighlightsLoader,
-} from "../../agents/agent-chunk-loaders";
 import { pendingPlanCounts } from "../../../lib/pending-plan-counts";
 import { useFeed } from "../../../lib/feed";
 import { chooseAgentRowStyle, chooseAgentSort, useAgentRowStyle, type AgentRowStyle, useAgentSort, useAgentsDisplay, useBotmuxHidden, useHideAgentIntroducedUnread, useSelectiveOnlyUnread, type AgentSort, type AgentsDisplay } from "../../../lib/agents-display";
@@ -20,6 +16,7 @@ import { useSidebarEngaged } from "../../../lib/sidebar-engaged";
 import { setChatList, useChatList } from "../../../lib/agent-chat-list";
 import { SectionAdd } from "../../SectionAdd";
 import { AgentsAdd } from "../../agents/AgentsAdd";
+import { resolveBotLocateTarget, useHasOmittedBotHomes, useSidebarBotHomes } from "../../agents/bot-homes";
 import { isSidebarAgent } from "../../../lib/sidebar-agent";
 import { launchDisplayEngine } from "../../../lib/new-agent-open";
 import { markHighlightsUnsupported, useHighlightsEnabled, useShownGrouping } from "../../../lib/agents-grouping";
@@ -29,6 +26,7 @@ import { storedValue, storeValue } from "../../../lib/compatibility";
 import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import { t } from "../../../i18n";
 import { NARROW, useMedia } from "../../../lib/viewport";
+import { isOmittedBotHome, omitListedBotHomes } from "../../../lib/agent-bot";
 import { AGENT_FILTERS, agentFilter, applyFilter, arrangeSpaces, extendKept, filterCounts, isAgentIntroduced, isBotmux, isSpaceMuted, matchesFilter, matchingKeys, removeKept, shownFilters, unreadOf, withoutBotmux, type AgentFilter, type FilterCounts } from "../../../lib/agent-filter";
 import type { AgentDimensionFilters, AgentFacetCounts } from "../../../lib/agent-chatlist-filter";
 import { DEFAULT_DIMENSION_FILTERS, hasActiveDimensionFilters, pagedFilterOf, setAgentListFilters, useAgentListFilters } from "../../../lib/agent-list-filters";
@@ -48,9 +46,9 @@ import { backgroundWaiting, baseName, sessionTitle, stateOf, tabLabel } from "..
 import { cardState } from "../../../lib/card-focus";
 import { agentKey, isSpacePinned, pinnedSessions } from "../../../lib/pins";
 import { firstAndCurrent } from "../../../lib/persona-nav";
-import { autoOrigin, isAside } from "../../../lib/conversation-origin-reads";
+import { isAside } from "../../../lib/conversation-origin-reads";
 import { availableConversation } from "../../../lib/conversation-deleted";
-import { groupsSupported, useGroupPreview } from "../../../lib/conversation-groups";
+import { groupsSupported, PINNED_DROP_TARGET, useGroupPreview } from "../../../lib/conversation-groups";
 import { isBackgroundSupervisor } from "../../../lib/background-supervisor";
 import { type AlwaysKind, useRecentCount } from "../../../lib/sidebar-recent";
 import { activeDirectionId, applyPinnedOrder, useOrderedSidebarDirections, usePinnedOrder } from "../../../lib/sidebar-directions";
@@ -60,9 +58,9 @@ import { countsLabel, conversationDirectionCounts, directionHint, directionLabel
 import { useDirectionSessionsOn } from "../../../lib/direction-sessions-gate";
 import { mergeLeaderCountsWithSubtasks } from "../../../lib/conversation-subtask-status";
 import { useConversationSubtaskStatuses } from "../../use-conversation-subtask-status";
-import { conversationDirections, hasConversationHomes, hasDirectionChildren, secretaryDirection, useDirectionTree } from "../../../lib/direction-tree";
+import { conversationDirections, hasConversationHomes, secretaryDirection, useDirectionTree } from "../../../lib/direction-tree";
 import { useSidebarConversationTreeEnabled } from "../../../lib/sidebar-conversation-tree";
-import { sidebarConversations, SidebarConversationRow, SidebarDirectionRow, SidebarDirectionsSection, SidebarMainChatTasks, type DirectionDragHeaderProps, type SidebarDirectionEntry } from "../../SidebarDirections";
+import { hasVisibleDirectionChildren, sidebarConversations, SidebarConversationRow, SidebarDirectionRow, SidebarDirectionsSection, SidebarMainChatTasks, type DirectionDragHeaderProps, type SidebarDirectionEntry } from "../../SidebarDirections";
 import { conversationPage } from "../../../lib/conversation-page";
 import { href, navigate, onLinkClick, routePath, showsSession, type Route } from "../../../lib/router";
 import { useScrollMemory } from "../../../lib/scroll-memory";
@@ -84,7 +82,9 @@ import { useReorderGlide } from "../../../ui/motion";
 import { StateTally, StatusMark } from "../../../ui/StatusMark";
 import { Icon, type IconName } from "../../../ui/icons";
 import { HubNoticeLine as HubNoticeLineContent } from "../../agents/HubNoticeRow";
-import { DeleteSessionDialog, RenameDialog, RenameSpaceDialog } from "../../chat/SessionDialogs";
+import { DeleteSessionDialog, RenameDialog, RenameSpaceDialog, SnoozeSessionDialog } from "../../chat/SessionDialogs";
+import { collectSnoozedSessions, isSessionSnoozed } from "../../../lib/session-snooze";
+import { SnoozedAgentsSection } from "../../agents/SnoozedAgentsSection";
 import { AGENT_ARCHIVES_FEATURE } from "../../../lib/agent-archive-state";
 import { AgentSelectionScope } from "../../agents/AgentSelectionScope";
 import { AgentRowMenu, MarkSeenDialog as MarkSeenDialogContent, NodeMenu, SpaceMenu } from "../../AgentMenus";
@@ -93,6 +93,7 @@ import type { MenuNode } from "../../../lib/node-actions";
 import type { MenuAt } from "../../../ui/menu-model";
 import { useSidebarTerminals } from "../../../lib/sidebar-terminals";
 import { useShellEntry } from "../../../lib/shell-entry";
+import { useEffectiveSidebarAgentsPlacement } from "../../../lib/sidebar-agents-visibility";
 import { homeSession, noteHomeRows, spaceGroupLabel, spaceLabel } from "../../../lib/space-name";
 import { usePanes } from "../../../lib/terminal-panes";
 import { buildTerminalTree, filterTerminalTree, shellsOnly, type TermSpace } from "../../../lib/terminals";
@@ -104,7 +105,7 @@ import { useSidewaysRow } from "../../../ui/use-sideways-row";
 import { FoldScope, LocateGeneration, useFolded } from "../../../lib/use-folded";
 import { AGENTS_FOLD, chooseAgentGrouping, leaveHighlights, onGrouping, pagedAgentList, setWorkspaceTree } from "../../../lib/sidebar-api";
 import { parseSessionRowKey, sessionRowKey } from "../../../lib/child-sessions";
-import { SidebarLocateContext, useSidebarLocate, useSidebarLocateContext } from "../../../lib/sidebar-locate";
+import { resolveAgentsLocateMiss, SidebarLocateContext, useSidebarLocate, useSidebarLocateContext } from "../../../lib/sidebar-locate";
 import { CODE_PROJECTS_GROUPING, setCodeProjectsView, useCodeProjectsEnabled, useCodeProjectsView } from "../../../lib/code-projects-preferences";
 import { projectConversations } from "../../../lib/sidebar-code-projects";
 import { jumpHint, useBindings } from "../../../lib/shortcuts";
@@ -137,9 +138,9 @@ import { AssistantSwitcher } from "../../AssistantSwitcher";
 import { useSidebarTerminalGrace } from "../../sidebar-terminal-grace";
 import { sidebarPending } from "../../sidebar-pending";
 import { usePendingWorkSessions } from "../../sidebar-pending-sessions";
-import { mainDirectionCounts, sidebarHomes, useMainWaiting } from "../../assistant/use-main-waiting";
+import { mainScopeCounts, sidebarHomes, useMainWaiting } from "../../assistant/use-main-waiting";
 import { ShellLive } from "../../../core/ShellSlots";
-import { conversationPinIds, conversationPinsOrthogonal, isConversationPinned, matchesDisplayedPinnedConversation } from "../../../lib/assistant-conversation-pins";
+import { conversationPinIds, conversationPinsOrthogonal, conversationPinsSupported, isConversationPinned, matchesDisplayedPinnedConversation } from "../../../lib/assistant-conversation-pins";
 import { personaChatOrder, sidebarLeaders } from "../../sidebar-persona-order";
 import { useTaskChatFallback } from "../../../lib/task-chat-origins";
 import { useHeldPersonaChats } from "../../use-held-persona-chats";
@@ -163,6 +164,7 @@ import {
   NAV_SEARCH_CHATS,
   NAV_SIDEBAR_AGENTS_ADD,
   NAV_SIDEBAR_AGENTS_MARK_ALL_SEEN,
+  NAV_SIDEBAR_AGENTS_SNOOZED,
   NAV_SIDEBAR_AGENTS_COUNTS,
   NAV_SIDEBAR_AGENTS_DISPLAY,
   NAV_SIDEBAR_AGENTS_PINNED_CHIP,
@@ -214,7 +216,6 @@ const HubNoticeLine = memo(HubNoticeLineContent);
 // The usage card (#2432) draws nothing until a reading is in, so its code waits off the first screen too (#20767).
 const SidebarUsage = drawnWhenIn(lazyPage(() => import("../../UsageBars").then((m) => m.SidebarUsage)), "sidebar_usage");
 const LinkTodoDialog = memo(lazyDialog(() => import("../../LinkTodoDialog").then((m) => m.LinkTodoDialog)));
-const MoveToDirectionDialog = memo(lazyDialog(() => import("../../MoveToDirectionDialog").then((m) => m.MoveToDirectionDialog)));
 const CreateDirectionDialog = memo(lazyDialog(() => import("../../CreateDirectionDialog").then((m) => m.CreateDirectionDialog)));
 // All Persona chats as a panel beside the sidebar, from its own chunk on the first open
 const AllChatsPopover = lazyDialog(() => import("./AllChatsPopover").then((m) => m.AllChatsPopover));
@@ -342,7 +343,6 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
     }
     return { treeRunningIds: running, treeNeedsYouIds: needsYou };
   }, [conversationNodes, orthogonal, directionTree]);
-  const hasConversationChildren = (c: Session) => hasDirectionChildren(conversationTrees.get(c.session_id));
   // a phone's drawer has the pages as two rows of icons, so its first screen reaches the Agents (#1996)
   const narrow = useMedia(NARROW);
   const activeKey = useActiveKey(route);
@@ -398,10 +398,10 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
     () => projectSidebarConversations(publicPlacements, placementFormFactor, localRecentCount, readOnly),
     [publicPlacements, placementFormFactor, localRecentCount, readOnly],
   );
-  const agentsPlacement = useMemo(
-    () => projectSidebarAgents(publicPlacements, placementFormFactor),
-    [publicPlacements, placementFormFactor],
+  const agentsPlacement = useEffectiveSidebarAgentsPlacement(
+    useMemo(() => projectSidebarAgents(publicPlacements, placementFormFactor), [publicPlacements, placementFormFactor]),
   );
+  const agentsSectionShown = agentsPlacement.showSection;
   const footerPlacement = useMemo(() => {
     const projected = projectSidebarFooter(publicPlacements, placementFormFactor);
     return agentsSidebar ? { ...projected, showSpaces: false } : projected;
@@ -421,7 +421,7 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
   // Agents browser that this route would suppress entirely.
   const agentsPageInDrawer = narrow && route.name === "agent-list";
   const lensInSidebar = !agentsPageInDrawer;
-  const codeProjectsSelected = codeProjectsLabs && codeProjectsView && lensInSidebar;
+  const codeProjectsSelected = agentsSectionShown && codeProjectsLabs && codeProjectsView && lensInSidebar;
   const codeProjects = codeProjectsSelected && !chatList;
   const mutes = useStore((s) => s.mutes);
   // the chats past the cap, shown after a click on the row that folds them (this page only)
@@ -462,27 +462,50 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
     [directionSessionsByMachine],
   );
   const directions = useOrderedSidebarDirections(rawDirections, directionTree, directionAgentSessions, chatsHeld);
-  const externalDirections = useMemo(() => (orthogonal ? directions.filter((d) => !d.conversation) : []), [orthogonal, directions]);
-  const orthogonalPinnedEntries = useMemo<SidebarDirectionEntry[]>(
+  const externalDirections = useMemo(() => (orthogonal ? rawDirections.filter((d) => !d.conversation) : []), [orthogonal, rawDirections]);
+  const rawOrthogonalPinnedEntries = useMemo<SidebarDirectionEntry[]>(
     () => (orthogonal ? [...pinnedChats.map((c) => ({ id: c.session_id, conversation: c })), ...externalDirections] : []),
     [orthogonal, pinnedChats, externalDirections],
   );
+  const orthogonalPinnedEntries = useOrderedSidebarDirections(rawOrthogonalPinnedEntries, directionTree, directionAgentSessions, chatsHeld);
+  const canReorderOrthogonalPins = orthogonal && directionsOrder === "manual" && orthogonalPinnedEntries.length > 1;
   const isHiddenFiledSession = useCallback(
     (filed: { machine_id: string; session_id: string; assistant?: true }) =>
       matchesDisplayedPinnedConversation(filed, pinnedChats, assistantMachine),
     [pinnedChats, assistantMachine],
   );
-  const inNoGroup = (c: Session) =>
-    !assistant?.recent_task_chats && autoOrigin(c, assistant?.background_supervisor, taskChats) === "task"
-      ? "task"
-      : pinnedChats.some((p) => p.session_id === c.session_id && p.machine_id === c.machine_id)
-        ? "pinned"
-        : undefined;
-  const groups = useSidebarGroups(assistant, groupList, groupableChats, undefined, inNoGroup);
-  // The groups a drag can reach are the ones drawn in this block. Recent sorted by time keeps its order but still gives and
-  // takes chats; under their projects in the Agents block, chats only change places.
-  const dropsInGroups = canGroup && convPlacement.showTagGroups && pinnedTagGroups.length > 0;
-  const arrangeDown = (e: React.PointerEvent<HTMLElement>) => holdArrangeDown(e, () => ownChats, dropsInGroups ? groups.prepareDrop : undefined);
+  const menuGroupChats = useMemo(
+    () => (pinnedChats.length > 0 ? [...pinnedChats, ...groupableChats] : groupableChats),
+    [pinnedChats, groupableChats],
+  );
+  const groups = useSidebarGroups(assistant, groupList, menuGroupChats, undefined, {
+    taskChats,
+    showPinnedSection: convPlacement.showPinnedSection,
+    displayedPins: pinnedChats,
+  });
+  const canPinDrag = conversationPinsSupported(assistant, readOnlySession);
+  // The groups a drag can reach are the ones drawn in this block (custom tag groups, Pinned quick group, and Recent).
+  // Recent sorted by time keeps its order but still gives and takes chats; under their projects in the Agents block,
+  // chats only change places.
+  const dropsInGroups = (canGroup && convPlacement.showTagGroups && pinnedTagGroups.length > 0)
+    || (canPinDrag && convPlacement.showPinnedSection && pinnedChats.length > 0);
+  const onReorderOrthogonalPins = useCallback((visibleOrder: string[]) => {
+    if (directionsOrder !== "manual") return;
+    void import("../../../lib/leader-order-save").then((m) => {
+      m.savePinnedOrder(manager, visibleOrder);
+      const dirOnly = visibleOrder.filter((id) => leaders.includes(id));
+      if (dirOnly.length > 1) {
+        return m.saveLeaderOrder(dirOnly, manager);
+      }
+    }).catch(() => {});
+  }, [manager, leaders, directionsOrder]);
+  const arrangeDown = (e: React.PointerEvent<HTMLElement>) =>
+    holdArrangeDown(
+      e,
+      () => ownChats,
+      dropsInGroups ? groups.prepareDrop : undefined,
+      canReorderOrthogonalPins ? onReorderOrthogonalPins : undefined,
+    );
   const arrangeProjectDown = (e: React.PointerEvent<HTMLElement>) => holdArrangeDown(e, () => ownChats);
   const hasPinnedTags = pinnedTagGroups.length > 0;
   if (alwaysOpen && !plan.foldAt) setAlwaysOpen(false);
@@ -530,11 +553,13 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
   const showPending = workBrowserReady && (!agentBrowser || !codeProjectsLabs || agentsPageInDrawer) && !codeProjectsSelected;
   const showPendingBrowser = useCallback(() => setAgentBrowser(false), []);
   const showAgentBrowser = useCallback(() => setAgentBrowser(true), []);
+  const botHomeKeys = useSidebarBotHomes(true);
   const botmuxHiddenForLocate = useBotmuxHidden();
   const locate = useSidebarLocate({
     active,
     activeKey,
     routeIdentity: routePath(route),
+    resolveTarget: (req) => resolveBotLocateTarget(req, botHomeKeys),
     onStart: (req) => {
       if (!showPending || !req.session || agentsPageInDrawer) return;
       const target = getSession(req.session.machineId, req.session.sessionId);
@@ -600,14 +625,19 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
     ...(showWaitingSection ? waitingChats.map((c) => c.session_id) : []),
     ...(showRecentSection && !(hasRecentGroup && recentFolded) ? recent.map((c) => c.session_id) : []),
   ];
-  const visibleDirectionIds = (showDirectionsSubsection ? directions : showPinnedChatsSubsection ? externalDirections : []).map((d) => d.id);
-  const leaderTotal = visibleSectionCounts(counts, visibleDirectionIds, visibleChatIds);
-  const homes = sidebarHomes(directionTree, conversationNodes, new Set([...visibleDirectionIds, ...visibleChatIds]), assistant?.background_supervisor);
-  const rawMainCounts = mainDirectionCounts(secretary, mainWaiting, homes);
+  const activeDirection = useMemo(
+    () => activeDirectionId(directions, revealKey),
+    [directions, revealKey],
+  );
+  const directionSectionRows = showDirectionsSubsection ? directions : showPinnedChatsSubsection ? externalDirections : [];
+  const directionSectionIds = directionSectionRows.map((d) => d.id);
+  const leaderTotal = visibleSectionCounts(counts, directionSectionIds, visibleChatIds);
+  const homes = sidebarHomes(directionTree, conversationNodes, new Set([...directionSectionIds, ...visibleChatIds]), assistant?.background_supervisor);
+  const rawMainScope = mainScopeCounts(secretary, mainWaiting, homes);
   const mainCounts = useMemo(
-    () => rawMainCounts,
+    () => rawMainScope.counts,
     // Keep reference identity across unrelated session pushes so memoized PersonaRow skips redundant renders.
-    [rawMainCounts.running, rawMainCounts.needs_you, rawMainCounts.user_check, rawMainCounts.starting],
+    [rawMainScope.counts.running, rawMainScope.counts.needs_you, rawMainScope.counts.user_check, rawMainScope.counts.starting],
   );
   if (allChats && (personaFolded || (hasRecentGroup && recentFolded) || !convPlacement.showViewAll)) setAllChats(null);
   const { nav, track, reg, hover, hoverOver, highlight } = useSidebarGlide(activeKey, { request: locate.request, onSettled: locate.markRevealed, opening });
@@ -618,30 +648,17 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
   // A conversation-backed lead's row is unchanged. An external one reuses that row, but opens only its actual outside
   // Agent (never a fabricated `/persona/<direction-id>`), has no conversation menu, and is a plain row without a pair.
   const canReorderDirections = directionsOrder === "manual" && directions.length > 1;
-  const activeDirection = useMemo(
-    () => activeDirectionId(directions, revealKey),
-    [directions, revealKey],
-  );
   const directionIds = useMemo(() => directions.map((d) => d.id), [directions]);
   const onReorderDirections = useCallback((visibleOrder: string[]) => {
     void import("../../../lib/leader-order-save").then((m) => m.saveLeaderOrder(visibleOrder, manager)).catch(() => {});
   }, [manager]);
-  const onReorderOrthogonalPins = useCallback((visibleOrder: string[]) => {
-    void import("../../../lib/leader-order-save").then((m) => {
-      m.savePinnedOrder(manager, visibleOrder);
-      const dirOnly = visibleOrder.filter((id) => leaders.includes(id));
-      if (directionsOrder === "manual" && dirOnly.length > 1) {
-        return m.saveLeaderOrder(dirOnly, manager);
-      }
-    }).catch(() => {});
-  }, [manager, leaders, directionsOrder]);
   const directionName = (d: SidebarDirectionEntry) => directionLabel(directionNames, d.id, d.conversation ? conversationTitle(d.conversation) : t("lib-format.untitled_session"));
-  const directionRow = (d: SidebarDirectionEntry, toOverride?: Route, dragOverride?: boolean) => (leading: React.ReactNode) => {
-    const noDrag = dragOverride ?? (orthogonal ? orthogonalPinnedEntries.length > 1 : canReorderDirections);
+  const directionRow = (d: SidebarDirectionEntry, toOverride?: Route, dragOverride?: boolean, arrangeId?: string, groupRowId?: string) => (leading: React.ReactNode) => {
+    const noDrag = dragOverride ?? (orthogonal ? canReorderOrthogonalPins : canReorderDirections);
     if (d.conversation) {
       const c = d.conversation;
       const subtask = subtaskStatuses.get(c.session_id);
-      return <SessionRow key={c.session_id} s={c} k={`j:${c.session_id}`} reg={reg} hover={hover} active={activeKey === `j:${c.session_id}`} to={toOverride ?? conversationPage(c.session_id, c.machine_id, c.manager)} go={go} label={directionName(d)} isDirection={orthogonal} directionId={d.id} hint={directionHint(counts.get(c.session_id), t) || undefined} hintFull showState={false} workingMark={counts.get(c.session_id)?.running ?? false} subtask={subtask} keepTrailing leading={leading} onMenu={onConvMenu} menuLabel={t("conversation-menu.actions")} noNativeDrag={noDrag} background={assistant?.background_supervisor} taskChats={taskChats} />;
+      return <SessionRow key={c.session_id} s={c} k={`j:${c.session_id}`} reg={reg} hover={hover} active={activeKey === `j:${c.session_id}`} to={toOverride ?? conversationPage(c.session_id, c.machine_id, c.manager)} go={go} label={directionName(d)} arrangeId={arrangeId} groupRowId={groupRowId} directionId={d.id} hint={directionHint(counts.get(c.session_id), t) || undefined} hintFull showState={false} workingMark={counts.get(c.session_id)?.running ?? false} subtask={subtask} keepTrailing leading={leading} onMenu={onConvMenu} menuLabel={t("conversation-menu.actions")} noNativeDrag={noDrag} background={assistant?.background_supervisor} taskChats={taskChats} />;
     }
     const { machine_id: mid, session_id: sid } = d.external ?? {};
     const key = mid && sid ? sessionRowKey(mid, sid) : `j:${d.id}`;
@@ -655,7 +672,7 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
       state: "idle",
       assistant: !mid || !sid,
     };
-    return <SessionRow key={d.id} s={s} k={key} reg={reg} hover={hover} active={activeKey === key} to={mid && sid ? { name: "session", mid, sid } : null} go={go} label={label} isDirection={orthogonal} directionId={d.id} hint={directionHint(counts.get(d.id), t) || undefined} hintFull showState={false} workingMark={counts.get(d.id)?.running ?? false} subtask={subtaskStatuses.get(d.id)} keepTrailing leading={leading} noNativeDrag={noDrag} />;
+    return <SessionRow key={d.id} s={s} k={key} reg={reg} hover={hover} active={activeKey === key} to={mid && sid ? { name: "session", mid, sid } : null} go={go} label={label} directionId={d.id} hint={directionHint(counts.get(d.id), t) || undefined} hintFull showState={false} workingMark={counts.get(d.id)?.running ?? false} subtask={subtaskStatuses.get(d.id)} keepTrailing leading={leading} noNativeDrag={noDrag} />;
   };
 
   // a chat's counts (in progress, waiting on you) stay beside its ⋯ (#6214); a plain chat's time gives way to it on hover
@@ -663,14 +680,16 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
     const id = c.session_id;
     const temporary = !waiting && !pinned && id === activeOffWindowId;
     const to = conversationPage(id, c.machine_id, c.manager, undefined, temporary && c.machine_id !== assistantMachine);
+    const ownPlace = canArrangeRecent && !waiting && !temporary && !pinned;
+    const arrangeId = ownPlace ? id : undefined;
+    const groupRowId = ownPlace || !dropsInGroups || (temporary && !ownChats.some((o) => o.session_id === id)) ? undefined : id;
     if (orthogonal && isLeader(id)) {
       const entry: SidebarDirectionEntry = { id, conversation: c };
-      return <SidebarDirectionRow key={id} id={id} name={directionName(entry)} reserveSlot={reserveSlot} directionTree={directionTree ?? null} isHiddenFiledSession={isHiddenFiledSession} dragHeaderProps={dragHeaderProps} reg={reg} hover={hover} go={go} onNavigate={onNavigate} row={directionRow(entry, to, noNativeDrag)} />;
+      return <SidebarDirectionRow key={id} id={id} name={directionName(entry)} reserveSlot={reserveSlot} directionTree={directionTree ?? null} isHiddenFiledSession={isHiddenFiledSession} dragHeaderProps={dragHeaderProps} reg={reg} hover={hover} go={go} onNavigate={onNavigate} row={directionRow(entry, to, noNativeDrag, arrangeId, groupRowId)} />;
     }
     const node = conversationTrees.get(id);
     const subtask = subtaskStatuses.get(id);
     const label = conversationTitle(c);
-    const ownPlace = canArrangeRecent && !waiting && !temporary && !pinned;
     const hint = directionHint(counts.get(id), t) || undefined;
     const movableToAgents = !isLeader(id) && canMoveConversationToAgents(c, assistant, readOnlySession, channels);
     const wrappedDragHeader: DirectionDragHeaderProps | undefined = dragHeaderProps && movableToAgents ? {
@@ -686,7 +705,7 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
     } : dragHeaderProps;
     const draw = (leading?: React.ReactNode) => {
       const row = (
-        <SessionRow key={id} s={c} k={`j:${id}`} reg={reg} hover={hover} active={activeKey === `j:${id}`} to={to} go={go} label={label} arrangeId={ownPlace ? id : undefined} groupRowId={ownPlace || !dropsInGroups || pinned || (temporary && !ownChats.some((o) => o.session_id === id)) ? undefined : id} directionId={node?.id} workingMark={node?.running} subtask={subtask} hint={hint} hintFull keepTrailing={Boolean(hint)} showState={false} leading={leading} onMenu={onConvMenu} menuLabel={t("conversation-menu.actions")} noNativeDrag={noNativeDrag} moveToAgents={movableToAgents} background={assistant?.background_supervisor} taskChats={taskChats} />
+        <SessionRow key={id} s={c} k={`j:${id}`} reg={reg} hover={hover} active={activeKey === `j:${id}`} to={to} go={go} label={label} arrangeId={arrangeId} groupRowId={groupRowId} directionId={node?.id} workingMark={node?.running} subtask={subtask} hint={hint} hintFull keepTrailing={Boolean(hint)} showState={false} leading={leading} onMenu={onConvMenu} menuLabel={t("conversation-menu.actions")} noNativeDrag={noNativeDrag} moveToAgents={movableToAgents} background={assistant?.background_supervisor} taskChats={taskChats} />
       );
       return wrappedDragHeader ? <div data-direction-drag-handle={id} {...wrappedDragHeader}>{row}</div> : row;
     };
@@ -723,8 +742,18 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
       <Icon name="chevronRight" size={11} stroke={2.2} className={cx("shrink-0 transition-transform motion-reduce:transition-none", alwaysOpen && "rotate-180")} />
     </button>
   );
-  const hasRowDisclosure = (c: Session) => (orthogonal && isLeader(c.session_id) && Boolean(directionTree?.directions.some((d) => d.id === c.session_id && !d.secretary))) || hasConversationChildren(c);
-  const pinnedSlots = pinnedChats.some(hasRowDisclosure) || externalDirections.some((d) => Boolean(directionTree?.directions.some((n) => n.id === d.id && !n.secretary)));
+  const hasDirectionNodeDisclosure = (id: string) => {
+    if (!convPlacement.showDirectionTodos) return false;
+    const node = directionTree?.directions.find((d) => d.id === id && !d.secretary);
+    return hasVisibleDirectionChildren(node, isHiddenFiledSession, directionSessionsOn);
+  };
+  const hasConversationChildren = (c: Session) =>
+    convPlacement.showDirectionTodos && hasVisibleDirectionChildren(conversationTrees.get(c.session_id), isHiddenFiledSession);
+  const hasRowDisclosure = (c: Session) =>
+    orthogonal && isLeader(c.session_id)
+      ? hasDirectionNodeDisclosure(c.session_id)
+      : hasConversationChildren(c);
+  const pinnedSlots = pinnedChats.some(hasRowDisclosure) || externalDirections.some((d) => hasDirectionNodeDisclosure(d.id));
   const recentSlots = recent.some(hasRowDisclosure);
   const waitingSlots = waitingChats.some(hasRowDisclosure);
   const recentContent = (
@@ -737,16 +766,22 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
   // a held row moves within and between the groups and Recent: one list for the drag (hold-arrange.ts)
   const arrange = canArrangeRecent || dropsInGroups ? { onPointerDown: arrangeDown, onPointerEnter: preloadHoldArrange } : {};
 
-  const mainChat = { active: activeKey === "persona", go, main: assistant?.main ? (conversationOf(assistant.main) ?? mainConversation) : mainConversation, chord: bindings.persona, waiting: mainWaiting.count, badge: mainCounts.needs_you, background: conversationTreeEnabled ? mainCounts : undefined, onMenu: onMainMenu, reg };
-  // If an explicit locate targets a BotMux-hidden Agent while showPending is active, report filter-hidden without leaving Pending.
+  const mainChat = { active: activeKey === "persona", go, main: assistant?.main ? (conversationOf(assistant.main) ?? mainConversation) : mainConversation, chord: bindings.persona, waiting: rawMainScope.tray, badge: rawMainScope.total, background: conversationTreeEnabled ? mainCounts : undefined, onMenu: onMainMenu, reg };
+  // If an explicit locate targets a BotMux-hidden Agent while showPending is active, report filter-hidden without leaving Pending;
+  // when no Agents block is mounted to host the chat's own row, report missing so Locate can fall back to Bots (#41581).
+  const agentsBlockMounted = active && agentsSectionShown && !showPending && !agentsPageInDrawer;
   useEffect(() => {
     const req = locate.request;
-    if (!showPending || !req?.session) return;
+    if (!req?.session || agentsBlockMounted) return;
     const target = getSession(req.session.machineId, req.session.sessionId);
-    if (botmuxHiddenForLocate && target && isBotmux(target)) {
+    if (showPending && botmuxHiddenForLocate && target && isBotmux(target)) {
       locate.contextValue.report(req.id, "hidden-by-filter");
+      return;
     }
-  }, [showPending, locate.request, locate.contextValue, botmuxHiddenForLocate]);
+    if (!agentsSectionShown || agentsPageInDrawer || (showPending && !codeProjectsLabs)) {
+      locate.contextValue.report(req.id, "missing");
+    }
+  }, [agentsBlockMounted, showPending, codeProjectsLabs, agentsPageInDrawer, agentsSectionShown, locate.request, locate.contextValue, botmuxHiddenForLocate]);
   return (
     <LocateGeneration.Provider value={locate.locateGen}>
     <SidebarLocateContext.Provider value={locate.contextValue}>
@@ -903,21 +938,21 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
                           renderRow={directionRow}
                           renderItem={(entry, dragHeaderProps) =>
                             entry.conversation
-                              ? conversationRow(entry.conversation, pinnedSlots, false, true, orthogonalPinnedEntries.length > 1, dragHeaderProps)
+                              ? conversationRow(entry.conversation, pinnedSlots, false, true, canReorderOrthogonalPins, dragHeaderProps)
                               : <SidebarDirectionRow id={entry.id} name={directionName(entry)} row={directionRow(entry)} reg={reg} hover={hover} go={go} onNavigate={onNavigate} directionTree={directionTree ?? null} isHiddenFiledSession={isHiddenFiledSession} dragHeaderProps={dragHeaderProps} reserveSlot={pinnedSlots} />
                           }
                           reg={reg}
                           hover={hover}
                           go={go}
                           onNavigate={onNavigate}
-                          onReorder={orthogonalPinnedEntries.length > 1 ? onReorderOrthogonalPins : undefined}
+                          onReorder={canReorderOrthogonalPins ? onReorderOrthogonalPins : undefined}
                           directionTree={directionTree ?? null}
                           isHiddenFiledSession={isHiddenFiledSession}
                           activeId={activeDirectionId(orthogonalPinnedEntries, revealKey)}
                           counts={counts}
-                          maxVisible={0}
                           onCreateDirection={canCreateDirection ? openCreateDirection : undefined}
                           createPlacementId={NAV_CONVERSATION_CREATE_DIRECTION}
+                          arrangeGroup={canPinDrag ? PINNED_DROP_TARGET : undefined}
                         />
                       ) : (
                         <>
@@ -940,8 +975,10 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
                             />
                           )}
                           {showPinnedChatsSubsection && (
-                            <div data-pinned-conversations>
-                              <SubHeading label={t("sidebar.pinned_section")} />
+                            <div data-pinned-conversations data-arrange-group={canPinDrag ? PINNED_DROP_TARGET : undefined}>
+                              <div data-arrange-group-head={canPinDrag ? PINNED_DROP_TARGET : undefined} className="rounded-control">
+                                <SubHeading label={t("sidebar.pinned_section")} />
+                              </div>
                               <div className="sidebar-indent" data-conv-rows="">
                                 {pinnedChats.map((c) => conversationRow(c, pinnedSlots, false, true))}
                               </div>
@@ -961,7 +998,7 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
                           isGroupFolded={isTagGroupFolded}
                           onToggleGroup={toggleTagGroup}
                           counts={counts}
-                          isExpandable={hasConversationChildren}
+                          isExpandable={hasRowDisclosure}
                           renderRow={conversationRow}
                           editable={canGroup}
                           {...groups.capsule}
@@ -986,7 +1023,7 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
                   if (hasRecentGroup) {
                     return (
                       <div key={sectionId} data-ui-placement={sectionId}>
-                        <div data-arrange-group-head={showTagGroupsSection && canGroup ? "" : undefined} className="rounded-control">
+                        <div data-arrange-group-head={dropsInGroups ? "" : undefined} className="rounded-control">
                           <SubHeading
                             label={t("sidebar.recent_chats")}
                             folded={recentFolded}
@@ -1069,7 +1106,7 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
       })()}
       {groups.editor && (
         <Suspense fallback={null}>
-          <ConversationGroupEditor key={groups.editor.action.opId} source={groups.editor} conversations={groupableChats} onClose={groups.closeEditor} />
+          <ConversationGroupEditor key={groups.editor.action.opId} source={groups.editor} conversations={menuGroupChats} onClose={groups.closeEditor} />
         </Suspense>
       )}
       <CreateDirectionDialog open={createDirectionOpen} onClose={closeCreateDirection} onNavigate={onNavigate} />
@@ -1181,7 +1218,11 @@ function PendingAgents({ route, reg, hover, go, onNewAgent, onNavigate, onShowAg
   const interactions = useScopedInteractions();
   const answered = useStore((s) => s.answered);
   const machines = useScopedMachines();
-  const rows = useMemo(() => sidebarPending(sessions, interactions, answered), [sessions, interactions, answered]);
+  const botHomeKeys = useSidebarBotHomes(true);
+  const rows = useMemo(() => sidebarPending(sessions, interactions, answered).filter((row) => {
+    const s = row.session ?? (row.to.name === "session" ? getSession(row.to.mid, row.to.sid) : undefined);
+    return !s || !isOmittedBotHome(s, botHomeKeys);
+  }), [sessions, interactions, answered, botHomeKeys]);
   const shellEntry = useShellEntry();
   const goShell = useGoShell(go, route);
   const [folded, toggle] = useFolded("work-pending", false, { all: false });
@@ -1343,7 +1384,6 @@ export function setHighlightsLoaderForTest(loader: (() => Promise<HighlightsMod>
   highlightsLoader = loader ?? (() => import("../../agents/HighlightsList"));
   loadedHighlights = null;
   loadingHighlights = null;
-  setAgentChunkHighlightsLoader(loader);
 }
 function useHighlightsModule(enabled: boolean): { mod: HighlightsMod | null; error: { message: string; chunk: boolean } | null; retry: () => void } {
   const [mod, setMod] = useState<HighlightsMod | null>(() => loadedHighlights);
@@ -1434,9 +1474,11 @@ function ChosenAgentsBlock(props: AgentsBlockProps) {
   // a hub without todos shows by machine, a by-todo choice kept for when it has them; to-dos that cannot be read, by
   // status until they can
   const shown: OrdinaryAgentGrouping = codeProjectsActive ? "repo" : ordinaryShown;
+  const botHomeKeys = useSidebarBotHomes(true);
+  const hasOmittedBot = useHasOmittedBotHomes(botHomeKeys);
   // One set of groupings either way (#6662): the paged list draws them all but By repository, whose worktree level needs
-  // every session, and By to-do only on a hub that lists sessions by to-do; pins need the complete list too.
-  const pageable = !activeOnly && shown !== "state" && pagedAgentList({ bounded, byTodo, todosSupported, pins, stored: grouping, several }) && !chatList && pagedFilterOf(dimFilters) !== null;
+  // every session, and By to-do only on a hub that lists sessions by to-do; pins and omitted bot Home Chats need the complete list too.
+  const pageable = !activeOnly && !hasOmittedBot && shown !== "state" && pagedAgentList({ bounded, byTodo, todosSupported, pins, stored: grouping, several }) && !chatList && pagedFilterOf(dimFilters) !== null;
   // The paged list is a chunk of its own, asked for as the block shows, before the hub has answered; the last list
   // stays until it is in.
   const answered = useStore((s) => s.loaded);
@@ -1476,12 +1518,16 @@ function HighlightsAgentsBlock({
   const locateCtx = useSidebarLocateContext();
   const locateReq = locateCtx.request;
   const botmuxHidden = useBotmuxHidden();
+  const botHomeKeys = useSidebarBotHomes(true);
   const locateSession = locateReq?.session ? getSession(locateReq.session.machineId, locateReq.session.sessionId) : undefined;
   const hiddenByFilter = Boolean(locateReq?.session && botmuxHidden && locateSession && isBotmux(locateSession));
+  const hiddenByDir = Boolean(locateReq?.session && locateSession && (locateSession.hidden_by_directory || locateSession.hidden_in_agents || locateSession.archived || isOmittedBotHome(locateSession, botHomeKeys)));
   useEffect(() => {
-    if (locateReq?.session && hiddenByFilter) locateCtx.report(locateReq.id, "hidden-by-filter");
-  }, [locateReq, hiddenByFilter, locateCtx]);
-  const [blockFolded, toggleBlock] = useFolded("agents", false, { all: false, holds: dimFilters.query.trim() !== "" || (Boolean(locateReq?.session) && !hiddenByFilter) });
+    if (!locateReq?.session) return;
+    if (hiddenByFilter) locateCtx.report(locateReq.id, "hidden-by-filter");
+    else if (hiddenByDir) locateCtx.report(locateReq.id, "missing");
+  }, [locateReq, hiddenByFilter, hiddenByDir, locateCtx]);
+  const [blockFolded, toggleBlock] = useFolded("agents", false, { all: false, holds: dimFilters.query.trim() !== "" || (Boolean(locateReq?.session) && !hiddenByFilter && !hiddenByDir) });
   const folded = foldable && blockFolded;
   const ordinaryGroupings = useGroupings();
   const groupings = availableGroupings ?? ordinaryGroupings;
@@ -1787,10 +1833,13 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
   const locateCtx = useSidebarLocateContext();
   const locateReq = locateCtx.request;
   const botmuxHidden = useBotmuxHidden();
+  const botHomeKeys = useSidebarBotHomes(true);
+  const excludeBotHome = useCallback((s: Session) => isOmittedBotHome(s, botHomeKeys), [botHomeKeys]);
   const locateTarget = locateReq?.session ? getSession(locateReq.session.machineId, locateReq.session.sessionId) : undefined;
   const quickHidden = Boolean(
     locateReq?.session && (
       (botmuxHidden && locateTarget && isBotmux(locateTarget))
+      || (locateTarget && (locateTarget.hidden_by_directory || locateTarget.hidden_in_agents || locateTarget.archived || isOmittedBotHome(locateTarget, botHomeKeys)))
       || (dimFilters.machines.length > 0 && !dimFilters.machines.includes(locateReq.session.machineId))
     ),
   );
@@ -1832,10 +1881,9 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
   const [rowMenu, setRowMenu] = useState<{ s: Session; anchor: HTMLElement; at?: MenuAt; readSource?: () => Session | undefined } | null>(null);
   const [renaming, setRenaming] = useState<Session | null>(null);
   const [deleting, setDeleting] = useState<Session | null>(null);
+  const [snoozing, setSnoozing] = useState<Session | null>(null);
   const [linkTarget, setLinkTarget] = useState<Session>();
   const closeLinkTarget = useCallback(() => setLinkTarget(undefined), []);
-  const [moveDirectionTarget, setMoveDirectionTarget] = useState<Session>();
-  const closeMoveDirectionTarget = useCallback(() => setMoveDirectionTarget(undefined), []);
   // the ⋯ toggles the menu, as in the full list
   const onRowMenu = useCallback<RowMenuFn>((s, anchor, at, readSource) => setRowMenu((m) => (!at && m?.anchor === anchor ? null : { s, anchor, at, readSource })), []);
   // The complete list's grouping bar (#6662): the same segments, so a pin or an unpin changes nothing above the list.
@@ -2031,15 +2079,24 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
     }
     return false;
   }, [locateReq, launches, botmuxHidden, locateSession, dimFilters.machines, filter, pagedHeldRows, mutes, effectiveHideAgentIntroduced]);
-  useEffect(() => {
-    if (locateReq?.session && pagedHiddenByFilter) {
-      locateCtx.report(locateReq.id, "hidden-by-filter");
-    }
-  }, [locateReq, pagedHiddenByFilter, locateCtx]);
   const hasAnyPagedFilter = botmuxHidden || filter !== "all" || hasActiveDimensionFilters(dimFilters);
+  const pagedAbsent = Boolean(
+    locateReq?.session
+    && locateSession
+    && !launches.some((l) => l.machineId === locateReq.session!.machineId && l.id === locateReq.session!.sessionId)
+    && (locateSession.hidden_by_directory || locateSession.hidden_in_agents || locateSession.archived || isOmittedBotHome(locateSession, botHomeKeys)),
+  );
+  useEffect(() => {
+    if (!locateReq?.session) return;
+    if (pagedHiddenByFilter) {
+      locateCtx.report(locateReq.id, "hidden-by-filter");
+    } else if (pagedAbsent) {
+      locateCtx.report(locateReq.id, hasAnyPagedFilter ? "hidden-by-filter" : "missing");
+    }
+  }, [locateReq, pagedHiddenByFilter, pagedAbsent, hasAnyPagedFilter, locateCtx]);
   const onPagedLocateMiss = useCallback(() => {
     if (!locateReq?.session) return;
-    if (hasAnyPagedFilter) locateCtx.report(locateReq.id, "hidden-by-filter");
+    locateCtx.report(locateReq.id, hasAnyPagedFilter ? "hidden-by-filter" : "missing");
   }, [locateReq, hasAnyPagedFilter, locateCtx]);
   const openPagedSession = useMemo(() => {
     if (locateReq?.session) return locateSession;
@@ -2081,9 +2138,9 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
         {launches.map((launch) => <NavRow key={launch.id} k={sessionRowKey(launch.machineId, launch.id)} reg={reg} hover={hover} active={activeKey === sessionRowKey(launch.machineId, launch.id)} to={{ name: "session", mid: launch.machineId, sid: launch.id }} go={go} icon={launch.phase === "failed" ? "retry" : "agent"} agent={launch.phase === "failed" ? undefined : launchDisplayEngine(launch)} label={launch.text || baseName(launch.cwd) || t("sidebar.launch_untitled")} hint={launch.phase === "failed" ? t("sidebar.launch_failed") : t("sidebar.launch_background")} />)}
       </Section>}
       {/* the fallback is as tall as the list's own first frame: its count's line, still empty, and the loading line */}
-      <Suspense fallback={<><div className="py-2 text-xs">{"\u00a0"}</div><ListLoading /></>}><PagedSessionList root={runtimeAgents} path={RUNTIME_AGENTS_PATH} identity={runtimeIdentity} compare={runtimeOrder} removeIdentity={runtimeRemoval} parentOf={sideFold ? undefined : runtimeParentIdentity} excludeIdentities={inFlightLaunchIds} event="sessions_list" grouping={pagedGrouping}
+      <Suspense fallback={<><div className="py-2 text-xs">{"\u00a0"}</div><ListLoading /></>}><PagedSessionList root={runtimeAgents} path={RUNTIME_AGENTS_PATH} identity={runtimeIdentity} compare={runtimeOrder} removeIdentity={runtimeRemoval} parentOf={sideFold ? undefined : runtimeParentIdentity} excludeIdentities={inFlightLaunchIds} excludeRow={botHomeKeys.size ? excludeBotHome : undefined} event="sessions_list" grouping={pagedGrouping}
         activeAt={runtimeActiveAt} needsYou={rowNeedsYou} isOpen={(s) => activeKey === rowKey(s)}
-        openSession={openPagedSession} locating={Boolean(locateReq?.session) && !pagedHiddenByFilter} onLocateMiss={onPagedLocateMiss}
+        openSession={openPagedSession} locating={Boolean(locateReq?.session) && !pagedHiddenByFilter && !pagedAbsent} onLocateMiss={onPagedLocateMiss}
         catalog={catalog} justFinished={justFinished} placeOf={runtimePlace} holdCounts={holdCounts} noteRows={noteHomeRows}
         machineOrder={machineOrder} label={(dimension, id) => dimension === "machine" ? machineWithHub(id, machines) : id}
         orderMark={(rows) => <SidebarOrderMark sessions={rows} />}
@@ -2096,11 +2153,11 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
         }} /></Suspense>
       </div>
     </Collapse>
-    {rowMenu && <AgentRowMenu s={rowMenu.s} readSource={rowMenu.readSource} anchor={rowMenu.anchor} at={rowMenu.at} onClose={() => setRowMenu(null)} onRename={setRenaming} onDelete={setDeleting} onLinkTodo={setLinkTarget} onMoveToDirection={setMoveDirectionTarget} onSelectRow={sel.enter} />}
+    {rowMenu && <AgentRowMenu s={rowMenu.s} readSource={rowMenu.readSource} anchor={rowMenu.anchor} at={rowMenu.at} onClose={() => setRowMenu(null)} onRename={setRenaming} onDelete={setDeleting} onCustomSnooze={setSnoozing} onLinkTodo={setLinkTarget} onSelectRow={sel.enter} />}
     {renaming && <RenameDialog open session={renaming} onClose={() => setRenaming(null)} />}
     {deleting && <DeleteSessionDialog open session={deleting} machineName={machineWithHub(deleting.machine_id, machines)} onClose={() => setDeleting(null)} />}
+    {snoozing && <SnoozeSessionDialog open session={snoozing} onClose={() => setSnoozing(null)} />}
     <LinkTodoDialog open={Boolean(linkTarget)} session={linkTarget} onClose={closeLinkTarget} />
-    <MoveToDirectionDialog open={Boolean(moveDirectionTarget)} session={moveDirectionTarget} onClose={closeMoveDirectionTarget} />
     </>)}
     </AgentSelectionScope>
   </div>;
@@ -2151,7 +2208,6 @@ export function setAgentReposLoaderForTest(loader: (() => Promise<AgentReposMod>
   agentReposLoader = loader ?? (() => import("../../../lib/agent-repos"));
   loadedAgentRepos = null;
   loadingAgentRepos = null;
-  setAgentChunkReposLoader(loader);
 }
 function useAgentReposModule(enabled: boolean): { mod: AgentReposMod | null; error: { message: string; chunk: boolean } | null; retry: () => void } {
   const [mod, setMod] = useState<AgentReposMod | null>(() => loadedAgentRepos);
@@ -2212,10 +2268,12 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const locateCtx = useSidebarLocateContext();
   const locateReq = locateCtx.request;
   const botmuxHidden = useBotmuxHidden();
+  const botHomeKeys = useSidebarBotHomes(true);
   const locateTarget = locateReq?.session ? getSession(locateReq.session.machineId, locateReq.session.sessionId) : undefined;
   const quickHidden = Boolean(
     locateReq?.session && (
       (botmuxHidden && locateTarget && isBotmux(locateTarget))
+      || (locateTarget && (locateTarget.hidden_by_directory || locateTarget.hidden_in_agents || locateTarget.archived || isOmittedBotHome(locateTarget, botHomeKeys)))
       || (dimFilters.machines.length > 0 && !dimFilters.machines.includes(locateReq.session.machineId))
     ),
   );
@@ -2251,8 +2309,16 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
     const primary = folded && pagedTransport && !every.length ? summaryAgents : every;
     return [visible(primary), pagedTransport ? visible(summaryAgents) : []];
   }, [every, summaryAgents, pagedTransport, folded, inFlightLaunchKeys]);
-  const all = useScoped(agents);
-  const previewAll = useScoped(previewAgents);
+  const allBeforeBots = useScoped(agents);
+  const previewBeforeBots = useScoped(previewAgents);
+  const all = useMemo(() => omitListedBotHomes(allBeforeBots, botHomeKeys) as Session[], [allBeforeBots, botHomeKeys]);
+  const previewAll = useMemo(() => omitListedBotHomes(previewBeforeBots, botHomeKeys) as Session[], [previewBeforeBots, botHomeKeys]);
+  const omittedBotMachines = useMemo(() => {
+    if (!botHomeKeys.size || all.length === allBeforeBots.length) return null;
+    const ids = new Set<string>();
+    for (const s of allBeforeBots) if (isOmittedBotHome(s, botHomeKeys)) ids.add(s.machine_id);
+    return ids;
+  }, [allBeforeBots, all.length, botHomeKeys]);
   // the list as the hub has it now, kept for the next reload (lib/agents-snapshot.ts)
   useEffect(() => { if (!snapshot && loaded && !hubUnreachable) keepAgentsSnapshot(currentMachines, agents); }, [snapshot, loaded, hubUnreachable, currentMachines, agents]);
   const mutes = useStore((s) => s.mutes);
@@ -2348,6 +2414,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const rowOrder = agentRowOrder(sort, shownGrouping, { structural: structuralOrder, updated: activity.byUpdated, priority: byPriority, smart: bySmart });
   const listed = useMemo(() => heldAsWorking(withoutBotmux(all, botmuxHidden), interactions), [all, botmuxHidden, interactions]);
   const previewListed = useMemo(() => [...withoutBotmux(previewAll, botmuxHidden)].sort(rowOrder), [previewAll, botmuxHidden, rowOrder]);
+  const previewBase = useMemo(() => heldAsWorking(withoutBotmux(previewAll, botmuxHidden), interactions), [previewAll, botmuxHidden, interactions]);
   // the list menu's Filter (agentListItems below), and the filters' rules with the chat-list view's rows: a chunk of
   // their own (chatListParts), loaded once the view, a filter or the Filter's menu needs it, none of which is on at
   // first paint; a filter applies once its rules are in
@@ -2355,7 +2422,10 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const parts = chatListParts.useModule(chatList || facetsWanted);
   const facets = useMemo(() => (parts && facetsWanted && (loaded || !pagedTransport || snapshot) ? parts.buildAgentFacets(listed, currentMachines, pins) : undefined), [parts, facetsWanted, loaded, pagedTransport, snapshot, listed, currentMachines, pins]);
   const clock = useNow(60_000, dimActive);
-  const evalCtx = useMemo(() => ({ machines: currentMachines, pins, interactions, now: Date.now() }), [listed, dimFilters, currentMachines, pins, interactions, clock]);
+  const evalCtx = useMemo(() => ({
+    machines: currentMachines, pins, interactions, now: Date.now(),
+    repositoryText: !chatList && agentRepos.mod ? (s: Session) => agentRepos.mod?.repositorySearchText(s, catalog) : undefined,
+  }), [listed, dimFilters, currentMachines, pins, interactions, clock, chatList, agentRepos.mod, catalog]);
   const { sessions: dimFiltered, plan: searchPlan } = useMemo(
     () => (parts && dimActive ? parts.applyDimensionFilters(listed, dimFilters, evalCtx, facets) : { sessions: [...listed], plan: undefined }),
     [parts, dimActive, listed, dimFilters, evalCtx, facets],
@@ -2376,7 +2446,15 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   useEffect(() => {
     noteShownUnseen(needsSeen, live);
   }, [needsSeen, live]);
-  const matching = useMemo(() => matchingKeys(live, filter, mutes, effectiveHideAgentIntroduced), [live, filter, mutes, effectiveHideAgentIntroduced]);
+  const snoozeClock = useNow(30_000, sessions.some((s) => Boolean(s.snoozed_until)) || previewBase.some((s) => Boolean(s.snoozed_until)));
+  const snoozedLiveKeys = useMemo(() => {
+    const nowMs = Date.now();
+    const keys = new Set<string>();
+    for (const s of live) if (isSessionSnoozed(s, nowMs)) keys.add(agentKey(s));
+    return keys;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- snoozeClock refreshes expiry boundaries
+  }, [live, snoozeClock]);
+  const matching = useMemo(() => matchingKeys(live, filter, mutes, effectiveHideAgentIntroduced), [live, filter, mutes, effectiveHideAgentIntroduced, snoozeClock]);
   const seeded = useRef<number>(null);
   const lastHiddenMode = useRef(effectiveHideAgentIntroduced);
   useLayoutEffect(() => {
@@ -2389,8 +2467,8 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
       return;
     }
     lastHiddenMode.current = effectiveHideAgentIntroduced;
-    if (filter !== "all") setKept((cur) => extendKept(cur, matching));
-  }, [loaded, filter, matching, visit.generation, effectiveHideAgentIntroduced]);
+    if (filter !== "all") setKept((cur) => extendKept(cur, matching, snoozedLiveKeys));
+  }, [loaded, filter, matching, snoozedLiveKeys, visit.generation, effectiveHideAgentIntroduced]);
   const filtered = filter !== "all" || dimActive;
   const sidebarTerminals = useSidebarTerminals();
   // Shells with no Agent sit alongside Agents in their workspace only when Settings › Appearance › Show terminals in
@@ -2423,18 +2501,42 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
       else (rest[mid] ??= []).push(sp);
     return { visibleShellTrees: Object.keys(rest).length ? rest : undefined, homeShellTrees: home };
   }, [listedShellTrees]);
-  const { needs, unread, working, bg_waiting, feishu, terminal, agent_introduced_unread: legacyAgentIntroducedUnread = 0 } = useMemo(() => filterCounts(live, mutes, effectiveHideAgentIntroduced), [live, mutes, effectiveHideAgentIntroduced]);
+  const { needs, unread, working, bg_waiting, feishu, terminal, agent_introduced_unread: legacyAgentIntroducedUnread = 0 } = useMemo(() => filterCounts(live, mutes, effectiveHideAgentIntroduced), [live, mutes, effectiveHideAgentIntroduced, snoozeClock]);
   // A session can change its text or timestamp without changing any filter's count.
   const filterTotals = useMemo(() => ({ needs, unread, working, bg_waiting, feishu, terminal, agent_introduced_unread: legacyAgentIntroducedUnread }), [needs, unread, working, bg_waiting, feishu, terminal, legacyAgentIntroducedUnread]);
-  const shown = useMemo(() => applyFilter(live, filter, mutes, kept, effectiveHideAgentIntroduced), [live, filter, mutes, kept, effectiveHideAgentIntroduced]);
-  // a pinned agent shows once, under "Pinned" (an offline one too, unless a filter is on); the groups below are the rest
-  const pinnedAgents = useMemo(() => pinnedSessions(filter !== "all" ? shown : [...shown, ...offline], pins), [filter, shown, offline, pins]);
+  const shown = useMemo(() => applyFilter(live, filter, mutes, kept, effectiveHideAgentIntroduced), [live, filter, mutes, kept, effectiveHideAgentIntroduced, snoozeClock]);
+  // Snoozed sessions sink into a dedicated collapsible section at the bottom of the Agents sidebar (#44352).
+  const { snoozed: snoozedAgents, snoozedKeys: snoozedKeySet } = useMemo(
+    () => collectSnoozedSessions(shown, offline, filter, agentKey, Date.now()),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- snoozeClock refreshes expiry boundaries
+    [filter, shown, offline, snoozeClock],
+  );
+  const pinnedChipSessions = useMemo(() => {
+    const nowMs = Date.now();
+    let base: Session[];
+    if (loaded || snapshot || !pagedTransport) {
+      base = activeOnly ? live : sessions;
+    } else {
+      const preview = parts && dimActive ? parts.applyDimensionFilters(previewBase, dimFilters, evalCtx).sessions : previewBase;
+      base = activeOnly ? runningNow(preview, currentMachines) : preview;
+    }
+    return base.filter((s) => !snoozedKeySet.has(agentKey(s)) && !isSessionSnoozed(s, nowMs));
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- snoozeClock refreshes expiry boundaries
+  }, [loaded, snapshot, pagedTransport, activeOnly, live, sessions, parts, dimActive, previewBase, dimFilters, evalCtx, currentMachines, snoozedKeySet, snoozeClock]);
+  // a pinned agent shows once, under "Pinned" (an offline one too, unless a filter or active-only look is on); the groups below are the rest
+  const pinnedAgents = useMemo(
+    () => pinnedSessions(filter !== "all" ? shown : activeOnly ? live : sessions, pins)
+      .filter((s) => !snoozedKeySet.has(agentKey(s)))
+      .filter((s) => !isSessionSnoozed(s, Date.now())),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- snoozeClock refreshes expiry boundaries
+    [filter, shown, activeOnly, live, sessions, pins, snoozedKeySet, snoozeClock],
+  );
   const unpinned = useMemo(() => {
-    const keys = new Set(pinnedAgents.map(agentKey));
+    const keys = new Set([...pinnedAgents.map(agentKey), ...snoozedKeySet]);
     return keys.size ? shown.filter((s) => !keys.has(agentKey(s))) : shown;
-  }, [shown, pinnedAgents]);
+  }, [shown, pinnedAgents, snoozedKeySet]);
   const chatListUnpinned = useMemo(() => [...unpinned].sort(rowOrder), [unpinned, rowOrder]);
-  const recent = useMemo(() => (filter !== "all" ? [] : offline.filter((s) => !pinnedAgents.some((p) => agentKey(p) === agentKey(s)))), [filter, offline, pinnedAgents]);
+  const recent = useMemo(() => (filter !== "all" ? [] : offline.filter((s) => !pinnedAgents.some((p) => agentKey(p) === agentKey(s))).filter((s) => !snoozedKeySet.has(agentKey(s)))), [filter, offline, pinnedAgents, snoozedKeySet]);
   const { spaces, loose } = useMemo(() => {
     const built = buildSpaces(unpinned, machines);
     const placed = { spaces: built.spaces.map((sp) => ({ ...sp, sessions: [...sp.sessions].sort(rowOrder) })), loose: [...built.loose].sort(rowOrder) };
@@ -2482,7 +2584,8 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const repoMachines = useMemo(() => {
     if (shownGrouping !== "repo" || !agentRepos.mod) return [];
     const built = agentRepos.mod.buildRepoMachineTree(unpinned, machines, { ...catalog, hiddenSources: botmuxHidden ? ["botmux"] : undefined, navigationSessions: [...shown, ...pinnedAgents.filter((p) => !shown.includes(p))], hideEmpty: filtered, showEmptyWorkspaces, compareSessions: rowOrder });
-    return byUpdate ? activity.repoMachinesByUpdate(built) : smartTrees ? smartTrees.repoMachines(built) : priority ? priority.repoMachines(built) : built;
+    const sorted = byUpdate ? activity.repoMachinesByUpdate(built) : smartTrees ? smartTrees.repoMachines(built) : priority ? priority.repoMachines(built) : built;
+    return agentRepos.mod.groupRepoProjects(sorted, !byUpdate && !smartTrees && !priority);
   }, [unpinned, machines, shownGrouping, agentRepos.mod, catalog, shown, pinnedAgents, filtered, showEmptyWorkspaces, botmuxHidden, rowOrder, byUpdate, activity, smartTrees, priority]);
   const codeProjectsReady = !listNote && todosLoaded;
   // A failed refresh may leave older cached task links. They are not evidence of a current relation, so fail closed
@@ -2502,9 +2605,9 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
       pins,
       hideEmpty: filtered,
       keepMachine: visibleShellTrees ? (id) => Boolean(visibleShellTrees[id]?.length) : undefined,
-    });
+    }).filter((m) => m.sessions.length > 0 || !omittedBotMachines?.has(m.machine.id) || Boolean(visibleShellTrees?.[m.machine.id]?.length));
     return byUpdate ? activity.machineTreeByUpdate(built) : smartTrees ? smartTrees.machineTree(built) : priority ? priority.machineTree(built) : built;
-  }, [shownGrouping, machines, unpinned, pins, filtered, visibleShellTrees, byUpdate, activity, smartTrees, priority]);
+  }, [shownGrouping, machines, unpinned, pins, filtered, visibleShellTrees, omittedBotMachines, byUpdate, activity, smartTrees, priority]);
   // By machine, the computers as tabs over the list (the owner, 2026-12-04): All, or one computer's workspaces alone
   const [machineTab, setMachineTab] = useState(() => storedValue(MACHINE_TAB_KEY) ?? "");
   const chooseMachineTab = useCallback((id: string) => {
@@ -2544,6 +2647,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const [renaming, setRenaming] = useState<Session | null>(null);
   const [renamingSpace, setRenamingSpace] = useState<Session | null>(null);
   const [deleting, setDeleting] = useState<Session | null>(null);
+  const [snoozing, setSnoozing] = useState<Session | null>(null);
   const archives = useStore((s) => s.features.includes(AGENT_ARCHIVES_FEATURE)) && agentsPlacement.showArchives;
   const [confirmSeen, setConfirmSeen] = useState<{ list: Session[]; release?: Session[] } | null>(null);
   // stable, like `go`: every row gets it, and a new one each render would re-render them all (SessionRow's memo)
@@ -2552,7 +2656,9 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const spaceClose = useStore((s) => s.features.includes(SPACE_CLOSE_FEATURE));
   const onSpaceMenu = useCallback<SpaceMenuFn>((sp, anchor, at, fold) => setSpaceMenu((m) => (!at && m?.anchor === anchor ? null : { sp, anchor, at, fold })), []);
   const onNodeMenu = useCallback<NodeMenuFn>((node, at, header, toggle) => setNodeMenu((m) => (toggle && m?.at.anchor && m.at.anchor === at.anchor ? null : { node, at, header })), []);
+  const snoozeSidebarPlacement = projectSidebarAgents(usePublicUIPlacements(), useMedia(NARROW) ? "compact" : "regular");
   const [recentFolded, toggleRecent] = useFolded("recent", true, { holds: holdsRow(recent, activeKey), scope: AGENTS_FOLD });
+  const [snoozedFolded, toggleSnoozed] = useFolded("agents-snoozed", true, { holds: holdsRow(snoozedAgents, activeKey), scope: AGENTS_FOLD });
   const [pinnedFolded, togglePinned] = useFolded("agents-pinned", false, { holds: holdsRow(pinnedAgents, activeKey), scope: AGENTS_FOLD });
   const [launchesFolded, toggleLaunches] = useFolded("agents-launching", false, { holds: launches.some((l) => activeKey === sessionRowKey(l.machineId, l.id)), scope: AGENTS_FOLD });
   const [showAllRecent, setShowAllRecent] = useState(false);
@@ -2574,8 +2680,6 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const [linkTargetSession, setLinkTargetSession] = useState<Session | undefined>();
   const [linkTargetSpace, setLinkTargetSpace] = useState<LinkTargetSpace | undefined>();
   const closeLinkSession = useCallback(() => setLinkTargetSession(undefined), []);
-  const [moveTargetSession, setMoveTargetSession] = useState<Session | undefined>();
-  const closeMoveSession = useCallback(() => setMoveTargetSession(undefined), []);
   const closeLinkSpace = useCallback(() => setLinkTargetSpace(undefined), []);
   const closeMarkSeen = useCallback(() => setConfirmSeen(null), []);
   const clearKept = useCallback(() => setKept(new Set()), []);
@@ -2613,26 +2717,33 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
     if (!locateReq?.session) return;
     const { machineId, sessionId } = locateReq.session;
     const match = (s: Session) => s.machine_id === machineId && s.session_id === sessionId;
+    const inLaunches = launches.some((l) => l.machineId === machineId && l.id === sessionId);
     const inMachineTab = shownGrouping !== "machine" || !machineTab || machineId === machineTab;
     const inVisible = inMachineTab && (
       pinnedAgents.some(match)
       || unpinned.some(match)
       || recent.some(match)
-      || launches.some((l) => l.machineId === machineId && l.id === sessionId)
+      || inLaunches
     );
     if (inVisible) return;
     const target = getSession(machineId, sessionId) ?? every.find(match);
-    if (botmuxHidden && target && isBotmux(target)) {
-      locateCtx.report(locateReq.id, "hidden-by-filter");
+    if (target && isOmittedBotHome(target, botHomeKeys)) {
+      locateCtx.report(locateReq.id, "missing");
       return;
     }
-    if (!loaded && !snapshot) return;
-    if (listNote) return;
-    const anyFilter = botmuxHidden || dimActive || filter !== "all" || (shownGrouping === "machine" && Boolean(machineTab));
-    if (anyFilter || all.some(match) || every.some(match)) {
-      locateCtx.report(locateReq.id, "hidden-by-filter");
-    }
-  }, [locateReq, locateCtx, shownGrouping, machineTab, pinnedAgents, unpinned, recent, launches, every, all, botmuxHidden, loaded, snapshot, listNote, dimActive, filter, effectiveHideAgentIntroduced]);
+    const status = resolveAgentsLocateMiss({
+      target,
+      botmuxExcluded: Boolean(botmuxHidden && target && isBotmux(target)),
+      machineExcluded: dimFilters.machines.length > 0 && !dimFilters.machines.includes(machineId) && !inLaunches,
+      anyFilter: botmuxHidden || dimActive || filter !== "all" || (shownGrouping === "machine" && Boolean(machineTab)),
+      inRoster: all.some(match) || every.some(match),
+      loaded,
+      fromSnapshot: Boolean(snapshot),
+      listFailed: hubUnreachable || (!loaded && Boolean(listError)) || (shownGrouping === "repo" && !chatList && Boolean(agentRepos.error)),
+      listPending: Boolean(listNote),
+    });
+    if (status) locateCtx.report(locateReq.id, status);
+  }, [locateReq, locateCtx, shownGrouping, machineTab, pinnedAgents, unpinned, recent, launches, every, all, botmuxHidden, loaded, snapshot, listNote, listError, hubUnreachable, chatList, agentRepos.error, dimActive, dimFilters.machines, filter]);
   // the computers whose My terminals the list draws as a group of Agents (By space, By machine): their shells go there
   const drawnMachines = shownGrouping === "machine" ? (tabMachine ? [tabMachine] : machineTree) : [];
   const homeHeld = new Set(
@@ -2689,7 +2800,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
           <span className={AGENTS_TITLE}>Agents</span>
         )}
         {folded && agentsPlacement.showCounts && <span data-ui-placement={NAV_SIDEBAR_AGENTS_COUNTS} className="flex items-center gap-1"><SessionTally sessions={live} folded /><UnreadTally n={codeProjects ? codeProjects.other.filter(conversationUnread).length + [...codeProjects.byRepo.values()].flat().filter(conversationUnread).length : 0} /></span>}
-        {!folded && agentsPlacement.showPinnedChip && <PinnedAgentsButton onNavigate={onNavigate} sessions={all} placementId={NAV_SIDEBAR_AGENTS_PINNED_CHIP} />}
+        {!folded && agentsPlacement.showPinnedChip && <PinnedAgentsButton onNavigate={onNavigate} sessions={pinnedChipSessions} placementId={NAV_SIDEBAR_AGENTS_PINNED_CHIP} />}
         {!folded && <QuickSortButton sort={sort} hover={hover} />}
         {/* Filter and fold all are rows of the ⋯ (2026-12-02), which carries the filters' count (#6589) */}
         {agentsPlacement.showDisplay && <ListMenuButton buttonRef={listButton} open={Boolean(listMenu.anchor || filterMenu.anchor)} onClick={listMenuClick(listMenu, filterMenu)} filter={{ filters: dimFilters, chatList }} placementId={NAV_SIDEBAR_AGENTS_DISPLAY} />}
@@ -2866,6 +2977,20 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
           {recentRows}
         </Section>
       )}
+      {snoozeSidebarPlacement.showSnoozed && snoozedAgents.length > 0 && <SidebarOrderMark title={t("sidebar.snoozed_section")} sessions={snoozedAgents} />}
+      {snoozeSidebarPlacement.showSnoozed && snoozedAgents.length > 0 && (
+        <SnoozedAgentsSection
+          data-ui-placement={NAV_SIDEBAR_AGENTS_SNOOZED}
+          sessions={snoozedAgents}
+          folded={snoozedFolded}
+          onToggle={toggleSnoozed}
+          activeKey={activeKey}
+          reg={reg}
+          hover={hover}
+          go={go}
+          onRowMenu={onRowMenu}
+        />
+      )}
       </div>
       </Collapse>
       </FoldScope.Provider>
@@ -2879,7 +3004,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
           onClose={() => { setRowMenu(null); setSpaceMenu(null); setNodeMenu(null); }}
         />
       )}
-      {rowMenu && !snapshot && <AgentRowMenu s={rowMenu.s} readSource={rowMenu.readSource} anchor={rowMenu.anchor} at={rowMenu.at} onClose={() => setRowMenu(null)} onRename={setRenaming} onDelete={setDeleting} onLinkTodo={setLinkTargetSession} onMoveToDirection={setMoveTargetSession} onSelectRow={sel.enter} />}
+      {rowMenu && !snapshot && <AgentRowMenu s={rowMenu.s} readSource={rowMenu.readSource} anchor={rowMenu.anchor} at={rowMenu.at} onClose={() => setRowMenu(null)} onRename={setRenaming} onDelete={setDeleting} onCustomSnooze={setSnoozing} onLinkTodo={setLinkTargetSession} onSelectRow={sel.enter} />}
       {spaceMenu && !snapshot && (
         <SpaceMenu
           sp={spaceMenu.sp}
@@ -2898,10 +3023,10 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
       {renaming && <RenameDialog open session={renaming} onClose={() => setRenaming(null)} />}
       {renamingSpace && <RenameSpaceDialog open session={renamingSpace} onClose={() => setRenamingSpace(null)} />}
       {deleting && <DeleteSessionDialog open session={deleting} machineName={machineWithHub(deleting.machine_id, machines)} onClose={() => setDeleting(null)} />}
+      {snoozing && <SnoozeSessionDialog open session={snoozing} onClose={() => setSnoozing(null)} />}
       <MarkSeenDialog list={confirmSeen?.list ?? null} release={confirmSeen?.release} onClose={closeMarkSeen} onDone={clearKept} />
       <LinkTodoDialog open={Boolean(linkTargetSession)} session={linkTargetSession} onClose={closeLinkSession} />
       <LinkTodoDialog open={Boolean(linkTargetSpace)} space={linkTargetSpace} onClose={closeLinkSpace} />
-      <MoveToDirectionDialog open={Boolean(moveTargetSession)} session={moveTargetSession} onClose={closeMoveSession} />
     </>)}
     </AgentSelectionScope>
     </div>

@@ -6,58 +6,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/settings/idlecompact"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func TestAgyIdleCompactSettingsDefaultsAndPut(t *testing.T) {
-	s := newTestService(t, newFakeHub().withMachine())
-	ctx := context.Background()
-	if !s.agyIdleAutoCompact(ctx) || s.agyIdleAutoCompactMinutes(ctx) != 10 || s.agyIdleAutoCompactTokens(ctx) != 200000 {
-		t.Fatalf("defaults: enabled=%v minutes=%d tokens=%d", s.agyIdleAutoCompact(ctx), s.agyIdleAutoCompactMinutes(ctx), s.agyIdleAutoCompactTokens(ctx))
-	}
-	rec := httptest.NewRecorder()
-	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/assistant", nil))
-	var view map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
-		t.Fatal(err)
-	}
-	if rec.Code != http.StatusOK || view["agy_idle_auto_compact"] != true || view["agy_idle_auto_compact_minutes"] != float64(10) || view["agy_idle_auto_compact_tokens"] != float64(200000) {
-		t.Fatalf("effective defaults in API view: %d %+v", rec.Code, view)
-	}
-
-	put := func(body string) *httptest.ResponseRecorder {
-		t.Helper()
-		r := httptest.NewRecorder()
-		s.ServeHTTP(r, httptest.NewRequest(http.MethodPut, "/api/v1/assistant", strings.NewReader(body)))
-		return r
-	}
-	for _, body := range []string{
-		`{"agy_idle_auto_compact":"false"}`,
-		`{"agy_idle_auto_compact_minutes":0}`, `{"agy_idle_auto_compact_minutes":1441}`,
-		`{"agy_idle_auto_compact_tokens":9999}`, `{"agy_idle_auto_compact_tokens":10000001}`,
-	} {
-		if r := put(body); r.Code != http.StatusBadRequest {
-			t.Fatalf("invalid PUT %s: %d %s", body, r.Code, r.Body.String())
-		}
-	}
-	if r := put(`{"agy_idle_auto_compact":false,"agy_idle_auto_compact_minutes":15,"agy_idle_auto_compact_tokens":250000}`); r.Code != http.StatusOK {
-		t.Fatalf("valid PUT: %d %s", r.Code, r.Body.String())
-	}
-	if s.agyIdleAutoCompact(ctx) || s.agyIdleAutoCompactMinutes(ctx) != 15 || s.agyIdleAutoCompactTokens(ctx) != 250000 {
-		t.Fatal("PUT did not persist AGY idle compaction settings")
-	}
-	if r := put(`{"notes":"keep agy settings"}`); r.Code != http.StatusOK || s.agyIdleAutoCompact(ctx) || s.agyIdleAutoCompactMinutes(ctx) != 15 || s.agyIdleAutoCompactTokens(ctx) != 250000 {
-		t.Fatal("partial PUT reset AGY idle compaction settings")
-	}
-}
 
 func TestAgyIdleCompactSettingsToolAndNodeConfig(t *testing.T) {
 	ctx := context.Background()
@@ -83,12 +42,7 @@ func TestAgyIdleCompactSettingsToolAndNodeConfig(t *testing.T) {
 	}
 
 	// Verify a new connection gets node.configure with agy_idle_compaction and pending_interaction_sessions.
-	s.fleet.mu.Lock()
-	if s.fleet.interactions == nil {
-		s.fleet.interactions = map[string]*pending{}
-	}
-	s.fleet.interactions["ix-agy-1"] = &pending{ix: proto.Interaction{ID: "ix-agy-1", MachineID: "server", SessionID: "agy-11111111-2222-3333-4444-555555555555"}}
-	s.fleet.mu.Unlock()
+	pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "ix-agy-1", MachineID: "server", SessionID: "agy-11111111-2222-3333-4444-555555555555"}})
 
 	connectedPolicy := func() assistantwire.AgyIdleCompaction {
 		t.Helper()
@@ -124,7 +78,9 @@ func TestAgyIdleCompactSettingsToolAndNodeConfig(t *testing.T) {
 	}
 	off, minutes, tokens := false, 45, 450_000
 	setSettings(t, s, func(v *Settings) {
-		v.IdleAutoCompact, v.IdleAutoCompactMinutes, v.IdleAutoCompactTokens = &off, &minutes, &tokens
+		v.IdleCompact.Turn(idlecompact.OnKey, off)
+		v.IdleCompact.SetInt(idlecompact.MinutesKey, minutes)
+		v.IdleCompact.SetInt(idlecompact.TokensKey, tokens)
 	})
 	want.AssistantOff, want.AssistantIdleMinutes, want.AssistantContextTokens = true, minutes, tokens
 	if got := connectedPolicy(); !reflect.DeepEqual(got, want) {
@@ -141,12 +97,9 @@ func TestAgyWarmCompactionConfigTracksActiveSessionAndSettings(t *testing.T) {
 	d.add("server", "Computer")
 	d.add("second", "Second computer")
 	s.devs = d
-	s.directions.mu.Lock()
-	s.directions.loaded = true
-	s.directions.m = map[string]*direction{
-		"direction-outside": {Outside: &directionOutside{MachineID: "server", SessionID: "outside-agent"}},
-	}
-	s.directions.mu.Unlock()
+	setDirections(t, s, map[string]*directionowner.Direction{
+		"direction-outside": {Outside: &directionowner.DirectionOutside{MachineID: "server", SessionID: "outside-agent"}},
+	})
 
 	setSettings(t, s, func(v *Settings) {
 		v.Main, v.MainMachineID, v.MachineID = "main", "server", "server"

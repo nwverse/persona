@@ -158,8 +158,11 @@ func (s *Session) CheckSendAfterStop(stop, recover func(), submit func(context.C
 	b.Notice = func(text string) { notice += text }
 	submit(ctx, b)
 	s.want(strings.Join(typed, ", "), "after the stop")
-	if !strings.Contains(notice, tuisubmit.ErrInputStopped.Error()) {
+	if !strings.Contains(notice, `"state":"cancelled"`) {
 		s.t.Fatalf("the message the stop held back was dropped without a word: %q", notice)
+	}
+	if strings.Contains(notice, `"is_error":true`) {
+		s.t.Fatalf("the message the stop held back was reported as a failed turn: %q", notice)
 	}
 }
 

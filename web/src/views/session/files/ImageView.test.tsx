@@ -119,10 +119,16 @@ describe("a pinch on an image in the file panel", () => {
     return e;
   };
 
+  /** Fingers moving apart: small steps, each kept from the page. */
+  const pinch = (el: Element, steps: number) => {
+    for (let i = 0; i < steps; i++) expect(wheel(el, { deltaY: -10, ctrlKey: true }).defaultPrevented).toBe(true);
+  };
+  const moved = (img: HTMLImageElement) => /translate\((-?[\d.]+)px, (-?[\d.]+)px\)/.exec(img.style.transform)!.slice(1).map(Number);
+
   it("zooms the picture at the pointer and keeps the page from zooming", async () => {
     const { img, canvas } = await rendered();
-    const e = wheel(img, { deltaY: -50, ctrlKey: true });
-    expect(e.defaultPrevented).toBe(true);
+    pinch(img, 5);
+    // the fingers' 1.65×, however many events it comes in
     expect(img.style.transform).toMatch(/^translate\(.+\) scale\(1\.6\d*\)$/);
     expect(canvas.dataset.imageZoomed).toBe("true");
   });
@@ -135,9 +141,33 @@ describe("a pinch on an image in the file panel", () => {
     expect(canvas.dataset.imageZoomed).toBeUndefined();
   });
 
+  it("moves a zoomed picture with a scroll, up to its edges, and leaves the panel still", async () => {
+    const { img } = await rendered();
+    pinch(img, 10);
+    const [x, y] = moved(img);
+    expect(wheel(img, { deltaX: 15, deltaY: 20 }).defaultPrevented).toBe(true);
+    expect(moved(img)[0]).toBeCloseTo(x - 15);
+    expect(moved(img)[1]).toBeCloseTo(y - 20);
+    expect(wheel(img, { deltaX: -5000, deltaY: -5000 }).defaultPrevented).toBe(true);
+    // its top-left corner at the canvas's
+    expect(moved(img)).toEqual([-50, -50]);
+    expect(wheel(img, { deltaY: -40 }).defaultPrevented, "at its edge").toBe(true);
+  });
+
+  it("keeps every step of a scroll whose events come before a render", async () => {
+    const { img } = await rendered();
+    pinch(img, 10);
+    const [x, y] = moved(img);
+    act(() => {
+      for (let i = 0; i < 3; i++) img.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaX: 5, deltaY: 6 }));
+    });
+    expect(moved(img)[0]).toBeCloseTo(x - 15);
+    expect(moved(img)[1]).toBeCloseTo(y - 18);
+  });
+
   it("drags a zoomed picture, does not open the viewer on its click, and goes back to fit on a double click", async () => {
     const { img, canvas } = await rendered();
-    wheel(img, { deltaY: -100, ctrlKey: true });
+    pinch(img, 10);
     const before = img.style.transform;
     const pointer = (type: string, x: number, y: number) =>
       act(() => {

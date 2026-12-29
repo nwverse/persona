@@ -95,6 +95,11 @@ func TestFeishuClientDoesNotFollowRedirects(t *testing.T) {
 			if !strings.Contains(err.Error(), "HTTP "+strconv.Itoa(code)) {
 				t.Fatalf("BotInfo error = %v; want it to report HTTP %d", err, code)
 			}
+			if parts, perr := feishu.NewClient(appID, appSecret, "feishu").WithBaseURL(origin.URL).GetMeetingParticipants(context.Background(), "7000123"); perr == nil {
+				t.Fatalf("GetMeetingParticipants succeeded across a %d redirect: %+v; want an error", code, parts)
+			} else if !strings.Contains(perr.Error(), "HTTP "+strconv.Itoa(code)) {
+				t.Fatalf("GetMeetingParticipants error = %v; want it to report HTTP %d", perr, code)
+			}
 			hits, auths, _ := target.snapshot()
 			if hits != 0 {
 				t.Fatalf("redirect target received %d request(s); want 0", hits)

@@ -228,9 +228,14 @@ func TestRapidMergeIncompleteMachineListsInvariants(t *testing.T) {
 
 func TestMergeIncompleteMetadataPreservesRetainedMutedAndSpaces(t *testing.T) {
 	// Incoming partial snapshot has s-healthy (unmuted, updated space key) and s-new (newly muted, new space).
-	// Retained omitted rows keep s-ext (muted, SpaceID w-ext), s-wk (WorkspaceID fallback wk-ext),
-	// s-loose (no space ""), and s-stopped (offline, must not keep w-stopped alive).
-	// s-archived is absent from kept (archived earlier), so neither its mute nor its space carries forward.
+	// Retained omitted rows keep:
+	// - s-ext (muted, sole agent in w-ext, pinned later)
+	// - org/sub/s-slash (sole agent in w-slash, pinned with slash-bearing ID)
+	// - s-multi-a (pinned) + s-multi-b (unpinned) both in w-multi -> w-multi stays
+	// - s-wk (WorkspaceID fallback wk-ext), s-loose (no space "")
+	// - s-folded (folded under running s-healthy on m1 -> does not keep w-folded alive)
+	// - s-worker (folded as worker under s-healthy -> keeps w-worker alive)
+	// - s-stopped (offline), s-asst (assistant), s-hidden (hidden), s-del (deleted) -> none keep spaces alive
 	incoming := []proto.Session{
 		{MachineID: "m1", SessionID: "s-healthy", SpaceID: "w-shared", State: proto.StateWorking},
 		{MachineID: "m1", SessionID: "s-new", SpaceID: "w-new", State: proto.StateNeedsYou},
@@ -239,25 +244,38 @@ func TestMergeIncompleteMetadataPreservesRetainedMutedAndSpaces(t *testing.T) {
 	deleted.SetDeleted(true)
 	hidden := proto.Session{MachineID: "m1", SessionID: "s-hidden", SpaceID: "w-hidden", State: proto.StateIdle}
 	hidden.SetHiddenByDirectory(true)
+	folded := proto.Session{MachineID: "m1", SessionID: "s-folded", SpaceID: "w-folded", State: proto.StateIdle}
+	folded.SetFold("s-healthy", "", "", nil)
+	worker := proto.Session{MachineID: "m1", SessionID: "s-worker", SpaceID: "w-worker", State: proto.StateIdle}
+	worker.SetFold("s-healthy", proto.FoldedAsWorker, "", nil)
 
 	kept := []proto.Session{
 		incoming[0],
 		incoming[1],
 		{MachineID: "m1", SessionID: "s-ext", SpaceID: "w-ext", State: proto.StateIdle, Status: proto.StatusUnknown},
+		{MachineID: "m1", SessionID: "org/sub/s-slash", SpaceID: "w-slash", State: proto.StateIdle, Status: proto.StatusUnknown},
+		{MachineID: "m1", SessionID: "s-multi-a", SpaceID: "w-multi", State: proto.StateIdle, Status: proto.StatusUnknown},
+		{MachineID: "m1", SessionID: "s-multi-b", SpaceID: "w-multi", State: proto.StateIdle, Status: proto.StatusUnknown},
 		{MachineID: "m1", SessionID: "s-wk", WorkspaceID: "wk-ext", State: proto.StateIdle, Status: proto.StatusUnknown},
 		{MachineID: "m1", SessionID: "s-loose", State: proto.StateIdle, Status: proto.StatusUnknown},
+		folded,
+		worker,
 		{MachineID: "m1", SessionID: "s-stopped", SpaceID: "w-stopped", State: proto.StateOffline},
 		{MachineID: "m1", SessionID: "s-asst", SpaceID: "w-asst", Assistant: true, State: proto.StateIdle},
 		hidden,
 		deleted,
 	}
 
-	prevMuted := []string{"s-healthy", "s-ext", "s-archived", "s-del"}
+	prevMuted := []string{"s-healthy", "s-ext", "org/sub/s-slash", "s-archived", "s-del"}
 	incomingMuted := []string{"s-new"}
 
 	prevSpaces := []assistantwire.FleetSpace{
 		{Group: "w-shared", Key: "05"},
 		{Group: "w-ext", Key: "01"},
+		{Group: "w-slash", Key: "01b"},
+		{Group: "w-multi", Key: "02b"},
+		{Group: "w-worker", Key: "02c"},
+		{Group: "w-folded", Key: "02d"},
 		{Group: "wk-ext", Key: "03"},
 		{Group: "", Key: "04"},
 		{Group: "w-stopped", Key: "02"},
@@ -271,23 +289,29 @@ func TestMergeIncompleteMetadataPreservesRetainedMutedAndSpaces(t *testing.T) {
 		{Group: "w-shared", Key: "02"},
 	}
 
+	// Pin org/sub/s-slash, one of w-multi's two agents (s-multi-a), and a decoy on another machine (m2/s-ext).
+	pinned := []string{"m1/org/sub/s-slash", "m1/s-multi-a", "m2/s-ext"}
+	var retained RetainedSpaces
 	mutedByMachine := map[string][]string{"m1": prevMuted}
 	spacesByMachine := map[string][]assistantwire.FleetSpace{"m1": prevSpaces}
 
 	var changed bool
 	mutedByMachine, spacesByMachine, changed = KeepFleetMetadata(
-		mutedByMachine, spacesByMachine, "m1", incoming, kept, incomingMuted, incomingSpaces, true,
+		&retained, mutedByMachine, spacesByMachine, "m1", incoming, kept, incomingMuted, incomingSpaces, pinned, true,
 	)
 	if !changed {
-		t.Fatal("expected space order change on partial merge with new space and updated key")
+		t.Fatal("expected space order change on partial merge with new space and pinned exclusion")
 	}
-	if got := mutedByMachine["m1"]; !slices.Equal(got, []string{"s-new", "s-ext"}) {
-		t.Fatalf("merged muted = %v, want [s-new s-ext]", got)
+	// Pinning org/sub/s-slash excludes w-slash from spaces, while keeping org/sub/s-slash muted.
+	if got := mutedByMachine["m1"]; !slices.Equal(got, []string{"s-new", "s-ext", "org/sub/s-slash"}) {
+		t.Fatalf("merged muted = %v, want [s-new s-ext org/sub/s-slash]", got)
 	}
 	wantSpaces := []assistantwire.FleetSpace{
 		{Group: "w-new", Key: "00"},
 		{Group: "w-ext", Key: "01"},
 		{Group: "w-shared", Key: "02"},
+		{Group: "w-multi", Key: "02b"},
+		{Group: "w-worker", Key: "02c"},
 		{Group: "wk-ext", Key: "03"},
 		{Group: "", Key: "04"},
 	}
@@ -297,18 +321,53 @@ func TestMergeIncompleteMetadataPreservesRetainedMutedAndSpaces(t *testing.T) {
 
 	// Repeating the same partial snapshot keeps metadata stable and reports changed=false.
 	mutedByMachine, spacesByMachine, changed = KeepFleetMetadata(
-		mutedByMachine, spacesByMachine, "m1", incoming, kept, incomingMuted, incomingSpaces, true,
+		&retained, mutedByMachine, spacesByMachine, "m1", incoming, kept, incomingMuted, incomingSpaces, pinned, true,
 	)
 	if changed {
 		t.Fatal("identical repeated partial snapshot must report changed=false")
 	}
-	if !slices.Equal(mutedByMachine["m1"], []string{"s-new", "s-ext"}) || !slices.Equal(spacesByMachine["m1"], wantSpaces) {
-		t.Fatalf("repeated partial snapshot drifted: muted=%v spaces=%+v", mutedByMachine["m1"], spacesByMachine["m1"])
+	if !slices.Equal(spacesByMachine["m1"], wantSpaces) {
+		t.Fatalf("repeated partial snapshot drifted: %+v", spacesByMachine["m1"])
 	}
 
-	// Complete snapshot converges directly to incoming values without carrying forward omitted rows.
+	// Pinning s-ext and s-multi-b via ReconcilePins immediately drops w-ext and w-multi without a new fleet.sessions.
+	if !retained.ReconcilePins(spacesByMachine, []string{"m1/org/sub/s-slash", "m1/s-ext", "m1/s-multi-a", "m1/s-multi-b"}) {
+		t.Fatal("ReconcilePins should report changed=true when sole retained agents are pinned")
+	}
+	wantAfterPin := []assistantwire.FleetSpace{
+		{Group: "w-new", Key: "00"},
+		{Group: "w-shared", Key: "02"},
+		{Group: "w-worker", Key: "02c"},
+		{Group: "wk-ext", Key: "03"},
+		{Group: "", Key: "04"},
+	}
+	if got := spacesByMachine["m1"]; !slices.Equal(got, wantAfterPin) {
+		t.Fatalf("spaces after ReconcilePins pin = %+v, want %+v", got, wantAfterPin)
+	}
+	if retained.ReconcilePins(spacesByMachine, []string{"m1/org/sub/s-slash", "m1/s-ext", "m1/s-multi-a", "m1/s-multi-b"}) {
+		t.Fatal("unchanged ReconcilePins must report changed=false")
+	}
+
+	// Unpinning s-ext and org/sub/s-slash while still partial restores both spaces with their original keys.
+	if !retained.ReconcilePins(spacesByMachine, []string{"m1/s-multi-a", "m1/s-multi-b"}) {
+		t.Fatal("ReconcilePins should report changed=true when unpinning restores spaces")
+	}
+	wantAfterUnpin := []assistantwire.FleetSpace{
+		{Group: "w-new", Key: "00"},
+		{Group: "w-ext", Key: "01"},
+		{Group: "w-slash", Key: "01b"},
+		{Group: "w-shared", Key: "02"},
+		{Group: "w-worker", Key: "02c"},
+		{Group: "wk-ext", Key: "03"},
+		{Group: "", Key: "04"},
+	}
+	if got := spacesByMachine["m1"]; !slices.Equal(got, wantAfterUnpin) {
+		t.Fatalf("spaces after ReconcilePins unpin = %+v, want %+v", got, wantAfterUnpin)
+	}
+
+	// Complete snapshot converges directly to incoming values and clears retained pin tracking.
 	mutedByMachine, spacesByMachine, changed = KeepFleetMetadata(
-		mutedByMachine, spacesByMachine, "m1", incoming, incoming, incomingMuted, incomingSpaces, false,
+		&retained, mutedByMachine, spacesByMachine, "m1", incoming, incoming, incomingMuted, incomingSpaces, nil, false,
 	)
 	if !changed {
 		t.Fatal("complete convergence dropping retained spaces should report changed=true")
@@ -316,11 +375,14 @@ func TestMergeIncompleteMetadataPreservesRetainedMutedAndSpaces(t *testing.T) {
 	if !slices.Equal(mutedByMachine["m1"], incomingMuted) || !slices.Equal(spacesByMachine["m1"], incomingSpaces) {
 		t.Fatalf("complete convergence mismatch: muted=%v spaces=%+v", mutedByMachine["m1"], spacesByMachine["m1"])
 	}
+	if retained.ReconcilePins(spacesByMachine, []string{"m1/s-ext"}) {
+		t.Fatal("ReconcilePins must not alter spaces after a complete snapshot")
+	}
 }
 
 func TestRapidMergeIncompleteMetadataInvariants(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
-		idPool := []string{"s0", "s1", "s2", "s3", "s4", "s5"}
+		idPool := []string{"s0", "s1", "s2", "org/s3", "s4", "s5"}
 		groupPool := []string{"", "w0", "w1", "w2", "w3"}
 		states := []string{proto.StateWorking, proto.StateIdle, proto.StateNeedsYou, proto.StateOffline}
 
@@ -355,6 +417,16 @@ func TestRapidMergeIncompleteMetadataInvariants(t *testing.T) {
 				if !archivedFlag && rapid.IntRange(0, 8).Draw(rt, fmt.Sprintf("%s_hid_%d", label, i)) == 0 {
 					row.SetHiddenByDirectory(true)
 				}
+				if !archivedFlag && rapid.IntRange(0, 6).Draw(rt, fmt.Sprintf("%s_fold_%d", label, i)) == 0 {
+					parent := idPool[rapid.IntRange(0, len(idPool)-1).Draw(rt, fmt.Sprintf("%s_parent_%d", label, i))]
+					if parent != id {
+						as := ""
+						if rapid.Bool().Draw(rt, fmt.Sprintf("%s_worker_%d", label, i)) {
+							as = proto.FoldedAsWorker
+						}
+						row.SetFold(parent, as, "", nil)
+					}
+				}
 				out = append(out, row)
 			}
 			return out
@@ -365,6 +437,19 @@ func TestRapidMergeIncompleteMetadataInvariants(t *testing.T) {
 			for _, id := range idPool {
 				if rapid.Bool().Draw(rt, label+"_"+id) {
 					out = append(out, id)
+				}
+			}
+			return out
+		}
+
+		drawPins := func(label string) []string {
+			var out []string
+			for _, id := range idPool {
+				if rapid.Bool().Draw(rt, label+"_m1_"+id) {
+					out = append(out, "m1/"+id)
+				}
+				if rapid.IntRange(0, 4).Draw(rt, label+"_m2_"+id) == 0 {
+					out = append(out, "m2/"+id)
 				}
 			}
 			return out
@@ -391,113 +476,141 @@ func TestRapidMergeIncompleteMetadataInvariants(t *testing.T) {
 		incomingMuted := drawMuted("inMuted")
 		prevSpaces := drawSpaces("prevSpaces")
 		incomingSpaces := drawSpaces("inSpaces")
+		initialPins := drawPins("pins0")
 
 		kept, _, _, _ := MergeIncompleteMachineLists(incoming, nil, existing, archived, ArchivedIndex(archived))
+		var retained RetainedSpaces
 		mutedMap, spacesMap, _ := KeepFleetMetadata(
+			&retained,
 			map[string][]string{"m1": prevMuted},
 			map[string][]assistantwire.FleetSpace{"m1": prevSpaces},
-			"m1", incoming, kept, incomingMuted, incomingSpaces, true,
+			"m1", incoming, kept, incomingMuted, incomingSpaces, initialPins, true,
 		)
-		gotMuted := mutedMap["m1"]
-		gotSpaces := spacesMap["m1"]
 
-		incomingIDs := map[string]bool{}
-		for _, r := range incoming {
-			incomingIDs[r.SessionID] = true
-		}
-		retainedIDs := map[string]bool{}
-		retainedGroups := map[string]bool{}
-		for _, r := range kept {
-			if r.SessionID == "" || r.IsDeleted() || incomingIDs[r.SessionID] {
-				continue
+		checkInvariants := func(label string, gotMuted []string, gotSpaces []assistantwire.FleetSpace, pins []string) {
+			incomingIDs := map[string]bool{}
+			for _, r := range incoming {
+				incomingIDs[r.SessionID] = true
 			}
-			retainedIDs[r.SessionID] = true
-			if !r.Assistant && !r.Archived && !r.HiddenByDirectory() && r.State != proto.StateOffline {
-				retainedGroups[cmp.Or(r.SpaceID, r.WorkspaceID)] = true
+			running := map[string]bool{}
+			for _, r := range kept {
+				if r.State != proto.StateOffline {
+					running[r.SessionID] = true
+				}
 			}
-		}
+			pinnedSet := map[string]bool{}
+			for _, key := range pins {
+				if sid, ok := strings.CutPrefix(key, "m1/"); ok && sid != "" {
+					pinnedSet[sid] = true
+				}
+			}
+			retainedIDs := map[string]bool{}
+			retainedGroups := map[string]bool{}
+			for _, r := range kept {
+				if r.SessionID == "" || r.IsDeleted() || incomingIDs[r.SessionID] {
+					continue
+				}
+				retainedIDs[r.SessionID] = true
+				folded := r.FoldedUnder() != "" && (r.FoldedUnderMachineID() == "" || r.FoldedUnderMachineID() == "m1") &&
+					r.FoldedAs() != proto.FoldedAsWorker && running[r.FoldedUnder()]
+				if !r.Assistant && !r.Archived && !r.HiddenByDirectory() && r.State != proto.StateOffline && !pinnedSet[r.SessionID] && !folded {
+					retainedGroups[cmp.Or(r.SpaceID, r.WorkspaceID)] = true
+				}
+			}
 
-		// 1. Muted invariants: unique, contains incomingMuted, carries forward only retained omitted IDs.
-		gotMutedSet := map[string]bool{}
-		for _, id := range gotMuted {
-			if gotMutedSet[id] {
-				rt.Fatalf("duplicate muted session %q in %v", id, gotMuted)
+			// 1. Muted invariants: unique, contains incomingMuted, carries forward all retained omitted IDs (regardless of pins).
+			gotMutedSet := map[string]bool{}
+			for _, id := range gotMuted {
+				if gotMutedSet[id] {
+					rt.Fatalf("%s: duplicate muted session %q in %v", label, id, gotMuted)
+				}
+				gotMutedSet[id] = true
 			}
-			gotMutedSet[id] = true
-		}
-		inMutedSet := map[string]bool{}
-		for _, id := range incomingMuted {
-			inMutedSet[id] = true
-			if !gotMutedSet[id] {
-				rt.Fatalf("incoming muted %q missing from %v", id, gotMuted)
+			inMutedSet := map[string]bool{}
+			for _, id := range incomingMuted {
+				inMutedSet[id] = true
+				if !gotMutedSet[id] {
+					rt.Fatalf("%s: incoming muted %q missing from %v", label, id, gotMuted)
+				}
 			}
-		}
-		prevMutedSet := map[string]bool{}
-		for _, id := range prevMuted {
-			prevMutedSet[id] = true
-			if retainedIDs[id] && !gotMutedSet[id] {
-				rt.Fatalf("retained muted %q dropped from %v", id, gotMuted)
+			prevMutedSet := map[string]bool{}
+			for _, id := range prevMuted {
+				prevMutedSet[id] = true
+				if retainedIDs[id] && !gotMutedSet[id] {
+					rt.Fatalf("%s: retained muted %q dropped from %v", label, id, gotMuted)
+				}
+				if !retainedIDs[id] && !inMutedSet[id] && gotMutedSet[id] {
+					rt.Fatalf("%s: non-retained session %q carried forward into %v", label, id, gotMuted)
+				}
 			}
-			if !retainedIDs[id] && !inMutedSet[id] && gotMutedSet[id] {
-				rt.Fatalf("non-retained session %q carried forward into %v", id, gotMuted)
+			for id := range gotMutedSet {
+				if !inMutedSet[id] && !(prevMutedSet[id] && retainedIDs[id]) {
+					rt.Fatalf("%s: unexpected muted session %q in %v", label, id, gotMuted)
+				}
 			}
-		}
-		for id := range gotMutedSet {
-			if !inMutedSet[id] && !(prevMutedSet[id] && retainedIDs[id]) {
-				rt.Fatalf("unexpected muted session %q in %v", id, gotMuted)
-			}
-		}
 
-		// 2. Space invariants: unique groups, incoming keys win, retained eligible spaces carried forward,
-		// non-retained spaces dropped, and OrderSpaces emits each retained space once.
-		gotSpaceByGroup := map[string]string{}
-		for _, sp := range gotSpaces {
-			if _, dup := gotSpaceByGroup[sp.Group]; dup {
-				rt.Fatalf("duplicate space group %q in %+v", sp.Group, gotSpaces)
+			// 2. Space invariants: unique groups, incoming keys win, only retained unpinned eligible spaces carried forward.
+			gotSpaceByGroup := map[string]string{}
+			for _, sp := range gotSpaces {
+				if _, dup := gotSpaceByGroup[sp.Group]; dup {
+					rt.Fatalf("%s: duplicate space group %q in %+v", label, sp.Group, gotSpaces)
+				}
+				gotSpaceByGroup[sp.Group] = sp.Key
 			}
-			gotSpaceByGroup[sp.Group] = sp.Key
-		}
-		inSpaceByGroup := map[string]string{}
-		for _, sp := range incomingSpaces {
-			inSpaceByGroup[sp.Group] = sp.Key
-			if gotKey, ok := gotSpaceByGroup[sp.Group]; !ok || gotKey != sp.Key {
-				rt.Fatalf("incoming space %+v not preserved: got ok=%v key=%q", sp, ok, gotKey)
-			}
-		}
-		prevSpaceByGroup := map[string]string{}
-		for _, sp := range prevSpaces {
-			prevSpaceByGroup[sp.Group] = sp.Key
-			if _, inIncoming := inSpaceByGroup[sp.Group]; inIncoming {
-				continue
-			}
-			if retainedGroups[sp.Group] {
+			inSpaceByGroup := map[string]string{}
+			for _, sp := range incomingSpaces {
+				inSpaceByGroup[sp.Group] = sp.Key
 				if gotKey, ok := gotSpaceByGroup[sp.Group]; !ok || gotKey != sp.Key {
-					rt.Fatalf("retained space %+v dropped or altered: ok=%v key=%q", sp, ok, gotKey)
-				}
-			} else if _, ok := gotSpaceByGroup[sp.Group]; ok {
-				rt.Fatalf("non-retained space %+v carried forward into %+v", sp, gotSpaces)
-			}
-		}
-		for g := range gotSpaceByGroup {
-			if _, ok := inSpaceByGroup[g]; !ok {
-				if _, prevOK := prevSpaceByGroup[g]; !prevOK || !retainedGroups[g] {
-					rt.Fatalf("unexpected space group %q in %+v", g, gotSpaces)
+					rt.Fatalf("%s: incoming space %+v not preserved: got ok=%v key=%q", label, sp, ok, gotKey)
 				}
 			}
-		}
-		var told []ToldSpace
-		for _, sp := range gotSpaces {
-			told = append(told, ToldSpace{Machine: "m1", Space: sp})
-		}
-		ordered := OrderSpaces(told, func(mid string) bool { return mid == "m1" })
-		if len(ordered) != len(gotSpaces) {
-			rt.Fatalf("OrderSpaces len=%d != gotSpaces len=%d", len(ordered), len(gotSpaces))
+			prevSpaceByGroup := map[string]string{}
+			for _, sp := range prevSpaces {
+				prevSpaceByGroup[sp.Group] = sp.Key
+				if _, inIncoming := inSpaceByGroup[sp.Group]; inIncoming {
+					continue
+				}
+				if retainedGroups[sp.Group] {
+					if gotKey, ok := gotSpaceByGroup[sp.Group]; !ok || gotKey != sp.Key {
+						rt.Fatalf("%s: retained eligible space %+v dropped or altered: ok=%v key=%q", label, sp, ok, gotKey)
+					}
+				} else if _, ok := gotSpaceByGroup[sp.Group]; ok {
+					rt.Fatalf("%s: ineligible/pinned space %+v carried forward into %+v", label, sp, gotSpaces)
+				}
+			}
+			for g := range gotSpaceByGroup {
+				if _, ok := inSpaceByGroup[g]; !ok {
+					if _, prevOK := prevSpaceByGroup[g]; !prevOK || !retainedGroups[g] {
+						rt.Fatalf("%s: unexpected space group %q in %+v", label, g, gotSpaces)
+					}
+				}
+			}
+			ordered := OrderSpaces(CollectSpaces(map[string][]assistantwire.FleetSpace{"m1": gotSpaces}), func(mid string) bool { return mid == "m1" })
+			if len(ordered) != len(gotSpaces) {
+				rt.Fatalf("%s: OrderSpaces len=%d != gotSpaces len=%d", label, len(ordered), len(gotSpaces))
+			}
 		}
 
-		// 3. Complete snapshot always converges directly to incoming metadata.
-		mutedMap, spacesMap, _ = KeepFleetMetadata(mutedMap, spacesMap, "m1", incoming, incoming, incomingMuted, incomingSpaces, false)
+		checkInvariants("initial", mutedMap["m1"], spacesMap["m1"], initialPins)
+
+		// Exercise dynamic pin/unpin transitions while staying incomplete.
+		for step := range 3 {
+			nextPins := drawPins(fmt.Sprintf("pins_%d", step+1))
+			before := slices.Clone(spacesMap["m1"])
+			changed := retained.ReconcilePins(spacesMap, nextPins)
+			if changed != !slices.Equal(before, spacesMap["m1"]) {
+				rt.Fatalf("step %d: ReconcilePins changed=%v disagrees with slice diff (%+v -> %+v)", step, changed, before, spacesMap["m1"])
+			}
+			checkInvariants(fmt.Sprintf("reconcile_%d", step), mutedMap["m1"], spacesMap["m1"], nextPins)
+		}
+
+		// Complete snapshot always converges directly to incoming metadata and clears retained tracking.
+		mutedMap, spacesMap, _ = KeepFleetMetadata(&retained, mutedMap, spacesMap, "m1", incoming, incoming, incomingMuted, incomingSpaces, nil, false)
 		if !slices.Equal(mutedMap["m1"], incomingMuted) || !slices.Equal(spacesMap["m1"], incomingSpaces) {
 			rt.Fatalf("complete snapshot did not converge metadata: muted=%v spaces=%+v", mutedMap["m1"], spacesMap["m1"])
+		}
+		if retained.ReconcilePins(spacesMap, initialPins) {
+			rt.Fatal("ReconcilePins mutated spaces after complete convergence")
 		}
 	})
 }

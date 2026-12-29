@@ -13,7 +13,7 @@ import {
   resetEdgeAuthForTests,
 } from "./edge-auth";
 import { dropImportLink, holdImportLink } from "./import-link";
-import { dismissSignInRequired, registerSignInPreserver, signInPreservationState } from "./sign-in-preservation";
+import { dismissSignInRequired, preserveForSignInReload, registerSignInPreserver, resetSignInPreservationForTests, signInPreservationState } from "./sign-in-preservation";
 
 const res = (status: number, type = "basic", ct = "application/json", redirected = false, extra: Record<string, string> = {}) => ({ status, type, redirected, headers: new Headers({ "Content-Type": ct, ...extra }) }) as unknown as Response;
 const store = () => {
@@ -44,6 +44,16 @@ describe("what a layer in front of the hub answers with", () => {
     expect(intercepted(res(511, "basic", ""))).toBe(true);
     expect(intercepted(res(200, "basic", "application/json", true))).toBe(true);
     expect(intercepted(res(511, "basic", "text/html"))).toBe(true);
+  });
+  it("requires a matching challenge on JSON auth errors and gives Hub markers priority", () => {
+    const challenge = { "WWW-Authenticate": "Bearer" };
+    const json = "application/problem+json";
+    expect(intercepted(res(401, "basic", json, false, challenge))).toBe(true);
+    expect(intercepted(res(407, "basic", json, false, { "Proxy-Authenticate": "Basic" }))).toBe(true);
+    expect(intercepted(res(407, "basic", json, false, challenge))).toBe(false);
+    expect(intercepted(res(401, "basic", json, false, { "WWW-Authenticate": " " }))).toBe(false);
+    expect(intercepted(res(401, "basic", json, false, { ...challenge, "X-Request-Id": "request" }))).toBe(false);
+    expect(intercepted(res(401, "basic", json, false, { ...challenge, "X-Persona-Auth": "rejected" }))).toBe(false);
   });
   it("leaves the hub's own answers alone", () => {
     expect(intercepted(res(200))).toBe(false);
@@ -404,6 +414,51 @@ describe("cross-tab and single-flight reload locking", () => {
     } finally {
       freshEdgeAuth.resetEdgeAuthForTests(null);
       vi.resetModules();
+    }
+  });
+
+  it("dispatches persona:edge-auth-recovered and clears sign-in preservation on a BroadcastChannel recovered message", () => {
+    const channels: FakeBroadcastChannel[] = [];
+    class FakeBroadcastChannel {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      constructor(readonly name: string) {
+        channels.push(this);
+      }
+      postMessage(data: unknown) {
+        for (const ch of channels) {
+          if (ch !== this && ch.name === this.name) {
+            ch.onmessage?.({ data } as MessageEvent);
+          }
+        }
+      }
+      close() {
+        const idx = channels.indexOf(this);
+        if (idx >= 0) channels.splice(idx, 1);
+      }
+    }
+    vi.stubGlobal("BroadcastChannel", FakeBroadcastChannel);
+
+    const onRecovered = vi.fn();
+    window.addEventListener("persona:edge-auth-recovered", onRecovered);
+    const peerChannel = new FakeBroadcastChannel(EDGE_AUTH_CHANNEL_NAME);
+    let unregister: (() => void) | undefined;
+    try {
+      // Ensure this tab's channel is subscribed before registering unsent work.
+      expect(reloadForSignIn(200_000, store(), vi.fn(), false, { lockStorage: store() })).toBe(true);
+      unregister = registerSignInPreserver({ hasWork: () => true });
+      expect(preserveForSignInReload()).toBe(false);
+      expect(signInPreservationState().required).toBe(true);
+
+      onRecovered.mockClear();
+      peerChannel.postMessage({ type: "recovered", owner: "peer-tab" });
+
+      expect(signInPreservationState().required).toBe(false);
+      expect(onRecovered).toHaveBeenCalledTimes(1);
+    } finally {
+      peerChannel.close();
+      unregister?.();
+      resetSignInPreservationForTests();
+      window.removeEventListener("persona:edge-auth-recovered", onRecovered);
     }
   });
 });

@@ -8,20 +8,31 @@ import (
 	"sync"
 	"time"
 
+	"github.com/klauspost/compress/s2"
+	"golang.org/x/sync/semaphore"
+
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/telemetry"
 )
 
 // Source checks both the process-local revisions and the committed store snapshot.
 type Source struct {
-	store  SourceStore
-	scoped bool
-	now    func() time.Time
-	local  func() Version
+	writes, moves uint64
+	store         SourceStore
+	scoped        bool
+	now           func() time.Time
+	local         func() Version
 }
 
 func NewSource(store SourceStore, scoped bool, now func() time.Time, local func() Version) Source {
-	return Source{store, scoped, now, local}
+	return Source{store: store, scoped: scoped, now: now, local: local}
+}
+
+// WithTaskChanges separates reads across a write or pending run change, even
+// before the materialized view generation advances.
+func (s Source) WithTaskChanges(writes, moves uint64) Source {
+	s.writes, s.moves = writes, moves
+	return s
 }
 
 func (s Source) version(ctx context.Context) (Version, error) {
@@ -43,6 +54,7 @@ type Reply struct {
 	status int
 	header http.Header
 	body   []byte
+	packed bool
 }
 
 type captureWriter struct {
@@ -63,6 +75,36 @@ func (capture *captureWriter) Write(body []byte) (int, error) {
 func Capturing(w http.ResponseWriter) bool { _, ok := w.(*captureWriter); return ok }
 
 func (r *Reply) Size() int { return len(r.body) }
+
+// Large legacy lists often repeat brief and review text. Compress only for
+// retention, keeping the original bytes for the first response and ETag.
+// Bound both the encoding work and the size of any later decode.
+func (r *Reply) forCache() *Reply {
+	if len(r.body) <= MaxResponseBytes {
+		return r
+	}
+	packed := s2.Encode(nil, r.body)
+	if len(packed) > MaxResponseBytes {
+		return nil
+	}
+	copy := *r
+	// Encode reserves space for incompressible input. Do not retain that allocation.
+	copy.body, copy.packed = bytes.Clone(packed), true
+	return &copy
+}
+
+func (r *Reply) replay(req *http.Request) *Reply {
+	if !r.packed || matches(req, r.header) {
+		return r
+	}
+	body, err := s2.Decode(nil, r.body)
+	if err != nil {
+		return nil
+	}
+	copy := *r
+	copy.body, copy.packed = body, false
+	return &copy
+}
 
 // current returns the first guard that prevents reuse. Its order is the
 // original cache decision order: absence and the cheap in-process versions, the projection
@@ -136,10 +178,13 @@ func (s Source) Serve(w http.ResponseWriter, r *http.Request, role string, tag b
 	}
 	lookupReason = s.current(ctx, guard)
 	if lookupReason == LookupHit {
-		looked(telemetry.LookupHit)
-		storeReason = StoreReused
-		keep, response = cached, cached
-		return
+		if response = cached.replay(r); response != nil {
+			looked(telemetry.LookupHit)
+			storeReason = StoreReused
+			keep = cached
+			return
+		}
+		lookupReason = LookupUnknown
 	}
 	looked(telemetry.LookupBuilt)
 	version, err := s.version(ctx)
@@ -154,16 +199,18 @@ func (s Source) Serve(w http.ResponseWriter, r *http.Request, role string, tag b
 	capture := &captureWriter{parent: w, header: make(http.Header)}
 	build(capture, WithInputs(ctx, inputs))
 	reply := &Reply{validity: validity{version: version, inputs: inputs}, status: capture.status, header: capture.header, body: capture.body.Bytes()}
-	storeReason = ReplyStoreReason(reply.status, len(reply.body), MaxResponseBytes, inputs.Incomplete(), ctx.Err() != nil)
+	storeReason = ReplyStoreReason(reply.status, len(reply.body), 2*MaxResponseBytes, inputs.Incomplete(), ctx.Err() != nil)
 	if storeReason == "" {
 		after, afterErr := s.version(ctx)
 		storeReason = BuildStoreReason(afterErr != nil, afterErr == nil && version == after, inputs.CurrentAt(s.now()))
 	}
 	if storeReason == StoreKept {
-		if tag {
+		keep = reply.forCache()
+		if keep == nil {
+			storeReason = StoreSize
+		} else if tag {
 			reply.header.Set("ETag", ETag(reply.body))
 		}
-		keep = reply
 	}
 	response = reply
 }
@@ -172,12 +219,26 @@ func (s Source) Serve(w http.ResponseWriter, r *http.Request, role string, tag b
 // phones ask for it, as the pages without the owner-only rows do, and for one conversation at a time.
 const keptLists = 4
 
+// A page flight already coalesces equivalent filters. Allow one unrelated
+// scope or revision to make progress without fanning out unbounded scans.
+const pageSlots = 2
+
 // Projection keeps the lists of one view that were read last, each an immutable result for its query and language and
-// shared by every filter, search and cursor of it. A read waits for the one before it; history never waits behind a
-// live board read.
+// shared by every filter, search and cursor of it. Non-paged reads stay serial within their projection.
 type Projection[T any] struct {
-	mu   sync.Mutex
-	kept []keptList[T] // the one read last is at the end
+	flights    InFlight[pageReadKey, T]
+	slots      *semaphore.Weighted
+	cursorOnce sync.Once
+	mu         sync.Mutex
+	kept       []keptList[T] // the one read last is at the end
+	cursors    *cursorSnapshotStore[T]
+}
+
+type pageReadKey struct {
+	query         string
+	language      i18n.Lang
+	version       Version
+	writes, moves uint64
 }
 
 type keptList[T any] struct {
@@ -188,27 +249,60 @@ type keptList[T any] struct {
 }
 
 func (cache *Projection[T]) Read(ctx context.Context, s Source, query string, build func(context.Context) (T, error)) (T, error) {
+	return cache.ReadMatching(ctx, s, query, nil, build)
+}
+
+// ReadMatching is Read with an optional predicate that a cached entry must satisfy to be reused
+// (for example, requiring prebuilt waiting cards only when the caller asked for them).
+func (cache *Projection[T]) ReadMatching(ctx context.Context, s Source, query string, match func(T) bool, build func(context.Context) (T, error)) (T, error) {
+	return cache.readMatching(ctx, s, query, match, build, pageSlots)
+}
+
+func (cache *Projection[T]) readMatching(ctx context.Context, s Source, query string, match func(T) bool, build func(context.Context) (T, error), weight int64) (T, error) {
 	if s.scoped || s.store == nil {
 		return build(ctx)
 	}
 	cache.mu.Lock()
-	defer cache.mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if cache.slots == nil {
+		cache.slots = semaphore.NewWeighted(pageSlots)
+	}
+	slots := cache.slots
+	cache.mu.Unlock()
+	if err := slots.Acquire(ctx, weight); err != nil {
 		var zero T
 		return zero, err
 	}
+	defer slots.Release(weight)
 	ctx = s.withSharedWork(ctx)
-	// The counters of this process only go up, so a list from before a write never holds again and makes room at once.
-	now := s.local()
-	cache.kept = slices.DeleteFunc(cache.kept, func(k keptList[T]) bool { return CheapVersionReason(true, k.guard.version, now) != "" })
 	lang := i18n.From(ctx)
-	if i := slices.IndexFunc(cache.kept, func(k keptList[T]) bool { return k.query == query && k.language == lang }); i >= 0 {
-		list := cache.kept[i]
+	same := func(k keptList[T]) bool { return k.query == query && k.language == lang }
+	// Remove the entry before running its checks: a guard belongs to a
+	// single reader. No cache lock spans callbacks or database work.
+	now := s.local()
+	cache.mu.Lock()
+	cache.kept = slices.DeleteFunc(cache.kept, func(k keptList[T]) bool { return CheapVersionReason(true, k.guard.version, now) != "" })
+	i := slices.IndexFunc(cache.kept, same)
+	var list keptList[T]
+	if i >= 0 {
+		list = cache.kept[i]
 		cache.kept = slices.Delete(cache.kept, i, i+1)
-		if s.current(ctx, &list.guard) == LookupHit {
-			cache.kept = append(cache.kept, list)
-			return list.value, nil
+	}
+	cache.mu.Unlock()
+	keep := func(k keptList[T]) {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		// Do not displace another flight's result if it finished first.
+		if slices.ContainsFunc(cache.kept, same) {
+			return
 		}
+		if len(cache.kept) == keptLists {
+			cache.kept = slices.Delete(cache.kept, 0, 1)
+		}
+		cache.kept = append(cache.kept, k)
+	}
+	if i >= 0 && (match == nil || match(list.value)) && s.current(ctx, &list.guard) == LookupHit {
+		keep(list)
+		return list.value, nil
 	}
 	version, err := s.version(ctx)
 	if err != nil {
@@ -219,11 +313,89 @@ func (cache *Projection[T]) Read(ctx context.Context, s Source, query string, bu
 	if err == nil && !inputs.Incomplete() && ctx.Err() == nil {
 		after, readErr := s.version(ctx)
 		if readErr == nil && version == after && inputs.CurrentAt(s.now()) {
-			if len(cache.kept) == keptLists {
-				cache.kept = slices.Delete(cache.kept, 0, 1)
-			}
-			cache.kept = append(cache.kept, keptList[T]{query, lang, validity{version: version, inputs: inputs}, value})
+			keep(keptList[T]{query, lang, validity{version: version, inputs: inputs}, value})
 		}
+	}
+	return value, err
+}
+
+func (cache *Projection[T]) cursorStore() *cursorSnapshotStore[T] {
+	// The store guards its own entries. A continuation need not wait for a live rebuild.
+	cache.cursorOnce.Do(func() {
+		cache.cursors = newCursorSnapshotStore[T](CursorSnapshotMaxEntries, CursorSnapshotMaxBytes, CursorSnapshotTTL)
+	})
+	return cache.cursors
+}
+
+// ReadCursor returns the pinned pagination snapshot bound to token when it is unexpired,
+// matches the caller's query scope and language, and satisfies match. Scoped readers never hit.
+func (cache *Projection[T]) ReadCursor(ctx context.Context, s Source, token, query string, match func(T) bool) (T, bool) {
+	var zero T
+	if s.scoped || token == "" {
+		return zero, false
+	}
+	return cache.cursorStore().lookup(token, query, i18n.From(ctx), s.now(), match)
+}
+
+// PinCursor stores an immutable pagination snapshot under a bounded 30s, 4-entry, <6 MiB cache
+// and returns its opaque token (or "" when scoped or over the byte budget).
+func (cache *Projection[T]) PinCursor(ctx context.Context, s Source, query, dedup string, value T, sizeBytes int) string {
+	if s.scoped {
+		return ""
+	}
+	return cache.cursorStore().pin(query, i18n.From(ctx), dedup, value, sizeBytes, s.now())
+}
+
+// CursorStats returns the active entry count and retained byte total of the cursor snapshot store.
+func (cache *Projection[T]) CursorStats(now time.Time) (int, int) {
+	return cache.cursorStore().stats(now)
+}
+
+// ReadOrCursor serves continuation pages from a matching pinned cursor snapshot when available,
+// otherwise reads via ReadMatching with a shared run deadline and returns a pin callback for NextCursor emission.
+func (cache *Projection[T]) ReadOrCursor(
+	ctx context.Context, s Source, token, query string,
+	match func(T) bool, dedup func(T) string, size func(T) int,
+	build func(context.Context) (T, error),
+) (T, string, func(T) string, error) {
+	if pinned, ok := cache.ReadCursor(ctx, s, token, query, match); ok {
+		return pinned, token, nil, nil
+	}
+	if !s.scoped {
+		ctx = WithRunDeadline(ctx)
+	}
+	read := func(ctx context.Context) (T, error) {
+		return cache.readMatching(ctx, s, query, match, func(ctx context.Context) (T, error) {
+			value, err := build(ctx)
+			if err == nil && size(value) > CursorSnapshotMaxBytes {
+				RejectInput(ctx)
+			}
+			return value, err
+		}, 1)
+	}
+	val, err := cache.readPage(ctx, s, query, match, read)
+	if err != nil {
+		return val, "", nil, err
+	}
+	pin := func(v T) string { return cache.PinCursor(ctx, s, query, dedup(v), v, size(v)) }
+	return val, "", pin, nil
+}
+
+// Share only overlapping reads of the same committed and local revisions. Even a
+// snapshot too large to keep can serve concurrent filters. A more demanding
+// reader (e.g. a search of archived notes) still checks the result before use.
+func (cache *Projection[T]) readPage(ctx context.Context, s Source, query string, match func(T) bool, read func(context.Context) (T, error)) (T, error) {
+	if s.scoped || s.store == nil {
+		return read(ctx)
+	}
+	version, err := s.version(ctx)
+	if err != nil {
+		return read(ctx)
+	}
+	key := pageReadKey{query, i18n.From(ctx), version, s.writes, s.moves}
+	value, shared, err := cache.flights.Do(ctx, key, read)
+	if shared && err == nil && match != nil && !match(value) {
+		return read(ctx)
 	}
 	return value, err
 }

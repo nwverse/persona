@@ -1,6 +1,6 @@
 // A Claude Code model_refusal_* record (#2528), loaded only when such a record is in the transcript. Keeping this
 // notice and its words outside the eagerly loaded Lines module keeps rare recovery UI off the first screen.
-import { refusalFacts } from "../../lib/model-fallback";
+import { refusalFacts } from "../../lib/model-fallback-view";
 import { whenExact } from "../../lib/format";
 import { isUserInput } from "../../lib/turns";
 import type { Item } from "../../lib/types";

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,10 @@ const apiBase = "https://dev.to/api"
 
 var errUnavailable = errors.New("DEV Community could not be reached; try again later")
 var errNotFound = errors.New("DEV Community could not find that article")
+
+type inputError string
+
+func (e inputError) Error() string { return string(e) }
 
 type client struct {
 	base  string
@@ -62,15 +67,21 @@ func (c *client) fetch(ctx context.Context, path string, fresh time.Duration) ([
 	req.Header.Set("Accept", "application/json")
 	res, err := c.http.Do(req)
 	if err != nil {
-		if ok {
-			return old.data, false, fmt.Errorf("cached DEV data is stale: %w", errUnavailable)
+		// A non-nil body can survive a transport/redirect error; close it so
+		// connections are not leaked.
+		if res != nil && res.Body != nil {
+			res.Body.Close()
 		}
-		return nil, false, fmt.Errorf("%w: %v", errUnavailable, err)
+		transportErr := transportError(ctx, err)
+		if ok {
+			return old.data, false, fmt.Errorf("cached DEV data is stale: %w", transportErr)
+		}
+		return nil, false, transportErr
 	}
 	defer res.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(res.Body, 4<<20+1))
 	if err != nil {
-		return nil, false, errUnavailable
+		return nil, false, transportError(ctx, err)
 	}
 	if len(data) > 4<<20 {
 		return nil, false, errors.New("DEV returned an oversized response")
@@ -111,6 +122,13 @@ func (c *client) getJSON(ctx context.Context, path string, fresh time.Duration, 
 	if err != nil {
 		return err
 	}
+	// Fail closed on an empty, whitespace-only or literal-null body: decoding
+	// null into a slice/struct succeeds and would otherwise fabricate an empty
+	// list or a zero-value article.
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return errors.New(badShape)
+	}
 	if err := json.Unmarshal(data, out); err != nil {
 		return errors.New(badShape)
 	}
@@ -120,9 +138,22 @@ func (c *client) getJSON(ctx context.Context, path string, fresh time.Duration, 
 	return nil
 }
 
+// transportError preserves context cancellation/deadline as the sentinel so
+// callers can skip recording an aborted read; other transport failures carry
+// the redacted underlying detail.
+func transportError(ctx context.Context, err error) error {
+	if errors.Is(err, context.Canceled) || (ctx != nil && errors.Is(ctx.Err(), context.Canceled)) {
+		return context.Canceled
+	}
+	if errors.Is(err, context.DeadlineExceeded) || (ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+		return context.DeadlineExceeded
+	}
+	return fmt.Errorf("%w: %s", errUnavailable, redactSecrets(err.Error()))
+}
+
 func (c *client) articles(ctx context.Context, tag string, page int) ([]article, error) {
 	if page < 1 || page > 20 {
-		return nil, errors.New("page must be between 1 and 20")
+		return nil, inputError("page must be between 1 and 20")
 	}
 	q := url.Values{"per_page": {"30"}, "page": {strconv.Itoa(page)}}
 	if tag != "" {
@@ -137,7 +168,7 @@ func (c *client) articles(ctx context.Context, tag string, page int) ([]article,
 
 func (c *client) article(ctx context.Context, id int64) (article, error) {
 	if id <= 0 {
-		return article{}, errors.New("invalid article ID")
+		return article{}, inputError("invalid article ID")
 	}
 	var out article
 	if err := c.getJSON(ctx, "/articles/"+strconv.FormatInt(id, 10), 5*time.Minute, &out, "DEV returned an unexpected article"); err != nil {

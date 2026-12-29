@@ -1,7 +1,10 @@
 package taskworkspace
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -40,6 +43,9 @@ func (s *okrStore) rollover(ctx context.Context, in okrwire.RolloverRequest) (ok
 	prepared, err := s.prepareRollover(ctx, in, now)
 	if err != nil {
 		return okrwire.RolloverResult{}, err
+	}
+	if prepared.result.Replayed {
+		return prepared.result, nil
 	}
 	// A next-cycle proposal is accepted by the explicit rollover action. Other guidance states, especially snooze and
 	// mute, are left untouched because they govern proactive suggestions rather than active tracking.
@@ -130,8 +136,9 @@ func (s *okrStore) prepareRollover(ctx context.Context, in okrwire.RolloverReque
 	oldRequest := okrwire.CycleSaveRequest{
 		DirectionID: okrwire.DirectionID(direction), TenureID: okrwire.TenureID(tenure),
 		ExpectedRevision: old.Revision, Cycle: oldCycle, Metrics: old.Metrics, Series: old.Series,
+		Measurement: old.Measurement,
 	}
-	oldPrepared, err := s.prepareCycleSave(ctx, oldRequest, now, okrCyclePrepareOptions{skipPointer: true})
+	oldPrepared, err := s.prepareCycleSave(ctx, oldRequest, now, okrCyclePrepareOptions{skipPointer: true, preserveLegacySeries: true})
 	if err != nil {
 		return okrRolloverPreparation{}, err
 	}
@@ -148,6 +155,11 @@ func (s *okrStore) prepareRollover(ctx context.Context, in okrwire.RolloverReque
 		if nextInput == nil {
 			return okrRolloverPreparation{}, guidanceProblem(okrwire.ReasonNextCycleRequired, "next_cycle is required for archive_and_start_next")
 		}
+		// Legacy cycles created before expected_cadence became required may have
+		// zero cadence on stored series. When copied into next_cycle during
+		// rollover, normalize only those carried-over legacy series to PR 1's
+		// documented default; newly added series must still specify a cadence.
+		normalizeLegacyRolloverCadence(old.Series, nextInput.Series)
 		if problem := okr.ValidateProposalDraft(okrwire.ProposalNextCycle, *nextInput); problem != nil {
 			return okrRolloverPreparation{}, problem
 		}
@@ -159,6 +171,7 @@ func (s *okrStore) prepareRollover(ctx context.Context, in okrwire.RolloverReque
 		nextRequest := okrwire.CycleSaveRequest{
 			DirectionID: okrwire.DirectionID(direction), TenureID: okrwire.TenureID(tenure),
 			Cycle: nextInput.Cycle, Metrics: nextInput.Metrics, Series: nextInput.Series,
+			Measurement: nextInput.Measurement,
 		}
 		nextRequest.Cycle.Status = okrwire.CycleStatusActive
 		nextRequest.Cycle.Phase = okrwire.CyclePhaseTracking
@@ -224,11 +237,7 @@ func (s *okrStore) reviewCycle(ctx context.Context, snapshot okrwire.CycleSnapsh
 	if err != nil {
 		return okrwire.CycleReview{}, err
 	}
-	changes, err := s.loadChanges(ctx, string(snapshot.Cycle.DirectionID), string(snapshot.Cycle.TenureID), string(snapshot.Cycle.ID))
-	if err != nil {
-		return okrwire.CycleReview{}, err
-	}
-	states, err := s.reconcileAll(snapshot, observations, changes, now)
+	states, err := s.reconcileAll(snapshot, observations, now)
 	if err != nil {
 		return okrwire.CycleReview{}, err
 	}
@@ -256,7 +265,7 @@ func (s *okrStore) reviewCycle(ctx context.Context, snapshot okrwire.CycleSnapsh
 }
 
 func (s *okrStore) replayedRollover(ctx context.Context, in okrwire.RolloverRequest, old okrwire.CycleSnapshot, now time.Time) (okrwire.RolloverResult, bool) {
-	if in.Action == okrwire.RolloverKeepObserving {
+	if in.Action == okrwire.RolloverKeepObserving || old.Cycle.Phase != okrwire.CyclePhaseClosed {
 		return okrwire.RolloverResult{}, false
 	}
 	review, err := s.reviewCycle(ctx, old, now)
@@ -267,21 +276,120 @@ func (s *okrStore) replayedRollover(ctx context.Context, in okrwire.RolloverRequ
 		DirectionID: old.Cycle.DirectionID, TenureID: old.Cycle.TenureID,
 		Action: in.Action, Replayed: true, Archived: &old, Review: review,
 	}
+	direction, tenure := string(old.Cycle.DirectionID), string(old.Cycle.TenureID)
 	if in.Action == okrwire.RolloverArchiveOnly {
+		_, pointer, err := s.activePointer(ctx, direction, tenure)
+		if err != nil || (pointer != nil && pointer.CycleID == old.Cycle.ID) {
+			return okrwire.RolloverResult{}, false
+		}
+		hasSuccessor, err := s.hasSuccessorCycle(ctx, direction, tenure, old.Cycle.ID)
+		if err != nil || hasSuccessor {
+			return okrwire.RolloverResult{}, false
+		}
 		return result, true
 	}
 	nextInput := in.NormalizeNext()
 	if nextInput == nil {
 		return okrwire.RolloverResult{}, false
 	}
-	nextID := nextInput.Cycle.ID
-	if nextID == "" {
-		nextID = okrwire.CycleID(string(old.Cycle.ID) + "-next")
+	nextInput.Metrics = slices.Clone(nextInput.Metrics)
+	nextInput.Series = slices.Clone(nextInput.Series)
+	normalizeLegacyRolloverCadence(old.Series, nextInput.Series)
+	if okr.ValidateProposalDraft(okrwire.ProposalNextCycle, *nextInput) != nil {
+		return okrwire.RolloverResult{}, false
 	}
-	next, _, err := s.cycle(ctx, string(old.Cycle.DirectionID), string(old.Cycle.TenureID), string(nextID))
+	if nextInput.Cycle.ID == "" {
+		nextInput.Cycle.ID = okrwire.CycleID(string(old.Cycle.ID) + "-next")
+	}
+	normalizeProposalDraft(nextInput, okrwire.ProposalNextCycle, &old, now)
+	nextInput.Cycle.PreviousCycleID = old.Cycle.ID
+	next, _, err := s.cycle(ctx, direction, tenure, string(nextInput.Cycle.ID))
 	if err != nil || next.Cycle.ID == "" || next.Cycle.PreviousCycleID != old.Cycle.ID {
+		return okrwire.RolloverResult{}, false
+	}
+	if !rolloverNextMatches(direction, nextInput, next) {
 		return okrwire.RolloverResult{}, false
 	}
 	result.Next = &next
 	return result, true
+}
+
+func (s *okrStore) hasSuccessorCycle(ctx context.Context, direction, tenure string, previousID okrwire.CycleID) (bool, error) {
+	prefix := okrCyclePrefix(direction, tenure)
+	records, err := s.scanAll(ctx, okrStateCollection, modapi.RecordScanSortAsc, prefix, okrPrefixEnd(prefix))
+	if err != nil {
+		return false, err
+	}
+	for i := range records {
+		snapshot, err := okrDecode[okrwire.CycleSnapshot](&records[i])
+		if err != nil {
+			return false, err
+		}
+		if snapshot.Cycle.PreviousCycleID == previousID {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func rolloverNextMatches(direction string, nextInput *okrwire.CycleInput, committed okrwire.CycleSnapshot) bool {
+	if committed.Cycle.ID != nextInput.Cycle.ID ||
+		committed.Cycle.Title != nextInput.Cycle.Title ||
+		committed.Cycle.Objective != nextInput.Cycle.Objective ||
+		!committed.Cycle.PeriodStart.Equal(nextInput.Cycle.PeriodStart) ||
+		!committed.Cycle.PeriodEnd.Equal(nextInput.Cycle.PeriodEnd) {
+		return false
+	}
+	metrics := nextInput.Metrics
+	if metrics == nil {
+		metrics = []okrwire.MetricSpec{}
+	}
+	for i := range metrics {
+		if metrics[i].DirectionID != "" && metrics[i].DirectionID != okrwire.DirectionID(direction) {
+			return false
+		}
+		metrics[i].DirectionID = okrwire.DirectionID(direction)
+	}
+	series := nextInput.Series
+	if series == nil {
+		series = []okrwire.MetricSeries{}
+	}
+	var measurement *okrwire.MeasurementDefinition
+	if nextInput.Measurement != nil {
+		normalized := *nextInput.Measurement
+		if normalized.FactSpec.Version == "" {
+			normalized.FactSpec.Version = normalized.Version
+		}
+		measurement = &normalized
+	}
+	return jsonEqual(metrics, committed.Metrics) &&
+		jsonEqual(series, committed.Series) &&
+		jsonEqual(measurement, committed.Measurement)
+}
+
+func jsonEqual(a, b any) bool {
+	ab, errA := json.Marshal(a)
+	bb, errB := json.Marshal(b)
+	return errA == nil && errB == nil && bytes.Equal(ab, bb)
+}
+
+// normalizeLegacyRolloverCadence applies PR 1's documented default expected
+// cadence solely to zero-cadence series carried forward from a legacy archived
+// cycle. Newly created series with zero cadence stay untouched so validation
+// rejects them.
+func normalizeLegacyRolloverCadence(oldSeries, nextSeries []okrwire.MetricSeries) {
+	legacyZero := make(map[okrwire.SeriesID]bool, len(oldSeries))
+	for _, s := range oldSeries {
+		if s.ExpectedCadence == 0 {
+			legacyZero[s.ID] = true
+		}
+	}
+	if len(legacyZero) == 0 {
+		return
+	}
+	for i := range nextSeries {
+		if nextSeries[i].ExpectedCadence == 0 && legacyZero[nextSeries[i].ID] {
+			nextSeries[i].ExpectedCadence = okrwire.DefaultExpectedCadence
+		}
+	}
 }

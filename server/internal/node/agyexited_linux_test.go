@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -21,7 +22,7 @@ import (
 // with no lock file in a folder that is still there, and the ones Persona started or continued keep what the companion
 // says. One the user closed from Persona stays stopped by the user (#14564).
 func TestAgyExitedConversationsListOffline(t *testing.T) {
-	if _, err := os.ReadFile(agyProcLocksPath); err != nil {
+	if _, err := os.ReadFile(panebind.DefaultProcLocksPath); err != nil {
 		t.Skipf("/proc/locks unreadable in this environment: %v", err)
 	}
 	n, _, home := herdrNode(t)
@@ -93,7 +94,7 @@ func TestAgyExitedConversationsListOffline(t *testing.T) {
 
 // The external CLI can exit without flushing task completion into its transcript or summary.
 func TestAgyExternalBackgroundAfterCLIExit(t *testing.T) {
-	if _, err := os.ReadFile(agyProcLocksPath); err != nil {
+	if _, err := os.ReadFile(panebind.DefaultProcLocksPath); err != nil {
 		t.Skipf("/proc/locks unreadable: %v", err)
 	}
 	n, _, home := herdrNode(t)

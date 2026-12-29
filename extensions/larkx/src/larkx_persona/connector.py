@@ -16,11 +16,13 @@ from datetime import datetime, timezone
 
 from . import calendar_card, feed, outbound, transport
 from .agent_trusted import (
-    AGENT_TRUSTED_SCOPE_DM, AGENT_TRUSTED_SCOPE_GROUP,
+    AGENT_TRUSTED_SCOPE_DM, AGENT_TRUSTED_SCOPE_GROUP, AGENT_TRUSTED_WILDCARD_SENDER, BOT_SENDER_TYPES,
     classify_trusted_chat_kind, format_trusted_requester_context,
     match_trusted_prefix, trusted_scope_rank,
 )
+from .guest_rules import GuestRules
 from .hooks import delivery_id
+from .perspective import PerspectiveConfig, append_perspective_to_prompt, build_perspective_section
 from .real import (
     HistoryUnreadableError, RateLimitedError, SendPreparationError, SendRejectedError, UploadError,
     _post_blocks, parse_markdown_rich_text,
@@ -132,6 +134,10 @@ REACT_DONE = "DONE"
 # The send key a hook delivery claims, once per message id: a message with one is a hook command, not an /agent.
 HOOK_KEY = "hook:"
 HOOK_REPLY_KEY = "hook-reply:"
+# Canonical outbound preview limits (U1-V5): bodies past 8000 runes are cut with explicit metadata.
+PREVIEW_MAX_RUNES = 8000
+PREVIEW_EDIT_ORIGINAL_MAX_RUNES = 120
+PREVIEW_QUOTE_MAX_RUNES = 200
 # A card's files, by its action and args, from actions.describe to actions.do: what the user confirmed is what is sent.
 CARD_SECONDS = 86400
 CARD_MOST = 64
@@ -422,6 +428,7 @@ class Connector:
         self.mention = True
         # Non-owner direct-chat requests are off by default. These lists only avoid reporting obviously inadmissible
         # messages; the hub still owns guest policy and must reject a sender or chat that is not currently allowed.
+        self.guest_rules = GuestRules({})
         self.guest_dm_enabled = False
         self.guest_dm_allowed_senders = frozenset()
         self.guest_dm_allowed_chats = frozenset()
@@ -442,6 +449,8 @@ class Connector:
         self._reacted_done = set()
         # The user's own /commands that go to their own address instead of the assistant (hooks.Hooks), or None.
         self.hooks = None
+        # Opt-in Owner Perspective guidance (disabled by default; zero change when off).
+        self.perspective = PerspectiveConfig()
         # Directories no picture or file may be sent from: the program's data directory (main.py sets it).
         self.private_dirs = ()
         # The files each confirmation card showed (CARD_SECONDS, CARD_MOST): {card key: (shown at, [fingerprint])}.
@@ -1029,16 +1038,17 @@ class Connector:
         if not scoped:
             return False
         for r in scoped:
-            if not r.require_mention or mentioned:
+            is_wildcard = r.sender_id == AGENT_TRUSTED_WILDCARD_SENDER
+            if not (r.require_mention or is_wildcard) or mentioned:
                 for p in r.prefixes:
                     for source in sources:
                         if match_trusted_prefix(source, p) is not None:
                             return True
-            if mentioned and self.mention and r.allow_mention:
+            if mentioned and self.mention and r.allow_mention and not is_wildcard:
                 return True
         return False
 
-    def _resolve_trusted_chat_kind(self, m, need_lookup, prior_chat=None):
+    def _resolve_trusted_chat_kind(self, m, need_lookup, prior_chat=None, *, allow_bot_chat=False):
         chat_id = str(m.get("chat") or "")
         chat_row = prior_chat if prior_chat is not None else (self.store.chat(chat_id) or {})
         kind, blocked = classify_trusted_chat_kind(
@@ -1046,6 +1056,7 @@ class Connector:
             msg_unknown=bool(m.get("chat_kind_unknown")),
             store_kind=chat_row.get("kind") or "",
             store_bot=bool(chat_row.get("bot")),
+            allow_bot_chat=allow_bot_chat,
         )
         if blocked:
             return "", True
@@ -1063,13 +1074,14 @@ class Connector:
             store_kind=chat_row.get("kind") or "",
             store_bot=bool(chat_row.get("bot")),
             info_kind=info.get("kind") or "",
+            allow_bot_chat=allow_bot_chat,
         )
 
     def _resolve_trusted_agent_request(self, m, me, prior_chat=None):
         """Match a fresh live non-owner message against agent_trusted_rules.
 
         Returns (request, trigger, route, trusted_scope) or None. Fails closed on unknown or conflicting
-        conversation types and strictly filters system, bot, recalled, old, hook and reply-suffix messages.
+        conversation types and strictly filters system, non-opt-in bot, recalled, old, hook and reply-suffix messages.
         """
         if not me or not m or not self.trusted_rules:
             return None
@@ -1082,15 +1094,24 @@ class Connector:
             return None
         if m.get("recalled") or m.get("deleted"):
             return None
-        sender_type = str(m.get("sender_type") or "").strip().lower()
-        if sender_type and sender_type != "user":
+        if self._own_chats.get(me) == chat_id:
             return None
-        if self._own_chats.get(me) == chat_id or self._trusted_sender_is_bot(chat_id, sender_id):
+        sender_type = str(m.get("sender_type") or "").strip().lower()
+        sender_is_bot = sender_type in BOT_SENDER_TYPES or self._trusted_sender_is_bot(chat_id, sender_id)
+        if sender_type and sender_type != "user" and not sender_is_bot:
             return None
         if time.time() - (m.get("at") or 0) > AGENT_FRESH_SECONDS:
             return None
 
-        sender_rules = [r for r in self.trusted_rules if r.sender_id == sender_id]
+        sender_rules = [
+            r for r in self.trusted_rules
+            if r.sender_id == sender_id or r.sender_id == AGENT_TRUSTED_WILDCARD_SENDER
+        ]
+        if sender_is_bot:
+            sender_rules = [
+                r for r in sender_rules
+                if r.allow_bot is True and r.sender_id != AGENT_TRUSTED_WILDCARD_SENDER
+            ]
         if not sender_rules:
             return None
         self._refresh_routes_if_changed()
@@ -1111,16 +1132,30 @@ class Connector:
         need_lookup = self._trusted_needs_chat_kind(m, me, sender_rules, sources, mentioned, mentioned_text)
         chat_kind, blocked = self._resolve_trusted_chat_kind(m, need_lookup, prior_chat=prior_chat)
         if blocked:
-            return None
+            # If the conversation is a 1:1 bot chat (not official/system), allow only exact-sender rules with allow_bot=True.
+            bot_rules = [
+                r for r in sender_rules
+                if r.allow_bot is True and r.sender_id != AGENT_TRUSTED_WILDCARD_SENDER
+            ]
+            if not bot_rules:
+                return None
+            need_bot_lookup = self._trusted_needs_chat_kind(m, me, bot_rules, sources, mentioned, mentioned_text)
+            chat_kind, blocked = self._resolve_trusted_chat_kind(
+                m, need_bot_lookup, prior_chat=prior_chat, allow_bot_chat=True,
+            )
+            if blocked:
+                return None
+            sender_rules = bot_rules
 
         matched_rules = [r for r in sender_rules if r.matches_chat(chat_id, chat_kind)]
         if not matched_rules:
             return None
 
-        best = None  # (len(prefix), has_route, -scope_rank, request, trigger, route, scope)
+        best = None  # ((len(prefix), exact_sender, has_route, -scope_rank), request, trigger, route, scope)
         for r in matched_rules:
-            if r.require_mention and not mentioned:
+            if (r.require_mention or r.sender_id == AGENT_TRUSTED_WILDCARD_SENDER) and not mentioned:
                 continue
+            exact_sender = 1 if r.sender_id != AGENT_TRUSTED_WILDCARD_SENDER else 0
             for p in r.prefixes:
                 for source in sources:
                     task = match_trusted_prefix(source, p)
@@ -1128,7 +1163,7 @@ class Connector:
                         continue
                     trigger, route = self._trusted_route_for_prefix(p)
                     has_route = 1 if (route is not None and (not isinstance(route, Route) or bool(route.key))) else 0
-                    key = (len(p), has_route, -trusted_scope_rank(r.scope))
+                    key = (len(p), exact_sender, has_route, -trusted_scope_rank(r.scope))
                     if best is None or key > best[0]:
                         best = (key, task, trigger, route, r.scope)
                     break
@@ -1144,7 +1179,7 @@ class Connector:
         if mentioned and self.mention:
             best_scope = ""
             for r in matched_rules:
-                if not r.allow_mention:
+                if not r.allow_mention or r.sender_id == AGENT_TRUSTED_WILDCARD_SENDER:
                     continue
                 if not best_scope or trusted_scope_rank(r.scope) < trusted_scope_rank(best_scope):
                     best_scope = r.scope
@@ -1264,6 +1299,9 @@ class Connector:
     def _guarded_guest(self, m):
         if not self.guest_dm_enabled or m.get("sender") not in self.guest_dm_allowed_senders:
             return False
+        if self.guest_rules.active and (self.guest_rules.invalid or m.get("sender") in self.guest_rules.people
+                                        or m.get("chat_kind") != "dm" or m.get("chat_kind_unknown")):
+            return True
         if m.get("chat_kind_unknown") or m.get("chat_kind") not in ("dm", "group"):
             return (self.guest_dm_plain or self.guest_topic_filter
                     or self.guest_group_scope != "allowlist" or bool(self.guest_groups))
@@ -1283,11 +1321,12 @@ class Connector:
         chat = str(m.get("chat") or "")
         if not m.get("id") or not sender or not chat or sender not in self.guest_dm_allowed_senders:
             return None
+        rules = self.guest_rules
+        if rules.mode_for(sender, chat, kind == "group") == "off":
+            return None
         if kind == "group":
-            if self.guest_group_scope == "allowlist":
-                if chat not in self.guest_groups:
-                    return None
-            elif self.guest_group_scope != "all_except" or chat in self.guest_excluded_groups:
+            if not rules.allows_group(sender, chat, self.guest_group_scope, self.guest_groups,
+                                      self.guest_excluded_groups):
                 return None
         elif self.guest_dm_allowed_chats and chat not in self.guest_dm_allowed_chats:
             return None
@@ -1341,7 +1380,7 @@ class Connector:
             if request is not None:
                 trigger = "mention"
         if trigger is None:
-            if self.guest_dm_plain and not main_stream_quote and text.strip():
+            if rules.people.get(sender, {}).get("dm_plain", self.guest_dm_plain) and not main_stream_quote and text.strip():
                 return "plain", text.strip()
             return None
         if main_stream_quote and not self._guest_quote_chain_verified(root, parent, chat):
@@ -1418,7 +1457,7 @@ class Connector:
                       "trigger": trigger, "request_id": m["id"]},
         }
         if guarded:
-            message["guest"]["version"] = 2
+            message["guest"]["version"] = 3 if self.guest_rules.active else 2
         if m.get("chat_kind") == "group":
             message["chat_kind"] = "group"
             message["topic_root"] = m["root"] if m.get("in_topic") else m["id"]
@@ -1504,6 +1543,15 @@ class Connector:
             context = self._trusted_requester_notice(m, trusted_scope)
         else:
             context = None
+        if self.perspective.enabled:
+            perspective_block = build_perspective_section(
+                self.perspective,
+                surface="agent",
+                reply_suffix=self.suffix,
+                log=self._log,
+            )
+            if perspective_block:
+                context = (context.rstrip() + "\n\n" + perspective_block) if context else perspective_block
         if context:
             message["forward"] = context
         parent_id = str(m.get("parent") or "").strip()
@@ -1812,6 +1860,17 @@ class Connector:
         name = ((stored or {}).get("sender_name") or m.get("sender_name")
                 or self.store.name(str(m.get("sender") or "")) or "")
         return format_trusted_requester_context(m, name, trusted_scope)
+
+    def compose_guest_perspective_prompt(self, base_prompt, *, guest_review=""):
+        """Compose a guest/delegate reply prompt with opt-in Owner Perspective placed strictly after base rules."""
+        return append_perspective_to_prompt(
+            base_prompt,
+            self.perspective,
+            surface="guest",
+            reply_suffix=self.guest_suffix,
+            guest_review=guest_review,
+            log=self._log,
+        )
 
     def _agent_context(self, m, trigger=None, *, trusted_scope="", generation=None):
         """Where the request was written, for the assistant: the chat (its name, or the other person in a direct chat),
@@ -3078,15 +3137,121 @@ class Connector:
             raise RpcError("只能编辑本人发出且未撤回的已知消息。", "invalid_params")
         return row, text, mentions
 
+    def _preview_common(
+        self,
+        channel,
+        operation,
+        body,
+        *,
+        target_name="",
+        target_id="",
+        target_kind="",
+        mentions=None,
+        reply_to="",
+        reply_preview="",
+        extra_truncated=False,
+        extra_reason="",
+        extra_runes=0,
+        attachments=None,
+        editable=False,
+    ):
+        full = body or ""
+        normalized = full.replace("\r\n", "\n").replace("\r", "\n")
+        shown = full
+        truncated = False
+        reason = ""
+        original = len(full)
+        if len(full) > PREVIEW_MAX_RUNES:
+            shown = full[:PREVIEW_MAX_RUNES]
+            truncated = True
+            reason = "preview_cap"
+            original = len(full)
+        elif extra_truncated:
+            truncated = True
+            reason = extra_reason or "card_cap"
+            original = extra_runes or len(full)
+        preview = {
+            "channel": channel,
+            "operation": operation,
+            "body": shown,
+            "truncated": truncated,
+            "original_runes": original,
+            "body_format": "plain",
+            "body_sha256": hashlib.sha256(normalized.encode("utf-8")).hexdigest(),
+            "sender_identity": "user",
+            "sender_label": "\u4f60\u672c\u4eba",
+            "editable": editable,
+        }
+        if truncated:
+            preview["truncation_reason"] = reason
+        if target_name:
+            preview["target_name"] = target_name
+        if target_id:
+            preview["target_id"] = target_id
+        if target_kind:
+            preview["target_kind"] = target_kind
+        if mentions:
+            preview["mentions"] = mentions
+        if reply_to:
+            preview["reply_to"] = reply_to
+        if reply_preview:
+            preview["reply_preview"] = reply_preview
+        if attachments:
+            preview["attachments"] = attachments
+        return preview
+
+    def _quoted_preview(self, reply_to):
+        m = self.store.message(reply_to)
+        if m is None:
+            return reply_to, "", False, 0
+        full = (m["text"] or "[\u6d88\u606f]").replace("\n", " ")
+        if len(full) > PREVIEW_QUOTE_MAX_RUNES:
+            return reply_to, full[:PREVIEW_QUOTE_MAX_RUNES] + "\u2026", True, len(full)
+        return reply_to, full, False, len(full)
+
+    def _edit_preview(self, row, chat_row, title, text, args):
+        kind = chat_row.get("kind") or "group"
+        target_kind = "dm" if kind == "dm" else "group"
+        original = row["text"] or ""
+        original_cut = len(original) > PREVIEW_EDIT_ORIGINAL_MAX_RUNES
+        reply_to = ""
+        reply_preview = ""
+        quote_trunc = False
+        quote_runes = 0
+        if args.get("reply_to"):
+            reply_to, reply_preview, quote_trunc, quote_runes = self._quoted_preview(args["reply_to"])
+        else:
+            root = row.get("root") or row.get("parent") or ""
+            if root and root not in ("0", row["id"]):
+                reply_to, reply_preview, quote_trunc, quote_runes = self._quoted_preview(root)
+        extra_truncated = original_cut or quote_trunc
+        extra_runes = len(original) if original_cut else quote_runes
+        return self._preview_common(
+            "larkx_edit",
+            "edit",
+            text,
+            target_name=title,
+            target_id=row["id"],
+            target_kind=target_kind,
+            mentions=_preview_mentions(args),
+            reply_to=reply_to,
+            reply_preview=reply_preview,
+            extra_truncated=extra_truncated,
+            extra_reason="card_cap",
+            extra_runes=extra_runes,
+        )
+
     def actions_describe(self, p):
         name, args = p.get("name"), p.get("args") or {}
         if name == "larkx_edit":
             row, text, _ = self._edit_target(args)
-            title = _title(self.store.chat(row["chat"]) or {})
+            chat_row = self.store.chat(row["chat"]) or {}
+            title = _title(chat_row)
             return {
                 "action": {"name": name, "visible": title},
                 "summary": "以你的身份编辑『%s』里你发出的消息。\n原内容：%s\n\n修改后（全文）：\n%s" % (
                     title, (row["text"] or "")[:120], text),
+                "preview": self._edit_preview(row, chat_row, title, text, args),
             }
         if name == "larkx_mark_read":
             row = self._read_target(args)
@@ -3101,6 +3266,10 @@ class Connector:
             return {"action": {"name": name, "visible": title}, "summary": summary}
         text, specs = _content(args)
         quoted = ""
+        reply_to = ""
+        reply_preview = ""
+        quote_trunc = False
+        quote_runes = 0
         if name == "larkx_send":
             chat = _required(args, "chat")
             row = self.store.chat(chat) or {}
@@ -3111,20 +3280,30 @@ class Connector:
             else:
                 where = "『%s』一个人" % title if kind == "dm" else "群『%s』里的所有人" % title
             target = "%s〔%s〕" % (title, _kind_label(kind))
+            target_name, target_id, target_kind = title, chat, "dm" if kind == "dm" else "group"
             if args.get("reply_to"):
                 quoted = self._quoted(args["reply_to"])
+                reply_to, reply_preview, quote_trunc, quote_runes = self._quoted_preview(args["reply_to"])
         elif name == "larkx_send_dm":
             user = _required(args, "user")
             title = self.store.name(user) or user
             where = "『%s』一个人" % title
             target = "%s〔私聊〕" % title
+            target_name, target_id, target_kind = title, user, "dm"
         else:
             raise RpcError("没有这个操作：%s" % name)
+        mentions = _preview_mentions(args)
         if not specs:
             summary = "以你本人的身份发飞书消息\n发给：%s\n%s内容（全文）：\n%s" % (target, quoted, text)
-            return {"action": {"name": name, "visible": where}, "summary": summary}
+            preview = self._preview_common(
+                name, "send", text,
+                target_name=target_name, target_id=target_id, target_kind=target_kind,
+                mentions=mentions, reply_to=reply_to, reply_preview=reply_preview,
+                extra_truncated=quote_trunc, extra_reason="card_cap", extra_runes=quote_runes,
+            )
+            return {"action": {"name": name, "visible": where}, "summary": summary, "preview": preview}
         # Read here, never uploaded here: the card shows what will be sent, and actions.do sends only that.
-        media = _loaded(specs, self.private_dirs)
+        media = _loaded(specs, self.private_dirs, args)
         self._remember_card(name, args, media)
         lines = [line for item in media for line in outbound.card_lines(item)]
         order = (["文字"] if text else []) + ["图片" if item["kind"] == "image" else "文件" for item in media]
@@ -3132,7 +3311,14 @@ class Connector:
         # The text comes last, as without media: nothing it says can pass for a line above it.
         body = "内容（全文）：\n%s" % text if text else "内容：没有文字"
         summary = "以你本人的身份发飞书消息\n发给：%s\n%s%s\n%s" % (target, quoted, "\n".join(lines), body)
-        return {"action": {"name": name, "visible": where}, "summary": summary}
+        preview = self._preview_common(
+            name, "send", text,
+            target_name=target_name, target_id=target_id, target_kind=target_kind,
+            mentions=mentions, reply_to=reply_to, reply_preview=reply_preview,
+            extra_truncated=quote_trunc, extra_reason="card_cap", extra_runes=quote_runes,
+            attachments=[item["name"] for item in media],
+        )
+        return {"action": {"name": name, "visible": where}, "summary": summary, "preview": preview}
 
     def _remember_card(self, name, args, media):
         now = time.time()
@@ -3149,7 +3335,7 @@ class Connector:
         lock, so two sends at the same time cannot both use one confirmation."""
         if self.store.claimed(key):
             return [], None  # a repeated request: _claim answers with what the first one ended with
-        media = _loaded(specs, self.private_dirs)
+        media = _loaded(specs, self.private_dirs, args)
         card = _card_key(name, args)
         with self._cards_lock:
             shown = self._cards.get(card)
@@ -3586,10 +3772,12 @@ class Connector:
             where = "的这个话题" if root else ""
             reply_to = "回复会以你本人的身份发到群『%s』%s，群里所有人都能看到" % (title, where)
         if root or (kind == "group" and opted_in):
-            older = "\n".join(_inbox_line(m) for m in recent[:-1])
-            context = ("较早的消息：\n" + older + "\n\n" if older else "") + "最新消息：\n" + _inbox_line(last)
-        else:
+            older = "\n".join(_inbox_line(m, self._account_id) for m in recent[:-1])
+            context = ("较早的消息：\n" + older + "\n\n" if older else "") + "最新消息：\n" + _inbox_line(last, self._account_id)
+        elif dm or is_bot:
             context = "\n".join(_line(m) for m in recent)
+        else:
+            context = "\n".join(_inbox_line(m, self._account_id) for m in recent)
         thing = {
             "thread": thread, "kind": kind, "title": title, "sender": last["sender_name"],
             "label": {"dm": "私聊", "mention": "群里 @ 了你", "group": "群消息", "bot": "机器人消息"}[kind],
@@ -4389,9 +4577,31 @@ def _content(args):
     return (text if text and text.strip() else ""), specs
 
 
-def _loaded(specs, private):
+def _loaded(specs, private, args=None):
     try:
-        return [outbound.load(kind, path, private) for kind, path in specs]
+        relays = outbound.relay_roots(private)
+        # The hub relays a sandboxed file into its data directory and records the
+        # host source path under __persona_media_relay. Show the source path on
+        # the card and in fingerprints, not the internal staging path; the bytes
+        # were read from the staging copy after the hub's host-side checks.
+        meta = (args or {}).get("__persona_media_relay")
+        by_kind = {}
+        if isinstance(meta, dict):
+            for value in meta.values():
+                if isinstance(value, dict) and value.get("kind"):
+                    by_kind.setdefault(value["kind"], value)
+        items = [
+            outbound.load(
+                kind, path, private, relay_roots=relays,
+                source_path=(by_kind.get(kind) or {}).get("source"),
+            )
+            for kind, path in specs
+        ]
+        for item in items:
+            entry = by_kind.get(item["kind"])
+            if entry and isinstance(entry.get("source"), str) and entry["source"]:
+                item["path"] = entry["source"]
+        return items
     except outbound.MediaError as e:
         raise RpcError(str(e), "invalid_params") from e
 
@@ -4622,6 +4832,16 @@ def _kind_label(kind):
     return {"dm": "私聊", "group": "群", "bot": "机器人", "official": "服务号", "system": "系统"}.get(kind, "群")
 
 
+def _preview_mentions(args):
+    out = []
+    for item in args.get("mentions") or []:
+        if isinstance(item, dict):
+            name = item.get("name")
+            if isinstance(name, str) and name.strip():
+                out.append(name.strip())
+    return out
+
+
 def _send_action_result(text):
     """Build ConnectorCallResult for actions.do send calls, attaching message_ref when a single id was returned."""
     out = {"text": text}
@@ -4687,13 +4907,46 @@ def _channel_routing(m, topics=True):
     return out
 
 
-def _line(m):
-    return "%s（%s）：%s" % (m["sender_name"] or "系统", local_time(m["at"]), m["text"])
+def _line(m, marks=""):
+    return "%s%s（%s）：%s" % (m["sender_name"] or "系统", marks, local_time(m["at"]), m["text"])
 
 
-def _inbox_line(m):
-    names = dict.fromkeys(mention["label"] for mention in m["mentions"] if mention.get("label"))
-    return ("提及：%s\n" % "、".join(names) if names else "") + _line(m)
+def _inbox_line(m, me):
+    """A line of an inbox item's context, with whom the message @s marked right after its sender."""
+    name = m["sender_name"]
+    return _line(dict(m, sender_name=name and (_plain_name(name) or UNKNOWN_SENDER)), _mention_marks(m, me))
+
+
+_NAME_PUNCTUATION = str.maketrans({":": " ", "：": " ", "（": "(", "）": ")"})
+
+
+def _plain_name(name):
+    """A display name that is safe before a context line's colon. The hub takes what follows the first colon for the
+    message's text and looks for the user's mark, brackets or not, in what precedes it. So a name keeps no colon, line
+    break or full-width bracket, and no @ that would spell one of the marks."""
+    return re.sub(r"[@＠]+(?=了我|所有人)", "", " ".join(name.translate(_NAME_PUNCTUATION).split()))
+
+
+def _mention_marks(m, me):
+    """Whom m @s, as marks after its sender: the signed-in user me, everyone, then anybody else by name. The hub's tier
+    criteria read the first two exactly as written, and a Lark group message without them did not @ the user."""
+    named, everyone, unknown, names = False, False, not me, {}
+    for mention in m.get("mentions") or []:
+        user, name = str(mention.get("id") or "").strip(), _plain_name(mention.get("label") or "")
+        unknown = unknown or not user
+        if user.lower() in ("all", "ou_all"):
+            everyone = True
+        elif me and user == me:
+            named = True
+        elif name:
+            names[name] = names.get(name) or bool(me and user)
+    # A push's at_me may stand for an @ of everyone, and the hub takes both marks together for an @ of the user. So
+    # at_me alone does not mark the user when the message's own mentions name everyone and, by id, nobody who is the user.
+    at_me = named or bool(m.get("at_me")) and (unknown or not everyone)
+    # When the message @s the user, a name whose id does not show it is somebody else's may be the user's own.
+    others = [name for name, somebody_else in names.items() if somebody_else or not at_me]
+    return "%s%s%s" % ("（@了我）" if at_me else "", "（@所有人）" if everyone or m.get("at_all") else "",
+                       "（提及他人 %s）" % "、".join(others) if others else "")
 
 
 def _message_line(m, owner_reactions=()):

@@ -48,8 +48,8 @@ func TestRapidSeenStoreMonotonicUnread(t *testing.T) {
 			at := model[id]
 			want, wantAsked := false, false
 			if ok && e.TurnEdge > max64(e.Focused, at) {
-				wantAsked = idx.Shown(id) // the probe runs only for a shown session's unread turn
-				if idx.Shown(id) && attended {
+				wantAsked = idx.shown(id) // the probe runs only for a shown session's unread turn
+				if idx.shown(id) && attended {
 					model[id] = nowMS
 					for k, se := range idx.Seen {
 						if se.TurnEdge <= se.Focused {
@@ -62,7 +62,7 @@ func TestRapidSeenStoreMonotonicUnread(t *testing.T) {
 			}
 			if got != want {
 				t.Fatalf("step %d id %s TurnUnread=%v want %v (edge=%+v at=%d shown=%v attended=%v now=%d)",
-					step, id, got, want, e, at, idx.Shown(id), attended, nowMS)
+					step, id, got, want, e, at, idx.shown(id), attended, nowMS)
 			}
 			if asked != wantAsked {
 				t.Fatalf("step %d id %s asked the attendance probe=%v, want %v", step, id, asked, wantAsked)
@@ -74,7 +74,7 @@ func TestRapidSeenStoreMonotonicUnread(t *testing.T) {
 		// are the zero map and the absent file is equally correct.
 		reloaded := &SeenStore{}
 		for _, id := range ids {
-			if got, want := reloaded.At(dir, id), store.At(dir, id); got != want {
+			if got, want := reloaded.at(dir, id), store.at(dir, id); got != want {
 				t.Fatalf("reload mismatch for %s: %d vs %d", id, got, want)
 			}
 		}

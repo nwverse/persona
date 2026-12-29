@@ -41,7 +41,7 @@ var portRE = lazyre.New(`(?m)random port at (\d+) for HTTP(?:\r?\n|$)`)
 type list[T any] []T
 
 func (l *list[T]) UnmarshalJSON(data []byte) error {
-	if bytes.Equal(data, []byte("null")) {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
 		return errors.New("quota collection must be an array")
 	}
 	return json.Unmarshal(data, (*[]T)(l))
@@ -79,6 +79,27 @@ func decodeNativeBucket(raw json.RawMessage) (bucket, bool) {
 	return bucket(b), true
 }
 
+func firstNonBlank(primary, fallback string) string {
+	if strings.TrimSpace(primary) != "" {
+		return primary
+	}
+	return fallback
+}
+
+func firstResetTime(primary, fallback any) any {
+	if s, ok := primary.(string); ok {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			return trimmed
+		}
+	}
+	if s, ok := fallback.(string); ok {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			return trimmed
+		}
+	}
+	return cmp.Or(primary, fallback)
+}
+
 // decodeCLIBucket decodes the `agy usage --json` bucket spelling (snake_case with camelCase fallbacks).
 func decodeCLIBucket(raw json.RawMessage) (bucket, bool) {
 	var b struct {
@@ -97,8 +118,12 @@ func decodeCLIBucket(raw json.RawMessage) (bucket, bool) {
 		return bucket{}, false
 	}
 	return bucket{
-		ID: cmp.Or(b.ID, b.BucketID), Window: b.Window, RemainingFraction: cmp.Or(b.RemainingFraction, b.RemainingCamel),
-		ResetTime: cmp.Or(b.ResetTime, b.ResetCamel), ModelID: cmp.Or(b.ModelID, b.ModelCamel), Disabled: b.Disabled,
+		ID:                firstNonBlank(b.ID, b.BucketID),
+		Window:            b.Window,
+		RemainingFraction: cmp.Or(b.RemainingFraction, b.RemainingCamel),
+		ResetTime:         firstResetTime(b.ResetTime, b.ResetCamel),
+		ModelID:           firstNonBlank(b.ModelID, b.ModelCamel),
+		Disabled:          b.Disabled,
 	}, true
 }
 
@@ -120,15 +145,15 @@ func windows(groups []group, decode func(json.RawMessage) (bucket, bool), now ti
 				continue
 			}
 			window, _ := bucket.Window.(string)
-			minutes := Minutes(window, bucket.ID)
-			model := CleanText(cmp.Or(bucket.ModelID, group.Name), 256)
-			key := windowKey{minutes, model}
-			if minutes == 0 || seen[key] {
+			mins := minutes(window, bucket.ID)
+			model := cleanText(cmp.Or(bucket.ModelID, group.Name), 256)
+			key := windowKey{mins, model}
+			if mins == 0 || seen[key] {
 				continue
 			}
 			var resetsAt *time.Time
 			if value, ok := bucket.ResetTime.(string); ok {
-				if reset, err := time.Parse(time.RFC3339Nano, value); err == nil && reset.After(time.Unix(0, 0)) {
+				if reset, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(value)); err == nil && reset.After(time.Unix(0, 0)) {
 					if !reset.After(now) {
 						continue
 					}
@@ -138,12 +163,12 @@ func windows(groups []group, decode func(json.RawMessage) (bucket, bool), now ti
 			}
 			seen[key] = true
 			windows = append(windows, proto.UsageWindow{
-				Label: proto.WindowLabel(minutes), WindowMinutes: minutes,
-				UsedPercent: ClampPercent((1 - *bucket.RemainingFraction) * 100), ResetsAt: resetsAt, Model: model,
+				Label: proto.WindowLabel(mins), WindowMinutes: mins,
+				UsedPercent: clampPercent((1 - *bucket.RemainingFraction) * 100), ResetsAt: resetsAt, Model: model,
 			})
 		}
 	}
-	return LiveWindows(windows, now)
+	return liveWindows(windows, now)
 }
 
 // ParseQuotaWindows reads the quota envelope from RetrieveUserQuotaSummary.
@@ -188,7 +213,7 @@ func ParseCLIUsage(stdout, stderr []byte, exited bool, now time.Time) ([]proto.U
 	}
 	var env cliUsageEnv
 	decoded := false
-	for line := range Candidates(stdout) {
+	for line := range candidates(stdout) {
 		var cand cliUsageEnv
 		if json.Unmarshal(line, &cand) == nil && cand.Command != nil && cand.Command.Name == "usage" {
 			env = cand
@@ -207,7 +232,7 @@ func ParseCLIUsage(stdout, stderr []byte, exited bool, now time.Time) ([]proto.U
 	}
 	groups := []group{{Buckets: []json.RawMessage(env.Command.Data.Buckets)}}
 	for _, g := range env.Command.Data.Groups {
-		groups = append(groups, group{Name: cmp.Or(g.Name, g.DisplayName), Buckets: []json.RawMessage(g.Buckets)})
+		groups = append(groups, group{Name: firstNonBlank(g.Name, g.DisplayName), Buckets: []json.RawMessage(g.Buckets)})
 	}
 	return windows(groups, decodeCLIBucket, now), CLIStatusRead
 }
@@ -244,20 +269,20 @@ func ParseUserStatusJSON(payload []byte) (userStatus, bool) {
 		return userStatus{}, false
 	}
 	us := env.UserStatus
-	email := CleanText(us.Email, 0)
-	name := CleanText(us.Email, 128)
+	email := cleanText(us.Email, 0)
+	name := cleanText(us.Email, 128)
 	if name == "" {
-		name = CleanText(us.Name, 128)
+		name = cleanText(us.Name, 128)
 	}
-	plan := CleanText(us.UserTier.Name, 128)
+	plan := cleanText(us.UserTier.Name, 128)
 	if plan == "" {
-		plan = CleanText(us.PlanStatus.PlanInfo.PlanName, 128)
-	}
-	if plan == "" {
-		plan = CleanText(env.PlanInfo.PlanName, 128)
+		plan = cleanText(us.PlanStatus.PlanInfo.PlanName, 128)
 	}
 	if plan == "" {
-		plan = CleanText(us.UserTier.ID, 128)
+		plan = cleanText(env.PlanInfo.PlanName, 128)
+	}
+	if plan == "" {
+		plan = cleanText(us.UserTier.ID, 128)
 	}
 	if name == "" && email == "" {
 		return userStatus{}, false
@@ -265,21 +290,20 @@ func ParseUserStatusJSON(payload []byte) (userStatus, bool) {
 	return userStatus{Email: email, Name: name, Plan: plan}, true
 }
 
-// HTTPPort extracts the native HTTP port from an agy native.log blob, returning 0 when absent or invalid.
-func HTTPPort(log []byte) int {
-	m := portRE.FindSubmatch(log)
-	if m == nil {
-		return 0
+// httpPort extracts the latest valid native HTTP port from an agy native.log blob, returning 0 when absent or invalid.
+func httpPort(log []byte) int {
+	matches := portRE.FindAllSubmatch(log, -1)
+	for i := len(matches) - 1; i >= 0; i-- {
+		port, err := strconv.Atoi(string(matches[i][1]))
+		if err == nil && port > 0 && port <= 65535 {
+			return port
+		}
 	}
-	port, err := strconv.Atoi(string(m[1]))
-	if err != nil || port <= 0 || port > 65535 {
-		return 0
-	}
-	return port
+	return 0
 }
 
-// ClampPercent maps a parsed percentage onto [0,100]; NaN and negative values become zero.
-func ClampPercent(p float64) float64 {
+// clampPercent maps a parsed percentage onto [0,100]; NaN and negative values become zero.
+func clampPercent(p float64) float64 {
 	if p != p || p < 0 {
 		return 0
 	}
@@ -289,8 +313,8 @@ func ClampPercent(p float64) float64 {
 	return p
 }
 
-// LiveWindows drops already-reset windows and orders the rest shortest-first (stable).
-func LiveWindows(in []proto.UsageWindow, now time.Time) []proto.UsageWindow {
+// liveWindows drops already-reset windows and orders the rest shortest-first (stable).
+func liveWindows(in []proto.UsageWindow, now time.Time) []proto.UsageWindow {
 	var out []proto.UsageWindow
 	for _, w := range in {
 		if w.ResetsAt != nil && !w.ResetsAt.After(now) {
@@ -302,9 +326,9 @@ func LiveWindows(in []proto.UsageWindow, now time.Time) []proto.UsageWindow {
 	return out
 }
 
-// CleanText collapses control/whitespace runs to single spaces and truncates on a UTF-8 boundary to
+// cleanText collapses control/whitespace runs to single spaces and truncates on a UTF-8 boundary to
 // maxBytes (0 means no byte cap).
-func CleanText(s string, maxBytes int) string {
+func cleanText(s string, maxBytes int) string {
 	var b strings.Builder
 	space := false
 	for _, r := range s {

@@ -53,15 +53,21 @@ func (tr *sweepTurnResult) selectAnswer(turn []hubTurnItem) {
 // history while a lost response is retried, a successor cannot claim it.
 func (a *agentRunner) postClosedFailure(ctx context.Context, r *AgentRun, observed sweepReplySnapshot, now time.Time) {
 	a.mu.Lock()
-	if !r.isOpen() || r.State != observed.state || r.Replies != observed.replies || r.PendingFallbackBody != "" {
+	if !a.runActiveLocked(r) || !r.isOpen() || r.State != observed.state || r.Replies != observed.replies || r.PendingFallbackBody != "" {
 		a.mu.Unlock()
 		return
 	}
 	r.PendingFallbackBody, r.PendingFallbackError = agentFailedTurnNotice, agentFailedTurnNotice
 	a.mu.Unlock()
-	if a.saveChecked() == nil {
-		a.postPendingFallback(ctx, r, now)
+	if a.saveChecked() != nil {
+		a.mu.Lock()
+		if a.runActiveLocked(r) && r.PendingFallbackBody == agentFailedTurnNotice && r.PendingFallbackError == agentFailedTurnNotice {
+			r.PendingFallbackBody, r.PendingFallbackError = "", ""
+		}
+		a.mu.Unlock()
+		return
 	}
+	a.postPendingFallback(ctx, r, now)
 }
 
 // A page only holds a preview. Verify that /full returned the same complete
@@ -97,7 +103,7 @@ func (a *agentRunner) readSweepAnswer(ctx context.Context, r *AgentRun, item hub
 	}
 
 	a.mu.Lock()
-	if !r.isOpen() || r.State != observed.state || r.Replies != observed.replies || r.PendingFallbackBody != "" {
+	if !a.runActiveLocked(r) || !r.isOpen() || r.State != observed.state || r.Replies != observed.replies || r.PendingFallbackBody != "" {
 		a.mu.Unlock()
 		return "", false
 	}
@@ -108,6 +114,9 @@ func (a *agentRunner) readSweepAnswer(ctx context.Context, r *AgentRun, item hub
 		a.postFailed(ctx, r, fmt.Errorf("cannot reread the pending answer"), now)
 		return "", false
 	}
+	prevFullRead := r.FullRead
+	prevFallbackBody := r.PendingFallbackBody
+	prevFallbackErr := r.PendingFallbackError
 	attempts := 1
 	if !first {
 		attempts += min(prev.Attempts, agentPostTries)
@@ -122,6 +131,13 @@ func (a *agentRunner) readSweepAnswer(ctx context.Context, r *AgentRun, item hub
 	}
 	a.mu.Unlock()
 	if a.saveChecked() != nil {
+		a.mu.Lock()
+		if a.runActiveLocked(r) {
+			r.FullRead = prevFullRead
+			r.PendingFallbackBody = prevFallbackBody
+			r.PendingFallbackError = prevFallbackErr
+		}
+		a.mu.Unlock()
 		return "", false
 	}
 	if failed {

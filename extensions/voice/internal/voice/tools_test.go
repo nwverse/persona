@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,8 @@ import (
 	"testing"
 
 	"github.com/coder/websocket"
+
+	"github.com/nwverse/persona-extensions/extensions/voice/internal/i18n"
 )
 
 // declared is the names of the function tools a session start declares.
@@ -79,10 +82,9 @@ func TestFormUpstreamDeclaresToolsAndHandsOver(t *testing.T) {
 			}})
 		}
 	})
-	form, _ := json.Marshal(map[string]any{"url": up.url(), "dialect": "live", "models": []string{"m1"}})
-	cfg, err := Merge(Sources{Form: form, Key: "k"})
-	if err != nil || len(cfg.Providers) != 1 || cfg.Providers[0].ID != FormProvider || cfg.Providers[0].Tools != nil {
-		t.Fatalf("%+v %v", cfg, err)
+	cfg := Config{Providers: []Provider{{ID: FormProvider, Dialect: DialectLive, URL: up.url(), Models: []string{"m1"}}}}
+	if len(cfg.Providers) != 1 || cfg.Providers[0].Tools != nil {
+		t.Fatalf("%+v", cfg.Providers)
 	}
 	pl := testPlugin(t, cfg, hub.server(t))
 	a := dialApp(t, pl, map[string]any{"type": "start", "model": "custom/m1"})
@@ -287,12 +289,12 @@ func TestToolsMode(t *testing.T) {
 			t.Errorf("%s: declare %v auto %v", p.ID, declare, auto)
 		}
 	}
-	form, err := Merge(Sources{Form: json.RawMessage(`{"url":"wss://a.example.com/v1/live"}`), Key: "k"})
-	if err != nil || len(form.Providers) != 1 {
-		t.Fatalf("%+v %v", form, err)
+	form := Config{Providers: []Provider{{ID: FormProvider, Dialect: DialectLive, URL: "wss://a.example.com/v1/live"}}}
+	if len(form.Providers) != 1 {
+		t.Fatalf("%+v", form.Providers)
 	}
 	if declare, auto := form.Providers[0].toolsMode(); !declare || !auto {
-		t.Fatalf("the form's upstream: declare %v auto %v", declare, auto)
+		t.Fatalf("the upstream: declare %v auto %v", declare, auto)
 	}
 }
 
@@ -315,4 +317,10 @@ func TestSearchKnowledgeKind(t *testing.T) {
 	if len(got) != 2 || got[0] != "kind=recordings&q=vendor+cap&results=1" || got[1] != "q=vendor&results=1" {
 		t.Fatalf("queries %q", got)
 	}
+}
+
+// runTool is what the model is told of hubTool.
+func runTool(ctx context.Context, hub *hubClient, l i18n.Lang, name, args string) string {
+	out, _ := hubTool(ctx, hub, l, name, args)
+	return out
 }

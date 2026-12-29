@@ -4,11 +4,13 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n, t } from "../i18n";
 import { clearConversationDeletions } from "../lib/conversation-deleted";
+import { when, whenExact } from "../lib/format";
 import { clearSmartSessionFocusForTests, getSmartSessionFocusTime } from "../lib/smart-agent-sort";
 import { assignSplitPane, collectPanes, getSplitStageState, resetSplitStageForTests } from "../lib/split-stage";
 import { getState, markConversationDeleted } from "../lib/store";
 import type { Session } from "../lib/types";
 import { SplitStage } from "./shell/overlays/SplitStage";
+import { placeEntries } from "../test/placed-entries";
 
 vi.mock("./shell/chat/ChatView", () => ({
   ChatView: ({ sid, assistant }: { sid: string; assistant?: boolean }) => <div data-chat={sid} data-assistant={assistant} />,
@@ -104,6 +106,24 @@ describe("Split stage session picker", () => {
     expect(host.querySelector('[data-chat="planning"]')?.getAttribute("data-assistant")).toBe("true");
   });
 
+  it("draws the picker and empty pane times by the one time rule: a moment before today is its date, not 'Yesterday'", () => {
+    const at = "2026-11-20T09:00:00Z";
+    Object.assign(state, { sessions: { studio: [{ ...agent, updated_at: at }] }, assistant: { machine_id: "studio", conversations: [] } });
+    openPicker();
+    const check = (time: Element | null | undefined) => {
+      expect(time).not.toBeNull();
+      expect(time!.getAttribute("datetime")).toBe(at);
+      expect(time!.querySelector('[aria-hidden="true"]')?.textContent).toBe(when(at));
+      expect(time!.textContent).not.toMatch(/Yesterday|昨天|昨日/);
+      expect(time!.getAttribute("title")).toBe(whenExact(at));
+    };
+    check([...picker()!.querySelectorAll("button")].find((b) => b.textContent?.includes(agent.title))?.querySelector("time"));
+    press("Escape");
+    resetSplitStageForTests();
+    act(() => root.render(<SplitStage onToggleSidebar={vi.fn()} />));
+    check([...host.querySelectorAll("button")].find((b) => b.textContent?.includes(agent.title))?.querySelector("time"));
+  });
+
   it("leaves arrows, Enter and Escape to the IME and keeps Escape and the Tab loop outside composition", () => {
     openPicker();
     search("draft");
@@ -186,4 +206,30 @@ describe("Split stage session picker", () => {
     interact();
     expect(getSmartSessionFocusTime("studio", agent.session_id)).toBeGreaterThan(0);
   });
+});
+
+it("hides the ready-made layouts in the bar and in the menu, and brings them back", () => {
+  const draw = () => act(() => root.render(<SplitStage onToggleSidebar={vi.fn()} />));
+  const presets = () => host.querySelectorAll("[data-split-preset]").length;
+  const menuRows = () => {
+    act(() => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("split-stage.more_actions")}"]`)!.click());
+    const rows = [...document.querySelectorAll('[role="menu"] [role^="menuitem"]')].map((row) => row.textContent);
+    act(() => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+    act(() => root.unmount());
+    root = createRoot(host);
+    return rows;
+  };
+  draw();
+  expect(presets()).toBe(6);
+  expect(menuRows()).toContain(t("split-stage.preset_auto"));
+  const read = placeEntries({ "core/shell.split-stage-presets": "hidden" });
+  draw();
+  expect(presets()).toBe(0);
+  expect(host.querySelector("[data-split-autofill]")).not.toBeNull();
+  const left = menuRows();
+  expect(left).toContain(t("split-stage.auto_fill"));
+  expect(left).not.toContain(t("split-stage.preset_auto"));
+  read.mockReturnValue(undefined);
+  draw();
+  expect(presets()).toBe(6);
 });

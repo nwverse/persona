@@ -32,6 +32,9 @@ type Facts struct {
 	CanonicalWaitTodo *BlockerTodo                    `json:"-"`
 	StartWait         *assistantwire.TodoWait         `json:"-"`
 	StartQueuedAt     time.Time                       `json:"-"`
+	// StartInFlight reports that this manager process currently has an active session.start launch in flight
+	// for the to-do (before its session has been linked), so projection surfaces working/starting instead of idle/queued.
+	StartInFlight bool `json:"-"`
 	// OrphanReason and OrphanSince: nobody is working on the open to-do, as the manager's orphan watch found (error,
 	// offline, closed or queued), and since when from stored facts; zero when none says (#24266).
 	OrphanReason string     `json:"-"`
@@ -77,6 +80,11 @@ type Facts struct {
 	SeenAt                  *time.Time   `json:"seen_at,omitempty"`
 	PartOf                  string       `json:"part_of,omitempty"`
 	After                   []string     `json:"after,omitempty"`
+	// InboxItem is the Inbox row the to-do was made from; SplitFrom/MergedInto name related ledger tasks. They feed the
+	// Core Task summary so extension readers get the same provenance markers as the legacy /todos row.
+	InboxItem  string `json:"inbox_item,omitempty"`
+	SplitFrom  string `json:"split_from,omitempty"`
+	MergedInto string `json:"merged_into,omitempty"`
 	// WaitingKind and WaitingOn are the wait the owner or the assistant recorded on the to-do itself (todo_create,
 	// todo_update, task_create, task_update, PATCH /api/v1/todos/{id}). An external one places an open to-do that
 	// nothing else holds in Waiting (ledgerWait), so the pages say what the assistant saved.
@@ -92,6 +100,11 @@ type Facts struct {
 	Ask                *Ask            `json:"ask,omitempty"`
 	DecisionReview     *DecisionReview `json:"decision_review,omitempty"`
 	DecisionLaterUntil time.Time       `json:"-"` // the row's decision_later.later_until (the adapter copies it)
+	// Decision freshness inputs copied from the row's lifecycle projection for the Core Task summary.
+	LifecycleState assistantwire.OverviewLifecycleState `json:"-"`
+	ExpiresAt      time.Time                            `json:"-"`
+	AskTodo        bool                                 `json:"-"`
+	Freshness      assistantwire.TodoFreshnessGroup     `json:"freshness,omitempty"`
 	// RestoredAt: the owner's latest restore from Inactive, which counts as activity; SomedayUntil: until when the owner
 	// put it off (somedayNoDate and later: with no date), which counts as activity once it passed. The list carries both
 	// once the hub keeps them (#10226).
@@ -171,6 +184,7 @@ type Agent struct {
 // and whether it can wait. Risk is the manager's rule (askRisk), which reads what the list does not carry (whether
 // taking it at its deadline can be undone, also once that deadline passed): the view reads it as listed.
 type Ask struct {
+	SourceCheck assistantwire.DecisionCheck    `json:"-"`
 	Outcome     string                         `json:"outcome,omitempty"`
 	Verdict     string                         `json:"verdict"`
 	Recommend   string                         `json:"recommend,omitempty"`
@@ -362,66 +376,117 @@ func (f *Facts) cancelledStart() bool {
 // existing work, but does not make the request a step of that work (#8235).
 func outsideDecisionRow(f Facts) bool { return strings.HasPrefix(f.ID, "todo_od_") }
 
-// relate fills in what a to-do's facts take from the rest of the list: its steps (the to-dos whose part_of names it,
-// oldest first) and whether a failed start is superseded (a Superseded already set stays). It returns a new list; the
-// steps it attaches carry no steps of their own (steps are one level deep), except a step with a stored state: it
-// carries its own steps, so a canonical parent rolls up its whole subtree as the task workspace nests it (#27083).
-func relate(list []Facts) []Facts { return relateAt(list, time.Time{}) }
+// relatedFacts keeps the caller's list read-only. A row gets a private copy on
+// its first change, shared by the park, supersession and step passes.
+type relatedFacts struct {
+	list    []Facts
+	changed map[int]*Facts
+}
+
+func (r relatedFacts) at(i int) *Facts {
+	if f := r.changed[i]; f != nil {
+		return f
+	}
+	return &r.list[i]
+}
+
+func (r *relatedFacts) edit(i int) *Facts {
+	if f := r.changed[i]; f != nil {
+		return f
+	}
+	if r.changed == nil {
+		r.changed = make(map[int]*Facts)
+	}
+	f := r.list[i]
+	r.changed[i] = &f
+	return &f
+}
 
 // maxNestedSteps bounds both the indexed read and the canonical step rollup.
 const maxNestedSteps = 8
 
-func relateAt(list []Facts, now time.Time) []Facts {
-	out := slices.Clone(list)
-	routeLinkedInteractions(out) // Route before copying steps into their parents.
+func relateAt(list []Facts, now time.Time) relatedFacts {
+	rows := relatedFacts{list: list}
 	superseded := SupersededTargetsAt(list, now)
-	applySuperseded := func(f *Facts) {
-		if f.HasPriorAgentRound() {
-			f.Superseded = false
-			f.SupersededBy, f.SupersededByTitle = "", ""
-			return
+	hasPark, checkSuperseded := false, len(superseded) != 0
+	steps := map[string][]int{}
+	for i := range list {
+		f := &list[i]
+		hasPark = hasPark || parkEvidenceInteractionID(f) != ""
+		checkSuperseded = checkSuperseded || f.Superseded
+		if f.PartOf != "" && f.PartOf != f.ID && !outsideDecisionRow(*f) {
+			steps[f.PartOf] = append(steps[f.PartOf], i)
 		}
-		if target, ok := superseded[f.ID]; ok {
-			f.Superseded = true
-			if f.SupersededBy == "" {
-				f.SupersededBy, f.SupersededByTitle = target[0], target[1]
+	}
+	// A step must inherit the same routed card and replacement as its own row.
+	if hasPark {
+		rows.routeLinkedInteractions()
+	}
+	if checkSuperseded {
+		rows.applySuperseded(superseded)
+	}
+	if len(steps) != 0 {
+		rows.attachSteps(steps)
+	}
+	return rows
+}
+
+func (r *relatedFacts) applySuperseded(targets map[string][2]string) {
+	for i := range r.list {
+		f := r.at(i)
+		if f.HasPriorAgentRound() {
+			if f.Superseded || f.SupersededBy != "" || f.SupersededByTitle != "" {
+				row := r.edit(i)
+				row.Superseded = false
+				row.SupersededBy, row.SupersededByTitle = "", ""
+			}
+			continue
+		}
+		if target, ok := targets[f.ID]; ok && (!f.Superseded || f.SupersededBy == "") {
+			row := r.edit(i)
+			row.Superseded = true
+			if row.SupersededBy == "" {
+				row.SupersededBy, row.SupersededByTitle = target[0], target[1]
 			}
 		}
 	}
-	steps := map[string][]Facts{}
-	for _, f := range out {
-		if f.PartOf != "" && f.PartOf != f.ID && !outsideDecisionRow(f) {
-			f.Steps = nil
-			applySuperseded(&f)
-			steps[f.PartOf] = append(steps[f.PartOf], f)
-		}
-	}
-	// stepsOf is id's steps, oldest first; a canonical one carries its own (path holds the ancestors, so a part_of
-	// cycle ends).
-	var stepsOf func(id string, path map[string]bool, depth int) []Facts
-	stepsOf = func(id string, path map[string]bool, depth int) []Facts {
-		own := steps[id]
-		if len(own) == 0 {
-			return nil
-		}
-		out := slices.Clone(own)
-		slices.SortStableFunc(out, func(a, b Facts) int {
+}
+
+// Sort the indices once, then copy only the steps actually attached to a parent.
+// Only canonical steps carry their own steps (#27083). Rebuild them for each
+// path so a cycle, depth limit or pre-existing Steps slice cannot leak across roots.
+func (r *relatedFacts) attachSteps(steps map[string][]int) {
+	for _, indices := range steps {
+		slices.SortStableFunc(indices, func(i, j int) int {
+			a, b := &r.list[i], &r.list[j]
 			return cmp.Or(a.CreatedAt.Compare(b.CreatedAt), strings.Compare(a.ID, b.ID))
 		})
+	}
+	path := map[string]bool{}
+	var stepsOf func(string, int) []Facts
+	stepsOf = func(id string, depth int) []Facts {
+		indices := steps[id]
+		if len(indices) == 0 {
+			return nil
+		}
+		out := make([]Facts, len(indices))
 		path[id] = true
-		for i := range out {
-			if s := &out[i]; s.Canonical != nil && depth < maxNestedSteps && !path[s.ID] {
-				s.Steps = stepsOf(s.ID, path, depth+1)
+		for i, index := range indices {
+			out[i] = *r.at(index)
+			s := &out[i]
+			s.Steps = nil
+			if s.Canonical != nil && depth < maxNestedSteps && !path[s.ID] {
+				s.Steps = stepsOf(s.ID, depth+1)
 			}
 		}
 		delete(path, id)
 		return out
 	}
-	for i := range out {
-		applySuperseded(&out[i])
-		out[i].Steps = stepsOf(out[i].ID, map[string]bool{}, 1)
+	for i := range r.list {
+		if own := stepsOf(r.list[i].ID, 1); own != nil {
+			r.edit(i).Steps = own
+		}
 	}
-	return out
 }
 
 // ---- related to-dos (ported from the legacy triage's related rows, which the view keeps only for superseded) ----
@@ -615,6 +680,16 @@ func SupersededTargetsWithSessionsAt(list []Facts, now time.Time, look ...func(m
 
 // SupersededTargetsAt is SupersededTargets evaluated at now for legacy someday_until expiry.
 func SupersededTargetsAt(list []Facts, now time.Time) map[string][2]string {
+	hasFailed := false
+	for i := range list {
+		if isFailedStart(list[i]) && !cancelledFacts(list[i]) {
+			hasFailed = true
+			break
+		}
+	}
+	if !hasFailed {
+		return map[string][2]string{}
+	}
 	union := func(keysOf func(Facts) []string, include func(Facts) bool) func(string) string {
 		parent := map[string]string{}
 		for _, f := range list {

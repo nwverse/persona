@@ -3,6 +3,7 @@ package orcahost
 import (
 	"cmp"
 	"context"
+	"encoding/base64"
 	"errors"
 	"slices"
 	"strconv"
@@ -19,11 +20,10 @@ import (
 // before its transcript exists): Orca's own journal (agentSession.history), as session.items pages
 // (docs/integrations/runtimes.md "Content"). What the rows become is journal_items.go's; here is which rows a page has.
 //
-// Two numbers count in one sequence. A row's place (an item's seq) is the event that first wrote it, and stays: a page
-// back from a place, or a stretch between two, goes by it. The journal's end (to_seq) is its last event, and a row is
-// written again by later ones: a call when it ends, a reply while it grows. So a catch-up (after_seq) holds every row an
-// event touched since, each once and as it is now, rows from before that place among them; the apps put an item in the
-// place of the one with its id. history is the journal's epoch, which a rewind changes.
+// Two numbers count in one sequence. A row's place (an item's seq) is the event that placed it, which can change
+// during message delivery. A page back from a place, or a stretch between two, goes by it. The journal's end (to_seq)
+// is its last event. A catch-up (after_seq) holds every row an event touched since, each once in its current place,
+// including a call that ended or a reply that grew. Apps replace items by id. A rewind changes the history.
 
 // orcaHistory starts the history of a chat whose content is Orca's journal; the journal's epoch follows.
 const orcaHistory = "orca:"
@@ -53,6 +53,11 @@ type orcaItemsParams struct {
 	FromSeq    int    `json:"from_seq"`
 	ThroughSeq int    `json:"through_seq"`
 	ItemID     string `json:"item_id"`
+}
+
+// newest: the page asked for is the chat's newest.
+func (p orcaItemsParams) newest() bool {
+	return p.ThroughSeq <= 0 && p.AfterSeq == nil && (p.BeforeSeq == nil || *p.BeforeSeq <= 0)
 }
 
 // itemsPage is the session.items answer: the items, the journal's epoch and its last event the page knows of. The
@@ -91,6 +96,9 @@ type chatJournal struct {
 	orca  string
 	epoch string
 	live  int64 // the last event read about
+	// whole: a catch-up has every row of the exchanges it goes on from, as asked, or because Orca forgot which of them
+	// were written again.
+	whole bool
 }
 
 // read is one read of the journal: "tail" (at is not used), or "before" or "after" a place of it.
@@ -136,8 +144,14 @@ func (j *chatJournal) page(ctx context.Context, p orcaItemsParams) (*itemsPage, 
 }
 
 func (j *chatJournal) answer(items []proto.Item, to int64) *itemsPage {
-	return &itemsPage{Items: items, History: orcaHistory + j.epoch, ToSeq: int(to)}
+	return &itemsPage{Items: items, History: j.history(), ToSeq: int(to)}
 }
+
+// journalHistory is a journal epoch as pages name it.
+func journalHistory(epoch string) string { return orcaHistory + epoch + itemsVersion }
+
+// history is the journal's epoch as pages name it.
+func (j *chatJournal) history() string { return journalHistory(j.epoch) }
 
 // ---- back from a place ----
 
@@ -281,24 +295,27 @@ func lacksCallOf(rows, others []orcart.JournalItem) bool {
 
 // since is what happened after an event: the rows written after it, and those from before it that were written again.
 func (j *chatJournal) since(ctx context.Context, after int64) (*itemsPage, error) {
-	if _, err := j.read(ctx, "tail", 0, 1); err != nil {
-		return nil, err
+	if j.epoch == "" { // else its end was read already (bridge_follow.go)
+		if _, err := j.read(ctx, "tail", 0, 1); err != nil {
+			return nil, err
+		}
 	}
 	items, to := []proto.Item{}, j.live
 	if after < j.live {
 		rows, through, err := j.touched(ctx, after)
-		forgot := lostPlace(err)
-		if forgot { // what was written again before the event cannot be told any more: withPast has it all
+		if lostPlace(err) { // what was written again before the event cannot be told any more: withPast has it all
+			j.whole = true
 			rows, through, err = j.forward(ctx, after, j.live, afterItems)
 		}
 		if err != nil {
 			return nil, err
 		}
-		rows, opts, err := j.withPast(ctx, after, rows, forgot)
+		rows, opts, err := j.withPast(ctx, after, rows, j.whole)
 		if err != nil {
 			return nil, err
 		}
 		var end int64
+		opts.again = true
 		if items, end = firstNew(chatItems(rows, opts), after, afterItems); end > 0 {
 			through = end
 		}
@@ -516,26 +533,45 @@ func (j *chatJournal) stretch(ctx context.Context, from, through int64) (*itemsP
 
 // item answers session.item: one item whole, whose text a page cut.
 func (b *Bridge) item(ctx context.Context, orca, id string) (any, error) {
+	return b.wholeItem(ctx, orca, id, nil)
+}
+
+// wholeItem resolves both text and lazy pictures against the same row and block numbering as a page.
+func (b *Bridge) wholeItem(ctx context.Context, orca, id string, images map[string]orcart.JournalBlock) (proto.Item, error) {
 	gone := &rpc.Error{Code: "not_found", Message: "no item " + id}
 	place, _, _ := strings.Cut(id, "#")
+	if key, ok := strings.CutPrefix(place, sentItemPrefix); ok {
+		raw, err := base64.RawURLEncoding.DecodeString(key)
+		if err != nil || len(raw) == 0 {
+			return proto.Item{}, gone
+		}
+		row, err := b.sentRow(ctx, orca, "orca:"+string(raw))
+		if err != nil {
+			return proto.Item{}, orcaWriteErr(err)
+		}
+		if row == nil {
+			return proto.Item{}, gone
+		}
+		return wholeBlock([]orcart.JournalItem{*row}, row.Sequence, id, images)
+	}
 	seq, err := strconv.ParseInt(place, 10, 64)
 	if err != nil || seq <= 0 {
-		return nil, gone
+		return proto.Item{}, gone
 	}
 	j := &chatJournal{c: b.c, orca: orca}
 	if _, err := j.read(ctx, "tail", 0, 1); err != nil {
-		return nil, orcaWriteErr(err)
+		return proto.Item{}, orcaWriteErr(err)
 	}
 	rows, _, err := j.forward(ctx, seq-1, min(seq, j.live), rangeItems)
 	if err == nil {
 		rows, err = j.withChanges(ctx, rows, seq)
 	}
 	if err != nil {
-		return nil, orcaWriteErr(err)
+		return proto.Item{}, orcaWriteErr(err)
 	}
 	at := slices.IndexFunc(rows, func(row orcart.JournalItem) bool { return row.Sequence == seq })
 	if at < 0 {
-		return nil, gone
+		return proto.Item{}, gone
 	}
 	call := rows[at].Body.CallID
 	for i, row := range rows {
@@ -548,16 +584,98 @@ func (b *Bridge) item(ctx context.Context, orca, id string) (any, error) {
 		switch {
 		case orcart.IsCode(err, "method_not_found") || orcart.IsCode(err, "method_not_supported"):
 		case err != nil:
-			return nil, orcaWriteErr(err)
+			return proto.Item{}, orcaWriteErr(err)
 		case whole != nil:
 			rows[i] = *whole
 		}
 	}
-	items := chatItems(rows, itemOptions{whole: true, shown: func(row orcart.JournalItem) bool { return row.Sequence == seq }})
+	return wholeBlock(rows, seq, id, images)
+}
+
+// sentRow reads a submitted message by identity even if it moved since the app read the page. Older runtimes
+// without agentSession.item can still serve it from history. Keep only one page at a time.
+func (b *Bridge) sentRow(ctx context.Context, orca, id string) (*orcart.JournalItem, error) {
+	row, err := b.c.JournalRow(ctx, orca, id)
+	if !orcart.IsCode(err, "method_not_found") && !orcart.IsCode(err, "method_not_supported") {
+		return row, err
+	}
+	j := &chatJournal{c: b.c, orca: orca}
+	for direction, at := "tail", int64(0); ; {
+		page, err := j.read(ctx, direction, at, journalRows)
+		if err != nil {
+			return nil, err
+		}
+		for i := range page.Items {
+			if page.Items[i].ItemID == id {
+				return &page.Items[i], nil
+			}
+		}
+		next := firstPlace(page)
+		if !page.HasOlder || next <= 0 || at > 0 && next >= at {
+			return nil, nil
+		}
+		direction, at = "before", next
+	}
+}
+
+func wholeBlock(rows []orcart.JournalItem, seq int64, id string, images map[string]orcart.JournalBlock) (proto.Item, error) {
+	items := chatItems(rows, itemOptions{whole: true, images: images, shown: func(row orcart.JournalItem) bool { return row.Sequence == seq }})
 	for _, it := range items {
-		if it.ID == id {
+		if it.ID == id || it.PreviousID != "" && string(it.PreviousID) == id {
 			return it, nil
 		}
 	}
+	return proto.Item{}, &rpc.Error{Code: "not_found", Message: "no item " + id}
+}
+
+// maxJournalImageBytes bounds decoded inline data: URLs served by session.image, matching orca.Pictures.
+const maxJournalImageBytes = 32 << 20
+
+// image answers session.image for a user image-ref block in Orca's journal: reads a local path or file:// URL through
+// b.local.Pictures, or decodes an inline data:image/...;base64 URL. Remote URLs and missing files return not_found.
+func (b *Bridge) image(ctx context.Context, orca, id string) (*proto.Image, error) {
+	gone := &rpc.Error{Code: "not_found", Message: "no image " + id}
+	images := map[string]orcart.JournalBlock{}
+	whole, err := b.wholeItem(ctx, orca, id, images)
+	if err != nil {
+		return nil, err
+	}
+	block, ok := images[whole.ID]
+	if !ok {
+		return nil, gone
+	}
+	if img, ok := decodeDataImage(block.URL); ok {
+		return img, nil
+	}
+	if p := blockLocalPath(block); p != "" && b.local != nil {
+		if imgs := b.local.Pictures([]string{p}); len(imgs) > 0 {
+			return &imgs[0], nil
+		}
+	}
 	return nil, gone
+}
+
+func decodeDataImage(raw string) (*proto.Image, bool) {
+	raw = strings.TrimSpace(raw)
+	if len(raw) < len("data:image/") || !strings.EqualFold(raw[:len("data:")], "data:") {
+		return nil, false
+	}
+	header, payload, ok := strings.Cut(raw[len("data:"):], ",")
+	if !ok {
+		return nil, false
+	}
+	mime, enc, hasEnc := strings.Cut(header, ";")
+	mime = strings.ToLower(strings.TrimSpace(mime))
+	if !hasEnc || !strings.EqualFold(strings.TrimSpace(enc), "base64") || !strings.HasPrefix(mime, "image/") {
+		return nil, false
+	}
+	payload = strings.TrimSpace(payload)
+	if payload == "" || len(payload) > base64.StdEncoding.EncodedLen(maxJournalImageBytes) {
+		return nil, false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil || len(decoded) == 0 || len(decoded) > maxJournalImageBytes {
+		return nil, false
+	}
+	return &proto.Image{Mime: mime, Data: base64.StdEncoding.EncodeToString(decoded)}, true
 }

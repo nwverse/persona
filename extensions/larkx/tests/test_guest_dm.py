@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_agent
 from test_connector import ME, Backend, message
 
+from larkx_persona.guest_rules import GuestRules
 from larkx_persona.connector import AGENT_EMPTY, AGENT_PREFIX, AGENT_SUFFIX, AGENT_SUFFIX_MOST, Connector, HOOK_KEY
 from larkx_persona.store import Store
 from larkx_persona.wire import RpcError
@@ -53,6 +54,7 @@ class GuestDMTest(unittest.TestCase):
         self.c._ready.set()
         self.backend.poll = "done"
         self.assertTrue(self.c.login_step({"step": "scan"})["done"])
+        self.c.guest_rules = GuestRules({"guest_dm_mode": "all_confirm"})
         self.c.guest_dm_enabled = True
         self.c.guest_dm_allowed_senders = frozenset((GUEST,))
         self.addCleanup(self.c.close)
@@ -78,6 +80,51 @@ class GuestDMTest(unittest.TestCase):
         p = {"ref": ref, "text": "answer", "kind": "answer", "reply_to": "g1"}
         p.update(changes)
         return self.c.channel_send(p)
+
+    def test_personal_scope_and_group_intersection(self):
+        self.c.guest_dm_allowed_senders = {GUEST, OTHER, "third"}
+        self.c.guest_rules = GuestRules({
+            "guest_dm_mode": "all_confirm",
+            "guest_sender_rules": [
+                {"sender_id": GUEST, "dm_plain": "true", "mode": "auto",
+                 "group_scope": "all_except", "excluded_groups": "private, restricted"},
+                {"sender_id": OTHER, "group_scope": "off", "dm_plain": False}],
+            "guest_group_rules": [
+                {"chat_id": CHAT, "allowed_senders": [GUEST, OTHER], "mode": "shadow"},
+                {"chat_id": "other", "allowed_senders": OTHER},
+                {"chat_id": "closed", "mode": "off"}]})
+        group = dict(owner_mention(), chat_kind="group")
+        plain = guest_message(text="Question?")
+        for sender in (OTHER, "third", "outsider"):
+            self.assertIsNone(self.c._guest_request(dict(group, sender=sender), ME))
+            self.assertIsNone(self.c._guest_request(dict(plain, sender=sender), ME))
+        self.assertEqual(self.c._guest_request(plain, ME)[0], "plain")
+        self.assertEqual(self.c._guest_request(dict(group, chat="new"), ME)[0], "mention")
+        self.assertEqual(self.c.guest_rules.mode_for(GUEST, CHAT, True), "shadow")
+        self.assertEqual(self.c.guest_rules.mode_for(GUEST, CHAT, False), "auto")
+        for chat in ("private", "restricted", "other", "closed"):
+            self.assertIsNone(self.c._guest_request(dict(group, chat=chat), ME))
+        self.c.guest_excluded_groups = {"new"}
+        self.assertIsNone(self.c._guest_request(dict(group, chat="new"), ME))
+        self.c.guest_dm_plain = True
+        self.assertIsNone(self.c._guest_request(dict(plain, sender=OTHER), ME))
+        self.c._on_live(group)
+        self.assertEqual(self.handed()["guest"]["version"], 3)
+
+    def test_personal_restrictions_fail_closed(self):
+        self.c.guest_group_scope = "all_except"
+        group = dict(owner_mention(), chat_kind="group")
+        for fields in ({"group_scope": "off"}, {"mode": "off"}, {"mode": "bad"},
+                       {"group_scope": "allowlist", "groups": "another"},
+                       {"excluded_groups": "one,,two"}, {"dm_plain": None}, {"typo": "off"}):
+            self.c.guest_rules = GuestRules({"guest_dm_mode": "auto",
+                                             "guest_sender_rules": [dict(fields, sender_id=GUEST)]})
+            self.assertTrue(self.c._guarded_guest(group))
+            self.assertIsNone(self.c._guest_request(group, ME))
+        rule = {"sender_id": GUEST, "mode": "auto"}
+        for mode, rows in (("off", [rule]), ("auto", [rule, rule])):
+            self.c.guest_rules = GuestRules({"guest_dm_mode": mode, "guest_sender_rules": rows})
+            self.assertIsNone(self.c._guest_request(group, ME))
 
     def test_plain_is_opt_in_and_never_reacts_before_admission(self):
         m = guest_message(text="When is the next class?")
@@ -452,6 +499,31 @@ class GuestDMTest(unittest.TestCase):
         self.assertIsNone(self.store.guest_request("g1"))
         with self.assertRaises(RpcError):
             self.answer()
+
+    def test_retry_after_lost_receipt_registers_target_on_idempotent_ack(self):
+        # The first receive starts the turn but its response is lost; the hub answers the same id with an
+        # idempotent success. The retry must register the answer target exactly once.
+        calls = []
+
+        def lose_first_then_ack(method, params):
+            calls.append(params)
+            if len(calls) == 1:
+                raise OSError("response lost")
+            return {}
+
+        self.hub.call = lose_first_then_ack
+        m = guest_message()
+        self.store.add_message(m, "", False)
+        with mock.patch("larkx_persona.connector.AGENT_RETRY_SECONDS", [0, 0, 0]):
+            self.c._hand_over_guest(m, {"id": m["id"]})
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([c["message"]["id"] for c in calls], ["g1", "g1"])
+        row = self.store.guest_request("g1")
+        self.assertIsNotNone(row)
+        self.assertEqual((row["chat"], row["sender"]), (CHAT, GUEST))
+        self.answer()
+        self.assertEqual(self.backend.sent_calls[-1]["root"], "g1")
+        self.assertFalse(self.backend.sent_calls[-1]["reply_in_thread"])
 
     def hand_over_refused(self, m, error):
         calls = []

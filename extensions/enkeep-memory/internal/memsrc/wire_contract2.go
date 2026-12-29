@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
@@ -229,8 +230,7 @@ func deriveWireDomain(e *entry.Entry, x Entry) string {
 
 func hasHealthEntryCategories(cats []entry.Category) bool {
 	for _, c := range cats {
-		switch strings.ToLower(strings.TrimSpace(c.Name)) {
-		case "health", "medical", "健康", "医疗":
+		if isHealthTag(c.Name) {
 			return true
 		}
 	}
@@ -238,19 +238,8 @@ func hasHealthEntryCategories(cats []entry.Category) bool {
 }
 
 func hasHealthCategoryOrSubject(categories, subjects []string) bool {
-	for _, c := range categories {
-		switch strings.ToLower(strings.TrimSpace(c)) {
-		case "health", "medical", "健康", "医疗":
-			return true
-		}
-	}
-	for _, s := range subjects {
-		switch strings.ToLower(strings.TrimSpace(s)) {
-		case "track:health", "domain:health", "cat:health", "health":
-			return true
-		}
-	}
-	return false
+	return ClassifyRecallPrivacy(RecallPrivacyInput{Categories: categories}) == RecallPrivacyBlock ||
+		ClassifyRecallPrivacy(RecallPrivacyInput{Categories: subjects}) == RecallPrivacyBlock
 }
 
 // formatSourceRef derives a compact canonical KB source reference from e's
@@ -307,6 +296,17 @@ func evidenceSourcePriority(ev entry.Evidence) int {
 		}
 		return 1
 	}
+}
+
+// normalizeWireUpdatedAt promotes YYYY-MM-DD timestamps to RFC3339 UTC midnight.
+func normalizeWireUpdatedAt(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) == len(time.DateOnly) {
+		if _, err := time.Parse(time.DateOnly, s); err == nil {
+			return s + "T00:00:00Z"
+		}
+	}
+	return s
 }
 
 // deriveWireUpdatedAt returns the best available timestamp (RFC3339 or YYYY-MM-DD)
@@ -388,6 +388,9 @@ func enrichContract2WireEntry(st *store.State, x Entry, e *entry.Entry, last str
 	}
 	if x.UpdatedAt == "" {
 		x.UpdatedAt = deriveWireUpdatedAt(e, last)
+	}
+	if x.Standing {
+		x.UpdatedAt = normalizeWireUpdatedAt(x.UpdatedAt)
 	}
 	return x
 }

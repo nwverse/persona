@@ -233,6 +233,17 @@ func PlanStageDispatch(ctx context.Context, h ManagerHost, todoID string, p *ass
 			return nil, nil
 		}
 	}
+	if p.State == assistantwire.RolePipelineStateRework && !p.Stages[stageIndex].ReadOnly && prev.ReadOnly {
+		// The reviewer may have changed directories or already been released.
+		// Keep its identity for release, but pin the launch to the last writer's
+		// checkout before resolving permissions and saving the restart claim.
+		if writer, found := latestWriter(p); found {
+			if writer.MachineID != prev.MachineID || writer.Cwd == "" {
+				return nil, ErrConflict
+			}
+			prev.Cwd, prev.Worktree = writer.Cwd, writer.Worktree
+		}
+	}
 	return planStageFrom(ctx, h, todoID, p, stageIndex, prev, active)
 }
 
@@ -253,6 +264,7 @@ func planStageFrom(ctx context.Context, h ManagerHost, todoID string, p *assista
 		return h.ResolvedLaunchFor(machine, session)
 	}, h.ObservedMode)
 	cwd := d.Workdir
+	d.ReadonlyElsewhere = stage.ReadOnly
 	resolved, pick, err := h.ResolveLaunch(ctx, todoID, d, worker)
 	if err != nil {
 		return nil, err
@@ -281,6 +293,9 @@ func planStageFrom(ctx context.Context, h ManagerHost, todoID string, p *assista
 	}
 	existing := active && compatible && !NeedsHandoff(p, prev, launch)
 	target := assistantwire.RolePipelineStageSession{StageIndex: stageIndex, MachineID: prev.MachineID, Cwd: cwd, Agent: launch.Runtime, Launcher: launch.Launcher, Model: launch.Model, Effort: launch.Effort, Channel: launch.Channel, ReadOnly: launch.ReadOnly, Worktree: launch.Worktree}
+	if other := resolved.ReadonlyFallback; other != nil && other.Reason == assistantwire.ReadonlyFallbackOutsideRole {
+		target.InsteadOf, target.Used = other.Preferred, other.Actual
+	}
 	previous := prev.SessionID
 	if !active {
 		previous = ""
@@ -296,7 +311,9 @@ func planStageFrom(ctx context.Context, h ManagerHost, todoID string, p *assista
 // BlockStage records a bounded blocked receipt when a stage cannot be dispatched at all.
 func BlockStage(ctx context.Context, h ManagerHost, todoID string, p *assistantwire.RolePipeline, stageIndex int, err error) error {
 	h.Logf("task %s: stage %d handoff: %v", todoID, stageIndex+1, err)
-	_, _, saveErr := h.ApplyReceipt(ctx, todoID, assistantwire.RolePipelineReceipt{StageIndex: stageIndex, Kind: assistantwire.RoleReceiptBlocked, Summary: textfmt.Clip(textfmt.OneLine(err.Error()), 300)}, p.Revision, time.Now())
+	in := assistantwire.RolePipelineReceipt{StageIndex: stageIndex, Kind: assistantwire.RoleReceiptBlocked, Summary: textfmt.Clip(textfmt.OneLine(err.Error()), 500)}
+	in.NotStarted, in.StartRefusal = notStartedKind(err)
+	_, _, saveErr := h.ApplyReceipt(ctx, todoID, in, p.Revision, time.Now())
 	return saveErr
 }
 
@@ -407,10 +424,11 @@ func replayStageStart(ctx context.Context, h ManagerHost, p *assistantwire.RoleP
 		return err
 	}
 	plan.Target.At = op.Target.At
-	if op.Target.Worktree && (!op.WorkspaceReadyAt.IsZero() || op.Target.Cwd != from.Cwd) {
+	if op.Target.Worktree && (!op.WorkspaceReadyAt.IsZero() || !SameStagePath(op.Target.Cwd, from.Cwd)) {
 		// Preparation already saved the isolated checkout.
 		plan.Target.Cwd, plan.Launch.Worktree = op.Target.Cwd, false
 	}
+	plan.Target.InsteadOf, plan.Target.Used = op.Target.InsteadOf, op.Target.Used // names for people, not the launch
 	if plan.Existing || plan.Previous != op.Previous || plan.Target != op.Target || string(plan.Resolved.Machine) != string(op.Target.MachineID) {
 		return ErrConflict
 	}
@@ -439,16 +457,10 @@ func HandoffStageWithKey(ctx context.Context, h ManagerHost, todoID string, p *a
 			PersonalStage(latest) || len(latest.Stages[stageIndex].ParallelRoles) > 0 {
 			return ErrConflict
 		}
-		// A task that cannot be read blocks the stage for the owner, as the dispatch plan's own failed read did before
-		// this check: no periodic pass retries a handoff, so returning quietly would leave the pipeline waiting with
-		// nothing started. The task's other facts only stop the handoff.
-		if facts := taskFactsOf(h.Delivery(todoID), ctx); facts.ReadFailed {
-			err := localizedErr(ErrTaskFactsUnavailable, h.Lang(ctx), "assistant-role_pipeline.err_projection_unavailable")
-			if saveErr := BlockStage(ctx, h, todoID, latest, stageIndex, err); saveErr != nil {
-				h.Logf("task %s: stage %d blocked receipt: %v", todoID, stageIndex+1, saveErr)
-			}
-			return err
-		} else if factsBlockAuto(facts) {
+		// The task's facts stop the handoff; a task that cannot be read is decided below, once the recovery, delivery and
+		// session checks have had their say.
+		facts := taskFactsOf(h.Delivery(todoID), ctx)
+		if !facts.ReadFailed && factsBlockAuto(facts) {
 			return ErrConflict
 		}
 		if key != "" || pendingHotSwapKey(p, stageIndex) != "" {
@@ -475,6 +487,10 @@ func HandoffStageWithKey(ctx context.Context, h ManagerHost, todoID string, p *a
 			if key != "" && string(latest.Delivery.Key) == key && latest.Delivery.Target.StageIndex == stageIndex {
 				return recoveryInProgressErr(h.Lang(ctx))
 			}
+			if attempt > 0 && key == "" && latest.Delivery.Target.StageIndex == stageIndex &&
+				sameStageLaunch(p, latest) && latest.Delivery.HotSwapKey == pendingHotSwapKey(latest, stageIndex) {
+				return nil
+			}
 			return ErrConflict
 		}
 		if attempt > 0 {
@@ -485,6 +501,22 @@ func HandoffStageWithKey(ctx context.Context, h ManagerHost, todoID string, p *a
 				}
 				return nil
 			}
+			if key == "" && !needsStageHandoff(latest) && boundThisRound(latest) {
+				return nil
+			}
+		}
+		// A task that cannot be read blocks the stage for the owner, as the dispatch plan's own failed read did before
+		// the facts check: no periodic pass retries a handoff, so returning quietly would leave the pipeline waiting with
+		// nothing started. A keyed recovery instead reports the read to the owner who asked for it and stays pending, so
+		// a passing read does not leave it stale behind a blocked stage.
+		if facts.ReadFailed {
+			err := localizedErr(ErrTaskFactsUnavailable, h.Lang(ctx), "assistant-role_pipeline.err_projection_unavailable")
+			if key == "" {
+				if saveErr := BlockStage(ctx, h, todoID, latest, stageIndex, err); saveErr != nil {
+					h.Logf("task %s: stage %d blocked receipt: %v", todoID, stageIndex+1, saveErr)
+				}
+			}
+			return err
 		}
 		now := time.Now()
 		plan, err := PlanStageDispatch(ctx, h, todoID, latest, stageIndex, now)
@@ -492,7 +524,7 @@ func HandoffStageWithKey(ctx context.Context, h ManagerHost, todoID string, p *a
 			if saveErr := BlockStage(ctx, h, todoID, latest, stageIndex, err); saveErr != nil {
 				h.Logf("task %s: stage %d blocked receipt: %v", todoID, stageIndex+1, saveErr)
 			}
-			return err
+			return refuseStart(latest, err, h.Lang(ctx))
 		}
 		if plan == nil {
 			return localizedErr(ErrConflict, h.Lang(ctx), "assistant-role_pipeline.err_no_runner")
@@ -715,6 +747,22 @@ func dispatchHotSwap(ctx context.Context, host RouteHost, todoID string, p *assi
 		return p, ErrConflict
 	}
 	if err := host.Dispatch(ctx, todoID, p); err != nil {
+		if !errors.Is(err, ErrConflict) {
+			return p, err
+		}
+		if cur, lerr := host.Load(ctx, todoID); lerr == nil && cur != nil && cur.ArchivedAt.IsZero() && cur.CreatedAt.Equal(p.CreatedAt) {
+			for i := len(cur.HotSwaps) - 1; i >= 0; i-- {
+				got := cur.HotSwaps[i]
+				if got.StageIndex != swap.StageIndex {
+					continue
+				}
+				if got.RequestKey == swap.RequestKey && got.At.Equal(swap.At) && got.ToRole == swap.ToRole &&
+					(got.HandoffSent || sameStageRound(p, cur) && cur.Delivery != nil && ownsHotSwapDelivery(cur.Delivery, got)) {
+					return cur, nil
+				}
+				break
+			}
+		}
 		return p, err
 	}
 	cur, err := host.Load(ctx, todoID)
@@ -957,15 +1005,18 @@ func CreateDocumentOnly(ctx context.Context, h ManagerHost, todoID, title string
 	return h.Save(ctx, p, expected, now)
 }
 
+// ReviewHeldUnread is why BlocksReviewOperation holds the review of a task whose pipeline could not be read just now.
+const ReviewHeldUnread = "Collaboration pipeline: review is on hold because its state could not be read."
+
 // BlocksReviewOperation reports whether a running pipeline has not passed its final contract.
-func BlocksReviewOperation(ctx context.Context, h ManagerHost, todoID string) (bool, string) {
+func BlocksReviewOperation(ctx context.Context, h ManagerHost, todoID string) (blocked bool, detail string) {
 	if !h.On(ctx) {
 		return false, ""
 	}
 	p, err := h.Load(ctx, todoID)
 	if err != nil {
 		h.Logf("task %s: check pipeline before review: %v", todoID, err)
-		return true, "Collaboration pipeline: review is on hold because its state could not be read."
+		return true, ReviewHeldUnread
 	}
 	return BlocksReview(p)
 }

@@ -25,10 +25,33 @@ func StartNotice(text string) bool {
 	return strings.Contains(strings.ToLower(text), noticeDismiss)
 }
 
+// Default startup polling and welcome-grace durations for Antigravity CLI pane launches.
+const (
+	DefaultTrustWait    = 15 * time.Second
+	DefaultInitWait     = 8 * time.Second
+	DefaultTrustPoll    = 300 * time.Millisecond
+	DefaultWelcomeGrace = 5 * time.Second
+)
+
+// WelcomeGraceFor returns the welcome-screen grace bounded by trustWait so shortened test waits stay proportional
+// while production DefaultTrustWait (15s) keeps DefaultWelcomeGrace (5s).
+func WelcomeGraceFor(trustWait time.Duration) time.Duration {
+	if trustWait <= 0 {
+		return DefaultWelcomeGrace
+	}
+	return min(DefaultWelcomeGrace, trustWait/3)
+}
+
 // WelcomeWatch tracks a transient first-run welcome screen across startup polls. The zero value is ready to use.
 type WelcomeWatch struct {
 	since     time.Time
 	confirmed bool
+	grace     time.Duration
+}
+
+// NewWelcomeWatchWithGrace returns a WelcomeWatch with an explicit welcome-screen grace overriding TrustPorts.WelcomeGrace.
+func NewWelcomeWatchWithGrace(grace time.Duration) *WelcomeWatch {
+	return &WelcomeWatch{grace: grace}
 }
 
 // TrustPorts supplies the narrow pane/host boundaries needed by agy startup, trust-dialog, and overlay loops.
@@ -62,7 +85,7 @@ func TrustFolder(ctx context.Context, pane string, welcome *WelcomeWatch, p Trus
 			if err := CheckStartup(ctx, pane, text, welcome, p); err != nil {
 				return err
 			}
-			if keys := TrustKeys(text); keys != nil {
+			if keys := trustKeys(text); keys != nil {
 				initDeadline = time.Time{}
 				if text != answered {
 					if err := p.SendKeys(ctx, pane, keys...); err != nil {
@@ -127,15 +150,19 @@ func CheckStartup(ctx context.Context, pane, text string, welcome *WelcomeWatch,
 	ready := InputReady(text) && !screen.Choosing(text)
 	palette := strings.Contains(text, "Welcome to Antigravity CLI") && strings.Contains(text, "Choose your color scheme")
 	signedOut := strings.Contains(text, "Welcome to the Antigravity CLI. You are currently not signed in.")
+	grace := p.WelcomeGrace
+	if welcome != nil && welcome.grace > 0 {
+		grace = welcome.grace
+	}
 	if ready || (!palette && !signedOut) {
 		welcome.since = time.Time{}
 	} else if welcome.since.IsZero() {
 		welcome.since = time.Now()
-	} else if time.Since(welcome.since) >= p.WelcomeGrace {
+	} else if time.Since(welcome.since) >= grace {
 		if welcome.confirmed {
 			return ErrSetup
 		}
-		if !palette || !ColorPicker(text) {
+		if !palette || !colorPicker(text) {
 			// A sign-in in progress or an incomplete paint can take longer than the initial grace.
 			if time.Since(welcome.since) >= p.TrustWait {
 				return ErrSetup
@@ -148,7 +175,7 @@ func CheckStartup(ctx context.Context, pane, text string, welcome *WelcomeWatch,
 		// Auth can replace a transient welcome page between polls. Recheck the actual choice before pressing a key.
 		current, err := p.ReadPane(ctx, pane)
 		welcome.since = time.Time{}
-		if err != nil || !strings.Contains(current, "Welcome to Antigravity CLI") || !ColorPicker(current) {
+		if err != nil || !strings.Contains(current, "Welcome to Antigravity CLI") || !colorPicker(current) {
 			return nil
 		}
 		welcome.confirmed = true
@@ -162,25 +189,25 @@ func CheckStartup(ctx context.Context, pane, text string, welcome *WelcomeWatch,
 
 // ClearOverlay clears a late-arriving trust dialog or start notice before retrying a dropped first message (#11345).
 func ClearOverlay(ctx context.Context, pane, text string, p TrustPorts) error {
-	if keys := TrustKeys(text); keys != nil {
+	if keys := trustKeys(text); keys != nil {
 		if err := p.SendKeys(ctx, pane, keys...); err != nil {
 			return err
 		}
 		log.Printf("agy retry in pane %s: trusted the folder before retrying the first message (#11345)", pane)
-		return WaitOverlayGone(ctx, pane, true, p)
+		return waitOverlayGone(ctx, pane, true, p)
 	}
 	if StartNotice(text) {
 		if err := p.SendKeys(ctx, pane, "escape"); err != nil {
 			return err
 		}
 		log.Printf("agy retry in pane %s: dismissed late start notice before retrying the first message (#11345)", pane)
-		return WaitOverlayGone(ctx, pane, false, p)
+		return waitOverlayGone(ctx, pane, false, p)
 	}
 	return nil
 }
 
-// WaitOverlayGone polls pane until a trust dialog or start notice clears or p.TrustWait expires.
-func WaitOverlayGone(ctx context.Context, pane string, waitReady bool, p TrustPorts) error {
+// waitOverlayGone polls pane until a trust dialog or start notice clears or p.TrustWait expires.
+func waitOverlayGone(ctx context.Context, pane string, waitReady bool, p TrustPorts) error {
 	deadline := time.Now().Add(p.TrustWait)
 	for {
 		if time.Now().After(deadline) {
@@ -198,7 +225,7 @@ func WaitOverlayGone(ctx context.Context, pane string, waitReady bool, p TrustPo
 		if EligibilityFailed(text) {
 			return ErrEligibility
 		}
-		if TrustKeys(text) != nil || StartNotice(text) {
+		if trustKeys(text) != nil || StartNotice(text) {
 			continue
 		}
 		if !waitReady || (!screen.Choosing(text) && InputReady(text)) {
@@ -207,10 +234,10 @@ func WaitOverlayGone(ctx context.Context, pane string, waitReady bool, p TrustPo
 	}
 }
 
-// TrustKeys are the keys that answer agy's trust dialog by trusting the folder, nil when the screen does not show it.
+// trustKeys are the keys that answer agy's trust dialog by trusting the folder, nil when the screen does not show it.
 // The dialog is known by its question ("Do you trust the contents of this project?") and the option by what it says
 // ("Yes, I trust this folder"), not by its place.
-func TrustKeys(text string) []string {
+func trustKeys(text string) []string {
 	if !strings.Contains(strings.ToLower(text), "do you trust") {
 		return nil
 	}
@@ -226,8 +253,8 @@ func TrustKeys(text string) []string {
 	return nil
 }
 
-// ColorPicker recognizes the only setup screen where the node may press Enter.
-func ColorPicker(text string) bool {
+// colorPicker recognizes the only setup screen where the node may press Enter.
+func colorPicker(text string) bool {
 	inPicker, selected, choices := false, false, 0
 	lines := strings.Split(strings.TrimSpace(text), "\n")
 	for index, line := range lines {

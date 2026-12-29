@@ -35,10 +35,9 @@ var herdrRelease = struct {
 }
 
 // herdrInstallWait bounds how long Start waits for a background install; herdrInstallTimeout bounds one download (core uses the same 15-minute job bound).
-var (
-	herdrInstallWait    = 15 * time.Second
-	herdrInstallTimeout = 15 * time.Minute
-)
+var herdrInstallWait = 15 * time.Second
+
+const herdrInstallTimeout = 15 * time.Minute
 
 // herdrInstallDir is the install target; tests replace it.
 var herdrInstallDir = func() (string, error) {

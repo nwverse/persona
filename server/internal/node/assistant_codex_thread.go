@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"path/filepath"
 	"strings"
 	"time"
@@ -15,8 +14,10 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/telemetry"
 )
 
 const codexAssistantClient = "persona"
@@ -34,26 +35,22 @@ func (e modelExecution) codexRoutineScope(mode string) string {
 	return nodekit.CodexRoutineScope(codexModeIsReadOnly(mode), e.Strict, e.Source.Role, e.Source.Routine)
 }
 
-func (n *Node) codexAssistantConfig(key string, servers []string, opts codexThreadOptions) map[string]any {
+func (n *Node) codexAssistantConfig(key string, opts codexThreadOptions) map[string]any {
 	return nodekit.CodexAssistantConfig(nodekit.CodexThreadConfig(opts.compactLimit, opts.compactPrompt),
-		servers, n.bin, nodekit.AssistantMCPEnv(key, n.dir), codexToolTimeout, opts.routine)
+		[]string{"persona"}, n.bin, nodekit.AssistantMCPEnv(key, n.dir), codexToolTimeout, opts.routine)
 }
 
 // start does the handshake and opens the thread: thread/start for a new conversation (Codex picks the id),
 // thread/resume for an existing one.
 func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, startup ...codexThreadOptions) error {
 	n := c.p.ownerOr(c.n)
-	var init struct {
-		CodexHome string `json:"codexHome"`
-	}
-	clientName := codexAssistantClient
-	if err := c.call(ctx, "initialize", map[string]any{
-		"clientInfo":   map[string]any{"name": clientName, "title": "Persona", "version": "1"},
-		"capabilities": map[string]any{"experimentalApi": true, "requestAttestation": false},
-	}, &init); err != nil {
+	timing := telemetry.NodeSendOf(ctx)
+	initialHome, err := nodeassistant.InitializeCodexAssistant(ctx, codexAssistantClient, c.call)
+	if err != nil {
 		return err
 	}
-	home := canonicalCodexHome(init.CodexHome, n.home)
+	timing.Mark("codex_initialized", true)
+	home := canonicalCodexHome(initialHome, n.home)
 	if c.resumeSource.home != "" && home != c.resumeSource.home {
 		return errors.New("Codex did not attest the expected home")
 	}
@@ -64,10 +61,9 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	if err := c.send(map[string]any{"jsonrpc": "2.0", "method": "initialized"}); err != nil {
 		return err
 	}
-	if c.p.agent == "codex" && c.p.model.Model == "" && (c.p.launcher == "" || c.p.launcher == "codex") {
-		if err := validateCodexConfigModel(firstNonEmpty(init.CodexHome, n.codexHome())); err != nil {
-			return err
-		}
+	startModel, err := nodeassistant.ResolveCodexStartModel(ctx, c.p.agent, c.p.launcher, c.p.model.Model, resume, firstNonEmpty(initialHome, n.codexHome()), c.p.cmd, validateCodexConfigModel, n.managedLauncher, managedEnv, c.call)
+	if err != nil {
+		return err
 	}
 	if !c.p.visitor {
 		// The extensions' skills are installed for Claude under .claude/skills (assistantLarkEnv); Codex reads the same format.
@@ -96,7 +92,7 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	if c.p.agent == "codex" {
 		var config map[string]any
 		if c.p.visitor {
-			config = n.codexAssistantConfig(firstNonEmpty(c.visitorID, id, c.key), nodekit.CodexAssistantServers(true), codexThreadOptions{})
+			config = n.codexAssistantConfig(firstNonEmpty(c.visitorID, id, c.key), codexThreadOptions{})
 			config["shell_environment_policy.inherit"] = "none"
 			config["shell_environment_policy.ignore_default_excludes"] = false
 			config["project_doc_max_bytes"] = 0
@@ -109,7 +105,7 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 			}
 		} else {
 			opts.routine = c.p.codexRoutine
-			config = n.codexAssistantConfig(c.key, nodekit.CodexAssistantServers(c.p.personaMCPOnly), opts)
+			config = n.codexAssistantConfig(c.key, opts)
 		}
 		if writeBoundary {
 			if err := c.trustBoundaryHook(ctx, cwd, config); err != nil {
@@ -132,19 +128,21 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 			params["approvalPolicy"], params["sandbox"] = "on-request", "workspace-write"
 		}
 	}
-	if c.p.model.Model != "" {
-		params["model"] = c.p.model.Model
+	if startModel != "" {
+		params["model"] = startModel
 	}
 	if !c.p.visitor {
-		// AGENTS.md supplies the bounded entry. Codex has no native .agents/rules loader, so the exact remainder
-		// travels on both start and resume through its authoritative developer-instruction channel.
-		remainder, err := nodeassistant.AssistantInstructionRemainder(cwd, true)
+		remainder, err := nodeassistant.CodexFallbackRemainder(c.p.model.FixedInstructions, cwd)
 		if err != nil {
 			return err
 		}
 		memoryPrompt := ""
-		if c.p.origin != originInbox && n.assistantOrigin(id) != originInbox && !(oneMemory(cwd) && n.assistantLark(ctx).AutoMemoryOff) {
-			memoryPrompt = codexMemoryPrompt(c.memDir)
+		if c.p.origin != originInbox && n.assistantOrigin(id) != originInbox {
+			var cfg proto.AssistantLark
+			if oneMemory(cwd) {
+				cfg = n.assistantLark(ctx)
+			}
+			memoryPrompt = sessionassistant.CodexMemoryPrompt(c.memDir, cfg)
 		}
 		system := c.p.model.systemLayer()
 		if c.p.agent == "codex" && c.p.origin != originInbox {
@@ -178,18 +176,10 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 		}
 		n.codices.mu.Unlock()
 	}
-	if err := c.openAssistantThread(ctx, method, params, res); err != nil {
-		if resume && nodekit.IsCodexArchivedError(err) {
-			n.logger.Printf("assistant codex %s: thread is archived, unarchiving once and retrying resume", short(id))
-			if unarchiveErr := c.call(ctx, "thread/unarchive", map[string]any{"threadId": rawID}, nil); unarchiveErr != nil {
-				return fmt.Errorf("codex thread %s is archived and could not be unarchived: %w", short(id), unarchiveErr)
-			}
-			if retryErr := c.openAssistantThread(ctx, method, params, res); retryErr != nil {
-				return retryErr
-			}
-		} else {
-			return err
-		}
+	timing.Mark("codex_thread_requested", true)
+	open := func() error { return c.openAssistantThread(ctx, method, params, res) }
+	if err := nodeassistant.OpenCodexThread(ctx, resume, rawID, short(id), open, c.call, n.logf); err != nil {
+		return err
 	}
 	if writeBoundary {
 		if res.Thread().ID == "" {
@@ -210,6 +200,7 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	if c.p.visitor && (!res.VisitorReadOnly() || before[res.Thread().ID]) {
 		return nodekit.ErrVisitorMismatch
 	}
+	timing.Mark("codex_thread_opened", true)
 	threadPath := stripWinExtendedPath(res.Thread().Path)
 	sessionID := res.Thread().ID
 	if c.p.agent == "codex" && !resume && n.codices != nil {
@@ -217,6 +208,7 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 		if sessionID == "" {
 			return errCodexAssistantThreadUnresolved
 		}
+		timing.Mark("codex_registered", true)
 	} else if rawID != id {
 		sessionID = id
 	}
@@ -313,28 +305,6 @@ func (n *Node) codexPermissionMode(id string) string {
 
 func codexPolicy(mode string) (approval, sandbox string) {
 	return codex.ThreadPolicy(mode)
-}
-
-// The legacy turn builder and its source-permission attestor consume the same
-// parameter map. Only this boundary converts the typed native sandbox.
-func codexTurnPayload(policy codex.Turn) (string, map[string]any) {
-	approval, s := policy.ProjectTurn()
-	sandbox := map[string]any{"type": s.Type}
-	if s.NetworkAccess != nil {
-		sandbox["networkAccess"] = *s.NetworkAccess
-	}
-	if s.WritableRoots != nil {
-		sandbox["writableRoots"] = *s.WritableRoots
-		sandbox["excludeSlashTmp"] = *s.ExcludeSlashTmp
-		sandbox["excludeTmpdirEnvVar"] = *s.ExcludeTmpdirEnvVar
-	}
-	return approval, sandbox
-}
-
-func applyCodexTurn(params map[string]any, policy codex.Turn) {
-	if approval, sandbox := codexTurnPayload(policy); approval != "" {
-		params["approvalPolicy"], params["sandboxPolicy"] = approval, sandbox
-	}
 }
 
 // Validate the live Codex model, not the launcher's name or the model of
@@ -450,7 +420,8 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 	if err != nil {
 		return err
 	}
-	inputRaw := nodeassistant.W123BuildCodexInput(live, text, skills, paths)
+	wireText := n.attachOriginalImageNotes(text, images)
+	inputRaw := nodeassistant.W123BuildCodexInput(live, wireText, skills, paths)
 	var input []map[string]any
 	if err := json.Unmarshal(inputRaw, &input); err != nil {
 		return err

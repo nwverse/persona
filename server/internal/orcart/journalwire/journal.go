@@ -11,9 +11,11 @@ import (
 	"errors"
 )
 
-// The kinds of a row (JournalBody.Kind) Persona reads. Orca writes others: turns, prompts (cards), more bookkeeping.
+// The kinds of a row (JournalBody.Kind) Persona reads. Orca writes others: prompts (cards), more bookkeeping. A turn's
+// row stands where the turn began, after the message that began it.
 const (
 	KindMessage   = "message"
+	KindTurn      = "turn"
 	KindToolCall  = "tool-call"
 	KindDiff      = "diff"
 	KindStatus    = "status"
@@ -69,8 +71,9 @@ type (
 	CallID string
 	// AgentID is a subagent of the chat.
 	AgentID string
-	// TaskID is a background task of the chat.
-	TaskID string
+	// JournalTaskID is a background task id in Orca's own journal (the taskId
+	// field), an external provider identity rather than a Persona task id.
+	JournalTaskID string
 )
 
 // CallInput is a tool call's input as the provider gave it: an object nearly always, any JSON value possible.
@@ -145,7 +148,8 @@ type JournalBody struct {
 	// Frame is the provider's own event behind a status, when Orca kept it (Codex's plan).
 	Frame *JournalFrame `json:"providerFrame,omitempty"`
 
-	// A tool call: the provider's name for the tool and its input, how far it is, and once it ended what it gave.
+	// A tool call: the provider's name for the tool and its input, how far it is, and once it ended what it gave. A
+	// turn has only how far it is.
 	CallID     CallID       `json:"callId,omitempty"`
 	Name       string       `json:"name,omitempty"`
 	Input      CallInput    `json:"input,omitempty"`
@@ -198,16 +202,16 @@ type JournalBlock struct {
 
 	// A background task (TaskID, TaskKind) or a subagent (Subagent, LastMessage): what it is called, how far it is, the
 	// call that started it, and what it came to (Summary; Failure when it failed).
-	State       string   `json:"state,omitempty"`
-	Summary     string   `json:"summary,omitempty"`
-	TaskID      TaskID   `json:"taskId,omitempty"`
-	TaskKind    TaskKind `json:"kind,omitempty"`
-	Label       string   `json:"label,omitempty"`
-	StartedBy   CallID   `json:"parentToolUseId,omitempty"`
-	OutputFile  string   `json:"outputFile,omitempty"`
-	Failure     string   `json:"error,omitempty"`
-	Subagent    AgentID  `json:"id,omitempty"`
-	LastMessage string   `json:"lastMessage,omitempty"`
+	State       string        `json:"state,omitempty"`
+	Summary     string        `json:"summary,omitempty"`
+	TaskID      JournalTaskID `json:"taskId,omitempty"`
+	TaskKind    TaskKind      `json:"kind,omitempty"`
+	Label       string        `json:"label,omitempty"`
+	StartedBy   CallID        `json:"parentToolUseId,omitempty"`
+	OutputFile  string        `json:"outputFile,omitempty"`
+	Failure     string        `json:"error,omitempty"`
+	Subagent    AgentID       `json:"id,omitempty"`
+	LastMessage string        `json:"lastMessage,omitempty"`
 }
 
 // TaskKind is what a background task is.
@@ -308,8 +312,13 @@ type JournalRequest struct {
 	Subject   string `json:"subject,omitempty"`
 }
 
-// FramePlan is JournalFrame.Event of Codex's plan: its payload holds the whole to-do list.
-const FramePlan = "notification:turn/plan/updated"
+// The events (JournalFrame.Event) Persona reads: Codex's plan, whose payload holds the whole to-do list, and Orca's own
+// mark (FrameOrca) between a reply that was finished and what the agent went on to do in the same turn.
+const (
+	FramePlan     = "notification:turn/plan/updated"
+	FrameReplyEnd = "reply-boundary"
+	FrameOrca     = "orca"
+)
 
 // JournalFrame is a provider's own event as Orca kept it.
 type JournalFrame struct {

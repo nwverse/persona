@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -313,7 +314,9 @@ func (c *Component) saveMachineHandoffStep(ctx context.Context, st Store, row *d
 	}
 	if ok {
 		row.Body = next
-		c.host.BroadcastFeedItem(ctx, row.Conversation, assistantwire.FeedItem{ID: row.ID, Conversation: row.Conversation, At: row.At, Kind: row.Kind, Body: next})
+		item := feedwindow.FeedItemOfRow(*row)
+		item.Body = next
+		c.host.BroadcastFeedItem(ctx, row.Conversation, item)
 	}
 	return ok
 }

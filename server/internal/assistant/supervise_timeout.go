@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
@@ -22,36 +23,23 @@ func (s *Service) escalateStaleSupervisorRelays(ctx context.Context, now time.Ti
 	if here.Main == "" || here.MachineID == "" {
 		return
 	}
-	b := &s.relays
-	b.mu.Lock()
-	if !s.relayLocked(ctx) {
-		b.mu.Unlock()
-		return
-	}
 	var stale []staleSupervisorRelay
-	for to, queue := range b.st.Queue {
-		if to == here.Main || to == here.BackgroundSupervisor || b.draining[to] || b.replacingLocked(to) {
-			continue
+	b, held := &s.relays, relayQueues{s}.Held
+	s.superviseOutbox().Read(ctx, func(queues map[string][]relayMsg, _ map[string]superviseSignal) {
+		for msg, signals := range queuedSupervision(queues) {
+			if to := msg.to; to != here.Main && to != here.BackgroundSupervisor && !held(to) {
+				if msg.Withdrawn || !msg.TriedAt.IsZero() || !msg.DoubtedAt.IsZero() || msg.Looks != 0 || !msg.LookAfter.IsZero() || msg.Due.After(now) || b.tries.InDoubt(relayMsgID(to, msg.relayMsg)) ||
+					!slices.ContainsFunc(signals, func(g superviseSignal) bool { return g.waitsOnDecision() }) {
+					continue // informational-only messages never become a new decision for main
+				}
+				queuedAt := cmp.Or(msg.QueuedAt, msg.At) // queues written before QueuedAt was persisted still have their original timestamp
+				if queuedAt.IsZero() || now.Sub(queuedAt) < supervisorRelayEscalateAfter {
+					continue
+				}
+				stale = append(stale, staleSupervisorRelay{to: to, msg: msg.relayMsg})
+			}
 		}
-		for _, msg := range queue {
-			if msg.Tool != superviseTool || msg.Withdrawn || !msg.TriedAt.IsZero() || !msg.DoubtedAt.IsZero() || msg.Looks != 0 || !msg.LookAfter.IsZero() || msg.Due.After(now) || !b.doubted[relayMsgID(to, msg)].IsZero() {
-				continue
-			}
-			signals, structured := decodeDigestSignals(msg.Signals)
-			if !structured || len(signals) == 0 || !slices.ContainsFunc(signals, func(g superviseSignal) bool { return g.waitsOnDecision() }) {
-				continue // informational-only messages never become a new decision for main
-			}
-			queuedAt := msg.QueuedAt
-			if queuedAt.IsZero() {
-				queuedAt = msg.At // queues written before QueuedAt was persisted still have their original timestamp
-			}
-			if queuedAt.IsZero() || now.Sub(queuedAt) < supervisorRelayEscalateAfter {
-				continue
-			}
-			stale = append(stale, staleSupervisorRelay{to: to, msg: msg})
-		}
-	}
-	b.mu.Unlock()
+	})
 	if len(stale) == 0 {
 		return
 	}

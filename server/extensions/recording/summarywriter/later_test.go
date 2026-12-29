@@ -144,13 +144,13 @@ func TestAFailureOnTheWayIsNotTheModelsAnswer(t *testing.T) {
 		"reply truncated by the proxy", "prompt is too long", "something else",
 	} {
 		st, model, note := newFakeStore(), newFakeModel(), &fakeNotifier{}
-		for range 6 {
+		for range 5 {
 			model.setError(sw.PurposeMeetingMinutes, errors.New(message))
 		}
 		now := fixedNow
 		svc := newTestService(t, st, model, note, sw.WithClock(func() time.Time { return now }))
 		seedMeeting(t, st, testRecID, nil)
-		for range 30 { // an hour of rounds: tried at 0, 2, 6, 14, 30 and 46 minutes
+		for range 30 { // an hour of rounds: tried at 0, 2, 6, 14 and 30 minutes, next at 62
 			if _, err := svc.WriteMinutes(t.Context(), 2); err != nil {
 				t.Fatalf("%q: %v", message, err)
 			}
@@ -160,8 +160,8 @@ func TestAFailureOnTheWayIsNotTheModelsAnswer(t *testing.T) {
 		if meta["minutes_fails"] != nil || meta["minutes_timeouts"] != nil || meta["minutes_state"] == "failed" || len(note.minutesFailed) != 0 {
 			t.Errorf("%q: fails %v timeouts %v state %v", message, meta["minutes_fails"], meta["minutes_timeouts"], meta["minutes_state"])
 		}
-		if got := len(model.Calls()); got != 6 {
-			t.Errorf("%q: %d calls in an hour, want 6", message, got)
+		if got := len(model.Calls()); got != 5 {
+			t.Errorf("%q: %d calls in an hour, want 5", message, got)
 		}
 		// The first one waits; another meeting has its minutes at once.
 		model.setResponse(sw.PurposeMeetingMinutes, validMinutesAnswer)

@@ -1234,6 +1234,124 @@ struct AgentSharingTests {
         #expect(!assistantRequests.value)
     }
 
+    @Test(arguments: [AgentShareTargetKind.agent, AgentShareTargetKind.assistant])
+    func sharedHTTPSharingClientsRouteAllEndpointsAndPayloadsConsistently(kind: AgentShareTargetKind) async throws {
+        let hub = FakeHub(url: "https://hub.example.com")
+        let scope = LockedFlag(true)
+        let machineID = "mac/1"
+        let sessionID = "sess 1"
+        let convPath = kind == .agent
+            ? "/api/v1/sessions/mac%2F1/sess%201"
+            : "/api/v1/assistant-shares/conversations/mac%2F1/sess%201"
+        let sharesBase = kind == .agent ? "/api/v1/agent-shares" : "/api/v1/assistant-shares"
+        let share = makeShare(shareID: "sh/1", revision: 2)
+        let catalog = makeCatalog(canIncludeFuture: true)
+        let preview = makePreview(requiresInsecureTransport: false)
+
+        hub.on("GET", "\(convPath)/share-catalog") { req in
+            #expect(req.headers[APIClient.managerHeader] == "mgr-1")
+            #expect(req.query["snapshot_id"] == "snap-1")
+            #expect(req.query["cursor"] == "cur-1")
+            #expect(req.query["limit"] == "25")
+            return try JSON.encoder.encode(catalog)
+        }
+        hub.on("POST", "\(convPath)/share-preview") { req in
+            #expect(req.query["limit"] == "25")
+            #expect(req.query["order"] == "desc")
+            let body = try JSON.decoder.decode([String: JSONValue].self, from: #require(req.body))
+            let op = body["operation"]?.string
+            #expect(op == "create" || op == "update")
+            if op == "update" {
+                #expect(body["share_id"] == .string("sh/1"))
+                #expect(body["expected_revision"] == .number(2))
+            }
+            return try JSON.encoder.encode(preview)
+        }
+        hub.on("GET", "\(convPath)/share-preview/pv%2F1") { req in
+            #expect(req.query["cursor"] == "p-cur")
+            #expect(req.query["order"] == "desc")
+            return try JSON.encoder.encode(preview)
+        }
+        hub.on("POST", sharesBase) { req in
+            let body = try JSON.decoder.decode([String: JSONValue].self, from: #require(req.body))
+            #expect(body["client_request_id"] == .string("req-1"))
+            #expect(body["machine"] == .string(machineID))
+            #expect(body["session_id"] == .string(sessionID))
+            return try JSON.encoder.encode(AgentShareCreateResponse(share: share, publicURL: Self.validHTTPSURL))
+        }
+        hub.on("GET", sharesBase) { req in
+            #expect(req.query["machine"] == machineID)
+            #expect(req.query["session_id"] == sessionID)
+            return try JSON.encoder.encode(AgentShareListResponse(shares: [share]))
+        }
+        hub.on("GET", "\(sharesBase)/sh%2F1") { _ in
+            try JSON.encoder.encode(AgentShareDetailResponse(
+                share: share, canWiden: true, reason: nil, requiresInsecureTransportAck: false, transportWarning: nil
+            ))
+        }
+        hub.on("GET", "\(sharesBase)/sh%2F1/messages") { req in
+            #expect(req.query["cursor"] == "m-cur")
+            #expect(req.query["limit"] == "25")
+            return try JSON.encoder.encode(AgentShareMessagePage(revision: 2, contentVersion: 1, messages: [], nextCursor: nil))
+        }
+        hub.on("PATCH", "\(sharesBase)/sh%2F1") { req in
+            let body = try JSON.decoder.decode([String: JSONValue].self, from: #require(req.body))
+            #expect(body["expected_revision"] == .number(2))
+            #expect(body["show_tools"] == .bool(true))
+            return try JSON.encoder.encode(AgentShareUpdateResponse(share: share))
+        }
+        hub.on("POST", "\(sharesBase)/sh%2F1/link") { req in
+            #expect(req.body == Data("{}".utf8))
+            return try JSON.encoder.encode(AgentShareIssueLinkResponse(share: share, publicURL: Self.validHTTPSURL, preservedPrevious: true))
+        }
+        hub.on("DELETE", "\(sharesBase)/sh%2F1") { req in
+            let body = try JSON.decoder.decode([String: JSONValue].self, from: #require(req.body))
+            #expect(body["expected_revision"] == .number(2))
+            return try JSON.encoder.encode(AgentShareRevokeResponse(shareID: "sh/1", revision: 3, status: .revoked))
+        }
+
+        let client: any AgentSharingTransport = switch kind {
+        case .agent:
+            HTTPAgentSharingClient(api: hub.client, manager: "mgr-1", machineID: machineID, sessionID: sessionID, scopeValid: { scope.value })
+        case .assistant:
+            HTTPAssistantSharingClient(api: hub.client, manager: "mgr-1", machineID: machineID, sessionID: sessionID, scopeValid: { scope.value })
+        }
+
+        #expect(client.isScopeValid())
+        scope.value = false
+        #expect(!client.isScopeValid())
+        scope.value = true
+
+        let createPolicy = AgentShareCreatePolicy(
+            snapshotID: "snap-1",
+            snapshotVersion: "v1",
+            selection: .all,
+            includeFuture: false,
+            showTools: true,
+            openAt: .start,
+            expiresInDays: .sevenDays
+        )
+        let updatePolicy = AgentShareUpdatePolicy(expectedRevision: 2, showTools: true)
+
+        #expect(try await client.catalog(snapshotID: "snap-1", cursor: "cur-1") == catalog)
+        #expect(try await client.previewCreate(createPolicy) == preview)
+        #expect(try await client.previewUpdate(updatePolicy, shareID: "sh/1") == preview)
+        #expect(try await client.previewPage(previewID: "pv/1", cursor: "p-cur") == preview)
+        #expect(try await client.create(createPolicy, acknowledgement: nil, clientRequestID: "req-1").share == share)
+        #expect(try await client.list().shares == [share])
+        #expect(try await client.get(shareID: "sh/1").share == share)
+        #expect(try await client.messages(shareID: "sh/1", cursor: "m-cur").revision == 2)
+        #expect(try await client.update(shareID: "sh/1", policy: updatePolicy, acknowledgement: nil).share == share)
+        #expect(try await client.issueLink(shareID: "sh/1").preservedPrevious == true)
+        #expect(try await client.revoke(shareID: "sh/1", expectedRevision: 2).status == .revoked)
+
+        if kind == .assistant {
+            await #expect(throws: AgentShareError(code: "source_unsupported", status: nil)) {
+                _ = try await client.claimConfirm()
+            }
+        }
+    }
+
     @Test func candidateConfirmsOwnershipInOneButtonAndProceedsToCreateShare() async throws {
         let clock = FixedClock("2026-12-06T12:00:00Z")
         let transport = MockSharingTransport()
@@ -1651,12 +1769,17 @@ struct AgentSharingTests {
             contentsOf: Self.repoRoot.appending(path: "apple/Persona/Views/Chat/ChatView.swift"),
             encoding: .utf8
         )
-        #expect(!chatViewSource.contains("chat.share"))
-        #expect(!chatViewSource.contains("chat.compactShare"))
+        let chatModalSource = try String(
+            contentsOf: Self.repoRoot.appending(path: "apple/Persona/Views/Chat/ChatModalPresenter.swift"),
+            encoding: .utf8
+        )
+        let combinedChatSource = chatViewSource + "\n" + chatModalSource
+        #expect(!combinedChatSource.contains("chat.share"))
+        #expect(!combinedChatSource.contains("chat.compactShare"))
         #expect(chatViewSource.contains("agent-share"))
         #expect(chatViewSource.contains("case .share:"))
-        #expect(chatViewSource.contains("if let s = session, !s.assistant"))
-        #expect(chatViewSource.contains("AgentSharingSheet(session: s)"))
+        #expect(chatModalSource.contains("if let s = session, !s.assistant"))
+        #expect(chatModalSource.contains("AgentSharingSheet(session: s)"))
 
         let agentMenuSource = try String(
             contentsOf: Self.repoRoot.appending(path: "apple/Persona/Views/Chats/AgentActionMenu.swift"),
@@ -2307,6 +2430,193 @@ struct AgentSharingTests {
         #expect(settings.savedNotice == .reverted)
     }
 
+    private func site(origin: String, source: AgentSharingSite.Source, canEdit: Bool = true) -> AgentSharingSite {
+        AgentSharingSite(
+            origin: origin, defaultOrigin: "https://hub.example.com", source: source,
+            ready: !origin.isEmpty, http: false, privateNetwork: false, canEdit: canEdit, reason: nil
+        )
+    }
+
+    @Test func sharingSiteSettingsMapsMissingRoutesAndOtherFailures() async {
+        for code in ["route_not_found", "method_not_allowed", "not_implemented", "hub_outdated"] {
+            let transport = MockSharingTransport()
+            transport.siteLoadError = AgentShareError(code: code, status: 404)
+            let settings = SharingSiteSettingsModel()
+            settings.configure(transport: transport)
+            await settings.load()
+            #expect(settings.olderHub == true)
+            #expect(settings.errorCode == nil)
+            #expect(settings.site == nil)
+            #expect(settings.loading == false)
+        }
+
+        let refused = MockSharingTransport()
+        refused.siteLoadError = AgentShareError(code: "site_needs_admin", status: 403)
+        let refusedModel = SharingSiteSettingsModel()
+        refusedModel.configure(transport: refused)
+        await refusedModel.load()
+        #expect(refusedModel.olderHub == false)
+        #expect(refusedModel.errorCode == "site_needs_admin")
+        #expect(refusedModel.site == nil)
+        #expect(refusedModel.loading == false)
+
+        let broken = MockSharingTransport()
+        broken.siteLoadError = URLError(.badServerResponse)
+        let brokenModel = SharingSiteSettingsModel()
+        brokenModel.configure(transport: broken)
+        await brokenModel.load()
+        #expect(brokenModel.olderHub == false)
+        #expect(brokenModel.errorCode == "unavailable")
+        #expect(brokenModel.site == nil)
+        #expect(brokenModel.loading == false)
+    }
+
+    @Test func sharingSiteSettingsLoadSyncsDraftAndClearsNotices() async {
+        let transport = MockSharingTransport()
+        transport.siteResponse = site(origin: "https://custom.example.com", source: .settings)
+        let settings = SharingSiteSettingsModel()
+        settings.configure(transport: transport, connectedHubURL: URL(string: "https://proxy.example.com:8443/app"))
+        await settings.load()
+        #expect(settings.draftOrigin == "https://custom.example.com")
+        #expect(settings.isCustomOrigin == true)
+        #expect(settings.canSaveDraft == false)
+        #expect(settings.canRevertToHubAddress == true)
+
+        settings.draftOrigin = "  https://new.example.com  "
+        #expect(settings.trimmedDraft == "https://new.example.com")
+        #expect(settings.canSaveDraft == true)
+        transport.siteResponse = site(origin: "https://new.example.com", source: .settings)
+        await settings.saveDraft()
+        #expect(transport.siteUpdates == ["https://new.example.com"])
+        #expect(settings.draftOrigin == "https://new.example.com")
+        #expect(settings.savedNotice == .saved)
+
+        settings.draftOrigin = "   "
+        #expect(settings.canSaveDraft == false)
+
+        transport.siteResponse = site(origin: "https://hub.example.com", source: .hubDefault)
+        await settings.useHubAddress()
+        #expect(transport.siteUpdates.last == "")
+        #expect(settings.draftOrigin.isEmpty)
+        #expect(settings.isCustomOrigin == false)
+        #expect(settings.canRevertToHubAddress == false)
+        #expect(settings.savedNotice == .reverted)
+
+        transport.siteLoadError = URLError(.badServerResponse)
+        await settings.load()
+        #expect(settings.errorCode == "unavailable")
+        #expect(settings.savedNotice == nil)
+
+        transport.siteLoadError = nil
+        transport.siteResponse = site(origin: "", source: .unset)
+        await settings.load()
+        #expect(settings.errorCode == nil)
+        #expect(settings.olderHub == false)
+        #expect(settings.draftOrigin.isEmpty)
+        #expect(settings.isCustomOrigin == false)
+        #expect(settings.savedNotice == nil)
+        #expect(settings.canSaveDraft == false)
+        #expect(settings.canRevertToHubAddress == false)
+
+        transport.siteResponse = site(origin: "https://locked.example.com", source: .settings, canEdit: false)
+        await settings.load()
+        #expect(settings.draftOrigin == "https://locked.example.com")
+        settings.draftOrigin = "https://changed.example.com"
+        #expect(settings.canSaveDraft == false)
+        #expect(settings.canRevertToHubAddress == false)
+    }
+
+    @Test func sharingSiteSettingsSaveMapsErrorsAndKeepsState() async throws {
+        let transport = MockSharingTransport()
+        let original = site(origin: "https://custom.example.com", source: .settings)
+        transport.siteResponse = original
+        let settings = SharingSiteSettingsModel()
+        settings.configure(transport: transport)
+        await settings.load()
+        settings.draftOrigin = "https://new.example.com"
+
+        transport.siteUpdateError = AgentShareError(code: "site_private_address", status: 400)
+        await settings.saveDraft()
+        #expect(settings.errorCode == "site_private_address")
+        #expect(settings.site == original)
+        #expect(settings.draftOrigin == "https://new.example.com")
+        #expect(settings.savedNotice == nil)
+        #expect(settings.saving == false)
+        #expect(transport.siteUpdates == ["https://new.example.com"])
+
+        transport.siteUpdateError = URLError(.badServerResponse)
+        await settings.save(origin: "https://other.example.com")
+        #expect(settings.errorCode == "unavailable")
+        #expect(settings.site == original)
+        #expect(settings.draftOrigin == "https://new.example.com")
+        #expect(settings.savedNotice == nil)
+        #expect(settings.saving == false)
+        #expect(transport.siteUpdates == ["https://new.example.com", "https://other.example.com"])
+
+        transport.siteUpdateError = nil
+        let updated = site(origin: "https://new.example.com", source: .settings)
+        transport.siteResponse = updated
+        await settings.saveDraft()
+        #expect(settings.errorCode == nil)
+        #expect(settings.site == updated)
+        #expect(settings.draftOrigin == "https://new.example.com")
+        #expect(settings.savedNotice == .saved)
+        #expect(settings.saving == false)
+    }
+
+    @Test func sharingSiteSettingsLoadIgnoresReentrantCalls() async {
+        let transport = MockSharingTransport()
+        let gate = SharingSiteGate()
+        transport.siteResponse = site(origin: "https://custom.example.com", source: .settings)
+        transport.siteHold = { try await gate.pause() }
+        let settings = SharingSiteSettingsModel()
+        settings.configure(transport: transport)
+        let pending = Task { await settings.load() }
+        await gate.waitUntilEntered()
+        #expect(settings.loading == true)
+        #expect(settings.canSaveDraft == false)
+        #expect(settings.canRevertToHubAddress == false)
+        await settings.load()
+        #expect(transport.siteCallCount == 1)
+        #expect(settings.loading == true)
+        await gate.release()
+        await pending.value
+        #expect(settings.loading == false)
+        #expect(settings.site?.origin == "https://custom.example.com")
+        #expect(settings.draftOrigin == "https://custom.example.com")
+        #expect(transport.siteCallCount == 1)
+    }
+
+    @Test func sharingSiteSettingsSaveIgnoresReentrantCalls() async {
+        let transport = MockSharingTransport()
+        let gate = SharingSiteGate()
+        transport.siteResponse = site(origin: "https://custom.example.com", source: .settings)
+        let settings = SharingSiteSettingsModel()
+        settings.configure(transport: transport, connectedHubURL: URL(string: "https://proxy.example.com:8443"))
+        await settings.load()
+        settings.draftOrigin = "https://new.example.com"
+        transport.siteResponse = site(origin: "https://new.example.com", source: .settings)
+        transport.siteUpdateHold = { try await gate.pause() }
+        let pending = Task { await settings.saveDraft() }
+        await gate.waitUntilEntered()
+        #expect(settings.saving == true)
+        #expect(settings.canSaveDraft == false)
+        #expect(settings.canRevertToHubAddress == false)
+        await settings.saveDraft()
+        await settings.useSuggestedOrigin()
+        await settings.save(origin: "https://other.example.com")
+        await settings.useHubAddress()
+        #expect(transport.siteUpdates == ["https://new.example.com"])
+        #expect(settings.saving == true)
+        await gate.release()
+        await pending.value
+        #expect(settings.saving == false)
+        #expect(settings.site?.origin == "https://new.example.com")
+        #expect(settings.draftOrigin == "https://new.example.com")
+        #expect(settings.savedNotice == .saved)
+        #expect(transport.siteUpdates == ["https://new.example.com"])
+    }
+
     // MARK: - Speaker Labels (#27435)
 
     @Test func speakerLabelNamesTheAssistantOnlyInAnAssistantShare() {
@@ -2531,6 +2841,34 @@ private final class FixedClock: @unchecked Sendable {
     }
 }
 
+
+private struct SharingSiteUnexpectedReentry: Error {}
+
+private actor SharingSiteGate {
+    private var entered = false
+    private var enteredContinuation: CheckedContinuation<Void, Never>?
+    private var releaseContinuation: CheckedContinuation<Void, Never>?
+
+    func pause() async throws {
+        // Only the first mock request may pause; an unexpected second request fails fast instead of hanging the gate.
+        guard !entered else { throw SharingSiteUnexpectedReentry() }
+        entered = true
+        enteredContinuation?.resume()
+        enteredContinuation = nil
+        await withCheckedContinuation { releaseContinuation = $0 }
+    }
+
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { enteredContinuation = $0 }
+    }
+
+    func release() {
+        releaseContinuation?.resume()
+        releaseContinuation = nil
+    }
+}
+
 private final class MockSharingTransport: AgentSharingTransport, @unchecked Sendable {
     var scopeValid = true
     var listResponse = AgentShareListResponse(shares: [])
@@ -2538,7 +2876,11 @@ private final class MockSharingTransport: AgentSharingTransport, @unchecked Send
     var catalogResponse: AgentShareCatalog?
     var catalogError: AgentShareError?
     var siteResponse: AgentSharingSite?
-    var siteUpdateError: AgentShareError?
+    var siteLoadError: Error?
+    var siteUpdateError: Error?
+    var siteCallCount = 0
+    var siteHold: (@Sendable () async throws -> Void)?
+    var siteUpdateHold: (@Sendable () async throws -> Void)?
     var claimConfirmResponse: AgentShareOwnershipClaimResult?
     var claimConfirmError: Error?
     var previewResponse: AgentSharePreview?
@@ -2563,13 +2905,18 @@ private final class MockSharingTransport: AgentSharingTransport, @unchecked Send
 
     func isScopeValid() -> Bool { scopeValid }
     func site() async throws -> AgentSharingSite {
+        siteCallCount += 1
+        if let siteHold { try await siteHold() }
+        if let siteLoadError { throw siteLoadError }
         guard let siteResponse else { throw AgentShareError(code: "not_found", status: 404) }
         return siteResponse
     }
     func setSite(origin: String) async throws -> AgentSharingSite {
         siteUpdates.append(origin)
+        if let siteUpdateHold { try await siteUpdateHold() }
         if let siteUpdateError { throw siteUpdateError }
-        return try await site()
+        guard let siteResponse else { throw AgentShareError(code: "not_found", status: 404) }
+        return siteResponse
     }
     func catalog(snapshotID: String?, cursor: String?) async throws -> AgentShareCatalog {
         if let catalogError { throw catalogError }

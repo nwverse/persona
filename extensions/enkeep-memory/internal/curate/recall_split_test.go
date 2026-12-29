@@ -79,7 +79,7 @@ func TestSplitConsolidationRebuildsRecallForEachHalf(t *testing.T) {
 	})
 	j := &consJudge{c: c, m: m, run: run, lockStore: false}
 	actions := []*entry.Entry{first, second}
-	plan := buildStreamingRecallPlan(st.S, actions, recallTop)
+	plan, _ := buildStreamingRecallPlan(context.Background(), st.S, actions, recallTop)
 	defer plan.Close()
 	if err := j.judgeIDsStreaming(context.Background(), entry.Workflow,
 		[]string{first.ID, second.ID}, nil, nil, plan, false); err != nil {

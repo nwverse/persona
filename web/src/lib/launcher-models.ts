@@ -6,6 +6,7 @@
 // What the first screen reads (the reads of launchers and lists, the row an ID picks, the default entry, model names)
 // is in lib/launcher-model-reads.ts and re-exported here.
 import { t } from "../i18n";
+import { agentId, isMarked } from "./agent-kind";
 import { enc } from "./api";
 import { driverEffortLevels, resolveDriver } from "./driver-descriptor";
 import { cleanModelId, validModelId } from "./model-id";
@@ -263,11 +264,14 @@ export function pickerLauncher(chosen: string, followed: ModelBinding): string {
   return p.startsWith("launcher.") ? p.slice("launcher.".length) : "";
 }
 
-/** What the launcher runs: the list's answer, else what the launcher list or descriptor says (Claude Code when empty). */
+/** What the launcher runs: the list's answer, else what the launcher list or descriptor says (Claude Code when empty). One
+ *  this computer doesn't list is told by its own name where that is an agent's ("agy@work" is Antigravity). */
 export function launcherAgent(name: string, launchers: Launcher[], list?: LauncherModels | null): string {
   if (list?.agent) return list.agent;
   const l = launchers.find((x) => x.name === name);
-  return l?.agent_type || l?.agent || l?.driver?.family || "claude";
+  if (l) return l.agent_type || l.agent || l.driver?.family || "claude";
+  const named = agentId(name.split("@", 1)[0]);
+  return isMarked(named) ? named : "claude";
 }
 
 /** A known terminal-compatible CLI takes text with creation. Pin its alias and host together with its kind;
@@ -283,7 +287,7 @@ export function inlineTextStart(launcher: Launcher | undefined, host: string, te
 /** The permission modes a start on `l` takes when they are not Claude Code's (#8261, the node's `permission_modes`): a
  *  runtime's provider of another agent, Paseo's Grok, OpenCode or Codex. Undefined for Claude Code's launchers, which take
  *  its five, and for every other launcher, which takes none. New Agent offers them as a choice only with two or more:
- *  the launcher's own ("Launcher default", sent as no mode) and Full access. */
+ *  the launcher's own ("Computer's setting", sent as no mode) and Full access. */
 export function listedModes(l: Pick<Launcher, "permission_modes"> | undefined): string[] | undefined {
   return l?.permission_modes?.length ? l.permission_modes : undefined;
 }

@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -604,24 +603,6 @@ func TestChannelsReadFailureNeverOverwrites(t *testing.T) {
 	_, _ = store.Setting(ctx, botStateKey, &bot)
 	if !slices.Contains(bot.Seen, "om_new") || bot.Pairing == nil || *bot.Pairing != pairing || bot.Threads["om_old"] == nil {
 		t.Fatalf("the chat's state: %s", stored()[botStateKey])
-	}
-}
-
-// The bot's cards and lines read in the user's language; without one they are Chinese.
-func TestBotTextInLanguages(t *testing.T) {
-	yes := true
-	if got := resolutionText(i18n.En, proto.Interaction{}, proto.Resolution{Approve: &yes, Mode: "acceptEdits"}); got != "Approved, auto-accepting edits" {
-		t.Fatal(got)
-	}
-	if got := resolutionText("", proto.Interaction{}, proto.Resolution{Approve: &yes}); got != "已批准" {
-		t.Fatal(got)
-	}
-	bash := proto.Item{Kind: proto.KindToolUse, ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"go test ./..."}`)}
-	if got := turnread.BotStep(i18n.Ja, bash); got != "実行 `go test ./...`" {
-		t.Fatal(got)
-	}
-	if err := botAllowed(i18n.Ja, FeishuFeatures{}, botTarget{Kind: targetMain}); err == nil || !strings.Contains(err.Error(), "Larkボット") {
-		t.Fatal(err)
 	}
 }
 

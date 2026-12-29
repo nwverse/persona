@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -61,5 +62,34 @@ func TestRefusedMessageOfSomebodyElseIsDeleteOnly(t *testing.T) {
 		if views, _ := c.Views(context.Background()); len(views["conv1"]) != 1 || !views["conv1"][0].Shown().DeleteOnly {
 			t.Fatalf("%s: kept %+v", name, views)
 		}
+	}
+}
+
+// The node asks until the message is kept, so nothing about the message itself may refuse it: one over the size limit is kept with
+// its words, to be deleted only, since a Retry would send a part of it. One of a deleted conversation has nobody left to see it.
+func TestARefusedMessageIsNeverTurnedAway(t *testing.T) {
+	big := strings.Repeat("a long story ", (undeliveredMaxBytes+1)/13+1)
+	for name, m := range map[string]assistantwire.RewindHeld{
+		"pictures": {ID: "h1", Text: "look at this", ClientMsgID: "msg-1", Images: []proto.Image{{Mime: "image/png", Data: strings.Repeat("A", undeliveredMaxBytes)}}},
+		"words":    {ID: "h1", Text: big, ClientMsgID: "msg-1"},
+	} {
+		c, _ := newBook(t)
+		refused(t, c, m)
+		m.FailedAt = 7
+		refused(t, c, m) // asked again: the same message by its id
+		views, _ := c.Views(context.Background())
+		if len(views["conv1"]) != 1 {
+			t.Fatalf("%s: kept %d", name, len(views["conv1"]))
+		}
+		got := views["conv1"][0].Shown()
+		if got.State != proto.UndeliveredFailed || !got.DeleteOnly || got.Text == "" || !strings.HasPrefix(m.Text, strings.TrimSuffix(got.Text, "…")) || len(got.Text) > refusedMaxText || !strings.Contains(got.Error, "the file is gone") {
+			t.Fatalf("%s: %s, delete only %v, %d bytes: %s", name, got.State, got.DeleteOnly, len(got.Text), got.Error)
+		}
+	}
+	c, h := newBook(t)
+	h.gone = db.ErrConversationDeleted
+	refused(t, c, assistantwire.RewindHeld{ID: "h2", Text: "too late"})
+	if views, _ := c.Views(context.Background()); len(views["conv1"]) != 0 {
+		t.Fatalf("kept %+v", views)
 	}
 }

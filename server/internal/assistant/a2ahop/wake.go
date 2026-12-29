@@ -6,7 +6,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -194,7 +193,7 @@ func (s *Engine) A2ATargetMachineOffline(ctx context.Context, to a2aRef) bool {
 		return s.computerState(machine).state == standingComputerOffline
 	}
 	dev, ok := s.machineByName(ctx, machine)
-	return ok && !dev.Online && !dev.Reachable
+	return ok && !dev.Online && !dev.Reachable && !dev.StatusTimedOut
 }
 
 // a2aEndpointRefusal returns errA2AUnavailable with a truthful reason when to was explicitly
@@ -278,8 +277,7 @@ func (s *Engine) A2ACheckHop(ctx context.Context, from, to a2aRef) (int, bool, e
 	now := time.Now().UTC()
 	settings := s.settings(ctx)
 	fromMain := settings.Main != "" && settings.Main == from.Session
-	maxHops := autonomy.RelayMaxHops(settings.OrchestrationPolicy, relayMaxHops)
-	return s.d.CheckHop(ctx, from, to, now, fromMain, maxHops, func(hp Hop, lastReset string) (string, bool, bool) {
+	return s.d.CheckHop(ctx, from, to, now, fromMain, settings.RelayMaxHops, func(hp Hop, lastReset string) (string, bool, bool) {
 		return s.A2AVerifyExternalOwnerTurn(ctx, from, hp, lastReset)
 	})
 }

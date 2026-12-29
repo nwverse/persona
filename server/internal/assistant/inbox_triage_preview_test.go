@@ -37,9 +37,9 @@ func TestInboxTriagePreviewKeepsNothing(t *testing.T) {
 			t.Errorf("asked without its rules or its kind's words: %+v", c)
 		}
 	}
-	h.Service.inbox.mu.Lock()
-	n := len(h.Service.inbox.items)
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	n := len(h.Service.inbox.look().Items())
+	h.Service.inbox.Release()
 	h.st.imu.Lock()
 	stored := len(h.st.rows)
 	h.st.imu.Unlock()
@@ -57,11 +57,11 @@ func TestInboxTriagePreviewKeepsNothing(t *testing.T) {
 func TestInboxSourceMutes(t *testing.T) {
 	h := newInboxHub(t)
 	ctx := context.Background()
-	m, _, err := h.Service.addMute(ctx, InboxMute{Source: "mail", Tag: connector.TagSender, Value: "shop@example.com", Name: "Shop"})
+	m, _, err := h.Service.inbox.AddMute(ctx, InboxMute{Source: "mail", Tag: connector.TagSender, Value: "shop@example.com", Name: "Shop"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := h.Service.addMute(ctx, InboxMute{Source: "github", Tag: connector.TagRepo, Value: "example/site", Name: "example/site"}); err != nil {
+	if _, _, err := h.Service.inbox.AddMute(ctx, InboxMute{Source: "github", Tag: connector.TagRepo, Value: "example/site", Name: "example/site"}); err != nil {
 		t.Fatal(err)
 	}
 	mail, err := h.Service.InboxSourceMutes(ctx, "mail")

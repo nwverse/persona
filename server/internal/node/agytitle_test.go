@@ -95,7 +95,7 @@ func TestAgyPaneTitle(t *testing.T) {
 	old := time.Now().Add(-time.Hour)
 	agyTestMetadata(t, root, map[string]string{agyTestID: "  Nightly Build\nFailure  ", agyOtherTestID: "Another"}, old)
 	agyTestTitle(t, n, "Nightly Build Failure", proto.TitleSourceUnknown)
-	for _, standIn := range []string{filepath.Base(home), agyStandIn} {
+	for _, standIn := range []string{filepath.Base(home), panebind.StandInTitle} {
 		companion(standIn)
 		agyTestTitle(t, n, "Nightly Build Failure", proto.TitleSourceUnknown)
 	}
@@ -208,20 +208,20 @@ func TestAgyNativeTitlesMultiAccountRoot(t *testing.T) {
 	agyTestFile(t, extraRoot, agyOtherTestID, `{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Extra account raw prompt"}`+"\n")
 	agyTestMetadata(t, extraRoot, map[string]string{agyOtherTestID: "Account Two Title"}, at)
 
-	if got := n.agyNativeTitle(agyTestID); got != "Account One Title" {
+	if got := n.agyNativeTitleIn(agyTestID, nil); got != "Account One Title" {
 		t.Fatalf("default root title = %q, want Account One Title", got)
 	}
-	if got := n.agyNativeTitle(agyOtherTestID); got != "Account Two Title" {
+	if got := n.agyNativeTitleIn(agyOtherTestID, nil); got != "Account Two Title" {
 		t.Fatalf("extra root title = %q, want Account Two Title", got)
 	}
 
 	// Alternating lookups across two roots must hit per-path caches without thrashing (same size + mtime rewrite).
 	agyTestMetadata(t, defaultRoot, map[string]string{agyTestID: "Rewritten One YYY"}, at)
 	agyTestMetadata(t, extraRoot, map[string]string{agyOtherTestID: "Rewritten Two ZZZ"}, at)
-	if got := n.agyNativeTitle(agyTestID); got != "Account One Title" {
+	if got := n.agyNativeTitleIn(agyTestID, nil); got != "Account One Title" {
 		t.Fatalf("default root cache thrashed: %q", got)
 	}
-	if got := n.agyNativeTitle(agyOtherTestID); got != "Account Two Title" {
+	if got := n.agyNativeTitleIn(agyOtherTestID, nil); got != "Account Two Title" {
 		t.Fatalf("extra root cache thrashed: %q", got)
 	}
 

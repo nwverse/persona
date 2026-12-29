@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -14,7 +13,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -87,7 +85,7 @@ func TestTUIOwnerInputsAcrossStopExitAndFallback(t *testing.T) {
 		s := tuisubmittest.NewSession(t, sidA, n.tuiInputPath(sidA))
 		n.state.put(sidA, sessionState{Launcher: "claude", Cwd: t.TempDir()})
 		return n, s, func(ctx context.Context, k *tuisubmittest.Bridge) {
-			b := &tuiBridge{spec: tuiSpec{Session: sidA, ConfigDirs: []string{k.Config}}, out: &tuiOut{w: tuisubmittest.Notices(k)}, stderr: io.Discard,
+			b := &tuiBridge{spec: tuiSpec{Session: sidA, ConfigDirs: []string{k.Config}}, out: tuisubmit.NewStream(tuisubmittest.Notices(k)), stderr: io.Discard,
 				dir: t.TempDir(), tr: tuisubmit.NewTranslator(), inputJournal: k.Journal, inputPane: k.Pane, replayInputs: k.Replay, typeText: k.TypeText}
 			b.submitLoop(ctx, k.Lines)
 		}
@@ -193,7 +191,7 @@ func TestInteractiveStartGoesThroughTheBridgeAndItsFallbackIsVisible(t *testing.
 	if exec.Mode != executionModePrint || !strings.Contains(exec.ModeNote, "tmux is not installed") {
 		t.Fatalf("the fallback is not in the execution report: %+v", exec)
 	}
-	if reason, cooling := tuiCoolingDown(time.Now()); !cooling || !strings.Contains(reason, "tmux") {
+	if reason, cooling := tuiCooldown.Reason(time.Now()); !cooling || !strings.Contains(reason, "tmux") {
 		t.Fatalf("no cooldown after a fallback: %q %v", reason, cooling)
 	}
 	if want, why := tuiWanted(modelExecution{Interactive: true}, false, false, spawnRound{}, ""); want || why == "" {
@@ -228,7 +226,6 @@ func TestBridgeFallsBackToPrintModeVisibly(t *testing.T) {
 }
 
 func testBridgePrintFallback(t *testing.T, unavailableJournal bool) {
-	t.Helper()
 	dir := t.TempDir()
 	printer := filepath.Join(dir, "print")
 	// claude -p stand-in: echoes each line back and exits 7 when stdin ends
@@ -236,34 +233,12 @@ func testBridgePrintFallback(t *testing.T, unavailableJournal bool) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir) // no tmux
-	config := tuiSpec{Session: "s1", Cwd: dir, TUI: []string{"claude"}, Print: []string{printer}}
+	var journal string
 	if unavailableJournal {
-		config.InputJournal = filepath.Join(printer, "inputs.json") // The parent is a file.
+		journal = filepath.Join(printer, "inputs.json") // The parent is a file.
 	}
-	spec, _ := json.Marshal(config)
-	in := string(spec) + "\n" + `{"type":"user","message":{"content":[{"type":"text","text":"hi"}]}}` + "\n"
-	r, w := io.Pipe()
-	out, errb := tuiTestOut{closeAt: "got ", closer: w}, tuiTestOut{} // stdin stays open while the start fails, as the node's does
-	defer time.AfterFunc(10*time.Second, func() { _ = w.Close() }).Stop()
-	go func() { _, _ = io.WriteString(w, in) }()
-	status := AssistantTUI(nil, r, &out, &errb)
-	if status != 7 {
-		t.Fatalf("status %d, stderr %s", status, errb.String())
-	}
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if unavailableJournal {
-		if len(lines) != 3 || !strings.Contains(lines[0], "persona_input_recovery_warning") {
-			t.Fatalf("expected one recovery warning before fallback: %q", lines)
-		}
-		lines = lines[1:]
-	}
-	if len(lines) != 2 || !strings.Contains(lines[0], tuiFallbackSubtype) || !strings.Contains(lines[0], "tmux is not installed") ||
-		lines[1] != `got {"type":"user","message":{"content":[{"type":"text","text":"hi"}]}}` {
-		t.Fatalf("output:\n%s", out.String())
-	}
-	if !strings.Contains(errb.String(), "running claude -p instead") {
-		t.Fatalf("stderr: %s", errb.String())
-	}
+	spec, _ := json.Marshal(tuiSpec{Session: "s1", Cwd: dir, TUI: []string{"claude"}, Print: []string{printer}, InputJournal: journal})
+	tuisubmittest.CheckPrintFallback(t, unavailableJournal, tuiFallbackSubtype, spec, AssistantTUI)
 }
 
 // A message contributes its texts and image files without treating its first character as a mode switch.
@@ -271,7 +246,7 @@ func testBridgePrintFallback(t *testing.T, unavailableJournal bool) {
 func TestTUIInitializeReportsUnchangedBackgroundTasks(t *testing.T) {
 	const screen = "bypass permissions on · 1 shell"
 	var out bytes.Buffer
-	b := &tuiBridge{out: &tuiOut{w: &out}, tr: tuisubmit.NewTranslator()}
+	b := &tuiBridge{out: tuisubmit.NewStream(&out), tr: tuisubmit.NewTranslator()}
 	b.screenState(screen)
 	out.Reset()
 	b.control(context.Background(), []byte(`{"type":"control_request","request_id":"r","request":{"subtype":"initialize"}}`), true)
@@ -283,72 +258,42 @@ func TestTUIInitializeReportsUnchangedBackgroundTasks(t *testing.T) {
 
 // An untypeable message fails its turn and the messages behind it; one found during a turn fails that turn at its end.
 func TestUndeliveredMessagesFailTheirTurn(t *testing.T) {
-	var out, errb bytes.Buffer
-	b := &tuiBridge{out: &tuiOut{w: &out}, stderr: &errb, dir: t.TempDir(), tr: tuisubmit.NewTranslator()}
-	var typedMu sync.Mutex
-	var typed []string
-	typedCount := func() int { typedMu.Lock(); defer typedMu.Unlock(); return len(typed) }
-	b.typeText = func(_ context.Context, text string) error {
-		typedMu.Lock()
-		defer typedMu.Unlock()
-		typed = append(typed, text)
-		return errors.New("the input box did not take a message")
-	}
-	inputs := make(chan []byte, 4)
-	inputs <- []byte(`{"type":"user","message":{"content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"%%%"}}]}}`)
-	inputs <- []byte(`{"type":"user","message":{"content":"after it"}}`)
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { b.submitLoop(ctx, inputs); close(done) }()
-	await := func(what string) string {
-		t.Helper()
-		var s string
-		waitFor(t, what, func() bool {
-			b.mu.Lock()
-			defer b.mu.Unlock()
-			s = out.String()
-			return strings.Contains(s, what)
-		})
-		return s
-	}
-	got := await(`"type":"result"`)
-	lines := strings.Split(strings.TrimSpace(got), "\n")
-	if len(lines) != 2 || !strings.Contains(lines[0], `"subtype":"init"`) || !strings.Contains(lines[1], `"is_error":true`) ||
-		!strings.Contains(lines[1], "last 2 messages") || !strings.Contains(lines[1], "image") {
-		t.Fatalf("output:\n%s", got)
-	}
-	if typedCount() != 0 {
-		t.Fatalf("a message behind the undelivered one was typed: %q", typed)
-	}
-
-	// during a turn: no result until the turn ends, then the turn's result is the failure
-	b.mu.Lock()
-	out.Reset()
-	for _, ev := range b.tr.Row([]byte(`{"type":"user","message":{"content":"first"}}`)) {
-		b.out.emit(ev)
-	}
-	b.mu.Unlock()
-	inputs <- []byte(`{"type":"user","message":{"content":"meanwhile"}}`)
-	waitFor(t, "the running turn to hold the undelivered message", func() bool {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		return b.tr.HasUndelivered()
+	tuisubmittest.CheckUndelivered(t, func(out io.Writer, dir string, typeText func(context.Context, string) error) tuisubmittest.UndeliveredBridge {
+		b := &tuiBridge{out: tuisubmit.NewStream(out), stderr: io.Discard, dir: dir, tr: tuisubmit.NewTranslator(), typeText: typeText}
+		return tuisubmittest.UndeliveredBridge{Mu: &b.mu, Out: b.out, Tr: b.tr, Loop: b.submitLoop}
 	})
-	b.mu.Lock()
-	if strings.Contains(out.String(), `"type":"result"`) {
-		b.mu.Unlock()
-		t.Fatalf("the running turn ended at an undelivered message:\n%s", out.String())
+}
+
+// The bridge gives back a message it has not started typing, by its delivery ID.
+func TestInteractiveQueueWithdrawsOneMessageByID(t *testing.T) {
+	tuisubmittest.CheckWithdraw(t, func(t *testing.T, b *tuisubmittest.WithdrawBridge) tuisubmittest.WithdrawNode {
+		n, p, _ := queueTestProc(t)
+		p.tui, p.inputJournal, p.stdin = true, b.Journal, b
+		b.Control = func(line []byte) bool {
+			return (&tuiBridge{out: b.Out, waiting: b.Waiting}).control(t.Context(), line, true)
+		}
+		return tuisubmittest.WithdrawNode{
+			Read: func(printed io.Reader) { n.readAssistant(p, printed) },
+			Row:  func() proto.Session { return n.assistantSessions()[0] },
+			Write: func(id, text string, midTurn bool, images ...proto.Image) error {
+				n.echoes.recs = map[string][]*echoRecord{p.id: append(n.echoes.recs[p.id], &echoRecord{ClientMsgID: id})}
+				return p.writeInput(assistantInput{text: text, recoverID: id, midTurn: midTurn, images: images, content: []map[string]any{{"type": "text", "text": text}}})
+			},
+			Call: func(method string, params map[string]any) (proto.QueueEdit, string, error) {
+				params["session_id"] = p.id
+				raw, _ := json.Marshal(params)
+				out, err := n.handleMethod(t.Context(), method, raw)
+				edit, _ := out.(proto.QueueEdit)
+				return edit, refusalCode(err), err
+			},
+		}
+	})
+	n, p, _ := queueTestProc(t, "B", "C") // print mode
+	c := n.assistantSessions()[0].Capabilities
+	_, err := request(t, n, proto.MethodSessionQueueWithdraw, map[string]any{"session_id": queueTestID, "client_msg_id": "a"})
+	if refusalCode(err) != "queue_changed" || c.QueueWithdraw != nil || !slices.Equal(queuedNow(p), []string{"B", "C"}) {
+		t.Fatalf("print mode = %v, %+v, left %q", err, c, queuedNow(p))
 	}
-	for _, ev := range b.tr.Row([]byte(`{"type":"system","subtype":"turn_duration"}`)) {
-		b.out.emit(ev)
-	}
-	b.mu.Unlock()
-	got = await(`"type":"result"`)
-	if !strings.Contains(got, `"is_error":true`) || !strings.Contains(got, "did not get your message (the input box did not take a message)") {
-		t.Fatalf("output:\n%s", got)
-	}
-	cancel()
-	<-done
 }
 
 // Control requests during startup are answered by the bridge; only queued messages reach the print-mode fallback.
@@ -367,7 +312,7 @@ func TestFallbackForwardsOnlyMessages(t *testing.T) {
 	control := `{"type":"control_request","request_id":"r1","request":{"subtype":"set_permission_mode","mode":"acceptEdits"}}`
 	message := `{"type":"user","message":{"content":[{"type":"text","text":"hi"}]}}`
 	r, w := io.Pipe()
-	out, errb := tuiTestOut{closeAt: "got ", closer: w}, tuiTestOut{}
+	out, errb := tuisubmittest.Output{CloseAt: "got ", Closer: w}, tuisubmittest.Output{}
 	defer time.AfterFunc(10*time.Second, func() { _ = w.Close() }).Stop()
 	go func() { _, _ = io.WriteString(w, string(spec)+"\n"+control+"\n"+message+"\n") }()
 	if status := AssistantTUI(nil, r, &out, &errb); status != 7 {
@@ -450,7 +395,7 @@ func TestFallbackThatCannotRunSaysNothing(t *testing.T) {
 	r, w := io.Pipe()
 	defer w.Close() // stdin stays open while the start fails, as the node's does
 	go func() { _, _ = io.WriteString(w, string(spec)+"\n") }()
-	var out, errb tuiTestOut
+	var out, errb tuisubmittest.Output
 	if status := AssistantTUI(nil, r, &out, &errb); status != 1 || out.Len() != 0 {
 		t.Fatalf("status %d, output %q", status, out.String())
 	}
@@ -458,34 +403,6 @@ func TestFallbackThatCannotRunSaysNothing(t *testing.T) {
 		t.Fatalf("stderr: %s", errb.String())
 	}
 }
-
-// tuiTestOut synchronizes writes from the bridge and exec's output copy.
-type tuiTestOut struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-	// Close the print-mode stdin only after its answer, not while startup may still fail.
-	closeAt string
-	closer  io.Closer
-}
-
-func (o *tuiTestOut) Write(p []byte) (int, error) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	n, err := o.buf.Write(p)
-	if o.closer != nil && strings.Contains(o.buf.String(), o.closeAt) {
-		_ = o.closer.Close()
-		o.closer = nil
-	}
-	return n, err
-}
-
-func (o *tuiTestOut) String() string {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return o.buf.String()
-}
-
-func (o *tuiTestOut) Len() int { return len(o.String()) }
 
 // A start command over tmux's 16 KB limit must still run in tmux instead of falling back.
 func TestALongInteractiveCommandStartsInTmux(t *testing.T) {
@@ -658,7 +575,7 @@ func TestFallbackGetsThePrintModePWD(t *testing.T) {
 	os.Unsetenv("PWD")
 	spec, _ := json.Marshal(tuiSpec{Session: "s1", Cwd: link, TUI: []string{"claude"}, Print: []string{printer}})
 	r, w := io.Pipe()
-	out, errb := tuiTestOut{closeAt: "pwd ", closer: w}, tuiTestOut{}
+	out, errb := tuisubmittest.Output{CloseAt: "pwd ", Closer: w}, tuisubmittest.Output{}
 	defer time.AfterFunc(10*time.Second, func() { _ = w.Close() }).Stop()
 	go func() { _, _ = io.WriteString(w, string(spec)+"\n"+`{"type":"user","message":{"content":"hi"}}`+"\n") }()
 	if status := AssistantTUI(nil, r, &out, &errb); status != 7 {
@@ -667,4 +584,55 @@ func TestFallbackGetsThePrintModePWD(t *testing.T) {
 	if !strings.Contains(out.String(), "pwd "+physical+"\n") {
 		t.Fatalf("the fallback's PWD, want %q:\n%s", physical, out.String())
 	}
+}
+
+func TestTUIStopBeforeNodeWrite(t *testing.T) { checkStopBeforeWrite(t, false) }
+
+func TestTUICooldownStop(t *testing.T) { checkStopBeforeWrite(t, true) }
+
+func checkStopBeforeWrite(t *testing.T, cooldown bool) {
+	if runtime.GOOS == "windows" {
+		t.Skip("interactive Claude Code uses a Unix terminal")
+	}
+	dest := filepath.Join(t.TempDir(), "received")
+	fakeClaudeHome(t, fakeClaudeSignedIn+"read line\necho \"$line\" > "+dest+"\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nwhile read line; do :; done\n") // reads on: a later message still finds it
+	resetTUICooldown(t)
+	n := codexTestNode(t)
+	withFakeHub(t, n)
+	fakeTUIBridge(t, n)
+	id, err := n.assistantSend(t.Context(), "", t.TempDir(), "claude", "hello", nil, "", "", modelExecution{Interactive: true, OriginKnown: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.stopAssistant(id)
+	tuisubmittest.CheckStopBeforeWrite(t, id, n.tuiInputPath(id), dest, cooldown, func() int64 { // the stand-in tracks no input: from here on its bridge would
+		p, path := n.localSessionProc(id), n.tuiInputPath(id)
+		func() { p.mu.Lock(); defer p.mu.Unlock(); p.inputJournal = path }()
+		at, _ := n.state.stopped(id, proto.StopUser)
+		return at
+	}, func(method string, raw []byte) error {
+		_, err := n.handleMethod(t.Context(), method, raw)
+		if method == "session.interrupt" {
+			resetTUICooldown(t)
+			if cooldown {
+				tuiCooldown.Hold("no tmux", time.Now().Add(tuiRetryAfter))
+			}
+			n.state.update(id, func(st *sessionState) bool { st.RuntimeAssistant = true; return true })
+		}
+		return err
+	}, func() string {
+		row := proto.Session{SessionID: id, Status: proto.StatusIdle}
+		n.decorateAssistantExitError(&row)
+		if st, _ := n.state.get(id); !st.StopCause.UserStopped() {
+			return "it no longer counts as stopped"
+		}
+		return row.TurnError
+	}, func(w io.WriteCloser) error {
+		p := n.localSessionProc(id)
+		if p == nil {
+			return os.ErrProcessDone
+		}
+		in := func() assistantInput { p.mu.Lock(); defer p.mu.Unlock(); return p.written[len(p.written)-1] }()
+		return (&assistantProc{inputJournal: n.tuiInputPath(id), stdin: w}).writeInput(in)
+	})
 }

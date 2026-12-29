@@ -95,16 +95,11 @@ var errFileChangedLeaf = &rpc.Error{Code: proto.CodeFileChanged, Message: "file 
 
 var _ = errors.Is
 
-// CopyEntry is one completed copy's source display path and destination display
-// path. The concrete record is unexported and exposed by alias so the package
-// adds no app-exported-record.
+// copyEntry is one completed copy's source display path and destination display path.
 type copyEntry struct {
 	From string `json:"from"`
 	To   string `json:"to"`
 }
-
-// CopyEntry is the construction alias for copyEntry.
-type CopyEntry = copyEntry
 
 // copyResult is the typed copy outcome.
 type copyResult struct {

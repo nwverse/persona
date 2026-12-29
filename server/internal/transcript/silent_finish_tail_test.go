@@ -234,3 +234,91 @@ func TestAssessTurnResumeTreatsSilentFinishPlusTrailingNoiseAsAnswered(t *testin
 		t.Fatalf("AssessTurnResume reason = %q, want %q", reason, TurnResumeAlreadyAnswered)
 	}
 }
+
+func TestFoldBackgroundKeepsGenerationErrorAfterLaterOrdinaryTool(t *testing.T) {
+	base := time.Date(2026, 12, 21, 11, 20, 0, 0, time.UTC)
+	opening := proto.Item{
+		ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, TS: base,
+		Source: &proto.MessageSource{Kind: proto.SourceSupervision},
+		Text:   "<persona-supervision level=\"triage\" />\ncheck task",
+	}
+	finishCall := proto.Item{
+		ID: "call1", Seq: 2, Role: "assistant", Kind: proto.KindToolUse, TS: base.Add(time.Second),
+		ToolName:  "mcp__persona__supervision_finish",
+		ToolUseID: "sf-1",
+		ToolInput: json.RawMessage(`{"visibility":"silent","summary":"Task is healthy."}`),
+	}
+	finishRes := proto.Item{
+		ID: "res1", Seq: 3, Role: "user", Kind: proto.KindToolResult, TS: base.Add(2 * time.Second),
+		ToolUseID: "sf-1",
+		Text:      `{"level":"triage","summary":"Task is healthy.","visibility":"silent"}`,
+	}
+	laterCall := proto.Item{
+		ID: "call2", Seq: 4, Role: "assistant", Kind: proto.KindToolUse, TS: base.Add(3 * time.Second),
+		ToolName:  "mcp__persona__agent_send",
+		ToolUseID: "work-1",
+		ToolInput: json.RawMessage(`{"text":"continue"}`),
+	}
+	laterRes := proto.Item{
+		ID: "res2", Seq: 5, Role: "user", Kind: proto.KindToolResult, TS: base.Add(4 * time.Second),
+		ToolUseID: "work-1",
+		Text:      `{"ok":true}`,
+	}
+	genErr := proto.Item{
+		ID: "err1", Seq: 6, Role: "assistant", Kind: proto.KindText, TS: base.Add(5 * time.Second),
+		IsError: true,
+		Text:    "API Error: response encountered a generation error",
+	}
+
+	cases := []struct {
+		name  string
+		items []proto.Item
+	}{
+		{
+			name:  "sequential ordinary tool succeeds after silent receipt",
+			items: []proto.Item{opening, finishCall, finishRes, laterCall, laterRes, genErr},
+		},
+		{
+			name: "parallel ordinary tool result completes after silent receipt",
+			items: []proto.Item{
+				opening,
+				finishCall,
+				{
+					ID: "call2", Seq: 3, Role: "assistant", Kind: proto.KindToolUse, TS: base.Add(2 * time.Second),
+					ToolName:  "mcp__persona__agent_send",
+					ToolUseID: "work-1",
+					ToolInput: json.RawMessage(`{"text":"continue"}`),
+				},
+				{
+					ID: "res1", Seq: 4, Role: "user", Kind: proto.KindToolResult, TS: base.Add(3 * time.Second),
+					ToolUseID: "sf-1",
+					Text:      `{"level":"triage","summary":"Task is healthy.","visibility":"silent"}`,
+				},
+				laterRes,
+				genErr,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if CompletedSilentSupervisionRound(tc.items) {
+				t.Fatalf("CompletedSilentSupervisionRound = true for %s, want false", tc.name)
+			}
+			folded := FoldBackground(tc.items, BackgroundFoldOptions{})
+			if len(folded) == 1 && folded[0].Kind == proto.KindFold {
+				t.Fatalf("expected generation error after later ordinary tool to stay visible, got folded %+v", folded)
+			}
+			foundErr := false
+			for _, it := range folded {
+				if it.ID == genErr.ID {
+					foundErr = true
+					break
+				}
+			}
+			if !foundErr {
+				t.Fatalf("expected generation error item %q to remain in folded output, got %+v", genErr.ID, folded)
+			}
+		})
+	}
+}

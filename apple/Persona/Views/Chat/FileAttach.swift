@@ -268,6 +268,8 @@ final class FileAttachments {
         var url: URL
         var scoped: Bool
         var owned: Bool
+        // Under the staged directory, kept alongside the copy for upload retries.
+        var fitted: URL?
         let machine: MachineRef
         var dest: String?
         let model: AppModel
@@ -380,8 +382,13 @@ final class FileAttachments {
         }
     }
 
+    nonisolated static func isMovie(_ url: URL) -> Bool {
+        guard let type = UTType(filenameExtension: url.pathExtension) else { return false }
+        return type.conforms(to: .movie) || type.conforms(to: .video)
+    }
+
     private func run(_ id: UUID) async {
-        guard var job = jobs[id], let name = items.first(where: { $0.id == id })?.name else { return }
+        guard let job = jobs[id], var name = items.first(where: { $0.id == id })?.name else { return }
         do {
             let copy: URL
             if let made = copies[id] {
@@ -391,7 +398,8 @@ final class FileAttachments {
                     if jobs[id]?.scoped == true { job.url.stopAccessingSecurityScopedResource(); jobs[id]?.scoped = false }
                 }
                 let picked = await Self.size(of: job.url)
-                if picked > FileUploads.limit {
+                try Task.checkCancellation()
+                if picked > FileUploads.limit, !Self.isMovie(job.url) {
                     let size = picked.storageText
                     job.model.toast = Toast(String(localized: "“\(name)” is \(size), over the 200 MB limit, and can't be sent"), style: .error)
                     items.removeAll { $0.id == id }
@@ -411,7 +419,19 @@ final class FileAttachments {
                 copies[id] = copy
             }
             try Task.checkCancellation()
-            let size = await Self.size(of: copy)
+            // A provider may not know the size until the copy is local.
+            var upload = job.fitted ?? copy
+            var size = await Self.size(of: upload)
+            if size > FileUploads.limit, Self.isMovie(copy) {
+                update(id) { $0.step = .waiting }
+                upload = try await VideoPrep.fit(copy, limit: FileUploads.limit) { _ in }
+                try Task.checkCancellation()
+                jobs[id]?.fitted = upload
+                name = upload.lastPathComponent
+                size = await Self.size(of: upload)
+                update(id) { $0.name = name; $0.step = .uploading }
+            }
+            try Task.checkCancellation()
             if size > 0 { update(id) { $0.size = size } }
             guard let api = job.model.api(job.machine.group) else {
                 throw APIError(status: 0, message: String(localized: "Not connected to the hub [App Model 93d955]"))
@@ -421,11 +441,11 @@ final class FileAttachments {
             }
             let out: APIClient.UploadedFile
             do {
-                out = try await api.upload(file: copy, name: name, machine: job.machine.id, dest: job.dest, progress: progress)
+                out = try await api.upload(file: upload, name: name, machine: job.machine.id, dest: job.dest, progress: progress)
             } catch let refused where job.dest == "attachment" && Self.refusedDest(refused) {
-                job.dest = nil
-                jobs[id] = job
-                out = try await api.upload(file: copy, name: name, machine: job.machine.id, dest: nil, progress: progress)
+                try Task.checkCancellation()
+                jobs[id]?.dest = nil
+                out = try await api.upload(file: upload, name: name, machine: job.machine.id, dest: nil, progress: progress)
             }
             try Task.checkCancellation()
             guard jobs[id] != nil else { return }
@@ -437,7 +457,9 @@ final class FileAttachments {
             if !busy { Haptics.tap() }
         } catch {
             guard jobs[id] != nil, !Task.isCancelled else { return } // removed
-            let message = FileUploads.message(error, name: name)
+            let message = error as? VideoPrep.Failure == .tooLong
+                ? VideoAttachments.message(error, name: name, duration: nil)
+                : FileUploads.message(error, name: name)
             update(id) { $0.step = .failed; $0.sent = 0; $0.problem = message }
             if let message { job.model.toast = Toast(message, style: .error) }
         }

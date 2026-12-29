@@ -3,42 +3,29 @@
 package node
 
 import (
-	"bufio"
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 )
 
-func TestSubscriptionsCoverEachPane(t *testing.T) {
-	subs := subscriptions([]string{"w1:p1", "w2:p3"})
-	var status []string
-	for _, s := range subs {
-		if s["type"] == "pane.agent_status_changed" {
-			status = append(status, s["pane_id"])
-		} else if s["pane_id"] != "" {
-			t.Fatalf("lifecycle subscription with a pane: %v", s)
-		}
-	}
-	if len(status) != 2 || status[0] != "w1:p1" || status[1] != "w2:p3" {
-		t.Fatalf("status subscriptions %v", status)
-	}
-}
+// Pure Subscriptions / Watch urgency and NextChange white-box tests moved to
+// agentexec/termhost/herdr/classic/hostherdr_watch_test.go and
+// agentexec/termhost/herdr/signals_test.go. This file keeps Node-bound
+// resubscribe, hostDue, backoff and refresh tests.
 
 func TestPanesChangedResubscribes(t *testing.T) {
-	n := &Node{agents: map[string]host.Agent{"s1": {PaneID: "w1:p1"}}, events: newHerdrEvents()}
+	n := &Node{panes: panes.SeededForTest(nil, map[string]host.Agent{"s1": {PaneID: "w1:p1"}}, nil), events: newHerdrEvents()}
 	cancelled := 0
 	n.events.SetSubscription("w1:p1", func() { cancelled++ })
 	n.panesChanged()
 	if cancelled != 0 {
 		t.Fatal("same panes must keep the subscription")
 	}
-	n.agents["s2"] = host.Agent{PaneID: "w2:p1"}
+	seedLiveAgent(n, "s2", host.Agent{PaneID: "w2:p1"})
 	n.panesChanged()
 	if cancelled != 1 || !n.events.Resubbed() || n.events.Panes() != "w1:p1 w2:p1" {
 		t.Fatalf("cancelled %d resubbed %v panes %q", cancelled, n.events.Resubbed(), n.events.Panes())
@@ -48,7 +35,7 @@ func TestPanesChangedResubscribes(t *testing.T) {
 func TestHostDue(t *testing.T) {
 	herdrSig, coreSig := newWatcherSignals(), newWatcherSignals()
 	n := &Node{
-		agents:  map[string]host.Agent{"s1": {Agent: "claude", PaneID: "w1:p1"}},
+		panes:   panes.SeededForTest(nil, map[string]host.Agent{"s1": {Agent: "claude", PaneID: "w1:p1"}}, nil),
 		hostSig: map[string]*watcherSignals{host.Herdr: herdrSig, host.HerdrCore: coreSig},
 	}
 	now := time.Now()
@@ -68,7 +55,7 @@ func TestHostDue(t *testing.T) {
 		t.Fatal("only the kicked host is due")
 	}
 	// a compatible CLI state lives in the title spinner, which sends no event: its own host stays due, the other one not.
-	n.agents["t1"] = host.Agent{Agent: traexAgent, PaneID: "herdr-core:t9"}
+	seedLiveAgent(n, "t1", host.Agent{Agent: traexAgent, PaneID: "herdr-core:t9"})
 	if n.hostDue(host.Herdr, now, false) {
 		t.Fatal("TRAE CLI in herdr-core must not make herdr poll")
 	}
@@ -85,60 +72,6 @@ func TestHostsWithoutWatchers(t *testing.T) {
 	}
 	if !n.hostDue(host.Tmux, time.Time{}, false) || !n.hostDue(host.Tmux, now, true) {
 		t.Fatal("passive host lost its initial or requested refresh")
-	}
-}
-
-// A lone event snapshots its host at once: the select that wakes the loop takes the host's only marker (#751: since
-// #611 it was then not counted, and an agent turning blocked waited for the slow snapshot, up to 10 s).
-func TestALoneEventSnapshotsItsHost(t *testing.T) {
-	sig := newWatcherSignals()
-	sigs := map[string]*watcherSignals{host.Herdr: sig, host.HerdrCore: newWatcherSignals()}
-	sig.Poke(false)
-	start := time.Now()
-	kicked, ok := nextChange(context.Background(), nil, sigs, time.Time{})
-	if !ok || !kicked[host.Herdr] || kicked[host.HerdrCore] || time.Since(start) > 500*time.Millisecond {
-		t.Fatalf("kicked %v after %v", kicked, time.Since(start))
-	}
-}
-
-// TestHerdrStatusEventsAreUrgent is urgent into or out of blocked, in the names herdr 0.9 sends (dotted, like the
-// subscriptions: #751 found the node only knew the underscored ones) and older herdrs send.
-func TestHerdrStatusEventsAreUrgent(t *testing.T) {
-	dir, err := os.MkdirTemp("", "herdr")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
-	sock := filepath.Join(dir, "s.sock")
-	ln, err := herdr.Listen(sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	status := func(event, pane, s string) string {
-		return `{"event":"` + event + `","data":{"agent":"claude","agent_status":"` + s + `","pane_id":"` + pane + `","workspace_id":"w1"}}` + "\n"
-	}
-	go func() {
-		conn, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		defer conn.Close()
-		_, _ = bufio.NewReader(conn).ReadBytes('\n')
-		_, _ = conn.Write([]byte(`{"id":"persona:events","result":{"type":"subscription_started"}}` + "\n" +
-			status("pane.agent_status_changed", "w1:p1", "working") +
-			status("pane.agent_status_changed", "w1:p1", "blocked") +
-			status("pane.agent_status_changed", "w1:p1", "working") +
-			status("pane.agent_status_changed", "w1:p1", "idle") +
-			status("pane_agent_status_changed", "w1:p2", "blocked") +
-			`{"event":"pane.updated","data":{"pane_id":"w1:p1"}}` + "\n"))
-	}()
-	h := newTestHerdrHost(&herdr.Client{Socket: sock}, nil)
-	var got []bool
-	_ = h.Watch(context.Background(), []host.PaneRef{{ID: "w1:p1"}, {ID: "w1:p2"}}, func(urgent bool) { got = append(got, urgent) })
-	want := []bool{false, true, true, true, false, true, false} // started, first status, into, out of, idle, older name, lifecycle
-	if fmt.Sprint(got) != fmt.Sprint(want) {
-		t.Fatalf("urgent %v, want %v", got, want)
 	}
 }
 

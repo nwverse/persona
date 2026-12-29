@@ -1441,6 +1441,28 @@ func PersonSiblingsStrict(e *kb.Engine, p *kb.Person) ([]*kb.Person, bool) {
 	return out, true
 }
 
+// PersonSiblingsSensitive reports whether p, any of p's Lark-family sibling
+// Person records, or any chat linked to them carries sensitive classification.
+// Fails closed when sibling records or linked chats cannot be read cleanly.
+func PersonSiblingsSensitive(e *kb.Engine, p *kb.Person) bool {
+	siblings, okSib := PersonSiblingsStrict(e, p)
+	if !okSib {
+		return true
+	}
+	for _, sp := range siblings {
+		if EntitySensitive(e, sp.Tagging, sp.Projects) {
+			return true
+		}
+		for _, cid := range sp.Chats {
+			c, exists, chatErr := e.Store.ChatStrict(cid)
+			if chatErr != nil || (exists && c != nil && EntitySensitive(e, c.Tagging, c.Projects)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // EntitySensitive reports whether a KB chat or person (or any of its linked projects
 // or linked sensitive/health items) carries sensitive/private/health classification.
 // Fails closed whenever a referenced project or item cannot be read cleanly.

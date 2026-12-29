@@ -1,5 +1,6 @@
 import { ContentItemV2 } from '@kit.ArkUI';
 import { PhoneOutlineIcon } from '../design/PhoneOutlineIcon';
+import { PhoneStyle } from '../design/PhoneStyle';
 import { Symbols } from '../design/Symbols';
 import { AgentDecisionQueue, AgentDecisionCard } from '../models/AgentDecisionQueue';
 import { InteractionDecisionForm } from './InteractionDecisionForm';
@@ -737,7 +738,9 @@ export struct AssistantActivityCards {
         .fontColor(Colors.secondary).width('100%')
       this.receiptActions(item, projection, todoId, todo)
     }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
-      .backgroundColor(Colors.grouped)
+      .backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius).clip(true)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+      .shadow(PhoneStyle.cardElevation(this.environment.dark))
   }
 
   @Computed get answerRows(): Record<string, Object>[] {
@@ -780,7 +783,9 @@ export struct AssistantActivityCards {
         }.width('100%').alignItems(HorizontalAlign.Start)
       }, (_entry: Record<string, Object>, index: number): string => String(index))
     }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
-      .backgroundColor($r('sys.color.comp_background_tertiary'))
+      .backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius).clip(true)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+      .shadow(PhoneStyle.cardElevation(this.environment.dark))
   }
 
   private formatFeedMarkdown(text: string, outward: boolean): string {
@@ -794,18 +799,81 @@ export struct AssistantActivityCards {
     return Wire.rows(this.body, 'checks');
   }
 
+  private reviewVerdictGlyph(verdict: string): Resource {
+    switch (verdict.trim().toLowerCase()) {
+      case 'accepted':
+      case 'pass':
+        return $r('sys.symbol.checkmark_circle_fill');
+      case 'rejected':
+      case 'fail':
+        return $r('sys.symbol.xmark_circle_fill');
+      case 'needs_user':
+        return $r('sys.symbol.exclamationmark_circle_fill');
+      case 'rework':
+        return $r('sys.symbol.arrow_clockwise');
+      default:
+        return $r('sys.symbol.clock');
+    }
+  }
+
+  private reviewVerdictInk(verdict: string): ResourceColor {
+    switch (verdict.trim().toLowerCase()) {
+      case 'accepted':
+      case 'pass':
+        return Colors.positive;
+      case 'rejected':
+      case 'fail':
+        return Colors.danger;
+      case 'needs_user':
+        return Colors.needs;
+      case 'rework':
+        return Colors.working;
+      default:
+        return Colors.secondary;
+    }
+  }
+
+  private reviewVerdictWash(verdict: string): ResourceColor {
+    switch (verdict.trim().toLowerCase()) {
+      case 'accepted':
+      case 'pass':
+        return Colors.positiveWash;
+      case 'rejected':
+      case 'fail':
+        return Colors.dangerWash;
+      case 'needs_user':
+        return Colors.needsWash;
+      case 'rework':
+        return Colors.workingWash;
+      default:
+        return Colors.control;
+    }
+  }
+
   @Builder review() {
     Column({ space: Tokens.gap }) {
+      Row({ space: Tokens.spaceXs }) {
+        SymbolGlyph(this.reviewVerdictGlyph(Wire.text(this.body, 'verdict', 'unknown')))
+          .fontSize('12vp')
+          .fontColor([this.reviewVerdictInk(Wire.text(this.body, 'verdict', 'unknown'))])
+          .accessibilityLevel('no')
+        Text(reviewVerdictText(Wire.text(this.body, 'verdict', 'unknown')))
+          .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.reviewVerdictInk(Wire.text(this.body, 'verdict', 'unknown')))
+          .maxLines(1)
+      }
+      .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: 3, bottom: 3 })
+      .backgroundColor(this.reviewVerdictWash(Wire.text(this.body, 'verdict', 'unknown')))
+      .borderRadius(Tokens.radiusCapsule)
       Text(Wire.text(this.body, 'title', tr('assistant_feed_review')))
         .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
         .minFontScale(Tokens.typeMinScale('cardTitle'))
         .maxFontScale(Tokens.typeMaxScale('cardTitle'))
         .fontWeight(FontWeight.Medium)
-      Text(reviewVerdictText(Wire.text(this.body, 'verdict', 'unknown')))
-        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('secondary'))
-        .maxFontScale(Tokens.typeMaxScale('secondary'))
-        .fontColor($r('sys.color.font_secondary'))
+        .fontColor(Colors.ink)
       if (Wire.text(this.body, 'note')) {
         MarkdownText({
           text: foldCardText(this.formatFeedMarkdown(Wire.text(this.body, 'note'), Wire.bool(this.body, 'outward_write')), { maxLines: 6 }).text,
@@ -867,7 +935,9 @@ export struct AssistantActivityCards {
         })
       }
     }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
-      .backgroundColor($r('sys.color.comp_background_tertiary'))
+      .backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius).clip(true)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+      .shadow(PhoneStyle.cardElevation(this.environment.dark))
   }
 
   @Builder routed() {
@@ -884,7 +954,9 @@ export struct AssistantActivityCards {
         .maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor($r('sys.color.font_secondary'))
     }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
-      .backgroundColor($r('sys.color.comp_background_tertiary'))
+      .backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius).clip(true)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+      .shadow(PhoneStyle.cardElevation(this.environment.dark))
   }
 
   @Builder report() {
@@ -923,7 +995,9 @@ export struct AssistantActivityCards {
         .maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor($r('sys.color.font_secondary'))
     }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
-      .backgroundColor($r('sys.color.comp_background_tertiary'))
+      .backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius).clip(true)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+      .shadow(PhoneStyle.cardElevation(this.environment.dark))
   }
 
   // Only the message ID is fixed for this mount. All mutable fields come from the live parameter.
@@ -1017,7 +1091,9 @@ export struct AssistantActivityCards {
           this.inboxButton(this.item)
         }, (revision: number): string => String(revision))
       }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
-        .backgroundColor($r('sys.color.comp_background_tertiary'))
+        .backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius).clip(true)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+        .shadow(PhoneStyle.cardElevation(this.environment.dark))
     }
   }
 
@@ -1057,8 +1133,10 @@ export struct AssistantActivityCards {
           onLink: (address: string): void => this.onLink(address)
         })
       }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
-        .backgroundColor($r('sys.color.comp_background_tertiary'))
-        .borderRadius(Tokens.radiusCard)
+        .backgroundColor(Colors.surface)
+        .borderRadius(PhoneStyle.cardRadius).clip(true)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+        .shadow(PhoneStyle.cardElevation(this.environment.dark))
     }
   }
 

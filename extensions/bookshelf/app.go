@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -48,13 +50,14 @@ const (
 	shelfRows = 250
 )
 
-// State is the page's state: which view, which book, where.
+// State is the page's state: which view, which book, where, and the contents page's search phrase while it has one.
 type State struct {
 	View    string `json:"v,omitempty"` // "", "read", "toc"
 	Book    string `json:"b,omitempty"`
 	Chapter int    `json:"c,omitempty"`
 	Offset  int    `json:"o,omitempty"`
 	Group   int    `json:"g,omitempty"`
+	Query   string `json:"q,omitempty"`
 }
 
 // App answers the pages.
@@ -71,11 +74,26 @@ type App struct {
 	t *texts
 }
 
-// in is the app answering a request in locale's words.
+// in is the app answering a request in locale's words. It takes the config
+// read lock so a re-initialization cannot race with the field copy.
 func (a *App) in(locale string) *App {
+	configMu.RLock()
+	defer configMu.RUnlock()
 	p := *a
 	p.t = textsFor(locale)
 	return &p
+}
+
+// ready reports whether initialization installed the library and store.
+func (a *App) ready() bool {
+	return a.Lib != nil && a.Store != nil
+}
+
+// notConfigured is a safe page shown before initialization (or after a failed
+// re-initialization) instead of dereferencing a nil library or store.
+func (a *App) notConfigured() *wire.View {
+	t := a.tx()
+	return a.problem(t.unreadable, t.noBooks)
 }
 
 // tx is the words to use: the request's, else zh-Hans.
@@ -84,6 +102,16 @@ func (a *App) tx() *texts {
 		return zhHans
 	}
 	return a.t
+}
+
+// displayTitle fills an empty, locale-neutral title with the reader's
+// localized placeholder at the view boundary. The library never caches a
+// localized title, so the same book renders correctly in every locale.
+func (a *App) displayTitle(title string) string {
+	if title == "" {
+		return a.tx().untitled
+	}
+	return title
 }
 
 // panel is the app drawing the side panel's pages: narrower lines and shorter words, the same books and progress.
@@ -96,15 +124,23 @@ func (a *App) panel() *App {
 // PanelRender draws the side panel: a book opens where it was left now (it may have been read on another page since),
 // with nothing chosen yet the book read last; no book read yet, the shelf.
 func (a *App) PanelRender(_ context.Context, r *ext.UIRequest) (*wire.View, error) {
-	pa := a.in(r.Locale).panel()
+	pa := a.in(r.Locale)
+	if !pa.ready() {
+		return pa.notConfigured(), nil
+	}
+	pa = pa.panel()
 	st := decodeState(r.State)
 	switch {
 	case st.View == "toc" && st.Book != "":
 		return pa.toc(st), nil
 	case st.View == "read" && st.Book != "":
-		return pa.read(pa.resume(st.Book), r.UIVersion), nil
+		resumed := pa.resume(st.Book)
+		resumed.Query = st.Query
+		return pa.read(resumed, r.UIVersion), nil
 	case st.View == "":
-		if id := a.lastRead(); id != "" {
+		// Read through the locked snapshot pa, not the root App, so a
+		// concurrent re-initialization cannot race with this call.
+		if id := pa.lastRead(); id != "" {
 			return pa.read(pa.resume(id), r.UIVersion), nil
 		}
 	}
@@ -113,7 +149,11 @@ func (a *App) PanelRender(_ context.Context, r *ext.UIRequest) (*wire.View, erro
 
 // PanelAction answers the side panel's buttons as the shelf page's, laid out for the panel.
 func (a *App) PanelAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult, error) {
-	return a.in(r.Locale).panel().Action(ctx, r)
+	pa := a.in(r.Locale)
+	if !pa.ready() {
+		return &wire.ActionResult{View: pa.notConfigured()}, nil
+	}
+	return pa.panel().Action(ctx, r)
 }
 
 // lastRead is the book read last that is still in the folder; "" when none.
@@ -138,6 +178,7 @@ func decodeState(s string) State {
 	if s != "" {
 		_ = json.Unmarshal([]byte(s), &st)
 	}
+	st.Query = normalizeQuery(st.Query)
 	return st
 }
 
@@ -147,6 +188,9 @@ func (st State) encode() string { return ext.EncodeState(st) }
 func (a *App) Render(_ context.Context, r *ext.UIRequest) (*wire.View, error) {
 	if a.t == nil {
 		a = a.in(r.Locale)
+	}
+	if !a.ready() {
+		return a.notConfigured(), nil
 	}
 	st := decodeState(r.State)
 	switch st.View {
@@ -162,6 +206,9 @@ func (a *App) Render(_ context.Context, r *ext.UIRequest) (*wire.View, error) {
 func (a *App) Action(_ context.Context, r *ext.UIRequest) (*wire.ActionResult, error) {
 	if a.t == nil {
 		a = a.in(r.Locale)
+	}
+	if !a.ready() {
+		return &wire.ActionResult{View: a.notConfigured()}, nil
 	}
 	t := a.tx()
 	st := decodeState(r.State)
@@ -185,14 +232,59 @@ func (a *App) Action(_ context.Context, r *ext.UIRequest) (*wire.ActionResult, e
 		if err != nil || e.ID == "" {
 			return view(a.shelf())
 		}
-		return view(a.toc(State{View: "toc", Book: st.Book, Chapter: st.Chapter, Offset: st.Offset, Group: min(st.Chapter, len(b.Chapters)-1) / tocGroup}))
+		return view(a.toc(State{View: "toc", Book: st.Book, Chapter: st.Chapter, Offset: st.Offset, Group: min(st.Chapter, len(b.Chapters)-1) / tocGroup, Query: st.Query}))
+	case "search":
+		q, qerr := cleanQuery(r.Values["q"])
+		if qerr != nil {
+			toast := t.searchEmpty
+			if errors.Is(qerr, errQueryTooLong) {
+				toast = fmt.Sprintf(t.searchTooLong, maxQueryRunes)
+			}
+			return &wire.ActionResult{Toast: toast}, nil
+		}
+		st.View, st.Query = "toc", q
+		return view(a.toc(st))
+	case "jump":
+		c, o, ok := parsePlace(arg)
+		if !ok {
+			return nil, nil
+		}
+		return view(a.read(State{View: "read", Book: st.Book, Chapter: c, Offset: o, Query: st.Query}, r.UIVersion))
+	case "bm":
+		e, b, err := a.book(st.Book)
+		if err != nil || e.ID == "" || b == nil || len(b.Chapters) == 0 {
+			return view(a.read(st, r.UIVersion))
+		}
+		st.View = "read"
+		st, pages, pi := a.clamp(b, st)
+		start, end := bookmarkRange(pages, pi)
+		added, err := a.toggleBookmark(e, st.Chapter, st.Offset, start, end, len(b.Chapters)-1)
+		if err != nil {
+			log.Printf("save bookmark: %v", err)
+			return &wire.ActionResult{View: a.read(st, r.UIVersion), Toast: a.bookmarkError(err)}, nil
+		}
+		toast := t.bookmarkRemoved
+		if added {
+			toast = t.bookmarkAdded
+		}
+		return &wire.ActionResult{View: a.read(st, r.UIVersion), Toast: toast}, nil
+	case "bmdel":
+		c, o, ok := parsePlace(arg)
+		if !ok {
+			return nil, nil
+		}
+		if err := a.Store.RemoveBookmark(st.Book, c, o); err != nil {
+			log.Printf("delete bookmark: %v", err)
+			return &wire.ActionResult{View: a.toc(st), Toast: a.bookmarkError(err)}, nil
+		}
+		return &wire.ActionResult{View: a.toc(st), Toast: t.bookmarkDeleted}, nil
 	case "group":
 		g, _ := strconv.Atoi(arg)
 		st.Group = g
 		return view(a.toc(st))
 	case "ch":
 		c, _ := strconv.Atoi(arg)
-		return view(a.read(State{View: "read", Book: st.Book, Chapter: c}, r.UIVersion))
+		return view(a.read(State{View: "read", Book: st.Book, Chapter: c, Query: st.Query}, r.UIVersion))
 	case "len":
 		// Less text / More text / Default on the table of contents: the page's length in this layout, kept for next time; the
 		// page being read is found again by its character, so it does not move
@@ -212,7 +304,7 @@ func (a *App) Action(_ context.Context, r *ext.UIRequest) (*wire.ActionResult, e
 		}
 		if err := a.Store.SetPref(a.linesPref(), keep); err != nil {
 			log.Printf("save page length: %v", err)
-			return &wire.ActionResult{Toast: t.notSaved + err.Error()}, nil
+			return &wire.ActionResult{Toast: t.notSaved}, nil
 		}
 		return &wire.ActionResult{View: a.toc(st), Toast: fmt.Sprintf(t.linesNow, n)}, nil
 	case "chnext", "chprev":
@@ -221,7 +313,7 @@ func (a *App) Action(_ context.Context, r *ext.UIRequest) (*wire.ActionResult, e
 		if _, b, err := a.book(st.Book); err == nil && b != nil && (c < 0 || c >= len(b.Chapters)) {
 			return &wire.ActionResult{Toast: map[bool]string{true: t.lastChapter, false: t.firstChapter}[id == "chnext"]}, nil
 		}
-		return view(a.read(State{View: "read", Book: st.Book, Chapter: c}, r.UIVersion))
+		return view(a.read(State{View: "read", Book: st.Book, Chapter: c, Query: st.Query}, r.UIVersion))
 	case "back":
 		st.View = "read"
 		return view(a.read(st, r.UIVersion))
@@ -330,11 +422,15 @@ func (a *App) dirNote() string {
 	return fmt.Sprintf(a.tx().dirNote, a.Lib.Dir)
 }
 
+// problemTextMost keeps an error detail inside the wire text limit (2000
+// runes) even when the underlying error quotes a long archive path or message.
+const problemTextMost = 1800
+
 // problem is a page that says what went wrong and offers the way back.
 func (a *App) problem(title, detail string) *wire.View {
 	t := a.tx()
-	return &wire.View{Title: t.shelf, Sections: []wire.Section{{Title: title, Items: []wire.Component{
-		{Type: "text", Text: detail, Style: "secondary"},
+	return &wire.View{Title: t.shelf, Sections: []wire.Section{{Title: clip(title, problemTextMost), Items: []wire.Component{
+		{Type: "text", Text: clip(detail, problemTextMost), Style: "secondary"},
 		{Type: "button", Title: t.backToShelf, Action: &wire.Action{ID: "shelf"}},
 	}}}}
 }
@@ -387,14 +483,14 @@ func (a *App) shelf() *wire.View {
 		if p.ChapterTitle != "" {
 			sub = join(" · ", e.Author, p.ChapterTitle)
 		}
-		reading = append(reading, wire.Component{Type: "row", Key: "b-" + id, Title: e.Title, Subtitle: sub,
+		reading = append(reading, wire.Component{Type: "row", Key: "b-" + id, Title: a.displayTitle(e.Title), Subtitle: sub,
 			Value: percent(p.Percent), Action: &wire.Action{ID: "open:" + id}})
 	}
 	for _, e := range list {
 		if seen[e.ID] {
 			continue
 		}
-		rest = append(rest, wire.Component{Type: "row", Key: "b-" + e.ID, Title: e.Title,
+		rest = append(rest, wire.Component{Type: "row", Key: "b-" + e.ID, Title: a.displayTitle(e.Title),
 			Subtitle: join(" · ", e.Author, strings.ToUpper(e.Format)), Value: t.unread, Action: &wire.Action{ID: "open:" + e.ID}})
 	}
 	v := &wire.View{Title: t.shelf, State: State{}.encode()}
@@ -449,9 +545,9 @@ func (a *App) read(st State, uiVersion int) *wire.View {
 		return a.problem(t.bookGone, t.bookGoneDetail)
 	case err != nil:
 		log.Printf("open %s: %v", e.Rel, err)
-		return a.problem(fmt.Sprintf(t.cannotOpenBook, t.title(e.Title)), err.Error())
+		return a.problem(fmt.Sprintf(t.cannotOpenBook, t.title(a.displayTitle(e.Title))), err.Error())
 	case len(b.Chapters) == 0:
-		return a.problem(fmt.Sprintf(t.noText, t.title(e.Title)), "")
+		return a.problem(fmt.Sprintf(t.noText, t.title(a.displayTitle(e.Title))), "")
 	}
 	st, pages, pi := a.clamp(b, st)
 	st.View = "read"
@@ -462,26 +558,56 @@ func (a *App) read(st State, uiVersion int) *wire.View {
 		end = pages[pi+1].Start
 	}
 	pct := b.Percent(st.Chapter, end)
-	if err := a.Store.Put(e.ID, Progress{Title: b.Title, Rel: e.Rel, Chapter: st.Chapter, Offset: st.Offset,
+	// A bookmark belongs to the page it was placed on: any bookmark in this page's range marks the page as bookmarked.
+	// On the last page of the last chapter, bookmarks whose chapter is past the end of a shortened book count too.
+	bookmarkStart, bookmarkEnd := bookmarkRange(pages, pi)
+	lastChapter := len(b.Chapters) - 1
+	bookmarked := false
+	for _, bm := range a.Store.Bookmarks(e.ID) {
+		if bm.Chapter == st.Chapter && bm.Offset >= bookmarkStart && bm.Offset < bookmarkEnd {
+			bookmarked = true
+			break
+		}
+		if st.Chapter == lastChapter && bookmarkEnd == math.MaxInt && bm.Chapter > lastChapter {
+			bookmarked = true
+			break
+		}
+	}
+	if err := a.Store.PutProgress(e.ID, Progress{Title: b.Title, Rel: e.Rel, Chapter: st.Chapter, Offset: st.Offset,
 		Page: pi, ChapterTitle: ch.Title, Percent: pct, Updated: a.now()}); err != nil {
 		log.Printf("save progress: %v", err)
 	}
 
-	return &wire.View{Title: b.Title, State: st.encode(), Sections: []wire.Section{
-		{Items: a.readNav(uiVersion)},
+	return &wire.View{Title: a.displayTitle(b.Title), State: st.encode(), Sections: []wire.Section{
+		{Items: a.readNav(uiVersion, bookmarked)},
 		a.pageSection(b, st, pages, pi, pct, uiVersion),
 	}}
 }
 
+// bookmarkRange is the rune range a page owns for bookmarks: from its start up to the next page's start, or to the end
+// of the chapter on its last page (an offset past a shortened chapter still counts as that last page).
+func bookmarkRange(pages []Page, pi int) (int, int) {
+	start := pages[pi].Start
+	if pi+1 < len(pages) {
+		return start, pages[pi+1].Start
+	}
+	return start, math.MaxInt
+}
+
 // readNav is the reading page's bar, above the text so it stays where it is whatever the page's length: the same
 // buttons on every page, Next going on into the next chapter at a chapter's end and Previous back into the one before
-// (at either end of the book they say so), the table of contents beside them. An app before UI version 8 gets the
-// table of contents here; a newer one finds it beside the chapter's title.
-func (a *App) readNav(uiVersion int) []wire.Component {
+// (at either end of the book they say so), the bookmark toggle for this page, and the table of contents beside them.
+// An app before UI version 8 gets the table of contents here; a newer one finds it beside the chapter's title.
+func (a *App) readNav(uiVersion int, bookmarked bool) []wire.Component {
 	t := a.tx()
+	bookmarkTitle := t.addBookmark
+	if bookmarked {
+		bookmarkTitle = t.removeBookmark
+	}
 	nav := []wire.Component{
 		{Type: "button", Key: "nav-prev", Title: t.prev, Action: &wire.Action{ID: "prev"}},
 		{Type: "button", Key: "nav-next", Title: t.next, Action: &wire.Action{ID: "next"}},
+		{Type: "button", Key: "nav-bookmark", Title: bookmarkTitle, Action: &wire.Action{ID: "bm"}},
 	}
 	if uiVersion < 8 {
 		nav = append(nav, wire.Component{Type: "button", Key: "nav-toc", Title: t.toc, Action: &wire.Action{ID: "toc"}})
@@ -550,6 +676,7 @@ func (a *App) toc(st State) *wire.View {
 	groups := (len(b.Chapters) + tocGroup - 1) / tocGroup
 	g := min(max(st.Group, 0), groups-1)
 	st.View, st.Group = "toc", g
+	st.Query = normalizeQuery(st.Query)
 	var rows []wire.Component
 	for i := g * tocGroup; i < min(len(b.Chapters), (g+1)*tocGroup); i++ {
 		r := wire.Component{Type: "row", Key: "c" + strconv.Itoa(i), Title: clip(b.Chapters[i].Title, 80), Action: &wire.Action{ID: "ch:" + strconv.Itoa(i)}}
@@ -582,7 +709,201 @@ func (a *App) toc(st State) *wire.View {
 		{Type: "button", Title: t.chNext, Action: &wire.Action{ID: "chnext"}},
 		{Type: "button", Title: shelfTitle, Action: &wire.Action{ID: "shelf"}},
 	}
-	return &wire.View{Title: b.Title, State: st.encode(), Sections: []wire.Section{{Items: nav}, a.lengthSection(), sec}}
+	sections := []wire.Section{{Items: nav}, a.searchSection(b, st)}
+	if bm := a.bookmarksSection(b, st); bm != nil {
+		sections = append(sections, *bm)
+	}
+	sections = append(sections, a.lengthSection(), sec)
+	return &wire.View{Title: a.displayTitle(b.Title), State: st.encode(), Sections: sections}
+}
+
+// parsePlace reads "<chapter>:<offset>" from a jump or delete action; false when it is malformed or negative.
+func parsePlace(arg string) (int, int, bool) {
+	cs, os, ok := strings.Cut(arg, ":")
+	if !ok {
+		return 0, 0, false
+	}
+	c, err1 := strconv.Atoi(cs)
+	o, err2 := strconv.Atoi(os)
+	if err1 != nil || err2 != nil || c < 0 || o < 0 {
+		return 0, 0, false
+	}
+	return c, o, true
+}
+
+// searchSection is the contents page's in-book search: a text field and Search button, then the bounded list of hits
+// (chapter, excerpt, percentage) for the phrase in the state. Each hit opens the page holding its rune offset.
+func (a *App) searchSection(b *Book, st State) wire.Section {
+	t := a.tx()
+	items := []wire.Component{
+		{Type: "field", Kind: "text", Name: "q", Label: t.searchLabel, Value: st.Query, Placeholder: t.searchPlaceholder},
+		{Type: "button", Key: "search-go", Title: t.searchButton, Action: &wire.Action{ID: "search", Submit: true}},
+	}
+	sec := wire.Section{Title: t.searchTitle, Items: items}
+	if st.Query == "" {
+		return sec
+	}
+	hits, truncated, err := Search(b, st.Query)
+	switch {
+	case errors.Is(err, errQueryTooLong):
+		sec.Footer = fmt.Sprintf(t.searchTooLong, maxQueryRunes)
+	case err != nil:
+		sec.Footer = t.searchEmpty
+	case len(hits) == 0:
+		sec.Footer = fmt.Sprintf(t.searchNoHits, st.Query)
+	default:
+		if truncated {
+			sec.Footer = fmt.Sprintf(t.searchMore, len(hits))
+		} else {
+			sec.Footer = fmt.Sprintf(t.searchCount, len(hits))
+		}
+		for i, h := range hits {
+			title := clip(h.Title, 80)
+			if title == "" {
+				title = t.untitled
+			}
+			sec.Items = append(sec.Items, wire.Component{Type: "row", Key: "h" + strconv.Itoa(i),
+				Title: title, Subtitle: h.Excerpt, Value: percent(h.Percent),
+				Action: &wire.Action{ID: fmt.Sprintf("jump:%d:%d", h.Chapter, h.Offset)}})
+		}
+	}
+	return sec
+}
+
+// bookmarksSection lists this book's bookmarks in reading order (chapter, then offset), each with the chapter's title,
+// an excerpt at the exact position and the percentage, a tap opening that place and a button deleting it. It is nil
+// when the book has no bookmarks, so the contents page stays short.
+func (a *App) bookmarksSection(b *Book, st State) *wire.Section {
+	bms := a.Store.Bookmarks(st.Book)
+	if len(bms) == 0 {
+		return nil
+	}
+	t := a.tx()
+	sort.SliceStable(bms, func(i, j int) bool {
+		if bms[i].Chapter != bms[j].Chapter {
+			return bms[i].Chapter < bms[j].Chapter
+		}
+		return bms[i].Offset < bms[j].Offset
+	})
+	items := make([]wire.Component, 0, len(bms)*2)
+	for _, bm := range bms {
+		effChapter, effOffset := effectiveBookmark(b, bm)
+		ch := b.Chapters[effChapter]
+		rs := chapterRunes(ch)
+		subtitle := excerptAt(rs, bm.Offset, excerptMost)
+		if effChapter != bm.Chapter {
+			// A bookmark from a chapter past the end of a shortened book is shown at the last chapter's end.
+			subtitle = excerptAt(rs, len(rs), excerptMost)
+		}
+		off := min(max(effOffset, 0), len(rs))
+		place := fmt.Sprintf("%d:%d", effChapter, effOffset)
+		deletePlace := fmt.Sprintf("%d:%d", bm.Chapter, bm.Offset)
+		key := fmt.Sprintf("%d-%d", bm.Chapter, bm.Offset)
+		title := clip(cleanTitle(ch.Title), 80)
+		if title == "" {
+			title = t.untitled
+		}
+		items = append(items,
+			wire.Component{Type: "row", Key: "bm-" + key, Title: title,
+				Subtitle: subtitle, Value: percent(b.Percent(effChapter, off)),
+				Action: &wire.Action{ID: "jump:" + place}},
+			wire.Component{Type: "button", Key: "bmdel-" + key, Title: t.deleteBookmark,
+				Action: &wire.Action{ID: "bmdel:" + deletePlace}},
+		)
+	}
+	return &wire.Section{Title: t.bookmarks, Items: items}
+}
+
+// effectiveBookmark maps a bookmark onto a position that exists in the book: a bookmark whose chapter is past the
+// end (the book was replaced by a shorter one) belongs to the last page of the last chapter.
+func effectiveBookmark(b *Book, bm Bookmark) (chapter, offset int) {
+	if bm.Chapter < 0 {
+		return 0, 0
+	}
+	if bm.Chapter >= len(b.Chapters) {
+		last := len(b.Chapters) - 1
+		end := b.Chapters[last].Runes() - 1
+		if end < 0 {
+			end = 0
+		}
+		return last, end
+	}
+	return bm.Chapter, bm.Offset
+}
+
+// toggleBookmark toggles a bookmark on a page; when the global limit is reached, it prunes the bookmarks of books
+// the shelf can no longer list or open and retries once, so unreachable leftovers cannot block the reader forever.
+func (a *App) toggleBookmark(e Entry, chapter, offset, start, end, lastChapter int) (bool, error) {
+	added, err := a.Store.ToggleBookmark(e.ID, chapter, offset, start, end, lastChapter)
+	if !errors.Is(err, errTooManyBookmarksTotal) {
+		return added, err
+	}
+	reachable, lerr := a.manageableBooks(e.ID)
+	if lerr != nil {
+		// The folder could not be listed completely: never prune on a partial or failed listing.
+		return false, err
+	}
+	if perr := a.Store.PruneUnreachableBookmarks(reachable); perr != nil {
+		log.Printf("prune bookmarks: %v", perr)
+		return false, err
+	}
+	return a.Store.ToggleBookmark(e.ID, chapter, offset, start, end, lastChapter)
+}
+
+// manageableBooks is the set of book ids the shelf actually lists and lets the reader open: books with progress first
+// (most recent first), then the rest by title, at most shelfRows of them, plus the book being worked on now. The scan
+// must be complete: any error, unreadable subfolder, unchecked entry or truncated listing returns nil, so bookmarks
+// are never pruned from a partial view of the folder.
+func (a *App) manageableBooks(current string) (map[string]struct{}, error) {
+	list, err := a.Lib.ListComplete()
+	if err != nil {
+		return nil, err
+	}
+	inList := make(map[string]struct{}, len(list))
+	for _, e := range list {
+		inList[e.ID] = struct{}{}
+	}
+	seen := make(map[string]bool, len(list))
+	order := make([]string, 0, len(list))
+	for _, id := range a.Store.Recent() {
+		if _, ok := inList[id]; !ok || seen[id] {
+			continue
+		}
+		seen[id] = true
+		order = append(order, id)
+	}
+	for _, e := range list {
+		if seen[e.ID] {
+			continue
+		}
+		seen[e.ID] = true
+		order = append(order, e.ID)
+	}
+	if len(order) > shelfRows {
+		order = order[:shelfRows]
+	}
+	out := make(map[string]struct{}, len(order)+1)
+	for _, id := range order {
+		out[id] = struct{}{}
+	}
+	if current != "" {
+		out[current] = struct{}{}
+	}
+	return out, nil
+}
+
+// bookmarkError is the reader's words for a bookmark change that failed; unexpected save errors stay generic so no
+// host path from an OS error reaches the page.
+func (a *App) bookmarkError(err error) string {
+	t := a.tx()
+	switch {
+	case errors.Is(err, errTooManyBookmarksPerBook):
+		return fmt.Sprintf(t.bookmarkBookFull, maxBookmarksPerBook)
+	case errors.Is(err, errTooManyBookmarksTotal):
+		return fmt.Sprintf(t.bookmarkAllFull, maxBookmarksTotal)
+	default:
+		return t.bookmarkSaveFailed
+	}
 }
 
 // lengthSection is how long a page is, with Less text / More text (and Default once changed): the hub does not say how tall the
@@ -616,6 +937,10 @@ func clip(s string, n int) string {
 
 // Card is the overview card: the book read last, how far, and (UI v3) a row that opens it where it was left.
 func (a *App) Card(_ context.Context, r *ext.UIRequest) (*wire.View, error) {
+	a = a.in(r.Locale)
+	if !a.ready() {
+		return a.notConfigured(), nil
+	}
 	t := textsFor(r.Locale)
 	list, err := a.Lib.List()
 	if err != nil {
@@ -632,9 +957,9 @@ func (a *App) Card(_ context.Context, r *ext.UIRequest) (*wire.View, error) {
 			continue
 		}
 		p, _ := a.Store.Get(id)
-		row := wire.Component{Type: "row", Title: t.title(clip(e.Title, 30)), Subtitle: clip(p.ChapterTitle, 40), Value: percent(p.Percent)}
+		row := wire.Component{Type: "row", Title: t.title(clip(a.displayTitle(e.Title), 30)), Subtitle: clip(p.ChapterTitle, 40), Value: percent(p.Percent)}
 		if r.UIVersion >= 3 {
-			row.Action = &wire.Action{ID: "continue", Push: &wire.Push{UI: pageShelf, State: a.resume(id).encode(), Title: e.Title}}
+			row.Action = &wire.Action{ID: "continue", Push: &wire.Push{UI: pageShelf, State: a.resume(id).encode(), Title: a.displayTitle(e.Title)}}
 		}
 		return &wire.View{Sections: []wire.Section{{Footer: fmt.Sprintf(t.cardBooks, len(list)), Items: []wire.Component{
 			row,

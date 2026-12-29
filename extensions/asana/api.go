@@ -8,33 +8,140 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
+	"unicode"
+
+	"github.com/nwverse/persona/sdk/go/ext"
+	"github.com/nwverse/persona/sdk/go/wire"
+)
+
+const (
+	defaultAPIBase   = "https://app.asana.com/api/1.0"
+	maxResponseBytes = 4 << 20
+	maxTokenBytes    = 1024
+	maxGIDBytes      = 40
+	maxOffsetBytes   = 2048
 )
 
 var (
-	errToken       = errors.New("Asana rejected the personal access token; replace it in extension settings")
-	errUnavailable = errors.New("Asana could not be reached; try again later")
-	errNotFound    = errors.New("Asana could not find that workspace, project or task")
-	errRateLimited = errors.New("Asana rate limit reached; try again later")
+	errToken        = errors.New("Asana rejected the personal access token; replace it in extension settings")
+	errInvalidToken = errors.New("Asana personal access token contains unsupported whitespace or control characters")
+	errUnavailable  = errors.New("Asana could not be reached; try again later")
+	errNotFound     = errors.New("Asana could not find that workspace, project or task")
+	errRateLimited  = errors.New("Asana rate limit reached; try again later")
+	errRedirect     = errors.New("Asana redirected the request; redirects are not allowed")
 )
 
 type client struct {
-	base, token string
-	http        *http.Client
+	base, token               string
+	baseInvalid, tokenInvalid bool
+	http                      *http.Client
+}
+
+func validateToken(value string) error {
+	if len(value) == 0 || len(value) > maxTokenBytes {
+		return errInvalidToken
+	}
+	for _, r := range value {
+		if unicode.IsSpace(r) || isForbiddenSingleLineRune(r) || r < 0x21 || r > 0x7e {
+			return errInvalidToken
+		}
+	}
+	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.IsLoopback()
+}
+
+func validateBaseURL(raw string) (string, error) {
+	if strings.ContainsFunc(raw, isForbiddenSingleLineRune) {
+		return "", errors.New("Asana API base URL is invalid")
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, "?#\\") {
+		return "", errors.New("Asana API base URL is invalid")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Opaque != "" || u.Host == "" || u.Hostname() == "" || u.User != nil ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" || strings.HasSuffix(u.Host, ":") {
+		return "", errors.New("Asana API base URL is invalid")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && !(scheme == "http" && isLoopbackHost(u.Hostname())) {
+		return "", errors.New("Asana API base URL must use HTTPS")
+	}
+	u.Scheme = scheme
+	return strings.TrimRight(u.String(), "/"), nil
 }
 
 func newClient(base, token string) *client {
-	return &client{base: strings.TrimRight(base, "/"), token: strings.TrimSpace(token), http: &http.Client{
-		Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}
+	token = strings.TrimSpace(token)
+	c := &client{
+		token: token,
+		http:  ext.NewSafeHTTPClient(20 * time.Second),
+	}
+	if strings.TrimSpace(base) != "" {
+		cleanBase, err := validateBaseURL(base)
+		if err != nil {
+			c.baseInvalid = true
+		} else {
+			c.base = cleanBase
+		}
+	}
+	if token != "" && validateToken(token) != nil {
+		c.tokenInvalid = true
+	}
+	return c
+}
+
+func (c *client) configured() bool {
+	return c != nil && !c.baseInvalid && !c.tokenInvalid && c.base != "" && c.token != ""
+}
+
+func (c *client) configError() error {
+	if c == nil {
+		return errors.New("Asana personal access token is not configured")
+	}
+	if c.baseInvalid {
+		return errors.New("Asana API base URL is invalid")
+	}
+	if c.tokenInvalid {
+		return errInvalidToken
+	}
+	if c.base == "" || c.token == "" {
+		return errors.New("Asana personal access token is not configured")
+	}
+	return nil
+}
+
+func asciiLowerByte(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func isASCIIWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
 }
 
 func (c *client) do(ctx context.Context, method, path string, query url.Values, in, out any) error {
-	if c.token == "" {
-		return errors.New("Asana personal access token is not configured")
+	if err := c.configError(); err != nil {
+		return err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return sanitizeTransportError(ctx, err, c.token)
 	}
 	var body io.Reader
 	if in != nil {
@@ -46,7 +153,7 @@ func (c *client) do(ctx context.Context, method, path string, query url.Values, 
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.base+path, body)
 	if err != nil {
-		return err
+		return errUnavailable
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Accept", "application/json")
@@ -56,36 +163,56 @@ func (c *client) do(ctx context.Context, method, path string, query url.Values, 
 	if query != nil {
 		req.URL.RawQuery = query.Encode()
 	}
-	res, err := c.http.Do(req)
+	httpClient := ext.CloneNoRedirectClient(c.http)
+	if httpClient.Timeout <= 0 {
+		httpClient.Timeout = 20 * time.Second
+	}
+	res, err := httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("%w: %v", errUnavailable, err)
+		return sanitizeTransportError(ctx, err, c.token)
 	}
 	defer res.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(res.Body, 4<<20+1))
-	if err != nil {
-		return errUnavailable
-	}
-	if len(data) > 4<<20 {
+	data, err := ext.ReadBounded(res.Body, maxResponseBytes)
+	if errors.Is(err, ext.ErrResponseTooLarge) {
 		return errors.New("Asana returned an oversized response")
 	}
-	switch res.StatusCode {
-	case http.StatusOK, http.StatusCreated:
-		if out == nil || len(data) == 0 {
+	if err != nil {
+		return sanitizeTransportError(ctx, err, c.token)
+	}
+	switch {
+	case res.StatusCode == http.StatusOK || res.StatusCode == http.StatusCreated:
+		if out == nil {
 			return nil
 		}
-		if err := json.Unmarshal(data, out); err != nil {
+		trimmed := bytes.TrimSpace(data)
+		if len(trimmed) == 0 {
+			return errors.New("Asana returned an empty response")
+		}
+		if trimmed[0] != '{' {
+			return errors.New("Asana returned invalid JSON")
+		}
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		if err := dec.Decode(out); err != nil {
+			return errors.New("Asana returned invalid JSON")
+		}
+		if _, err := dec.Token(); err != io.EOF {
 			return errors.New("Asana returned invalid JSON")
 		}
 		return nil
-	case http.StatusNoContent:
-		return nil
-	case http.StatusUnauthorized, http.StatusForbidden:
+	case res.StatusCode == http.StatusNoContent:
+		if out == nil {
+			return nil
+		}
+		return errors.New("Asana returned an empty response")
+	case res.StatusCode >= 300 && res.StatusCode < 400:
+		return errRedirect
+	case res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden:
 		return errToken
-	case http.StatusNotFound:
+	case res.StatusCode == http.StatusNotFound:
 		return errNotFound
-	case http.StatusTooManyRequests:
+	case res.StatusCode == http.StatusTooManyRequests:
 		return errRateLimited
-	case http.StatusBadRequest, http.StatusUnprocessableEntity:
+	case res.StatusCode == http.StatusBadRequest || res.StatusCode == http.StatusUnprocessableEntity:
 		return errors.New("Asana rejected the operation; check the fields and permissions")
 	default:
 		return fmt.Errorf("Asana returned HTTP %d", res.StatusCode)
@@ -93,14 +220,20 @@ func (c *client) do(ctx context.Context, method, path string, query url.Values, 
 }
 
 func validGID(value string) error {
-	if len(value) == 0 || len(value) > 40 || strings.TrimSpace(value) != value || strings.ContainsAny(value, "\x00\r\n/?#") {
+	if len(value) == 0 || len(value) > maxGIDBytes {
 		return errors.New("workspace, project or task GID is invalid")
+	}
+	for i := range len(value) {
+		b := value[i]
+		if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_') {
+			return errors.New("workspace, project or task GID is invalid")
+		}
 	}
 	return nil
 }
 
 func validOffset(value string) error {
-	if len(value) > 2048 || strings.ContainsAny(value, "\x00\r\n") {
+	if len(value) > maxOffsetBytes || strings.TrimSpace(value) != value || strings.ContainsFunc(value, isForbiddenSingleLineRune) {
 		return errors.New("invalid Asana pagination offset")
 	}
 	return nil
@@ -186,46 +319,77 @@ func (c *client) task(ctx context.Context, gid string) (task, error) {
 }
 
 func (c *client) createTask(ctx context.Context, workspaceGID, projectGID, name, notes, dueOn string) (task, error) {
-	body := map[string]any{"workspace": workspaceGID, "assignee": "me", "name": name}
-	if notes != "" {
-		body["notes"] = notes
-	}
-	if dueOn != "" {
-		body["due_on"] = dueOn
+	if err := validGID(workspaceGID); err != nil {
+		return task{}, err
 	}
 	if projectGID != "" {
-		body["projects"] = []string{projectGID}
+		if err := validGID(projectGID); err != nil {
+			return task{}, err
+		}
+	}
+	body := createTaskBody{
+		Workspace: workspaceGID,
+		Assignee:  "me",
+		Name:      name,
+		Notes:     notes,
+		DueOn:     dueOn,
+	}
+	if projectGID != "" {
+		body.Projects = []string{projectGID}
 	}
 	var out struct {
 		Data task `json:"data"`
 	}
-	err := c.do(ctx, http.MethodPost, "/tasks", nil, map[string]any{"data": body}, &out)
+	err := c.do(ctx, http.MethodPost, "/tasks", nil, createTaskRequest{Data: body}, &out)
 	return out.Data, err
 }
 
 func (c *client) completeTask(ctx context.Context, gid string) (task, error) {
+	if err := validGID(gid); err != nil {
+		return task{}, err
+	}
 	var out struct {
 		Data task `json:"data"`
 	}
-	err := c.do(ctx, http.MethodPut, "/tasks/"+url.PathEscape(gid), nil, map[string]any{"data": map[string]any{"completed": true}}, &out)
+	err := c.do(ctx, http.MethodPut, "/tasks/"+url.PathEscape(gid), nil, completeTaskRequest{Data: completeTaskBody{Completed: true}}, &out)
 	return out.Data, err
 }
 
 func safeTaskLink(raw string) string {
+	if raw == "" || len(raw) > wire.StringMost || strings.TrimSpace(raw) != raw || strings.ContainsFunc(raw, isForbiddenSingleLineRune) {
+		return ""
+	}
+	if !strings.HasPrefix(raw, "https://") {
+		return ""
+	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Hostname() != "app.asana.com" || u.User != nil {
+	if err != nil || u.Opaque != "" || u.Scheme != "https" || !strings.EqualFold(u.Hostname(), "app.asana.com") || u.User != nil {
+		return ""
+	}
+	if port := u.Port(); port != "" && port != "443" {
 		return ""
 	}
 	return raw
 }
 
+func safeRedactedTaskLink(raw, token string) string {
+	link := safeTaskLink(raw)
+	if link == "" {
+		return ""
+	}
+	if redactSecrets(link, token) != link {
+		return ""
+	}
+	return link
+}
+
 func clipText(text string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
 	r := []rune(text)
 	if len(r) > limit {
 		return string(r[:max(0, limit-1)]) + "…"
 	}
 	return text
 }
-
-func pageKey(gid string) string { return "task-" + gid }
-func pageLimit() string         { return strconv.Itoa(100) }

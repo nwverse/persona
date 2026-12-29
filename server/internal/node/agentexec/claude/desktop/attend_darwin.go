@@ -18,11 +18,11 @@ var attendCache struct {
 	v  bool
 }
 
-// AttendedNow reports whether Claude's desktop app is the application in front
-// (lsappinfo) and the person did something within AttendIdle (the HID system's
+// platformAttendedNow reports whether Claude's desktop app is the application in front
+// (lsappinfo) and the person did something within attendIdle (the HID system's
 // idle time, ioreg). Both commands come with macOS and read nothing of the
 // app's.
-func AttendedNow() bool {
+func platformAttendedNow() bool {
 	attendCache.Lock()
 	defer attendCache.Unlock()
 	if time.Since(attendCache.at) < 2*time.Second {
@@ -43,7 +43,7 @@ func askAttended() bool {
 	if err != nil {
 		return true
 	}
-	if frontBundleID(string(info)) != BundleID {
+	if frontBundleID(string(info)) != bundleID {
 		return false
 	}
 	out, err := exec.CommandContext(ctx, "ioreg", "-c", "IOHIDSystem", "-d", "4", "-r", "-k", "HIDIdleTime").Output()

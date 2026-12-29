@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
@@ -552,71 +551,4 @@ func TestConversationModeRefusedAtSettle(t *testing.T) {
 
 func TestConversationFollowUpDoesNotChangeActiveExecution(t *testing.T) {
 	testkit.CheckConversationFollowUpDoesNotChangeActiveExecution(t, liveClaude)
-}
-
-func TestLiveSwitchAndSameTurnIdleSupervisionReuse(t *testing.T) {
-	f, id, p := liveSwitchStart(t)
-	h := testkit.SupervisionReuseHarness{
-		PrepareBusySupervision: func() {
-			// Keep the first reply from clearing busy while the second send is adopting the process.
-			controlFile(t, f, "hold", "")
-			p.mu.Lock()
-			p.busy, p.model.supervision, p.model.Model, p.model.Exec = true, true, "claude-opus-4-6", &proto.ExecTurn{Spec: proto.ExecutionSpec{Effort: "high"}}
-			p.mu.Unlock()
-			f.n.mu.Lock()
-			delete(f.n.modes, id)
-			f.n.mu.Unlock()
-			f.n.state.update(id, func(st *sessionState) bool { st.FollowsSetting, st.AppEffort = false, ""; return true })
-		},
-		PrepareIdleSupervision: func(model, role, session string) {
-			p.mu.Lock()
-			p.busy, p.model.Model, p.model.supervision, p.model.FollowsSetting, p.model.Source = false, model, true, false, modelhttp.Source{Role: role, Session: session}
-			p.procKey = f.n.processKey("claude", modelExecution{Model: "m1", Fingerprint: "fp-m1", ProcFingerprint: "proc", FollowsSetting: true, Source: modelhttp.Source{Role: role}})
-			p.fingerprint = f.n.executionFingerprint("claude", p.model)
-			p.mu.Unlock()
-		},
-		MarkBusy: func(b bool) { p.mu.Lock(); p.busy = b; p.mu.Unlock() },
-		ClearEffortState: func() {
-			f.n.state.update(id, func(st *sessionState) bool { st.AppEffort = ""; return true })
-			f.n.mu.Lock()
-			delete(f.n.modes, id)
-			f.n.mu.Unlock()
-		},
-		SendRPC: func(payload map[string]any) error {
-			payload["session_id"], payload["launcher"], payload["cwd"] = id, "claude", p.cwd
-			_, err := nodeCall(t, f.n, "assistant.send", payload)
-			return err
-		},
-		SendTurn: func(sup bool, text, model, effort, fp string, follows bool, role, session string) error {
-			ctx := context.Background()
-			if sup {
-				ctx = context.WithValue(ctx, supervisionDeliveryKey{}, true)
-			}
-			_, err := f.n.assistantSend(ctx, id, p.cwd, "claude", text, nil, "default", effort, modelExecution{
-				Model: model, Effort: effort, Fingerprint: fp, ProcFingerprint: "proc", FollowsSetting: follows, Source: modelhttp.Source{Role: role, Session: session},
-			})
-			if err == nil {
-				f.idle(t, id)
-			}
-			return err
-		},
-		RecordEffort: func(effort string) { f.n.recordAssistantMode(p, "effort", effort) },
-		Inspect: func() testkit.SupervisionProcState {
-			cur := f.proc(id)
-			cur.mu.Lock()
-			m := cur.model
-			cur.mu.Unlock()
-			st, _ := f.n.state.get(id)
-			f.n.mu.Lock()
-			noted := f.n.modes[id].Effort
-			f.n.mu.Unlock()
-			return testkit.SupervisionProcState{
-				SameProc: cur == p, Supervision: m.supervision, Protected: strictProtectedExecution(m),
-				FollowsSetting: m.FollowsSetting, SourceRole: m.Source.Role, SourceSession: m.Source.Session,
-				NotedEffort: noted, PersistedFollows: st.FollowsSetting, PersistedEffort: st.AppEffort,
-			}
-		},
-	}
-	testkit.CheckLiveSwitchAndSameTurnIdleSupervisionReuse(t, h)
-	testkit.CheckBusySupervisionProcReuse(t, h)
 }

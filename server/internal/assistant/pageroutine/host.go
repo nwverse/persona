@@ -13,11 +13,27 @@ package pageroutine
 import (
 	"context"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/assistant/views"
+	"github.com/nwverse/persona/server/internal/db"
 )
+
+// Pages is the narrow dashboard-page storage, authorization, and invalidation surface consumed by page routines.
+// *views.Component satisfies it directly without exposing cards, inline views, HTTP routes, or timeline state.
+type Pages interface {
+	PagesManager() bool
+	PageStore() (views.PageStore, bool)
+	DashboardsOn(ctx context.Context) bool
+	PageCallerOf(ctx context.Context, machine, session string, listing bool) (views.PageCaller, error)
+	WritablePage(ctx context.Context, st views.PageStore, c views.PageCaller, id string) (*db.AssistantPageRow, error)
+	FillKeys(ctx context.Context, st views.PageStore, id string) error
+	RedrawPageOffer(ctx context.Context, p *db.AssistantPageRow, v *wire.View)
+	PageChanged(ui string, c views.PageChange)
+	PageRoutineUnbound(pageID, routineID string, epoch int64)
+}
 
 // Runtime is the narrow in-flight authorization port used by page routines. It exposes no general Service methods.
 type Runtime interface {
@@ -51,9 +67,14 @@ type Host interface {
 	// SessionOrigin is what the assistant recorded of where session came from. found is false for a successful read
 	// with no matching record; err means identity is unknown and must not fall through to another authorization path.
 	SessionOrigin(ctx context.Context, machine string, session string) (origin, originMachine, ref string, found bool, err error)
-	// Views is the views component itself: the pages, their store and their drawing.
-	Views() *views.Component
+	// Pages returns the narrow dashboard-page storage, authorization, and invalidation surface.
+	Pages() Pages
 }
+
+var (
+	_ Pages              = (*views.Component)(nil)
+	_ views.PageRoutines = (*Component)(nil)
+)
 
 // Component is the page routines on a Host. It holds no state of its own: the routines are the schedule's, the pages
 // and their grants the views' store.
@@ -62,4 +83,9 @@ type Component struct {
 }
 
 // New is the page routines on h.
-func New(h Host) *Component { return &Component{host: h} }
+func New(h Host) *Component {
+	if h == nil {
+		panic("pageroutine.New: nil Host")
+	}
+	return &Component{host: h}
+}

@@ -39,7 +39,7 @@ import { ContextMeter, hasSessionTokenUsage } from "../../chat/ContextMeter";
 const EMPTY_ITEMS: readonly Item[] = [];
 const MENU_WIDTH = 272;
 const MENU_MAX_HEIGHT = "min(70vh, 360px)";
-const STATUS_LINE_CLASS = "@container/agent-status min-w-0 px-2 pt-0.5 [@media(pointer:coarse)]:[clip-path:inset(0_-100vw_-100vh)]";
+const STATUS_LINE_CLASS = "@container/agent-status min-w-0 pr-2 pl-3.5 pt-0.5 [@media(pointer:coarse)]:[clip-path:inset(0_-100vw_-100vh)]";
 
 interface RuntimeDisplay {
   label: string;

@@ -70,9 +70,9 @@ func botStatus(b proto.OrcaBot, reachable bool) proto.BotStatus {
 	switch {
 	case !reachable || b.HomeSessionID == "":
 		return proto.BotUnavailable
-	case b.NeedsYou > 0 || b.State == proto.StatusBlocked:
+	case b.NeedsYou > 0 || b.State == proto.OrcaBotStateBlocked:
 		return proto.BotNeedsYou
-	case b.State == proto.StatusWorking:
+	case b.State == proto.OrcaBotStateWorking:
 		return proto.BotWorking
 	case b.Paused:
 		return proto.BotPaused

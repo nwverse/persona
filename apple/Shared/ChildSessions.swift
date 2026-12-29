@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PersonaWire
 
 /// Child sessions the hub folds under their parent (`folded_under`, docs/protocol/protocol.md "Session hierarchy").
 /// A child is a row of its own only when this list does not hold that parent. The parent's own `state` stays its own
@@ -434,14 +435,15 @@ nonisolated enum ChildSessions {
         let prompt = (head + latest).first { item in
             item.role == "user" && item.kind == .text && (item.toolUseID ?? "").isEmpty
         }?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let reply = latest.last { $0.role == "assistant" && $0.kind == .text && ($0.text ?? "").isEmpty == false }
+        let lastAnswer = latest.last(where: \.hasAnswerContent)
+        let reply = lastAnswer.map { $0.companionAnswerText(in: latest) ?? $0 }
         let lastUse = latest.last { $0.kind == .toolUse }
         let lastFold = latest.last { $0.kind == .fold }
         var tool = lastUse?.toolName
         if let fold = lastFold, fold.seq > (lastUse?.seq ?? -1) {
             tool = tail.last { $0.kind == .toolUse }?.toolName ?? tool
         }
-        return Detail(prompt: prompt, result: reply?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+        return Detail(prompt: prompt, result: reply?.answerSummaryText ?? "",
                       lastTool: tool.flatMap { $0.isEmpty ? nil : $0 }, resultID: reply?.id, fullSize: reply?.fullSize)
     }
 
@@ -530,17 +532,19 @@ struct FetchHint: Equatable {
     private func refresh(parent: SessionKey, api: APIClient, retry: Bool, transform: ([Session]) -> [Session]) async {
         let since = revision[parent]
         do {
+            var pager = CursorPager(maxPages: 40)
             var cursor: String?
             var changes: [Session] = []
             var removals: [SessionKey] = []
             var next: String?
-            for _ in 0..<40 {
+            while true {
                 let page = try await api.childSessionPage(machine: parent.machineID, parent: parent.sessionID,
                                                            cursor: cursor, since: cursor == nil ? since : nil)
                 changes += page.sessions
                 removals += (page.remove ?? []).compactMap { SessionListIdentity.runtime($0, group: parent.group) }
                 next = page.revision ?? next
-                guard page.hasMore == true, let more = page.nextCursor, !more.isEmpty else { break }
+                let candidate = page.hasMore == true ? page.nextCursor : nil
+                guard case .next(let more) = pager.advance(nextCursor: candidate) else { break }
                 cursor = more
             }
             let merged = ChildSessions.merge(held: heldNow[parent] ?? [], changes: changes, removals: removals,

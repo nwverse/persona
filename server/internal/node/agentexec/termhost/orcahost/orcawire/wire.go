@@ -11,11 +11,24 @@ import (
 	"time"
 )
 
-// SessionID is a Persona session id on the wire.
-type SessionID string
+// OrcaSessionID is a Persona session id on the wire.
+type OrcaSessionID string
+
+// SessionID preserves the Orca wire API name.
+type SessionID = OrcaSessionID
 
 // SpaceID is a worktree/space id on the wire.
 type SpaceID string
+
+// BotID is the opaque identifier Orca gives one of its bots on the wire.
+type BotID string
+
+// BotRef marks a session row belonging to an Orca bot: its id, its display name, and whether it is the bot's open Home Chat.
+type BotRef struct {
+	ID   BotID  `json:"id"`
+	Name string `json:"name"`
+	Home bool   `json:"home"`
+}
 
 // CapOffer says whether a session row withdraws one of the capabilities the Orca bridge declared in runtime.hello.
 // It is a closed two-state wire enum: the zero value (CapOfferInherit) omits the JSON field so the runtime's declared
@@ -89,6 +102,9 @@ type SessionCaps struct {
 type SessionRow struct {
 	Agent               string       `json:"agent"`
 	AgentLabel          string       `json:"agent_label,omitempty"`
+	Asks                string       `json:"asks,omitempty"`
+	AsksRead            bool         `json:"asks_read,omitempty"`
+	Bot                 *BotRef      `json:"bot,omitempty"`
 	BypassAvailable     bool         `json:"bypass_available,omitempty"`
 	Capabilities        *SessionCaps `json:"capabilities,omitempty"`
 	CodexThread         string       `json:"codex_thread,omitempty"`
@@ -103,10 +119,12 @@ type SessionRow struct {
 	ParentSpaceID       SpaceID      `json:"parent_space_id,omitempty"`
 	PermissionMode      string       `json:"permission_mode,omitempty"`
 	Queued              []string     `json:"queued,omitempty"`
+	QuietEnd            bool         `json:"quiet_end,omitempty"`
 	Rev                 int64        `json:"rev"`
 	RuntimeReadTurn     string       `json:"runtime_read_turn,omitempty"`
 	RuntimeMarkedUnread bool         `json:"runtime_marked_unread,omitempty"`
 	RuntimeReadAt       time.Time    `json:"runtime_read_at,omitzero"`
+	SaidAt              time.Time    `json:"said_at,omitzero"`
 	SessionID           SessionID    `json:"session_id"`
 	SpaceID             SpaceID      `json:"space_id"`
 	SpaceName           string       `json:"space_name"`
@@ -140,6 +158,7 @@ type BookEntry struct {
 	// (orcahost.ChatTitle): Bot is the bot whose chat it is, Home whether it is that bot's open Home Chat, and Named the
 	// name somebody last gave the chat, as far as Persona was told.
 	Title string `json:"title,omitempty"`
+	BotID BotID  `json:"bot_id,omitempty"`
 	Bot   string `json:"bot,omitempty"`
 	Home  bool   `json:"home,omitempty"`
 	Named string `json:"named,omitempty"`

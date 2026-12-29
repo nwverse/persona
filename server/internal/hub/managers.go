@@ -14,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/updatelayers"
@@ -63,12 +62,6 @@ func (h *Hub) managerStore() managerStore {
 	return s
 }
 
-// managerInfo is the roster wire record; its definition and JSON tags live with the HTTP layer in hub/federation.
-type managerInfo = federation.ManagerInfo
-
-// managerBotConflict identifies the managers sharing a bot; its wire shape lives with the HTTP layer.
-type managerBotConflict = federation.ManagerBotConflict
-
 // defaultManager is the manager the entries that belong to none go to (Siri, the shortcuts, the assistant page as
 // the app opens): the user's pick when it is still in the roster, else the assistant.
 func (h *Hub) defaultManager(ctx context.Context) string {
@@ -101,7 +94,7 @@ func (h *Hub) defaultManagerOrErr(ctx context.Context) (string, error) {
 }
 
 // managerList is the roster: every manager, then the ones being installed; the default first, then by name.
-func (h *Hub) managerList(ctx context.Context) ([]managerInfo, error) {
+func (h *Hub) managerList(ctx context.Context) ([]federation.ManagerInfo, error) {
 	s := h.managerStore()
 	if s == nil {
 		return nil, errors.New("no database")
@@ -118,14 +111,14 @@ func (h *Hub) managerList(ctx context.Context) ([]managerInfo, error) {
 		live[p.ID] = p
 	}
 	needsYou := h.inboxNeedsYou()
-	out := []managerInfo{}
+	out := []federation.ManagerInfo{}
 	for _, b := range idents {
 		if b.Role != bus.RoleManager {
 			continue
 		}
 		builtin := h.builtinManager(b.ID)
 		// The built-in assistant's seeded default follows request language; an owner-chosen name (even the seed literal, recorded by the rename marker) is kept.
-		m := managerInfo{ID: b.ID, Name: managerDisplayName(h.contextLang(ctx), builtin, b.Name, builtinNameCustom), Default: b.ID == def, Builtin: builtin,
+		m := federation.ManagerInfo{ID: b.ID, Name: managerDisplayName(h.contextLang(ctx), builtin, b.Name, builtinNameCustom), Default: b.ID == def, Builtin: builtin,
 			Host: b.Host, MachineUID: b.MachineUID, OS: b.OS, Arch: b.Arch, Deploy: b.Deploy, Version: b.Version, LastSeen: b.LastSeen}
 		if p, ok := live[b.ID]; ok {
 			since := p.Since
@@ -136,14 +129,10 @@ func (h *Hub) managerList(ctx context.Context) ([]managerInfo, error) {
 				sw := updatelayers.RedactSwitch(*p.Switch)
 				m.Switch = &sw
 			}
-			m.NeedsUpdate = !slices.Contains(p.Capabilities, assistantwire.CapabilityConfigOwn)
 			m.InboxNeedsYou, m.InboxUnreadNeedsYou = needsYou[b.ID].Count, needsYou[b.ID].Unread
 			m.InboxHasOpenHandoffs = needsYou[b.ID].HasOpenHandoffs
 			m.Main, m.MainMachineID = h.rosterMainConversation(b.ID)
-			m.CountsView = slices.Contains(p.Capabilities, assistantwire.CapabilityCountsView)
-			m.IntegrationsProjectionV1 = slices.Contains(p.Capabilities, assistantwire.CapabilityIntegrationsProjection)
-			m.CapabilitiesCatalogV1 = slices.Contains(p.Capabilities, assistantwire.CapabilityCatalogV1)
-			m.FeedTail = slices.Contains(p.Capabilities, assistantwire.CapabilityFeedTail)
+			federation.ApplyManagerCapabilities(&m, p.Capabilities)
 			m.TasksContractsV1 = p.offersTaskContracts()
 			m.TasksWriteRoutesV1 = p.offersTaskWrites()
 			m.TasksInboxV1 = p.offersTaskInbox()
@@ -153,13 +142,7 @@ func (h *Hub) managerList(ctx context.Context) ([]managerInfo, error) {
 			m.TasksConversationFilter = p.offersTaskConversationFilter()
 			m.TasksRoundsV1 = p.offersTaskRounds()
 			m.TasksWriteAckV2 = p.offersTaskWriteAckV2()
-			m.ExtensionInfoAccessScoped = slices.Contains(p.Capabilities, assistantwire.CapabilityExtensionInfoAccessScoped)
-			m.AssistantNewSegment = slices.Contains(p.Capabilities, assistantwire.CapabilityAssistantNewSegment)
-			m.AssistantSegments = slices.Contains(p.Capabilities, assistantwire.CapabilityAssistantSegments)
-			m.AssistantDirectionClear = slices.Contains(p.Capabilities, assistantwire.CapabilityAssistantDirectionClear)
-			m.UIPlacementsV1 = slices.Contains(p.Capabilities, assistantwire.CapabilityUIPlacementsV1)
 			m.ModuleFeatures = h.managerModuleFeatures(p)
-			m.SessionsContentSearch = slices.Contains(p.Capabilities, devicewire.ContentSearchCapability)
 		}
 		if m.Builtin {
 			// Not hidden while it is used: the default, a computer of its own, or something in its inbox that needs
@@ -179,7 +162,7 @@ func (h *Hub) managerList(ctx context.Context) ([]managerInfo, error) {
 			continue
 		}
 		until := c.ExpiresAt
-		out = append(out, managerInfo{ID: c.ManagerID, Name: c.Name, Installing: &until})
+		out = append(out, federation.ManagerInfo{ID: c.ManagerID, Name: c.Name, Installing: &until})
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Default != out[j].Default {
@@ -265,12 +248,13 @@ func (h *Hub) builtinManager(id string) bool {
 func (h *Hub) managersChanged() {
 	h.ownersChanged() // the default may be another one now (ownership.go)
 	h.tellManagers()
-	h.meshTouch()
+	h.peerComponent().MeshTouch()
 }
 
 // tellManagers is managersChanged's push alone: what the roster says of a manager moved (its inbox's "Needs you"
 // count), not who is in it or which is the default, so nothing kept of those is forgotten.
 func (h *Hub) tellManagers() {
+	h.featuresChanged() // what a manager offers is part of the hello's features (hello.go)
 	b := []byte(`{"type":"managers"}`)
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -629,24 +613,24 @@ func (h *Hub) managerDeps() federation.ManagerDeps {
 }
 
 // managerByID is manager id as the roster has it (installing ones too).
-func (h *Hub) managerByID(ctx context.Context, id string) (managerInfo, error) {
+func (h *Hub) managerByID(ctx context.Context, id string) (federation.ManagerInfo, error) {
 	list, err := h.managerList(ctx)
 	if err != nil {
-		return managerInfo{}, err
+		return federation.ManagerInfo{}, err
 	}
 	for _, m := range list {
 		if m.ID == id {
 			return m, nil
 		}
 	}
-	return managerInfo{}, errNoManager
+	return federation.ManagerInfo{}, errNoManager
 }
 
 var errNoManager = errors.New("no such manager")
 
 // findManager is managerByID for a handler: false once it answered (404, 503). The federation roster handlers have
 // their own equivalent; this one stays for the root admin-machines call site.
-func (h *Hub) findManager(w http.ResponseWriter, r *http.Request, id string) (managerInfo, bool) {
+func (h *Hub) findManager(w http.ResponseWriter, r *http.Request, id string) (federation.ManagerInfo, bool) {
 	m, err := h.managerByID(r.Context(), id)
 	switch {
 	case errors.Is(err, errNoManager):

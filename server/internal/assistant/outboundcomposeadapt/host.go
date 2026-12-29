@@ -51,3 +51,11 @@ type Host interface {
 	// ActiveTodoContext looks up the active todo for (machine, session) or explicitTodoID locally.
 	ActiveTodoContext(ctx context.Context, machine, session, explicitTodoID string) (TodoContext, bool)
 }
+
+// DocPolicyPort supplies the runtime outbound document brief mode and session/content privacy gate.
+// It is wired explicitly through WithDocPolicy rather than asserted on Host, so enabling document
+// brief mode always pairs with its privacy gate at compile time.
+type DocPolicyPort interface {
+	DocBriefMode(ctx context.Context) outboundcompose.Mode
+	DocPreparePrivate(ctx context.Context, machine, session, content string) bool
+}

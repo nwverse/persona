@@ -100,9 +100,9 @@ func (q *orcaQueue) readable(now time.Time) bool {
 
 // noteQueue keeps what a chat's head (nil: it could not be read), asked for at that time, says waits in it, and reports
 // whether the list changed.
-// A message leaves the list when the chat shows it. Orca's journal does the moment it leaves the queue. Claude's
-// transcript, a Claude chat's content, does when Claude starts a turn with it, but one given to the running turn only once
-// Claude gets to it: until then it stays listed, as taken.
+// A message leaves the list when the chat shows it, and stays listed until then, as taken. A page of Orca's journal shows
+// it once the agent is given it (orcart/held.go). Claude's transcript, a Claude chat's content, does when Claude starts a
+// turn with it, but one given to the running turn only once Claude gets to it.
 func (b *Bridge) noteQueue(orca string, hd *orcart.Head, asked time.Time) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -117,7 +117,7 @@ func (b *Bridge) noteQueue(orca string, hd *orcart.Head, asked time.Time) bool {
 	q.live, q.starts = q.live || hd.Working, hd.Working && len(hd.Taken) > 0
 	var rows []orcaQueued
 	for _, r := range q.rows {
-		if hd.Taken[r.id] && !q.journal {
+		if hd.Held[r.id] || hd.Taken[r.id] && !q.journal {
 			r.taken = true
 			rows = append(rows, r)
 		}
@@ -208,6 +208,11 @@ func (b *Bridge) queueChanged(orca string) {
 		q.changedAt = now
 	}
 	b.mu.Unlock()
+	b.refreshNow()
+}
+
+// refreshNow has the bridge read everything again at once.
+func (b *Bridge) refreshNow() {
 	select {
 	case b.wake <- struct{}{}:
 	default: // one is asked for already
@@ -273,9 +278,8 @@ func (b *Bridge) intoTurn(ctx context.Context, orca string) (bool, error) {
 	return false, b.c.CancelSession(ctx, b.write(orca, ""))
 }
 
-// onItsWay reports whether Orca took a message up that the agent has not begun with. The chat, Orca's journal, shows it
-// already, and a stop would keep it from the agent: one that waited goes back in the queue, and shows a second time once
-// it goes again, and one that did not is never given to the agent at all.
+// onItsWay reports whether Orca took a message up that the agent has not begun with. A stop would keep it from the agent:
+// one that waited goes back in the queue, and one that did not is never given to the agent at all.
 func onItsWay(hd *orcart.Head) bool {
 	for _, held := range hd.Taken {
 		if held {

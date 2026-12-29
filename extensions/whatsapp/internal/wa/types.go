@@ -17,6 +17,10 @@ type Config struct {
 	AgentTriggerSelfMention bool
 	AgentPrefix             string
 	AgentPrefixAliases      []string
+	AgentRoutesListPrefix   string
+	AgentPrefixRoutes       []AgentRouteConfigItem
+	AgentModelAliases       []AgentRouteConfigItem
+	AgentTrustedRules       []AgentTrustedRule
 	AgentLauncher           string
 	AgentMachine            string
 	AgentLaunchers          []string
@@ -252,6 +256,7 @@ type BackendCallbacks struct {
 	OnChatMute       func(chatJID string, mutedUntil int64)
 	OnChatArchive    func(chatJID string, archived bool)
 	OnContact        func(c Contact)
+	OnChat           func(c Chat)
 	OnGroup          func(jid, name string, members int)
 	OnLIDMapping     func(pair LIDPair)
 	OnHistoryBatch   func(chatJID string, onDemand bool, count int)

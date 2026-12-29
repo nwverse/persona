@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona-extensions/extensions/whatsapp/internal/connector"
 	"github.com/nwverse/persona-extensions/extensions/whatsapp/internal/wa/spec"
+	"github.com/nwverse/persona/sdk/go/ext"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -86,7 +87,14 @@ type fakeHub struct {
 	kbContextByChat   map[string]string
 	reporters         []map[string]any
 	todos             []map[string]any
+	tasks             []map[string]any
+	taskDetails       map[string]map[string]any
+	taskMarker        bool
+	taskDetailStatus  map[string]int
+	assistantMain     string
+	assistantMach     string
 	onStart           func(body map[string]any) (int, map[string]any)
+	onSessionStart    func(body map[string]any) (int, map[string]any)
 }
 
 func newFakeHub(t *testing.T) *fakeHub {
@@ -97,6 +105,9 @@ func newFakeHub(t *testing.T) *fakeHub {
 		rawItemsBySession: map[string][]json.RawMessage{},
 		rawFullByItemID:   map[string]json.RawMessage{},
 		kbContextByChat:   map[string]string{},
+		taskMarker:        true,
+		taskDetails:       map[string]map[string]any{},
+		taskDetailStatus:  map[string]int{},
 	}
 	fh.srv = httptest.NewServer(http.HandlerFunc(fh.handle))
 	t.Cleanup(fh.srv.Close)
@@ -195,6 +206,46 @@ func (fh *fakeHub) handle(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	case r.Method == http.MethodPost && (strings.HasSuffix(r.URL.Path, "/rename") || strings.HasSuffix(r.URL.Path, "/unread-promote")):
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/assistant":
+		fh.mu.Lock()
+		mainID, mach := fh.assistantMain, fh.assistantMach
+		fh.mu.Unlock()
+		if mach == "" {
+			mach = "mac-default"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"machine_id":      mach,
+			"main":            mainID,
+			"main_machine_id": mach,
+		})
+	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/sessions":
+		fh.mu.Lock()
+		onSess := fh.onSessionStart
+		fh.mu.Unlock()
+		if onSess != nil {
+			code, resp := onSess(body)
+			w.WriteHeader(code)
+			_ = json.NewEncoder(w).Encode(resp)
+			return
+		}
+		fh.mu.Lock()
+		fh.nextSessionSeq++
+		sid := fmt.Sprintf("direct_%d", fh.nextSessionSeq)
+		mid, _ := body["machine_id"].(string)
+		if mid == "" {
+			mid = "mac-default"
+		}
+		launcher, _ := body["launcher"].(string)
+		model, _ := body["model"].(string)
+		effort, _ := body["effort"].(string)
+		fh.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"machine_id": mid,
+			"session_id": sid,
+			"launcher":   launcher,
+			"model":      model,
+			"effort":     effort,
+		})
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/sessions":
 		fh.mu.Lock()
 		rawSess := append([]json.RawMessage(nil), fh.rawSessions...)
@@ -250,6 +301,36 @@ func (fh *fakeHub) handle(w http.ResponseWriter, r *http.Request) {
 		reps := append([]map[string]any(nil), fh.reporters...)
 		fh.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{"reporters": reps})
+	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/tasks":
+		fh.mu.Lock()
+		tasks := append([]map[string]any(nil), fh.tasks...)
+		marker := fh.taskMarker
+		fh.mu.Unlock()
+		if marker {
+			w.Header().Set(ext.TaskOwnerRowsHeader, "1")
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"tasks": tasks, "next_cursor": ""})
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/tasks/"):
+		id := strings.TrimPrefix(r.URL.Path, "/api/v1/tasks/")
+		fh.mu.Lock()
+		detail, hasDetail := fh.taskDetails[id]
+		status := fh.taskDetailStatus[id]
+		fh.mu.Unlock()
+		if status != 0 {
+			w.WriteHeader(status)
+			if status == http.StatusNotFound {
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "task not found", "code": "task_not_found"})
+			} else {
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "internal", "code": "internal_error"})
+			}
+			return
+		}
+		if !hasDetail {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "task not found", "code": "task_not_found"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"task": detail})
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/todos":
 		fh.mu.Lock()
 		rawTodos := append([]json.RawMessage(nil), fh.rawTodos...)
@@ -307,11 +388,15 @@ func setupAgentTest(t *testing.T, cfg Config, dataDir string) (*Conn, *fakeBacke
 	}
 	fh := newFakeHub(t)
 	rpc := &fakeRPC{}
-	conn := NewWithDepsHub(be, st, dataDir, time.UTC, cfg, fh.api(), rpc)
+	hub := fh.api()
+	conn := NewWithDepsHub(be, st, "", time.UTC, cfg, hub, rpc)
 	conn.now = func() time.Time { return now }
 	conn.selfJID = be.jid
 	conn.selfLID = be.lid
 	_ = st.PutLIDMapping(be.lid, be.jid)
+	if dataDir != "" {
+		conn.agent = newAgentRunner(conn, dataDir, hub, rpc)
+	}
 	conn.agent.since = now.Add(-time.Minute)
 	conn.status = connector.Status{State: connector.StateOK, Account: be.account, Via: conn.viaLabel()}
 	return conn, be, fh, rpc, &now

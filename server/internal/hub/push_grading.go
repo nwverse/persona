@@ -18,19 +18,19 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-// Push grading: when its switch is on (the default when hub.ln_mode is unset), the hub delivers pushes by urgency
+// Push grading: when its switch is on (the default when enabled is unset), the hub delivers pushes by urgency
 // instead of pushing everything. P0 still interrupts, P1 is held for the "Needs you" list / briefings, P2 stays silent,
 // and the same related key may interrupt at most once in 12 hours. Every push the switch holds back is recorded with its
 // reason, in memory and in hub_settings, behind a read-only API for extensions and the nightly review. When explicitly
-// turned off (hub.ln_mode = false), non-decision pushes go out without grading (notify_user / phone_notify still obey
+// turned off (enabled = false), non-decision pushes go out without grading (notify_user / phone_notify still obey
 // the server-side decision-rights gate). Every push that goes out is counted in memory and appended to the store's
 // hub_push_sent table (pushSentStore), never by rewriting the whole record (#8257). A build from before that table reads
 // only the whole-list hub.push_sent setting, so the hub keeps the setting for a switch back to one: written when the hub
 // stops and at most hourly (mirrorSent), never per push.
 
 const (
-	gradingSwitchSettingKey = "hub.ln_mode"
-	heldPushesSettingKey    = "hub.ln_intercepts"
+	gradingSwitchMirrorKey = pushapp.SwitchMirrorKey
+	heldPushesSettingKey   = "hub.ln_intercepts"
 	// pushSentSettingKey held the delivered pushes as one list before hub_push_sent, and is all a build from before
 	// reads. loadSent adds its entries to the table (AdoptPushSentSetting) and mirrorSent writes the list back to it.
 	pushSentSettingKey = "hub.push_sent"
@@ -145,6 +145,7 @@ func sentRows(in []pushSent) []db.PushSent {
 
 // pushPolicy says how urgent one alert push is and what it belongs to. The zero value is P1 with no related key.
 type pushPolicy struct {
+	cardLog        pushapp.CardLog
 	kind           string
 	level          string
 	relatedKey     string
@@ -215,11 +216,9 @@ func (p *Pusher) gradingRuntimes() (*pushapp.Switch, *pushGradingEffectiveCache)
 	return p.gradingSwitch, p.gradingEffective
 }
 
-// pushGradingState reports whether the owner's push grading switch is on and whether hub.ln_mode was explicitly
-// persisted (true or false) rather than defaulting to on. The switch owner serves the last known value without
-// waiting on the database, loads it once at startup (loadPushGradingState), and refreshes it in the background when
-// the cached answer is older than gradingConfigTTL (another hub process may have changed it). A database that does
-// not answer keeps the last known answer, or defaults to on before the first successful read.
+// pushGradingState reports the value and whether the owner chose it explicitly.
+// The switch loads at startup and refreshes in the background after gradingConfigTTL.
+// A failed read keeps the last known choice, or the default before the first successful read.
 func (p *Pusher) pushGradingState() (enabled, explicit bool) {
 	if p == nil {
 		return false, false
@@ -234,36 +233,32 @@ func (p *Pusher) pushGradingOn() bool {
 	return enabled
 }
 
-// readPushGrading reads the switch; ok false when the database did not answer.
-// No row defaults to on (explicit=false); explicit true/false rows preserve their saved value.
+// readPushGrading loads the same owner configuration used for delivery.
+// A missing or null enabled field leaves the default implicit.
 func (p *Pusher) readPushGrading() (enabled, explicit, ok bool) {
 	if p.store == nil {
 		return true, false, false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), p.storeTimeout)
 	defer cancel()
-	found, err := p.store.Setting(ctx, gradingSwitchSettingKey, &enabled)
-	if err != nil {
+	var base pushGradingConfig
+	if _, err := p.store.Setting(ctx, pushGradingBaseSettingKey, &base); err != nil || base.Validate(false) != nil {
 		return false, false, false
 	}
-	if !found {
+	if !base.Enabled.Set || base.Enabled.Null {
 		return true, false, true
 	}
-	return enabled, true, true
+	return base.Enabled.Value, true, true
 }
 
-// writePushGrading persists one owner switch value. When the store supports the
-// versioned grading settings it updates both hub.push_grading.enabled (when
-// present) and hub.ln_mode in one advisory-locked transaction; otherwise it
-// writes hub.ln_mode directly. The app Switch serializes calls and owns the
-// in-memory update/generation; the root only adapts the Store.
 func (p *Pusher) writePushGrading(ctx context.Context, enabled bool) error {
+	store, err := pushGradingStore(p.store)
+	if err != nil {
+		return err
+	}
 	wctx, cancel := context.WithTimeout(ctx, p.storeTimeout)
 	defer cancel()
-	if storeAPI, ok := p.store.(pushGradingStoreAPI); ok {
-		return storeAPI.SetPushGradingSwitch(wctx, pushGradingBaseSettingKey, gradingSwitchSettingKey, enabled)
-	}
-	return p.store.PutSetting(wctx, gradingSwitchSettingKey, enabled)
+	return store.SetPushGradingSwitch(wctx, pushGradingBaseSettingKey, gradingSwitchMirrorKey, enabled)
 }
 
 // setPushGrading writes the owner's switch (hub_settings) and refreshes the cache immediately.
@@ -273,12 +268,11 @@ func (p *Pusher) setPushGrading(ctx context.Context, enabled bool) error {
 	if p == nil || p.store == nil {
 		return errors.New("push settings are not available")
 	}
-	if !quiesceHeld(ctx) {
-		if !p.quiesce.begin() {
-			return i18n.Err("hub-selfupdate.err_quiesced")
-		}
-		defer p.quiesce.end()
+	release, ok := p.writeGate().Acquire(ctx)
+	if !ok {
+		return i18n.Err("hub-selfupdate.err_quiesced")
 	}
+	defer release()
 	sw, _ := p.gradingRuntimes()
 	return sw.Set(ctx, enabled)
 }
@@ -324,8 +318,7 @@ func (p *Pusher) loadPushGradingSnapshotCached(ctx context.Context) (snapshot pu
 
 // resolveEffectiveFromSnapshot resolves both the full effective configuration
 // (with an applicable layer) and the owner-only base configuration (without any
-// extension layer) for manager, preserving compatibility with the legacy
-// hub.ln_mode switch when hub.push_grading has no explicit enabled flag.
+// extension layer) for manager. Only a missing snapshot needs the switch cache.
 func (p *Pusher) resolveEffectiveFromSnapshot(
 	snapshot pushGradingSnapshot,
 	hasSnap bool,
@@ -333,16 +326,16 @@ func (p *Pusher) resolveEffectiveFromSnapshot(
 	draft *pushGradingLayer,
 	dropLayer bool,
 ) (cfg pushGradingEffective, baseCfg pushGradingEffective, layerSource string, ownerEnabled bool) {
-	var ownerExplicit bool
-	ownerEnabled, ownerExplicit = p.pushGradingState()
-	var base *pushGradingConfig
-	var layer *pushGradingConfig
-	if hasSnap {
-		base = snapshot.Base
-		if !dropLayer && snapshot.Layer != nil && normalizeGradingManager(snapshot.Layer.Manager) == normalizeGradingManager(manager) {
-			layer = &snapshot.Layer.Config
-			layerSource = snapshot.Layer.Source
+	base := snapshot.Base
+	if !hasSnap {
+		if enabled, explicit := p.pushGradingState(); explicit {
+			base = &pushGradingConfig{Version: 1, Enabled: pushGradingOption[bool]{Set: true, Value: enabled}}
 		}
+	}
+	var layer *pushGradingConfig
+	if !dropLayer && snapshot.Layer != nil && normalizeGradingManager(snapshot.Layer.Manager) == normalizeGradingManager(manager) {
+		layer = &snapshot.Layer.Config
+		layerSource = snapshot.Layer.Source
 	}
 	if draft != nil && normalizeGradingManager(draft.Manager) == normalizeGradingManager(manager) {
 		layer = &draft.Config
@@ -350,18 +343,12 @@ func (p *Pusher) resolveEffectiveFromSnapshot(
 	}
 	baseCfg = resolvePushGrading(base, nil, "")
 	cfg = resolvePushGrading(base, layer, layerSource)
-	if ownerExplicit && (base == nil || !base.Enabled.Set || base.Enabled.Null) {
-		baseCfg.Enabled = ownerEnabled
-		baseCfg.By["enabled"] = "base"
-		cfg.Enabled = ownerEnabled
-		cfg.By["enabled"] = "base"
-	}
-	return cfg, baseCfg, layerSource, ownerEnabled
+	return cfg, baseCfg, layerSource, baseCfg.Enabled
 }
 
 // effectiveGradingFor resolves the per-manager effective push grading
 // configuration without holding gradingMu. On a cold store read failure, it
-// degrades cleanly to the cached owner switch (hub.ln_mode) with defaults.
+// degrades cleanly to the cached owner switch with default rules.
 func (p *Pusher) effectiveGradingFor(ctx context.Context, manager string) (cfg, baseCfg pushGradingEffective) {
 	snap, supported, err := p.loadPushGradingSnapshotCached(ctx)
 	if err != nil {
@@ -693,7 +680,7 @@ func (p *Pusher) saveIntercepts() {
 			p.sentPrunedAt = now // a failed sweep waits for the next one
 		}
 		p.gradingMu.Unlock()
-		if !p.quiesce.beginOrDefer(func() {
+		release, ok := p.writeGate().AcquireOrDefer(context.Background(), func() {
 			p.gradingMu.Lock()
 			if saveIntercepts {
 				p.heldDirty = true
@@ -712,7 +699,8 @@ func (p *Pusher) saveIntercepts() {
 			}
 			p.gradingWriting = false
 			p.gradingMu.Unlock()
-		}) {
+		})
+		if !ok {
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), p.storeTimeout)
@@ -749,7 +737,7 @@ func (p *Pusher) saveIntercepts() {
 			}
 		}
 		cancel()
-		p.quiesce.end()
+		release()
 		if !failedIntercepts && !failedSent && len(failedOutcomes) == 0 {
 			continue
 		}
@@ -923,16 +911,15 @@ func (p *Pusher) mirrorSent(ctx context.Context) error {
 	if p == nil || p.store == nil {
 		return nil
 	}
-	if !quiesceHeld(ctx) {
-		if !p.quiesce.beginOrDefer(func() {
-			p.mu.Lock()
-			p.maintenanceDeferred = true
-			p.mu.Unlock()
-		}) {
-			return nil
-		}
-		defer p.quiesce.end()
+	release, ok := p.writeGate().AcquireOrDefer(ctx, func() {
+		p.mu.Lock()
+		p.maintenanceDeferred = true
+		p.mu.Unlock()
+	})
+	if !ok {
+		return nil
 	}
+	defer release()
 	// One write at a time, so a list taken earlier never lands over a later one.
 	p.sentMirrorMu.Lock()
 	defer p.sentMirrorMu.Unlock()

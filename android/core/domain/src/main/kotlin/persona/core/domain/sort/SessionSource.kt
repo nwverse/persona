@@ -39,6 +39,7 @@ val Session.canApprove: Boolean get() = !unlisted && !isStoppedAgent && (!hasSou
 
 /** A desktop Codex (or app-server/driver-declared) async question is answered by sending a message to its owning window. */
 fun Session.canAnswerInteraction(request: Interaction): Boolean {
+    if (request.isTerminalOnly) return false
     if (canApprove) return true
     if (!canSend || capabilities?.answerQuestions != true) return false
     if (key != request.sessionKey || request.kind != "question") return false

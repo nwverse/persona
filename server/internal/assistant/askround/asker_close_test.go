@@ -1,12 +1,14 @@
 package askround
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func TestIrreversible(t *testing.T) {
@@ -141,3 +143,129 @@ func TestAskTodoConfirmed(t *testing.T) {
 		t.Fatalf("an ordinary question takes the owner's confirmation: %+v", plain)
 	}
 }
+
+func TestAskTodoOutwardDirectCloseRules(t *testing.T) {
+	asked := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+	outward := AskTodo{TodoID: "todo_ask_out", CardSource: "decision_outward", Protected: true, AskedAt: asked}
+	if outward.Confirmed() || !outward.IsOutward() {
+		t.Fatalf("outward ask protection = confirmed:%v outward:%v", outward.Confirmed(), outward.IsOutward())
+	}
+	if err := DirectAskerClose(outward, asked.Add(24*time.Hour-time.Second), "source checked"); err == nil {
+		t.Fatal("outward close under 24h was allowed")
+	}
+	if err := DirectAskerClose(outward, asked.Add(24*time.Hour), ""); err == nil {
+		t.Fatal("outward close without a reason was allowed")
+	}
+	if err := DirectAskerClose(outward, asked.Add(24*time.Hour), "seen in the chat"); err != nil {
+		t.Fatalf("outward close after 24h with reason: %v", err)
+	}
+	for _, a := range []AskTodo{
+		{TodoID: "todo_ask_irrev", CardSource: "decision_irreversible", Protected: true, AskedAt: asked},
+		{TodoID: "todo_ask_money", CardSource: "plan_money", AskedAt: asked},
+		{TodoID: "todo_ask_secret", CardSource: "secret_form", AskedAt: asked},
+		{TodoID: "todo_ask_deadline", Protected: true, Deadline: asked.Add(time.Hour), Reversible: false, AskedAt: asked},
+		{TodoID: "todo_ask_old", Protected: true, AskedAt: asked},
+	} {
+		if !a.Confirmed() {
+			t.Fatalf("%s is not hard-protected: %+v", a.TodoID, a)
+		}
+	}
+}
+
+func TestSnapshotLinesKeepsOldestRecheckAndNewestWithTotal(t *testing.T) {
+	loc := time.UTC
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, loc)
+	var list []AskTodo
+	for i := 0; i < 11; i++ {
+		a := AskTodo{TodoID: wireids.TodoID(wattTodoID(i)), AskedAt: now.Add(-time.Duration(11-i) * time.Hour), Questions: []string{"Q"}}
+		if i == 9 {
+			a.CardSource = "decision_outward"
+			a.Protected = true
+		}
+		list = append(list, a)
+	}
+	open := func(string) bool { return true }
+	lines, total := snapshotLines(list, loc, now, 8, open, func(AskTodo) bool { return false }, func(a AskTodo) bool {
+		id := string(a.TodoID)
+		return id == wattTodoID(0) || id == wattTodoID(1) || id == wattTodoID(2) || id == wattTodoID(3)
+	})
+	if total != 11 || len(lines) != 8 {
+		t.Fatalf("SnapshotLines returned %d lines, total %d; want 8 of 11", len(lines), total)
+	}
+	got := map[string]bool{}
+	for _, a := range lines {
+		got[a.TodoID] = true
+	}
+	for _, i := range []int{0, 1, 2, 3, 7, 8, 9, 10} {
+		if !got[wattTodoID(i)] {
+			t.Errorf("line %d is missing: %v", i, got)
+		}
+	}
+	for _, i := range []int{4, 5, 6} {
+		if got[wattTodoID(i)] {
+			t.Errorf("middle ask %d should be omitted: %v", i, got)
+		}
+	}
+	foundOutward := false
+	for _, line := range lines {
+		if line.TodoID == wattTodoID(9) {
+			foundOutward = line.Outward
+		}
+	}
+	if !foundOutward {
+		t.Fatalf("outward flag not set on ask 9: %+v", lines)
+	}
+}
+
+func wattTodoID(i int) string { return "todo_ask_" + string(rune('a'+i)) }
+
+// PlanClose applies the outward guardrails over the host's record and decisions: a missing record
+// fails closed to the owner card, an aged outward ask with evidence closes directly, a young one
+// falls back to the owner card, and a missing reason is an error.
+func TestPlanCloseOutwardGuardrails(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	base := AskTodo{TodoID: "todo_ask_out", MachineID: "m", SessionID: "s1", CardSource: "decision_outward", Protected: true, AskedAt: now.Add(-25 * time.Hour)}
+	for _, tc := range []struct {
+		name      string
+		record    AskTodo
+		have      bool
+		self      string
+		reason    string
+		wantClose bool
+		wantCard  bool
+		wantErr   bool
+	}{
+		{"aged with evidence closes directly", base, true, "s1", "checked the source", true, false, false},
+		{"young with evidence falls back to card", AskTodo{TodoID: "todo_ask_out", MachineID: "m", SessionID: "s1", CardSource: "decision_outward", Protected: true, AskedAt: now.Add(-time.Hour)}, true, "s1", "checked", true, true, false},
+		{"missing reason is an error", base, true, "s1", "", false, false, true},
+		{"missing record needs the owner card", AskTodo{}, false, "s1", "checked", false, true, false},
+		{"another conversation needs the owner card", base, true, "s2", "checked", false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &planCloseHost{record: tc.record, have: tc.have}
+			close, card, decide, err := PlanClose(context.Background(), h, "m", tc.self, "todo_ask_out", now, tc.reason)
+			if (err != nil) != tc.wantErr || close != tc.wantClose || card != tc.wantCard || decide != nil {
+				t.Fatalf("PlanClose = close:%v card:%v decide:%v err:%v; want close:%v card:%v err:%v", close, card, decide, err, tc.wantClose, tc.wantCard, tc.wantErr)
+			}
+		})
+	}
+}
+
+type planCloseHost struct {
+	record AskTodo
+	have   bool
+}
+
+func (h *planCloseHost) LookupAskTodo(context.Context, string) (AskTodo, bool, error) {
+	return h.record, h.have, nil
+}
+func (h *planCloseHost) ClaimAnswer(context.Context, string) (bool, error) { return false, nil }
+func (h *planCloseHost) MarkAskerClosed(context.Context, string)           {}
+func (h *planCloseHost) ReleaseClaim(context.Context, string)              {}
+func (h *planCloseHost) Decisions(context.Context, string) ([]db.TodoDecisionRow, error) {
+	return nil, nil
+}
+func (h *planCloseHost) RelayDecision(context.Context, db.TodoDecisionRow, string) {}
+func (h *planCloseHost) TodoClosedOrMissing(string) bool                           { return false }
+func (h *planCloseHost) NotifyDropped(context.Context, string, string)             {}
+func (h *planCloseHost) Logf(string, ...any)                                       {}

@@ -2,6 +2,7 @@ package transcript
 
 import (
 	"crypto/sha256"
+	"fmt"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -544,4 +545,105 @@ func TestAssessTurnResumeSystemTurnsAndExclusions(t *testing.T) {
 			t.Fatalf("trimmed hash match reason=%q, want Eligible", reason)
 		}
 	})
+}
+
+func TestCodexRestartNoticeBoundary(t *testing.T) {
+	abort := parseCodexLine(11, []byte(`{"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}`), &Meta{})
+	if len(abort) != 1 || abort[0].Text != InterruptedNotice {
+		t.Fatalf("abort: %+v", abort)
+	}
+	items := append(resumeOwnerItems(), abort...)
+	if _, why := AssessTurnResume(items, false, "owner-1"); why != TurnResumeStopped {
+		t.Fatalf("without restart: %q", why)
+	}
+	for _, settled := range []bool{false, true} {
+		b, why := AssessTurnResumeWithCause(items, "owner-1", nil, proto.StopRestart, settled)
+		if why != TurnResumeEligible || b.LastSeq() != 11 || b.LastItemID() != abort[0].ID {
+			t.Fatalf("restart: %+v %q", b, why)
+		}
+	}
+	id := AutoResumeClientIDPrefix + "claim"
+	prompt := prompts.RenderAssistantAnswerAgain(prompts.AssistantAnswerAgain{Language: "English", Interrupted: true})
+	items = append(items, proto.Item{Seq: 12, Role: "user", Kind: proto.KindText, Text: prompt, ClientMsgID: id})
+	if _, why := AssessTurnResumeWithCause(items, "owner-1", nil, proto.StopRestart, true); why != TurnResumeStopped {
+		t.Fatalf("historical interrupt: %q", why)
+	}
+	answer := proto.Item{Seq: 13, Role: "assistant", Kind: proto.KindText, Text: "Final answer."}
+	if _, why := AssessTurnResumeSettled(append(items, answer), "owner-1", 11, nil, id); why != TurnResumeAlreadyAnswered {
+		t.Fatalf("claimed answer: %q", why)
+	}
+	stop := abort[0]
+	stop.Seq = 13
+	if _, why := AssessTurnResumeSettled(append(items, stop), "owner-1", 11, nil, id); why != TurnResumeStopped {
+		t.Fatalf("continuation stop: %q", why)
+	}
+}
+
+func TestRestartNoticeMaintenanceTail(t *testing.T) {
+	items := append(resumeOwnerItems(), proto.Item{ID: "abort", Seq: 11, Role: "system", Kind: proto.KindNotice, Text: InterruptedNotice})
+	for _, tc := range []struct {
+		tail proto.Item
+		want TurnResumeReason
+	}{
+		{proto.Item{Kind: proto.KindNotice, Role: "system", Text: CompactedNotice}, TurnResumeEligible},
+		{proto.Item{Kind: proto.KindNotice, Role: "system", Text: serverRestartFullPrefix}, TurnResumeEligible},
+		{proto.Item{Kind: proto.KindNotice, Role: "system", Text: InterruptedNotice}, TurnResumeStopped},
+		{proto.Item{Kind: proto.KindNotice, Role: "system", Text: CompactedNotice, Wake: true}, TurnResumeStopped},
+		{proto.Item{Kind: proto.KindText, Role: "assistant", Text: "Done."}, TurnResumeStopped},
+		{proto.Item{Kind: proto.KindToolUse, Role: "assistant", ToolUseID: "x"}, TurnResumeStopped},
+		{proto.Item{Kind: proto.KindText, Role: "user", ClientMsgID: "next"}, TurnResumeStopped},
+	} {
+		tc.tail.ID, tc.tail.Seq = "after", 12
+		b, why := AssessTurnResumeWithCause(append(items, tc.tail), "owner-1", nil, proto.StopRestart, false)
+		if why != tc.want || why == TurnResumeEligible && b.LastItemID() != "abort" {
+			t.Fatalf("tail=%+v reason=%q checkpoint=%q", tc.tail, why, b.LastItemID())
+		}
+	}
+}
+
+// Codex records the end of a command it kills on shutdown behind the interruption.
+func TestRestartNoticeCommandTail(t *testing.T) {
+	const abort = `{"timestamp":"2026-01-01T00:00:10.027Z","type":"event_msg","payload":{"type":"turn_aborted","turn_id":"t1","reason":"interrupted"}}`
+	command := func(status string, exit, secs int) string {
+		return fmt.Sprintf(`{"timestamp":"2026-01-01T00:00:10.031Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"CommandExecution","id":"exec-1","command":["/bin/sh","-lc","make report"],"status":%q,"aggregated_output":"part","exit_code":%d,"duration":{"secs":%d,"nanos":0}}}}`, status, exit, secs)
+	}
+	const backgrounded = `{"timestamp":"2026-01-01T00:00:05Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"CommandExecution","id":"exec-1","command":["/bin/sh","-lc","make report"],"status":"backgrounded"}}}`
+	for _, tc := range []struct {
+		name     string
+		lines    []string
+		want     TurnResumeReason
+		dangling int
+	}{
+		{"killed", []string{abort, command("failed", -1, 9)}, TurnResumeEligible, 1},
+		{"finished", []string{abort, command("completed", 0, 9)}, TurnResumeEligible, 0},
+		{"backgrounded, then killed", []string{backgrounded, abort, command("failed", -1, 5)}, TurnResumeEligible, 1},
+		{"started after the interruption", []string{abort, command("completed", 0, 0)}, TurnResumeStopped, 0},
+		{"second stop", []string{abort, command("failed", -1, 9), abort}, TurnResumeStopped, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items, notice, meta := resumeOwnerItems(), "", &Meta{Codex: true}
+			for i, line := range tc.lines {
+				parsed := parseCodexLine(11+i, []byte(line), meta)
+				if line == abort && notice == "" {
+					notice = parsed[0].ID
+				}
+				items = append(items, parsed...)
+			}
+			if _, why := AssessTurnResume(items, false, "owner-1"); why != TurnResumeStopped {
+				t.Fatalf("without restart: %q", why)
+			}
+			b, why := AssessTurnResumeWithCause(items, "owner-1", nil, proto.StopRestart, false)
+			if why != tc.want {
+				t.Fatalf("reason=%q, want %q", why, tc.want)
+			}
+			if why == TurnResumeEligible && (b.LastItemID() != notice || len(b.DanglingCalls()) != tc.dangling) {
+				t.Fatalf("checkpoint=%q dangling=%+v", b.LastItemID(), b.DanglingCalls())
+			}
+			for _, call := range b.DanglingCalls() {
+				if !call.EndedAtRestart() || call.Summary() == "" {
+					t.Fatalf("killed command: %+v", call)
+				}
+			}
+		})
+	}
 }

@@ -42,7 +42,7 @@ import {
   publicPlacementsSnapshot,
   type PublicPlacements,
 } from "../../lib/ui-placements-client";
-import { scopePlacementEdit } from "../../lib/ui-placements-edits";
+import { scopePlacementEdit, type WebPlacementOp } from "../../lib/ui-placements-edits";
 import {
   WEB_UI_PLACEMENT_REGISTRY,
   type WebUIPlacementRegion,
@@ -51,18 +51,17 @@ import {
   uIPlacementEntryVariantID,
   uIPlacementID,
   uIPlacementManagerID,
-  uIPlacementPresetID,
   uIPlacementRegionID,
   uIPlacementRevision,
   uIPlacementScope,
+  UIPLACEMENT_TEMPLATES,
   uIPlacementSlotID,
   uIPlacementVariantID,
   type UIPlacementBucket,
   type UIPlacementID,
-  type UIPlacementOp,
   type UIPlacementOwnerRef,
   type UIPlacementPatch,
-  type UIPlacementPreset,
+  type UIPlacementPlan,
   type UIPlacementVisibility,
 } from "../../lib/ui-placements-wire";
 import {
@@ -129,9 +128,11 @@ function makeSnapshot(opts?: {
   withSecondEntry?: boolean;
   withAdoptableShare?: boolean;
   variantChoices?: string[];
+  headerLimit?: number | null;
 }): PublicPlacements {
   const rev = opts?.revision ?? "rev-1";
   const baselineVariant = opts?.variantChoices?.includes("default") ? { variant: uIPlacementVariantID("default") } : {};
+  const limitField = opts?.headerLimit === null ? {} : { limit: opts?.headerLimit ?? 4 };
   const headerRegularEntries = [
     { id: TASKS_ID, visibility: "pinned" as const, binding: { hosts: ["web"] as ("web")[] } },
     ...(opts?.withSecondEntry
@@ -160,14 +161,14 @@ function makeSnapshot(opts?: {
           region_id: uIPlacementRegionID("core/conversation.header"),
           scope: uIPlacementScope("global"),
           entries: headerRegularEntries,
-          limit: 4,
+          ...limitField,
           ...baselineVariant,
         },
         {
           region_id: uIPlacementRegionID("core/conversation.header"),
           scope: uIPlacementScope("compact"),
           entries: headerCompactEntries,
-          limit: 4,
+          ...limitField,
         },
       ],
       overrides: opts?.headerRegularOverrides ?? [],
@@ -179,14 +180,14 @@ function makeSnapshot(opts?: {
           region_id: uIPlacementRegionID("core/conversation.header"),
           scope: uIPlacementScope("global"),
           entries: recRegularEntries,
-          limit: 4,
+          ...limitField,
           ...baselineVariant,
         },
         {
           region_id: uIPlacementRegionID("core/conversation.header"),
           scope: uIPlacementScope("compact"),
           entries: headerCompactEntries,
-          limit: 4,
+          ...limitField,
         },
       ],
       ...(opts?.variantChoices
@@ -241,12 +242,25 @@ const flush = async (times = 8) => {
 let host: HTMLDivElement;
 let root: Root;
 
+/** A popover or dialog by its test ID. They are drawn beside the page, so looking there first spares searching the page. */
+const overlay = (testId: string): HTMLElement | null => {
+  const selector = `[data-testid="${testId}"]`;
+  for (const el of document.body.children) {
+    if (el === host) continue;
+    const found = el.matches(selector) ? el : el.querySelector(selector);
+    if (found) return found as HTMLElement;
+  }
+  return document.body.querySelector<HTMLElement>(selector);
+};
+
 beforeAll(async () => {
   await loadPages();
 }, 60_000);
 
 beforeEach(async () => {
   localStorage.clear();
+  // The complete workbench. The default, with advanced options off, is in layout-workbench/advanced-options.test.tsx.
+  localStorage.setItem("persona.ui-layout.advanced-options", "1");
   resetHiddenNavPages();
   resetSidebarPrefs();
   adoptOverview([]);
@@ -284,12 +298,18 @@ async function seedLivePlacements(
   initial: PublicPlacements,
   onPatch?: (patch: UIPlacementPatch) => Response | Promise<Response>,
   extraFeatures: readonly string[] = [],
+  onPlan?: (url: URL) => Response | Promise<Response>,
 ) {
   const patches: UIPlacementPatch[] = [];
   let current = initial;
   setPairedToken("test-token");
   const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const pathname = new URL(String(input), window.location.origin).pathname;
+    const url = new URL(String(input), window.location.origin);
+    const pathname = url.pathname;
+    if (pathname === "/api/v1/navigation/placements/plan") {
+      if (onPlan) return onPlan(url);
+      return Response.json({ error: "unsupported" }, { status: 404 });
+    }
     if (pathname !== PLACEMENTS_PATH) return Response.json({});
     if (init?.method === "PATCH") {
       const body = JSON.parse(String(init.body)) as UIPlacementPatch;
@@ -322,8 +342,8 @@ async function seedLivePlacements(
   return { fetcher, patches, socket, setCurrent: (next: PublicPlacements) => { current = next; } };
 }
 
-/** Validate a wire op against schema/wire/ui-placements.schema.json and server/internal/assistant/uiplacements/edit.go. */
-function assertValidWireOp(op: UIPlacementOp) {
+/** Check the shared placement operations and the Web recovery operation against their wire contracts. */
+function assertValidWireOp(op: WebPlacementOp) {
   if (op.op === "adopt_recommendation") {
     expect(op.confirmed.length).toBeGreaterThan(0);
     for (const c of op.confirmed) {
@@ -343,11 +363,27 @@ function assertValidWireOp(op: UIPlacementOp) {
     }
     return;
   }
-  if (op.op === "undo_grouped_adoption") {
+  if (op.op === "undo_grouped_adoption" || op.op === "swap_custom") {
     expect(op.revision.length).toBeGreaterThan(0);
     return;
   }
+  if (op.op === "switch_template") {
+    expect(op.revision.length).toBeGreaterThan(0);
+    expect(UIPLACEMENT_TEMPLATES).toContain(op.template);
+    return;
+  }
   if (op.op === "adopt_timeline_baseline") {
+    expect(op.revision.length).toBeGreaterThan(0);
+    expect(op.recommendation_digest.length).toBeGreaterThan(0);
+    return;
+  }
+  if (op.op === "apply_plan") {
+    expect(op.revision.length).toBeGreaterThan(0);
+    expect(op.plan_digest.length).toBeGreaterThan(0);
+    expect(op.selected.length).toBeGreaterThan(0);
+    return;
+  }
+  if (op.op === "take_over_timeline") {
     expect(op.revision.length).toBeGreaterThan(0);
     expect(op.recommendation_digest.length).toBeGreaterThan(0);
     return;
@@ -397,8 +433,20 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     );
     const validCategories = new Set(Object.values(SETTINGS_CATEGORY_GROUPS).flat());
 
-    expect(WORKBENCH_REGIONS.length).toBe(56);
+    expect(WORKBENCH_REGIONS.length).toBe(69);
     for (const id of [
+      "core/conversation.header-actions",
+      "core/conversation.header-overflow",
+      "core/settings.meeting-auto-join",
+      "core/composer.attachment-preview-tools",
+      "core/message.attachment-actions",
+      "core/conversation.side-chat-actions",
+      "core/conversation.search-topics-and-pins",
+      "core/extensions.published-pages-toolbar",
+      "core/knowledge.toolbar",
+      "core/execution.pool-studio-actions",
+      "core/devices.screen-sharing-toolbar",
+      "core/shell.desktop-and-spatial-chrome",
       "core/agents.launch-bar",
       "core/composer.trailing-actions",
       "core/composer.draft-tools",
@@ -495,7 +543,7 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     const convRegion = WORKBENCH_REGIONS.find((r) => r.id === "core/navigation.sidebar-conversations")!;
     const convDefaults = Object.fromEntries(convRegion.items.filter((i) => !i.hostProtected).map((i) => [i.id, i.defaultVisibility]));
     expect(convDefaults).toMatchObject({
-      "core/navigation.conversation-status-counts": "pinned",
+      "core/navigation.conversation-status-counts": "hidden",
       "core/navigation.conversation-hover-card": "pinned",
       "core/navigation.conversation-view-all": "pinned",
       "core/navigation.conversation-pinned-section": "pinned",
@@ -506,17 +554,17 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
       "core/navigation.conversation-direction-details": "pinned",
       "core/navigation.conversation-row-todo-tag": "pinned",
       "core/navigation.conversation-row-machine": "hidden",
-      "core/navigation.conversation-row-origin": "pinned",
+      "core/navigation.conversation-row-origin": "hidden",
       "core/navigation.conversation-row-timestamp": "pinned",
       "core/navigation.conversation-row-secondary-hints": "pinned",
-      "core/navigation.conversation-row-direction-badge": "pinned",
+      "core/navigation.conversation-row-direction-badge": "hidden",
       "core/navigation.conversation-create-direction": "hidden",
     });
     const hoverCardRegion = WORKBENCH_REGIONS.find((r) => r.id === "core/navigation.sidebar-hover-card")!;
     expect(hoverCardRegion.items.filter((i) => !i.hostProtected).map((i) => [i.id, i.defaultVisibility])).toEqual([
       ["core/navigation.hover-preview", "pinned"],
       ["core/navigation.hover-chips", "pinned"],
-      ["core/navigation.hover-activity", "pinned"],
+      ["core/navigation.hover-activity", "hidden"],
       ["core/navigation.hover-machine", "pinned"],
       ["core/navigation.hover-workspace", "pinned"],
       ["core/navigation.hover-branch", "pinned"],
@@ -536,13 +584,14 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     expect(sidebarAgentsRegion.items.map((i) => [i.id, i.defaultVisibility])).toEqual([
       ["core/navigation.sidebar-agents-section", "pinned"],
       ["core/navigation.sidebar-agents-counts", "pinned"],
-      ["core/navigation.sidebar-agents-pinned-chip", "pinned"],
+      ["core/navigation.sidebar-agents-pinned-chip", "hidden"],
       ["core/navigation.sidebar-agents-display", "pinned"],
       ["core/navigation.sidebar-agents-add", "pinned"],
-      ["core/navigation.sidebar-history", "pinned"],
+      ["core/navigation.sidebar-history", "hidden"],
       ["core/navigation.sidebar-terminal", "pinned"],
       ["core/navigation.sidebar-agents-archives", "hidden"],
       ["core/navigation.sidebar-agents-mark-all-seen", "hidden"],
+      ["core/navigation.sidebar-agents-snoozed", "hidden"],
     ]);
     const sidebarFooterRegion = WORKBENCH_REGIONS.find((r) => r.id === "core/navigation.sidebar-footer")!;
     expect(sidebarFooterRegion.items.map((i) => [i.id, i.defaultVisibility])).toEqual([
@@ -790,7 +839,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     // Zero network requests, zero localStorage writes, zero pseudo module power switches!
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(setItemSpy).not.toHaveBeenCalled();
-    expect(host.querySelectorAll('[role="switch"]')).toHaveLength(0);
+    expect(host.querySelectorAll('[role="switch"]:not([data-testid="uil-advanced-toggle"])')).toHaveLength(0);
   });
 
   it("keeps identical header folding (ChatHeaderActions + overflow) at 54% zoom and 100% zoom via pre-scale logical width", async () => {
@@ -907,7 +956,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     });
     expect([...host.querySelectorAll<HTMLElement>("[data-copy-target]")].map((item) => item.dataset.copyTarget).sort()).toEqual([
       "android:compact", "android:regular", "compact", "harmony:compact", "harmony:regular", "ios:compact", "ios:regular",
-      "macos:regular", "regular", "web:compact", "web:regular",
+      "regular", "web:compact", "web:regular",
     ]);
     expect(host.querySelector('[data-copy-target="android:regular"]')?.textContent).toBe("Android · All Large Screens");
     expect(host.querySelector('[data-copy-target="harmony:regular"]')?.textContent).toBe("HarmonyOS · All Large Screens");
@@ -927,6 +976,37 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     for (const op of patches[3].operations) {
       if ("target" in op) expect(op.target.scope).toBe("web:compact");
     }
+  });
+
+  it("recovers without a reload when the assistant connects after the page, and says so while it is away", async () => {
+    const reads = vi.fn();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      if (!String(input).includes(PLACEMENTS_PATH)) return Response.json({});
+      reads();
+      return Response.json(makeSnapshot({ revision: "rev-1" }));
+    }));
+    setPairedToken("late-assistant");
+    connect();
+    FakeSocket.last.onopen!();
+    FakeSocket.last.push({ type: "hello", features: [], ui_placements_owner: OWNER });
+    await act(async () => { root.render(<InterfaceLayoutPage />); });
+    await flush();
+    const banner = () => host.querySelector<HTMLElement>('[data-testid="uil-readonly-banner"]');
+    const locked = () => host.querySelector<HTMLButtonElement>(`[data-vis-btn="${CONVERSATION_TASKS}:more"]`)?.disabled;
+    expect(banner()?.dataset.reason).toBe("owner_unavailable");
+    expect(banner()?.textContent).toContain("Editing resumes by itself"); // first: the notice is one cut line
+    expect(locked()).toBe(true);
+    expect(reads).not.toHaveBeenCalled();
+
+    await act(async () => { FakeSocket.last.push({ type: "features_changed", features: [UI_PLACEMENTS_FEATURE], ui_placements_owner: OWNER }); });
+    await flush();
+    expect(banner()).toBeNull();
+    expect(locked()).toBe(false);
+    expect(reads).toHaveBeenCalledTimes(1);
+
+    await act(async () => { FakeSocket.last.push({ type: "features_changed", features: [], ui_placements_owner: OWNER }); });
+    expect(banner()?.dataset.reason).toBe("owner_unavailable");
+    expect(locked()).toBe(true);
   });
 
   it("handles legacy Hub (!ui_placements_v1), offline carrier (503), and 409 conflict without fake writes", async () => {
@@ -1058,12 +1138,16 @@ describe("InterfaceLayoutPage runtime behavior", () => {
   });
 
   it("adopts chat width only on regular Web and previews the saved header action", async () => {
-    const initial = makeSnapshot();
+    const initial = makeSnapshot({ headerLimit: null });
     const id = uIPlacementID(CONVERSATION_CHAT_WIDTH);
     const region = { scope: uIPlacementScope("web:regular"), region_id: uIPlacementRegionID("core/conversation.header") };
     const bucket: UIPlacementBucket = { ...region, entries: [{ id, visibility: "hidden", binding: { hosts: ["web"] } }] };
     initial.recommendation.baseline.push(bucket);
-    const saved = makeSnapshot({ revision: "rev-2", headerRegularOverrides: [{ ...region, entries: [{ id, visibility: "pinned" }] }] });
+    const saved = makeSnapshot({
+      revision: "rev-2",
+      headerLimit: null,
+      headerRegularOverrides: [{ ...region, entries: [{ id, visibility: "pinned" }] }],
+    });
     saved.recommendation = initial.recommendation;
     saved.layout.baseline.push(bucket);
     const seeded = await seedLivePlacements(initial, () => {
@@ -1089,6 +1173,72 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await flush();
     expect(host.querySelector(preview)).toBeNull();
     expect(host.querySelector(row)).toBeNull();
+
+    // When a limit of 4 is configured on regular Web (which already has 5 pinned defaults ahead of it),
+    // the pinned Chat width action spills into More and remains reachable from the header More menu.
+    const limitedSaved = makeSnapshot({
+      revision: "rev-3",
+      headerLimit: 4,
+      headerRegularOverrides: [{ ...region, entries: [{ id, visibility: "pinned" }] }],
+    });
+    limitedSaved.recommendation.baseline.push(bucket);
+    limitedSaved.layout.baseline.push(bucket);
+    act(() => root.unmount());
+    resetStore();
+    root = createRoot(host);
+    await seedLivePlacements(limitedSaved);
+    await act(async () => root.render(<InterfaceLayoutPage />));
+    await flush();
+    const limitedHeader = host.querySelector<HTMLElement>('[data-testid="uil-preview-chat-header"]')!;
+    expect(host.querySelector(preview)).toBeNull();
+    expect(limitedHeader.dataset.headerOverflowIds?.split(",")).toContain(CONVERSATION_CHAT_WIDTH);
+    const moreBtn = limitedHeader.querySelector<HTMLButtonElement>('[data-ui-placement="protected/header.more"] button')!;
+    await act(async () => moreBtn.click());
+    const moreLabels = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((el) => el.textContent);
+    expect(moreLabels).toContain("Chat width");
+  });
+
+  it("manages fixed header actions and overflow items from the layout page", async () => {
+    const actionId = uIPlacementID("core/conversation.team");
+    const overflowId = uIPlacementID("core/conversation.mark-read");
+    const actionRegion = {
+      scope: uIPlacementScope("web:regular"),
+      region_id: uIPlacementRegionID("core/conversation.header-actions"),
+    };
+    const overflowRegion = {
+      scope: uIPlacementScope("web:regular"),
+      region_id: uIPlacementRegionID("core/conversation.header-overflow"),
+    };
+    const initial = makeSnapshot();
+    initial.recommendation.baseline.push(
+      { ...actionRegion, entries: [{ id: actionId, visibility: "hidden", binding: { hosts: ["web"] } }] },
+      { ...overflowRegion, entries: [{ id: overflowId, visibility: "more", binding: { hosts: ["web"] } }] },
+    );
+    const seeded = await seedLivePlacements(initial);
+    await act(async () => root.render(<InterfaceLayoutPage />));
+    await flush();
+
+    const actionRow = host.querySelector<HTMLElement>(`[data-deck-row="${actionId}"]`);
+    const overflowRow = host.querySelector<HTMLElement>(`[data-deck-row="${overflowId}"]`);
+    expect(actionRow).not.toBeNull();
+    expect(overflowRow).not.toBeNull();
+    expect(actionRow?.getAttribute("data-entry-source")).toBe("adoptable");
+    expect(overflowRow?.getAttribute("data-entry-source")).toBe("adoptable");
+
+    await act(async () => host.querySelector<HTMLButtonElement>(`[data-vis-btn="${actionId}:pinned"]`)!.click());
+    await flush();
+    expect(seeded.patches[0]?.operations).toMatchObject([
+      { op: "adopt_recommendation", confirmed: expect.any(Array) },
+      { op: "set_visibility", target: { ...actionRegion, id: actionId }, visibility: "pinned" },
+    ]);
+
+    await act(async () => host.querySelector<HTMLButtonElement>(`[data-vis-btn="${overflowId}:hidden"]`)!.click());
+    await flush();
+    expect(seeded.patches.at(-1)?.operations).toContainEqual({
+      op: "set_visibility",
+      target: { ...overflowRegion, id: overflowId },
+      visibility: "hidden",
+    });
   });
 
   it("supports adoptable recommendations, keyboard ArrowDown reorder, and real sidebar-pages.ts grouped nav with zero double write", async () => {
@@ -1182,6 +1332,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
   });
 
   it("supports non-fullscreen Feed filters, fullscreen Figma portal + 340px inspector + Escape, FloatBar portal, and SettingsV2Shell return banner", async () => {
+    localStorage.setItem("persona.sidebar-enabled-pages", JSON.stringify(["home", "inbox", "kb", "settings"]));
     setRoster({
       default: "m-owner",
       managers: [{ id: "m-owner", name: "Nova", online: true, builtin: true } as Manager],
@@ -1204,9 +1355,10 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await flush();
 
     // Non-fullscreen Feed shows all enabled public regions + 1 assistant-private Saved Prompts region;
-    // the 4 module-only regions (trailing-actions/voice, online-meetings/recording, health-starter/health,
-    // direction-okr/task-workspace) stay hidden when their modules are not registered/enabled.
-    // Filter to "agents" narrows to 6 regions, and "workspace" narrows to 18 enabled regions.
+    // the 4 module-only regions (online-meetings/recording, health-starter/health,
+    // direction-okr/task-workspace, meeting-auto-join/lark) stay hidden when their modules are not registered/enabled.
+    // composer.trailing-actions stays visible because the quota ring has no module dependency.
+    // Filter to "agents" narrows to 6 regions, and "workspace" narrows to 22 enabled regions.
     expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(WORKBENCH_REGIONS.length - 4 + 1);
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-feed-filter="agents"]')!.click();
@@ -1217,7 +1369,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       host.querySelector<HTMLButtonElement>('[data-feed-filter="workspace"]')!.click();
     });
     await flush();
-    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(18);
+    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(23);
 
     // Expand "More" (collapsed by default to match real Sidebar 1:1), then click nav:kb -> opens Notion 36px FloatBar portaled to document.body
     const moreToggle1 = host.querySelector<HTMLButtonElement>('[data-preview-more-toggle="true"]');
@@ -2156,6 +2308,8 @@ describe("InterfaceLayoutPage runtime behavior", () => {
   });
 
   it("edits and resets visibility in Region Quick-Edit and keeps the single-control popover mutually exclusive", async () => {
+    localStorage.setItem("persona.sidebar-enabled-pages", JSON.stringify(["home", "inbox", "kb", "settings"]));
+    adoptSidebarPrefs({ order: ["home", "inbox", "kb", "settings"], shown: ["home"], hidden: [] });
     const { patches, popover } = await openHeaderQuickEdit();
     await act(async () => {
       popover.querySelector<HTMLButtonElement>(`[data-rpop-vis="${CONVERSATION_TASKS}:hidden"]`)!.click();
@@ -2308,6 +2462,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       webEntry("core/agents.row-open-split", "more"),
       webEntry("core/agents.row-pin", "more"),
       webEntry("core/agents.row-select", "hidden"),
+      webEntry("core/agents.row-snooze", "hidden"),
       ...[
         "core/agents.row-rename",
         "core/agents.row-mute",
@@ -2422,10 +2577,15 @@ describe("InterfaceLayoutPage runtime behavior", () => {
 
     const filePreviewDef = WORKBENCH_REGIONS.find((r) => r.id === "core/files.preview-toolbar")!;
     const filePreviewResolved = resolveWorkbenchRegion(filePreviewDef, upgradedSnap, uIPlacementScope("web:regular"), "regular");
+    expect(filePreviewResolved.items.find((e) => e.item.id === "core/files.publish-review")?.visibility).toBe("pinned");
     expect(filePreviewResolved.items.find((e) => e.item.id === "core/files.preview-reload")?.visibility).toBe("hidden");
     expect(filePreviewResolved.items.find((e) => e.item.id === "core/files.preview-history")?.visibility).toBe("hidden");
     expect(filePreviewResolved.items.find((e) => e.item.id === "core/files.view-mode")?.visibility).toBe("pinned");
     expect(filePreviewResolved.items.find((e) => e.item.id === "core/files.preview-port")?.visibility).toBe("pinned");
+    const taskOutcomesDef = WORKBENCH_REGIONS.find((r) => r.id === "core/usage.task-outcomes")!;
+    const taskOutcomesResolved = resolveWorkbenchRegion(taskOutcomesDef, upgradedSnap, uIPlacementScope("web:regular"), "regular");
+    expect(taskOutcomesResolved.items).toHaveLength(16);
+    expect(taskOutcomesResolved.items.every((e) => e.visibility === "hidden")).toBe(true);
 
     // Mount full page with upgraded pre-Phase-5 snapshot
     const { patches } = await seedLivePlacements(upgradedSnap);
@@ -2446,15 +2606,25 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     // The two opt-in roundtable actions and the result links in Messages (#18605) add three.
     // The per-chat context window presets and apply-global button (#41052) add two.
     // The question outline pinned above conversations (core/conversation.question-outline, #38708) adds one.
-    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("46");
+    // Message reactions add one opt-in footer entry.
+    // Unadopted core/usage.task-outcomes entries (7 existing and 9 review controls) ship hidden in WEB_UI_PLACEMENTS_RELEASED.
+    // The Standard template (#44011) hides seventeen more on a wide window.
+    // The editor includes the bundled project groups entry even when the older recommendation omits it (#43899).
+    // Agent session snooze (core/agents.row-snooze + core/navigation.sidebar-agents-snoozed, #44352) adds two opt-in hidden entries.
+    // Per-turn referenced memories capsule (core/message.turn-memory, #45551) adds one opt-in hidden entry.
+    // Decision custom reply image picker button (core/conversation.decision-reply-images, #45841) adds one opt-in hidden entry.
+    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("86");
+    expect(host.querySelector('[data-vis-btn="core/agents.worktree-project-groups:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/conversation.new-segment:more"]')?.getAttribute("aria-pressed")).toBe("true");
-    // Auto Rename, the row direction badge, the direction view switcher, inbox hand-off images, Keep in Unread, and Select are all opt-in.
+    // Auto Rename, the row direction badge, the direction view switcher, inbox hand-off images, decision reply images, Keep in Unread, Select, and Snooze are all opt-in.
     expect(host.querySelector('[data-vis-btn="core/agents.row-promote-unread:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/agents.row-select:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(host.querySelector('[data-vis-btn="core/agents.row-snooze:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/inbox.handoff-images:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(host.querySelector('[data-vis-btn="core/conversation.decision-reply-images:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/conversation.auto-rename:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/navigation.conversation-row-machine:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
-    expect(host.querySelector('[data-vis-btn="core/navigation.conversation-row-direction-badge:pinned"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(host.querySelector('[data-vis-btn="core/navigation.conversation-row-direction-badge:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/navigation.conversation-create-direction:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/composer.follow-up-mode:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/composer.draft-preview:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
@@ -2472,7 +2642,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       host.querySelector<HTMLButtonElement>('[data-scene-btn="agents"]')!.click();
     });
     await flush();
-    expect(host.querySelectorAll('[data-uil-slot="core/agents.directory-actions"] [data-ui-placement]')).toHaveLength(7);
+    expect(host.querySelectorAll('[data-uil-slot="core/agents.directory-actions"] [data-ui-placement]')).toHaveLength(6);
     expect(host.querySelector('[data-testid="uil-agents-dir-more"]')).not.toBeNull();
     expect(host.querySelectorAll('[data-uil-slot="core/agents.row-menu"] [data-ui-placement]')).toHaveLength(7);
     expect(host.querySelector('[data-testid="uil-agents-row-more-toggle"]')).not.toBeNull();
@@ -2481,7 +2651,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(host.querySelector('[data-uil-slot="core/agents.launch-bar"]')).toBeNull();
     expect(host.querySelector('[data-uil-slot="core/agents.workspace-board-toolbar"]')).toBeNull();
 
-    // Expanding Directory overflow menu makes all 11 unadopted controls reachable (7 exposed + 4 in menu).
+    // Expanding Directory overflow menu makes all 11 unadopted controls reachable (6 exposed + 5 in menu).
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-testid="uil-agents-dir-more"]')!.click();
     });
@@ -2554,11 +2724,11 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(restore()).toBeNull();
   });
 
-  it("renders 1:1 sidebar navigation parity (useTodosSplit tasks, custom groups, hidden pages) with zero fetches and supports Phase 7-0 sidebar Agents/Footer inline popovers & atomic adoption", async () => {
+  it("renders 1:1 sidebar navigation parity (useTodosSplit tasks, custom groups, hidden pages) with zero fetches", async () => {
     const fetchSpy = vi.fn(() => Promise.resolve(Response.json({})));
     vi.stubGlobal("fetch", fetchSpy);
 
-    // 1. Enable tasks split on roster + user custom group "Personal" + hide "review-center" (and attempt hiding protected "settings").
+    // Enable tasks split on roster + user custom group "Personal" + hide "review-center" (and attempt hiding protected "settings").
     setRoster({
       default: "m-owner",
       managers: [
@@ -2571,14 +2741,14 @@ describe("InterfaceLayoutPage runtime behavior", () => {
         } as Manager,
       ],
     });
+    localStorage.setItem("persona.sidebar-enabled-pages", JSON.stringify(["home", "inbox", "tasks", "settings", "kb", "routines", "machines"]));
     adoptSidebarPrefs({
       order: ["home", "inbox", "tasks", "settings", "kb", "routines", "machines"],
       groups: [{ id: "u:personal", title: "Personal" }],
-      assign: { settings: "", kb: "u:personal" },
+      assign: { tasks: "", settings: "", kb: "u:personal" },
       hidden: ["routines", "machines"],
     });
     setNavPageHidden("review-center", true);
-    setNavPageHidden("settings", true);
     // Clear any store-level setup calls (e.g. onDefaultManager listeners fired by setRoster above);
     // rendering InterfaceLayoutPage itself must trigger zero network fetches.
     fetchSpy.mockClear();
@@ -2591,7 +2761,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     // Zero network requests on pure preview render!
     expect(fetchSpy).not.toHaveBeenCalled();
 
-    // 1:1 nav parity: shows "tasks" instead of legacy "todos", preserves custom "Personal" group, hides "review-center", keeps protected "settings".
+    // 1:1 nav parity: shows "tasks" instead of legacy "todos", preserves custom "Personal" group, hides "review-center", shows enabled "settings".
     expect(host.querySelector('[data-ui-placement="nav:tasks"]')).not.toBeNull();
     expect(host.querySelector('[data-ui-placement="nav:todos"]')).toBeNull();
     expect(host.querySelector('[data-ui-placement="nav:review-center"]')).toBeNull();
@@ -2601,17 +2771,17 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(personalGroup!.textContent).toContain("Personal");
     expect(personalGroup!.querySelector('[data-ui-placement="nav:kb"]')).not.toBeNull();
 
-    // 1:1 sidebar chrome: protected Collapse button, conversation status counts/hover-card/view-all, Agents section + 2·6·3 + chip + ... + + + History + Terminal, Footer Spaces + Usage strip.
+    // 1:1 sidebar chrome: protected Collapse button, conversation hover-card/view-all, Agents section + 2·6·3 + ... + + + Terminal (status counts, chip and History start hidden, #44011), Footer Spaces + Usage strip.
     expect(host.querySelector('[data-ui-placement="protected/sidebar.collapse"][data-ui-protected="true"]')).not.toBeNull();
-    expect(host.querySelector('[data-ui-placement="core/navigation.conversation-status-counts"]')).not.toBeNull();
+    expect(host.querySelector('[data-ui-placement="core/navigation.conversation-status-counts"]')).toBeNull();
     expect(host.querySelector('[data-ui-placement="core/navigation.conversation-hover-card"]')).not.toBeNull();
     expect(host.querySelector('[data-ui-placement="core/navigation.conversation-view-all"]')).not.toBeNull();
     expect(host.querySelector('[data-uil-slot="core/navigation.sidebar-agents"]')).not.toBeNull();
     expect(host.querySelector('[data-ui-placement="core/navigation.sidebar-agents-counts"]')?.textContent).toContain("2");
-    expect(host.querySelector('[data-ui-placement="core/navigation.sidebar-agents-pinned-chip"]')).not.toBeNull();
+    expect(host.querySelector('[data-ui-placement="core/navigation.sidebar-agents-pinned-chip"]')).toBeNull();
     expect(host.querySelector('[data-ui-placement="core/navigation.sidebar-agents-display"]')).not.toBeNull();
     expect(host.querySelector('[data-ui-placement="core/navigation.sidebar-agents-add"]')).not.toBeNull();
-    expect(host.querySelector('[data-ui-placement="core/navigation.sidebar-history"]')).not.toBeNull();
+    expect(host.querySelector('[data-ui-placement="core/navigation.sidebar-history"]')).toBeNull();
     expect(host.querySelector('[data-ui-placement="core/navigation.sidebar-terminal"]')).not.toBeNull();
     expect(host.querySelector('[data-uil-slot="core/navigation.sidebar-footer"]')).not.toBeNull();
     expect(host.querySelector('[data-ui-placement="core/navigation.sidebar-spaces"]')).not.toBeNull();
@@ -2619,11 +2789,10 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(usageStrip).not.toBeNull();
     expect(usageStrip!.textContent).toContain("Codex");
     expect(usageStrip!.textContent).toContain("Antigravity");
+  });
 
-    // 2. Seed pre-Phase-7 baseline (sidebar-conversations has only 2 old entries; sidebar-agents & sidebar-footer absent in layout.baseline, present in recommendation.baseline).
-    act(() => root.unmount());
-    root = createRoot(host);
-    resetStore();
+  it("supports Phase 7-0 sidebar Agents/Footer inline popovers & atomic adoption", async () => {
+    // Seed pre-Phase-7 baseline (sidebar-conversations has only 2 old entries; sidebar-agents & sidebar-footer absent in layout.baseline, present in recommendation.baseline).
     const base = makeSnapshot({ withSecondEntry: true });
     const webEntry = (id: string, visibility: UIPlacementVisibility) => ({
       id: uIPlacementID(id),
@@ -2687,7 +2856,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       },
     };
 
-    // Unadopted Phase 7-0 entries must resolve as visible ("pinned"), NOT falsely hidden!
+    // Unadopted Phase 7-0 entries resolve as released: the status counts hidden (#44011), the others on the page.
     const convRes = resolveWorkbenchRegion(
       WORKBENCH_REGIONS.find((r) => r.id === "core/navigation.sidebar-conversations")!,
       phase7Snap,
@@ -2696,7 +2865,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     );
     expect(convRes.items.find((e) => e.item.id === "core/navigation.conversation-status-counts")).toMatchObject({
       source: "adoptable",
-      visibility: "pinned",
+      visibility: "hidden",
     });
     expect(convRes.items.find((e) => e.item.id === "core/navigation.conversation-hover-card")).toMatchObject({
       source: "adoptable",
@@ -2726,7 +2895,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     const agentsPop = document.body.querySelector<HTMLElement>('[data-testid="uil-region-popover"]')!;
     expect(agentsPop).not.toBeNull();
     expect(agentsPop.dataset.popoverRegion).toBe("core/navigation.sidebar-agents");
-    expect(agentsPop.querySelectorAll("[data-rpop-row]")).toHaveLength(9);
+    expect(agentsPop.querySelectorAll("[data-rpop-row]")).toHaveLength(10); // with the Snoozed section (#44352)
 
     await act(async () => {
       agentsPop.querySelector<HTMLButtonElement>('[data-rpop-vis="core/navigation.sidebar-history:hidden"]')!.click();
@@ -2819,268 +2988,6 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       visibility: "hidden",
     });
     for (const op of patches[2].operations) assertValidWireOp(op);
-  });
-
-  it("supports one-click Restore All Defaults with confirmation, pre-reset history snapshot, atomic public PATCH, and optional private/sidebar/overview reset", async () => {
-    const scope = uIPlacementScope("web:regular");
-    const webEntry = (id: string, visibility: UIPlacementVisibility) => ({
-      id: uIPlacementID(id),
-      visibility,
-      binding: { hosts: ["web"] as ("web")[] },
-    });
-
-    // 1. When active scope is at defaults (and sidebar/overview default), Restore defaults trigger is disabled.
-    const defaultSnap = makeSnapshot({ withSecondEntry: true });
-    await seedLivePlacements(defaultSnap);
-    await act(async () => {
-      root.render(<InterfaceLayoutPage />);
-    });
-    await flush();
-
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-tools-trigger"]')!.click());
-    const restoreBtnDefault = host.querySelector<HTMLButtonElement>('[data-testid="uil-restore-all-trigger"]')!;
-    expect(restoreBtnDefault).not.toBeNull();
-    expect(restoreBtnDefault.disabled).toBe(true);
-
-    // 2. Seed customized multi-region public overrides + private saved prompts override + sidebar custom group + overview card override.
-    act(() => root.unmount());
-    root = createRoot(host);
-    resetStore();
-    localStorage.clear();
-
-    const promptId = savedPromptPlacementID("prompt-summary");
-    const publicCustomized: PublicPlacements = {
-      layout: {
-        ...defaultSnap.layout,
-        baseline: [
-          ...defaultSnap.layout.baseline,
-          {
-            region_id: uIPlacementRegionID("core/navigation.sidebar-header"),
-            scope: uIPlacementScope("global"),
-            entries: [webEntry("core/navigation.search-chats", "pinned")],
-          },
-        ],
-        overrides: [
-          {
-            region_id: uIPlacementRegionID("core/conversation.header"),
-            scope,
-            entries: [{ id: TASKS_ID, visibility: "hidden" }],
-            limit: 2,
-          },
-          {
-            region_id: uIPlacementRegionID("core/navigation.sidebar-header"),
-            scope,
-            entries: [{ id: uIPlacementID("core/navigation.search-chats"), visibility: "hidden" }],
-          },
-        ],
-      },
-      recommendation: {
-        ...defaultSnap.recommendation,
-        baseline: [
-          ...defaultSnap.recommendation.baseline,
-          {
-            region_id: uIPlacementRegionID("core/navigation.sidebar-header"),
-            scope: uIPlacementScope("global"),
-            entries: [webEntry("core/navigation.search-chats", "pinned")],
-          },
-        ],
-      },
-    };
-
-    const privateOwner: UIPlacementOwnerRef = {
-      kind: "assistant_private",
-      hub_scope: "hub-test",
-      manager_id: uIPlacementManagerID("m-owner"),
-    };
-    let currentPublic = publicCustomized;
-    let currentPrivate: PublicPlacements = {
-      layout: {
-        owner: privateOwner,
-        revision: uIPlacementRevision("priv-rev-1"),
-        baseline: [
-          {
-            region_id: COMPOSER_SAVED_PROMPTS_REGION,
-            scope: uIPlacementScope("global"),
-            entries: [{ id: promptId, visibility: "more", binding: { hosts: ["web"] } }],
-          },
-        ],
-        overrides: [
-          {
-            region_id: COMPOSER_SAVED_PROMPTS_REGION,
-            scope,
-            entries: [{ id: promptId, visibility: "pinned" }],
-          },
-        ],
-      },
-      recommendation: {
-        digest: "priv-digest-1",
-        baseline: [
-          {
-            region_id: COMPOSER_SAVED_PROMPTS_REGION,
-            scope: uIPlacementScope("global"),
-            entries: [{ id: promptId, visibility: "more", binding: { hosts: ["web"] } }],
-          },
-        ],
-      },
-    };
-
-    const publicPatches: UIPlacementPatch[] = [];
-    const privatePatches: UIPlacementPatch[] = [];
-    setPairedToken("test-token");
-    setRoster({
-      default: "m-owner",
-      managers: [{ id: "m-owner", name: "Persona", online: true, default: true, ui_placements_v1: true } as Manager],
-    });
-    setRosterDefault("m-owner");
-    chooseManager("m-owner");
-    adoptSidebarPrefs({
-      order: ["home", "inbox", "kb"],
-      groups: [{ id: "u:work", title: "Work" }],
-      assign: { kb: "u:work" },
-    });
-    adoptOverview([{ section: "computers", hidden: true }]);
-    const savedOverview: OverviewEntry[][] = [];
-    onOverviewSaved((list) => savedOverview.push(list));
-
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const pathname = new URL(String(input), window.location.origin).pathname;
-        if (pathname === "/api/v1/managers") {
-          return Response.json({
-            default: "m-owner",
-            managers: [{ id: "m-owner", name: "Persona", online: true, ui_placements_v1: true }],
-          });
-        }
-        if (pathname === "/api/v1/assistant/saved-prompts") {
-          return Response.json({
-            prompts: [{ id: "prompt-summary", name: "summary", text: "Summarize this" }],
-          });
-        }
-        if (pathname === PLACEMENTS_PATH) {
-          if (init?.method === "PATCH") {
-            const body = JSON.parse(String(init.body)) as UIPlacementPatch;
-            publicPatches.push(body);
-            currentPublic = {
-              ...currentPublic,
-              layout: {
-                ...currentPublic.layout,
-                revision: uIPlacementRevision(`rev-${publicPatches.length + 1}`),
-                overrides: [],
-              },
-            };
-            return Response.json({ layout: currentPublic.layout });
-          }
-          return Response.json(currentPublic);
-        }
-        if (pathname === "/api/v1/managers/m-owner/navigation/placements") {
-          if (init?.method === "PATCH") {
-            const body = JSON.parse(String(init.body)) as UIPlacementPatch;
-            privatePatches.push(body);
-            currentPrivate = {
-              ...currentPrivate,
-              layout: {
-                ...currentPrivate.layout,
-                revision: uIPlacementRevision(`priv-rev-${privatePatches.length + 1}`),
-                overrides: [],
-              },
-            };
-            return Response.json({ layout: currentPrivate.layout });
-          }
-          return Response.json(currentPrivate);
-        }
-        return Response.json({});
-      }),
-    );
-
-    connect();
-    await act(async () => {
-      root.render(<InterfaceLayoutPage />);
-    });
-    FakeSocket.last.push({
-      type: "hello",
-      features: [UI_PLACEMENTS_FEATURE],
-      ui_placements_owner: OWNER,
-      ui_placements_readable: true,
-    });
-    await flush(12);
-
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-tools-trigger"]')!.click());
-    const restoreBtn = host.querySelector<HTMLButtonElement>('[data-testid="uil-restore-all-trigger"]')!;
-    expect(restoreBtn.disabled).toBe(false);
-
-    await act(async () => restoreBtn.click());
-    await flush();
-
-    const dialog = host.querySelector<HTMLElement>('[data-testid="uil-restore-all-dialog"]')!;
-    expect(dialog).not.toBeNull();
-    expect(dialog.querySelector('[data-testid="uil-restore-public-summary"]')?.textContent).toContain("2");
-    expect(dialog.querySelector('[data-testid="uil-restore-public-summary"]')?.textContent).toContain("3");
-
-    const privateCheck = dialog.querySelector<HTMLInputElement>('[data-testid="uil-restore-opt-private"]')!;
-    const sidebarCheck = dialog.querySelector<HTMLInputElement>('[data-testid="uil-restore-opt-sidebar"]')!;
-    const overviewCheck = dialog.querySelector<HTMLInputElement>('[data-testid="uil-restore-opt-overview"]')!;
-    expect(privateCheck.checked).toBe(false);
-    expect(sidebarCheck.checked).toBe(false);
-    expect(overviewCheck.checked).toBe(false);
-
-    await act(async () => {
-      privateCheck.click();
-      sidebarCheck.click();
-      overviewCheck.click();
-    });
-    await flush();
-
-    await act(async () => {
-      dialog.querySelector<HTMLButtonElement>('[data-testid="uil-restore-all-confirm"]')!.click();
-    });
-    await flush(12);
-
-    // Pre-reset snapshot captured in Local Layout History before clearing!
-    const historyAfterRestore = layoutHistoryStore.getEntries("web:regular");
-    expect(historyAfterRestore).toHaveLength(1);
-    expect(historyAfterRestore[0]?.reason).toBe("before_restore");
-    expect(historyAfterRestore[0]?.summary.publicRegions).toBe(2);
-    expect(historyAfterRestore[0]?.summary.hasPrivateOverrides).toBe(true);
-    expect(historyAfterRestore[0]?.summary.hasSidebarCustom).toBe(true);
-    expect(historyAfterRestore[0]?.summary.hasOverviewCustom).toBe(true);
-
-    // Exactly ONE atomic public PATCH clearing all 3 public overrides across both regions.
-    expect(publicPatches).toHaveLength(1);
-    expect(publicPatches[0].operations).toEqual([
-      {
-        op: "clear_override",
-        target: { region_id: "core/navigation.sidebar-header", scope: "web:regular", id: "core/navigation.search-chats" },
-        leaf: "visibility",
-      },
-      {
-        op: "clear_override",
-        target: { region_id: "core/conversation.header", scope: "web:regular", id: TASKS_ID },
-        leaf: "visibility",
-      },
-      {
-        op: "clear_override",
-        target: { region_id: "core/conversation.header", scope: "web:regular" },
-        leaf: "limit",
-      },
-    ]);
-    for (const op of publicPatches[0].operations) assertValidWireOp(op);
-
-    // Separate private PATCH for assistant-private saved prompts.
-    expect(privatePatches).toHaveLength(1);
-    expect(privatePatches[0].operations).toEqual([
-      {
-        op: "clear_override",
-        target: { region_id: COMPOSER_SAVED_PROMPTS_REGION, scope: "web:regular", id: promptId },
-        leaf: "visibility",
-      },
-    ]);
-    for (const op of privatePatches[0].operations) assertValidWireOp(op);
-
-    // Sidebar groups & overview cards reset cleanly via their single-writer stores.
-    expect(getSidebarPrefs().groups).toBeUndefined();
-    expect(getOverviewPrefs()).toEqual([]);
-    expect(savedOverview.at(-1)).toEqual([]);
   });
 
   it("stops a history rollback when another device has edited the same leaf", async () => {
@@ -3396,8 +3303,6 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       "core/navigation.conversation-direction-todos",
       "core/navigation.conversation-direction-details",
       "core/navigation.conversation-row-todo-tag",
-      "core/navigation.conversation-row-direction-badge",
-      "core/navigation.conversation-row-origin",
       "core/navigation.conversation-row-timestamp",
       "core/navigation.conversation-row-secondary-hints",
     ]) {
@@ -3565,7 +3470,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     });
     await flush(12);
 
-    // 1. Verify 1:1 Chat canvas renders nav rail, top chrome, process blocks, task tray, permission picker, and status bar.
+    // 1. Verify 1:1 Chat canvas renders nav rail, top chrome, process blocks, task tray and permission picker. Standard has nothing in the status bar, so there is none.
     expect(host.querySelector('[data-testid="uil-preview-nav-rail"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="uil-preview-chat-chrome-top"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="uil-preview-process-blocks"]')?.getAttribute("data-process-block-order")).toBe(
@@ -3573,7 +3478,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     );
     expect(host.querySelector('[data-testid="uil-preview-task-tray"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="uil-preview-permission-picker"]')).not.toBeNull();
-    expect(host.querySelector('[data-testid="uil-preview-composer-status-bar"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="uil-preview-composer-status-bar"]')).toBeNull();
 
     // 2. Open inline Quick-Edit popover for core/message.process-blocks.
     const processZone = host.querySelector<HTMLElement>('[data-uil-slot="core/message.process-blocks"]')!;
@@ -3704,19 +3609,93 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       recommendation: preAdopt.recommendation,
     };
 
+    const prePlan: UIPlacementPlan = {
+      owner: OWNER,
+      revision: uIPlacementRevision("rev-base"),
+      scope: webRegular,
+      source: { kind: "recommendation" },
+      plan_digest: "plan-digest-s2",
+      changes: [
+        {
+          key: `${headerRegion}:${TASKS_ID}:visibility`,
+          region_id: headerRegion,
+          id: TASKS_ID,
+          leaf: "visibility",
+          write_scope: webRegular,
+          current: { visibility: "hidden" },
+          target: { visibility: "pinned" },
+          state: "overrides",
+        },
+        {
+          key: `${headerRegion}:${filesId}:visibility`,
+          region_id: headerRegion,
+          id: filesId,
+          leaf: "visibility",
+          write_scope: webRegular,
+          current: { visibility: "more" },
+          target: { visibility: "pinned" },
+          state: "update",
+        },
+        {
+          key: `${headerRegion}:${shareId}:binding`,
+          region_id: headerRegion,
+          id: shareId,
+          leaf: "binding",
+          write_scope: webRegular,
+          target: { visibility: "more" },
+          state: "new",
+        },
+        {
+          key: `${headerRegion}:${findId}:binding`,
+          region_id: headerRegion,
+          id: findId,
+          leaf: "binding",
+          write_scope: webRegular,
+          target: { visibility: "more" },
+          state: "new",
+        },
+        {
+          key: `${headerRegion}::limit`,
+          region_id: headerRegion,
+          leaf: "limit",
+          write_scope: webRegular,
+          current: { limit: 3 },
+          target: { limit: 4 },
+          state: "update",
+        },
+        {
+          key: `${footerRegion}:${quoteId}:binding`,
+          region_id: footerRegion,
+          id: quoteId,
+          leaf: "binding",
+          write_scope: webRegular,
+          target: { visibility: "pinned" },
+          state: "new",
+        },
+      ],
+    };
+
+    let activePlan: UIPlacementPlan = prePlan;
     const patches: UIPlacementPatch[] = [];
-    const { setCurrent } = await seedLivePlacements(preAdopt, (patch) => {
-      patches.push(patch);
-      if (patch.operations[0]?.op === "adopt_recommendation") {
-        setCurrent(postAdopt);
-        return Response.json({ layout: postAdopt.layout, protected_undo: postAdopt.protected_undo });
-      }
-      if (patch.operations[0]?.op === "undo_grouped_adoption") {
-        setCurrent(postUndo);
-        return Response.json({ layout: postUndo.layout });
-      }
-      return Response.json({ layout: preAdopt.layout });
-    });
+    const { setCurrent } = await seedLivePlacements(
+      preAdopt,
+      (patch) => {
+        patches.push(patch);
+        if (patch.operations[0]?.op === "apply_plan") {
+          setCurrent(postAdopt);
+          activePlan = { ...prePlan, revision: postAdopt.layout.revision, changes: [] };
+          return Response.json({ layout: postAdopt.layout, protected_undo: postAdopt.protected_undo });
+        }
+        if (patch.operations[0]?.op === "undo_grouped_adoption") {
+          setCurrent(postUndo);
+          activePlan = { ...prePlan, revision: postUndo.layout.revision };
+          return Response.json({ layout: postUndo.layout });
+        }
+        return Response.json({ layout: preAdopt.layout });
+      },
+      ["ui_placements_plan_v1"],
+      () => Response.json(activePlan),
+    );
 
     await act(async () => {
       root.render(<InterfaceLayoutPage />);
@@ -3728,9 +3707,9 @@ describe("InterfaceLayoutPage runtime behavior", () => {
 
     // 2. Both native-bound regions (conversation header & message footer) surface recommendation update banners;
     //    regions with no recommendation diff render NO banner.
-    const headerBanner = host.querySelector<HTMLElement>('[data-adopt-region="core/conversation.header"]');
-    const footerBanner = host.querySelector<HTMLElement>('[data-adopt-region="core/message.footer"]');
-    const composerBanner = host.querySelector<HTMLElement>('[data-adopt-region="core/composer.actions"]');
+    const headerBanner = host.querySelector<HTMLElement>('[data-adopt-trigger="core/conversation.header"]');
+    const footerBanner = host.querySelector<HTMLElement>('[data-adopt-trigger="core/message.footer"]');
+    const composerBanner = host.querySelector<HTMLElement>('[data-adopt-trigger="core/composer.actions"]');
     expect(headerBanner).not.toBeNull();
     expect(footerBanner).not.toBeNull();
     expect(composerBanner).toBeNull();
@@ -3792,7 +3771,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     }
     expect(confirmBtn.disabled).toBe(false);
 
-    // 5. Confirm without checking the customized entry -> single atomic PATCH preserving tasks override
+    // 5. Confirm without checking the customized entry -> single atomic apply_plan preserving tasks override
     await act(async () => confirmBtn.click());
     await flush(16);
 
@@ -3800,14 +3779,16 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(patches[0].revision).toBe("rev-base");
     expect(patches[0].operations).toEqual([
       {
-        op: "adopt_recommendation",
+        op: "apply_plan",
         revision: "rev-base",
-        recommendation_digest: "rec-digest-s2",
-        confirmed: [
-          { target: { region_id: headerRegion, scope: webRegular, id: filesId }, leaf: "visibility" },
-          { target: { region_id: headerRegion, scope: webRegular, id: shareId }, leaf: "binding" },
-          { target: { region_id: headerRegion, scope: webRegular, id: findId }, leaf: "binding" },
-          { target: { region_id: headerRegion, scope: webRegular }, leaf: "limit" },
+        plan_digest: "plan-digest-s2",
+        scope: webRegular,
+        source: { kind: "recommendation" },
+        selected: [
+          `${headerRegion}:${filesId}:visibility`,
+          `${headerRegion}:${shareId}:binding`,
+          `${headerRegion}:${findId}:binding`,
+          `${headerRegion}::limit`,
         ],
       },
     ]);
@@ -3962,210 +3943,6 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(host.querySelector('[data-testid="uil-timeline-unsupported"]')).not.toBeNull();
   });
 
-  it("hides the Compact Focus preset trigger on older Hubs without presets and previews, applies, conflicts, and undoes cleanly (#36368)", async () => {
-    const globalScope = uIPlacementScope("global");
-    const webRegular = uIPlacementScope("web:regular");
-    const headerRegion = uIPlacementRegionID("core/conversation.header");
-    const chromeRegion = uIPlacementRegionID("core/conversation.chrome");
-    const processRegion = uIPlacementRegionID("core/message.process-blocks");
-    const sidebarConvRegion = uIPlacementRegionID("core/navigation.sidebar-conversations");
-    const sidebarAgentsRegion = uIPlacementRegionID("core/navigation.sidebar-agents");
-
-    const filesId = uIPlacementID("core/conversation.files");
-    const newChatId = uIPlacementID("core/conversation.new-chat");
-    const relationBarId = uIPlacementID("core/conversation.relation-bar");
-    const bgId = uIPlacementID("core/message.background-activity");
-    const statusCountsId = uIPlacementID("core/navigation.conversation-status-counts");
-    const agentsCountsId = uIPlacementID("core/navigation.sidebar-agents-counts");
-    const compactFocusId = uIPlacementPresetID("compact_focus");
-
-    const compactFocusPreset: UIPlacementPreset = {
-      id: compactFocusId,
-      overrides: [
-        { scope: globalScope, region_id: headerRegion, limit: 2, entries: [{ id: filesId, visibility: "more" }, { id: newChatId, visibility: "more" }] },
-        { scope: globalScope, region_id: chromeRegion, entries: [{ id: relationBarId, visibility: "hidden" }] },
-        { scope: globalScope, region_id: processRegion, entries: [{ id: bgId, visibility: "hidden" }] },
-        { scope: globalScope, region_id: sidebarConvRegion, limit: 3, entries: [{ id: statusCountsId, visibility: "hidden" }] },
-        { scope: globalScope, region_id: sidebarAgentsRegion, entries: [{ id: agentsCountsId, visibility: "hidden" }] },
-      ],
-    };
-
-    const mkEntry = (id: UIPlacementID, visibility: UIPlacementVisibility) => ({
-      id,
-      visibility,
-      binding: { hosts: ["web"] },
-    });
-    const baseBuckets: UIPlacementBucket[] = [
-      { scope: globalScope, region_id: headerRegion, limit: 4, entries: [mkEntry(TASKS_ID, "pinned"), mkEntry(filesId, "pinned"), mkEntry(newChatId, "pinned")] },
-      { scope: globalScope, region_id: chromeRegion, entries: [mkEntry(relationBarId, "pinned")] },
-      { scope: globalScope, region_id: processRegion, entries: [mkEntry(bgId, "pinned")] },
-      { scope: globalScope, region_id: sidebarConvRegion, limit: 5, entries: [mkEntry(statusCountsId, "pinned")] },
-      { scope: globalScope, region_id: sidebarAgentsRegion, entries: [mkEntry(agentsCountsId, "pinned")] },
-    ];
-
-    // 1. Legacy Hub without presets hides the preset button cleanly (no dead button).
-    const legacySnap: PublicPlacements = {
-      layout: { owner: OWNER, revision: uIPlacementRevision("rev-legacy"), baseline: baseBuckets, overrides: [] },
-      recommendation: { digest: "digest-legacy", baseline: baseBuckets },
-    };
-    await seedLivePlacements(legacySnap);
-    await act(async () => {
-      root.render(<InterfaceLayoutPage />);
-    });
-    await flush(10);
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-tools-trigger"]')!.click());
-    expect(host.querySelector('[data-testid="uil-preset-trigger"]')).toBeNull();
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-tools-trigger"]')!.click());
-
-    // 2. Newer Hub with presets: preview diffs, global badge, override warning, 409 refresh, apply, and preset undo!
-    const prePreset: PublicPlacements = {
-      layout: {
-        owner: OWNER,
-        revision: uIPlacementRevision("rev-pre-1"),
-        baseline: baseBuckets,
-        overrides: [{ scope: webRegular, region_id: headerRegion, limit: 6 }],
-      },
-      recommendation: {
-        digest: "digest-preset",
-        baseline: baseBuckets,
-        presets: [compactFocusPreset],
-      },
-    };
-    const afterConflictLatest: PublicPlacements = {
-      ...prePreset,
-      layout: {
-        ...prePreset.layout,
-        revision: uIPlacementRevision("rev-pre-2"),
-        overrides: [
-          { scope: webRegular, region_id: headerRegion, limit: 6 },
-          { scope: webRegular, region_id: chromeRegion, entries: [{ id: relationBarId, visibility: "hidden" }] },
-        ],
-      },
-    };
-    const postPreset: PublicPlacements = {
-      layout: {
-        ...afterConflictLatest.layout,
-        revision: uIPlacementRevision("rev-preset-applied"),
-        overrides: [
-          { scope: webRegular, region_id: headerRegion, limit: 2, entries: [{ id: filesId, visibility: "more" }, { id: newChatId, visibility: "more" }] },
-          { scope: webRegular, region_id: chromeRegion, entries: [{ id: relationBarId, visibility: "hidden" }] },
-          { scope: globalScope, region_id: processRegion, entries: [{ id: bgId, visibility: "hidden" }] },
-          { scope: webRegular, region_id: sidebarConvRegion, limit: 3, entries: [{ id: statusCountsId, visibility: "hidden" }] },
-          { scope: webRegular, region_id: sidebarAgentsRegion, entries: [{ id: agentsCountsId, visibility: "hidden" }] },
-        ],
-      },
-      recommendation: prePreset.recommendation,
-      protected_undo: {
-        revision: uIPlacementRevision("rev-preset-applied"),
-        scopes: [webRegular, globalScope],
-        preset_id: compactFocusId,
-      },
-    };
-    const postUndo: PublicPlacements = {
-      layout: { ...afterConflictLatest.layout, revision: uIPlacementRevision("rev-preset-undone") },
-      recommendation: prePreset.recommendation,
-    };
-
-    const patches: UIPlacementPatch[] = [];
-    const { setCurrent } = await seedLivePlacements(prePreset, (patch) => {
-      patches.push(patch);
-      if (patch.preset_id === "compact_focus" && patch.revision === "rev-pre-1") {
-        setCurrent(afterConflictLatest);
-        return Response.json({ code: "revision_conflict", reread: true }, { status: 409 });
-      }
-      if (patch.preset_id === "compact_focus" && patch.revision === "rev-pre-2") {
-        setCurrent(postPreset);
-        return Response.json({ layout: postPreset.layout, protected_undo: postPreset.protected_undo });
-      }
-      if (patch.operations[0]?.op === "undo_grouped_adoption") {
-        setCurrent(postUndo);
-        return Response.json({ layout: postUndo.layout });
-      }
-      return Response.json({ layout: prePreset.layout });
-    });
-
-    await act(async () => {
-      root.render(<InterfaceLayoutPage />);
-    });
-    await flush(12);
-
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-tools-trigger"]')!.click());
-    const trigger = host.querySelector<HTMLButtonElement>('[data-testid="uil-preset-trigger"]')!;
-    expect(trigger).not.toBeNull();
-    await act(async () => trigger.click());
-    await flush(12);
-
-    const dialog = () => document.body.querySelector<HTMLElement>('[data-testid="uil-preset-dialog"]');
-    expect(dialog()).not.toBeNull();
-    expect(dialog()!.querySelector(`[data-preset-global-badge="${processRegion}:${bgId}:visibility"]`)).not.toBeNull();
-    expect(dialog()!.querySelector(`[data-preset-override-badge="${headerRegion}::limit"]`)).not.toBeNull();
-    expect(dialog()!.querySelector('[data-testid="uil-preset-override-note"]')).not.toBeNull();
-    expect(dialog()!.querySelector(`[data-preset-row="${chromeRegion}:${relationBarId}:visibility"]`)).not.toBeNull();
-
-    // First confirm hits 409 conflict -> dialog stays open, rereads rev-pre-2, drops already-hidden relationBar, shows conflict notice, NO silent replay!
-    await act(async () => {
-      dialog()!.querySelector<HTMLButtonElement>('[data-testid="uil-preset-confirm"]')!.click();
-    });
-    await flush(16);
-    expect(patches).toHaveLength(1);
-    expect(patches[0].preset_id).toBe("compact_focus");
-    expect(dialog()).not.toBeNull();
-    expect(dialog()!.dataset.presetRevision).toBe("rev-pre-2");
-    expect(dialog()!.querySelector('[data-testid="uil-preset-conflict-notice"]')).not.toBeNull();
-    expect(dialog()!.querySelector(`[data-preset-row="${chromeRegion}:${relationBarId}:visibility"]`)).toBeNull();
-
-    // Second confirm applies cleanly with preset_id: "compact_focus" and mixed global + web:regular scopes.
-    await act(async () => {
-      dialog()!.querySelector<HTMLButtonElement>('[data-testid="uil-preset-confirm"]')!.click();
-    });
-    await flush(16);
-    expect(patches).toHaveLength(2);
-    expect(patches[1].preset_id).toBe("compact_focus");
-    expect(patches[1].revision).toBe("rev-pre-2");
-    expect(patches[1].operations).toContainEqual({
-      op: "set_visibility",
-      target: { scope: globalScope, region_id: processRegion, id: bgId },
-      visibility: "hidden",
-    });
-    expect(patches[1].operations).toContainEqual({
-      op: "set_limit",
-      target: { scope: webRegular, region_id: headerRegion },
-      limit: 2,
-    });
-    for (const op of patches[1].operations) assertValidWireOp(op);
-
-    // Dialog closes and server-protected undo banner distinguishes Compact Focus preset + shows both scope badges.
-    expect(dialog()).toBeNull();
-    const undoBanner = host.querySelector<HTMLElement>('[data-testid="uil-protected-undo-banner"]')!;
-    expect(undoBanner).not.toBeNull();
-    expect(undoBanner.dataset.protectedUndoPreset).toBe("compact_focus");
-    expect(undoBanner.textContent).toContain("Compact Focus");
-    expect(undoBanner.querySelector('[data-protected-undo-scope="web:regular"]')).not.toBeNull();
-    expect(undoBanner.querySelector('[data-protected-undo-scope="global"]')).not.toBeNull();
-
-    // Re-opening preset dialog while already matched disables Apply and shows already-matched state.
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-tools-trigger"]')!.click());
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-preset-trigger"]')!.click());
-    await flush(12);
-    expect(dialog()!.querySelector('[data-testid="uil-preset-noop"]')).not.toBeNull();
-    expect(dialog()!.querySelector<HTMLButtonElement>('[data-testid="uil-preset-confirm"]')!.disabled).toBe(true);
-    await act(async () => dialog()!.querySelector<HTMLButtonElement>('[data-testid="uil-preset-cancel"]')!.click());
-    await flush(8);
-
-    // Clicking protected undo sends singleton undo_grouped_adoption WITHOUT preset_id and hides banner.
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-protected-undo-btn"]')!.click());
-    await flush(16);
-    expect(patches).toHaveLength(3);
-    expect(patches[2]).toEqual({
-      owner: OWNER,
-      revision: "rev-preset-applied",
-      operations: [{ op: "undo_grouped_adoption", revision: "rev-preset-applied" }],
-    });
-    expect("preset_id" in patches[2]).toBe(false);
-    expect(host.querySelector('[data-testid="uil-protected-undo-banner"]')).toBeNull();
-    expect(publicPlacementsSnapshot()?.layout.revision).toBe("rev-preset-undone");
-  });
-
   it("single-region adoption appends clear_override in the same atomic PATCH when user explicitly opts into a custom override (#38412)", async () => {
     const headerRegion = uIPlacementRegionID("core/conversation.header");
     const shareId = uIPlacementID("core/conversation.share");
@@ -4216,12 +3993,48 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       protected_undo: { revision: uIPlacementRevision("rev-single-2"), scopes: [webRegular] },
     };
 
+    const singlePlan: UIPlacementPlan = {
+      owner: OWNER,
+      revision: uIPlacementRevision("rev-single-1"),
+      scope: webRegular,
+      source: { kind: "recommendation" },
+      plan_digest: "plan-single-1",
+      changes: [
+        {
+          key: `${headerRegion}:${TASKS_ID}:visibility`,
+          region_id: headerRegion,
+          id: TASKS_ID,
+          leaf: "visibility",
+          write_scope: webRegular,
+          current: { visibility: "hidden" },
+          target: { visibility: "pinned" },
+          state: "overrides",
+        },
+        {
+          key: `${headerRegion}:${shareId}:binding`,
+          region_id: headerRegion,
+          id: shareId,
+          leaf: "binding",
+          write_scope: webRegular,
+          target: { visibility: "more" },
+          state: "new",
+        },
+      ],
+    };
+    let activeSinglePlan: UIPlacementPlan = singlePlan;
+
     const patches: UIPlacementPatch[] = [];
-    const { setCurrent } = await seedLivePlacements(preSnap, (patch) => {
-      patches.push(patch);
-      setCurrent(postSnap);
-      return Response.json({ layout: postSnap.layout, protected_undo: postSnap.protected_undo });
-    });
+    const { setCurrent } = await seedLivePlacements(
+      preSnap,
+      (patch) => {
+        patches.push(patch);
+        setCurrent(postSnap);
+        activeSinglePlan = { ...singlePlan, revision: postSnap.layout.revision, changes: [] };
+        return Response.json({ layout: postSnap.layout, protected_undo: postSnap.protected_undo });
+      },
+      ["ui_placements_plan_v1"],
+      () => Response.json(activeSinglePlan),
+    );
 
     await act(async () => root.render(<InterfaceLayoutPage />));
     await flush(12);
@@ -4247,18 +4060,12 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(patches).toHaveLength(1);
     expect(patches[0].operations).toEqual([
       {
-        op: "adopt_recommendation",
+        op: "apply_plan",
         revision: "rev-single-1",
-        recommendation_digest: "digest-single-optin",
-        confirmed: [
-          { target: { region_id: headerRegion, scope: webRegular, id: TASKS_ID }, leaf: "visibility" },
-          { target: { region_id: headerRegion, scope: webRegular, id: shareId }, leaf: "binding" },
-        ],
-      },
-      {
-        op: "clear_override",
-        target: { region_id: headerRegion, scope: webRegular, id: TASKS_ID },
-        leaf: "visibility",
+        plan_digest: "plan-single-1",
+        scope: webRegular,
+        source: { kind: "recommendation" },
+        selected: [`${headerRegion}:${TASKS_ID}:visibility`, `${headerRegion}:${shareId}:binding`],
       },
     ]);
     for (const op of patches[0].operations) assertValidWireOp(op);
@@ -4361,26 +4168,92 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       },
     };
 
+    const makeOverallPlan = (revision: typeof preOverall.layout.revision, digest: string): UIPlacementPlan => ({
+      owner: OWNER,
+      revision,
+      scope: webRegular,
+      source: { kind: "recommendation" },
+      plan_digest: digest,
+      changes: [
+        {
+          key: `${headerRegion}:${TASKS_ID}:visibility`,
+          region_id: headerRegion,
+          id: TASKS_ID,
+          leaf: "visibility",
+          write_scope: webRegular,
+          current: { visibility: "hidden" },
+          target: { visibility: "pinned" },
+          state: "overrides",
+        },
+        {
+          key: `${headerRegion}:${shareId}:binding`,
+          region_id: headerRegion,
+          id: shareId,
+          leaf: "binding",
+          write_scope: webRegular,
+          target: { visibility: "more" },
+          state: "new",
+        },
+        {
+          key: `${headerRegion}::limit`,
+          region_id: headerRegion,
+          leaf: "limit",
+          write_scope: webRegular,
+          current: { limit: 3 },
+          target: { limit: 4 },
+          state: "update",
+        },
+        {
+          key: `${footerRegion}:${copyId}:visibility`,
+          region_id: footerRegion,
+          id: copyId,
+          leaf: "visibility",
+          write_scope: webRegular,
+          current: { visibility: "more" },
+          target: { visibility: "pinned" },
+          state: "update",
+        },
+        {
+          key: `${footerRegion}:${editId}:binding`,
+          region_id: footerRegion,
+          id: editId,
+          leaf: "binding",
+          write_scope: webRegular,
+          target: { visibility: "pinned" },
+          state: "new",
+        },
+      ],
+    });
+    let activeOverallPlan: UIPlacementPlan = makeOverallPlan(preOverall.layout.revision, "overall-plan-v1");
+
     let patchAttempt = 0;
     const patches: UIPlacementPatch[] = [];
-    const { setCurrent, socket } = await seedLivePlacements(preOverall, (patch) => {
-      patches.push(patch);
-      patchAttempt += 1;
-      if (patchAttempt === 1) {
-        // First confirm hits 409 revision_conflict -> single reread, NEVER auto-replays!
-        setCurrent(refreshedAfterConflict);
-        return Response.json({ code: "revision_conflict", reread: true }, { status: 409 });
-      }
-      if (patch.operations[0]?.op === "adopt_recommendation") {
-        setCurrent(postOverall);
-        return Response.json({ layout: postOverall.layout, protected_undo: postOverall.protected_undo });
-      }
-      if (patch.operations[0]?.op === "undo_grouped_adoption") {
-        setCurrent(postUndo);
-        return Response.json({ layout: postUndo.layout });
-      }
-      return Response.json({ layout: preOverall.layout });
-    });
+    const { setCurrent, socket } = await seedLivePlacements(
+      preOverall,
+      (patch) => {
+        patches.push(patch);
+        patchAttempt += 1;
+        if (patchAttempt === 1) {
+          // First confirm hits 409 plan_conflict -> re-preview, NEVER auto-replays!
+          setCurrent(refreshedAfterConflict);
+          activeOverallPlan = makeOverallPlan(refreshedAfterConflict.layout.revision, "overall-plan-v2");
+          return Response.json({ code: "plan_conflict", reread: true }, { status: 409 });
+        }
+        if (patch.operations[0]?.op === "apply_plan") {
+          setCurrent(postOverall);
+          activeOverallPlan = { ...activeOverallPlan, revision: postOverall.layout.revision, changes: [] };
+          return Response.json({ layout: postOverall.layout, protected_undo: postOverall.protected_undo });
+        }
+        if (patch.operations[0]?.op === "undo_grouped_adoption") {
+          setCurrent(postUndo);
+          activeOverallPlan = makeOverallPlan(postUndo.layout.revision, "overall-plan-v3");
+          return Response.json({ layout: postUndo.layout });
+        }
+        return Response.json({ layout: preOverall.layout });
+      },
+      ["ui_placements_plan_v1"],
+      () => Response.json(activeOverallPlan),
+    );
 
     await act(async () => root.render(<InterfaceLayoutPage />));
     await flush(12);
@@ -4397,7 +4270,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     });
     await flush(12);
 
-    const dialog = () => document.body.querySelector<HTMLElement>('[data-testid="uil-overall-adopt-dialog"]');
+    const dialog = () => overlay("uil-overall-adopt-dialog");
     expect(dialog()).not.toBeNull();
     expect(dialog()!.querySelector('[data-overall-adopt-region="core/conversation.header"]')).not.toBeNull();
     expect(dialog()!.querySelector('[data-overall-adopt-region="core/message.footer"]')).not.toBeNull();
@@ -4451,24 +4324,22 @@ describe("InterfaceLayoutPage runtime behavior", () => {
 
     expect(patches).toHaveLength(2);
     expect(patches[1].revision).toBe("rev-ov-2");
-    expect(patches[1].operations).toHaveLength(2);
-    expect(patches[1].operations[0]).toEqual({
-      op: "adopt_recommendation",
-      revision: "rev-ov-2",
-      recommendation_digest: "rec-digest-v1",
-      confirmed: [
-        { target: { region_id: headerRegion, scope: webRegular, id: TASKS_ID }, leaf: "visibility" },
-        { target: { region_id: headerRegion, scope: webRegular, id: shareId }, leaf: "binding" },
-        { target: { region_id: headerRegion, scope: webRegular }, leaf: "limit" },
-        { target: { region_id: footerRegion, scope: webRegular, id: copyId }, leaf: "visibility" },
-        { target: { region_id: footerRegion, scope: webRegular, id: editId }, leaf: "binding" },
-      ],
-    });
-    expect(patches[1].operations[1]).toEqual({
-      op: "clear_override",
-      target: { region_id: headerRegion, scope: webRegular, id: TASKS_ID },
-      leaf: "visibility",
-    });
+    expect(patches[1].operations).toEqual([
+      {
+        op: "apply_plan",
+        revision: "rev-ov-2",
+        plan_digest: "overall-plan-v2",
+        scope: webRegular,
+        source: { kind: "recommendation" },
+        selected: [
+          `${headerRegion}:${TASKS_ID}:visibility`,
+          `${headerRegion}:${shareId}:binding`,
+          `${headerRegion}::limit`,
+          `${footerRegion}:${copyId}:visibility`,
+          `${footerRegion}:${editId}:binding`,
+        ],
+      },
+    ]);
     for (const op of patches[1].operations) assertValidWireOp(op);
 
     // 4. Dialog closes, overall banner disappears (zero remaining diffs), and server protected_undo banner appears!
@@ -4496,6 +4367,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
 
     // Invalidate with a newer recommendation digest -> banner resurfaces automatically!
     setCurrent(newerDigestSnap);
+    activeOverallPlan = makeOverallPlan(newerDigestSnap.layout.revision, "overall-plan-v4");
     await act(async () => {
       socket.push({ type: "ui_placements_changed", owner: OWNER });
     });
@@ -4512,9 +4384,30 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await flush(8);
     expect(host.querySelector('[data-testid="uil-overall-adopt-banner"]')).toBeNull();
 
-    // Live Hub with zero diffs -> no banner.
+    // Live Hub with ui_placements_plan_v1 and a zero-change server plan -> plan requested, no banner.
     const matched = makeSnapshot({ revision: "rev-zero-diff" });
-    await seedLivePlacements(matched);
+    const planRequests: URL[] = [];
+    const zeroDiffPlan: UIPlacementPlan = {
+      owner: OWNER,
+      revision: matched.layout.revision,
+      scope: uIPlacementScope("web:regular"),
+      source: { kind: "recommendation" },
+      plan_digest: "zero-diff-plan-v1",
+      changes: [],
+    };
+    await seedLivePlacements(matched, undefined, ["ui_placements_plan_v1"], (url) => {
+      planRequests.push(url);
+      return Response.json(zeroDiffPlan);
+    });
+    await vi.waitFor(() =>
+      expect(
+        planRequests.some(
+          (url) =>
+            url.searchParams.get("scope") === "web:regular" &&
+            url.searchParams.get("source") === "recommendation",
+        ),
+      ).toBe(true),
+    );
     await flush(12);
     expect(host.querySelector('[data-testid="uil-overall-adopt-banner"]')).toBeNull();
   });
@@ -4649,6 +4542,8 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       return Response.json(next);
     }, ["ui_placements_entry_presentation_v1"]);
 
+    localStorage.setItem("persona.sidebar-enabled-pages", JSON.stringify(["home", "inbox", "kb", "settings"]));
+    adoptSidebarPrefs({ order: ["home", "inbox", "kb", "settings"], shown: ["home"], hidden: [] });
     await act(async () => root.render(<InterfaceLayoutPage />));
     await flush(12);
 
@@ -4657,7 +4552,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await act(async () => tasksBtn.click());
     await flush();
 
-    const floatCard = () => document.body.querySelector<HTMLElement>('[data-testid="uil-quick-popover"]')!;
+    const floatCard = () => overlay("uil-quick-popover")!;
     expect(floatCard()).not.toBeNull();
     expect(floatCard().querySelector('[data-testid="uil-float-title"]')?.textContent).toBe(
       t("settings-ui-layout.item_header_tasks"),
@@ -4805,6 +4700,8 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     FakeSocket.last.push({ type: "hello", features: [UI_PLACEMENTS_FEATURE], ui_placements_owner: OWNER });
     await flush(10);
 
+    localStorage.setItem("persona.sidebar-enabled-pages", JSON.stringify(["home", "inbox", "kb", "settings"]));
+    adoptSidebarPrefs({ order: ["home", "inbox", "kb", "settings"], shown: ["home"], hidden: [] });
     await act(async () => root.render(<InterfaceLayoutPage />));
     await flush(14);
 
@@ -4850,6 +4747,58 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await flush();
     const selectedBar = deck.querySelector<HTMLElement>('[data-testid="uil-inspector-selected-item"]')!;
     expect(selectedBar.textContent).toContain(t("settings-ui-layout.item_header_tasks_desc"));
+  });
+
+  it("hides limit controls on Web for surfaces without a More menu and on native scopes that ignore limits", async () => {
+    const snapshot = makeSnapshot({ withSecondEntry: true });
+    for (const regionId of [
+      "core/conversation.task-tray",
+      "core/inbox.list-toolbar",
+      "core/tasks.board-toolbar",
+      "core/overview.header",
+    ]) {
+      snapshot.layout.overrides.push({
+        region_id: uIPlacementRegionID(regionId),
+        scope: uIPlacementScope("web:regular"),
+        limit: 1,
+      });
+    }
+    const { patches } = await seedLivePlacements(snapshot);
+    await act(async () => root.render(<InterfaceLayoutPage />));
+    await flush(12);
+
+    // Web scope: the four no-More regions show no limit stepper and never clear saved limits.
+    for (const regionId of [
+      "core/conversation.task-tray",
+      "core/inbox.list-toolbar",
+      "core/tasks.board-toolbar",
+      "core/overview.header",
+    ]) {
+      expect(host.querySelector(`[data-testid="uil-limit-${regionId}"]`), `${regionId}@web:regular`).toBeNull();
+    }
+    expect(host.querySelector('[data-testid="uil-limit-core/agents.directory-actions"]')).not.toBeNull();
+    expect(patches).toHaveLength(0);
+    // Saved limit overrides remain intact in the snapshot and are not cleared or rewritten.
+    expect(snapshot.layout.overrides.filter((b) => b.limit === 1)).toHaveLength(4);
+
+    // Switch editing scope to HarmonyOS compact: only core/conversation.header enforces a numeric limit;
+    // HarmonyOS secondary toolbars and sidebar-conversations ignore limits and hide the limit stepper.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="uil-scope-trigger"]')!.click();
+    });
+    await flush();
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-scope-value="harmony:compact"]')!.click();
+    });
+    await flush(10);
+
+    expect(host.querySelector('[data-testid="uil-limit-core/conversation.header"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="uil-limit-core/navigation.sidebar-conversations"]')).toBeNull();
+    expect(host.querySelector('[data-testid="uil-limit-core/inbox.list-toolbar"]')).toBeNull();
+    expect(host.querySelector('[data-testid="uil-limit-core/tasks.board-toolbar"]')).toBeNull();
+    expect(host.querySelector('[data-testid="uil-limit-core/conversation.task-tray"]')).toBeNull();
+    expect(host.querySelector('[data-testid="uil-limit-core/overview.header"]')).toBeNull();
+    expect(patches).toHaveLength(0);
   });
 
 });

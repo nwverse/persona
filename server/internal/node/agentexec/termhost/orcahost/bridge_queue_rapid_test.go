@@ -31,7 +31,8 @@ import (
 //  3. One that was taken back never reaches the agent, also when the app sends it again.
 //  4. An edit takes out the messages the app named and no other, and leaves the rest in the order it asked for; one of
 //     what is there works. Send now sends the next one. A turn is stopped only for an agent that takes no message into it.
-//  5. After the next read the row lists what waits, in order, and nothing the chat shows already.
+//  5. After the next read the row lists what waits, in order, and nothing the chat shows already. Where the chat is Orca's
+//     journal, each message is in the list or in the chat, once.
 //  6. The chat never reads finished, or as a turn to mark as read, while Orca works in it or is about to.
 //  7. A delayed edit made on an old row (without expected_queue while the new row is still in flight within
 //     orcaQueueSettle, or with expected_queue at any age) never removes, moves or changes a message the person did not
@@ -721,16 +722,43 @@ func (m *queueMachine) readUnderWay(t *rapid.T) {
 	m.glance(t)
 }
 
-// fits reports whether list is what a row should say now: in a Claude chat those given to the agent that Claude's own
-// record does not show come first, then what waits.
-func (m *queueMachine) fits(list []string) bool {
-	waits := m.typed()
-	n := len(list) - len(waits)
-	if n < 0 || !slices.Equal(list[n:], waits) {
-		return false
+// away are the messages on their way to the agent that the chat does not show yet: Orca holds them, or, in Claude's own
+// record, Claude has yet to read them.
+func (m *queueMachine) away() []string {
+	if m.claude {
+		return words(m.q.Unread())
 	}
-	unread := words(m.q.Unread())
-	return !slices.ContainsFunc(list[:n], func(s string) bool { return !m.claude || !slices.Contains(unread, s) })
+	return words(m.q.Held())
+}
+
+// fits reports whether list is what a row should say now: some of those on their way that the chat does not show, then what
+// waits.
+func (m *queueMachine) fits(list []string) bool {
+	waits, away := m.typed(), m.away()
+	n := len(list) - len(waits)
+	return n >= 0 && slices.Equal(list[n:], waits) && !slices.ContainsFunc(list[:n], func(s string) bool { return !slices.Contains(away, s) })
+}
+
+// once holds what the row lists against the chat, Orca's journal: each message is in one of them, once. In neither is one
+// Orca holds that the row, listing was before, never had, and what nobody was told to be there.
+func (m *queueMachine) once(t *rapid.T, listed, was []string) {
+	var page struct {
+		Items []proto.Item `json:"items"`
+	}
+	if _, err := m.ask("session.items", map[string]any{"session_id": m.id, "turns": 1000}, &page); err != nil {
+		t.Fatal(err)
+	}
+	shown := []string{}
+	for _, it := range page.Items {
+		shown = append(shown, it.Text)
+	}
+	away := m.away()
+	for _, text := range m.texts {
+		n := count(listed, text) + count(shown, text)
+		if n > 1 || n == 0 && m.accepted[text] && !m.back[text] && (slices.Contains(was, text) || !slices.Contains(away, text)) {
+			t.Fatalf("%q is there %d times: the row lists %q, the chat shows %q, Orca holds %q", text, n, listed, shown, away)
+		}
+	}
 }
 
 // shows is what holds right after a read (5, 6); was is what the row listed before.
@@ -744,9 +772,12 @@ func (m *queueMachine) shows(t *rapid.T, was []string) {
 		t.Fatalf("the row lists %q; %q wait, %q are on their way, %q the agent has", row.Queued, m.typed(), m.q.Coming(), m.q.Got())
 	}
 	for _, text := range was {
-		if m.claude && slices.Contains(words(m.q.Unread()), text) && !slices.Contains(row.Queued, text) {
+		if slices.Contains(m.away(), text) && !slices.Contains(row.Queued, text) {
 			t.Fatalf("%q is neither listed nor in the chat", text)
 		}
+	}
+	if !m.claude {
+		m.once(t, row.Queued, was)
 	}
 	if works := m.q.Working(); works != (row.Status == proto.StatusWorking) || works && row.RuntimeReadTurn != "" {
 		t.Fatalf("the row says %s, its turn to read is %q, and Orca works: %v", row.Status, row.RuntimeReadTurn, works)

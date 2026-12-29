@@ -112,7 +112,11 @@ func CheckFeishuReplies(t *testing.T, open func(testing.TB) *db.DB, setup func(*
 			}
 			if tc.afterRestart != "" {
 				check("pending")
-				want := i18n.T(h.Lang, "assistant-reports.decision_chosen_pending_delivery", i18n.Args{"option": choice})
+				says := "assistant-reports.decision_chosen_pending_delivery"
+				if tc.queued {
+					says = "assistant-reports.decision_chosen_queued"
+				}
+				want := i18n.T(h.Lang, says, i18n.Args{"option": choice})
 				if n := h.Notes(); len(n) == 0 || n[len(n)-1] != want {
 					t.Fatalf("pending note %q", n)
 				}

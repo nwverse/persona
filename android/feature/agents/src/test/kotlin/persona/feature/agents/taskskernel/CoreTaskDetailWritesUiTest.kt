@@ -497,6 +497,33 @@ class CoreTaskDetailWritesUiTest {
     }
 
     @Test
+    fun closingTaskAcknowledgesOnlyConfirmedCompletionAndDoesNotRetryItOnSeenFailure() = runTest {
+        val api = FakeWriteCoreTasksApi(baseDetail(), sampleTimeline())
+        val controller = CoreTasksController(managerId, api, canWrite = true)
+        val close = CoreTaskPatch(done = true)
+        controller.patchTask(address, CoreTaskPatch(title = "Revised")).getOrThrow()
+        controller.patchTask(address, CoreTaskPatch(done = false)).getOrThrow()
+        controller.patchTask(address, close).getOrThrow() // No completion on the receipt.
+        assertEquals(emptyList<Boolean>(), api.seenCalls)
+
+        api.completedAt = "2026-12-13T10:00:00Z"
+        controller.patchTask(address, close).getOrThrow()
+        assertEquals(listOf(true), api.seenCalls)
+        api.seenAt = api.completedAt
+        controller.patchTask(address, close).getOrThrow()
+        assertEquals(listOf(true), api.seenCalls)
+        api.completedAt = "2026-12-13T11:00:00Z"
+        api.refuseSeen = true
+        controller.patchTask(address, close).getOrThrow()
+        assertEquals(listOf(true, true), api.seenCalls)
+        assertEquals(4, api.closeCalls)
+        controller.canWrite = false
+        assertTrue(controller.patchTask(address, close).isFailure)
+        assertEquals(4, api.closeCalls)
+        assertEquals(2, api.seenCalls.size)
+    }
+
+    @Test
     fun readOnlyControllerRejectsAllNewWriteOperations() = runTest {
         val api = FakeWriteCoreTasksApi(baseDetail(), sampleTimeline())
         val controller = CoreTasksController(managerId, api, canWrite = false)
@@ -745,6 +772,11 @@ class CoreTaskDetailWritesUiTest {
         private val timeline: CoreTaskTimeline,
     ) : CoreTasksApi {
         var currentDetail: CoreTaskDetail = initialDetail
+        var completedAt: String? = null
+        var seenAt: String? = null
+        var closeCalls = 0
+        var refuseSeen = false
+        val seenCalls = mutableListOf<Boolean>()
         val answerAskCalls = mutableListOf<Pair<String, TodoAskAnswer>>()
         val recordDecisionCalls = mutableListOf<CoreTaskDecisionInput>()
         val editDecisionCalls = mutableListOf<Pair<String, String>>()
@@ -787,12 +819,18 @@ class CoreTaskDetailWritesUiTest {
                 notes = currentDetail.task.content.notes,
                 createdAt = currentDetail.task.content.createdAt,
                 updatedAt = currentDetail.task.summary.updatedAt,
+                doneAt = completedAt,
+                seenAt = seenAt,
                 quiet = currentDetail.task.content.quiet,
             ),
-        )
+        ).also { if (input.done == true) closeCalls++ }
 
         override suspend fun delete(address: TaskAddress) = Unit
-        override suspend fun setSeen(address: TaskAddress, seen: Boolean): CoreTaskWrite = patch(address, CoreTaskPatch())
+        override suspend fun setSeen(address: TaskAddress, seen: Boolean): CoreTaskWrite {
+            seenCalls += seen
+            check(!refuseSeen)
+            return patch(address, CoreTaskPatch())
+        }
         override suspend fun setQuiet(address: TaskAddress, quiet: Boolean): CoreTaskWrite = patch(address, CoreTaskPatch())
         override suspend fun accept(address: TaskAddress, input: CoreTaskAccept): CoreTaskAcceptance = CoreTaskAcceptance(ok = true)
         override suspend fun doneCheck(address: TaskAddress, apply: Boolean): CoreTaskDoneCheck =

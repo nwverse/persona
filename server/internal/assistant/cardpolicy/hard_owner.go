@@ -14,10 +14,11 @@ func SecretOrForm(ix proto.Interaction) bool {
 	return ix.Secret || len(ix.Fields) > 0 || ix.Kind == proto.IxElicitation
 }
 
-// OrcaOwnerItemCard reports whether ix is an Orca bot item question (id prefix orcaitem_): only the owner answers it,
-// in the apps or in Orca, since the bot takes the answer as its owner's own words.
+// OrcaOwnerItemCard reports whether ix is an Orca bot item question (id prefix orcaitem_) — only the owner answers it,
+// in the apps or in Orca, since the bot takes the answer as its owner's own words — or any other card that only the app
+// that asked takes the answer to (AnsweredElsewhere): the owner gives it there.
 func OrcaOwnerItemCard(ix proto.Interaction) bool {
-	return ix.Kind == proto.IxQuestion && strings.HasPrefix(ix.ID, "orcaitem_")
+	return ix.Kind == proto.IxQuestion && strings.HasPrefix(ix.ID, "orcaitem_") || ix.AnsweredElsewhere()
 }
 
 // HardOwnerOnlyDirect reports whether ix is a hard owner-only card that no supervisor can approve or complete for the
@@ -77,7 +78,7 @@ func HardOwnerDecisionClass(ix proto.Interaction, screenReason string) proto.Dec
 }
 
 // MayBeHardOwnerOnly is a lock-free superset check for askTick: it reports whether ix may be hard owner-only once
-// service-level custody and startup-trust checks run outside fleet.mu.
+// service-level custody and startup-trust checks run outside the cards' lock.
 func MayBeHardOwnerOnly(ix proto.Interaction) bool {
 	return HardOwnerOnlyDirect(ix, "") || ix.Kind == proto.IxScreen && ownercard.Screen(ix) != ""
 }
@@ -192,7 +193,7 @@ func InputCardSourceWithWhy(ix proto.Interaction, outboundVerb, escalated bool, 
 	switch {
 	case ix.ToolName == proto.SecretHandoffTool || ix.ToolName == proto.SecretRunTool || SecretOrForm(ix):
 		return "agent_secret_form"
-	case OwnerAuthLinkQuestion(ix):
+	case OwnerAuthLinkQuestion(ix), ix.AnsweredElsewhere():
 		return "owner_in_person"
 	case ix.Kind == proto.IxPermission && ix.OutwardWrite:
 		return "outbound_write"

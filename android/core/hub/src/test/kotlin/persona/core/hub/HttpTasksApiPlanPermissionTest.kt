@@ -50,6 +50,7 @@ class HttpTasksApiPlanPermissionTest {
                 tasks = null,
                 permissions = listOf(TaskPermissionPreview(effective = "auto", revision = "r1", allowedModes = listOf("default", "auto"))),
                 startReadyOnly = true,
+                confirmUnverified = listOf(0),
             )
             assertEquals("started", started.state)
             assertTrue(started.hasDeferredTasks)
@@ -58,6 +59,27 @@ class HttpTasksApiPlanPermissionTest {
             val body2 = req2.body.readUtf8()
             assertTrue(body2.contains(""""start_ready_only":true"""))
             assertTrue(body2.contains(""""revision":"r1""""))
+            assertTrue(body2.contains(""""confirm_unverified":[0]"""))
+        }
+    }
+
+    @Test fun omitsConfirmUnverifiedWhenNoRowIsConfirmed() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""
+                {"plan":{"id":"plan-2","conversation":"c1","state":"started","tasks":[]}}
+            """.trimIndent()))
+            val client = api(server)
+            client.startPlanWithPermissions(
+                id = "plan-2",
+                remember = false,
+                tasks = null,
+                permissions = listOf(TaskPermissionPreview(effective = "auto", revision = "r2")),
+                startReadyOnly = false,
+            )
+            val req = server.takeRequest()
+            val body = req.body.readUtf8()
+            assertTrue(body.contains(""""revision":"r2""""))
+            assertTrue(!body.contains("confirm_unverified"))
         }
     }
 

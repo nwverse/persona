@@ -174,10 +174,16 @@ func TestDeliveryLegacyHubWithoutCapabilityRejectsPartialReconnect(t *testing.T)
 		{MachineID: "box", SessionID: "s2", Status: proto.StatusIdle},
 	}
 
-	// 1. Initial partial publish against an older hub delivers without setting Incomplete.
-	d, ok := h.Delivery("box", gen1, sessionspatch.SourcePartial(), nil, false)
+	// 1. Even before first publication, a live SourcePartial snapshot is rejected
+	// fail-closed when the hub lacks IncompleteSessions (e.g. after manager restart).
+	if _, ok := h.Delivery("box", gen1, sessionspatch.SourcePartial(), nil, false); ok {
+		t.Fatal("initial partial snapshot must be rejected when hub lacks IncompleteSessions capability")
+	}
+
+	// 2. Unready initial snapshot followed by complete snapshot delivers without setting Incomplete.
+	d, ok := h.Delivery("box", gen1, sessionspatch.SourceUnready(), nil, false)
 	if !ok || !d.Begin(gen1) || d.Incomplete() {
-		t.Fatalf("initial partial on legacy hub = ok:%v incomplete:%v, want true/false", ok, d.Incomplete())
+		t.Fatalf("initial unready on legacy hub = ok:%v incomplete:%v, want true/false", ok, d.Incomplete())
 	}
 	ev, payload := d.Prepare(assistantwire.FleetSessions{MachineID: "box", Sessions: rows[:1]}, true)
 	var firstMsg assistantwire.FleetSessions
@@ -186,7 +192,7 @@ func TestDeliveryLegacyHubWithoutCapabilityRejectsPartialReconnect(t *testing.T)
 	}
 	d.Finish(true)
 
-	// 2. Completing on gen1 forces a full refresh without setting Incomplete.
+	// 3. Completing on gen1 forces a full refresh without setting Incomplete.
 	d, ok = h.Delivery("box", gen1, sessionspatch.SourceComplete(), nil, false)
 	if !ok || !d.Begin(gen1) || d.Incomplete() {
 		t.Fatalf("complete on gen1 = ok:%v incomplete:%v", ok, d.Incomplete())
@@ -197,12 +203,12 @@ func TestDeliveryLegacyHubWithoutCapabilityRejectsPartialReconnect(t *testing.T)
 	}
 	d.Finish(true)
 
-	// 3. Reconnect on gen2 while partial: rejected fail-closed so the older hub cannot evict s2.
+	// 4. Reconnect on gen2 while partial: rejected fail-closed so the older hub cannot evict s2.
 	if _, ok := h.Delivery("box", gen2, sessionspatch.SourcePartial(), nil, false); ok {
 		t.Fatal("partial reconnect must be rejected when hub lacks IncompleteSessions capability")
 	}
 
-	// 4. Complete snapshot on gen2 is accepted and delivered with Incomplete=false.
+	// 5. Complete snapshot on gen2 is accepted and delivered with Incomplete=false.
 	d, ok = h.Delivery("box", gen2, sessionspatch.SourceComplete(), nil, false)
 	if !ok || !d.Begin(gen2) || d.Incomplete() {
 		t.Fatalf("complete reconnect on legacy hub = ok:%v incomplete:%v", ok, d.Incomplete())
@@ -211,6 +217,60 @@ func TestDeliveryLegacyHubWithoutCapabilityRejectsPartialReconnect(t *testing.T)
 	var completeMsg assistantwire.FleetSessions
 	if ev != assistantwire.EventFleetSessions || json.Unmarshal(payload, &completeMsg) != nil || completeMsg.Incomplete {
 		t.Fatalf("complete reconnect event = %q msg=%+v, want whole Incomplete=false", ev, completeMsg)
+	}
+	d.Finish(true)
+
+	// 6. After History.Reset (bus reconnect), partial snapshots stay rejected fail-closed.
+	h.Reset()
+	if _, ok := h.Delivery("box", gen2, sessionspatch.SourcePartial(), nil, false); ok {
+		t.Fatal("post-reset partial snapshot must be rejected when hub lacks IncompleteSessions capability")
+	}
+	d, ok = h.Delivery("box", gen2, sessionspatch.SourceComplete(), nil, false)
+	if !ok || !d.Begin(gen2) || d.Incomplete() {
+		t.Fatalf("post-reset complete on legacy hub = ok:%v incomplete:%v", ok, d.Incomplete())
+	}
+	ev, _ = d.Prepare(assistantwire.FleetSessions{MachineID: "box", Sessions: rows}, true)
+	if ev != assistantwire.EventFleetSessions {
+		t.Fatalf("post-reset complete event = %q, want %q", ev, assistantwire.EventFleetSessions)
+	}
+	d.Finish(true)
+}
+
+func TestDeliveryLegacyHubRejectsSameGenerationPartialDegradation(t *testing.T) {
+	var h sessionspatch.History
+	gen1 := new(byte)
+	full := []proto.Session{
+		{MachineID: "box", SessionID: "s1", Status: proto.StatusIdle},
+		{MachineID: "box", SessionID: "s2", Status: proto.StatusIdle},
+	}
+
+	// 1. Initial complete publish on gen1 establishes patch base on the older Hub.
+	d, ok := h.Delivery("box", gen1, sessionspatch.SourceComplete(), nil, false)
+	if !ok || !d.Begin(gen1) || d.Incomplete() {
+		t.Fatalf("initial complete on legacy hub = ok:%v incomplete:%v", ok, d.Incomplete())
+	}
+	ev, _ := d.Prepare(assistantwire.FleetSessions{MachineID: "box", Sessions: full}, true)
+	if ev != assistantwire.EventFleetSessions {
+		t.Fatalf("initial event = %q, want %q", ev, assistantwire.EventFleetSessions)
+	}
+	d.Finish(true)
+
+	// 2. Same generation degrades to SourcePartial (e.g. Codex home unreadable):
+	// must reject fail-closed so Prepare cannot emit a patch or whole list omitting s2.
+	if _, ok := h.Delivery("box", gen1, sessionspatch.SourcePartial(), nil, false); ok {
+		t.Fatal("same-generation partial snapshot must be rejected when hub lacks IncompleteSessions capability")
+	}
+
+	// 3. Same generation recovers SourceComplete with s2 intact plus a new session s3:
+	// resumes normal incremental patching from the last complete base.
+	recovered := append(slices.Clone(full), proto.Session{MachineID: "box", SessionID: "s3", Status: proto.StatusWorking})
+	d, ok = h.Delivery("box", gen1, sessionspatch.SourceComplete(), nil, false)
+	if !ok || !d.Begin(gen1) || d.Incomplete() {
+		t.Fatalf("recovered complete on legacy hub = ok:%v incomplete:%v", ok, d.Incomplete())
+	}
+	ev, _ = d.Prepare(assistantwire.FleetSessions{MachineID: "box", Sessions: recovered}, true)
+	if ev != assistantwire.EventFleetSessionsPatch {
+		t.Fatalf("recovered event = %q, want %q", ev, assistantwire.EventFleetSessionsPatch)
 	}
 	d.Finish(true)
 }
@@ -307,6 +367,9 @@ func TestRapidDeliveryReconnectPartialAndConvergenceInvariants(t *testing.T) {
 				}
 				return
 			}
+			if !allowIncomplete && listed && !extListed {
+				rt.Fatal("legacy hub accepted live partial snapshot without IncompleteSessions capability")
+			}
 			if !allowIncomplete && hubPublished && !genPublished && (!listed || !extListed) {
 				rt.Fatalf("legacy hub accepted incomplete replacement snapshot: listed=%v complete=%v", listed, extListed)
 			}
@@ -356,14 +419,14 @@ func TestRapidDeliveryReconnectPartialAndConvergenceInvariants(t *testing.T) {
 
 		steps := rapid.IntRange(8, 35).Draw(rt, "steps")
 		for range steps {
-			op := rapid.IntRange(0, 7).Draw(rt, "op")
+			op := rapid.IntRange(0, 8).Draw(rt, "op")
 			switch op {
 			case 0: // Create a session on the healthy runtime and publish if listed.
 				nextID++
 				id := fmt.Sprintf("h-%d", nextID)
 				healthy[id] = proto.StatusWorking
 				if listed {
-					canDeliver := allowIncomplete || extListed || !hubPublished || genPublished
+					canDeliver := allowIncomplete || extListed
 					publishStep(false)
 					if canDeliver {
 						if got := hubRows[id]; got != proto.StatusWorking {
@@ -383,7 +446,7 @@ func TestRapidDeliveryReconnectPartialAndConvergenceInvariants(t *testing.T) {
 					nextStatus := statuses[rapid.IntRange(0, len(statuses)-1).Draw(rt, "status")]
 					healthy[id] = nextStatus
 					if listed {
-						canDeliver := allowIncomplete || extListed || !hubPublished || genPublished
+						canDeliver := allowIncomplete || extListed
 						publishStep(false)
 						if canDeliver {
 							if got := hubRows[id]; got != nextStatus {
@@ -425,19 +488,16 @@ func TestRapidDeliveryReconnectPartialAndConvergenceInvariants(t *testing.T) {
 			case 4: // Reconnected node supplies its first partial list (external runtime still unlisted).
 				listed = true
 				extListed = false
-				wasReplacement := hubPublished && !genPublished
 				knownBefore := make([]string, 0, len(hubRows))
 				for id := range hubRows {
 					knownBefore = append(knownBefore, id)
 				}
 				publishStep(false)
-				if allowIncomplete || wasReplacement {
-					// On a capable hub (via Incomplete merge) or a legacy hub on a replacement
-					// connection (via rejection), no previously known session may be evicted.
-					for _, id := range knownBefore {
-						if _, ok := hubRows[id]; !ok {
-							rt.Fatalf("partial publish evicted previously known Hub session %s (cap=%v replacement=%v)", id, allowIncomplete, wasReplacement)
-						}
+				// On a capable hub (via Incomplete merge) or a legacy hub (via fail-closed
+				// rejection), no previously known session may ever be evicted by a partial list.
+				for _, id := range knownBefore {
+					if _, ok := hubRows[id]; !ok {
+						rt.Fatalf("partial publish evicted previously known Hub session %s (cap=%v)", id, allowIncomplete)
 					}
 				}
 				if allowIncomplete {
@@ -472,16 +532,30 @@ func TestRapidDeliveryReconnectPartialAndConvergenceInvariants(t *testing.T) {
 						knownBefore = append(knownBefore, id)
 					}
 					publishStep(false)
-					if allowIncomplete {
-						for _, id := range knownBefore {
-							if _, ok := hubRows[id]; !ok {
-								rt.Fatalf("same-connection incomplete publish evicted Hub session %s", id)
-							}
+					for _, id := range knownBefore {
+						if _, ok := hubRows[id]; !ok {
+							rt.Fatalf("same-connection incomplete publish evicted Hub session %s (cap=%v)", id, allowIncomplete)
 						}
 					}
 				}
 			case 7: // Publish with possible transient bus failure and retry.
 				publishStep(true)
+			case 8: // Manager bus reconnects (History.Reset) while Hub retains existing rows.
+				h.Reset()
+				hubPublished = false
+				genPublished = false
+				if listed && !extListed {
+					knownBefore := make([]string, 0, len(hubRows))
+					for id := range hubRows {
+						knownBefore = append(knownBefore, id)
+					}
+					publishStep(false)
+					for _, id := range knownBefore {
+						if _, ok := hubRows[id]; !ok {
+							rt.Fatalf("post-reset partial publish evicted Hub session %s (cap=%v)", id, allowIncomplete)
+						}
+					}
+				}
 			}
 		}
 

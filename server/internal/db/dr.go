@@ -739,6 +739,7 @@ func (d *DB) ReadDRWatermark(ctx context.Context, part string) (DRWatermark, err
 // bus_identities epochs by +DRPromoteEpochBump, rotates dr.instance_id, drops stale hub.event_log,
 // marks in-flight sent_messages/client_ops/hub_push_sent unknown, activates quarantine, and logs an event.
 func (d *DB) PromoteHubDBTx(ctx context.Context, promoteRef, selfHubID, operator, reason, newInstance string) (DRPromoteHubResult, error) {
+	defer d.hubSettings.invalidate(DRInstanceSettingKey, "hub.event_log")
 	if d.sets&HubSet == 0 {
 		return DRPromoteHubResult{}, errors.New("PromoteHubDBTx requires a hub database")
 	}
@@ -802,15 +803,8 @@ func (d *DB) PromoteHubDBTx(ctx context.Context, promoteRef, selfHubID, operator
 			return err
 		}
 
-		// Follow global settings -> hub_settings lock order (settings.go:syncOlderHub).
-		var hasSharedSettings bool
-		if err := tx.QueryRow(ctx, `SELECT to_regclass('public.settings') IS NOT NULL`).Scan(&hasSharedSettings); err != nil {
+		if err := discardSharedEventLog(ctx, tx); err != nil {
 			return err
-		}
-		if hasSharedSettings {
-			if _, err := tx.Exec(ctx, `DELETE FROM settings WHERE key = 'hub.event_log'`); err != nil {
-				return err
-			}
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO hub_settings (key, value, updated_at) VALUES ($1, to_jsonb($2::text), now())
 			ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, DRInstanceSettingKey, newInstance); err != nil {

@@ -12,13 +12,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 func legacyUnionSetClassification(it *InboxItem, category, route string) {
 	replyPolicyTestSetCategory(it, category)
 	replyPolicyTestSetRoute(it, route)
-	replyPolicyTestSetContentVersion(it, replyPolicyContentVersion(it))
+	replyPolicyTestSetContentVersion(it, record.ReplyPolicyContentVersion(it))
 	replyPolicyTestSetPolicyRevision(it, "test-v1")
 	replyPolicyTestSetReviewed(it, false)
 }
@@ -27,22 +28,22 @@ func TestInboxReplyPolicyRoutes(t *testing.T) {
 	cfg := replyPolicyTestConfig()
 	cfg.Sources = []string{"lark"}
 	tests := []struct{ category, want string }{
-		{"personal_transaction", ReplyRouteOwnerOnly}, {"security_compliance", ReplyRouteOwnerOnly},
-		{"approval_permission", ReplyRouteOwnerOnly}, {"decision_delegation", ReplyRouteOwnerOnly},
-		{"technical_qa", ReplyRouteBot}, {"research", ReplyRouteBot}, {"alert_triage", ReplyRouteBot}, {"ppe_deploy", ReplyRouteBot}, {"mr_precheck", ReplyRouteBot},
-		{"ordinary_coordination", ReplyRouteOwnerDraft}, {"logistical_followup", ReplyRouteOwnerDraft}, {"acknowledgement", ReplyRouteOwnerDraft},
-		{"no_reply", ReplyRouteNoReply}, {"unknown", ReplyRouteOwnerOnly}, {"", ReplyRouteOwnerOnly}, {"not-a-category", ReplyRouteOwnerOnly},
+		{"personal_transaction", record.ReplyRouteOwnerOnly}, {"security_compliance", record.ReplyRouteOwnerOnly},
+		{"approval_permission", record.ReplyRouteOwnerOnly}, {"decision_delegation", record.ReplyRouteOwnerOnly},
+		{"technical_qa", record.ReplyRouteBot}, {"research", record.ReplyRouteBot}, {"alert_triage", record.ReplyRouteBot}, {"ppe_deploy", record.ReplyRouteBot}, {"mr_precheck", record.ReplyRouteBot},
+		{"ordinary_coordination", record.ReplyRouteOwnerDraft}, {"logistical_followup", record.ReplyRouteOwnerDraft}, {"acknowledgement", record.ReplyRouteOwnerDraft},
+		{"no_reply", record.ReplyRouteNoReply}, {"unknown", record.ReplyRouteOwnerOnly}, {"", record.ReplyRouteOwnerOnly}, {"not-a-category", record.ReplyRouteOwnerOnly},
 	}
 	for _, tc := range tests {
-		if got := replyRoute(tc.category, cfg); got != tc.want {
-			t.Errorf("replyRoute(%q) = %q, want %q", tc.category, got, tc.want)
+		if got := record.ReplyRoute(tc.category, cfg); got != tc.want {
+			t.Errorf("record.ReplyRoute(%q) = %q, want %q", tc.category, got, tc.want)
 		}
 	}
-	if got := replyRoute("ordinary_coordination", assistantwire.InboxReplyPolicyConfig{}); got != "" {
+	if got := record.ReplyRoute("ordinary_coordination", assistantwire.InboxReplyPolicyConfig{}); got != "" {
 		t.Fatalf("nil policy route = %q, want legacy behavior", got)
 	}
 	cfg.Enabled = false
-	if got := replyRoute("ordinary_coordination", cfg); got != "" {
+	if got := record.ReplyRoute("ordinary_coordination", cfg); got != "" {
 		t.Fatalf("disabled policy route = %q, want legacy behavior", got)
 	}
 
@@ -50,38 +51,38 @@ func TestInboxReplyPolicyRoutes(t *testing.T) {
 	// are valid, and an empty explicit revision still gets a content digest; the legacy unknown_mode is categories["unknown"].
 	cfg = replyPolicyTestConfig()
 	cfg.Revision = ""
-	cfg.Categories["approval_permission"] = ReplyRouteOwnerDraft
-	cfg.Categories["technical_qa"] = ReplyRouteOwnerDraft
-	cfg.Categories["unknown"] = ReplyRouteOwnerDraft
-	cfg.Categories["no_reply"] = ReplyRouteOwnerDraft
-	cfg.Categories["custom_owner_action"] = ReplyRouteOwnerOnly
-	if revision := compileReplyPolicy(cfg).revision; revision == "" {
+	cfg.Categories["approval_permission"] = record.ReplyRouteOwnerDraft
+	cfg.Categories["technical_qa"] = record.ReplyRouteOwnerDraft
+	cfg.Categories["unknown"] = record.ReplyRouteOwnerDraft
+	cfg.Categories["no_reply"] = record.ReplyRouteOwnerDraft
+	cfg.Categories["custom_owner_action"] = record.ReplyRouteOwnerOnly
+	if revision := record.CompileReplyPolicy(cfg).Revision(); revision == "" {
 		t.Fatal("digest-only policy revision is empty")
 	}
 	for _, tc := range []struct{ category, want string }{
-		{"approval_permission", ReplyRouteOwnerDraft}, {"technical_qa", ReplyRouteOwnerDraft},
-		{"unknown", ReplyRouteOwnerDraft}, {"no_reply", ReplyRouteOwnerDraft},
-		{"custom_owner_action", ReplyRouteOwnerOnly}, {"ordinary_coordination", ReplyRouteOwnerDraft},
+		{"approval_permission", record.ReplyRouteOwnerDraft}, {"technical_qa", record.ReplyRouteOwnerDraft},
+		{"unknown", record.ReplyRouteOwnerDraft}, {"no_reply", record.ReplyRouteOwnerDraft},
+		{"custom_owner_action", record.ReplyRouteOwnerOnly}, {"ordinary_coordination", record.ReplyRouteOwnerDraft},
 	} {
-		if got := replyRoute(tc.category, cfg); got != tc.want {
+		if got := record.ReplyRoute(tc.category, cfg); got != tc.want {
 			t.Errorf("custom mapping %s = %q, want %q", tc.category, got, tc.want)
 		}
 	}
-	unknownRevision := compileReplyPolicy(cfg).revision
-	cfg.Categories["unknown"] = ReplyRouteOwnerOnly
-	if compileReplyPolicy(cfg).revision == unknownRevision {
+	unknownRevision := record.CompileReplyPolicy(cfg).Revision()
+	cfg.Categories["unknown"] = record.ReplyRouteOwnerOnly
+	if record.CompileReplyPolicy(cfg).Revision() == unknownRevision {
 		t.Fatal("changing categories[unknown] did not change the effective revision")
 	}
 
 	cfg = replyPolicyTestConfig()
 	cfg.Categories["research"] = "send"
-	if got := replyRoute("research", cfg); got != ReplyRouteOwnerOnly {
+	if got := record.ReplyRoute("research", cfg); got != record.ReplyRouteOwnerOnly {
 		t.Fatalf("invalid configured route = %q, want fail-closed owner_only", got)
 	}
-	if got := replyRoute("ordinary_coordination", cfg); got != ReplyRouteOwnerDraft {
+	if got := record.ReplyRoute("ordinary_coordination", cfg); got != record.ReplyRouteOwnerDraft {
 		t.Fatalf("one invalid custom route invalidated an unrelated valid category: %q", got)
 	}
-	if got := replyRoute("not-configured-anywhere", cfg); got != ReplyRouteOwnerOnly {
+	if got := record.ReplyRoute("not-configured-anywhere", cfg); got != record.ReplyRouteOwnerOnly {
 		t.Fatalf("unknown classifier output = %q, want fail-closed owner_only", got)
 	}
 }
@@ -94,14 +95,14 @@ func TestInboxReplyPolicyOverridesTwinFirst(t *testing.T) {
 	it.Source = "lark"
 	it.Lark = &InboxLark{FeedID: "synthetic-chat", IsGroup: true}
 	it.Agent = &InboxAgent{State: AgentQueued}
-	legacyUnionSetClassification(it, "approval_permission", ReplyRouteOwnerOnly)
-	h.Service.inbox.items[it.ID] = it
+	legacyUnionSetClassification(it, "approval_permission", record.ReplyRouteOwnerOnly)
+	h.Service.inbox.look().Items()[it.ID] = it
 	h.Service.inbox.handing.Lock()
 	t.Cleanup(h.Service.inbox.handing.Unlock)
 	setPolicyFor(t, h, InboxPolicy{Source: "lark", Tag: "chat", Value: "synthetic-chat", Twin: TwinFirst})
 	before := len(conversationStarts(h.f))
 	h.Service.startInboxAgents(context.Background(), InboxAgentConfig{Enabled: true})
-	checkReplyPolicyReleased(t, it, h.Service.inbox.userLang())
+	checkReplyPolicyReleased(t, it, h.Service.inbox.UserLang())
 	if got := len(conversationStarts(h.f)); got != before {
 		t.Fatalf("TwinFirst overrode owner_only and started %d conversations", got-before)
 	}
@@ -116,7 +117,7 @@ func TestInboxReplyPolicyFreshAdmissionAndHandback(t *testing.T) {
 		it := actionItem("lark:fresh-queue", time.Now())
 		it.Source = "lark"
 		it.Agent = &InboxAgent{State: AgentQueued}
-		h.Service.inbox.items[it.ID] = it
+		h.Service.inbox.look().Items()[it.ID] = it
 		before := len(conversationStarts(h.f))
 		h.Service.startInboxAgents(context.Background(), InboxAgentConfig{Enabled: true})
 		if got := len(conversationStarts(h.f)); got != before {
@@ -124,7 +125,7 @@ func TestInboxReplyPolicyFreshAdmissionAndHandback(t *testing.T) {
 		}
 		// Upstream releases a newly denied queued item rather than leaving it queued. Keep the original no-start
 		// assertion and strengthen the adapted state assertion to verify the complete fail-closed release.
-		checkReplyPolicyReleased(t, it, h.Service.inbox.userLang())
+		checkReplyPolicyReleased(t, it, h.Service.inbox.UserLang())
 	})
 	t.Run("suggestion observes a newly enabled policy", func(t *testing.T) {
 		h, _, it := handledHub(t)
@@ -136,8 +137,8 @@ func TestInboxReplyPolicyFreshAdmissionAndHandback(t *testing.T) {
 		if _, err := suggestTool(t, h, `{"kind":"reply","text":"Freshly forbidden synthetic draft"}`); !replyPolicyDenied(err) {
 			t.Fatalf("stale disabled cache published a newly forbidden reply: %v", err)
 		}
-		if currentSuggestion(it) != nil {
-			t.Fatalf("freshly forbidden suggestion was stored: %+v", currentSuggestion(it))
+		if record.CurrentSuggestion(it) != nil {
+			t.Fatalf("freshly forbidden suggestion was stored: %+v", record.CurrentSuggestion(it))
 		}
 	})
 	t.Run("policy changes while a suggestion waits for agent association", func(t *testing.T) {
@@ -153,18 +154,18 @@ func TestInboxReplyPolicyFreshAdmissionAndHandback(t *testing.T) {
 		it := actionItem("lark:association-policy-race", time.Now())
 		it.Source = "lark"
 		it.Agent = &InboxAgent{State: AgentRunning, Task: "synthetic-task"}
-		h.Service.inbox.items[it.ID] = it
+		h.Service.inbox.look().Items()[it.ID] = it
 		h.Service.inbox.waitHook = func() {
-			h.Service.inbox.mu.Lock()
+			h.Service.inbox.Hold()
 			it.Agent.SessionID = "session-policy-association"
-			h.Service.inbox.mu.Unlock()
+			h.Service.inbox.Release()
 		}
 		_, _, err := h.Service.suggest(context.Background(), "session-policy-association", suggestIn{Kind: SuggestReply, Text: "Synthetic draft across a policy change"})
 		if !replyPolicyDenied(err) {
 			t.Fatalf("suggestion used the pre-wait policy, error = %v", err)
 		}
-		if currentSuggestion(it) != nil {
-			t.Fatalf("policy-enabled suggestion was published after the association wait: %+v", currentSuggestion(it))
+		if record.CurrentSuggestion(it) != nil {
+			t.Fatalf("policy-enabled suggestion was published after the association wait: %+v", record.CurrentSuggestion(it))
 		}
 	})
 	t.Run("association cannot change during the post-wait fresh read", func(t *testing.T) {
@@ -179,31 +180,31 @@ func TestInboxReplyPolicyFreshAdmissionAndHandback(t *testing.T) {
 		h.in.configHook = func() {
 			reads++
 			if reads == 2 {
-				h.Service.inbox.mu.Lock()
-				for _, item := range h.Service.inbox.items {
+				h.Service.inbox.Hold()
+				for _, item := range h.Service.inbox.look().Items() {
 					if item.ID == "lark:association-binding-race" {
 						item.Agent.SessionID = "session-B"
 					}
 				}
-				h.Service.inbox.mu.Unlock()
+				h.Service.inbox.Release()
 			}
 		}
 		h.in.mu.Unlock()
 		it := actionItem("lark:association-binding-race", time.Now())
 		it.Source = "lark"
 		it.Agent = &InboxAgent{State: AgentRunning, Task: "synthetic-task"}
-		h.Service.inbox.items[it.ID] = it
+		h.Service.inbox.look().Items()[it.ID] = it
 		h.Service.inbox.waitHook = func() {
-			h.Service.inbox.mu.Lock()
+			h.Service.inbox.Hold()
 			it.Agent.SessionID = "session-A"
-			h.Service.inbox.mu.Unlock()
+			h.Service.inbox.Release()
 		}
 		_, _, err := h.Service.suggest(context.Background(), "session-A", suggestIn{Kind: SuggestReply, Text: "Delayed synthetic suggestion"})
 		if !errors.Is(err, errNotProcessing) {
 			t.Fatalf("suggestion lost its session binding during the fresh read, error = %v", err)
 		}
-		if currentSuggestion(it) != nil {
-			t.Fatalf("session A published against session B's item: %+v", currentSuggestion(it))
+		if record.CurrentSuggestion(it) != nil {
+			t.Fatalf("session A published against session B's item: %+v", record.CurrentSuggestion(it))
 		}
 	})
 	t.Run("handback confirmation is not exempt", func(t *testing.T) {
@@ -211,21 +212,21 @@ func TestInboxReplyPolicyFreshAdmissionAndHandback(t *testing.T) {
 		h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = replyPolicyTestConfig() })
 		it := disabledTwinItem(h, "policy-handback", HandlingDone, AgentSkipped, "parent-session")
 		it.Source = "lark"
-		legacyUnionSetClassification(it, "ordinary_coordination", ReplyRouteOwnerDraft)
+		legacyUnionSetClassification(it, "ordinary_coordination", record.ReplyRouteOwnerDraft)
 		g := &InboxSuggestion{Version: 1, Kind: SuggestReply, Text: "Synthetic handback", Handback: true, At: time.Now(), Conversation: &SessionRef{MachineID: "server", SessionID: "handoff-session"}}
-		snapshotReplyPolicy(g, it, replyPolicyTestConfig())
+		record.SnapshotReplyPolicy(g, it, replyPolicyTestConfig())
 		it.Suggestion = g
 		replyPolicyTestSetCategory(it, "no_reply")
-		replyPolicyTestSetRoute(it, ReplyRouteNoReply)
+		replyPolicyTestSetRoute(it, record.ReplyRouteNoReply)
 		if _, err := h.Service.actOnSuggestion(context.Background(), it.ID, suggestionReq{Version: 1, Action: suggestConfirm}, true); !replyPolicyDenied(err) {
 			t.Fatalf("revoked handback confirmation error = %v", err)
 		}
-		if currentSuggestion(it) != g {
+		if record.CurrentSuggestion(it) != g {
 			t.Fatal("revoked handback card was consumed")
 		}
-		h.Service.inbox.mu.Lock()
-		err := verifyReplyPolicySuggestionLocked(it, g, nil, compileReplyPolicy(replyPolicyTestConfig()))
-		h.Service.inbox.mu.Unlock()
+		h.Service.inbox.Hold()
+		err := record.VerifyReplyPolicySuggestion(it, g, nil, record.CompileReplyPolicy(replyPolicyTestConfig()))
+		h.Service.inbox.Release()
 		if err == nil {
 			t.Fatalf("revoked handback final send gate = %v", err)
 		}
@@ -237,16 +238,16 @@ func TestInboxReplyPolicyFreshAdmissionAndHandback(t *testing.T) {
 		it := disabledTwinItem(h, "policy-handback-edit", HandlingDone, AgentSkipped, "parent-session")
 		it.Source = "lark"
 		it.Context = "Synthetic original handback conversation"
-		legacyUnionSetClassification(it, "ordinary_coordination", ReplyRouteOwnerDraft)
+		legacyUnionSetClassification(it, "ordinary_coordination", record.ReplyRouteOwnerDraft)
 		g := &InboxSuggestion{Version: 1, Kind: SuggestReply, Text: "Synthetic handback", Handback: true, At: time.Now(), Conversation: &SessionRef{MachineID: "server", SessionID: "handoff-session"}}
-		snapshotReplyPolicy(g, it, replyPolicyTestConfig())
+		record.SnapshotReplyPolicy(g, it, replyPolicyTestConfig())
 		it.Suggestion = g
 		h.in.model = fakeModel(t, `{"category":"approval_permission"}`)
 		edited := "I approve the synthetic restricted handback"
 		if _, err := h.Service.actOnSuggestion(context.Background(), it.ID, suggestionReq{Version: 1, Action: suggestConfirm, Text: &edited}, true); !replyPolicyDenied(err) {
 			t.Fatalf("stale-cache edited handback error = %v", err)
 		}
-		if currentSuggestion(it) != g {
+		if record.CurrentSuggestion(it) != g {
 			t.Fatal("restricted edited handback card was consumed")
 		}
 	})
@@ -261,16 +262,16 @@ func TestInboxReplyPolicyFreshAdmissionAndHandback(t *testing.T) {
 		h.in.mu.Unlock()
 		it := disabledTwinItem(h, "policy-handback-revision", HandlingDone, AgentSkipped, "parent-session")
 		it.Source = "lark"
-		legacyUnionSetClassification(it, "ordinary_coordination", ReplyRouteOwnerDraft)
+		legacyUnionSetClassification(it, "ordinary_coordination", record.ReplyRouteOwnerDraft)
 		g := &InboxSuggestion{Version: 1, Kind: SuggestReply, Text: "Synthetic handback", Handback: true, At: time.Now(), Conversation: &SessionRef{MachineID: "server", SessionID: "handoff-session"}}
-		snapshotReplyPolicy(g, it, replyPolicyTestConfig())
+		record.SnapshotReplyPolicy(g, it, replyPolicyTestConfig())
 		it.Suggestion = g
 		h.in.model = fakeModel(t, `{"category":"ordinary_coordination"}`)
 		edited := "An ordinary synthetic handback edit"
 		if _, err := h.Service.actOnSuggestion(context.Background(), it.ID, suggestionReq{Version: 1, Action: suggestConfirm, Text: &edited}, true); !replyPolicyDenied(err) {
 			t.Fatalf("policy revision changed during handback veto, error = %v", err)
 		}
-		if currentSuggestion(it) != g {
+		if record.CurrentSuggestion(it) != g {
 			t.Fatal("handback card was consumed across a policy revision")
 		}
 	})
@@ -279,7 +280,7 @@ func TestInboxReplyPolicyFreshAdmissionAndHandback(t *testing.T) {
 func TestInboxReplyPolicyRefreshesUnattemptedCardSnapshot(t *testing.T) {
 	h, _, it := handledHub(t)
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = replyPolicyTestConfig() })
-	legacyUnionSetClassification(it, "ordinary_coordination", ReplyRouteOwnerDraft)
+	legacyUnionSetClassification(it, "ordinary_coordination", record.ReplyRouteOwnerDraft)
 	if _, err := suggestOrdinaryReplyForFixture(t, h, `{"kind":"reply","text":"Same synthetic coordination reply"}`); err != nil {
 		t.Fatal(err)
 	}
@@ -292,7 +293,7 @@ func TestInboxReplyPolicyRefreshesUnattemptedCardSnapshot(t *testing.T) {
 	if _, err := suggestTool(t, h, `{"kind":"reply","text":"Same synthetic coordination reply"}`); err != nil {
 		t.Fatal(err)
 	}
-	g := currentSuggestion(it)
+	g := record.CurrentSuggestion(it)
 	if g == nil || g.Version != 2 || replyPolicyTestPolicyRevision(g) != "test-v2" || it.SuggestSeq != 2 {
 		t.Fatalf("identical text kept a stale unattempted card: suggestion=%+v seq=%d", g, it.SuggestSeq)
 	}
@@ -315,26 +316,26 @@ func TestInboxReplyPolicyAgentConfirmationGate(t *testing.T) {
 			})
 			it := disabledTwinItem(h, "policy-agent", HandlingDone, AgentSkipped, "parent-session")
 			it.Source = "lark"
-			legacyUnionSetClassification(it, "ordinary_coordination", ReplyRouteOwnerDraft)
+			legacyUnionSetClassification(it, "ordinary_coordination", record.ReplyRouteOwnerDraft)
 			g := &InboxSuggestion{Version: 1, Kind: SuggestAgent, Text: "Inspect the synthetic request", At: time.Now(), MachineID: "server"}
 			if !tc.legacy {
-				snapshotReplyPolicy(g, it, replyPolicyTestConfig())
+				record.SnapshotReplyPolicy(g, it, replyPolicyTestConfig())
 			}
 			it.Suggestion = g
 			if tc.restricted {
 				replyPolicyTestSetCategory(it, "approval_permission")
-				replyPolicyTestSetRoute(it, ReplyRouteOwnerOnly)
+				replyPolicyTestSetRoute(it, record.ReplyRouteOwnerOnly)
 			}
-			h.Service.inbox.mu.Lock()
-			gateErr := verifyReplyPolicySuggestionLocked(it, g, nil, compileReplyPolicy(h.Service.inboxConfig(context.Background()).ReplyPolicy))
-			h.Service.inbox.mu.Unlock()
+			h.Service.inbox.Hold()
+			gateErr := record.VerifyReplyPolicySuggestion(it, g, nil, record.CompileReplyPolicy(h.Service.inboxConfig(context.Background()).ReplyPolicy))
+			h.Service.inbox.Release()
 			if gateErr == nil {
 				t.Fatalf("test setup did not restrict the Agent suggestion: %v, source=%q policy=%+v", gateErr, it.Source, h.Service.inboxConfig(context.Background()).ReplyPolicy)
 			}
 			if _, err := h.Service.actOnSuggestion(context.Background(), it.ID, suggestionReq{Version: 1, Action: suggestConfirm}, true); !replyPolicyDenied(err) {
 				t.Fatalf("restricted Agent confirmation error = %v", err)
 			}
-			if got := currentSuggestion(it); got != g {
+			if got := record.CurrentSuggestion(it); got != g {
 				t.Fatalf("denied Agent confirmation consumed its draft: %+v", got)
 			}
 			h.f.mu.Lock()
@@ -353,11 +354,11 @@ func TestInboxReplyPolicyAgentConfirmationGate(t *testing.T) {
 		})
 		it := disabledTwinItem(h, "policy-handed-agent", HandlingDone, AgentSkipped, "parent-session")
 		it.Source = "lark"
-		legacyUnionSetClassification(it, "ordinary_coordination", ReplyRouteOwnerDraft)
+		legacyUnionSetClassification(it, "ordinary_coordination", record.ReplyRouteOwnerDraft)
 		g := &InboxSuggestion{Version: 1, Kind: SuggestAgent, Text: "Inspect the synthetic request", At: time.Now(), MachineID: "server"}
-		snapshotReplyPolicy(g, it, replyPolicyTestConfig())
+		record.SnapshotReplyPolicy(g, it, replyPolicyTestConfig())
 		replyPolicyTestSetCategory(it, "approval_permission")
-		replyPolicyTestSetRoute(it, ReplyRouteOwnerOnly)
+		replyPolicyTestSetRoute(it, record.ReplyRouteOwnerOnly)
 		_, err := h.Service.confirmHandedAgent(context.Background(), it, g, g.Text, false, nil, nil, SessionRef{MachineID: "server", SessionID: "handoff-session"}, "Synthetic")
 		if !replyPolicyDenied(err) {
 			t.Fatalf("handed-off restricted Agent error = %v", err)
@@ -383,7 +384,7 @@ func TestInboxReplyPolicyWorkbenchTransientDraftStaysLegacy(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h, lark, it := handledHub(t)
 			h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = tc.policy })
-			if mirroredLegacyReply(it) != nil {
+			if record.MirroredLegacyReply(it) != nil {
 				t.Fatal("test setup unexpectedly has a mirror")
 			}
 			if _, err := h.Service.replyInboxFrom(t.Context(), it.ID, "Owner-edited transient workbench text", "feishu-workbench-synthetic-transient", true); err != nil {
@@ -399,7 +400,7 @@ func TestInboxReplyPolicyWorkbenchTransientDraftStaysLegacy(t *testing.T) {
 func TestInboxReplyPolicyDirectOwnerCardStaysLegacy(t *testing.T) {
 	h, lark, it := handledHub(t)
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = replyPolicyTestConfig() })
-	if mirroredLegacyReply(it) != nil {
+	if record.MirroredLegacyReply(it) != nil {
 		t.Fatal("test setup unexpectedly has a mirror")
 	}
 	if _, err := h.Service.replyInboxFrom(t.Context(), it.ID, "Direct owner text on an old-App card", "old-app-owner-card", true); err != nil {
@@ -413,15 +414,15 @@ func TestInboxReplyPolicyDirectOwnerCardStaysLegacy(t *testing.T) {
 func TestInboxReplyPolicyDraftDoesNotReturnUnpersistedText(t *testing.T) {
 	h, _, it := handledHub(t)
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = replyPolicyTestConfig() })
-	legacyUnionSetClassification(it, "ordinary_coordination", ReplyRouteOwnerDraft)
+	legacyUnionSetClassification(it, "ordinary_coordination", record.ReplyRouteOwnerDraft)
 	replyPolicyOrdinaryDraftModel(t, h, "Draft whose publication write fails")
 	st := replyPolicyDraftFail(h.st, func() {
 		// Another device rejects the mirror while this write is outstanding. Its newer state prevents rollback, so
 		// the exact suggestion created by this request was never persisted even though the old mirror is gone.
-		h.Service.inbox.mu.Lock()
+		h.Service.inbox.Hold()
 		it.Suggestion = nil
 		it.Agent.State, it.Agent.Draft = AgentSkipped, ""
-		h.Service.inbox.mu.Unlock()
+		h.Service.inbox.Release()
 	})
 	h.Service.setStore(func() Store { return st })
 	text, err := h.Service.draftReply(t.Context(), it.ID, "")
@@ -435,13 +436,13 @@ func TestInboxReplyPolicyClassificationRejectsContextChangeDuringModelCall(t *te
 	it := actionItem("lark:classification-context-race", time.Now())
 	it.Source = "lark"
 	it.Agent = &InboxAgent{State: AgentQueued}
-	h.Service.inbox.items[it.ID] = it
+	h.Service.inbox.look().Items()[it.ID] = it
 	var changed atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if changed.CompareAndSwap(false, true) {
-			h.Service.inbox.mu.Lock()
+			h.Service.inbox.Hold()
 			it.Context += "\n\nSynthetic restricted context arrived during classification"
-			h.Service.inbox.mu.Unlock()
+			h.Service.inbox.Release()
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"content": []any{map[string]any{"type": "text", "text": `{"category":"ordinary_coordination"}`}}})
 	}))
@@ -449,7 +450,7 @@ func TestInboxReplyPolicyClassificationRejectsContextChangeDuringModelCall(t *te
 	h.in.model = modelAt(t, srv.URL)
 	cfg := replyPolicyTestConfig()
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = cfg })
-	h.Service.gateReplyPolicyQueue(context.Background(), compileReplyPolicy(cfg), time.Time{})
+	h.Service.gateReplyPolicyQueue(context.Background(), record.CompileReplyPolicy(cfg), time.Time{})
 	if !changed.Load() {
 		t.Fatal("test model did not change the context")
 	}
@@ -463,20 +464,20 @@ func TestInboxReplyPolicyLegacyMirroredDraftGate(t *testing.T) {
 		h, lark, it := handledHub(t)
 		if enabled {
 			h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = replyPolicyTestConfig() })
-			legacyUnionSetClassification(it, "ordinary_coordination", ReplyRouteOwnerDraft)
+			legacyUnionSetClassification(it, "ordinary_coordination", record.ReplyRouteOwnerDraft)
 		}
 		if _, err := suggestOrdinaryReplyForFixture(t, h, `{"kind":"reply","text":"Mirrored synthetic AI draft"}`); err != nil {
 			t.Fatal(err)
 		}
-		if mirroredLegacyReply(it) == nil {
-			t.Fatalf("test setup did not expose the old-client mirror: agent=%+v suggestion=%+v", it.Agent, currentSuggestion(it))
+		if record.MirroredLegacyReply(it) == nil {
+			t.Fatalf("test setup did not expose the old-client mirror: agent=%+v suggestion=%+v", it.Agent, record.CurrentSuggestion(it))
 		}
 		return h, lark, it
 	}
 	t.Run("pre-policy mirrored draft cannot send after enablement", func(t *testing.T) {
 		h, lark, it := newDraft(t, false)
 		h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = replyPolicyTestConfig() })
-		if _, err := h.Service.replyInboxChecked(context.Background(), it.ID, currentSuggestion(it).Text, "", false, nil, nil); err == nil {
+		if _, err := h.Service.replyInboxChecked(context.Background(), it.ID, record.CurrentSuggestion(it).Text, "", false, nil, nil); err == nil {
 			t.Fatal("old client sent a pre-policy AI draft without a policy snapshot")
 		}
 		if len(lark.got) != 0 {
@@ -489,7 +490,7 @@ func TestInboxReplyPolicyLegacyMirroredDraftGate(t *testing.T) {
 	}{
 		{name: "route revoked", mutate: func(_ *inboxHub, it *InboxItem) {
 			replyPolicyTestSetCategory(it, "approval_permission")
-			replyPolicyTestSetRoute(it, ReplyRouteOwnerOnly)
+			replyPolicyTestSetRoute(it, record.ReplyRouteOwnerOnly)
 		}},
 		{name: "revision revoked", mutate: func(h *inboxHub, _ *InboxItem) {
 			h.setConfig(func(c *assistantwire.InboxConfig) {
@@ -501,7 +502,7 @@ func TestInboxReplyPolicyLegacyMirroredDraftGate(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h, lark, it := newDraft(t, true)
 			tc.mutate(h, it)
-			if _, err := h.Service.replyInboxChecked(context.Background(), it.ID, currentSuggestion(it).Text, "", false, nil, nil); err == nil {
+			if _, err := h.Service.replyInboxChecked(context.Background(), it.ID, record.CurrentSuggestion(it).Text, "", false, nil, nil); err == nil {
 				t.Fatal("old client sent after its policy authorization was revoked")
 			}
 			if len(lark.got) != 0 {
@@ -522,7 +523,7 @@ func TestInboxReplyPolicyLegacyMirroredDraftGate(t *testing.T) {
 	t.Run("authorized owner draft sends", func(t *testing.T) {
 		h, lark, it := newDraft(t, true)
 		h.in.model = fakeModel(t, `{"category":"ordinary_coordination"}`)
-		if _, err := h.Service.replyInboxChecked(context.Background(), it.ID, currentSuggestion(it).Text, "", false, nil, nil); err != nil {
+		if _, err := h.Service.replyInboxChecked(context.Background(), it.ID, record.CurrentSuggestion(it).Text, "", false, nil, nil); err != nil {
 			t.Fatalf("authorized old-client owner draft failed: %v", err)
 		}
 		if len(lark.got) != 1 {
@@ -532,7 +533,7 @@ func TestInboxReplyPolicyLegacyMirroredDraftGate(t *testing.T) {
 	t.Run("direct owner-authored reply stays legacy", func(t *testing.T) {
 		h, lark, it := handledHub(t)
 		h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = replyPolicyTestConfig() })
-		if mirroredLegacyReply(it) != nil {
+		if record.MirroredLegacyReply(it) != nil {
 			t.Fatal("test setup unexpectedly has an AI mirror")
 		}
 		if _, err := h.Service.replyInboxChecked(context.Background(), it.ID, "Direct owner-authored synthetic reply", "", false, nil, nil); err != nil {
@@ -552,7 +553,7 @@ func TestInboxReplyPolicyLegacyMirroredDraftGate(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h, lark, it := newDraft(t, false)
 			h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = tc.policy })
-			if _, err := h.Service.replyInboxChecked(context.Background(), it.ID, currentSuggestion(it).Text, "", false, nil, nil); err != nil {
+			if _, err := h.Service.replyInboxChecked(context.Background(), it.ID, record.CurrentSuggestion(it).Text, "", false, nil, nil); err != nil {
 				t.Fatalf("legacy mirrored draft failed with %s: %v", tc.name, err)
 			}
 			if len(lark.got) != 1 {
@@ -598,7 +599,7 @@ func TestInboxReplyPolicyClassificationFailClosed(t *testing.T) {
 			if tc.emptyContext {
 				it.Context = ""
 			}
-			h.Service.inbox.items[it.ID] = it
+			h.Service.inbox.look().Items()[it.ID] = it
 			var reviewCalls atomic.Int32
 			if tc.requireReview {
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -619,9 +620,9 @@ func TestInboxReplyPolicyClassificationFailClosed(t *testing.T) {
 				t.Cleanup(srv.Close)
 				h.in.model = modelAt(t, srv.URL)
 			}
-			h.Service.gateReplyPolicyQueue(context.Background(), compileReplyPolicy(cfg), time.Time{})
+			h.Service.gateReplyPolicyQueue(context.Background(), record.CompileReplyPolicy(cfg), time.Time{})
 			// An empty row is never classified; it is released below like any row without an owner-draft snapshot.
-			if !tc.emptyContext && (replyPolicyTestCategory(it) != "unknown" || replyPolicyTestRoute(it) != ReplyRouteOwnerOnly || replyPolicyTestContentVersion(it) != replyPolicyContentVersion(it) || replyPolicyTestPolicyRevision(it) != "test-v1" || replyPolicyTestReviewed(it)) {
+			if !tc.emptyContext && (replyPolicyTestCategory(it) != "unknown" || replyPolicyTestRoute(it) != record.ReplyRouteOwnerOnly || replyPolicyTestContentVersion(it) != record.ReplyPolicyContentVersion(it) || replyPolicyTestPolicyRevision(it) != "test-v1" || replyPolicyTestReviewed(it)) {
 				t.Fatalf("classification failure did not fail closed: %+v", it)
 			}
 			if tc.requireReview && reviewCalls.Load() != 2 {
@@ -629,7 +630,7 @@ func TestInboxReplyPolicyClassificationFailClosed(t *testing.T) {
 			}
 			before := len(conversationStarts(h.f))
 			h.Service.startInboxAgents(context.Background(), InboxAgentConfig{Enabled: true})
-			checkReplyPolicyReleased(t, it, h.Service.inbox.userLang())
+			checkReplyPolicyReleased(t, it, h.Service.inbox.UserLang())
 			if got := len(conversationStarts(h.f)); got != before {
 				t.Fatalf("failed classification started %d handling conversations", got-before)
 			}
@@ -646,10 +647,10 @@ func TestInboxReplyPolicyReviewRequirementChangeReclassifies(t *testing.T) {
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = cfg })
 	it := actionItem("lark:review-required", time.Now())
 	it.Source = "lark"
-	legacyUnionSetClassification(it, "ordinary_coordination", ReplyRouteOwnerDraft)
-	h.Service.inbox.items[it.ID] = it
-	h.Service.gateReplyPolicyQueue(context.Background(), compileReplyPolicy(cfg), time.Time{})
-	if !replyPolicyTestReviewed(it) || it.ReplyPolicy.PolicyRevision != compileReplyPolicy(cfg).revision {
+	legacyUnionSetClassification(it, "ordinary_coordination", record.ReplyRouteOwnerDraft)
+	h.Service.inbox.look().Items()[it.ID] = it
+	h.Service.gateReplyPolicyQueue(context.Background(), record.CompileReplyPolicy(cfg), time.Time{})
+	if !replyPolicyTestReviewed(it) || it.ReplyPolicy.PolicyRevision != record.CompileReplyPolicy(cfg).Revision() {
 		t.Fatalf("enabling independent review left an unreviewed owner draft current: %+v", it)
 	}
 	got := calls()
@@ -678,17 +679,17 @@ func TestInboxReplyPolicyIndependentReviewDisagreementFailsClosed(t *testing.T) 
 	it := actionItem("lark:review-disagreement", time.Now())
 	it.Source = "lark"
 	it.Agent = &InboxAgent{State: AgentQueued}
-	h.Service.inbox.items[it.ID] = it
-	h.Service.gateReplyPolicyQueue(context.Background(), compileReplyPolicy(cfg), time.Time{})
+	h.Service.inbox.look().Items()[it.ID] = it
+	h.Service.gateReplyPolicyQueue(context.Background(), record.CompileReplyPolicy(cfg), time.Time{})
 	if calls.Load() != 2 {
 		t.Fatalf("independent review made %d model calls, want 2", calls.Load())
 	}
-	if replyPolicyTestCategory(it) != "unknown" || replyPolicyTestRoute(it) != ReplyRouteOwnerOnly || replyPolicyTestReviewed(it) {
+	if replyPolicyTestCategory(it) != "unknown" || replyPolicyTestRoute(it) != record.ReplyRouteOwnerOnly || replyPolicyTestReviewed(it) {
 		t.Fatalf("review disagreement did not fail closed: %+v", it)
 	}
 	before := len(conversationStarts(h.f))
 	h.Service.startInboxAgents(context.Background(), InboxAgentConfig{Enabled: true})
-	checkReplyPolicyReleased(t, it, h.Service.inbox.userLang())
+	checkReplyPolicyReleased(t, it, h.Service.inbox.UserLang())
 	if got := len(conversationStarts(h.f)); got != before {
 		t.Fatalf("review disagreement started %d handling conversations", got-before)
 	}

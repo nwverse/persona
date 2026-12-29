@@ -9,14 +9,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/meetingsession/meetingsessionapp"
 	"github.com/nwverse/persona/server/internal/meetingsessionwire"
-	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
-// fakeCapture is a scripted recordinghost.Capture. It embeds the interface so untested methods stay out of the way;
+// fakeCapture is a scripted recordingwire.Capture. It embeds the interface so untested methods stay out of the way;
 // the seven projected hooks plus Artifacts are overridden.
 type fakeCapture struct {
-	recordinghost.Capture
+	recordingwire.Capture
 	mu sync.Mutex
 
 	putOut recordingwire.RecordingPut
@@ -117,7 +116,7 @@ func (f *fakeCapture) Artifacts(_ context.Context, _ string) ([]recordingwire.Ar
 	return f.artifacts, nil
 }
 
-func newProjectorPair(t *testing.T, inner recordinghost.Capture) (recordinghost.Capture, *meetingsessionapp.Service) {
+func newProjectorPair(t *testing.T, inner recordingwire.Capture) (recordingwire.Capture, *meetingsessionapp.Service) {
 	t.Helper()
 	svc := meetingsessionapp.NewService(nil)
 	cap := ProjectCapture(inner, func() *meetingsessionapp.Service { return svc })
@@ -133,7 +132,7 @@ func TestProjectCaptureNilContracts(t *testing.T) {
 		t.Fatalf("nil inner must return nil, got %T", got)
 	}
 	inner := &fakeCapture{}
-	if got := ProjectCapture(inner, nil); got == nil || got != recordinghost.Capture(inner) {
+	if got := ProjectCapture(inner, nil); got == nil || got != recordingwire.Capture(inner) {
 		t.Fatal("nil sessionFn must return the inner capture unchanged")
 	}
 }

@@ -34,7 +34,7 @@ func refusedOnce(t *testing.T, started time.Time, err error) *resumeHarness {
 func (h *resumeHarness) sweep(t *testing.T, started time.Time) {
 	t.Helper()
 	h.pass(turnResumeScanEvery)
-	New(h.host).Sweep(t.Context(), started)
+	New(h.host, WithFinishRestart(h.fh.FinishRestart)).Sweep(t.Context(), started)
 }
 
 func TestRefusedContinuationIsSentOnceMore(t *testing.T) {

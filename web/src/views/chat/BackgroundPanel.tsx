@@ -12,6 +12,7 @@ import { t } from "../../i18n";
 import { credentialOwner, subscribeCredentialOwner } from "../../lib/api";
 import { useBackgroundChat, type BackgroundChat, type BackgroundPanel as BackgroundPanelObject } from "../../lib/background-panel";
 import { openPanel, type Panel } from "../../lib/panel";
+import { overlayAbove } from "../../lib/overlay-open";
 import { composing } from "../../lib/send-history";
 import { getSession, useStore } from "../../lib/store";
 import { loopCadence, loopNext } from "../../lib/tasks";
@@ -20,7 +21,8 @@ import { formatTokens } from "../../lib/tokens";
 import type { BackgroundTask, LoopInfo, Session, Workflow } from "../../lib/types";
 import { mediaMatches, NARROW } from "../../lib/viewport";
 import { workDuration, type AgentStatus } from "../../lib/work-groups";
-import { otherBackground, recentWorkflows, workflowDurationMs, workflowName, workflowProgress, workflowTaskStatus } from "../../lib/workflow-reads";
+import { otherBackground, recentWorkflows, workflowName } from "../../lib/workflow-reads";
+import { workflowDurationMs, workflowProgress, workflowTaskStatus } from "../../lib/workflow-strip";
 import { Button, copyText, cx, IconButton, Spinner, useNow } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { PanelHeader } from "../../ui/PanelHeader";
@@ -253,7 +255,7 @@ function BackgroundPanelView({
   } : undefined;
   return (
     <div ref={container} className="flex min-h-0 flex-1 flex-col" data-background-panel onKeyDown={(event) => {
-      if (!commandCurrent || event.key !== "Escape" || event.defaultPrevented || document.querySelector("[role=menu],[role=dialog]")) return;
+      if (!commandCurrent || event.key !== "Escape" || event.defaultPrevented || overlayAbove(event.currentTarget)) return;
       // Preserve IME cancellation, including Safari's 229 sentinel, without also closing the outer panel.
       if (composing(event.nativeEvent)) { event.stopPropagation(); return; }
       event.preventDefault(); event.stopPropagation(); goBack();

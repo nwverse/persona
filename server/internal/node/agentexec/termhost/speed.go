@@ -32,17 +32,17 @@ var (
 // SpeedRefused is the terminal's own refusal line for the requested tier.
 type SpeedRefused struct{ reason string }
 
-// NewSpeedRefused builds a refusal carrying the terminal's reason line.
-func NewSpeedRefused(reason string) *SpeedRefused { return &SpeedRefused{reason: reason} }
+// newSpeedRefused builds a refusal carrying the terminal's reason line.
+func newSpeedRefused(reason string) *SpeedRefused { return &SpeedRefused{reason: reason} }
 
 // Reason is the terminal's refusal line.
 func (e *SpeedRefused) Reason() string { return e.reason }
 
 func (e *SpeedRefused) Error() string { return e.reason }
 
-// SpeedRecordMost is the trailing transcript suffix scanned for a speed
+// speedRecordMost is the trailing transcript suffix scanned for a speed
 // confirmation (matches the node's modelRecordMost).
-const SpeedRecordMost = 4 << 20
+const speedRecordMost = 4 << 20
 
 // FastModel reports whether model on the given version can offer /fast in the
 // observed environment. fastUnavailable/vertex mirror the node's procEnv.
@@ -66,16 +66,18 @@ func FastModel(model, version string, fastUnavailable, vertex bool) bool {
 	}
 }
 
-// VersionAtLeast says whether version v ("2.1.318", "2.1.0-beta") is min or
-// later; false when it is not one.
+// VersionAtLeast says whether version v ("2.1.318", "2.1.0-beta", "2.1.0+build")
+// is min or later; false when it is not one.
 func VersionAtLeast(v string, min [3]int) bool {
-	parts := strings.SplitN(strings.SplitN(v, "-", 2)[0], ".", 3)
+	core, _, _ := strings.Cut(v, "-")
+	core, _, _ = strings.Cut(core, "+")
+	parts := strings.SplitN(core, ".", 3)
 	if len(parts) != 3 {
 		return false
 	}
 	for i, p := range parts {
 		n, err := strconv.Atoi(p)
-		if err != nil {
+		if err != nil || n < 0 {
 			return false
 		}
 		if n != min[i] {
@@ -85,34 +87,39 @@ func VersionAtLeast(v string, min [3]int) bool {
 	return true
 }
 
-// SpeedRecorded reports whether the trailing transcript suffix records an
+// speedRecorded reports whether the trailing transcript suffix records an
 // applied speed change for tier at or after started.
-func SpeedRecorded(path string, size int64, tier string, started time.Time) bool {
+func speedRecorded(path string, size int64, tier string, started time.Time) bool {
+	if size <= 0 {
+		return false
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return false
 	}
 	defer f.Close()
-	start := max(size-SpeedRecordMost, 0)
+	start := max(size-speedRecordMost, 0)
 	r := bufio.NewReader(io.NewSectionReader(f, start, size-start))
 	if start > 0 {
 		_, _ = r.ReadBytes('\n') // partial first record
 	}
 	for {
 		line, err := r.ReadBytes('\n')
+		if len(line) > 0 {
+			s := transcript.SessionSpeed(line)
+			if s.Applied && s.Tier == tier && !s.At.Before(started.Truncate(time.Millisecond)) {
+				return true
+			}
+		}
 		if err != nil {
 			return false
-		}
-		s := transcript.SessionSpeed(line)
-		if s.Applied && s.Tier == tier && !s.At.Before(started.Truncate(time.Millisecond)) {
-			return true
 		}
 	}
 }
 
-// TerminalSpeedRefusal diffs the pre-command screen against the post-command
+// terminalSpeedRefusal diffs the pre-command screen against the post-command
 // screen and returns the first "Fast mode ..." refusal line, "" when none.
-func TerminalSpeedRefusal(before, shown string) string {
+func terminalSpeedRefusal(before, shown string) string {
 	lines := func(s string) []string {
 		return strings.Split(screen.Plain(s), "\n")
 	}
@@ -203,20 +210,24 @@ func SetClaudeSpeed(d ClaudeSpeedDeps, ctx context.Context, id, pane, tier strin
 	d.Typed(pane, cmd)
 	wait, cancel := context.WithTimeout(ctx, d.WaitTimeout())
 	defer cancel()
-	tick := time.NewTicker(d.PollInterval())
+	poll := d.PollInterval()
+	if poll <= 0 {
+		poll = 50 * time.Millisecond
+	}
+	tick := time.NewTicker(poll)
 	defer tick.Stop()
 	for {
 		if now, err := os.Stat(path); err == nil && (now.Size() != st.Size() || !now.ModTime().Equal(st.ModTime())) {
 			st = now
-			if SpeedRecorded(path, st.Size(), tier, started) {
+			if speedRecorded(path, st.Size(), tier, started) {
 				d.RefreshMeta(path, st)
 				d.NotifySessionsSoon()
 				return nil
 			}
 		}
 		if shown, err := d.ReadPane(wait, pane); err == nil {
-			if reason := TerminalSpeedRefusal(before, shown); reason != "" {
-				return NewSpeedRefused(reason)
+			if reason := terminalSpeedRefusal(before, shown); reason != "" {
+				return newSpeedRefused(reason)
 			}
 		}
 		select {

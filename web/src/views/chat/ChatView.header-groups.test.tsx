@@ -172,3 +172,110 @@ it("captures the profile loaded after mount and previews a move until the server
   await vi.waitFor(() => expect(getState().assistant?.conversations[0].tags).toEqual(["Second"]));
   expect(badge()?.title).toBe("Second");
 });
+
+it("keeps the header New group editor open across background profile refreshes and closes when the chat leaves the profile", async () => {
+  layout.visibility = "pinned";
+  await render();
+  const trigger = button(t("chat-chatview.tag_group"));
+  await press(trigger);
+  await press(await waitForRow(t("conversation-groups.new_group")));
+  await vi.waitFor(async () => { await act(async () => {}); expect(document.querySelector('input[aria-label="Group name"]')).toBeTruthy(); });
+
+  const input = document.querySelector<HTMLInputElement>('input[aria-label="Group name"]')!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "HeaderDraft");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(input.value).toBe("HeaderDraft");
+
+  // Background profile refresh with a new chat and settings_revision bump keeps the editor and its draft.
+  profile = {
+    ...profile,
+    settings_revision: "rev-2",
+    conversations: [
+      ...profile.conversations,
+      { ...chat, session_id: "other-chat", title: "Other" },
+    ],
+  };
+  await act(async () => { await refreshAssistant(); });
+  expect(document.querySelector<HTMLInputElement>('input[aria-label="Group name"]')?.value).toBe("HeaderDraft");
+
+  // Removing the chat from the profile closes the editor immediately.
+  profile = { ...profile, settings_revision: "rev-3", conversations: [] };
+  await act(async () => { await refreshAssistant(); });
+  expect(document.querySelector('input[aria-label="Group name"]')).toBeNull();
+});
+
+it("never falls back to a sidebar row anchor when a header New group editor resizes", async () => {
+  layout.visibility = "pinned";
+  await render();
+  const trigger = button(t("chat-chatview.tag_group"))!;
+  trigger.getBoundingClientRect = () => new DOMRect(600, 12, 32, 32);
+
+  // Place a sidebar row with the same conversation key at a completely different rect.
+  const sidebarRow = document.createElement("div");
+  sidebarRow.setAttribute("data-row-key", `j:${chat.session_id}`);
+  const sidebarRectSpy = vi.fn(() => new DOMRect(10, 420, 200, 32));
+  sidebarRow.getBoundingClientRect = sidebarRectSpy;
+  document.body.append(sidebarRow);
+
+  try {
+    await press(trigger);
+    await press(await waitForRow(t("conversation-groups.new_group")));
+    await vi.waitFor(async () => { await act(async () => {}); expect(document.querySelector('[data-conversation-group-editor="new"]')).toBeTruthy(); });
+
+    const dialog = document.querySelector<HTMLElement>('[data-conversation-group-editor="new"]')!;
+    const initialTop = dialog.style.top;
+    // Simulate the header trigger temporarily disconnecting while the sidebar row remains in the DOM.
+    const parent = trigger.parentElement!;
+    const nextSibling = trigger.nextSibling;
+    trigger.remove();
+    act(() => { window.dispatchEvent(new Event("resize")); });
+    // Editor stays at its last known header position and never queries or snaps to the sidebar row.
+    expect(sidebarRectSpy).not.toHaveBeenCalled();
+    expect(document.querySelector<HTMLElement>('[data-conversation-group-editor="new"]')?.style.top).toBe(initialTop);
+    parent.insertBefore(trigger, nextSibling);
+  } finally {
+    sidebarRow.remove();
+  }
+});
+
+it("counts pinned chats carrying an existing tag in the header New group preview while excluding chats already in another group", async () => {
+  layout.visibility = "pinned";
+  profile = {
+    ...profile,
+    conversation_pins_supported: true,
+    conversation_pins_orthogonal: true,
+    conversation_groups: [{ tag: "work", color: "blue" }],
+    pinned_conversations: [
+      { conversation_id: "pin-a", machine_id: "hub" },
+      { conversation_id: "pin-b", machine_id: "hub" },
+      { conversation_id: "pin-solo", machine_id: "hub" },
+    ],
+    conversations: [
+      { ...chat, tags: [] },
+      { ...chat, session_id: "pin-a", title: "Pin A", tags: ["test"] },
+      { ...chat, session_id: "pin-b", title: "Pin B", tags: ["test"] },
+      { ...chat, session_id: "pin-solo", title: "Pin Solo", tags: ["pin-only"] },
+      { ...chat, session_id: "grp-work", title: "In Work", tags: ["work", "test"] },
+      { ...chat, session_id: "rec-tagged", title: "Recent Tagged", tags: ["test"] },
+    ],
+  };
+  await act(async () => { await refreshAssistant(); });
+  await render({ ...chat, tags: [] });
+
+  await press(button(t("chat-chatview.tag_group")));
+  await press(await waitForRow(t("conversation-groups.new_group")));
+  await vi.waitFor(async () => { await act(async () => {}); expect(document.querySelector('[data-conversation-group-editor="new"]')).toBeTruthy(); });
+
+  const dialog = document.querySelector<HTMLElement>('[data-conversation-group-editor="new"]')!;
+  expect(dialog.textContent).toContain("pin-only");
+  expect(dialog.textContent).toContain("test");
+
+  const input = dialog.querySelector<HTMLInputElement>("input")!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "test");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(dialog.textContent).toContain(t("conversation-groups.others_join", { count: 3, name: "test" }));
+});

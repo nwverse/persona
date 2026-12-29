@@ -37,6 +37,24 @@ type machineHandoffPorts struct {
 
 // NewMachineHandoff constructs the stateless machine handoff on the root's narrow ports.
 func NewMachineHandoff(p MachineHandoffPorts) *machinehandoff.Component {
+	requirePorts("NewMachineHandoff",
+		portCheck{"Store", p.Store != nil},
+		portCheck{"Logf", p.Logf != nil},
+		portCheck{"Device", p.Device != nil},
+		portCheck{"DeviceList", p.DeviceList != nil},
+		portCheck{"SameMachine", p.SameMachine != nil},
+		portCheck{"Handle", p.Handle != nil},
+		portCheck{"Wake", p.Wake != nil},
+		portCheck{"FeedItem", p.FeedItem != nil},
+		portCheck{"DecoratedSession", p.DecoratedSession != nil},
+		portCheck{"AppendFeedItem", p.AppendFeedItem != nil},
+		portCheck{"BroadcastFeedItem", p.BroadcastFeedItem != nil},
+		portCheck{"EnsureTodosLoaded", p.EnsureTodosLoaded != nil},
+		portCheck{"HandoffTodo", p.HandoffTodo != nil},
+		portCheck{"HandoffByOp", p.HandoffByOp != nil},
+		portCheck{"ExecuteHandoff", p.ExecuteHandoff != nil},
+		portCheck{"Main", p.Main != nil},
+	)
 	return machinehandoff.New(machineHandoffHost{machineHandoffPorts: p})
 }
 

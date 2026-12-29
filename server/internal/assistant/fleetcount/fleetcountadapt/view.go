@@ -86,13 +86,14 @@ func todosUncounted() {}
 // countsRows gathers a tally's rows by place in f's lists, then writes them out as a count. It keeps its arrays from
 // one view to the next; the count it writes holds none of them.
 type countsRows struct {
-	f     *Fleet
-	rows  []countsRow
-	cards []int32 // every row's cards, by place in f.ixs: row i's are cards[rows[i].from:rows[i].to]
-	keys  []span  // where each listed row's key is in the string the keys are written into
-	why   whyWord
-	last  int // the row a further card goes under, -1 after a row the view leaves out
-	total int
+	f        *Fleet
+	rows     []countsRow
+	cards    []int32 // every row's cards, by place in f.ixs: row i's are cards[rows[i].from:rows[i].to]
+	keys     []span  // where each listed row's key is in the string the keys are written into
+	why      whyWord
+	last     int // the row a further card goes under, -1 after a row the view leaves out
+	total    int
+	botHomes int
 }
 
 // countsRow is one row: its agent's place in f.seats (-1 for an individual card), its cards, why the count leaves
@@ -107,7 +108,7 @@ type countsRow struct {
 type span struct{ from, to int }
 
 func (r *countsRows) write(f *Fleet, tally fleetcount.Tally, room *int) assistantwire.CountsViewCount {
-	r.f, r.rows, r.cards, r.last, r.total = f, r.rows[:0], r.cards[:0], -1, 0
+	r.f, r.rows, r.cards, r.last, r.total, r.botHomes = f, r.rows[:0], r.cards[:0], -1, 0, 0
 	tally.Accept(r)
 	count := r.count(room)
 	r.f = nil
@@ -131,7 +132,8 @@ func (r *countsRows) VisitCardUnder(card slot.Slot) {
 	}
 }
 
-func (r *countsRows) VisitTotal(total fleetcount.RowCount) { r.total = total.Wire() }
+func (r *countsRows) VisitTotal(total fleetcount.RowCount)       { r.total = total.Wire() }
+func (r *countsRows) VisitBotHomes(botHomes fleetcount.RowCount) { r.botHomes = botHomes.Wire() }
 
 // seat and card are a slot's place in f's lists; a place f does not hold is a tally of another fleet.
 func (r *countsRows) seat(s slot.Slot) int32 {
@@ -177,7 +179,7 @@ func (r *countsRows) count(room *int) assistantwire.CountsViewCount {
 		defect.Raise("fleetcountadapt.Fleet.View", "a tally whose total is not its counted rows")
 	}
 	keyBytes += heldKeys
-	out := assistantwire.CountsViewCount{N: r.total, More: r.total - listed}
+	out := assistantwire.CountsViewCount{N: r.total, BotHomes: r.botHomes, More: r.total - listed}
 	if listed == 0 && held == 0 {
 		return out
 	}

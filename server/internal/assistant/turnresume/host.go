@@ -112,26 +112,6 @@ func WithReplyAttempted(f func(context.Context, db.TurnExecution) (bool, error))
 	return func(e *edges) { e.ReplyAttempted = f }
 }
 
-type conversationDisabledHost interface {
-	ConversationDisabled(ctx context.Context, machine, session string) bool
-}
-
-func (h funcHost) ConversationDisabled(ctx context.Context, machine, session string) bool {
-	return h.e.ConversationDisabled != nil && h.e.ConversationDisabled(ctx, machine, session)
-}
-func (h funcHost) FinishRestart(ctx context.Context, turn db.TurnExecution, reason, itemID string) (bool, error) {
-	if h.e.FinishRestart == nil {
-		return false, nil
-	}
-	return h.e.FinishRestart(ctx, turn, reason, itemID)
-}
-func (h funcHost) ReplyAttempted(ctx context.Context, turn db.TurnExecution) (bool, error) {
-	if h.e.ReplyAttempted == nil {
-		return false, nil
-	}
-	return h.e.ReplyAttempted(ctx, turn)
-}
-
 type funcHost struct {
 	platform.Base
 	e edges
@@ -169,14 +149,34 @@ func NewHost(base platform.Base, opts ...Option) Host {
 	return funcHost{Base: base, e: e}
 }
 
-// Component is the turn-resume recovery; it holds no mutable state.
+// Component is the turn-resume recovery; it holds its explicit recovery edges and sweep cursor.
 type Component struct {
-	host    Host
-	scanned db.TurnExecution // the last row of the sweep's previous page
+	host                 Host
+	conversationDisabled func(ctx context.Context, machine, session string) bool
+	finishRestart        func(context.Context, db.TurnExecution, string, string) (bool, error)
+	replyAttempted       func(context.Context, db.TurnExecution) (bool, error)
+	scanned              db.TurnExecution // the last row of the sweep's previous page
 }
 
-// New builds the component on h.
-func New(h Host) *Component { return &Component{host: h} }
+// New builds the component on h with any explicit recovery options. When h was constructed via NewHost, its
+// explicit recovery options are inherited unless overridden by opts.
+func New(h Host, opts ...Option) *Component {
+	var e edges
+	if fh, ok := h.(funcHost); ok {
+		e = fh.e
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&e)
+		}
+	}
+	return &Component{
+		host:                 h,
+		conversationDisabled: e.ConversationDisabled,
+		finishRestart:        e.FinishRestart,
+		replyAttempted:       e.ReplyAttempted,
+	}
+}
 
 func (c *Component) ledger() Ledger             { l, _ := c.host.Store().(Ledger); return l }
 func (c *Component) logicalStore() LogicalStore { st, _ := c.host.Store().(LogicalStore); return st }

@@ -133,7 +133,7 @@ func TestAgyOutsideReachablePreservesCacheAndTTLOnProbeError(t *testing.T) {
 			calls++
 			return nil, errors.New("ps failed")
 		}
-		cache.Expire()
+		cache.expire()
 		if !cache.Reachable(outsideTestID, now, OutsideListTTL, timeout, scan) {
 			t.Fatal("transient listProcs error wiped cached reachable holder")
 		}
@@ -154,7 +154,7 @@ func TestAgyOutsideReachablePreservesCacheAndTTLOnProbeError(t *testing.T) {
 			t.Fatal("not reachable after initial whole scan")
 		}
 		ports.BrainOpen = func() (map[string][]int, bool) { return nil, false }
-		cache.Expire()
+		cache.expire()
 		if !cache.Reachable(outsideTestID, now, OutsideListTTL, timeout, scan) {
 			t.Fatal("transient brain probe failure wiped cached reachable holder")
 		}
@@ -191,7 +191,7 @@ func TestAgyOutsideReachablePreservesCacheAndTTLOnProbeError(t *testing.T) {
 		ports.ListProcs = func(context.Context) (map[int]OutsideProc, error) {
 			return map[int]OutsideProc{}, nil
 		}
-		cache.Expire()
+		cache.expire()
 		if cache.Reachable(outsideTestID, now, OutsideListTTL, timeout, scan) {
 			t.Fatal("still reachable after valid empty scan")
 		}
@@ -208,11 +208,46 @@ func TestAgyOutsideReachableKeepsTheLastWholeScan(t *testing.T) {
 	}) {
 		t.Fatal("not reachable after a whole scan")
 	}
-	cache.Expire()
+	cache.expire()
 	if !cache.Reachable(outsideTestID, now, OutsideListTTL, 20*time.Millisecond, func(ctx context.Context) map[string]OutsideHolder {
 		<-ctx.Done()
 		return map[string]OutsideHolder{}
 	}) {
 		t.Fatal("a scan cut short replaced the last whole one")
+	}
+}
+
+func TestOutsideLSSelectsHealthyLoopbackPort(t *testing.T) {
+	ports := OutsideHoldersPorts{
+		Agent:   "agy",
+		SelfPID: 99999,
+		ListProcs: func(context.Context) (map[int]OutsideProc, error) {
+			return map[int]OutsideProc{4242: {Cmd: "agy"}}, nil
+		},
+		ServerToken: func(context.Context, int) string { return "tok-1" },
+		PresenceOf:  func(context.Context, int) string { return outsideTestID },
+		BrainOpen:   func() (map[string][]int, bool) { return map[string][]int{outsideTestID: {4242}}, true },
+	}
+	var probed []string
+	ls, ok := OutsideLS(t.Context(), outsideTestID, ports,
+		func(context.Context, int) []OutsideListener {
+			return []OutsideListener{
+				{PID: 9999, Addr: "127.0.0.1", Port: 7001},
+				{PID: 4242, Addr: "0.0.0.0", Port: 7002},
+				{PID: 4242, Addr: "127.0.0.1", Port: 7003},
+				{PID: 4242, Addr: "127.0.0.1", Port: 7004},
+			}
+		},
+		func(addr string) bool { return addr != "0.0.0.0:7002" },
+		func(_ context.Context, addr string) bool {
+			probed = append(probed, addr)
+			return addr == "127.0.0.1:7004"
+		},
+	)
+	if !ok || ls.Addr != "127.0.0.1:7004" || ls.Token != "tok-1" {
+		t.Fatalf("OutsideLS = (%+v, %v), want 127.0.0.1:7004 with tok-1", ls, ok)
+	}
+	if !slices.Equal(probed, []string{"127.0.0.1:7003", "127.0.0.1:7004"}) {
+		t.Fatalf("probed = %v, want only holder loopback ports", probed)
 	}
 }

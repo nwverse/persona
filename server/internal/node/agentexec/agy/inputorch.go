@@ -218,7 +218,7 @@ func (w *inputorchWords) over(ctx context.Context, d InputOrchDeps, p inputorchP
 		tasks := d.Tasks(w.root, w.conversation, w.now)
 		w.tasks = &tasks
 	}
-	if w.tasks.TaskOver(w.conversation+"/"+task, info.ModTime()) {
+	if w.tasks.taskOver(w.conversation+"/"+task, info.ModTime()) {
 		return true
 	}
 	if w.started == nil {
@@ -252,6 +252,7 @@ func InputOrchCards(d InputOrchDeps, ctx context.Context) []proto.Interaction {
 	if runtime.GOOS == "windows" { // agy's environment cannot be read there, so no answer could reach a task
 		return nil
 	}
+	snapGen := d.Store.snapshotGen()
 	now := time.Now()
 	var cards []proto.Interaction
 	for _, p := range inputorchPanes(d) {
@@ -259,7 +260,7 @@ func InputOrchCards(d InputOrchDeps, ctx context.Context) []proto.Interaction {
 			cards = append(cards, inputorchCard(d, p, w, now))
 		}
 	}
-	d.Store.prune(now)
+	d.Store.pruneAt(now, snapGen)
 	return cards
 }
 

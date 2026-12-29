@@ -34,17 +34,17 @@ func (s *SeenStore) load(dir string) {
 	}
 }
 
-// At reports when id was last seen attended (ms, 0 unknown).
-func (s *SeenStore) At(dir, id string) int64 {
+// at reports when id was last seen attended (ms, 0 unknown).
+func (s *SeenStore) at(dir, id string) int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.load(dir)
 	return s.seenAt[id]
 }
 
-// Note keeps that id was seen at; it keeps only what still matters (a session
+// note keeps that id was seen at; it keeps only what still matters (a session
 // of x whose last turn edge is after it was last brought into view).
-func (s *SeenStore) Note(dir, id string, at int64, x ClaudeDesktopIndex) {
+func (s *SeenStore) note(dir, id string, at int64, x ClaudeDesktopIndex) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.load(dir)
@@ -72,11 +72,11 @@ func (s *SeenStore) Note(dir, id string, at int64, x ClaudeDesktopIndex) {
 // now are asked only then: on macOS the attendance probe starts processes.
 func (s *SeenStore) TurnUnread(dir, id string, x ClaudeDesktopIndex, attended func() bool, now func() int64) bool {
 	e, ok := x.Seen[id]
-	if !ok || e.TurnEdge <= max(e.Focused, s.At(dir, id)) { // no turn yet: 0
+	if !ok || e.TurnEdge <= max(e.Focused, s.at(dir, id)) { // no turn yet: 0
 		return false
 	}
-	if x.Shown(id) && attended() {
-		s.Note(dir, id, now(), x)
+	if x.shown(id) && attended() {
+		s.note(dir, id, now(), x)
 		return false
 	}
 	return true

@@ -8,10 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -255,8 +258,8 @@ func ruleMergeAnswers(s *Service, ev *fakeRuleEvidence, n int) {
 	}
 }
 
-func ruleDecision(why string) *acceptAsk {
-	return &acceptAsk{Conclusion: true, Outcome: outcomeDecide, Reason: "The PR is green. What next?", WhyOwner: why,
+func ruleDecision(why string) *acceptance.Ask {
+	return &acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDecide, Reason: "The PR is green. What next?", WhyOwner: why,
 		Options: []DecisionOption{{Label: "Merge"}, {Label: "Wait for the review"}}}
 }
 
@@ -402,12 +405,8 @@ func TestDelegateSuggestionStoresNothing(t *testing.T) {
 func TestOwnerStartedIsTheHubsToSet(t *testing.T) {
 	ctx := context.Background()
 	plan := func(s *Service) *TaskPlan {
-		s.tasks.mu.Lock()
-		defer s.tasks.mu.Unlock()
-		for _, p := range s.tasks.plans {
-			cp := *p
-			cp.Tasks = append([]PlanTask(nil), p.Tasks...)
-			return &cp
+		for _, p := range s.queueCandidatePlans(t.Context()) {
+			return p
 		}
 		return nil
 	}
@@ -510,19 +509,16 @@ func TestRuleSuggestionIsTakenOffPendingCards(t *testing.T) {
 			Source: db.DecisionCard, SourceMessage: card, CreatedAt: at.Add(time.Minute)})
 	}
 	pendingOf := func(id string) proto.Interaction {
-		s.fleet.mu.Lock()
-		defer s.fleet.mu.Unlock()
-		return s.fleet.interactions[id].ix
-	}
-	s.fleet.mu.Lock()
-	if s.fleet.interactions == nil {
-		s.fleet.interactions = map[string]*pending{}
+		v, ok := s.fleet.cards.View(id)
+		if !ok {
+			t.Fatalf("no card is pending under %s", id)
+		}
+		return v.Ix()
 	}
 	for _, id := range []string{"ix1", "ix2"} {
-		s.fleet.interactions[id] = &pending{told: true, ix: proto.Interaction{ID: id, Kind: proto.IxQuestion, MachineID: "box", SessionID: "s1",
-			CreatedAt: time.Now(), Questions: []proto.Question{{Question: "Which cache?", Options: []proto.QuestionOption{{Label: "Redis"}, {Label: "Memory"}}}}}}
+		pendCard(s, cardbooktest.Card{Told: true, Ix: proto.Interaction{ID: id, Kind: proto.IxQuestion, MachineID: "box", SessionID: "s1",
+			CreatedAt: time.Now(), Questions: []proto.Question{{Question: "Which cache?", Options: []proto.QuestionOption{{Label: "Redis"}, {Label: "Memory"}}}}}})
 	}
-	s.fleet.mu.Unlock()
 	var id string
 	for _, card := range []string{"ix1", "ix2"} {
 		ix := s.suggestOnCard(pendingOf(card))
@@ -556,6 +552,55 @@ func TestRuleSuggestionIsTakenOffPendingCards(t *testing.T) {
 	}
 	if got := shown(); !got["ix1"] || !got["ix2"] {
 		t.Fatalf("the apps were not shown the cards without the line: %v", got)
+	}
+}
+
+// The owner's switch (rule_suggestions_enabled, on until they turn it off) takes the line off every kind of card, the
+// pending ones included, and leaves the rules already made alone; switched on again, the line is back.
+func TestRuleSuggestionsSwitch(t *testing.T) {
+	ctx := context.Background()
+	s, ev := newRuleService(t)
+	ruleMergeAnswers(s, ev, 3)
+	open := rulePlan("open", planOpen, 0, false)
+	ev.plans = []*TaskPlan{rulePlan("p1", planStarted, 5, true), rulePlan("p2", planStarted, 4, true), rulePlan("p3", planStarted, 1, true)}
+	made := &ruleCandidate{id: "rs_x", kind: ruleKindStanding, count: 3, machineID: "box", directory: "/code/other", action: "merge", quote: "Merge"}
+	if _, err := s.ruleGrant(ctx, made, i18n.En); err != nil {
+		t.Fatal(err)
+	}
+	s.trustKinds(ctx, []PlanTask{{Machine: "box", Cwd: "/code/kept"}})
+	pendCard(s, cardbooktest.Card{Told: true, Ix: proto.Interaction{ID: "ix", Kind: proto.IxQuestion, MachineID: "box",
+		SessionID: "s1", CreatedAt: time.Now(), Suggestion: &proto.RuleSuggestion{ID: "rs_shown", Kind: ruleKindDelegate},
+		Questions: []proto.Question{{Question: "Which cache?", Options: []proto.QuestionOption{{Label: "Redis"}}}}}})
+	suggested := func() [2]bool {
+		return [2]bool{s.planWithSuggestion(ctx, open, i18n.En).Suggestion != nil, s.askSuggestion(ctx, "todo1", ruleDecision(""), i18n.En) != nil}
+	}
+	set := func(on bool) {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/api/v1/assistant", strings.NewReader(fmt.Sprintf(`{"rule_suggestions_enabled":%t}`, on))))
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), fmt.Sprintf(`"rule_suggestions_enabled":%t`, on)) {
+			t.Fatalf("switch %t: %d %s", on, w.Code, w.Body)
+		}
+	}
+	if got := suggested(); got != [2]bool{true, true} {
+		t.Fatalf("suggested with nothing saved: %v", got)
+	}
+	set(false)
+	if got := suggested(); got != [2]bool{} {
+		t.Fatalf("suggested while off: %v", got)
+	}
+	shown, ok := s.fleet.cards.View("ix")
+	if left := shown.Ix().Suggestion; !ok || left != nil {
+		t.Fatalf("a pending card kept its suggestion: %+v", left)
+	}
+	if list, err := s.standingAuthorizations(ctx); err != nil || !ruleCovered(list, "box", "/code/other", "merge") {
+		t.Fatalf("the authorization already made: %+v %v", list, err)
+	}
+	if have := s.trustedKinds(ctx); !have[trustKey(PlanTask{Machine: "box", Cwd: "/code/kept"})] {
+		t.Fatalf("the kind already remembered: %v", have)
+	}
+	set(true)
+	if got := suggested(); got != [2]bool{true, true} {
+		t.Fatalf("suggested after switching on again: %v", got)
 	}
 }
 
@@ -638,8 +683,8 @@ func TestOwnerDecidedIsKeptWithTheDecision(t *testing.T) {
 		}
 		return ruleOwnerDecisions(filtered)
 	}
-	a := acceptAsk{Conclusion: true, Outcome: outcomeDecide, Reason: "The PR is green. What next?", Recommend: "Merge", WhyOwner: whyPriority}
-	if _, err := s.takeRecommendation(ctx, todo.ID, a); err != nil {
+	a := acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDecide, Reason: "The PR is green. What next?", Recommend: "Merge", WhyOwner: whyPriority}
+	if _, _, err := s.takeRecommendation(ctx, todo.ID, a); err != nil {
 		t.Fatal(err)
 	}
 	list, err := database.ListTodoDecisions(ctx, todo.ID, true)
@@ -651,7 +696,7 @@ func TestOwnerDecidedIsKeptWithTheDecision(t *testing.T) {
 		t.Fatalf("owner_decided = %v, want %s for %s", got, whyPriority, decisionID)
 	}
 	a.ByDefault, a.Deadline = true, time.Now()
-	if _, err := s.takeRecommendation(ctx, todo.ID, a); err != nil {
+	if _, _, err := s.takeRecommendation(ctx, todo.ID, a); err != nil {
 		t.Fatal(err)
 	}
 	list, err = database.ListTodoDecisions(ctx, todo.ID, true)

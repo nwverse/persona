@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 import PersonaWire
 @testable import Persona
@@ -60,8 +61,33 @@ import PersonaWire
         #expect(snapshot.tickets.compactMap { $0 }.count == 1)
         #expect(snapshot.valuesAreAbsent)
         let operationID = try #require(snapshot.operationIDs.first)
-        let saved = try #require(fixture.store.record(operationID))
+        let saved = try #require(fixture.store.savedOperation(operationID))
         #expect(saved.phase == .confirmed && saved.receipt?.receiptId == "receipt-1")
+    }
+
+    /// The store's file and its lock stay off the main thread even for a caller on it (a watch page, an intent), and what
+    /// an earlier run saved is still read: the same operation answers with its receipt and is not executed again.
+    @Test func anEarlierRunsOperationIsReadOffTheMainThread() async throws {
+        let hub = QuickHub(now: now)
+        let fixture = try fixture(hub: hub)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let input = ExtensionQuickInput(text: "A sentence for Health")
+        let first = try await fixture.client.perform(extension: "health", shortcut: "health_tell", input: input, now: now)
+
+        let onMain = OSAllocatedUnfairLock(initialState: [Bool]())
+        var later = fixture.client
+        later.store = ExtensionQuickActionStore(root: fixture.root.appendingPathComponent("Quick"), lease: {
+            onMain.withLock { $0.append(Thread.isMainThread) }
+            return {}
+        })
+        let again = try await later.perform(extension: "health", shortcut: "health_tell", input: input,
+                                            operationID: first.operationId.rawValue, now: now)
+        #expect(again.receiptId == first.receiptId)
+        #expect(await hub.snapshot().executeCalls == 1)
+        _ = try await later.perform(extension: "health", shortcut: "health_tell",
+                                    input: .init(text: "Another sentence"), now: now) // reads, then saves
+        #expect(await hub.snapshot().executeCalls == 2)
+        #expect(onMain.withLock { $0.count > 2 && !$0.contains(true) })
     }
 
     @Test func missingReceiptAndValidAuthorizationRetryTheOriginalExecuteAndTicket() async throws {
@@ -93,7 +119,7 @@ import PersonaWire
         }
         let first = await hub.snapshot()
         let operationID = try #require(first.operationIDs.first)
-        let pending = try #require(fixture.store.record(operationID))
+        let pending = try #require(fixture.store.savedOperation(operationID))
         #expect(pending.phase == .uncertain && pending.input == input)
 
         let recovered = try await fixture.client.perform(extension: "health", shortcut: "health_tell",
@@ -119,7 +145,7 @@ import PersonaWire
         #expect(snapshot.modes == ["discovery", "prepare", "execute"])
         #expect(snapshot.receiptCalls == 0 && snapshot.prepareCalls == 1)
         let operationID = try #require(snapshot.operationIDs.first)
-        #expect(fixture.store.record(operationID)?.phase == .blocked)
+        #expect(fixture.store.savedOperation(operationID)?.phase == .blocked)
     }
 
     @Test func notFoundRetriesExecuteOnlyOnceForTheLifeOfTheOperation() async throws {
@@ -142,7 +168,7 @@ import PersonaWire
         let sent = await hub.snapshot()
         #expect(sent.executeCalls == 2)
         #expect(sent.receiptCalls == 3)
-        #expect(fixture.store.record(operationID)?.retriedNotFound == true)
+        #expect(fixture.store.savedOperation(operationID)?.retriedNotFound == true)
     }
 
     @Test func uncertainPrepareWithoutATicketCanNeverExecuteThroughReceiptRecovery() async throws {
@@ -156,7 +182,7 @@ import PersonaWire
                                                  input: input, now: now)
         }
         let operationID = try #require(await hub.snapshot().operationIDs.first)
-        var pending = try #require(fixture.store.record(operationID))
+        var pending = try #require(fixture.store.savedOperation(operationID))
         pending.phase = .uncertain
         pending.failure = nil
         try fixture.store.save(pending)
@@ -183,8 +209,8 @@ import PersonaWire
 
         try store.save(operation("trigger", updatedAt: now))
 
-        #expect(store.record("old-receipt") == nil)
-        let retained = try #require(store.record("new-receipt"))
+        #expect(store.savedOperation("old-receipt") == nil)
+        let retained = try #require(store.savedOperation("new-receipt"))
         #expect(retained.phase == .confirmed && retained.receipt?.receiptId == "receipt-new-receipt")
     }
 

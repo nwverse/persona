@@ -27,9 +27,9 @@ const (
 	maxTCPTable              = 16 << 20
 )
 
-// WinProcs is the process table from a Toolhelp snapshot, with each process's creation time where
-// this user may read it (WinProcTable uses it to drop a parent link that a reused pid would fake).
-func WinProcs() (map[int]Proc, error) {
+// winProcs is the process table from a Toolhelp snapshot, with each process's creation time where
+// this user may read it (winProcTable uses it to drop a parent link that a reused pid would fake).
+func winProcs() (map[int]Proc, error) {
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
 		return nil, fmt.Errorf("process snapshot: %w", err)
@@ -39,16 +39,16 @@ func WinProcs() (map[int]Proc, error) {
 	e := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
 	for err = windows.Process32First(snap, &e); err == nil; err = windows.Process32Next(snap, &e) {
 		entries = append(entries, winEntry{pid: int(e.ProcessID), ppid: int(e.ParentProcessID),
-			name: windows.UTF16ToString(e.ExeFile[:]), start: ProcessStart(e.ProcessID)})
+			name: windows.UTF16ToString(e.ExeFile[:]), start: processStart(e.ProcessID)})
 	}
 	if !errors.Is(err, windows.ERROR_NO_MORE_FILES) {
 		return nil, fmt.Errorf("process snapshot: %w", err)
 	}
-	return WinProcTable(entries), nil
+	return winProcTable(entries), nil
 }
 
-// ProcessStart is a process's creation time, zero when it cannot be opened (another user's, a protected one).
-func ProcessStart(pid uint32) time.Time {
+// processStart is a process's creation time, zero when it cannot be opened (another user's, a protected one).
+func processStart(pid uint32) time.Time {
 	if pid == 0 {
 		return time.Time{}
 	}
@@ -64,26 +64,26 @@ func ProcessStart(pid uint32) time.Time {
 	return time.Unix(0, created.Nanoseconds())
 }
 
-// WinListeners are the listening TCP sockets, IPv4 and IPv6, of the processes owners has and of
-// those whose environment names one of roots' panes (PaneListeners, which adds those to owners).
-func WinListeners(owners map[int]string, roots map[string][]int, panesOf func(pid int) []string) ([]Listener, error) {
+// winListeners are the listening TCP sockets, IPv4 and IPv6, of the processes owners has and of
+// those whose environment names one of roots' panes (paneListeners, which adds those to owners).
+func winListeners(owners map[int]string, roots map[string][]int, panesOf func(pid int) []string) ([]Listener, error) {
 	var all []Listener
 	for _, t := range []struct {
 		af    uint32
 		parse func([]byte) []Listener
-	}{{afInet, ParseWinTCP4}, {afInet6, ParseWinTCP6}} {
-		b, err := TCPTable(t.af)
+	}{{afInet, parseWinTCP4}, {afInet6, parseWinTCP6}} {
+		b, err := tcpTable(t.af)
 		if err != nil {
 			return nil, err
 		}
 		all = append(all, t.parse(b)...)
 	}
-	return PaneListeners(all, owners, roots, panesOf), nil
+	return paneListeners(all, owners, roots, panesOf), nil
 }
 
-// TCPTable is GetExtendedTcpTable's listener table for one address family, grown until it fits (a
+// tcpTable is GetExtendedTcpTable's listener table for one address family, grown until it fits (a
 // socket opened between the size query and the read makes it larger).
-func TCPTable(af uint32) ([]byte, error) {
+func tcpTable(af uint32) ([]byte, error) {
 	size := uint32(16 << 10)
 	for {
 		b := make([]byte, size)

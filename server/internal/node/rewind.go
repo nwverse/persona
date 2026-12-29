@@ -58,6 +58,25 @@ type rewindOpts struct {
 	Stop bool `json:"stop,omitempty"`
 	// ExpectedBoundary is the preview's Boundary: a rewind that would take more than was confirmed is refused.
 	ExpectedBoundary string `json:"expected_boundary,omitempty"`
+	// ReportCut asks for what went (assistantwire.RewindReport), from which the manager keeps the branch.
+	ReportCut bool `json:"report_cut,omitempty"`
+}
+
+// runtimeParams is o as a runtime takes it.
+func (o rewindOpts) runtimeParams(id, restore string) map[string]any {
+	params := map[string]any{"session_id": id, "restore": restore}
+	if o.Prompt != "" {
+		params["prompt"], params["occurrence"] = o.Prompt, o.Occurrence
+	}
+	if o.PromptsAfter != nil {
+		params["prompts_after"] = *o.PromptsAfter
+	}
+	for key, value := range map[string]string{"target_item_id": o.TargetItemID, "expected_history": o.ExpectedHistory, "reason": string(o.Reason)} {
+		if value != "" {
+			params[key] = value
+		}
+	}
+	return params
 }
 
 // How long the steps wait for the TUI. Variables so the tests need not wait.
@@ -206,23 +225,13 @@ func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]
 		}
 		cctx, cancel := context.WithTimeout(ctx, rewindTotalLimit)
 		defer cancel()
-		var res map[string]any
-		params := map[string]any{"session_id": id, "restore": o.Restore}
-		if o.Prompt != "" {
-			params["prompt"] = o.Prompt
-			params["occurrence"] = o.Occurrence
+		roGen, roCapGen := h.currentProfileGen(), h.currentCapGen()
+		rewindRO, roErr := n.readonlyActionGate(cctx, h, id, roGen, roCapGen, false, false, nil, "", false)
+		if roErr != nil {
+			return nil, roErr
 		}
-		if o.PromptsAfter != nil {
-			params["prompts_after"] = *o.PromptsAfter
-		}
-		if o.TargetItemID != "" {
-			params["target_item_id"] = o.TargetItemID
-		}
-		if o.ExpectedHistory != "" {
-			params["expected_history"] = o.ExpectedHistory
-		}
-		if o.Reason != "" {
-			params["reason"] = string(o.Reason)
+		if rewindRO && o.Restore != RestoreConversation {
+			return nil, readonlyStartUnsupported()
 		}
 		launcher := ""
 		if n.state != nil {
@@ -230,15 +239,27 @@ func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]
 				launcher = st.Launcher
 			}
 		}
-		if err := n.applyAgySessionParams(cctx, h, id, launcher, params, false, true); err != nil {
+		params := o.runtimeParams(id, o.Restore)
+		if rewindRO {
+			if _, err := n.readonlyActionGate(cctx, h, id, roGen, roCapGen, true, false, params, launcher, true); err != nil {
+				return nil, err
+			}
+		} else if err := n.applyAgySessionParams(cctx, h, id, launcher, params, false, true); err != nil {
 			return nil, err
 		}
 		n.invalidateRuntimeReadFlights(id)
 		defer n.invalidateRuntimeReadFlights(id)
+		if _, lateErr := n.readonlyActionGate(cctx, h, id, roGen, roCapGen, rewindRO, true, nil, launcher, false); lateErr != nil {
+			return nil, lateErr
+		}
+		var res map[string]any
 		finishAgy := n.runtimes.agyWorkBegin(h, "session.rewind", id)
 		err := h.peer.Call(cctx, "session.rewind", params, &res)
 		finishAgy(err, false)
 		return res, err
+	}
+	if n.enforcedReadonlyRuntimeOf(id) != "" || n.runtimes.isPendingReadonly(nil, n.readonlySessionIDs(nil, id)...) {
+		return nil, readonlyStartUnsupported()
 	}
 	if _, known := n.codexSource(id); known {
 		return n.rewindCodex(ctx, id, o)
@@ -414,9 +435,7 @@ func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]
 	if err := n.sendKeys(ctx, pane, "enter"); err != nil {
 		return nil, err
 	}
-	if _, closed, err := r.until(ctx, rewindDoneWait, func(s string) bool {
-		return screen.ParseRewind(s) == nil && !screen.Choosing(s)
-	}); err != nil {
+	if _, closed, err := r.until(ctx, rewindDoneWait, func(s string) bool { return screen.ParseRewind(s) == nil && !screen.Choosing(s) }); err != nil {
 		return nil, err
 	} else if !closed {
 		return nil, rewindError(rewindFailed, "确认之后回退界面还开着：到电脑上看看终端。")

@@ -2,10 +2,10 @@ package modelswitch
 
 import "strings"
 
-// JoinInstructionRemainderAndPolicy joins a stored instruction remainder with
+// joinInstructionRemainderAndPolicy joins a stored instruction remainder with
 // a supervision policy using the blank-line separator Claude's single system
 // prompt requires.
-func JoinInstructionRemainderAndPolicy(remainder, policy string) string {
+func joinInstructionRemainderAndPolicy(remainder, policy string) string {
 	if remainder == "" {
 		return policy
 	}

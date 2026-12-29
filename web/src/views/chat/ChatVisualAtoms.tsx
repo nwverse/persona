@@ -234,9 +234,7 @@ export function permissionChipClass({ tone, bypass, quiet, className }: {
     tone === "danger"
       ? cx("text-red", quiet && "bg-danger-wash")
       : bypass
-        ? quiet
-          ? "border-orange/40 bg-orange-tint text-orange"
-          : "border-line/60 bg-field text-ink-2 hover:text-ink @max-[600px]/composer:bg-orange-tint @max-[600px]/composer:text-orange"
+        ? "border-line/60 bg-field text-ink-2 hover:text-ink"
         : tone === "accent"
           ? "text-mode-acts"
           : "text-ink",

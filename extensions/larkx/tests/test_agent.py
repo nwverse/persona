@@ -1129,6 +1129,8 @@ class AgentTopicTest(unittest.TestCase):
                 "guest_topic_allow",
                 "guest_topic_deny",
                 "guest_topic_overrides",
+                "guest_sender_rules",
+                "guest_group_rules",
                 "guest_dm_reply_suffix",
                 "guest_dm_mode",
                 "guest_dm_project_summaries",
@@ -1158,6 +1160,11 @@ class AgentTopicTest(unittest.TestCase):
                 "command_hook_context",
                 "command_hook_quote",
                 "message_retention_days",
+                "perspective_enabled",
+                "perspective_mode",
+                "perspective_profile_file",
+                "perspective_inline_notes",
+                "perspective_use_memory_hints",
             ],
         )
         self.assertEqual(props["message_retention_days"]["default"], 30)

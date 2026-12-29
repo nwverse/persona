@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -17,19 +18,21 @@ import (
 const (
 	maxAutoJoinBodyBytes = 64 << 10 // 64 KiB
 
-	maxAutoJoinMeetingNoRunes = 128
-	maxAutoJoinTopicRunes     = 256
-	maxAutoJoinEventKeyRunes  = 128
-	maxAutoJoinBotIDRunes     = 48
-	maxAutoJoinPasswordRunes  = 64
+	maxAutoJoinMeetingNoRunes     = 128
+	maxAutoJoinTopicRunes         = 256
+	maxAutoJoinEventKeyRunes      = 128
+	maxAutoJoinBotIDRunes         = 48
+	maxAutoJoinPasswordRunes      = 64
+	maxAutoJoinSummaryChatIDRunes = 128
 )
 
 type autoJoinHTTPRequest struct {
-	MeetingNo string `json:"meeting_no"`
-	Topic     string `json:"topic,omitempty"`
-	EventKey  string `json:"event_key,omitempty"`
-	BotID     string `json:"bot_id,omitempty"`
-	Password  string `json:"password,omitempty"`
+	MeetingNo     string `json:"meeting_no"`
+	Topic         string `json:"topic,omitempty"`
+	EventKey      string `json:"event_key,omitempty"`
+	BotID         string `json:"bot_id,omitempty"`
+	Password      string `json:"password,omitempty"`
+	SummaryChatID string `json:"summary_chat_id,omitempty"`
 }
 
 type autoJoinHTTPResponse struct {
@@ -98,11 +101,12 @@ func (s *Service) handleMeetingsAutoJoin(w http.ResponseWriter, r *http.Request)
 	}
 
 	res := mgr.AutoJoinExternal(r.Context(), meeting.ExternalAutoJoinRequest{
-		MeetingNo: req.MeetingNo,
-		Topic:     req.Topic,
-		EventKey:  req.EventKey,
-		BotID:     req.BotID,
-		Password:  req.Password,
+		MeetingNo:     req.MeetingNo,
+		Topic:         req.Topic,
+		EventKey:      req.EventKey,
+		BotID:         req.BotID,
+		Password:      req.Password,
+		SummaryChatID: req.SummaryChatID,
 	}, st.ListBots(), s.clientFor)
 
 	writeHTTPJSON(w, http.StatusOK, autoJoinHTTPResponse{
@@ -122,21 +126,28 @@ func decodeAutoJoinRequest(w http.ResponseWriter, r *http.Request) (autoJoinHTTP
 		return req, "invalid_request", "request body is required", http.StatusBadRequest
 	}
 	limited := http.MaxBytesReader(w, r.Body, maxAutoJoinBodyBytes)
-	dec := json.NewDecoder(limited)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
+	raw, err := io.ReadAll(limited)
+	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			return req, "payload_too_large", "request body exceeds 64 KiB limit", http.StatusRequestEntityTooLarge
 		}
 		return req, "invalid_json", "invalid JSON request body: " + err.Error(), http.StatusBadRequest
 	}
+	canonical, err := canonicalizeJSONArgs(raw)
+	if err != nil {
+		if errors.Is(err, errJSONTrailing) {
+			return req, "invalid_json", "request body must contain a single JSON object", http.StatusBadRequest
+		}
+		return req, "invalid_json", "invalid JSON request body: " + err.Error(), http.StatusBadRequest
+	}
+	dec := json.NewDecoder(bytes.NewReader(canonical))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		return req, "invalid_json", "invalid JSON request body: " + err.Error(), http.StatusBadRequest
+	}
 	var trailing any
 	if err := dec.Decode(&trailing); err != io.EOF {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			return req, "payload_too_large", "request body exceeds 64 KiB limit", http.StatusRequestEntityTooLarge
-		}
 		return req, "invalid_json", "request body must contain a single JSON object", http.StatusBadRequest
 	}
 
@@ -145,6 +156,7 @@ func decodeAutoJoinRequest(w http.ResponseWriter, r *http.Request) (autoJoinHTTP
 	req.EventKey = strings.TrimSpace(req.EventKey)
 	req.BotID = strings.TrimSpace(req.BotID)
 	req.Password = strings.TrimSpace(req.Password)
+	req.SummaryChatID = strings.TrimSpace(req.SummaryChatID)
 
 	if utf8.RuneCountInString(req.MeetingNo) > maxAutoJoinMeetingNoRunes {
 		return req, "invalid_meeting_no", "meeting_no exceeds maximum length", http.StatusBadRequest
@@ -161,9 +173,15 @@ func decodeAutoJoinRequest(w http.ResponseWriter, r *http.Request) (autoJoinHTTP
 	if utf8.RuneCountInString(req.Password) > maxAutoJoinPasswordRunes {
 		return req, "invalid_password", "password exceeds maximum length", http.StatusBadRequest
 	}
+	if utf8.RuneCountInString(req.SummaryChatID) > maxAutoJoinSummaryChatIDRunes {
+		return req, "invalid_summary_chat_id", "summary_chat_id exceeds maximum length", http.StatusBadRequest
+	}
 
-	if hasControlCharHTTP(req.MeetingNo) || hasControlCharHTTP(req.EventKey) || hasControlCharHTTP(req.BotID) || hasControlCharHTTP(req.Password) {
+	if hasControlCharHTTP(req.MeetingNo) || hasControlCharHTTP(req.EventKey) || hasControlCharHTTP(req.BotID) || hasControlCharHTTP(req.Password) || hasControlCharHTTP(req.SummaryChatID) {
 		return req, "invalid_request", "control characters are not allowed in identifiers or password", http.StatusBadRequest
+	}
+	if req.SummaryChatID != "" && !feishu.ValidChatID(req.SummaryChatID) {
+		return req, "invalid_summary_chat_id", "summary_chat_id must be a valid Feishu chat_id starting with oc_", http.StatusBadRequest
 	}
 
 	extracted := feishu.ExtractMeetingNo(req.MeetingNo)

@@ -208,11 +208,12 @@ func TestCoreFlowManagedEnvLayersOrder(t *testing.T) {
 
 // TestCoreFlowPolicyPaths pins platform inputs and ordering.
 func TestCoreFlowPolicyPaths(t *testing.T) {
-	got := PolicyPaths("/profile", []string{"/mac/managed.json"}, []string{"/mac/d"}, `C:\PF`)
+	got := PolicyPaths("/profile", []string{"/linux/managed.json"}, []string{"/linux/d"},
+		[]string{"/mac/managed.json"}, []string{"/mac/d"}, `C:\PF`)
 	wantPrefix := []string{
 		filepath.Join("/profile", "remote-settings.json"),
-		"/etc/claude-code/managed-settings.json",
-		"/etc/claude-code/managed-settings.d",
+		"/linux/managed.json",
+		"/linux/d",
 		"/mac/managed.json",
 		"/mac/d",
 		filepath.Join(`C:\PF`, "ClaudeCode", "managed-settings.json"),
@@ -289,11 +290,11 @@ func TestCoreFlowOnboardingReadyAggregation(t *testing.T) {
 
 // TestCoreFlowMessageStrings pins the exact user-facing refusal wording anchors.
 func TestCoreFlowMessageStrings(t *testing.T) {
-	msg := NotSignedInMessage("claude-work")
+	msg := notSignedInMessage("claude-work")
 	if !strings.Contains(msg, `launcher "claude-work"`) || !strings.Contains(msg, "claude auth login") {
 		t.Fatalf("default message missing anchors: %q", msg)
 	}
-	guessed := GuessedLauncherSignInMessage("claude", []string{"claude-work"})
+	guessed := guessedLauncherSignInMessage("claude", []string{"claude-work"})
 	if !strings.Contains(guessed, "launchers here: claude-work") || !strings.Contains(guessed, "plain `claude`") {
 		t.Fatalf("guessed message missing anchors: %q", guessed)
 	}

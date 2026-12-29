@@ -8,10 +8,12 @@ import (
 	_ "image/gif" // image sizes for lazy placeholders
 	_ "image/jpeg"
 	_ "image/png"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Item kinds.
@@ -235,6 +237,10 @@ type FoldTask struct {
 type Image struct {
 	Mime string `json:"mime"`
 	Data string `json:"data"`
+	// OriginalPath is the absolute path of the preserved full-resolution original image on the conversation's
+	// machine (under ~/.persona/uploads/<YYYY-MM-DD>/), when the inline/transcript image is a model-sized copy
+	// or slice. Absent for older peers, un-compressed small images, or when no original was saved.
+	OriginalPath string `json:"original_path,omitempty"`
 	// Lazy: the hub left Data out (clients that asked for lazy_images); fetch it from
 	// GET /api/v1/sessions/{mid}/{sid}/items/{item id}/image when the image is shown. Size is the byte count.
 	// Width / Height (pixels) let the app reserve the image's space before the bytes arrive.
@@ -258,7 +264,7 @@ func (img *Image) Placeholder() *Image {
 	if img.Data == "" {
 		return img
 	}
-	lazy := &Image{Mime: img.Mime, Lazy: true, Size: len(img.Data) * 3 / 4, SourceMachine: img.SourceMachine, Version: img.ContentVersion()}
+	lazy := &Image{Mime: img.Mime, OriginalPath: img.OriginalPath, Lazy: true, Size: len(img.Data) * 3 / 4, SourceMachine: img.SourceMachine, Version: img.ContentVersion()}
 	// Only the header is read: the decoder stops once it knows the size.
 	if c, _, err := image.DecodeConfig(base64.NewDecoder(base64.StdEncoding, strings.NewReader(img.Data))); err == nil {
 		lazy.Width, lazy.Height = c.Width, c.Height
@@ -324,6 +330,14 @@ type QuestionReply struct {
 // NativeLoopID identifies a schedule within a runtime session.
 type NativeLoopID string
 
+// InputGeneration distinguishes records at a reused numeric user input address.
+type InputGeneration string
+
+// Valid reports whether the generation is a complete opaque token.
+func (g InputGeneration) Valid() bool {
+	return len(g) == 32 && strings.Trim(string(g), "0123456789abcdef") == ""
+}
+
 // Item is one content block of a Claude Code transcript.
 type Item struct {
 	// AssistantRound binds blocks emitted by one native assistant message.
@@ -363,12 +377,19 @@ type Item struct {
 	// and Claude put its words back into its input box. Set by the node on every item of the message (its words, its
 	// pictures), from the transcript and the terminal seen together, or from the file alone once a later message hangs
 	// beside it (transcript/withdrawn.go). The items stay for history and search; the apps do not draw them as a sent
-	// message, and the device that sent it gets the words back in its composer. Absent on anything else and from older
-	// nodes. docs/protocol/protocol.md "Withdrawn messages".
+	// message, and the device that sent it gets the words back in its composer. An item of the agent's that its row does
+	// not have any more is taken back the same way, without a text (an Orca chat's half-written page, #41424). Absent on
+	// anything else and from older nodes. docs/protocol/protocol.md "Withdrawn messages".
 	Withdrawn bool `json:"withdrawn,omitempty"`
 	// FullSize: Text was cut for pages and pushes (it ends in a "truncated, open for the full text" line, in Chinese); the whole of it, this many
 	// bytes, comes from GET /api/v1/sessions/{mid}/{sid}/items/{item id}/full.
 	FullSize int `json:"full_size,omitempty"`
+	// PreviousID is a former user input address at this position. It is only a lookup hint.
+	// Relink a saved reference only in its own session and with the same original timestamp.
+	PreviousID UserInputItemID `json:"previous_item_id,omitempty"`
+	// InputGeneration is scoped to the exact machine, session and block. A missing
+	// value carries no evidence of continuity across a change of display time.
+	InputGeneration InputGeneration `json:"input_generation,omitempty"`
 	// SourceFingerprint identifies the original text record behind a positional item ID. Unlike the line
 	// number, it does not match different content that reuses that position after a rewrite.
 	SourceFingerprint string `json:"source_fingerprint,omitempty"`
@@ -415,6 +436,10 @@ type Item struct {
 	// (never its "<synthetic>" placeholder), a Codex turn's turn_context model. Absent when the transcript does not
 	// say, on other roles, and from older nodes. Clients draw a divider where the model of the replies changes.
 	Model string `json:"model,omitempty"`
+	// RuntimePlaceholder marks an assistant item Claude Code itself wrote without a model (message.model
+	// "<synthetic>"), such as the whole-reply "No response requested." sentinel. It is provenance, not a display
+	// instruction; older nodes omit it and older clients ignore it.
+	RuntimePlaceholder bool `json:"runtime_placeholder,omitempty"`
 	// TurnModel is the request for this reply alone, when it overrides the conversation choice.
 	TurnModel string `json:"turn_model,omitempty"`
 	// ModelSwitch is the model a switch of the model went to, on the notice Claude Code writes when it confirms one
@@ -459,6 +484,42 @@ type Item struct {
 	// (e.g. BotMux structured turn anchors). Never serialized over the wire.
 	RawTextSHA256        string `json:"-"`
 	RawTextTrimmedSHA256 string `json:"-"`
+	// MemoryInjections lists the sanitized reference memories automatically injected into this turn's model context
+	// (main and direction conversations). Absent when zero memories matched, gated off, or disabled.
+	MemoryInjections TurnMemoryInjections `json:"memory_injections,omitempty"`
+}
+
+// MemoryInjectionSource classifies where a per-turn recalled reference memory came from.
+type MemoryInjectionSource string
+
+const (
+	MemoryInjectionSourceLocalKB       MemoryInjectionSource = "local_kb"
+	MemoryInjectionSourceExtension     MemoryInjectionSource = "extension"
+	MemoryInjectionSourceProjectShared MemoryInjectionSource = "project_shared"
+)
+
+// TurnMemoryInjection is one sanitized reference memory injected into a turn's model context.
+// It carries only user-safe summary prose and a closed source label (never raw credentials, internal entry IDs, or machine IDs).
+type TurnMemoryInjection struct {
+	Summary string                `json:"summary"`
+	Source  MemoryInjectionSource `json:"source"`
+}
+
+// TurnMemoryInjections is the ordered, sanitized memory snapshot for a single send.
+type TurnMemoryInjections []TurnMemoryInjection
+
+// Clone isolates a retained snapshot from changes to the original answer.
+func (m TurnMemoryInjections) Clone() TurnMemoryInjections { return slices.Clone(m) }
+
+// TurnMemoryRecord is one persisted turn's injected reference memories for a conversation.
+type TurnMemoryRecord struct {
+	ConversationID wireids.ConversationID
+	MachineID      wireids.MachineID
+	SessionID      wireids.SessionID
+	ClientMsgID    wireids.ClientMsgID
+	QueryHash      string
+	DeliveredAt    time.Time
+	Items          TurnMemoryInjections
 }
 
 type StoredItem struct {
@@ -659,6 +720,9 @@ const (
 // TaskResultTurnID is the receipt identity of a specific task's completed Agent turn.
 type TaskResultTurnID string
 
+// ReactionID identifies a single manager-issued reaction wake.
+type ReactionID string
+
 // MessageSource preserves an input's provenance without changing the model's role.
 // ConversationID is a stable session id, never a peer's display name (Item.From).
 type MessageSource struct {
@@ -672,6 +736,8 @@ type MessageSource struct {
 	Push string `json:"push,omitempty"`
 	// ScheduleRunID correlates a reference-only prompt with the run that sent it.
 	ScheduleRunID string `json:"schedule_run_id,omitempty"`
+	// ReactionID binds an idle reaction wake to the manager's durable delivery.
+	ReactionID ReactionID `json:"reaction_id,omitempty"`
 	// TaskResultTurnID is present on a dedicated result wake in its originating conversation.
 	TaskResultTurnID TaskResultTurnID `json:"task_result_turn_id,omitempty"`
 	// OwnerSubscribed marks a source the owner asked to hear from (a routine, follow-up or watch), or a notice that
@@ -682,6 +748,35 @@ type MessageSource struct {
 	// sending conversation (conversation_send / conversation_new quote). It says nothing about other sources: absent,
 	// the relay quoted nobody. Read-only, and absent on messages written before the field, which read as false.
 	OwnerQuoted bool `json:"owner_quoted,omitempty"`
+	// Origin refines the structured message origin when a single MessageSource.Kind spans multiple origins
+	// (for example, daemon alerts carry Kind=SourceExtension with Origin=MessageOriginAlert).
+	Origin MessageOrigin `json:"origin,omitempty"`
+}
+
+// MessageOrigin classifies where a conversation message actually came from as recorded by the hub at acceptance time.
+// Empty means unknown; readers must never default an empty value to MessageOriginHumanDirect.
+type MessageOrigin string
+
+const (
+	MessageOriginHumanDirect    MessageOrigin = "human_direct"
+	MessageOriginChannelHuman   MessageOrigin = "channel_human"
+	MessageOriginChannelBot     MessageOrigin = "channel_bot"
+	MessageOriginAssistantEvent MessageOrigin = "assistant_event"
+	MessageOriginAlert          MessageOrigin = "alert"
+	MessageOriginA2ARelay       MessageOrigin = "a2a_relay"
+	MessageOriginSystemSnapshot MessageOrigin = "system_snapshot"
+	MessageOriginCron           MessageOrigin = "cron"
+)
+
+// Known reports whether o is one of the known MessageOrigin values.
+func (o MessageOrigin) Known() bool {
+	switch o {
+	case MessageOriginHumanDirect, MessageOriginChannelHuman, MessageOriginChannelBot,
+		MessageOriginAssistantEvent, MessageOriginAlert, MessageOriginA2ARelay,
+		MessageOriginSystemSnapshot, MessageOriginCron:
+		return true
+	}
+	return false
 }
 
 const (
@@ -692,6 +787,7 @@ const (
 	SourceFollowup      = "followup"
 	SourceAutoContinue  = "auto-continue" // an automatic continuation of existing work, including after a non-owner refusal
 	SourceSupervision   = "supervision"
+	SourceReaction      = "reaction"
 	SourceNotice        = "notice"         // a notice relayed by Persona
 	SourceScheduledTask = "scheduled_task" // a scheduler outside Persona, e.g. a Codex heartbeat, a run Orca started
 	// SourceMeeting is a batch of a recorded meeting the session attends (docs/assistant/meeting-minutes.md "Feeding
@@ -735,7 +831,7 @@ type Injected struct {
 	// Level classifies supervision: info updates only, triage folds the turn, user is visible.
 	Level   string `json:"level,omitempty"`
 	Kind    string `json:"kind"`              // InjectedTaskNotice | InjectedFollowup | InjectedSystem | InjectedExtensionEvent
-	State   string `json:"state,omitempty"`   // task_notice: done|needs|interrupted|failed; followup: once|daily|interval|wake; system: lost_tasks|supervise|inbox|ask_answered|ask_expired|ask_closed|ask_todo_answered|ask_todo_defaulted|ask_todo_dropped; extension_event: info|warning|critical
+	State   string `json:"state,omitempty"`   // task_notice: done|needs|interrupted|failed; followup: once|daily|interval|wake; system: lost_tasks|refused|supervise|inbox|ask_answered|ask_expired|ask_closed|ask_todo_answered|ask_todo_defaulted|ask_todo_dropped; extension_event: info|warning|critical
 	Title   string `json:"title,omitempty"`   // the task's, the scheduled task's, the inbox item's, the extension event's, what a woken agent waits for, or a question's answers
 	Machine string `json:"machine,omitempty"` // task_notice: where its agent runs (a name)
 	TodoID  string `json:"todo_id,omitempty"` // task_notice: the task, when the hub can tell

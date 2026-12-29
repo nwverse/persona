@@ -24,10 +24,12 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/text/cases"
+
+	"github.com/nwverse/persona-extensions/pluginkit"
 )
 
 const (
@@ -172,11 +174,11 @@ func New(dataDir, local string) (*Store, error) {
 		return nil, errors.New("store: data directory is required")
 	}
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
-		return nil, err
+		return nil, RedactError(err, dataDir)
 	}
 	real, err := filepath.EvalSymlinks(dataDir)
 	if err != nil {
-		return nil, err
+		return nil, RedactError(err, dataDir)
 	}
 	s := &Store{
 		limits:     defaultLimits(),
@@ -188,7 +190,7 @@ func New(dataDir, local string) (*Store, error) {
 	}
 	for _, d := range []string{s.packsDir, s.importsDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
-			return nil, err
+			return nil, RedactError(err, dataDir, real, d)
 		}
 		if !isRealDir(d) {
 			return nil, fmt.Errorf("store directory must not be a symlink: %s", filepath.Base(d))
@@ -197,7 +199,7 @@ func New(dataDir, local string) (*Store, error) {
 	// Clean only our abandoned staging directories, never pack versions.
 	entries, err := os.ReadDir(s.importsDir)
 	if err != nil {
-		return nil, err
+		return nil, RedactError(err, dataDir, real, s.importsDir)
 	}
 	for _, entry := range entries {
 		if !entry.IsDir() || !importRe.MatchString(entry.Name()) {
@@ -205,11 +207,26 @@ func New(dataDir, local string) (*Store, error) {
 		}
 		if st, e := entry.Info(); e == nil && time.Since(st.ModTime()).Seconds() > s.limits.StagingTTL {
 			if err = s.removeTree(filepath.Join(s.importsDir, entry.Name())); err != nil {
-				return nil, err
+				return nil, RedactError(err, dataDir, real, s.importsDir)
 			}
 		}
 	}
 	return s, nil
+}
+
+// DataDir returns the resolved private data directory.
+func (s *Store) DataDir() string { return s.data }
+
+// LocalDir returns the resolved configured local pack directory, or "" when
+// it is unset or cannot be resolved.
+func (s *Store) LocalDir() string {
+	if s.localPath == "" {
+		return ""
+	}
+	if real, err := filepath.EvalSymlinks(expandPath(s.localPath)); err == nil {
+		return real
+	}
+	return ""
 }
 
 // ---------------------------------------------------------------------------
@@ -411,20 +428,10 @@ func (s *Store) removeTree(path string) error {
 		return fmt.Errorf("refusing to remove the data directory itself")
 	}
 	parent := filepath.Dir(path)
-	relParent, err := filepath.Rel(s.data, parent)
-	if err != nil {
-		return err
-	}
-	expected := filepath.Join(s.data, relParent)
-	realParent, err := filepath.EvalSymlinks(parent)
-	if err != nil {
-		// Parent missing: nothing to remove.
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-	if realParent != expected {
+	// Confine the parent directory with the shared primitive, which resolves
+	// symlinks in its longest existing ancestor. A missing parent is handled
+	// by the Lstat below (nothing to remove).
+	if _, err := pluginkit.ResolveUnder(s.data, parent); err != nil {
 		return fmt.Errorf("refusing to remove through a symlink inside the data directory")
 	}
 	if _, err := os.Lstat(path); err != nil {
@@ -443,14 +450,7 @@ func (s *Store) removeTree(path string) error {
 	return os.RemoveAll(aside)
 }
 
-// diskFree returns the free bytes of the filesystem holding path.
-func diskFree(path string) (uint64, error) {
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(path, &st); err != nil {
-		return 0, err
-	}
-	return st.Bavail * uint64(st.Bsize), nil
-}
+// diskFree is implemented in diskfree_unix.go and diskfree_other.go.
 
 // ---------------------------------------------------------------------------
 // state.json
@@ -567,16 +567,36 @@ func deriveID(name string) *string {
 	return &v
 }
 
+// truncateUTF8Bytes returns the longest prefix of s whose byte length does not
+// exceed maxBytes without splitting a multi-byte UTF-8 rune.
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := 0
+	for i, r := range s {
+		w := utf8.RuneLen(r)
+		if w < 0 {
+			w = 1
+		}
+		if i+w > maxBytes {
+			break
+		}
+		end = i + w
+	}
+	return s[:end]
+}
+
 func labelFromName(name string) *string {
 	if name == "" {
 		return nil
 	}
 	base := filepath.Base(strings.ReplaceAll(name, "\\", "/"))
 	stem := regexp.MustCompile(`(?i)\.zip$`).ReplaceAllString(base, "")
-	stem = strings.TrimSpace(stem)
-	if len(stem) > 80 {
-		stem = stem[:80]
-	}
+	stem = strings.TrimSpace(truncateUTF8Bytes(strings.TrimSpace(stem), 80))
 	if stem == "" {
 		return nil
 	}
@@ -590,10 +610,7 @@ func cleanName(name any) *string {
 	}
 	base := filepath.Base(strings.ReplaceAll(s, "\\", "/"))
 	d := displayName(strings.TrimSpace(base))
-	if len(d) > 200 {
-		d = d[:200]
-	}
-	d = strings.TrimSpace(d)
+	d = strings.TrimSpace(truncateUTF8Bytes(d, 200))
 	if d == "" {
 		return nil
 	}

@@ -3,7 +3,6 @@ package node
 import (
 	"context"
 	"errors"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -13,9 +12,6 @@ import (
 
 // #19711: a stale classic herdr server can answer while its pane state is stale, so starts fail with pane_not_found.
 // The resync + serialized cooldown-limited recycle is termhost/herdr.RecoverStartPane; this file keeps the Node start wrapper, secret-ticket/named-session/autostart-off (#19991) gates and localized refusal.
-
-// herdrRecycleCooldown bounds recycle frequency; a repeat inside the window shares the in-flight recycle.
-var herdrRecycleCooldown = 30 * time.Second
 
 // herdrPaneNotFound unwraps the run-launcher / host.Mark / rpc layers to herdr's pane_not_found code.
 func herdrPaneNotFound(err error) bool {
@@ -43,7 +39,7 @@ func (h *herdrHost) RecycleStop(ctx context.Context) error { return h.Client().S
 
 // recoverHerdrStartPane performs the resync + one serialized server recycle after a pane_not_found start failure; the state machine is termhost/herdr.RecoverStartPane, this is the Node binding.
 func (n *Node) recoverHerdrStartPane(ctx context.Context, h *herdrHost) error {
-	return termherdr.RecoverStartPane(resumeBuildDeps{n: n}, ctx, &n.hstart, h, herdrRecycleCooldown)
+	return termherdr.RecoverStartPane(resumeBuildDeps{n: n}, ctx, &n.hstart, h, termherdr.RecycleCooldown)
 }
 
 // herdrDegradedRefusal builds the localized owner-facing refusal; the raw cause and recovery error stay in detail.

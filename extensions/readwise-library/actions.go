@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -111,6 +112,13 @@ func describeAction(name string, raw json.RawMessage) (map[string]any, error) {
 }
 
 func (a *app) doAction(ctx context.Context, requestID, name string, raw json.RawMessage) (map[string]any, error) {
+	if err := validRequestID(requestID); err != nil {
+		return nil, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	client, receipts := a.snapshot()
 	var fn func() (string, error)
 	var keyArgs any
 	switch name {
@@ -124,9 +132,16 @@ func (a *app) doAction(ctx context.Context, requestID, name string, raw json.Raw
 		}
 		keyArgs = in
 		fn = func() (string, error) {
-			if err := a.client.createHighlight(ctx, in.Text, in.Title, in.Author, in.Note, in.SourceURL); err != nil {
+			if client == nil || client.token == "" {
+				return "", asPreWriteErr(errors.New("Readwise API token is not configured"))
+			}
+			writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			if err := client.createHighlight(writeCtx, in.Text, in.Title, in.Author, in.Note, in.SourceURL); err != nil {
 				return "", err
 			}
+			a.record(nil)
+			a.invalidatePage()
 			return "Created Readwise Library highlight: " + in.Title, nil
 		}
 	case "readwise_library_update_note":
@@ -142,9 +157,16 @@ func (a *app) doAction(ctx context.Context, requestID, name string, raw json.Raw
 		}
 		keyArgs = in
 		fn = func() (string, error) {
-			if _, err := a.client.updateNote(ctx, in.HighlightID, in.Note); err != nil {
+			if client == nil || client.token == "" {
+				return "", asPreWriteErr(errors.New("Readwise API token is not configured"))
+			}
+			writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			if _, err := client.updateNote(writeCtx, in.HighlightID, in.Note); err != nil {
 				return "", err
 			}
+			a.record(nil)
+			a.invalidatePage()
 			return fmt.Sprintf("Updated note on Readwise highlight #%d", in.HighlightID), nil
 		}
 	case "readwise_library_add_book_tag":
@@ -158,28 +180,31 @@ func (a *app) doAction(ctx context.Context, requestID, name string, raw json.Raw
 		if strings.TrimSpace(in.Name) == "" || validText(in.Name, maxTagNameChars, false) != nil {
 			return nil, errors.New("tag name must be nonempty, one line and at most 127 characters")
 		}
-		if _, err := a.client.book(ctx, in.BookID); err != nil {
-			return nil, err
-		}
 		keyArgs = in
 		fn = func() (string, error) {
-			item, err := a.client.addBookTag(ctx, in.BookID, in.Name)
+			if client == nil || client.token == "" {
+				return "", asPreWriteErr(errors.New("Readwise API token is not configured"))
+			}
+			writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			if _, err := client.book(writeCtx, in.BookID); err != nil {
+				return "", asPreWriteErr(err)
+			}
+			item, err := client.addBookTag(writeCtx, in.BookID, in.Name)
 			if err != nil {
 				return "", err
 			}
+			a.record(nil)
+			a.invalidatePage()
 			return fmt.Sprintf("Added tag %q to Readwise book #%d", item.Name, in.BookID), nil
 		}
 	default:
 		return nil, fmt.Errorf("unknown action %q", name)
 	}
 	keyData, _ := json.Marshal(keyArgs)
-	text, err := a.receipts.commit(requestID, name+":"+string(keyData), fn)
+	text, err := receipts.commit(ctx, requestID, name+":"+string(keyData), fn)
 	if err != nil {
 		return nil, err
-	}
-	a.record(nil)
-	if a.hub != nil {
-		_ = a.hub.Invalidate(pageUI)
 	}
 	return map[string]any{"text": text}, nil
 }

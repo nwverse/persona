@@ -67,8 +67,26 @@ describe("startupMatcher", () => {
     for (const key of ["settings.theme", "settings.avata", "todos.stage", "todos.kicker_plan", "other.avatar"]) expect(inStartup(key), key).toBe(false);
   });
 
+  it("leaves out one key of a listed namespace, and no other that begins like it", () => {
+    const matcher = startupMatcher(["!common.back", "common", "settings.avatar", "!settings.avatar_hint"]);
+    for (const key of ["common.ok", "common.back_to_chat", "settings.avatar", "settings.avatar_one"]) expect(matcher(key), key).toBe(true);
+    for (const key of ["common.back", "common.back_one", "common.back_other", "settings.avatar_hint"]) expect(matcher(key), key).toBe(false);
+  });
+
   it("takes nothing from an empty list", () => {
     expect(startupMatcher([])("common.ok")).toBe(false);
+  });
+
+  it("keeps retry available at startup and loads deferred controls' words with their readers", () => {
+    const configured = startupMatcher(startup);
+    expect(configured("chat-chatview.retry")).toBe(true);
+    for (const key of [
+      "lib-palette.switch_machine", "lib-palette.machine_keywords",
+      "app.split_drop_bottom", "app.split_drop_right", "assistant-assistantchat.fresh_section_notice", "composer.busy",
+      "chat-chatview.items_auto_retrying", "chat-chatview.items_load_failed", "chat-chatview.items_load_hint",
+      "chat-chatview.items_load_hint_compose", "chat-chatview.items_load_timeout", "chat-chatview.items_load_unavailable",
+      "chat-chatview.items_retrying", "chat-chatview.server_slow_retrying", "chat-chatview.sign_in_expired_action",
+    ]) expect(configured(key), key).toBe(false);
   });
 
   it("ships all Tone labels with Appearance in every locale", () => {
@@ -210,18 +228,17 @@ describe("startupMatcher", () => {
       "chat-attachedphotos": attachedPhotoMessages,
       sidepanel: sidepanelMessages,
     };
-    // Prefix entries deliberately retain conversation_tasks_empty, agents_progress and agent_failed too.
+    // Prefix entries deliberately retain conversation_tasks_empty too.
     const eager: Record<string, Set<string>> = {
       "lib-engines": new Set(),
-      "lib-workflows": new Set([
-        "untitled", "running_in_background", "line_name", "line_more", "agent", "agents_progress", "agent_failed",
-        "expand_run", "collapse_run",
-      ]),
+      // A workflow agent's words load with the strip and the run detail, which load after the first screen (#44953).
+      "lib-workflows": new Set(["untitled", "running_in_background", "line_name", "line_more"]),
       // the photo blocks draw from a chunk of their own (views/chat/LazyPhotos.tsx), which waits for the rest of the
       // catalog like every lazy import, so their words load with it (#23435)
       "chat-attachedphotos": new Set(),
-      // The panel's header and its Back, Close and expand controls load with the panel.
-      sidepanel: new Set(["conversation_tasks", "conversation_tasks_empty"]),
+      // The panel's header and its Back, Close and expand controls load with the panel; the background tab label also
+      // names the first-screen top bar (#44103).
+      sidepanel: new Set(["background", "conversation_tasks", "conversation_tasks_empty"]),
     };
     for (const [namespace, messages] of Object.entries(catalogs)) {
       for (const name of Object.keys(messages)) {
@@ -348,9 +365,16 @@ describe("startupMatcher", () => {
     for (const key of ["start_cause_", "handoff_wake_"]) {
       expect(configured(`assistant-tasks.${key}`), key).toBe(true);
     }
-    for (const key of ["plan_start", "plan_waiting", "today_title", "workspace", "perm_default", "dispatch_reason_first", "review_title"]) {
+    for (const key of ["plan_start", "plan_waiting", "today_title", "workspace", "perm_inherited", "dispatch_reason_first", "review_title"]) {
       expect(configured(`assistant-tasks.${key}`), key).toBe(false);
     }
+  });
+
+  it("keeps aggregated background review copy out of the first-screen catalog", () => {
+    const configured = startupMatcher(startup);
+    expect(startup).not.toContain("chat-delegate.review_group_");
+    expect(configured("chat-delegate.review_group_same")).toBe(false);
+    expect(configured("chat-delegate.review_group_mixed")).toBe(false);
   });
 
   it("keeps settings-labs copy off the first screen", () => {

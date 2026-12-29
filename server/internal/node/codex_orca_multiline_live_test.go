@@ -23,9 +23,9 @@ package node
 //	PERSONA_LIVE_WANT    "taken": fail unless Codex took the message; "uncertain": fail unless session.send reported
 //	                     it as not confirmed; empty: only report
 //	PERSONA_LIVE_TIMED_ENTER  "1": send as before #19710 (the host's paste and timed Enter) instead of this system's
-//	                     way (codexWaitsForPaste), to see the difference on one machine
+//	                     way (codexPaste.Waits), to see the difference on one machine
 //	PERSONA_LIVE_SHOW_WAIT  a duration: how long the box may take to show the paste before the send gives up without
-//	                     pressing Enter (codexPasteShowWait), to see that outcome on a real terminal
+//	                     pressing Enter (codexPaste.ShowBase), to see that outcome on a real terminal
 //
 // go test -tags orcacodexlive -run TestOrcaCodexLiveMultilineSend ./internal/node/ -v -timeout 10m
 //
@@ -46,6 +46,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -84,18 +86,14 @@ func TestOrcaCodexLiveMultilineSend(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 	defer cancel()
 
-	old := codexWaitsForPaste
-	codexWaitsForPaste = keysPaste // TestMain turns it off for the fakes; this is the real terminal
-	t.Cleanup(func() { codexWaitsForPaste = old })
+	n, _, _ := herdrNode(t)
+	n.codexPaste = codexstart.DefaultPasteTiming() // the fixture leaves the paste to the host; this is the real terminal
 	if os.Getenv("PERSONA_LIVE_TIMED_ENTER") == "1" {
-		codexWaitsForPaste = func() bool { return false } // the hosts' paste and timed Enter, as before #19710
+		n.codexPaste.Waits = false // the hosts' paste and timed Enter, as before #19710
 	}
 	if d, err := time.ParseDuration(os.Getenv("PERSONA_LIVE_SHOW_WAIT")); err == nil {
-		oldBase, oldPer := codexPasteShowBase, codexPastePerRune
-		codexPasteShowBase, codexPastePerRune = d, 0 // a box that shows the paste later than this gets no Enter
-		t.Cleanup(func() { codexPasteShowBase, codexPastePerRune = oldBase, oldPer })
+		n.codexPaste.ShowBase, n.codexPaste.PerRune = d, 0 // a box that shows the paste later than this gets no Enter
 	}
-	n, _, _ := herdrNode(t)
 	oc := &orcart.Client{MetaPath: meta}
 	st, err := oc.Probe(ctx)
 	if err != nil {
@@ -157,9 +155,7 @@ func TestOrcaCodexLiveMultilineSend(t *testing.T) {
 		sendErr = liveSteps(ctx, t, n, h, created.Pane, msg)
 	default:
 		id := newUUID()
-		n.mu.Lock()
-		n.agents[id] = host.Agent{Agent: "codex", PaneID: pane, AgentStatus: proto.StatusIdle, Cwd: work}
-		n.mu.Unlock()
+		seedLiveAgent(n, id, host.Agent{Agent: "codex", PaneID: pane, AgentStatus: proto.StatusIdle, Cwd: work})
 		_, sendErr = requestCtx(t, ctx, n, "session.send", map[string]any{
 			"session_id": id, "text": msg, "client_msg_id": marker,
 		})
@@ -249,7 +245,7 @@ func liveCodexComposer(ctx context.Context, t *testing.T, n *Node, pane string) 
 				sleepCtx(ctx, time.Second) // the dialog goes before the next look, as in codex_start.go
 				return false
 			}
-			if keys := codexSkipUpdateKeys(text); keys != nil {
+			if keys := codexask.SkipUpdateKeys(text); keys != nil {
 				t.Logf("skipping Codex's update offer")
 				_ = n.sendKeys(ctx, pane, keys...)
 				sleepCtx(ctx, time.Second)

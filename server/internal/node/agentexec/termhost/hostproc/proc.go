@@ -48,9 +48,6 @@ type Lister func(context.Context) (map[int]Proc, error)
 // List implements the interface form of Lister.
 func (l Lister) List(ctx context.Context) (map[int]Proc, error) { return l(ctx) }
 
-// ListFunc is an alias kept for callers that name the adapter explicitly.
-type ListFunc = Lister
-
 // Children is each process's children, in pid order.
 func Children(procs map[int]Proc) map[int][]int {
 	children := map[int][]int{}

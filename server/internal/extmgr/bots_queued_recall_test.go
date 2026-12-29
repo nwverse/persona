@@ -2,6 +2,7 @@ package extmgr
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -530,9 +531,9 @@ func TestBotQueuedRecallIdentityBinding(t *testing.T) {
 			w.send(t, groupEvent("om_second", "ou_me", "second request", topicChat, "omt_example"))
 			b := &w.h.bots
 			b.mu.Lock()
-			api, owner := b.api, b.set.Owner
+			api, owner := w.h.bots.link.Client(), b.set.Owner
 			if identity == "bot" {
-				b.api = botport.New("cli_other", "example-secret", w.api.srv.URL)
+				w.h.bots.link.SetClient(botport.New("cli_other", "example-secret", w.api.srv.URL))
 			} else {
 				b.set.Owner = &BotOwner{OpenID: "ou_other_owner", ChatID: "oc_p2p"}
 			}
@@ -545,7 +546,8 @@ func TestBotQueuedRecallIdentityBinding(t *testing.T) {
 					t.Error("another bot or owner cancelled the original pending message")
 				}
 			}
-			b.api, b.set.Owner = api, owner
+			w.h.bots.link.SetClient(api)
+			b.set.Owner = owner
 			b.mu.Unlock()
 			if w.a.wasTold(assistantwire.EventFeishuRecalled) {
 				t.Error("another bot or owner recalled an original handed message")
@@ -601,9 +603,9 @@ func TestBotQueuedMessageDoesNotMoveToReplacementIdentity(t *testing.T) {
 			w.send(t, groupEvent("om_second", "ou_me", "old request", topicChat, "omt_example"))
 			b := &w.h.bots
 			b.mu.Lock()
-			api, owner, done := b.api, b.set.Owner, b.line
+			api, owner, done := w.h.bots.link.Client(), b.set.Owner, b.line
 			if identity == "bot" {
-				b.api = botport.New("cli_other", "example-secret", w.api.srv.URL)
+				w.h.bots.link.SetClient(botport.New("cli_other", "example-secret", w.api.srv.URL))
 			} else {
 				b.set.Owner = &BotOwner{OpenID: "ou_other_owner", ChatID: "oc_p2p"}
 			}
@@ -615,7 +617,8 @@ func TestBotQueuedMessageDoesNotMoveToReplacementIdentity(t *testing.T) {
 				t.Fatal("old queue did not finish")
 			}
 			b.mu.Lock()
-			b.api, b.set.Owner = api, owner
+			w.h.bots.link.SetClient(api)
+			b.set.Owner = owner
 			b.mu.Unlock()
 			finishBotQueue(t, w)
 			if got, want := w.handed(), []string{"om_first", "om_marker"}; !reflect.DeepEqual(got, want) {
@@ -635,7 +638,7 @@ func TestBotQueuedMessageKeepsSameBotReconnect(t *testing.T) {
 	w.send(t, groupEvent("om_second", "ou_me", "ordinary request", topicChat, "omt_example"))
 	b := &w.h.bots
 	b.mu.Lock()
-	b.api = botport.New("cli_test", "refreshed-secret", w.api.srv.URL)
+	w.h.bots.link.SetClient(botport.New("cli_test", "refreshed-secret", w.api.srv.URL))
 	b.mu.Unlock()
 	w.send(t, botRecallEvent(topicChat, "om_recalled", "message_owner"))
 	unblock()
@@ -654,18 +657,70 @@ func TestBotHandedDMRecallIdentityBinding(t *testing.T) {
 	finishBotQueue(t, w)
 	b := &w.h.bots
 	b.mu.Lock()
-	api := b.api
-	b.api = botport.New("cli_other", "example-secret", w.api.srv.URL)
+	api := w.h.bots.link.Client()
+	w.h.bots.link.SetClient(botport.New("cli_other", "example-secret", w.api.srv.URL))
 	b.mu.Unlock()
 	w.send(t, botRecallEvent("oc_p2p", "om_dm", "message_owner"))
 	if w.a.wasTold(assistantwire.EventFeishuRecalled) {
 		t.Fatal("a replacement bot recalled the original private message")
 	}
 	b.mu.Lock()
-	b.api = api
+	w.h.bots.link.SetClient(api)
 	b.mu.Unlock()
 	w.send(t, botRecallEvent("oc_p2p", "om_dm", "message_owner"))
 	if !w.a.wasTold(assistantwire.EventFeishuRecalled) {
 		t.Fatal("the original bot's private recall was lost")
+	}
+}
+
+func TestLateRecallDuringAPIAwaitBlocksTopicsOffCommand(t *testing.T) {
+	needsLarkModule(t)
+	w := newBotWorld(t)
+	w.pair(t)
+	w.topicsOn(t, topicChat)
+	now := time.Now()
+	w.h.bots.mu.Lock()
+	w.h.bots.now = func() time.Time { return now }
+	w.h.bots.mu.Unlock()
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	w.api.mu.Lock()
+	w.api.readCode["om_late_topics_off"] = 500
+	w.api.beforeRead = func(_ context.Context, id string) {
+		if id == "om_late_topics_off" {
+			once.Do(func() { close(entered) })
+			<-release
+		}
+	}
+	w.api.mu.Unlock()
+
+	lateCmd := botMessageEvent("om_late_topics_off", "ou_me", "text", textContent("/topics off"), map[string]any{
+		"chat_type": "group", "chat_id": topicChat, "thread_id": "omt_cmd",
+		"create_time": fmt.Sprint(now.Add(-2 * time.Minute).UnixMilli()),
+	})
+	w.send(t, lateCmd)
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("late recall check never reached api.Message")
+	}
+	w.send(t, botRecallEvent(topicChat, "om_late_topics_off", "message_owner"))
+	close(release)
+	finishBotQueue(t, w)
+
+	w.h.bots.mu.Lock()
+	stillOptedIn := w.h.bots.set.topicChat(topicChat)
+	ref := botMessageReference(w.h.bots.link.Client(), w.h.bots.set.Owner.OpenID, topicChat, "om_late_topics_off")
+	state := w.h.bots.recentMessages[ref]
+	w.h.bots.mu.Unlock()
+	if !stillOptedIn {
+		t.Fatal("recalled /topics off mutated topicChat opt-in after fail-open late-recall check")
+	}
+	if state != botMessageCanceled {
+		t.Fatalf("recentMessages state = %v, want botMessageCanceled", state)
+	}
+	if w.a.wasTold(assistantwire.EventFeishuRecalled) {
+		t.Fatal("locally canceled /topics off forwarded recall to assistant")
 	}
 }

@@ -979,6 +979,9 @@ func (f *File) branchToken() string {
 	}
 	token := ""
 	roots := len(f.tree.roots)
+	if f.wasReset() {
+		roots++
+	}
 	for from := range f.tree.cuts {
 		if !f.tree.roots[from] {
 			roots++ // its lines are not read yet: the token does not move when they are

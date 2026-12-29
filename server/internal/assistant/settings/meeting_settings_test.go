@@ -3,6 +3,8 @@ package settings
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -167,5 +169,40 @@ func TestMeetingCompanionSettingsToolGetSet(t *testing.T) {
 	}
 	if _, _, _, err := SetMeetingCompanionSetting(ctx, MeetingPrivateAskModeKey, json.RawMessage(`"bogus"`), read, hasStore, save); err == nil {
 		t.Fatal("expected error for bogus mode")
+	}
+}
+
+func TestCleanMeetingGlossary(t *testing.T) {
+	terms := make([]string, 200)
+	for i := range terms {
+		terms[i] = fmt.Sprintf("Term %d", i)
+	}
+	for _, tc := range []struct {
+		name string
+		in   []string
+		want []string
+		bad  bool
+	}{
+		{"empty", nil, []string{}, false},
+		{"one line and case folding", []string{"\n Alice\r\n Bo\t", "alice bo", "K", "k", " "}, []string{"Alice Bo", "K"}, false},
+		{"Unicode limit", []string{strings.Repeat("界", 40)}, []string{strings.Repeat("界", 40)}, false},
+		{"Unicode over limit", []string{strings.Repeat("界", 41)}, nil, true},
+		{"term limit", terms, terms, false},
+		{"duplicates removed before limit", append(append([]string{}, terms...), "term 1", " "), terms, false},
+		{"too many terms", append(append([]string{}, terms...), "Another term"), nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := CleanMeetingGlossary(tc.in)
+			if (err != nil) != tc.bad || !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %#v, %v; want %#v, bad=%v", got, err, tc.want, tc.bad)
+			}
+		})
+	}
+}
+
+func TestMeetingTranscriptionDefaultOfAnInvalidSavedValue(t *testing.T) {
+	bad := "unknown"
+	if got := MeetingTranscriptionDefault(&bad); got != "device" {
+		t.Fatalf("invalid saved default: %s", got)
 	}
 }

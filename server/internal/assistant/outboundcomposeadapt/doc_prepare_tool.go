@@ -17,12 +17,6 @@ import (
 	"github.com/nwverse/persona/server/internal/visiblewrite"
 )
 
-// docPreparePrivacyHost is an optional narrow capability satisfied by assistant's
-// outboundComposeHost without widening outboundcomposeadapt.Host's locked 4-method surface.
-type docPreparePrivacyHost interface {
-	DocPreparePrivate(ctx context.Context, machine, session, content string) bool
-}
-
 // DocPrepareToolName is the domain-neutral conditional MCP tool exposed to Assistant and Worker
 // Agent sessions whenever outbound document composition is active (shadow or enforce).
 const DocPrepareToolName = "outbound_doc_prepare"
@@ -165,10 +159,10 @@ func (c *Component) docPrepareIsPrivate(ctx context.Context, machine, session st
 	if outboundtext.PrivacySignal(content) {
 		return true
 	}
+	if c.docPolicy != nil && c.docPolicy.DocPreparePrivate(ctx, machine, session, content) {
+		return true
+	}
 	if c.host != nil {
-		if ph, ok := c.host.(docPreparePrivacyHost); ok && ph.DocPreparePrivate(ctx, machine, session, content) {
-			return true
-		}
 		if todo, ok := c.host.ActiveTodoContext(ctx, machine, session, ""); ok && todo.Restricted() {
 			return true
 		}

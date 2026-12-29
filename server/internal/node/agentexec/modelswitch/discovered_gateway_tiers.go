@@ -38,7 +38,7 @@ func ResolveDiscoveredClaudeEnv(
 	absDir func(value, home string) (string, bool),
 	readEnv func(path string) (map[string]string, error),
 ) (map[string]string, bool) {
-	if shell == nil {
+	if shell == nil || readEnv == nil {
 		return nil, false
 	}
 	env := maps.Clone(shell)
@@ -46,10 +46,26 @@ func ResolveDiscoveredClaudeEnv(
 		delete(env, key)
 	}
 	maps.Copy(env, probeEnv)
-	dir := filepath.Join(home, ".claude")
+	var dir string
 	if value := env["CLAUDE_CONFIG_DIR"]; value != "" {
+		if absDir == nil {
+			return nil, false
+		}
 		var known bool
 		dir, known = absDir(value, home)
+		if !known {
+			return nil, false
+		}
+	} else {
+		if strings.TrimSpace(home) == "" {
+			return nil, false
+		}
+		var known bool
+		if absDir != nil {
+			dir, known = absDir(filepath.Join(home, ".claude"), home)
+		} else {
+			dir, known = AbsConfigDir(filepath.Join(home, ".claude"), home)
+		}
 		if !known {
 			return nil, false
 		}
@@ -84,7 +100,7 @@ func ResolveAndFilterDiscoveredGatewayTiers(
 	if !known {
 		return models
 	}
-	return FilterDiscoveredGatewayTiers(env, models)
+	return filterDiscoveredGatewayTiers(env, models)
 }
 
 // PickOwnSettings returns the explicit --settings path from probeArgs if set,
@@ -95,8 +111,9 @@ func PickOwnSettings(probeArgs []string, discoveredOwn string) string {
 		if probeArgs[i] == "--" {
 			break
 		}
-		if probeArgs[i] == "--settings" && i+1 < len(probeArgs) {
-			arg = probeArgs[i+1]
+		if probeArgs[i] == "--settings" && i+1 < len(probeArgs) && probeArgs[i+1] != "--" {
+			i++
+			arg = probeArgs[i]
 		} else if v, ok := strings.CutPrefix(probeArgs[i], "--settings="); ok {
 			arg = v
 		}
@@ -104,7 +121,7 @@ func PickOwnSettings(probeArgs []string, discoveredOwn string) string {
 	return cmp.Or(arg, discoveredOwn)
 }
 
-// FilterDiscoveredGatewayTiers removes unconfigured built-in Claude Code tier
+// filterDiscoveredGatewayTiers removes unconfigured built-in Claude Code tier
 // alias rows that fell back to an undeclared claude-* default model ID on a
 // discovered custom-gateway launcher.
 //
@@ -129,7 +146,7 @@ func PickOwnSettings(probeArgs []string, discoveredOwn string) string {
 //     model row in models (e.g. returned by the gateway's own /v1/models list).
 //
 // The input slice is never mutated.
-func FilterDiscoveredGatewayTiers(env map[string]string, models []proto.AgentModel) []proto.AgentModel {
+func filterDiscoveredGatewayTiers(env map[string]string, models []proto.AgentModel) []proto.AgentModel {
 	if len(models) == 0 || len(env) == 0 {
 		return models
 	}

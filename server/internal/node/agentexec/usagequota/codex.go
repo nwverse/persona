@@ -20,6 +20,7 @@ type codexLimitSample struct {
 	At               time.Time
 	Plan             string
 	Windows          []proto.UsageWindow
+	Balance          *proto.UsageBalance
 	CreditsAvailable bool
 }
 
@@ -56,6 +57,9 @@ func CodexAccountName(plan string) string {
 	if plan == "" {
 		return "Codex"
 	}
+	if plan == "ent26" {
+		return "Codex Enterprise"
+	}
 	return "Codex " + strings.ToUpper(plan[:1]) + plan[1:]
 }
 
@@ -73,53 +77,46 @@ func appendCodexWindow(windows []proto.UsageWindow, usedPercent *float64, minute
 	return append(windows, win)
 }
 
-// codexCreditsAvailable reports whether a Codex rate_limits snapshot explicitly reports spendable
-// credits behind its subscription windows: hasCredits must be true, spendControlReached must not
-// be true, and either unlimited is true or balance parses as a finite positive number.
-func codexCreditsAvailable(hasCredits, unlimited bool, balance json.RawMessage, spendControlReached *bool) bool {
-	if spendControlReached != nil && *spendControlReached {
-		return false
-	}
+// A metered account without subscription windows reports a balance instead. Its displayed amount
+// is independent of whether spending is allowed; never turn a zero balance into spendable credits.
+func codexCredits(hasCredits, unlimited bool, raw json.RawMessage, spendControlReached *bool, hasWindows bool) (*proto.UsageBalance, bool) {
 	if !hasCredits {
-		return false
+		return nil, false
 	}
+	allowed := spendControlReached == nil || !*spendControlReached
 	if unlimited {
-		return true
+		return nil, allowed
 	}
-	v, ok := parsePositiveCodexBalance(balance)
-	return ok && v > 0
-}
-
-func parsePositiveCodexBalance(raw json.RawMessage) (float64, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return 0, false
+		return nil, false
 	}
 	var text string
 	if trimmed[0] == '"' {
 		if json.Unmarshal(trimmed, &text) != nil {
-			return 0, false
+			return nil, false
 		}
 		text = strings.TrimSpace(text)
 	} else {
 		var num json.Number
 		if json.Unmarshal(trimmed, &num) != nil {
-			return 0, false
+			return nil, false
 		}
 		text = strings.TrimSpace(num.String())
 	}
-	if text == "" {
-		return 0, false
-	}
 	v, err := strconv.ParseFloat(text, 64)
-	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
-		return 0, false
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return nil, false
 	}
-	return v, true
+	var balance *proto.UsageBalance
+	if !hasWindows && len(text) <= 48 && !strings.HasPrefix(text, "-") && localUsageAmount.MatchString(text) {
+		balance = &proto.UsageBalance{Amount: text, Currency: "Credits"}
+	}
+	return balance, allowed && v > 0
 }
 
 // parseCodexRateLimits reads one rollout line; ok only for a token_count event of Codex's own limit
-// that carries at least one window with a length.
+// that carries at least one window with a length or a metered balance.
 func parseCodexRateLimits(line []byte) (codexLimitSample, bool) {
 	if !bytes.Contains(line, []byte(`"rate_limits"`)) {
 		return codexLimitSample{}, false
@@ -157,15 +154,15 @@ func parseCodexRateLimits(line []byte) (codexLimitSample, bool) {
 	if rl.PlanType != nil {
 		s.Plan = strings.ToLower(strings.TrimSpace(*rl.PlanType))
 	}
-	if rl.Credits != nil {
-		s.CreditsAvailable = codexCreditsAvailable(rl.Credits.HasCredits, rl.Credits.Unlimited, rl.Credits.Balance, rl.SpendControlReached)
-	}
 	for _, w := range []*codexLimitWindow{rl.Primary, rl.Secondary} {
 		if w != nil {
 			s.Windows = appendCodexWindow(s.Windows, w.UsedPercent, w.WindowMinutes, w.ResetsAt)
 		}
 	}
-	return s, len(s.Windows) > 0
+	if c := rl.Credits; c != nil {
+		s.Balance, s.CreditsAvailable = codexCredits(c.HasCredits, c.Unlimited, c.Balance, rl.SpendControlReached, rl.Primary != nil || rl.Secondary != nil)
+	}
+	return s, len(s.Windows) > 0 || s.Balance != nil
 }
 
 // ParseCodexAppRateLimits decodes the result of Codex app-server's account/rateLimits/read into a
@@ -204,23 +201,22 @@ func ParseCodexAppRateLimits(raw json.RawMessage, sourceKey string, labelFn func
 	if bucket == nil {
 		return proto.UsageNodeAccount{}, false
 	}
-	var windows []proto.UsageWindow
+	windows := []proto.UsageWindow{}
 	for _, w := range []*window{bucket.Primary, bucket.Secondary} {
 		if w != nil {
 			windows = appendCodexWindow(windows, w.UsedPercent, w.WindowDurationMins, w.ResetsAt)
 		}
 	}
-	if len(windows) == 0 {
+	var balance *proto.UsageBalance
+	var creditsAvailable bool
+	if c := bucket.Credits; c != nil {
+		balance, creditsAvailable = codexCredits(c.HasCredits, c.Unlimited, c.Balance, bucket.SpendControlReached, bucket.Primary != nil || bucket.Secondary != nil)
+	}
+	if len(windows) == 0 && balance == nil {
 		return proto.UsageNodeAccount{}, false
 	}
 	sort.SliceStable(windows, func(i, j int) bool { return windows[i].WindowMinutes < windows[j].WindowMinutes })
 	plan := strings.ToLower(strings.TrimSpace(bucket.PlanType))
-	creditsAvailable := bucket.Credits != nil && codexCreditsAvailable(
-		bucket.Credits.HasCredits,
-		bucket.Credits.Unlimited,
-		bucket.Credits.Balance,
-		bucket.SpendControlReached,
-	)
 	var label string
 	if labelFn != nil {
 		label = labelFn(result.AccountID)
@@ -228,7 +224,7 @@ func ParseCodexAppRateLimits(raw json.RawMessage, sourceKey string, labelFn func
 	account := proto.UsageNodeAccount{
 		UsageAccount: proto.UsageAccount{
 			Provider: "codex", Name: CodexAccountName(plan), Plan: plan,
-			AccountLabel: label, Windows: windows,
+			AccountLabel: label, Windows: windows, Balance: balance,
 			CreditsAvailable: creditsAvailable, SampledAt: now.UTC(),
 		},
 		SourceKey: sourceKey,

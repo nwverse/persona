@@ -11,8 +11,8 @@ import (
 // project: it is the in-memory half of the writer's state coalescing. PutNodeSession keeps its own SQL for the
 // store-side projections, so the two must stay in lockstep.
 func MergeNodeSession(newer *NodeSession, older NodeSession) {
-	if len(newer.CodexGoalPause) == 0 {
-		newer.CodexGoalPause = older.CodexGoalPause
+	if len(jsonOrNil(newer.CodexGoalPause)) == 0 {
+		newer.CodexGoalPause = jsonOrNil(older.CodexGoalPause)
 	}
 	if old := discussionRevision(older.DiscussionLedger); newer.DiscussionLedger == "" || old > 0 && old >= discussionRevision(newer.DiscussionLedger) {
 		newer.DiscussionLedger = older.DiscussionLedger
@@ -23,6 +23,7 @@ func MergeNodeSession(newer *NodeSession, older NodeSession) {
 	if len(jsonOrNil(newer.MCPPolicy)) == 0 {
 		newer.MCPPolicy = older.MCPPolicy
 	}
+	newer.OpeningFreeze = mergeOpeningFreeze(older.OpeningFreeze, newer.OpeningFreeze)
 	newer.CreationID = firstNonEmpty(newer.CreationID, older.CreationID)
 	newer.TodoCreationID = firstNonEmpty(newer.TodoCreationID, older.TodoCreationID)
 	newer.Incarnation = firstNonEmpty(newer.Incarnation, older.Incarnation)
@@ -54,10 +55,27 @@ func MergeNodeSession(newer *NodeSession, older NodeSession) {
 	mergedStartUnknown := olderStartUnknown && newer.StartedAt.IsZero()
 	newer.startUnknownOverride = &mergedStartUnknown
 
+	// Match the SQL conflict update.
+	newer.RetiredAtEpoch = max(newer.RetiredAtEpoch, older.RetiredAtEpoch)
+	newer.MinSegmentEpoch = max(newer.MinSegmentEpoch, older.MinSegmentEpoch)
+
 	newer.RemoteAgent = newer.RemoteAgent || older.RemoteAgent
 	newer.RuntimeAssistant = newer.RuntimeAssistant || older.RuntimeAssistant
 	newer.IsSubagent = newer.IsSubagent || older.IsSubagent
 	newer.Visitor = newer.Visitor || older.Visitor
+	newer.DispatchReadonly = newer.DispatchReadonly || older.DispatchReadonly
+	newer.SidePromoted = newer.SidePromoted || older.SidePromoted
+	if newer.SidePromoted {
+		newer.SideOf = ""
+	} else {
+		newer.SideOf = lastNonEmpty(newer.SideOf, older.SideOf)
+	}
+	// Match the node's PreserveReadonlyBinding. Only the same runtime can narrow its sandbox evidence.
+	if older.EnforceReadonlyRuntime != "" {
+		newer.EnforceReadonlyOSSandbox = older.EnforceReadonlyOSSandbox &&
+			(newer.EnforceReadonlyRuntime != older.EnforceReadonlyRuntime || newer.EnforceReadonlyOSSandbox)
+		newer.EnforceReadonlyRuntime = older.EnforceReadonlyRuntime
+	}
 	// guest, guest_kind, guest_room_id and revoked_guest_room_id latch in lockstep with PutNodeSession: once revoked ([]),
 	// stay revoked permanently, clear guest_room_id, and preserve the earliest room tombstone in revoked_guest_room_id;
 	// an incoming nil cannot strip an existing guest allowlist; specific guest_kind (excluding fallback "revoked") and
@@ -193,4 +211,54 @@ func discussionRevision(raw string) int64 {
 		return 0
 	}
 	return max(0, header.Revision)
+}
+
+func mergeOpeningFreeze(older, newer json.RawMessage) json.RawMessage {
+	o, n := jsonOrNil(older), jsonOrNil(newer)
+	if len(n) == 0 {
+		return o
+	}
+	if len(o) == 0 {
+		return n
+	}
+	var oh, nh struct {
+		Revision     int64 `json:"revision"`
+		NeedsRefresh bool  `json:"needs_refresh"`
+	}
+	_ = json.Unmarshal(o, &oh)
+	_ = json.Unmarshal(n, &nh)
+	if nh.Revision > oh.Revision {
+		return n
+	}
+	if oh.Revision > nh.Revision {
+		return o
+	}
+	kept, other := n, o
+	if oh.NeedsRefresh && !nh.NeedsRefresh {
+		kept, other = o, n
+	}
+	return keepOpeningLists(kept, other)
+}
+
+// keepOpeningLists fills the lists kept lacks from the same revision of the record in other: a node older than the
+// lists rewrites the record without them.
+func keepOpeningLists(kept, other json.RawMessage) json.RawMessage {
+	var k, o map[string]json.RawMessage
+	if json.Unmarshal(kept, &k) != nil || json.Unmarshal(other, &o) != nil {
+		return kept
+	}
+	filled := false
+	for _, key := range []string{"tool_list", "tool_digest", "skill_list"} {
+		if _, has := k[key]; !has && o[key] != nil {
+			k[key], filled = o[key], true
+		}
+	}
+	if !filled {
+		return kept
+	}
+	out, err := json.Marshal(k)
+	if err != nil {
+		return kept
+	}
+	return out
 }

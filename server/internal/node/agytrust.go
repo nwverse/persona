@@ -2,7 +2,6 @@ package node
 
 import (
 	"context"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
@@ -16,16 +15,10 @@ import (
 // bounds how long it waits after the skeleton input box appears for herdr to stop reporting status unknown while agy
 // finishes loading its model and start notices; agyTrustPoll is how often it looks (variables for tests).
 var (
-	agyTrustWait = 15 * time.Second
-	agyInitWait  = 8 * time.Second
-	agyTrustPoll = 300 * time.Millisecond
+	agyTrustWait = panebind.DefaultTrustWait
+	agyInitWait  = panebind.DefaultInitWait
+	agyTrustPoll = panebind.DefaultTrustPoll
 )
-
-// agyWelcomeGrace lets a transient first-run screen clear before the node acts on it (#19638). A variable for tests.
-var agyWelcomeGrace = 5 * time.Second
-
-// One start can see the same welcome screen before and after the host registers the process.
-type agyWelcomeWatch = panebind.WelcomeWatch
 
 func agyEligibilityRefusal(ctx context.Context) error {
 	return refusal(notDelivered, i18n.T(i18n.From(ctx), "rpc-errors.agy_eligibility"), map[string]any{
@@ -39,7 +32,7 @@ func (n *Node) agyTrustPorts(exited *paneStartExit) panebind.TrustPorts {
 		TrustWait:    agyTrustWait,
 		InitWait:     agyInitWait,
 		TrustPoll:    agyTrustPoll,
-		WelcomeGrace: agyWelcomeGrace,
+		WelcomeGrace: panebind.WelcomeGraceFor(agyTrustWait),
 		ReadPane: func(ctx context.Context, pane string) (string, error) {
 			return n.readPane(ctx, pane, "visible", 40)
 		},
@@ -62,14 +55,6 @@ func (n *Node) agyTrustPorts(exited *paneStartExit) panebind.TrustPorts {
 	}
 }
 
-func (n *Node) agyTrustFolder(ctx context.Context, pane string, exited *paneStartExit, welcome *agyWelcomeWatch) error {
+func (n *Node) agyTrustFolder(ctx context.Context, pane string, exited *paneStartExit, welcome *panebind.WelcomeWatch) error {
 	return panebind.TrustFolder(ctx, pane, welcome, n.agyTrustPorts(exited))
-}
-
-func (n *Node) checkAgyStartup(ctx context.Context, pane, text string, exited *paneStartExit, welcome *agyWelcomeWatch) error {
-	return panebind.CheckStartup(ctx, pane, text, welcome, n.agyTrustPorts(exited))
-}
-
-func (n *Node) agyClearOverlay(ctx context.Context, pane, text string) error {
-	return panebind.ClearOverlay(ctx, pane, text, n.agyTrustPorts(nil))
 }

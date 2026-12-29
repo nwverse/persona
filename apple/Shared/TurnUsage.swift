@@ -343,6 +343,8 @@ private struct Seg {
     var items: [Item] = []
     var entries: [TokenUsage] = []
     var answerID: String?
+    var answerSeq: Int?
+    var answerIsText = false
     var cut = false
     var first = false
     func usage() -> TurnUsage? { entries.isEmpty ? nil : TurnUsage(entries: entries, first: first) }
@@ -405,9 +407,19 @@ private func split(_ items: [Item]) -> [Seg] {
         out[k].items.append(it)
         let own = itemUsage(it, reports: false)
         if !own.isEmpty { out[k].entries.append(contentsOf: own) }
-        // A whitespace-only reply is not the answer (the web's `text?.trim()`).
-        if it.role == "assistant", it.kind == .text, let text = it.text,
-           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { out[k].answerID = it.id }
+        // A whitespace-only text reply is not the answer (the web's `text?.trim()`); an HTML page is (#41874).
+        // When a reply has both words and companion pages at the same seq, keep `answerID` on the words.
+        if it.hasAnswerContent {
+            if it.kind == .text {
+                out[k].answerID = it.id
+                out[k].answerSeq = it.seq
+                out[k].answerIsText = true
+            } else if !(out[k].answerIsText && out[k].answerSeq == it.seq) {
+                out[k].answerID = it.id
+                out[k].answerSeq = it.seq
+                out[k].answerIsText = false
+            }
+        }
     }
     for i in out.indices {
         let at = out[i].items.filter { !isTurnInterrupt($0) }.map(\.seq).max() ?? Int.min
@@ -774,7 +786,7 @@ final class PriceBook: @unchecked Sendable {
 nonisolated private let bareAnthropicRegex = try! NSRegularExpression(pattern: #"^(?:[a-z]+\.)?anthropic\."#, options: .caseInsensitive)
 nonisolated private let bareVertexRegex = try! NSRegularExpression(pattern: #"@[^@]*$"#)
 nonisolated private let bareBedrockVersionRegex = try! NSRegularExpression(pattern: #"-v\d+:\d+(?=(?:\[[^\]]*])?$)"#, options: .caseInsensitive)
-nonisolated private let bareDateRegex = try! NSRegularExpression(pattern: #"-\d{8}(?=(?:\[[^\]]*])?$)"#)
+nonisolated private let bareDateRegex = try! NSRegularExpression(pattern: #"(?<=.)-(?:\d{8}|\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))(?:-\d{1,2})?(?=(?:\[[^\]]*])?$)"#)
 
 /// A model id without the gateway prefix or the snapshot date, as the web compares it.
 nonisolated func bareModel(_ id: String) -> String {

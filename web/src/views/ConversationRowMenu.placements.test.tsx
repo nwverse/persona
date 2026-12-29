@@ -23,6 +23,7 @@ import {
   type UIPlacementBucket,
   type UIPlacementEntry,
   type UIPlacementOwnerRef,
+  type UIPlacementResolvedEntry,
   type UIPlacementVisibility,
 } from "../lib/ui-placements-wire";
 import {
@@ -153,7 +154,6 @@ function captureItems(props: {
   leader?: boolean;
   builtIn?: boolean;
   canDelete?: boolean;
-  canMoveToDirection?: boolean;
   groups?: readonly ConversationGroup[];
   group?: string;
   order?: readonly Session[];
@@ -174,7 +174,6 @@ function captureItems(props: {
         onGroup={props.groups ? vi.fn() : undefined}
         deps={{
           canDelete: props.canDelete ?? true,
-          canMoveToDirection: props.canMoveToDirection ?? false,
           mainCapabilities: props.main
             ? { canCompact: true, canClearMain: true, canNewMain: true, clearingMain: false }
             : undefined,
@@ -202,7 +201,6 @@ describe("core/navigation.sidebar-conversation-menu projection", () => {
       s,
       main: false,
       canDelete: true,
-      canMoveToDirection: true,
       groups,
       group: "Work",
       order: [s, other],
@@ -216,8 +214,6 @@ describe("core/navigation.sidebar-conversation-menu projection", () => {
       "group-move",
       "group-out",
       "mark-read",
-      "leader",
-      "move-to-direction",
       "rename",
       "archive",
       "copy",
@@ -232,7 +228,7 @@ describe("core/navigation.sidebar-conversation-menu projection", () => {
     placementState.value = makeSnapshot({ adopted: false });
     expect(resolveSidebarConversationMenuPlacements(placementState.value, "regular").live).toBe(false);
     expect(
-      captureItems({ s, main: false, canDelete: true, canMoveToDirection: true, groups, group: "Work", order: [s, other] }),
+      captureItems({ s, main: false, canDelete: true, groups, group: "Work", order: [s, other] }),
     ).toEqual(legacyOrdinary);
     expect(captureItems({ s, main: true })).toEqual(legacyMain);
 
@@ -242,7 +238,7 @@ describe("core/navigation.sidebar-conversation-menu projection", () => {
     expect(resolved.live).toBe(true);
     expect(resolved.isDefault).toBe(true);
     expect(
-      captureItems({ s, main: false, canDelete: true, canMoveToDirection: true, groups, group: "Work", order: [s, other] }),
+      captureItems({ s, main: false, canDelete: true, groups, group: "Work", order: [s, other] }),
     ).toEqual(legacyOrdinary);
     expect(captureItems({ s, main: true })).toEqual(legacyMain);
   });
@@ -270,15 +266,12 @@ describe("core/navigation.sidebar-conversation-menu projection", () => {
       s,
       main: false,
       canDelete: true,
-      canMoveToDirection: true,
       groups,
       group: "Work",
       order: [s, other],
     });
     expect(items.map((i) => i.key)).toEqual([
       "open-tab",
-      "leader",
-      "move-to-direction",
       "rename",
       "copy",
       "move-up",
@@ -288,7 +281,7 @@ describe("core/navigation.sidebar-conversation-menu projection", () => {
     // Hiding the group block must never leave an orphan divider on the first row; the host's Open in new tab keeps its
     // hairline under it
     expect(items[0]).toEqual({ key: "open-tab", divider: false });
-    expect(items[1]).toEqual({ key: "leader", divider: true });
+    expect(items[1]).toEqual({ key: "rename", divider: true });
   });
 
   it("supports pinned promotion, reordered more entries, and separate web:regular / web:compact scopes", () => {
@@ -325,10 +318,10 @@ describe("core/navigation.sidebar-conversation-menu projection", () => {
     placementState.narrow = false;
     const regular = captureItems({ s, main: false, canDelete: true });
     // the pinned entry above everything; the host's Open in new tab (a browser) keeps its place at the head of the rest
-    expect(regular.map((i) => i.key)).toEqual(["archive", "open-tab", "leader", "copy", "rename", "delete"]);
+    expect(regular.map((i) => i.key)).toEqual(["archive", "open-tab", "copy", "rename", "delete"]);
     expect(regular[0]).toEqual({ key: "archive", divider: false });
     expect(regular[1]).toEqual({ key: "open-tab", divider: true });
-    expect(regular[2]).toEqual({ key: "leader", divider: true });
+    expect(regular[2]).toEqual({ key: "copy", divider: false });
 
     // Rendered DOM menu respects the projected order
     act(() => {
@@ -351,7 +344,7 @@ describe("core/navigation.sidebar-conversation-menu projection", () => {
     // Compact (`web:compact`): rename hidden while regular's pinned/order overrides stay isolated
     placementState.narrow = true;
     const compact = captureItems({ s, main: false, canDelete: true });
-    expect(compact.map((i) => i.key)).toEqual(["open-tab", "leader", "archive", "copy", "delete"]);
+    expect(compact.map((i) => i.key)).toEqual(["open-tab", "copy", "archive", "delete"]);
   });
 
   it("closes cleanly without rendering an empty popup when all menu actions are hidden", () => {
@@ -441,4 +434,161 @@ describe("core/navigation.sidebar-conversation-menu projection", () => {
     expect(applied.map((i) => i.key)).toEqual(["rename", "archive"]);
     expect(applied[1]?.divider).toBe(true);
   });
+
+  it("marks limit=0 with a non-first pinned entry as non-default and places it first in more, while keeping all-more default unchanged", () => {
+    const overflowed = makeSnapshot({
+      overrides: [
+        {
+          region_id: SIDEBAR_CONVERSATION_MENU_REGION,
+          scope: uIPlacementScope("web:regular"),
+          limit: 0,
+          entries: [
+            { id: uIPlacementID("core/navigation.conversation-delete"), visibility: "pinned" as UIPlacementVisibility },
+          ],
+        },
+      ],
+    });
+    const resolved = resolveSidebarConversationMenuPlacements(overflowed, "regular");
+    expect(resolved.isDefault).toBe(false);
+    expect(resolved.pinned).toEqual([]);
+    expect(resolved.more[0]).toBe("core/navigation.conversation-delete");
+
+    const sampleItems = [
+      { key: "mark-read", label: "Mark read", onSelect: () => {} },
+      { key: "rename", label: "Rename", divider: true, onSelect: () => {} },
+      { key: "delete", label: "Delete", divider: true, onSelect: () => {} },
+    ];
+    const applied = applySidebarConversationMenuPlacements(sampleItems, resolved);
+    expect(applied.map((i) => i.key)).toEqual(["delete", "mark-read", "rename"]);
+
+    // An all-more default layout still reports isDefault=true and returns items unchanged.
+    const defaultResolved = resolveSidebarConversationMenuPlacements(makeSnapshot({ adopted: true }), "regular");
+    expect(defaultResolved.isDefault).toBe(true);
+    expect(applySidebarConversationMenuPlacements(sampleItems, defaultResolved)).toEqual(sampleItems);
+  });
+
+  it.each(["regular", "compact"] as const)(
+    "matches with and without server resolved when unadopted and when limit-only is set (%s)",
+    (formFactor) => {
+      const scope = uIPlacementScope(`web:${formFactor}`);
+      const releasedEntries = (): UIPlacementResolvedEntry[] =>
+        SIDEBAR_CONVERSATION_MENU_ENTRY_IDS.map((id) => ({
+          id: uIPlacementID(id),
+          visibility: "more",
+          source: "released",
+        }));
+      const sampleMenu = [
+        { key: "open-tab", label: "Open in new tab", onSelect: () => {} },
+        { key: "group-new", label: "New group", onSelect: () => {} },
+        { key: "mark-read", label: "Mark read", divider: true, onSelect: () => {} },
+        { key: "leader", label: "Leader", onSelect: () => {} },
+        { key: "rename", label: "Rename", onSelect: () => {} },
+        { key: "archive", label: "Archive", onSelect: () => {} },
+        { key: "delete", label: "Delete", danger: true, divider: true, onSelect: () => {} },
+      ];
+
+      // 1. Completely unadopted: both with and without `resolved` must return live: false and identical menu/dividers.
+      const unadoptedLocal = makeSnapshot({ adopted: false });
+      const unadoptedServer: PublicPlacements = {
+        ...unadoptedLocal,
+        resolved: [
+          {
+            scope,
+            region_id: SIDEBAR_CONVERSATION_MENU_REGION,
+            count_rule: "overflow",
+            entries: releasedEntries(),
+          },
+        ],
+      };
+      const unadoptedLocalRes = resolveSidebarConversationMenuPlacements(unadoptedLocal, formFactor);
+      const unadoptedServerRes = resolveSidebarConversationMenuPlacements(unadoptedServer, formFactor);
+      expect(unadoptedLocalRes.live).toBe(false);
+      expect(unadoptedServerRes).toEqual(unadoptedLocalRes);
+      expect(applySidebarConversationMenuPlacements(sampleMenu, unadoptedServerRes)).toEqual(sampleMenu);
+      expect(applySidebarConversationMenuPlacements(sampleMenu, unadoptedLocalRes)).toEqual(sampleMenu);
+
+      // 2. Limit-only (no adopted entries, only `limit` override): both paths return live: true and identical menu/dividers.
+      for (const limit of [0, 2]) {
+        const limitOnlyLocal = makeSnapshot({
+          adopted: false,
+          overrides: [
+            {
+              scope,
+              region_id: SIDEBAR_CONVERSATION_MENU_REGION,
+              entries: [],
+              limit,
+            },
+          ],
+        });
+        const limitOnlyServer: PublicPlacements = {
+          ...limitOnlyLocal,
+          resolved: [
+            {
+              scope,
+              region_id: SIDEBAR_CONVERSATION_MENU_REGION,
+              count_rule: "overflow",
+              limit,
+              entries: releasedEntries(),
+            },
+          ],
+        };
+        const localRes = resolveSidebarConversationMenuPlacements(limitOnlyLocal, formFactor);
+        const serverRes = resolveSidebarConversationMenuPlacements(limitOnlyServer, formFactor);
+        expect(localRes.live, `limit=${limit}`).toBe(true);
+        expect(localRes.isDefault, `limit=${limit}`).toBe(true);
+        expect(serverRes, `limit=${limit}`).toEqual(localRes);
+        expect(applySidebarConversationMenuPlacements(sampleMenu, serverRes)).toEqual(sampleMenu);
+        expect(applySidebarConversationMenuPlacements(sampleMenu, localRes)).toEqual(sampleMenu);
+      }
+
+      // 3. Limit with pinned override (no baseline adoption): limit applies identically on both paths with divider hygiene.
+      const pinnedLimitedLocal = makeSnapshot({
+        adopted: false,
+        overrides: [
+          {
+            scope,
+            region_id: SIDEBAR_CONVERSATION_MENU_REGION,
+            limit: 1,
+            entries: [
+              { id: uIPlacementID("core/navigation.conversation-rename"), visibility: "pinned", binding: { hosts: ["web"] } },
+              { id: uIPlacementID("core/navigation.conversation-archive"), visibility: "pinned", binding: { hosts: ["web"] } },
+            ],
+          },
+        ],
+      });
+      const pinnedLimitedServer: PublicPlacements = {
+        ...pinnedLimitedLocal,
+        resolved: [
+          {
+            scope,
+            region_id: SIDEBAR_CONVERSATION_MENU_REGION,
+            count_rule: "overflow",
+            limit: 1,
+            entries: SIDEBAR_CONVERSATION_MENU_ENTRY_IDS.map((id) =>
+              id === "core/navigation.conversation-rename" || id === "core/navigation.conversation-archive"
+                ? { id: uIPlacementID(id), visibility: "pinned", source: "override" as const }
+                : { id: uIPlacementID(id), visibility: "more", source: "released" as const },
+            ),
+          },
+        ],
+      };
+      const pinnedLocalRes = resolveSidebarConversationMenuPlacements(pinnedLimitedLocal, formFactor);
+      const pinnedServerRes = resolveSidebarConversationMenuPlacements(pinnedLimitedServer, formFactor);
+      expect(pinnedServerRes).toEqual(pinnedLocalRes);
+      expect(pinnedServerRes.pinned).toEqual(["core/navigation.conversation-rename"]);
+      expect(pinnedServerRes.more[0]).toBe("core/navigation.conversation-archive");
+      const appliedServer = applySidebarConversationMenuPlacements(sampleMenu, pinnedServerRes);
+      const appliedLocal = applySidebarConversationMenuPlacements(sampleMenu, pinnedLocalRes);
+      expect(appliedServer).toEqual(appliedLocal);
+      expect(appliedServer.map((item) => ({ key: item.key, divider: Boolean(item.divider) }))).toEqual([
+        { key: "rename", divider: false },
+        { key: "open-tab", divider: true },
+        { key: "archive", divider: false },
+        { key: "mark-read", divider: true },
+        { key: "leader", divider: false },
+        { key: "group-new", divider: false },
+        { key: "delete", divider: true },
+      ]);
+    },
+  );
 });

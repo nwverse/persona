@@ -124,10 +124,10 @@ func TestBotRosterOfACurrentOrca(t *testing.T) {
 	bots, items := f.read(t, &r, map[string]string{"asks-home": "persona-asks"})
 	want := map[string]proto.OrcaBot{
 		"asks": {BotID: "asks", Name: "asks", Agent: "claude", Specialty: "Does asks", HomeSessionID: "asks-home", SessionID: "persona-asks",
-			LastActiveMs: 90, Folder: "/home/example/.orca/bots/asks", NeedsYou: 1, Open: 3, State: proto.StatusIdle,
+			LastActiveMs: 90, Folder: "/home/example/.orca/bots/asks", NeedsYou: 1, Open: 3, State: proto.OrcaBotStateIdle,
 			LastSaid: "It is **ready**.", Ask: "Merge it today?"},
 		"runs": {BotID: "runs", Name: "runs", Agent: "antigravity", AgentLabel: "Antigravity", Specialty: "Does runs", HomeSessionID: "runs-home",
-			LastActiveMs: 180, Folder: "/home/example/.orca/bots/runs", Open: 1, State: proto.StatusWorking, LastSaid: "Nothing new."},
+			LastActiveMs: 180, Folder: "/home/example/.orca/bots/runs", Open: 1, State: proto.OrcaBotStateWorking, LastSaid: "Nothing new."},
 		"new": {BotID: "new", Name: "new", Agent: "codex", Paused: true, Specialty: "Does new", LastActiveMs: 30},
 	}
 	for id, w := range want {
@@ -147,7 +147,7 @@ func TestBotRosterOfACurrentOrca(t *testing.T) {
 	f.chats["folder:ws-runs"][1] = rosterRow("runs-nightly", "antigravity", "blocked", 310, 300, "")
 	f.items["runs"] = map[string]any{"counts": map[string]any{"done": 2}, "items": []any{}}
 	f.tree()
-	if bots, items = f.read(t, &r, nil); !slices.Contains(items, "runs") || bots["runs"].Open != 0 || bots["runs"].State != proto.StatusBlocked {
+	if bots, items = f.read(t, &r, nil); !slices.Contains(items, "runs") || bots["runs"].Open != 0 || bots["runs"].State != proto.OrcaBotStateBlocked {
 		t.Errorf("after the run stopped: items of %v, %+v", items, bots["runs"])
 	}
 
@@ -350,4 +350,27 @@ func TestReadBotsTellsOfWaitingItems(t *testing.T) {
 	o.Set(func(o *orcaisotest.Bots) { o.Status = "working" })
 	step("it no longer waits", 1)
 	step("nothing new", 0)
+}
+
+// Every session status maps cleanly to OrcaBotState in one place; unknown statuses map to nothing known.
+func TestBotStateOfStatus(t *testing.T) {
+	for _, tc := range []struct {
+		status string
+		want   proto.OrcaBotState
+	}{
+		{proto.StatusIdle, proto.OrcaBotStateIdle},
+		{proto.StatusWorking, proto.OrcaBotStateWorking},
+		{proto.StatusBlocked, proto.OrcaBotStateBlocked},
+		{proto.StatusDone, proto.OrcaBotStateIdle},
+		{proto.StatusOffline, proto.OrcaBotStateIdle},
+		{proto.StatusInterrupted, proto.OrcaBotStateIdle},
+		{proto.StatusUnknown, proto.OrcaBotStateUnknown},
+		{"", proto.OrcaBotStateUnknown},
+		{"future", proto.OrcaBotStateUnknown},
+	} {
+		got := botStateOfStatus(tc.status)
+		if got != tc.want || !got.Valid() {
+			t.Errorf("botStateOfStatus(%q) = %q (valid=%v), want %q", tc.status, got, got.Valid(), tc.want)
+		}
+	}
 }

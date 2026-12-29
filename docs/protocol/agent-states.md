@@ -83,6 +83,26 @@ marks.
   waits for a person. The group's name says why the number leaves it out, so no other state word is added for it. Any
   other mark, such as a muted agent's look, stays as it is elsewhere.
 
+### Bot chats (#42034)
+
+A session row that belongs to an Orca bot carries `bot: {"id", "name", "home"}` (omitted for every non-bot session;
+`docs/integrations/orca.md`, "Bots found on a computer (#16891)"). Because a bot talks continuously on its own schedules,
+monitors, and runs, its chat follows quieter state and reminder rules than an Agent's session:
+
+- **No automatic Unread or `unseen_result`**: `fleetstate.ResultSeen` treats a bot chat's finished turns as seen, so a
+  finished turn settles to `idle` rather than `unread`, and `fleetstate.PendingUnseenResult` stays `false`.
+- **Needs you comes only from cards or `blocked`**: `state` becomes `needs_you` only when pending interactions
+  (item questions, approvals, or prompts) wait on the owner or the host reports `status: "blocked"`.
+- **No `asks` or `awaits_reply`**: bot prose never triggers question extraction or reply reminders — the node suppresses
+  `asks` (`orcahost`, `runtimereg.LastText`, `transcripttail.QuietAsks`), `fleetstate.AwaitsReply` returns `false`,
+  `fleetstate.DecorateAwaits` clears `asks` and `awaits_reply`, and `fleetstate.AwaitingReplyRows` / `MayAsk` exclude
+  bot chats.
+- **Manual unread marks still stand**: an explicit user mark (`runtime_marked_unread`, such as marking unread or setting
+  a reminder in Orca) still makes a non-archived, non-quiet finished bot chat `unread` while leaving `awaits_reply` false.
+- **Owner-prompted finished pushes only**: finished-turn push notifications (`donealert.TurnSeen` and
+  `donealert.BotTurnOwnerPrompted` through `turnread.OwnerPrompted`) fire for a bot chat only when the owner's own
+  message began that turn (failing closed when turn history cannot be read); item/card pushes are unchanged.
+
 ### Awaiting your reply (#5096)
 
 "Seen" only says the user looked; it does not say whether the agent still waits on them. A turn that stops on a question
@@ -285,7 +305,7 @@ Decisions (when herdr says `done` / `idle` / `unknown`; `blocked` and `working` 
    turn is over at once, with or without hooks, and the message's items are marked withdrawn.
 1. The end of the transcript has an end marker written **after** this prompt (`[Request interrupted by user]` or `turn_duration`): ended.
 2. The title has no spinner glyph, the transcript has been quiet for 8 seconds since the prompt or the last write, and the title shows Claude's waiting mark ✳: ended (✳ is Claude's own "waiting for input" mark, strong enough evidence).
-3. Same but the title isn't recognizable (old version, user-changed title): ends only after 90 seconds of quiet (`2 × claudeFresh`), because long tool calls can go a long time without writing the transcript.
+3. Same but the title isn't recognizable (old version, user-changed title): ends only after 90 seconds of quiet (`2 × hooks.ClaudeFresh`), because long tool calls can go a long time without writing the transcript.
 4. The title has a spinner glyph: counts as Working indefinitely, so long silent tool calls aren't misjudged.
 
 A `UserPromptSubmit` without a `Stop` (whether local commands do this hasn't been tested) takes the same path.

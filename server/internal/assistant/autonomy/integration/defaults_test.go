@@ -91,6 +91,23 @@ func TestReworkRoundsDefaultsByTier(t *testing.T) {
 	}
 }
 
+func TestRelayHopOverrideByTier(t *testing.T) {
+	for _, policy := range allPolicies {
+		for _, saved := range []int{-1, 0, 1, 3, 5, 10, 11} {
+			want := saved
+			if saved < 1 || saved > 10 {
+				want = 3
+				if isAutonomous(policy) {
+					want = 5
+				}
+			}
+			if got := autonomy.EffectiveRelayMaxHops(policy, saved); got != want {
+				t.Errorf("policy %q, saved %d: got %d, want %d", policy, saved, got, want)
+			}
+		}
+	}
+}
+
 func TestRelayHopsAndSnapshotBudgetByTier(t *testing.T) {
 	for _, policy := range allPolicies {
 		hops, budget := autonomy.RelayMaxHops(policy, 3), autonomy.SnapshotBudget(policy, 6000)

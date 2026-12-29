@@ -1,9 +1,11 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { CodeInk, CodeRun, chatCodeLanguageLabel, chatCodeRuns } from '../core/ChatCode';
 import { workExcerpt } from '../core/WorkPresentation';
 import { Colors } from '../design/Colors';
 import { IconActions } from '../design/IconActions';
+import { PhoneStyle } from '../design/PhoneStyle';
 import { tr } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
 
@@ -76,11 +78,16 @@ export struct ConversationCode {
       }.width('100%').padding({ left: Tokens.inset, right: Tokens.fine })
       if (this.wrap) { this.body() }
       else {
-        Scroll() { this.body() }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Auto).align(Alignment.TopStart).width('100%')
+        Scroll() { this.body() }
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
+          .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(Tokens.spaceM) })
+          .align(Alignment.TopStart)
+          .width('100%')
       }
       if (this.prefix !== this.code) Button(tr(this.full ? 'ev_less' : 'ev_more'), { buttonStyle: ButtonStyleMode.TEXTUAL })
         .fontSize(Tokens.typeSize('buttonSecondary', nativeEnvironment.isCompactSlab)).minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary')).constraintSize({ minHeight: Tokens.touch }).onClick(() => this.hold(() => { this.full = !this.full; }))
-    }.width('100%').alignItems(HorizontalAlign.Start).backgroundColor(Colors.grouped)
-      .border({ width: this.embedded ? 0 : Tokens.hairline, color: Colors.divider, radius: Tokens.gap }).borderRadius(this.embedded ? 0 : Tokens.gap).clip(true)
+    }.width('100%').alignItems(HorizontalAlign.Start).backgroundColor(Colors.codeCanvas)
+      .border({ width: this.embedded ? 0 : PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(nativeEnvironment.dark), radius: this.embedded ? 0 : Tokens.radiusCard }).borderRadius(this.embedded ? 0 : Tokens.radiusCard).clip(true)
   }
 }

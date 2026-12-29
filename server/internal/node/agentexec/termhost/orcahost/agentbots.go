@@ -239,22 +239,31 @@ func botMessages(rows []orcart.JournalItem, older bool) []agents.Message {
 }
 
 // botWords are who says a message and its words, as blocks every app draws: none for a message of anyone but the owner
-// and the bot.
+// and the bot, nor for a reply that only says there is nothing to say.
 func botWords(body orcart.JournalBody) (role string, blocks []agents.Block) {
-	from, source := rowWriter(body)
-	if body.Kind != journalwire.KindMessage || body.Role != journalwire.RoleUser && body.Role != journalwire.RoleAssistant ||
-		from != "" || source != nil || body.Command != nil && body.Command.Idle {
+	ofBot := body.Role == journalwire.RoleAssistant
+	if body.Kind != journalwire.KindMessage || !ofBot && (body.Role != journalwire.RoleUser || !fromOwner(body)) ||
+		body.Command != nil && body.Command.Idle {
 		return "", nil
 	}
 	for _, b := range body.Blocks {
-		switch {
-		case b.Type == journalwire.BlockText && strings.TrimSpace(b.Text) != "":
-			text := b.Text
-			if body.Role == journalwire.RoleAssistant {
-				text = transcript.OrcaVisualsNamed(text) // the bot's full chat shows the pages
+		switch b.Type {
+		case journalwire.BlockText:
+			var text string
+			if ofBot {
+				words, pages := transcript.OrcaVisuals(b.Text)
+				words, _ = transcript.ReadOrcaReply(words)
+				text = words
+				if len(pages) > 0 {
+					text = strings.TrimSpace(words + "\n\n" + visualNames(pages))
+				}
+			} else {
+				text = rowInput(body, b.Text).Text
 			}
-			blocks = append(blocks, agents.Block{Type: b.Type, Text: text})
-		case b.Type == journalwire.BlockImage:
+			if strings.TrimSpace(text) != "" {
+				blocks = append(blocks, agents.Block{Type: b.Type, Text: text})
+			}
+		case journalwire.BlockImage:
 			blocks = append(blocks, agents.Block{Type: "attachment", Name: path.Base(firstOf(b.Path, b.URL))})
 		}
 	}

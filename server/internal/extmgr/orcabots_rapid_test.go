@@ -36,7 +36,9 @@ func changeOrcaBot(rt *rapid.T, bots []proto.OrcaBot) []proto.OrcaBot {
 	case "name":
 		b.Name = rapid.SampledFrom([]string{"Helper", "Nightly"}).Draw(rt, "name")
 	case "state":
-		b.State = rapid.SampledFrom([]string{"", proto.StatusIdle, proto.StatusWorking, proto.StatusBlocked}).Draw(rt, "state")
+		b.State = rapid.SampledFrom([]proto.OrcaBotState{
+			proto.OrcaBotStateUnknown, proto.OrcaBotStateIdle, proto.OrcaBotStateWorking, proto.OrcaBotStateBlocked,
+		}).Draw(rt, "state")
 	case "paused":
 		b.Paused = !b.Paused
 	case "items":

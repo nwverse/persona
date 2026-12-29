@@ -56,6 +56,7 @@ type app struct {
 	source         kbsrc.Source // tests can inject a source before init; production uses the hub
 	hubAPI         hubapi.Hub   // the hub beyond the knowledge base: the assistant's runtime, the weekly report's notify
 	hubLoc         *time.Location
+	readLoc        atomic.Pointer[time.Location]         // hot override for localDay; collectors keep their startup clock
 	hubCaps        atomic.Pointer[[]string]              // immutable snapshot of hub capabilities reported at initialize
 	wireAuditEpoch atomic.Uint64                         // monotonic epoch bumped on cache invalidation to reject stale in-flight audit writes
 	wireAudit      atomic.Pointer[wireAuditBoard]        // latest snapshot-scoped per-pool wire applicability audits
@@ -68,6 +69,7 @@ type app struct {
 	route          *model.Route     // initial model route (runtime readers use currentRoute())
 	routeRef       *model.RouteRef  // atomic active model route swapped by UpdateConfig without disturbing in-flight calls
 	routeStats     *model.Stats     // shared model-routes.json stats preserved across hot route rebuilds
+	curationLimit  model.Limiter    // pass-scoped curation concurrency; the shared limiter keeps the process RPM
 	recalls        *store.RecallLog // the old enkeep_recall's counts (recall.json, up to 0.2.0-beta.43), with their own lock
 	marksMu        sync.Mutex       // the queued marks' file (marks.go)
 	rerunsMu       sync.Mutex       // the queued reruns' file (rerun_queue.go)
@@ -160,6 +162,9 @@ type app struct {
 	warmRunning            bool                  // singleflight guard for standalone warmMemoryPoolAsync
 	warmWG                 sync.WaitGroup        // tracks standalone warmMemoryPoolAsync worker
 	onPublishRefreshHook   func(st *store.State) // optional test observer invoked inside runPublishWorker
+	onPublishWorkerStart   func()                // optional test hook invoked when runPublishWorker starts
+	onCfgPublishSnap       func()                // optional test observer invoked under pubMu before config refresh reads Live.Snapshot
+	onWarmMemoryPoolDone   func()                // optional test hook invoked when warmMemoryPoolForSnapshot returns
 	idleReclaimMu          sync.Mutex            // protects one-shot idle memguard.Reclaim timer & shutdown flag
 	idleReclaimTimer       *time.Timer           // single-shot timer fired once after idleReclaimDelay of inactivity
 	idleReclaimClosed      bool                  // set by Close() under idleReclaimMu before waiting on idleReclaimWG
@@ -230,9 +235,35 @@ type app struct {
 	wirePlaces wirePlacesState
 	// tensionBrief holds lock-free lazy read-only snapshots and concurrency bounds for memory.tension_brief.
 	tensionBrief tensionBriefState
-	// recallIndex is the bounded value-free hot projection backing memory.recall.
-	// It is rebuilt after Publish and swapped atomically; nil before the first build.
-	recallIndex atomic.Pointer[memsrc.RecallIndex]
+	// exitQuarantine holds a temporary throttled read-only loader for exit-quarantine.json.
+	exitQuarantineMu  sync.Mutex
+	exitQuarantineDir string
+	exitQuarantine    *entry.ExitQuarantineLoader
+	// recallIndex holds the unified immutable snapshot of both the bounded hot
+	// projection (RecallIndex) and the compact live inverted index built together
+	// in the single-flight background worker (never inside recallDerivedFor).
+	// Swapped via a single atomic store; nil before the first build.
+	recallIndex           atomic.Pointer[recallIndexBundle]
+	recallIndexSnapSeq    uint64 // guarded by memCacheMu; monotonic snapshot seq of stored recallIndex
+	recallIndexDeltaGen   uint64 // guarded by memCacheMu; monotonic LiveDelta gen of stored recallIndex
+	recallIndexBuildGen   uint64 // guarded by memCacheMu; monotonic memCache.gen captured before build
+	recallBuildMu         sync.Mutex
+	recallBuildClosed     bool
+	recallBuildRunning    bool
+	recallBuildPending    bool
+	recallBuildHasVer     bool
+	recallBuildSnapSeq    uint64
+	recallBuildDeltaGen   uint64
+	recallBuildMemGen     uint64
+	recallBuildCancel     context.CancelFunc // cancels active background builder on Close
+	recallBuildDone       chan struct{}      // closed when the active background builder exits
+	recallBuildFallback   *store.State       // optional state for publish callers when Live snapshot is absent
+	recallBuildWarmPool   *store.State       // snapshot to warm after recall index/catalog update completes
+	recallBuildReclaimFn  func(phase string) bool
+	recallDerived         atomic.Pointer[recallSnapshotDerived]
+	recallRestoredToolMu  sync.Mutex
+	recallRestoredToolIDs []string // bounded FIFO of recently restored/confirmed entry IDs for tool_error before index rebuild
+	recallRestoredToolSeq uint64   // snapshot seq when recallRestoredToolIDs was last updated
 	// recallSessMu guards recallSess (per-session anti-repeat / tool-error budget).
 	recallSessMu sync.Mutex
 	recallSess   map[string]*recallSessionState
@@ -246,10 +277,14 @@ type app struct {
 	claimsLogMu     sync.Mutex
 	claimsLogHealth claimsLogHealthSnapshot
 	// Optional test hooks (nil in production).
-	statCorrectionLog      func(string) (os.FileInfo, error)
-	onAfterClaimsSnapshot  func()
-	convergeAfterStartupFn func()
-	stateSplitMigrateOpts  func() store.SplitMigrateOptions
+	statCorrectionLog          func(string) (os.FileInfo, error)
+	onAfterClaimsSnapshot      func()
+	onBeforeStoreRecallIndex   func()
+	onBeforeStoreRecallDerived func()
+	onRecallIndexBuildStart    func()
+	onRecallIndexBuildStartCtx func(context.Context)
+	convergeAfterStartupFn     func()
+	stateSplitMigrateOpts      func() store.SplitMigrateOptions
 	// Async first-time split migration lifecycle: decoupled from init() readiness so cold starts never
 	// block on migrating a large single-file state.json, while deferring memguard.ConvergeAfterStartup()
 	// until the migration finishes (success, fallback, or cancellation).
@@ -379,7 +414,7 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	}
 	a.hub = hub
 	a.dataDir = info.DataDir
-	a.hubLoc = loc // the weekly report goes by the hub's own time zone
+	a.hubLoc = time.Local // clearing timezone falls back to the hub, never the old override
 	if hl, err := time.LoadLocation(in.Hub.Timezone); err == nil && in.Hub.Timezone != "" {
 		a.hubLoc = hl
 	}
@@ -391,16 +426,22 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	var collect curate.Collector
 	var src kbsrc.Source = a.source
 	if src == nil {
-		withConversations := convsrc.With(kbsrc.Hub{H: hub, Ext: info.ID}, convsrc.Hub{H: hub}, loc)
+		conversations := convsrc.Hub{H: hub}
+		withConversations := convsrc.With(kbsrc.Hub{H: hub, Ext: info.ID}, conversations, loc)
 		withConversations.Logf = func(f string, args ...any) { log.Printf("enkeep-memory: "+f, args...) }
 		var h hubapi.Hub = hubapi.None{}
 		if hh := hubapi.FromInit(in); hh != nil {
-			hh.Call = hub.Call // assistant.memory is an RPC, not a route
+			hh.Call = hub.Call
+			if a.hubSupportsSessionPlaces() {
+				hh.LookupRoots = conversations.SessionRoots
+			}
+			hh.ItemsBackoff = hubapi.OpenItemsBackoff(dir, withConversations.Logf)
 			h = hh
 		}
 		a.hubAPI = h
 		more := sources.With(withConversations, h, loc)
 		more.Logf = withConversations.Logf
+		more.ProvenanceRules = entry.NewSessionProvenanceRulesLoader(dir, more.Logf)
 		src, collect = more, more
 	}
 	// The model route (docs/model-routes.md): each call names its model and falls back by length; its counts are kept
@@ -414,10 +455,7 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 		SupportsCandidateEffort: model.SupportsCandidateEffort(a.hubCapabilities()),
 		SupportsCacheSystem:     model.SupportsCacheSystem(a.hubCapabilities())}, St: st, Cfg: cfg, Loc: loc,
 		Lang: in.Hub.Locale, Extension: info.ID, Logf: func(f string, args ...any) { log.Printf(f, args...) }, Live: &curate.Live{},
-		Collect: collect, Hub: a.hubAPI, Cards: curate.PeopleCards{},
-		// Four calls at once in the daily pass: what the project's limit allows (model.LimitConcurrent);
-		// every call still waits for a turn of the shared limiter, reruns behind the scheduled passes.
-		Workers: model.LimitConcurrent}
+		Collect: collect, Hub: a.hubAPI, Cards: curate.PeopleCards{}, Workers: cfg.CurationConcurrency}
 	if hub != nil {
 		// The daily pass gives way to the hub's foreground through the typed Hub.HostPressure; a hub without
 		// host.pressure reads as no pressure (fail-open L0).
@@ -472,6 +510,11 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	if !deferSplitMigration {
 		memguard.Reclaim("startup")
 	}
+	// Immediately kick the startup publish worker on the same path as regular
+	// publishes so warmMemoryPoolForSnapshot finishes before the background
+	// recall index build starts. If nothing is pending to publish, startup
+	// directly triggers one recall index build.
+	a.kickStartupPublishWorker()
 	if !a.readOnly {
 		bootCtx, bootCancel := context.WithCancel(ctx)
 		a.bootMu.Lock()
@@ -674,6 +717,16 @@ func (a *app) Close() {
 		a.notifyPubWaitersLocked()
 		a.pubMu.Unlock()
 
+		a.recallBuildMu.Lock()
+		a.recallBuildClosed = true
+		a.recallBuildPending = false
+		cancelRecallBuild := a.recallBuildCancel
+		a.recallBuildCancel = nil
+		a.recallBuildMu.Unlock()
+		if cancelRecallBuild != nil {
+			cancelRecallBuild()
+		}
+
 		a.forgetMu.Lock()
 		if a.forgetTimer != nil {
 			a.forgetTimer.Stop()
@@ -733,6 +786,7 @@ func (a *app) Close() {
 			a.splitMigWG.Wait()
 			a.histWG.Wait()
 			a.pubWG.Wait()
+			a.waitRecallIndexBuild()
 			a.warmWG.Wait()
 			a.fastWG.Wait()
 			a.forgetWG.Wait()
@@ -1208,7 +1262,14 @@ func (a *app) cfg() curate.Config {
 	return a.c.Config()
 }
 
-// UpdateConfig hot-applies runtime scheduling, pause_background and standing_auto_promote configuration updates.
+// withCurationLimit bounds background passes; fast-path contexts do not inherit it.
+func (a *app) withCurationLimit(ctx context.Context) context.Context {
+	a.curationLimit.SetGateConcurrency(a.cfg().CurationConcurrency)
+	return model.WithGate(ctx, &a.curationLimit)
+}
+
+// UpdateConfig publishes a new runtime configuration before invalidating its dependent views.
+// TestUpdateConfigFields classifies all settings, including those kept at their startup values.
 func (a *app) UpdateConfig(raw json.RawMessage) error {
 	if a.c == nil {
 		return nil
@@ -1220,13 +1281,30 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 	var rawFields map[string]json.RawMessage
 	_ = json.Unmarshal(raw, &rawFields)
 	_, hasResidentBytes := rawFields["resident_bytes"]
+	var readLoc *time.Location
+	if cfg.Timezone != "" {
+		readLoc, err = time.LoadLocation(cfg.Timezone)
+		if err != nil {
+			readLoc = time.Local // same fallback as init
+		}
+	} else {
+		readLoc = a.hubLoc
+	}
 	wasPaused := a.c.BackgroundPaused()
 	a.c.SetPauseBackground(cfg.PauseBackground)
 	a.mu.Lock()
 	old := a.cfg()
 	dailyAtChanged := old.DailyAt != cfg.DailyAt
+	curationConcurrencyChanged := old.CurationConcurrency != cfg.CurationConcurrency
 	languageChanged := old.Language != cfg.Language
-	promoteChanged := old.StandingAutoPromote != cfg.StandingAutoPromote
+	timezoneChanged := old.Timezone != cfg.Timezone
+	// Compare the resolved policy, including the default-true S6 switch, by value.
+	oldPolicy, newPolicy := old.LedgerPolicy(), cfg.LedgerPolicy()
+	promoteChanged := oldPolicy.StandingAutoPromoteMode != newPolicy.StandingAutoPromoteMode
+	peopleChanged := old.FocusLimit() != cfg.FocusLimit() ||
+		old.PeoplePortraitDualChannel != cfg.PeoplePortraitDualChannel
+	overviewStatusChanged := slices.Contains(old.AutoApplyKinds, "person_card") != slices.Contains(cfg.AutoApplyKinds, "person_card")
+	privacyChanged := !slices.Equal(old.PrivateKeywords, cfg.PrivateKeywords)
 	ovStandingChanged := old.OverviewStanding != cfg.OverviewStanding
 	standingProfileChanged := old.StandingProfile != cfg.StandingProfile
 	residentBytesChanged := hasResidentBytes && old.ResidentBytes != cfg.ResidentBytes
@@ -1249,6 +1327,18 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		old.ModelLongAbove != cfg.ModelLongAbove ||
 		old.ModelTimeout != cfg.ModelTimeout ||
 		old.ModelEffort != cfg.ModelEffort
+	nextKeywords := slices.Clone(cfg.PrivateKeywords)
+	nextKinds := slices.Clone(cfg.AutoApplyKinds)
+	nextS6 := cfg.AllowS6CorroboratedFourFacets
+	if nextS6 != nil {
+		v := *nextS6
+		nextS6 = &v
+	}
+	nextHistory := cfg.HistoryLane
+	nextHistory.Sources = slices.Clone(nextHistory.Sources)
+	nextHistory.Windows = slices.Clone(nextHistory.Windows)
+	nextHistory.PilotMonths = slices.Clone(nextHistory.PilotMonths)
+	nextHistory.PilotChats = slices.Clone(nextHistory.PilotChats)
 	nextPrimary := slices.Clone(cfg.ModelPrimary)
 	nextFallback := slices.Clone(cfg.ModelFallback)
 	nextResidentBytes := old.ResidentBytes
@@ -1258,9 +1348,20 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 	// Update all hot-reloaded fields under Curator.cfgMu with pure field assignments only;
 	// slice fields are replaced wholesale (never mutated in place).
 	a.c.UpdateConfig(func(cf *curate.Config) {
+		cf.Timezone = cfg.Timezone
+		cf.Language = cfg.Language
+		cf.PrivateKeywords = nextKeywords
+		cf.AutoApplyKinds = nextKinds
+		cf.FocusPeopleLimit = cfg.FocusPeopleLimit
+		cf.PeoplePortraitDualChannel = cfg.PeoplePortraitDualChannel
+		cf.AllowS6CorroboratedFourFacets = nextS6
+		cf.PauseBackground = cfg.PauseBackground
+		cf.ReviewArchiveDays = cfg.ReviewArchiveDays
+		cf.ReviewArchiveThrough = cfg.ReviewArchiveThrough
 		cf.DailyAt = cfg.DailyAt
 		cf.WeeklyAt = cfg.WeeklyAt
-		cf.HistoryLane = cfg.HistoryLane
+		cf.CurationConcurrency = cfg.CurationConcurrency
+		cf.HistoryLane = nextHistory
 		cf.StandingAutoPromote = cfg.StandingAutoPromote
 		cf.OverviewStanding = cfg.OverviewStanding
 		cf.StandingProfile = cfg.StandingProfile
@@ -1284,7 +1385,17 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		cf.ModelLongAbove = cfg.ModelLongAbove
 		cf.ModelTimeout = cfg.ModelTimeout
 		cf.ModelEffort = cfg.ModelEffort
+		cf.Sources = cfg.Sources
+		cf.FastIncludeAgents = cfg.FastIncludeAgents
+		cf.IncludeMachines = cfg.IncludeMachines
+		cf.ExcludeMachines = cfg.ExcludeMachines
 	})
+	if curationConcurrencyChanged {
+		a.c.SetWorkers(cfg.CurationConcurrency)
+	}
+	if timezoneChanged {
+		a.readLoc.Store(readLoc)
+	}
 	if dailyAtChanged || (wasPaused && !cfg.PauseBackground) {
 		clear(a.dailyBackoff)
 		// A manual pause can stop an older unfinished day after midnight. Its
@@ -1323,14 +1434,21 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 	if applicabilityMergeChanged {
 		overview.SetExitApplicabilityMerge(a.applicabilityMergeMode())
 	}
-	refreshCfgChanged := promoteChanged || ovStandingChanged || applicabilityMergeChanged ||
-		claimsReadChanged || overviewPrincipleV2Changed || languageChanged
+	// The saved portrait consumes ledger items as of the local cutoff. People
+	// exports have a separate cache, cleared by invalidateMemoryCaches.
+	portraitChanged := languageChanged || timezoneChanged || oldPolicy != newPolicy ||
+		applicabilityMergeChanged || claimsReadChanged
+	refreshCfgChanged := portraitChanged || ovStandingChanged || overviewPrincipleV2Changed
+	readChanged := refreshCfgChanged || peopleChanged || overviewStatusChanged || privacyChanged ||
+		standingProfileChanged || residentBytesChanged || selfcardAtlasChanged || wireApplicabilityChanged || stanceLayerChanged
 	if refreshCfgChanged {
 		a.clearStartupPublishState()
 		a.portraitMu.Lock()
 		a.portraitRefOK = false
-		if applicabilityMergeChanged || claimsReadChanged {
-			a.portraitSnap = nil
+		if portraitChanged {
+			// Keep serving the previous portrait until the publish refresh rebuilds it.
+			// Dropping the pointer here leaves memory.entries without a portrait carrier
+			// whenever no later state publish occurs, including read-only instances.
 			a.portraitHasFP = false
 			a.portraitSeq++
 		}
@@ -1351,8 +1469,12 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		// primary state or memory.entries caches.
 		log.Printf("enkeep-memory: stance_v2_mode is now %s", newStanceV2Mode)
 	}
-	if promoteChanged || ovStandingChanged || standingProfileChanged || residentBytesChanged || selfcardAtlasChanged || wireApplicabilityChanged || stanceLayerChanged {
+	if readChanged {
 		a.invalidateMemoryCaches("config")
+	}
+	publishRefresh := false
+	if refreshCfgChanged {
+		publishRefresh = a.scheduleConfigPublishRefresh()
 	}
 	if modelRouteChanged {
 		log.Printf("enkeep-memory: model route updated (mode=%s, primary=%d, fallback=%d)",
@@ -1374,15 +1496,10 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		log.Printf("enkeep-memory: settle_v2 is now %s", cfg.SettleV2Mode())
 	}
 	if applicabilityMergeChanged {
-		// The cached portrait was built under the previous mode (guardrail source
-		// spaces differ between off and on), so it was dropped above along with
-		// the memory caches; the next read rebuilds under the new mode.
-		a.invalidateMemoryCaches("config")
 		log.Printf("enkeep-memory: applicability_merge is now %s", a.applicabilityMergeMode())
 	}
 	if claimsReadChanged {
 		mode := cfg.ClaimsReadMode()
-		a.invalidateMemoryCaches("config")
 		log.Printf("enkeep-memory: claims_read is now %s", mode)
 	}
 	if overviewPrincipleV2Changed {
@@ -1415,7 +1532,7 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		log.Printf("enkeep-memory: wire_applicability is now %t (active=%t, reincluded=%t)",
 			enabled, active, reincluded)
 	}
-	if (claimsReadChanged || standingProfileChanged || wireApplicabilityChanged) && a.c != nil && a.c.OnPublish != nil {
+	if !publishRefresh && (claimsReadChanged || standingProfileChanged || wireApplicabilityChanged) && a.c != nil && a.c.OnPublish != nil {
 		a.warmMemoryPoolAsync()
 	}
 	if cfg.PauseBackground {
@@ -2103,7 +2220,7 @@ func (a *app) dailyBackoffStatus(now time.Time) string {
 	}
 	var days []string
 	for d, st := range a.dailyBackoff {
-		if now.Before(st.nextTry) {
+		if now.Before(st.nextTry) || st.failures > 0 {
 			days = append(days, d)
 		}
 	}
@@ -2114,7 +2231,11 @@ func (a *app) dailyBackoffStatus(now time.Time) string {
 	parts := make([]string, 0, len(days))
 	for _, d := range days {
 		st := a.dailyBackoff[d]
-		parts = append(parts, fmt.Sprintf("%s (failures=%d, next_try=%s)", d, st.failures, st.nextTry.UTC().Format(time.RFC3339)))
+		if now.Before(st.nextTry) {
+			parts = append(parts, fmt.Sprintf("%s (failures=%d, next_try=%s)", d, st.failures, st.nextTry.UTC().Format(time.RFC3339)))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s (failures=%d, retry_due)", d, st.failures))
+		}
 	}
 	return "Daily failure backoff: " + strings.Join(parts, "; ") + "."
 }
@@ -2279,6 +2400,7 @@ func (a *app) start(ctx context.Context, kind, period string) bool {
 	if rerun {
 		runCtx = model.WithPriority(model.WithClass(runCtx, model.ClassRerun), model.PriorityLow)
 	}
+	runCtx = a.withCurationLimit(runCtx)
 	prompt := map[string]string{"daily": schema.DailyPrompt, "backfill": schema.DailyPrompt, "weekly": schema.WeeklyPrompt, "synth": schema.SynthPrompt,
 		kindOverview: overview.Prompt, kindOverviewMonth: overview.Prompt, kindBacktest: overview.Prompt, kindAudit: overview.Prompt}[kind]
 	log.Printf("enkeep-memory: %s %s starts (prompt=%s ruleset=%s)", kind, period, prompt, schema.Ruleset)
@@ -2889,6 +3011,7 @@ func (a *app) event(ctx context.Context, method string, params json.RawMessage) 
 		}
 		if len(params) > 0 && json.Unmarshal(params, &ev) == nil {
 			rb := strings.TrimSpace(ev.Rulebook)
+			a.logLedgerChangedEvent(ledgerStatusClass(ev.Status), rb == "")
 			if rb != "" {
 				a.invalidateRulebookCache(rb)
 			} else {
@@ -2900,6 +3023,11 @@ func (a *app) event(ctx context.Context, method string, params json.RawMessage) 
 				a.handleHubMarkWrong(ctx, ev.ID, ev.RecordID, ev.Text, ev.Reason)
 			}
 		} else {
+			statusClass := "malformed"
+			if len(params) == 0 {
+				statusClass = "empty"
+			}
+			a.logLedgerChangedEvent(statusClass, true)
 			a.invalidateRulebookCache("")
 		}
 	}
@@ -3996,8 +4124,9 @@ type tombstoneHealthSummary struct {
 
 func stripMemoryIDPrefix(id string) string {
 	id = strings.TrimSpace(id)
-	id = strings.TrimPrefix(id, "memory-extension:")
-	id = strings.TrimPrefix(id, "id:")
+	for _, pre := range []string{"memory-extension:", "id:", "pt:", "led:", "st:", "ov:", "graph:", "ledger:", "portrait:"} {
+		id = strings.TrimPrefix(id, pre)
+	}
 	return strings.TrimSpace(id)
 }
 
@@ -4205,6 +4334,9 @@ func (a *app) markWrongAndSyncLineageLocked(ids []string, markedBy, reason strin
 						ref = strings.TrimSpace(e.LedgerRef)
 					}
 				}
+				if !slices.Contains(evIDs, cl.ID) {
+					evIDs = append(evIDs, cl.ID)
+				}
 				specs = append(specs, lineageSpec{
 					LedgerRef:   ref,
 					EvidenceIDs: evIDs,
@@ -4212,6 +4344,60 @@ func (a *app) markWrongAndSyncLineageLocked(ids []string, markedBy, reason strin
 					OriginID:    cl.ID,
 				})
 				markedLabels = append(markedLabels, fmt.Sprintf("%s (%s)", cl.ID, cut(cl.Shown(), 60)))
+				continue
+			}
+		}
+		if a.ov != nil {
+			if ovSnap := a.ov.Snapshot(); ovSnap != nil {
+				if p := ovSnap.Patterns[id]; p != nil && p.Used() && p.Withdrawn == "" {
+					evIDs := slices.Clone(p.EvidenceIDs)
+					if !slices.Contains(evIDs, p.ID) {
+						evIDs = append(evIDs, p.ID)
+					}
+					txt := overviewPatternText(p)
+					specs = append(specs, lineageSpec{
+						LedgerRef:   p.ID,
+						EvidenceIDs: evIDs,
+						Text:        txt,
+						OriginID:    p.ID,
+					})
+					markedLabels = append(markedLabels, fmt.Sprintf("%s (%s)", p.ID, cut(txt, 60)))
+					continue
+				}
+			}
+		}
+		if a.c != nil {
+			if views, _ := a.c.StancesSnapshot(); len(views) > 0 {
+				var matchedStance *entry.StanceExportView
+				for i := range views {
+					if views[i].ID == id {
+						matchedStance = &views[i]
+						break
+					}
+				}
+				if matchedStance != nil {
+					txt := strings.TrimSpace(matchedStance.Text)
+					specs = append(specs, lineageSpec{
+						LedgerRef:   matchedStance.ID,
+						EvidenceIDs: []string{matchedStance.ID},
+						Text:        txt,
+						OriginID:    matchedStance.ID,
+					})
+					markedLabels = append(markedLabels, fmt.Sprintf("%s (%s)", matchedStance.ID, cut(txt, 60)))
+					continue
+				}
+			}
+		}
+		if a.c.St.S.Graph != nil {
+			if ga := a.c.St.S.Graph.Assertions[id]; ga != nil && ga.Status == "active" && strings.TrimSpace(ga.ValidTo) == "" {
+				txt := strings.TrimSpace(ga.P)
+				specs = append(specs, lineageSpec{
+					LedgerRef:   ga.ID,
+					EvidenceIDs: []string{ga.ID},
+					Text:        txt,
+					OriginID:    ga.ID,
+				})
+				markedLabels = append(markedLabels, fmt.Sprintf("%s (%s)", ga.ID, cut(txt, 60)))
 				continue
 			}
 		}

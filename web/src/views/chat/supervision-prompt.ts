@@ -30,8 +30,8 @@ export interface SupervisionPrompt {
 
 // Wire literals from server/internal/prompts/assistant/supervise.md. The frame is shared across
 // languages. Individual fields such as the estimate can come from localized templates.
-const HEADER = /^📋 督办：你派出去的任务有 (\d+) 个要你处理$/u; // i18n-ignore
-const INTRO = "（这是 Persona 的督办消息，不是用户发的。"; // i18n-ignore
+export const HEADER = /^📋 督办：你派出去的任务有 (\d+) 个要你处理$/u; // i18n-ignore
+export const INTRO = "（这是 Persona 的督办消息，不是用户发的。"; // i18n-ignore
 const MARKER = /^<persona-supervision level="(?:info|triage|user)"\s*\/>$/;
 // A task with several signals in one digest (prompt_context_dedup, #24136) has no signal in its line: each comes on a
 // "   - signal=…：" line under it, with that signal's reason.
@@ -163,21 +163,4 @@ export function readSupervisionPrompt(raw: string): SupervisionPrompt | undefine
 /** The tasks of a supervision digest (a stored one's may be only its first), or undefined when it is not one. */
 export function parseSupervisionPrompt(raw: string): SupervisionTask[] | undefined {
   return readSupervisionPrompt(raw)?.tasks;
-}
-
-const MARKUP_LINE = /^<persona-supervision(?:-round)?(?:\s[^>\n]*)?\s*\/>$/u;
-
-/** A digest no reader understands, as words for a person: its title and what follows the envelope written for the
- *  model, without context blocks or markers. Any other text loses only those. */
-export function supervisionFallbackText(raw: string): { title?: string; body: string } {
-  const lines = replaceContextBlocks(raw, () => "").trim().split(/\r?\n/u);
-  let title: string | undefined;
-  let body = lines;
-  if (HEADER.test(lines[0] ?? "")) {
-    title = lines[0];
-    const marker = lines.findLastIndex((line, i) => i >= 1 && i <= 6 && MARKUP_LINE.test(line.trim()));
-    body = lines.slice(marker >= 0 ? marker + 1 : lines[1]?.startsWith(INTRO) ? 2 : 1);
-  }
-  const text = body.filter((line) => !MARKUP_LINE.test(line.trim())).join("\n").replace(/\n{3,}/gu, "\n\n").trim();
-  return { title, body: text };
 }

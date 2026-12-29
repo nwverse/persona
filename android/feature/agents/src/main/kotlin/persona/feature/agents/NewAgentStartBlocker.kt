@@ -12,6 +12,7 @@ internal enum class NewAgentStartBlockerCode {
     Initializing,
     LoadingOptions,
     LoadingHostLaunchers,
+    HostLaunchersUnavailable,
     PresetNeedsModels,
     NoOnlineMachine,
     MachineMissing,
@@ -111,6 +112,15 @@ internal fun firstStartBlocker(state: NewAgentState, machines: List<Machine>): N
             legacyTag = "newAgent.presetLoading",
         )
     }
+    if (state.choiceNeedsModels) {
+        return NewAgentStartBlocker(
+            code = NewAgentStartBlockerCode.LoadingOptions,
+            message = AgentText(R.string.agents_model_loading),
+            tone = NewAgentStartBlockerTone.Busy,
+            target = NewAgentBlockerTarget.Model,
+            transient = true,
+        )
+    }
     val space = state.space
     if (space != null) {
         if (space.machineId != state.machineId || machines.none { it.id == space.machineId && it.online }) {
@@ -138,6 +148,13 @@ internal fun firstStartBlocker(state: NewAgentState, machines: List<Machine>): N
             tone = NewAgentStartBlockerTone.Info,
             target = NewAgentBlockerTarget.Machine,
             autoLocate = true,
+        )
+    }
+    if (!state.hostReady) {
+        return NewAgentStartBlocker(
+            code = NewAgentStartBlockerCode.HostLaunchersUnavailable,
+            message = state.hostReadError,
+            tone = NewAgentStartBlockerTone.Error,
         )
     }
     if (state.selection.cwd.isBlank()) {

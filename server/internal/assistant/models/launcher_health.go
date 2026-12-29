@@ -176,8 +176,8 @@ type LauncherHealth struct {
 	// Unanswered recovery probes spend a retry without changing the launcher's health evidence.
 	TransientMisses map[string]transientHealthMiss `json:"-"` // by launcher, including individual channel endpoints
 	// SignedOutAt: State is not_logged_in and this is when an explicit sign-in check last found the channel signed out:
-	// the node's zero-model sign-in pre-check (a check's not_logged_in flag) or a start the node refused for it
-	// (claude_not_logged_in, codex_not_logged_in). Zero: the state rests on an error's words only (a turn's or a start's
+	// the node's zero-model sign-in pre-check (a check's not_logged_in flag) or a coded start or model.run refusal
+	// (e.g. codex_not_logged_in, model_run_logged_out). Zero: only error text (a turn's or a start's
 	// "Not logged in", an older node's check), which hides nothing until a sign-in check confirms it. Kept with the
 	// records (HealthStore.SignedOut), never on the wire: the pickers and dispatch read it through SignedOut.
 	SignedOutAt time.Time `json:"-"`
@@ -1063,7 +1063,7 @@ func nativeChannelUnexposedOnOnlineMachine(rec LauncherHealth, dev assistantwire
 	if rec.ChannelKind != proto.ChannelNative || (!dev.Online && !dev.Reachable) {
 		return false
 	}
-	if !hasZ || (len(z.Launchers) == 0 && z.Sync.SyncedAt == nil) {
+	if !hasZ || z.Partial || (len(z.Launchers) == 0 && z.Sync.SyncedAt == nil) {
 		return false
 	}
 	rt, ok := proto.NativeChannelRuntime(rec.Channel)
@@ -1227,7 +1227,10 @@ func (c *Component) HealthLoaded() bool {
 }
 
 func (c *Component) LauncherHealth(ctx context.Context, machine, launcher string) (LauncherHealth, bool) {
-	target := c.ResolveHealthTarget(ctx, machine, launcher)
+	return c.launcherHealthFor(ctx, machine, launcher, c.ResolveHealthTarget(ctx, machine, launcher))
+}
+
+func (c *Component) launcherHealthFor(ctx context.Context, machine, launcher string, target healthTarget) (LauncherHealth, bool) {
 	b := &c.health
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
@@ -1591,6 +1594,7 @@ func (c *Component) LauncherHealthRoutes() {
 }
 
 func (c *Component) HealthyLauncherAlternatives(ctx context.Context, machine, exclude string) []string {
+	hidden := c.HiddenLaunchers(ctx)
 	b := &c.health
 	b.Mu.Lock()
 	c.HealthLoadLocked(ctx)
@@ -1600,7 +1604,7 @@ func (c *Component) HealthyLauncherAlternatives(ctx context.Context, machine, ex
 		if r == nil || r.Machine != machine || r.Launcher == "" || seen[r.Launcher] {
 			continue
 		}
-		if r.State == HealthOK && !r.Unusable() {
+		if r.State == HealthOK && !r.Unusable() && !slices.Contains(hidden, r.Launcher) {
 			seen[r.Launcher] = true
 			names = append(names, r.Launcher)
 		}

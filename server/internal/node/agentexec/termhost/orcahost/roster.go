@@ -252,16 +252,36 @@ func (chats botChats) describe(b *proto.OrcaBot, space string, sessions map[stri
 	b.AgentLabel = agentLabel(b.Agent)
 	for _, c := range chats.bySpace[space] {
 		changed = max(changed, c.rev)
-		switch status := orcaChatStatus(*c.row); {
-		case status == proto.StatusBlocked:
-			b.State = status
-		case status == proto.StatusWorking && b.State != proto.StatusBlocked:
-			b.State = status
-		case b.State == "":
-			b.State = proto.StatusIdle
+		switch state := botStateOfStatus(orcaChatStatus(*c.row)); state {
+		case proto.OrcaBotStateBlocked:
+			b.State = proto.OrcaBotStateBlocked
+		case proto.OrcaBotStateWorking:
+			if b.State != proto.OrcaBotStateBlocked {
+				b.State = proto.OrcaBotStateWorking
+			}
+		case proto.OrcaBotStateIdle:
+			if b.State == proto.OrcaBotStateUnknown {
+				b.State = proto.OrcaBotStateIdle
+			}
 		}
 	}
 	return changed
+}
+
+// botStateOfStatus converts a chat's session status (proto.Status*) to what OrcaBot.State carries for that chat:
+// blocked and working carry over; idle, done, offline and interrupted mean the chat is at rest; unknown, empty or
+// unrecognized statuses read as nothing known.
+func botStateOfStatus(status string) proto.OrcaBotState {
+	switch status {
+	case proto.StatusBlocked:
+		return proto.OrcaBotStateBlocked
+	case proto.StatusWorking:
+		return proto.OrcaBotStateWorking
+	case proto.StatusIdle, proto.StatusDone, proto.StatusOffline, proto.StatusInterrupted:
+		return proto.OrcaBotStateIdle
+	default:
+		return proto.OrcaBotStateUnknown
+	}
 }
 
 // botsTold is what the bots looked like when the manager was last told to read them: what their chats said, by Home Chat
@@ -292,7 +312,7 @@ func (b *Bridge) tellBots(chats []orcaChat, orcaOf map[string]string) {
 	for home := range meta.homes {
 		bot := proto.OrcaBot{HomeSessionID: proto.OrcaRef(home)}
 		all.describe(&bot, "", sessions)
-		if bot.State == proto.StatusWorking {
+		if bot.State == proto.OrcaBotStateWorking {
 			bot.LastSaid = ""
 		}
 		now[home] = bot
@@ -302,7 +322,7 @@ func (b *Bridge) tellBots(chats []orcaChat, orcaOf map[string]string) {
 	b.told.chats = now
 	b.told.mu.Unlock()
 	for home, bot := range now {
-		if before[home].State == proto.StatusWorking && bot.State != proto.StatusWorking {
+		if before[home].State == proto.OrcaBotStateWorking && bot.State != proto.OrcaBotStateWorking {
 			b.bots.mu.Lock()
 			b.bots.at = time.Time{}
 			b.bots.mu.Unlock()

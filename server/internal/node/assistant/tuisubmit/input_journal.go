@@ -38,6 +38,7 @@ type tuiPendingInput struct {
 	Token     string          `json:"token"`
 	Line      json.RawMessage `json:"line,omitempty"`
 	Sent      time.Time       `json:"sent"`
+	HubAt     time.Time       `json:"hub_input_at,omitzero"`
 	Path      string          `json:"path,omitempty"`
 	Offset    int64           `json:"offset,omitempty"`
 	Anchor    [32]byte        `json:"anchor"`
@@ -178,11 +179,31 @@ func (j *InputJournal) save(inputs []tuiPendingInput) error {
 }
 
 func (j *InputJournal) stopped(in tuiPendingInput) bool {
-	at, err := readInputMark(j.path + ".stop")
-	if err != nil {
-		return !errors.Is(err, os.ErrNotExist)
+	return inputStopped(j.path, in)
+}
+
+func inputStopped(path string, in tuiPendingInput) bool {
+	at, err := readInputMark(path + ".stop")
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return true
 	}
-	return !in.Sent.After(at)
+	if !in.HubAt.IsZero() {
+		mark, readErr := readHubStop(path)
+		if readErr != nil {
+			return true
+		}
+		// A later local-only Stop adds a cutoff. It cannot revoke a hub Stop.
+		// The paired local time itself is only for messages without hub time.
+		if !mark.Hub.IsZero() {
+			if !in.HubAt.After(mark.Hub) {
+				return true
+			}
+			if err != nil || !at.After(mark.Local) {
+				return false
+			}
+		}
+	}
+	return err == nil && !in.Sent.After(at)
 }
 
 // stage takes the replay budget durably before the first keystroke. If the
@@ -194,6 +215,13 @@ func (j *InputJournal) stage(in tuiPendingInput, path string, pane InputPane) (b
 	next := append([]tuiPendingInput(nil), j.inputs...)
 	i := slices.IndexFunc(next, func(prior tuiPendingInput) bool { return prior.ID == in.ID })
 	stopped := j.stopped(in)
+	if i >= 0 && in.olderThan(next[i]) || in.behindAccepted(j.path) {
+		in.releaseAccepted(j.path)
+		if stopped {
+			return false, ErrInputStopped
+		}
+		return false, nil
+	}
 	fresh := i < 0 || j.sentAgain(next[i], in)
 	switch {
 	case fresh && in.Retried:
@@ -214,7 +242,7 @@ func (j *InputJournal) stage(in tuiPendingInput, path string, pane InputPane) (b
 		// The same message again. It goes in only when its earlier copy was
 		// given up on without being typed.
 		if prior := next[i]; !stopped && (prior.Status != tuiInputUnconfirmed || !prior.Waiting) {
-			_ = os.Remove(acceptedFile(j.path, in.ID))
+			in.releaseAccepted(j.path)
 			return false, nil
 		}
 	}
@@ -242,7 +270,7 @@ func (j *InputJournal) stage(in tuiPendingInput, path string, pane InputPane) (b
 	if err := j.save(next); err != nil {
 		return false, err
 	}
-	_ = os.Remove(acceptedFile(j.path, in.ID))
+	in.releaseAccepted(j.path)
 	if stopped {
 		return false, ErrInputStopped
 	}
@@ -307,12 +335,12 @@ func (j *InputJournal) recover(ctx context.Context, gone func(InputPane) bool) (
 		in.Line = nil
 		next[i], changed = in, true
 	}
-	var moved []string
+	var moved []tuiPendingInput
 	for _, in := range j.accepted() {
 		i := slices.IndexFunc(next, func(prior tuiPendingInput) bool { return prior.ID == in.ID })
 		switch {
 		case i >= 0 && !j.sentAgain(next[i], in):
-			moved = append(moved, in.ID)
+			moved = append(moved, in)
 			continue
 		case j.stopped(in):
 			in.Status = tuiInputCancelled
@@ -322,7 +350,7 @@ func (j *InputJournal) recover(ctx context.Context, gone func(InputPane) bool) (
 			retry = append(retry, in)
 			continue
 		}
-		in.Line, changed, moved = nil, true, append(moved, in.ID)
+		in.Line, changed, moved = nil, true, append(moved, in)
 		if i >= 0 {
 			next[i] = in.after(next[i])
 		} else {
@@ -336,8 +364,8 @@ func (j *InputJournal) recover(ctx context.Context, gone func(InputPane) bool) (
 			return nil, nil, err
 		}
 	}
-	for _, id := range moved {
-		_ = os.Remove(acceptedFile(j.path, id))
+	for _, in := range moved {
+		in.releaseAccepted(j.path)
 	}
 	return retry, unreportedInputs(j.path, kept), nil
 }
@@ -345,7 +373,7 @@ func (j *InputJournal) recover(ctx context.Context, gone func(InputPane) bool) (
 // sentAgain says in is a new send of the settled prior under the same delivery ID, not a copy of it. After a
 // cancellation only one that comes once the hub has the cancellation counts.
 func (j *InputJournal) sentAgain(prior, in tuiPendingInput) bool {
-	return prior.Token != in.Token && (prior.Status == tuiInputUnconfirmed ||
+	return prior.Token != in.Token && !in.olderThan(prior) && (prior.Status == tuiInputUnconfirmed ||
 		prior.Status == tuiInputCancelled && reportedInputs(j.path)(prior))
 }
 

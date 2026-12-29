@@ -134,4 +134,19 @@ describe("the row of a bot's chat that is brought into view (#41197)", () => {
     show({ active: chat });
     expect(at()).toBe(AT_OWN);
   });
+
+  it("falls back to the bot's row when Locate switches the same request id to its bot key (#41581)", () => {
+    show({ active: "s:studio/other" });
+    show({ active: chat });
+    // Scroll away first so the bot row (at 40) is above the viewport.
+    host.querySelector("[data-list]")!.scrollTop = 600;
+    // Locate starts on the chat's own key, then switches to botRowKey(chat) with the same request id.
+    show({ active: chat, locate: { id: 7, key: chat } as SidebarLocateRequest });
+    show({ active: chat, locate: { id: 7, key: botRowKey(chat) } as SidebarLocateRequest });
+    expect(at()).toBeLessThan(AT_OWN);
+    expect(tops.bot - at()).toBeGreaterThanOrEqual(0);
+    expect(tops.bot - at() + 32).toBeLessThanOrEqual(300);
+    show({ active: chat });
+    expect(at()).toBeLessThan(AT_OWN);
+  });
 });

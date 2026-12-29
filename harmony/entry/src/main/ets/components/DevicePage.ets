@@ -12,6 +12,7 @@ import { tr } from '../design/Strings';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { clipboardOfferWatcher, NativeClipboardOfferWatcher } from '../platform/NativeClipboardOffer';
 import { PostPairingNetworkSheet } from './PostPairingNetworkSheet';
+import { HealthKitSyncCard } from './health/HealthKitSyncCard';
 import { Symbols } from '../design/Symbols';
 import { Haptics } from '../platform/Haptics';
 
@@ -189,6 +190,11 @@ export struct DevicePage {
         ForEach(this.device.permissionRows(), (row: DevicePermissionRow) => {
           this.accessRow(row)
         }, (row: DevicePermissionRow) => row.id)
+        if (!this.model.demo && this.model.profile.id !== 'demo') {
+          ListItem() {
+            HealthKitSyncCard({ model: this.model, embedded: true })
+          }.width('100%')
+        }
         ListItem() {
           Row({ space: Tokens.gap }) {
             Column({ space: 2 }) {

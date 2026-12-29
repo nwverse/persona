@@ -38,7 +38,6 @@ type request struct {
 
 	seen           schemaViews
 	compactSurface bool // shape of the last tools/list reply sent to this caller
-	promoted       []string
 }
 
 type response struct {
@@ -151,10 +150,7 @@ func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) err
 		call := &inflightCall{cancel: cancel}
 		mu.Lock()
 		req.seen = seen
-		req.compactSurface = advertised.SOTA != nil
-		if len(advertised.Promoted) > 0 {
-			req.promoted = directory.advertisedPromotions(advertised)
-		}
+		req.compactSurface = advertised.compactSurface()
 		inflight[key] = append(inflight[key], call)
 		mu.Unlock()
 		wg.Add(1)
@@ -170,8 +166,6 @@ func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) err
 			rctx = context.WithValue(rctx, toolsListedKey{}, func(snapshot toolSnapshot) {
 				listed = &snapshot
 			})
-			var promotion *sotaPromotion
-			rctx = context.WithValue(rctx, sotaPromotionKey{}, func(staged sotaPromotion) { promotion = &staged })
 			staged := schemaViews{}
 			rctx = context.WithValue(rctx, stagedSchemasKey{}, staged)
 			res, rerr := handle(rctx, version, req)
@@ -208,10 +202,6 @@ func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) err
 				return ok
 			}
 			switch {
-			case promotion != nil:
-				if directory.finishPromotion(*promotion, reply) {
-					updateTools()
-				}
 			case listed != nil:
 				latest := directory.current()
 				listed = &latest
@@ -452,7 +442,7 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 			"protocolVersion": p.ProtocolVersion,
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": true}},
 			"serverInfo":      map[string]any{"name": "persona", "version": version},
-			"instructions":    instructions,
+			"instructions":    sotaState(ctx).openingInstructions(instructions),
 		}, nil
 	case "ping":
 		return map[string]any{}, nil
@@ -466,6 +456,7 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 		if flag, ok := ctx.Value(opIDDedupKey{}).(*atomic.Bool); ok && flag != nil {
 			flag.Store(snapshot.OpIDDedup)
 		}
+		snapshot = offerOpeningList(ctx, snapshot)
 		sayListed()
 		if listed, ok := ctx.Value(toolsListedKey{}).(func(toolSnapshot)); ok {
 			listed(snapshot)
@@ -507,7 +498,7 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 			if route.rpcErr != nil {
 				return nil, route.rpcErr
 			}
-			if route.answer != nil || route.deferredAnswer {
+			if route.answer != nil {
 				return route.answer, nil
 			}
 			// Validated persona_tool_call / persona_call dispatch: unpack to the original tool name and continue
@@ -522,8 +513,6 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 			if result := searchWorkTools(ctx, p.Arguments); result != nil {
 				return result, nil
 			}
-		} else if slices.Contains(req.promoted, p.Name) {
-			via = assistantwire.MCPCallViaDiscovered
 		}
 		if compactSurface {
 			if err := toolfold.ValidateCompactCall(p.Name, p.Arguments); err != nil {
@@ -556,9 +545,12 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 			}
 			return toolResult(proto.TextResult(callFailure(ctx, err), true)), nil
 		}
+		if state := sotaState(ctx); state != nil && res.IsError && state.current().gone(p.Name) {
+			res.Content = append(res.Content, proto.Content{Type: "text", Text: prompts.MCPToolGone(p.Name)})
+		}
 		appendFoldParams(&res, p.Name, p.Arguments, foldSchema)
 		appendCurrentSchema(ctx, p.Name, &res)
-		guardToolResult(p.Name, &res)
+		guardToolResult(p.Name, &res, p.Arguments)
 		return toolResult(res), nil
 	}
 	return nil, &rpcError{Code: -32601, Message: "method not found: " + req.Method}
@@ -923,10 +915,10 @@ func describeDiscoveryError(err error) error {
 }
 
 func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSnapshot, err error) {
-	space := previous.Space
+	space, openingList := previous.Space, ""
 	defer func() {
 		if err == nil {
-			snap.Space = space
+			snap.Space, snap.openingList = space, openingList
 		}
 	}()
 	req := map[string]any{"kind": "mcp.tools", "away_ok": true, "assistant": isAssistant(), "session_id": sessionID(), "guest": isGuest(),
@@ -968,7 +960,7 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 	if err := json.Unmarshal(line, &res); err != nil {
 		return toolSnapshot{}, fmt.Errorf("bad response from Persona node: %w", err)
 	}
-	space = res.Space
+	space, openingList = res.Space, res.OpeningList
 	if res.Error != "" { // the node could not reach the hub (node/hooks.go)
 		return toolSnapshot{}, fmt.Errorf("Persona node could not list tools: %s", res.Error)
 	}

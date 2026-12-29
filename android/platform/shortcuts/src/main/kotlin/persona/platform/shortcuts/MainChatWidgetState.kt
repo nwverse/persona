@@ -584,7 +584,7 @@ object MainChatWidgetState {
     )
 
     /**
-     * True once live repositories are authoritative for [activePairing] — either because [SurfacesRuntime]
+     * True once live repositories are authoritative for [activePairing] - either because [SurfacesRuntime]
      * explicitly settled this pairing (once all three repositories initialized or after the bounded online
      * warmup window) or because all three live flows already carry non-placeholder repository state.
      */
@@ -621,7 +621,7 @@ object MainChatWidgetState {
 /**
  * Plain-language text sanitizer and formatter for [MainChatWidget].
  * Strips context blocks and internal tags through [ProtocolCompatibility], Markdown syntax,
- * raw file paths, UUIDs, internal session/task IDs, and raw model IDs per `DESIGN_SYSTEM.md` §5.6.
+ * raw file paths, UUIDs, internal session/task IDs, and raw model IDs per `DESIGN_SYSTEM.md` section 5.6.
  */
 object MainChatText {
     private val crossSessionTag = Regex("<cross-session-message[^>]*>([\\s\\S]*?)</cross-session-message>", RegexOption.IGNORE_CASE)
@@ -647,7 +647,7 @@ object MainChatText {
     private val whitespace = Regex("\\s+")
     private val spaceBeforePunct = Regex("\\s+([,.;:!?\uFF0C\u3002\uFF1B\uFF1A\uFF01\uFF1F])")
     private val openParenLeadingPunct = Regex("([(\uFF08])(?:\\s*[,;\uFF0C\uFF1B\u3001])+\\s*")
-    private val repeatedMiddleDot = Regex("(?:\\s*·\\s*){2,}")
+    private val repeatedMiddleDot = Regex("(?:\\s*\u00b7\\s*){2,}")
 
     fun sanitize(raw: String?, maxChars: Int = 400): String {
         if (raw.isNullOrBlank()) return ""
@@ -664,8 +664,7 @@ object MainChatText {
 
         text = ProtocolCompatibility.unclosedContextBlock.replace(text, " ")
         text = ProtocolCompatibility.strayClosingTag.replace(text, " ")
-        text = ProtocolCompatibility.internalTagBlock.replace(text, " ")
-        text = ProtocolCompatibility.internalTagSingle.replace(text, " ")
+        text = ProtocolCompatibility.stripInternalTags(text, " ")
         text = crossSessionTag.replace(text, "$1")
         text = messageText(text, files = false).text
         text = codeFenceLine.replace(text, "")
@@ -691,14 +690,14 @@ object MainChatText {
         text = whitespace.replace(text, " ").trim()
         text = spaceBeforePunct.replace(text, "$1")
         text = openParenLeadingPunct.replace(text, "$1")
-        text = repeatedMiddleDot.replace(text, " · ")
-        text = text.trim('·', ':', '-', '—', ' ')
+        text = repeatedMiddleDot.replace(text, " \u00b7 ")
+        text = text.trim('\u00b7', ':', '-', '\u2014', ' ')
 
         if (text.isEmpty() || maxChars <= 0) return ""
-        return if (text.length <= maxChars) text else text.clipped(maxChars).trimEnd() + "…"
+        return if (text.length <= maxChars) text else text.clipped(maxChars).trimEnd() + "\u2026"
     }
 
-    /** Plain single-line pending interaction title, falling back to DESIGN_SYSTEM.md §5.6 wording. */
+    /** Plain single-line pending interaction title, falling back to DESIGN_SYSTEM.md section 5.6 wording. */
     fun pendingTitle(interaction: Interaction, resources: Resources): String {
         val candidate = when (interaction.kind) {
             "plan" -> interaction.summary?.takeIf(String::isNotBlank)
@@ -710,7 +709,7 @@ object MainChatText {
         return pendingFallback(interaction.kind, resources)
     }
 
-    /** A task's, plan's or draft's banner line: [raw] cleaned and put in [titled] ("To review: …"), else [untitled]. */
+    /** A task's, plan's or draft's banner line: [raw] cleaned and put in [titled] ("To review: ..."), else [untitled]. */
     fun rowTitle(raw: String?, titled: Int, untitled: Int, resources: Resources): String {
         val cleaned = sanitize(raw, maxChars = PENDING_MAX_CHARS)
         return if (cleaned.isEmpty()) resources.getString(untitled) else resources.getString(titled, cleaned)
