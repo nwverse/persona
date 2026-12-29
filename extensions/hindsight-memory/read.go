@@ -585,12 +585,11 @@ func (e *engine) mutate(ctx context.Context, p mutateRequest) (receipt, error) {
 }
 
 // entriesInteractiveTimeout bounds one interactive memory.entries read on the
-// adapter side. The host applies its own (often shorter) scene deadline, so
-// this only caps the adapter; 1.5s is the task's relaxed interactive bound for
-// a cold multilingual embedding. Measured Hindsight embedding itself is fast
+// adapter side. The host applies its own scene deadline (2s for automatic
+// recall), so this ceiling stays above it and never cuts a read short. Measured Hindsight embedding itself is fast
 // (~70ms); a CPU cross-encoder rerank can dominate and is governed by the
 // service/bank configuration, not this deadline.
-const entriesInteractiveTimeout = 1500 * time.Millisecond
+const entriesInteractiveTimeout = 2500 * time.Millisecond
 
 // entriesEnvelope is the published memory.entries params plus the host's
 // opt-in v2 contract fields. They ride the same RPC and stay private to the
