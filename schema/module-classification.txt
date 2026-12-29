@@ -557,8 +557,10 @@ go server/internal/assistant/settings/cachekeepalive core
 go server/internal/assistant/settings/doneclose core
 go server/internal/assistant/settings/idlecompact core
 go server/internal/assistant/settings/integration core
+go server/internal/assistant/settings/migrate core
 go server/internal/assistant/settings/modelprose core
 go server/internal/assistant/settings/processpolicy core
+go server/internal/assistant/settings/prvalidation core
 go server/internal/assistant/settings/rolefield core
 go server/internal/assistant/settingsmeta core
 go server/internal/assistant/setuproutes core
@@ -615,6 +617,7 @@ go server/internal/assistant/task/projection core
 go server/internal/assistant/task/projection/integration core
 go server/internal/assistant/task/records core
 go server/internal/assistant/task/recovery core
+go server/internal/assistant/task/revision core
 go server/internal/assistant/task/rounds core
 go server/internal/assistant/task/rounds/integration core
 # The Task Kernel HTTP catalog includes reads and commands on the shared ledger.
@@ -796,6 +799,7 @@ go server/internal/extension/serve core
 go server/internal/extension/sourcevalidate core
 go server/internal/extension/uistream core
 go server/internal/extmgr core
+go server/internal/extmgr/agentprefix core
 go server/internal/extmgr/aggregatecursor core
 go server/internal/extmgr/autohandoff core
 go server/internal/extmgr/botguard core
@@ -817,6 +821,7 @@ go server/internal/extmgr/procdrain core
 go server/internal/extmgr/settingspatch core
 go server/internal/extmgr/sourcesubs core
 go server/internal/extmgr/storage core
+go server/internal/extmgr/twinmigrate core
 go server/internal/extmgr/xcall core
 go server/internal/extsignal core
 go server/internal/extwire core
@@ -1061,6 +1066,7 @@ go server/internal/node/larkgateport core
 go server/internal/node/launchhook core
 go server/internal/node/localclitest core
 go server/internal/node/localext core
+go server/internal/node/localext/pluginlease core
 go server/internal/node/machineops core
 go server/internal/node/machineops/displays core
 go server/internal/node/machineops/doctor core

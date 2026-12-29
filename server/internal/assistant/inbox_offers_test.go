@@ -78,15 +78,15 @@ func TestListedItemsSayWhatTheyOffer(t *testing.T) {
 			it.VisibilityExcluded = true
 			return it
 		}, reply: true},
-		{name: "classified owner only", it: func() *InboxItem { return classified(ReplyRouteOwnerOnly) }, reply: true},
-		{name: "classified owner draft", it: func() *InboxItem { return classified(ReplyRouteOwnerDraft) }, reply: true, draft: true},
+		{name: "classified owner only", it: func() *InboxItem { return classified(record.ReplyRouteOwnerOnly) }, reply: true},
+		{name: "classified owner draft", it: func() *InboxItem { return classified(record.ReplyRouteOwnerDraft) }, reply: true, draft: true},
 		{name: "classified before new messages", it: func() *InboxItem {
-			it := classified(ReplyRouteBot)
+			it := classified(record.ReplyRouteBot)
 			it.Context += "\nAlice: and another thing"
 			return it
 		}, reply: true, draft: true},
-		{name: "compiled snapshot routes to a bot", it: func() *InboxItem { return compiled(ReplyRouteBot, true) }, reply: true},
-		{name: "compiled snapshot of an earlier content", it: func() *InboxItem { return compiled(ReplyRouteNoReply, false) }, reply: true, draft: true},
+		{name: "compiled snapshot routes to a bot", it: func() *InboxItem { return compiled(record.ReplyRouteBot, true) }, reply: true},
+		{name: "compiled snapshot of an earlier content", it: func() *InboxItem { return compiled(record.ReplyRouteNoReply, false) }, reply: true, draft: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			it := c.it()
@@ -176,7 +176,7 @@ func TestInboxConversationOffersBelongToTheItemsManager(t *testing.T) {
 	}
 	conversation := func(h *inboxHub, id string, minutes int) proto.Session {
 		m, _ := h.Service.fleetMachine("server")
-		return proto.Session{SessionID: id, Title: id, Cwd: m.assistantCwd(), Status: proto.StatusIdle, UpdatedAt: now.Add(time.Duration(minutes) * time.Minute)}
+		return proto.Session{SessionID: id, Title: id, Cwd: m.AssistantCwd(), Status: proto.StatusIdle, UpdatedAt: now.Add(time.Duration(minutes) * time.Minute)}
 	}
 	if _, err := owner.Service.updateSettings(t.Context(), func(cfg *Settings) error {
 		cfg.Main, cfg.BackgroundSupervisor = "main", "supervisor"

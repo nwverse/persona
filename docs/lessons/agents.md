@@ -1,5 +1,12 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## A meeting update can finish silently (#48850)
+
+Antigravity can return a successful `end_turn` with only whitespace when a room update asks for silence.
+Replaying the input can turn that success into a model error. Check the attested guest kind, the first
+message source and the delivery ID together. A question heard in the room also has a meeting source,
+and an ordinary photo still requires a tool call. Count prompt sends in the regression test.
+
 ## A Codex startup review can precede the first user message (#48770)
 
 In isolated Codex 0.177.4 terminals, both eight and thirteen sample hooks stopped the CLI before it wrote a turn.
@@ -13,7 +20,13 @@ Test a changed item ID against both the browser's reading anchors and the manage
 Open the original by its old position and verify the block and timestamp before rebinding. An unavailable
 original keeps its saved text. Replaying an answer or saving another with the same words cannot prove identity.
 An exact numeric ID can belong to Cursor or a light transcript. A reparse can change the fallback time on
-the same record. Require time evidence only when following an explicit alias to a different ID (#48734).
+the same record (#48734). Save the input generation before a rewrite. A changed time and identical words
+cannot distinguish another prompt from an append. The 4,000-code-point snapshot and omitted count check
+the displayed content only. Keep an unverified snapshot and never use a missing time as the epoch (#48781).
+Test a cached preview against a newer full read in both directions. An existing token must match, while
+an older compact star needs its own original time before the client can mark a numeric block (#48859).
+When an undated item has no generation, the loaded object can still own its pending Star feedback.
+Replace it with an identical row while the request is open and check that the spinner stays behind (#48930).
 
 ## A submitted Orca row can move after handover (#48621)
 
@@ -78,11 +91,21 @@ The CLI can still refuse access and paint its usual footer. Look for the current
 confirming an unacknowledged submission. A refused start and an uncertain paste need different recovery text.
 Never include the account diagnostic in that text.
 
+## A runtime launcher can have no shell command (#48874)
+
+Without `caps.check`, a health probe uses the login shell even when the runtime owns starts. A missing
+command can then exclude a working launcher from retries. Exercise the registered name with an authenticated
+model turn and check that the probe leaves no conversation, worker or active provider request behind.
+
 ## Run companion fixtures with and without the runtime package (#34520)
 
 An empty package hash can pass in a source checkout and fail during the handshake after packaging.
 For an origin or availability check, give the simulated companion the current package hash. Keep a different
 instance when checking external access, and exercise outdated companions in their own refusal tests.
+
+Run `bash scripts/ci/dist_budget_check.sh` for companion changes, including small fixes (#48870).
+The release check measures all packed runtimes together. Moving self-contained helpers from the runtime
+entry point into the existing source build can save space while keeping their implementation readable.
 
 ## Reconnect a fresh node when testing the first message (#34460)
 
