@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/inboxrun"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
@@ -312,7 +313,11 @@ func replyApplies(open *record.InboxItem, t connector.InboxThing) bool {
 		at = r.At
 	}
 	if at.IsZero() {
-		return t.Last == ""
+		// Some connectors report ordered inbound and response positions
+		// without timestamps. Opaque cursors cannot establish this order.
+		return t.Last == "" || t.OwnerResponse != nil &&
+			inboxcontext.PositionAfter(t.Last, open.Last) &&
+			inboxcontext.PositionAfter(t.OwnerResponse.Position, t.Last)
 	}
 	if open.UpdatedAt.IsZero() {
 		return false
