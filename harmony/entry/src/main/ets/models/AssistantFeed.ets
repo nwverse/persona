@@ -833,7 +833,7 @@ export class AssistantFeedModel {
   private mergeItems(incoming: Record<string, Object>[]): void {
     this.items = mergeFeedRows(this.items, incoming, this.timeline);
     // Receipts can arrive after the directory; enrich recovery rows when they do.
-    this.todoController.ensureRecoveryDetails();
+    void this.todoController.ensureRecoveryDetails();
   }
 
   private isMainConversation(): boolean {

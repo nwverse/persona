@@ -27,6 +27,12 @@ interface RecoveryReceiptTarget {
   at: number;
 }
 
+interface RecoveryFetchTarget {
+  key: string;
+  todoId: string;
+  rowUpdatedAt: string;
+}
+
 export class AssistantTodoController {
   private readonly model: AssistantFeedModel;
   private readonly host: AssistantFeedHost;
@@ -230,6 +236,12 @@ export class AssistantTodoController {
       this.model.error = this.model.todoError || 'failed';
       return false;
     }
+    // Wait only for the clicked task's recovery detail; other tasks' fetches must not block it.
+    if (!await this.ensureClickedRecoveryDetail(todoId)) {
+      this.model.error = 'request_updated';
+      return false;
+    }
+    if (!this.host.current(run) || this.repository !== repository || !this.host.routeIsCurrent(route)) return false;
     if (action === 'retry' ? !this.canRetryReceipt(receiptId, todoId) : !this.canContinueReceipt(receiptId, todoId)) {
       this.model.error = 'request_updated';
       return false;
@@ -287,7 +299,7 @@ export class AssistantTodoController {
   }
 
   private readonly recoveryDetails: Map<string, RecoveryDetailCache> = new Map();
-  private readonly recoveryDetailPending: Set<string> = new Set();
+  private readonly recoveryDetailPending: Map<string, Promise<boolean>> = new Map();
   // Failures are retried only on the next directory refresh, never on every message update.
   private readonly recoveryDetailFailed: Set<string> = new Set();
 
@@ -297,21 +309,20 @@ export class AssistantTodoController {
   }
 
   /**
-   * Recover only plan_id/start_error/agents (the fields the sparse Core TaskSummary omits) for
-   * each task's latest failed/interrupted receipt. Detail state never overrides the list: done_at,
-   * timestamps and lifecycle state always come from the directory row. The result is cached against
-   * the row's updated_at and re-applied after directory rebuilds. Failures wait for the next
-   * directory refresh and never block the directory itself.
+   * Synchronously re-apply every still-valid cached detail first, then fetch the missing
+   * details concurrently so one slow/failed task cannot hold back the others. Directory refresh
+   * does not await this. Failures wait for the next directory refresh.
    */
-  async ensureRecoveryDetails(): Promise<void> {
+  ensureRecoveryDetails(): Promise<void> {
     const run = this.generation;
     const repository = this.repository;
-    if (!this.host.current(run) || !repository) return;
+    if (!this.host.current(run) || !repository) return Promise.resolve();
     const targets = this.latestRecoveryReceipts();
+    const missing: RecoveryFetchTarget[] = [];
     for (const todoId of Object.keys(targets)) {
       const target = targets[todoId];
       if (target.state !== 'failed' && target.state !== 'interrupted') continue;
-      const key = (this.model.owner || '') + ':' + todoId;
+      const key = this.recoveryDetailKey(todoId);
       const row = this.recoveryRow(todoId);
       if (!row) continue;
       const rowUpdatedAt = Wire.text(row, 'updated_at');
@@ -321,27 +332,111 @@ export class AssistantTodoController {
           this.applyRecoveryFields(todoId, cached.detail);
           continue;
         }
-        // The row changed since the detail was read; the cache no longer proves current state.
         this.recoveryDetails.delete(key);
       }
       if (this.recoveryDetailPending.has(key) || this.recoveryDetailFailed.has(key)) continue;
       if (!this.recoveryDetailRequired(row, target.state)) continue;
-      this.recoveryDetailPending.add(key);
+      missing.push({key, todoId, rowUpdatedAt});
+    }
+    if (missing.length === 0) return Promise.resolve();
+    return Promise.all(missing.map((entry): Promise<boolean> =>
+      this.startRecoveryFetch(entry.key, entry.todoId, entry.rowUpdatedAt))).then((): void => {});
+  }
+
+  /**
+   * Wait only for the clicked task's recovery detail. A valid cache is applied immediately; an
+   * in-flight fetch is awaited (never duplicated); a known failure rejects so the caller keeps
+   * its existing request_updated handling.
+   */
+  async ensureClickedRecoveryDetail(todoId: string): Promise<boolean> {
+    const run = this.generation;
+    const repository = this.repository;
+    if (!this.host.current(run) || !repository) return false;
+    const targets = this.latestRecoveryReceipts();
+    const target = targets[todoId];
+    if (!target || (target.state !== 'failed' && target.state !== 'interrupted')) return true;
+    const key = this.recoveryDetailKey(todoId);
+    const row = this.recoveryRow(todoId);
+    if (!row) return true;
+    const rowUpdatedAt = Wire.text(row, 'updated_at');
+    const cached = this.recoveryDetails.get(key);
+    if (cached) {
+      if (rowUpdatedAt && cached.updatedAt === rowUpdatedAt) {
+        this.applyRecoveryFields(todoId, cached.detail);
+        return true;
+      }
+      this.recoveryDetails.delete(key);
+    }
+    const pending = this.recoveryDetailPending.get(key);
+    if (pending) return pending;
+    if (this.recoveryDetailFailed.has(key)) return false;
+    if (!this.recoveryDetailRequired(row, target.state)) return true;
+    return this.startRecoveryFetch(key, todoId, rowUpdatedAt);
+  }
+
+  private recoveryDetailKey(todoId: string): string {
+    return (this.model.owner || '') + ':' + todoId;
+  }
+
+  private startRecoveryFetch(key: string, todoId: string, rowUpdatedAt: string): Promise<boolean> {
+    const existing = this.recoveryDetailPending.get(key);
+    if (existing) return existing;
+    const promise = this.fetchRecoveryDetail(key, todoId, rowUpdatedAt);
+    this.recoveryDetailPending.set(key, promise);
+    promise.finally((): void => {
+      if (this.recoveryDetailPending.get(key) === promise) this.recoveryDetailPending.delete(key);
+    });
+    return promise;
+  }
+
+  /**
+   * Fetch once, then re-read exactly once if the row's updated_at moved while the request was in
+   * flight. A stale response is never merged into the newer list row.
+   */
+  private async fetchRecoveryDetail(key: string, todoId: string, initialUpdatedAt: string): Promise<boolean> {
+    const run = this.generation;
+    const repository = this.repository;
+    if (!repository) return false;
+    let expectedUpdatedAt = initialUpdatedAt;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const row = this.recoveryRow(todoId);
+      if (!row) return false;
+      const currentUpdatedAt = Wire.text(row, 'updated_at');
+      if (currentUpdatedAt !== expectedUpdatedAt) {
+        if (attempt === 0) {
+          expectedUpdatedAt = currentUpdatedAt;
+          continue;
+        }
+        return false;
+      }
       try {
         const path = this.host.ownerPath('/api/v1/tasks/' + segment(todoId));
         const response = await repository.call(path, 'GET', {}, '', (): boolean => this.host.current(run));
-        if (!this.host.current(run) || this.repository !== repository) break;
+        if (!this.host.current(run) || this.repository !== repository) return false;
         const detail = domainDetailRow(response);
-        if (detail && Wire.text(detail, 'id') === todoId) {
-          this.recoveryDetails.set(key, {updatedAt: rowUpdatedAt, detail});
-          this.applyRecoveryFields(todoId, detail);
+        if (!detail || Wire.text(detail, 'id') !== todoId) {
+          this.recoveryDetailFailed.add(key);
+          return false;
         }
+        const latestRow = this.recoveryRow(todoId);
+        const latestUpdatedAt = latestRow ? Wire.text(latestRow, 'updated_at') : '';
+        if (latestUpdatedAt !== expectedUpdatedAt) {
+          if (attempt === 0) {
+            expectedUpdatedAt = latestUpdatedAt;
+            continue;
+          }
+          return false;
+        }
+        this.recoveryDetails.set(key, {updatedAt: expectedUpdatedAt, detail});
+        this.recoveryDetailFailed.delete(key);
+        this.applyRecoveryFields(todoId, detail);
+        return true;
       } catch (_) {
         this.recoveryDetailFailed.add(key);
-      } finally {
-        this.recoveryDetailPending.delete(key);
+        return false;
       }
     }
+    return false;
   }
 
   private latestRecoveryReceipts(): Record<string, RecoveryReceiptTarget> {
@@ -371,7 +466,7 @@ export class AssistantTodoController {
 
   private recoveryDetailRequired(row: Record<string, Object>, state: string): boolean {
     if (!Wire.text(row, 'plan_id')) return true;
-    if (Wire.rows(row, 'agents').length === 0) return true;
+    if (state === 'interrupted' && Wire.rows(row, 'agents').length === 0) return true;
     if (state === 'failed' && !Wire.text(row, 'start_error')) return true;
     return false;
   }
@@ -381,6 +476,7 @@ export class AssistantTodoController {
     for (const key of Object.keys(base)) {
       if (key !== '__proto__') out[key] = base[key];
     }
+    // Only these sparse-summary gaps are filled; lifecycle fields stay list-owned.
     for (const key of ['plan_id', 'start_error', 'agents']) {
       const value = detail[key];
       if (value === undefined || value === null || value === '') continue;

@@ -632,6 +632,12 @@ async function waitFor(predicate, timeoutMs = 2000) {
   assert.ok(predicate(), 'condition was not met before timeout');
 }
 
+function deferred() {
+  let resolve;
+  const promise = new Promise((res) => { resolve = res; });
+  return {promise, resolve};
+}
+
 const RECOVERY_DETAIL_PATH = (id) => '/api/v1/tasks/' + id;
 const detailCalls = (repository) => repository.calls.filter(call =>
   call.method === 'GET' && call.path.split('?')[0].startsWith('/api/v1/tasks/'));
@@ -776,6 +782,136 @@ test('recovery detail failure is not retried on message updates but is retried o
   await feed.refresh();
   await waitFor(() => detailReads === 2);
   assert.equal(feed.canRetryReceipt(failedReceipt.id, taskId), true);
+});
+
+test('a failed detail fetch for one task does not block retrying a cached task', async () => {
+  const failedId = 'task-a';
+  const cachedId = 'task-b';
+  const failedReceipt = receipt('receipt-a', failedId, 'failed');
+  const cachedReceipt = receipt('receipt-b', cachedId, 'failed');
+  const listRow = (id) => ({
+    id, manager: managerId, origin: conversationId, phase: 'failed',
+    updated_at: '2026-12-12T09:00:00Z', done_at: '2026-12-12T09:00:00Z'
+  });
+  const {feed, repository} = await opened(async (call) => {
+    const path = call.path.split('?')[0];
+    if (call.path.includes('/feed')) return feedPage([failedReceipt, cachedReceipt]);
+    if (path === '/api/v1/tasks' && call.method === 'GET') return {tasks: [listRow(failedId), listRow(cachedId)]};
+    if (path === RECOVERY_DETAIL_PATH(failedId) && call.method === 'GET') {
+      throw Object.assign(new Error('unavailable'), {status: 503});
+    }
+    if (path === RECOVERY_DETAIL_PATH(cachedId) && call.method === 'GET') {
+      return {task: {id: cachedId, plan_id: 'plan-b', start_error: 'boom-b', agents: []}};
+    }
+    if (path === '/api/v1/tasks/' + cachedId + '/retry' && call.method === 'POST') {
+      return {todo: {id: cachedId, origin: conversationId, manager: managerId}};
+    }
+    return {};
+  }, {features: ['tasks_contracts_v1']});
+  await waitFor(() => feed.canRetryReceipt(cachedReceipt.id, cachedId));
+  assert.equal(feed.canRetryReceipt(failedReceipt.id, failedId), false);
+
+  assert.equal(await feed.retryReceipt(cachedReceipt.id, cachedId, 'retry'), true);
+  const posts = repository.calls.filter(call =>
+    call.method === 'POST' && call.path.includes('/retry'));
+  assert.equal(posts.length, 1);
+});
+
+test('a changed updated_at at click time waits for the fresh detail and still posts once', async () => {
+  const taskId = 'task-changed';
+  const failedReceipt = receipt('receipt-changed', taskId, 'failed');
+  const listRows = [{
+    id: taskId, manager: managerId, origin: conversationId, phase: 'failed',
+    updated_at: '2026-12-12T09:00:00Z', done_at: '2026-12-12T09:00:00Z'
+  }];
+  const {feed, repository} = await opened(async (call) => {
+    const path = call.path.split('?')[0];
+    if (call.path.includes('/feed')) return feedPage([failedReceipt]);
+    if (path === '/api/v1/tasks' && call.method === 'GET') return {tasks: listRows};
+    if (path === RECOVERY_DETAIL_PATH(taskId) && call.method === 'GET') {
+      return {task: {id: taskId, plan_id: 'plan-changed', start_error: 'boom', agents: []}};
+    }
+    if (path === '/api/v1/tasks/' + taskId + '/retry' && call.method === 'POST') {
+      return {todo: {id: taskId, origin: conversationId, manager: managerId}};
+    }
+    return {};
+  }, {features: ['tasks_contracts_v1']});
+  await waitFor(() => feed.canRetryReceipt(failedReceipt.id, taskId));
+
+  // The list row changed while still failed: the cache is stale before the click.
+  listRows[0].updated_at = '2026-12-12T10:00:00Z';
+  await feed.refresh();
+  assert.equal(await feed.retryReceipt(failedReceipt.id, taskId, 'retry'), true);
+  assert.equal(repository.calls.filter(call =>
+    call.method === 'POST' && call.path.includes('/retry')).length, 1);
+});
+
+test('an in-flight stale detail is discarded and re-read once for the newer working row', async () => {
+  const taskId = 'task-inflight';
+  const failedReceipt = receipt('receipt-inflight', taskId, 'failed');
+  const listRows = [{
+    id: taskId, manager: managerId, origin: conversationId, phase: 'failed',
+    updated_at: '2026-12-12T09:00:00Z', done_at: '2026-12-12T09:00:00Z'
+  }];
+  let detailReads = 0;
+  const gate = deferred();
+  const {feed, repository} = await opened(async (call) => {
+    const path = call.path.split('?')[0];
+    if (call.path.includes('/feed')) return feedPage([failedReceipt]);
+    if (path === '/api/v1/tasks' && call.method === 'GET') return {tasks: listRows};
+    if (path === RECOVERY_DETAIL_PATH(taskId) && call.method === 'GET') {
+      detailReads += 1;
+      if (detailReads === 1) {
+        await gate.promise;
+        return {task: {id: taskId, plan_id: 'plan-old', start_error: 'boom', done_at: '2026-12-12T09:00:00Z', agents: []}};
+      }
+      return {task: {
+        id: taskId, plan_id: 'plan-new', start_error: '', done_at: '',
+        agents: [{machine_id: 'machine-new', session_id: 'session-new'}]
+      }};
+    }
+    return {};
+  }, {features: ['tasks_contracts_v1']});
+  await waitFor(() => detailReads === 1);
+
+  // Refresh while the old detail is in flight; the row is now working with a new clock.
+  listRows.splice(0, 1, {
+    id: taskId, manager: managerId, origin: conversationId, phase: 'working',
+    updated_at: '2026-12-12T11:00:00Z'
+  });
+  await feed.refresh();
+  gate.resolve();
+  await waitFor(() => detailReads === 2);
+  const row = feed.todos.find(item => item.id === taskId);
+  assert.equal(row.done_at, undefined);
+  assert.equal(row.start_error, undefined);
+  assert.deepEqual(row.agents, [{machine_id: 'machine-new', session_id: 'session-new'}]);
+  assert.equal(feed.canRetryReceipt(failedReceipt.id, taskId), false);
+  assert.equal(repository.calls.filter(call =>
+    call.method === 'POST' && call.path.includes('/retry')).length, 0);
+});
+
+test('a 503 recovery detail at click time rejects retry without a POST', async () => {
+  const taskId = 'task-click-503';
+  const failedReceipt = receipt('receipt-click-503', taskId, 'failed');
+  const {feed, repository} = await opened(async (call) => {
+    const path = call.path.split('?')[0];
+    if (call.path.includes('/feed')) return feedPage([failedReceipt]);
+    if (path === '/api/v1/tasks' && call.method === 'GET') {
+      return {tasks: [{
+        id: taskId, manager: managerId, origin: conversationId, phase: 'failed',
+        updated_at: '2026-12-12T09:00:00Z', done_at: '2026-12-12T09:00:00Z'
+      }]};
+    }
+    if (path === RECOVERY_DETAIL_PATH(taskId) && call.method === 'GET') {
+      throw Object.assign(new Error('unavailable'), {status: 503});
+    }
+    return {};
+  }, {features: ['tasks_contracts_v1']});
+  await waitFor(() => detailCalls(repository).length === 1);
+  assert.equal(await feed.retryReceipt(failedReceipt.id, taskId, 'retry'), false);
+  assert.equal(repository.calls.filter(call =>
+    call.method === 'POST' && call.path.includes('/retry')).length, 0);
 });
 
 test('no failed/interrupted receipt means no recovery detail fetch', async () => {
