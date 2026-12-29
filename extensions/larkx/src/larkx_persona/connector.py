@@ -22,7 +22,7 @@ from .agent_trusted import (
 )
 from .guest_rules import GuestRules
 from .hooks import delivery_id
-from .perspective import PerspectiveConfig, append_perspective_to_prompt, build_perspective_section
+from .perspective import PerspectiveConfig, build_perspective_section
 from .real import (
     PinPreparationError, TYPING_REACTION, HistoryUnreadableError, RateLimitedError, SendPreparationError,
     SendRejectedError, UploadError, _post_blocks, owner_reaction_keys, parse_markdown_rich_text,
@@ -156,6 +156,7 @@ SEND_SCHEMA = {
                                "properties": {"id": {"type": "string", "description": "The person or bot numeric id from larkx_members or larkx_search."},
                                               "name": {"type": "string", "description": "The exact display name from larkx_members or larkx_search."}}}},
         "reply_to": {"type": "string", "description": "A message's id (from larkx_messages), to answer in its topic; the picture and file go into the topic too."},
+        "reply_in_thread": {"type": "boolean", "description": "With reply_to, true (the default when omitted) answers as a native topic reply; false sends a quoted reply in the main chat stream instead, and image and file follow the same placement."},
         "image": {"type": "string", "description": "Absolute path of a local picture on the hub's machine (PNG, JPEG, GIF, WebP or BMP, at most 10 MB), sent as its own Feishu image message after the text."},
         "file": {"type": "string", "description": "Absolute path of a local file on the hub's machine (at most 30 MB), sent as its own Feishu file message after the text and the picture."},
     },
@@ -184,7 +185,7 @@ SEND_DM_SCHEMA = {
 }
 ACTIONS = [
     {"name": "larkx_send", "input_schema": SEND_SCHEMA,
-     "description": "Send a Feishu message to a chat as the user themself, not a bot. To really @ a person or bot, pass their id and exact name from larkx_members or larkx_search in mentions and write @name in text; @name alone is ordinary text. image and file send a local picture or file (absolute path) as messages of their own after the text. The user confirms the full text and each file's name, type and size on the phone first; nothing is uploaded before that."},
+     "description": "Send a Feishu message to a chat as the user themself, not a bot. To really @ a person or bot, pass their id and exact name from larkx_members or larkx_search in mentions and write @name in text; @name alone is ordinary text. reply_to answers in that message's topic by default; pass reply_in_thread=false to send a quoted reply in the main chat stream instead. image and file send a local picture or file (absolute path) as messages of their own after the text. The user confirms the full text and each file's name, type and size on the phone first; nothing is uploaded before that."},
     {"name": "larkx_send_dm", "input_schema": SEND_DM_SCHEMA,
      "description": "Send a Feishu direct message to a person as the user themself, not a bot. image and file send a local picture or file (absolute path) as messages of their own after the text. The user confirms the full text and each file's name, type and size on the phone first; nothing is uploaded before that."},
     {"name": "larkx_react", "description": "Add or remove the signed-in user's reaction on a known message after confirmation.",
@@ -301,6 +302,16 @@ def _mentions(args, text):
     except ValueError as e:
         raise RpcError(str(e), "invalid_params") from e
     return args.get("mentions") or []
+
+
+def _reply_in_thread(args):
+    """The explicit reply_in_thread boolean from a send action, or None when it was omitted."""
+    if "reply_in_thread" not in args:
+        return None
+    value = args["reply_in_thread"]
+    if type(value) is not bool:
+        raise RpcError("reply_in_thread 要是 true 或 false", "invalid_params")
+    return value
 
 
 def rfc3339(at):
@@ -1512,6 +1523,11 @@ class Connector:
         if m.get("chat_kind") == "group":
             message["chat_kind"] = "group"
             message["topic_root"] = m["root"] if m.get("in_topic") else m["id"]
+        elif m.get("in_topic"):
+            # DM admission already excludes main-stream quotes here. Only route to a root kept in this chat.
+            root = str(m["root"]).strip()
+            if self._same_chat_message(m["chat"], root) is not None:
+                message["topic_root"] = root
         threading.Thread(target=self._hand_over_guest, args=(m, message), daemon=True).start()
 
     def _hand_over_guest(self, m, message):
@@ -1911,17 +1927,6 @@ class Connector:
         name = ((stored or {}).get("sender_name") or m.get("sender_name")
                 or self.store.name(str(m.get("sender") or "")) or "")
         return format_trusted_requester_context(m, name, trusted_scope)
-
-    def compose_guest_perspective_prompt(self, base_prompt, *, guest_review=""):
-        """Compose a guest/delegate reply prompt with opt-in Owner Perspective placed strictly after base rules."""
-        return append_perspective_to_prompt(
-            base_prompt,
-            self.perspective,
-            surface="guest",
-            reply_suffix=self.guest_suffix,
-            guest_review=guest_review,
-            log=self._log,
-        )
 
     def _agent_context(self, m, trigger=None, *, trusted_scope="", generation=None):
         """Where the request was written, for the assistant: the chat (its name, or the other person in a direct chat),
@@ -3429,8 +3434,9 @@ class Connector:
                 where = "『%s』一个人" % title if kind == "dm" else "群『%s』里的所有人" % title
             target = "%s〔%s〕" % (title, _kind_label(kind))
             target_name, target_id, target_kind = title, chat, "dm" if kind == "dm" else "group"
+            reply_in_thread = _reply_in_thread(args)
             if args.get("reply_to"):
-                quoted = self._quoted(args["reply_to"])
+                quoted = self._quoted(args["reply_to"], reply_in_thread)
                 reply_to, reply_preview, quote_trunc, quote_runes = self._quoted_preview(args["reply_to"])
         elif name == "larkx_send_dm":
             user = _required(args, "user")
@@ -3502,15 +3508,16 @@ class Connector:
             with self._cards_lock:
                 self._cards.setdefault(taken[0], taken[1])
 
-    def _quoted(self, reply_to):
-        """The confirmation's line for reply_to: the reply goes into that message's topic, so it says which one."""
+    def _quoted(self, reply_to, reply_in_thread=None):
+        """The confirmation's line for reply_to: where the reply goes and which message it answers."""
         m = self.store.message(reply_to)
         if m is None:
             return "回复：话题里的一条消息（这里没有它的内容）\n"
         text = (m["text"] or "[消息]").replace("\n", " ")
         if len(text) > 200:
             text = text[:200] + "…"
-        return "回复：%s 的消息「%s」（发在这条消息的话题里）\n" % (m["sender_name"] or "系统", text)
+        where = "以引用回复发在主消息流里" if reply_in_thread is False else "发在这条消息的话题里"
+        return "回复：%s 的消息「%s」（%s）\n" % (m["sender_name"] or "系统", text, where)
 
     def actions_do(self, p):
         name, args = p.get("name"), p.get("args") or {}
@@ -3684,11 +3691,14 @@ class Connector:
             chat = _required(args, "chat")
             text, specs = _content(args)
             mentions = _mentions(args, text)
+            reply_in_thread = _reply_in_thread(args)
             if not specs:
-                return _send_action_result(self._send_once(key, chat, text, args.get("reply_to"), mentions))
+                return _send_action_result(self._send_once(key, chat, text, args.get("reply_to"), mentions,
+                                                           reply_in_thread=reply_in_thread))
             self._need_signed_in()
             media, card = self._confirmed(name, args, specs, key)
-            return _send_action_result(self._claim(key) or self._send(key, chat, text, args.get("reply_to"), mentions, media, card))
+            return _send_action_result(self._claim(key) or self._send(key, chat, text, args.get("reply_to"), mentions,
+                                                                    media, card, reply_in_thread=reply_in_thread))
         if name == "larkx_send_dm":
             self._need_signed_in()
             user = _required(args, "user")
@@ -3754,9 +3764,9 @@ class Connector:
         with self._session_lock:
             return transport.send(self, p)
 
-    def _send_once(self, key, chat, text, reply_to, mentions=()):
+    def _send_once(self, key, chat, text, reply_to, mentions=(), reply_in_thread=None):
         self._need_signed_in()
-        return self._claim(key) or self._send(key, chat, text, reply_to, mentions)
+        return self._claim(key) or self._send(key, chat, text, reply_to, mentions, reply_in_thread=reply_in_thread)
 
     def _claim(self, key):
         """Takes key for one send: "" when it is this one's to do, else what the first one ended with."""
@@ -3767,14 +3777,15 @@ class Connector:
             return result
         raise RpcError(_UNKNOWN_SEND)
 
-    def _send(self, key, chat, text, reply_to, mentions=(), media=(), card=None):
+    def _send(self, key, chat, text, reply_to, mentions=(), media=(), card=None, reply_in_thread=None):
         root = reply_to or None
-        if reply_to:
+        if reply_to and reply_in_thread is not False:
             quoted = self.store.message(reply_to) or {}
             quoted_root = (quoted.get("root") or "").strip()
             # A main-stream quote's root points to the earlier message, not to the topic to reply in.
             if quoted_root not in ("", "0", reply_to) and self._in_topic(quoted, quoted_root):
                 root = quoted_root
+        thread_kwargs = {} if reply_in_thread is None else {"reply_in_thread": reply_in_thread}
         # Every file is uploaded before anything is sent: an upload that fails leaves the chat as it was, and the key
         # is given back so the same request may run again. An upload alone is seen by nobody.
         uploaded = []
@@ -3789,7 +3800,7 @@ class Connector:
         sent = []
         if text:
             try:
-                msg_id = self.backend.send(chat, text, root, mentions=mentions)
+                msg_id = self.backend.send(chat, text, root, mentions=mentions, **thread_kwargs)
             except SendRejectedError as e:
                 self._log("send rejected: %s" % e)
                 self.store.release_send(key)
@@ -3807,7 +3818,7 @@ class Connector:
             sent.append(msg_id)
         for i, (item, done) in enumerate(zip(media, uploaded)):
             try:
-                msg_id = self.backend.send_media(chat, done, root)
+                msg_id = self.backend.send_media(chat, done, root, **thread_kwargs)
             except SendRejectedError as e:
                 self._log("media send rejected: %s" % e)
                 rest = "".join("%s「%s」没有发；" % (_media_label(m), m["name"]) for m in media[i + 1:])
