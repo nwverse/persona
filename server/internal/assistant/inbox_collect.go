@@ -386,9 +386,7 @@ func (s *Service) collectSource(ctx context.Context, src assistantwire.InboxSour
 	if !src.Counts {
 		things = inboxview.WithoutCounts(things)
 	}
-	if src.ID == "github" {
-		b.AliasActivityMoves(ctx, assistantwire.InboxSource{ID: src.ID, Things: things}, s.matchesCIActivity)
-	}
+	b.AliasActivityMoves(ctx, assistantwire.InboxSource{ID: src.ID, Things: things}, s.matchesCIActivity)
 	b.Hold()
 	changed = append(changed, b.applyConnector(src.ID, src.Name, things, time.Now())...)
 	changed = append(changed, b.applyMigrated(src.ID, own, time.Now())...)

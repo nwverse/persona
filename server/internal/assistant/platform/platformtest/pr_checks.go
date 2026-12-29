@@ -94,8 +94,8 @@ func ConflictServer(t *testing.T) *httptest.Server {
 	return srv
 }
 
-// CINotification mirrors a GitHub Actions notification with an explicit PR tag.
-func CINotification(url string, at time.Time) assistantwire.InboxRound {
+// CINotification mirrors a failed-run notification of the given source with an explicit PR tag.
+func CINotification(source, url string, at time.Time) assistantwire.InboxRound {
 	thing := connector.InboxThing{
 		Thread: "ci:example/app@feature", Last: at.Format(time.RFC3339Nano), At: at,
 		Kind: "ci_failed", Label: "CI failed", Sender: "GitHub Actions", Tier: connector.TierAction,
@@ -107,6 +107,6 @@ func CINotification(url string, at time.Time) assistantwire.InboxRound {
 		},
 	}
 	return assistantwire.InboxRound{Epoch: "test", Seq: 1, Round: assistantwire.RoundPoll, Sources: []assistantwire.InboxSource{
-		{ID: "github", Name: "GitHub", Things: []connector.InboxThing{thing}},
+		{ID: source, Name: "GitHub", Things: []connector.InboxThing{thing}},
 	}}
 }

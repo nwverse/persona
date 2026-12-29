@@ -879,7 +879,7 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, it *InboxItem, 
 	if visErr != nil || !allowed {
 		return
 	}
-	if !m.wait && snap.Source == "github" && snap.Kind == "ci_failed" && s.observeInboxCI(ctx, snap, m) {
+	if !m.wait && snap.Kind == "ci_failed" && s.observeInboxCI(ctx, snap, m) {
 		return
 	}
 	claimed, pending, err := s.claimTodoForward(ctx, snap.ID, m.todo.ID, snap.Last)
@@ -1554,7 +1554,8 @@ func (s *Service) settleInboxFailure(ctx context.Context, p TodoPRStatus) error 
 // A failed read leaves the notification open for the next forwarding pass.
 func (s *Service) observeInboxCI(ctx context.Context, snap InboxItem, m todoForwardMatch) bool {
 	prs, _ := inboxItemPRs(&snap)
-	if len(prs) != 1 || normalizePRKey(prs[0]) != normalizePRKey(m.canonicalURL) {
+	identity, _, err := repository.ParseTaskLink(m.canonicalURL)
+	if err != nil || identity.Provider != snap.Source || len(prs) != 1 || normalizePRKey(prs[0]) != normalizePRKey(m.canonicalURL) {
 		return false
 	}
 	match := ciPRURL.FindStringSubmatch(m.canonicalURL)

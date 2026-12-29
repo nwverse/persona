@@ -2248,7 +2248,7 @@ func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 				mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), p))
 			}
 			notify := func() {
-				mustDo(t, s.InboxCollected(ctx, platformtest.CINotification(p.URL, p.CheckedAt.Add(time.Second))))
+				mustDo(t, s.InboxCollected(ctx, platformtest.CINotification("github", p.URL, p.CheckedAt.Add(time.Second))))
 				s.forwardInboxToTodos(ctx)
 			}
 			if mode == "notifyFirst" || mode == "notifyOverlap" {
