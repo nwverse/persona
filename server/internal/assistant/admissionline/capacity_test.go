@@ -50,25 +50,24 @@ func TestPlacementCapacityOnly(t *testing.T) {
 		"empty": nil,
 		"mixed": {"assistant-tasks.admission_memory", "launcher_unhealthy"},
 	}
-	if !PlacementCapacityOnly([]string{"busy", "mac"}, hits, "") {
-		t.Fatal("a capacity-blocked considered computer makes the wait uncapped")
+	if !PlacementCapacityOnly(hits, "") {
+		t.Fatal("a capacity-blocked candidate makes the wait uncapped")
 	}
-	if PlacementCapacityOnly([]string{"mac", "idle"}, hits, "") {
+	// Remove the capacity candidate: hard/unknown-only records keep the bound.
+	noCapacity := map[string][]string{"mac": hits["mac"], "idle": hits["idle"]}
+	if PlacementCapacityOnly(noCapacity, "") {
 		t.Fatal("hard or unknown-state hits keep the 30m bound")
 	}
-	if PlacementCapacityOnly([]string{"mixed"}, hits, "") {
-		t.Fatal("a computer with a non-capacity hit is not capacity-only")
+	if PlacementCapacityOnly(map[string][]string{"mixed": hits["mixed"]}, "") {
+		t.Fatal("a candidate with a non-capacity hit is not capacity-only")
 	}
-	if PlacementCapacityOnly([]string{"empty"}, hits, "") {
-		t.Fatal("an empty-hit considered computer is not a capacity block")
+	if PlacementCapacityOnly(map[string][]string{"empty": nil}, "") {
+		t.Fatal("an empty-hit candidate is not a capacity block")
 	}
-	if PlacementCapacityOnly(nil, hits, "") {
-		t.Fatal("no considered computer keeps the bound")
-	}
-	if !PlacementCapacityOnly(nil, nil, "assistant-tasks.admission_slots") {
+	if !PlacementCapacityOnly(nil, "assistant-tasks.admission_slots") {
 		t.Fatal("a typed capacity assignment refusal classifies as capacity-only")
 	}
-	if PlacementCapacityOnly(nil, nil, "assistant-tasks.admission_stale") {
+	if PlacementCapacityOnly(nil, "assistant-tasks.admission_stale") {
 		t.Fatal("an unknown-state assignment refusal keeps the bound")
 	}
 }

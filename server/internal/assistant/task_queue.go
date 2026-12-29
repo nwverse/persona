@@ -21,10 +21,12 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The admission queue. A start the gate refuses because the machine is briefly full (load, memory, swap, disk,
-// slots, procs, direction cap, resource lock, or a stale sample) stays open with a waiting card and is retried on a
-// timer. Capacity lines and a full launcher group have no bounds; unknown-state lines keep the 10/30m bound, and the
-// bounds restart when another line takes over. Only the hub retries these; sustained pinned waits can notify the owner.
+// The admission queue. A start the admission gate refuses because the machine is briefly full (a stale 30-second
+// sample, a load spike, the direction cap) is not a failed start: the task stays open, its card reads as waiting with
+// the gate's reason, and this loop retries it on a timer until it starts or the bounds below are reached. Only the
+// hub retries these. A pinned task under sustained resource pressure can notify its supervisor while retries continue.
+// A full launcher group (admissionGroupFullKey) has no bounds: the task waits for the shared pool as long as it takes,
+// and the bounds apply again from the moment another line holds it.
 
 const (
 	// admissionQueueSweep is how often the loop looks for due retries.
@@ -33,7 +35,7 @@ const (
 	admissionQueueInterval = 90 * time.Second
 	// admissionQueueMaxAttempts bounds the number of automatic retries regardless of how short each wait was.
 	admissionQueueMaxAttempts = 10
-	// admissionQueueMaxWait bounds a bounded wait's total time before its start fails for good.
+	// admissionQueueMaxWait bounds the total time a task may spend queued before its start fails for good.
 	admissionQueueMaxWait = 30 * time.Minute
 	// admissionQueueLookback bounds the recent-update side of the database scan; a serialized queue survives downtime.
 	admissionQueueLookback = time.Hour
@@ -83,7 +85,8 @@ type TaskQueue struct {
 	ReconnectMachine string             `json:"reconnect_machine,omitempty"`
 }
 
-// queueAdmissionRefusal parks a gate refusal instead of failing it; the start's defer releases the held claim.
+// queueAdmissionRefusal parks a task the admission gate refused instead of failing it. The claim held by the start
+// is released in runPlanTaskStart's defer, so a queued task holds no machine or direction slot while it waits.
 func (s *Service) queueAdmissionRefusal(planID string, i int, t PlanTask, err error, retry bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), taskFailTimeout)
 	defer cancel()
@@ -136,7 +139,7 @@ func admissionQueueEntry(now time.Time, reason, key string, retry bool, before *
 	var bRet, reset bool
 	if cont {
 		bAtt, bAt, bRet = before.Attempt, before.QueuedAt, before.Retry
-		// Leaving a capacity line starts the new line's bounds at the change, as for a full launcher group.
+		// Leaving a capacity line starts the new line's bounds at the change moment, like a full launcher group.
 		reset = before.Key == gatewayQuotaWaitKey || runtimeBusyWaitKey(before.Key) != runtimeBusyWaitKey(key) ||
 			(admissionline.CapacityRefusal(before.Key) && !admissionline.CapacityRefusal(key))
 	}
@@ -160,6 +163,23 @@ func (s *Service) noticeAdmissionWait(ctx context.Context, planID string, t Plan
 	s.signal(superviseSignal{Todo: t.TodoID, Kind: sigAdmissionWait, Machine: t.Machine,
 		Key: admissionWaitKey(planID, &q), At: at,
 		Detail: i18n.T(s.lang(ctx), "assistant-tasks.admission_queue_supervision", i18n.Args{"reason": q.Reason}),
+	})
+}
+
+// noticeQueuedCapacityWait is the 30-minute notice for an uncapped capacity stretch. Pinned tasks keep the
+// "selected computer refused" copy; movable and automatic-placement tasks have no selected computer.
+func (s *Service) noticeQueuedCapacityWait(ctx context.Context, planID string, t PlanTask, q TaskQueue, at time.Time) {
+	todo, ok := s.todoNow(t.TodoID)
+	if !ok || todo.Supervision == nil || todo.DoneAt != nil || todo.Cancelled() {
+		return
+	}
+	detailKey := "assistant-tasks.admission_queue_waiting_supervision"
+	if !t.canReroute() && q.Key != pendingPlacementQueueKey {
+		detailKey = "assistant-tasks.admission_queue_supervision"
+	}
+	s.signal(superviseSignal{Todo: t.TodoID, Kind: sigAdmissionWait, Machine: t.Machine,
+		Key: admissionWaitKey(planID, &q), At: at,
+		Detail: i18n.T(s.lang(ctx), detailKey, i18n.Args{"reason": q.Reason}),
 	})
 }
 
@@ -206,14 +226,23 @@ func (s *Service) prerequisiteQueueSignalHolds(ctx context.Context, t Todo, g su
 func (s *Service) admissionWaitSignalHolds(ctx context.Context, t Todo, g superviseSignal) (holds bool, err error) {
 	p, i, err := s.currentPlanAssignment(ctx, t)
 	if errors.Is(err, errTaskNotInPlan) || errors.Is(err, errPlanNotFound) {
+		// An automatic-placement task is queued before its Agent/plan binding, so locate its pending queue by the
+		// durable fingerprint instead of the plan assignment.
+		if pp, _, pt, ok := s.findPendingPlacementTask(ctx, t.ID); ok && pt.Queue != nil &&
+			admissionWaitKey(pp.ID, pt.Queue) == g.Key && (t.ReopenedAt == nil || !t.ReopenedAt.After(pt.Queue.QueuedAt)) {
+			return true, nil
+		}
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
 	task := p.Tasks[i]
-	return p.State == planStarted && task.Queue != nil && !task.canReroute() && task.Machine == g.Machine &&
-		(t.ReopenedAt == nil || !t.ReopenedAt.After(task.Queue.QueuedAt)) && admissionWaitKey(p.ID, task.Queue) == g.Key, nil
+	// The fingerprint is the queue episode, so a reroute that keeps the same wait stretch is still valid; only a
+	// cleared/replaced queue (or a reopened todo) drops the signal.
+	return p.State == planStarted && task.Queue != nil &&
+		(t.ReopenedAt == nil || !t.ReopenedAt.After(task.Queue.QueuedAt)) &&
+		admissionWaitKey(p.ID, task.Queue) == g.Key, nil
 }
 
 // admissionQueueLoop retries queued starts until they pass the gate or exceed the queue bounds.
@@ -246,8 +275,9 @@ func admissionQueueClaimRecoverable(pt PlanTask, q *TaskQueue) bool {
 			q.Gateway != nil || q.Key == requestGateKey, pt.startWithoutReplay())
 }
 
-// recoverAdmissionQueueClaims resets stale Claimed entries from a previous hub process; specialized/no-replay queues
-// (workspace, placement, gateway quota, request gate, handoff) keep their claim.
+// recoverAdmissionQueueClaims resets stale Claimed=true admission-queue entries left behind by a previous hub
+// process so sweepAdmissionQueue can resume retrying or expiring them per NextAt. Specialized and no-replay
+// queues (workspace, pending placement, gateway quota wait, request gate, handoff) keep their persisted claim.
 func (s *Service) recoverAdmissionQueueClaims(ctx context.Context, before time.Time) error {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return err
@@ -290,7 +320,8 @@ func (s *Service) recoverAdmissionQueueClaimsIn(ctx context.Context, plans []*Ta
 			}
 			released := *q
 			released.Claimed = false
-			// Pull legacy stale NextAt deadlines back to now so recovery does not stall up to max wait.
+			// Legacy in-flight claims pushed NextAt out by admissionQueueMaxWait; pull such stale deadlines back to
+			// now so the next sweep resumes retrying or expiring the entry instead of stalling up to max wait.
 			if !pt.reconnectQueued() && released.NextAt.After(now) && (q.Key == blockerWaitQueueKey || released.NextAt.After(now.Add(admissionQueueInterval))) {
 				released.NextAt = now
 			}
@@ -302,7 +333,8 @@ func (s *Service) recoverAdmissionQueueClaimsIn(ctx context.Context, plans []*Ta
 	s.tasks.admissionClaimsRecovered.Store(true)
 }
 
-// sweepAdmissionQueue runs one pass: due retries start, over-bounds waits fail, ended todos drop their queue.
+// sweepAdmissionQueue runs one pass: due retries start again, over-bounds waits fail for good, and tasks whose todo
+// ended while queued simply drop their queue.
 func (s *Service) sweepAdmissionQueue(ctx context.Context) {
 	cctx, cancel := context.WithTimeout(ctx, taskFailTimeout)
 	defer cancel()
@@ -387,10 +419,11 @@ func (s *Service) sweepAdmissionQueue(ctx context.Context) {
 			}
 			continue
 		}
-		// Uncapped capacity waits tell the supervisor once at the old deadline; the fingerprint and durable dedupe
-		// cover sweeps and restarts. Flexible tasks reroute and their signals are dropped at digest time.
-		if !pt.canReroute() && admissionline.CapacityRefusal(q.Key) && now.Sub(q.QueuedAt) >= admissionQueueMaxWait {
-			s.noticeAdmissionWait(cctx, p.ID, pt, *q, now)
+		// An uncapped capacity wait that reached the old deadline tells the supervisor once for this stretch; the
+		// fingerprint and durable dedupe cover later sweeps and restarts, and flexible/auto-placement waits are valid
+		// while the same queue episode is still recorded.
+		if admissionline.CapacityRefusal(q.Key) && now.Sub(q.QueuedAt) >= admissionQueueMaxWait {
+			s.noticeQueuedCapacityWait(cctx, p.ID, pt, *q, now)
 		}
 		if s.runtimeBusyExpired(cctx, q, now) {
 			s.failQueuedStart(cctx, p, i, pt, q)
@@ -419,9 +452,15 @@ func (s *Service) sweepAdmissionQueue(ctx context.Context) {
 	sweepExpiredStopLoss(s, cctx)
 }
 
-// admissionLineClear reports whether the queued line passes right now, WITHOUT taking a claim. Only the current
-// target machine is checked (no node RPCs); the retry still goes through the atomic gate, so a stale "clear" cannot
-// admit a start the gate refuses. Unknown wrapper keys return false and keep the NextAt wait.
+// admissionLineClear reports whether the single gate line that parked this queue entry passes right now, WITHOUT
+// taking a claim. q.Key is the refusal's specific line (admissionDeniedError.reason), never the wrapper
+// admission_refused sentence: an empty, wrapper or otherwise unknown key is not a line this read-only view can
+// re-evaluate, so it returns false and the task keeps waiting for NextAt.
+//
+// Only the queued task's current target machine (pt.Machine) is checked: a flexible task whose current machine is
+// still over its line while another computer is free keeps waiting for NextAt rather than probing reroute targets
+// here, so this read-only check makes no node RPCs and cannot misfire. The check is advisory only; the retry still
+// goes through the atomic gate, so a stale "clear" answer cannot admit a start the gate would refuse.
 func (s *Service) admissionLineClear(ctx context.Context, now time.Time, pt PlanTask, q *TaskQueue) bool {
 	// Resolve limits the same way placeStart does for this start (settings, tier/default launcher, pool),
 	// so the line checked here matches the line the retry's gate enforces.
@@ -492,7 +531,9 @@ func (s *Service) admissionLineClear(ctx context.Context, now time.Time, pt Plan
 	return false
 }
 
-// queueBounded: capacity waits (resources, direction, group, lock) are uncapped; other queues manage their own.
+// queueBounded says the generic attempt and time bounds apply. Capacity waits (machine resources, direction, group
+// and resource lock) have no cap of their own; prerequisite, quota, workspace, placement, blocker and busy-runtime
+// waits manage their own.
 func queueBounded(q *TaskQueue) bool {
 	return !admissionline.CapacityRefusal(q.Key) && q.Key != requestGateKey && q.Key != gatewayQuotaWaitKey && q.Key != workspaceQueueKey &&
 		q.Key != pendingPlacementQueueKey && q.Key != blockerWaitQueueKey && q.Key != budgetPauseQueueKey && !runtimeBusyWaitKey(q.Key)
@@ -502,9 +543,12 @@ func queueExpired(q *TaskQueue, now time.Time) bool {
 	return startfailure.AdmissionQueueExpired(queueBounded(q), q.Attempt, admissionQueueMaxAttempts, q.QueuedAt, now, admissionQueueMaxWait)
 }
 
-// retryQueuedStart starts through the ordinary async path, which re-runs the gate and links, parks or fails the task.
-// The Claimed marker blocks duplicate starts in flight; success/non-gate failure clears it, another refusal writes a
-// fresh entry with the attempt counted, and an early orphan claim is released by the completion hook.
+// retryQueuedStart starts the task again through the ordinary async start path, which re-runs the gate and either
+// links the agent or parks the task again. The queue record is kept (not cleared) with Claimed set so subsequent
+// sweeps - including pull-forward checks while a facts-based gate line still passes - cannot start the same task
+// twice while this attempt is in flight: success or a non-gate failure clears it in runPlanTaskStart, another gate
+// refusal writes a fresh unclaimed entry with the attempt counted on, the completion hook releases an orphaned claim
+// on early return, and startup recovery resets stale persisted claims after a hub restart.
 func (s *Service) retryQueuedStart(ctx context.Context, p *TaskPlan, i int, pt PlanTask) {
 	pt.planID, pt.planIndex = p.ID, i
 	prev := *pt.Queue
@@ -525,8 +569,11 @@ func (s *Service) retryQueuedStart(ctx context.Context, p *TaskPlan, i int, pt P
 	})
 }
 
-// releaseOrphanedQueueClaim clears/unclaims the entry when the start returned early; exact CAS makes settled paths
-// no-ops, and no-replay starts that launched or reached an unknown outcome are never unclaimed.
+// releaseOrphanedQueueClaim clears or unclaims pt's queue entry when runPlanTaskStart returned early without clearing
+// or re-parking it (such as a request gate appearing or a transient store error in queuePlanTodo before startTaskAgent
+// ran). It uses an exact compare-and-set against the claimed entry retryQueuedStart wrote, so normal success, failure
+// and re-refusal paths (which already cleared or replaced the entry) are no-ops. No-replay starts that already
+// attempted a node launch (or reached an unconfirmed no-replay outcome) are never unclaimed automatically.
 func (s *Service) releaseOrphanedQueueClaim(pt PlanTask, prev TaskQueue, launchAttempted bool) {
 	if pt.startWithoutReplay() && launchAttempted {
 		return
@@ -545,7 +592,8 @@ func (s *Service) releaseOrphanedQueueClaim(pt PlanTask, prev TaskQueue, launchA
 	s.replaceTaskQueue(ctx, pt, &released, queueCAS)
 }
 
-// clearAdmissionQueue drops the marker once a retry got past the gate (agent started or failed otherwise).
+// clearAdmissionQueue drops a task's queue marker once a retry got past the gate: its agent started for good, or its
+// start failed for another reason.
 func (s *Service) clearAdmissionQueue(ctx context.Context, planID string, i int, todoID string) {
 	if err := s.patchPlanTask(ctx, planID, i, func(t *PlanTask) {
 		if t.TodoID == todoID && t.Queue != nil {

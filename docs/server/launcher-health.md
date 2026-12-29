@@ -571,15 +571,18 @@ frees. When the reason changes from a capacity line to another kind of line, the
 again from that change, as for a full launcher group. Unknown-state lines keep the ordinary bound: stale or missing
 metrics, missing cores, ambiguous memory, an unreadable disk reading, or an unreachable computer. After 10 refusals or
 30 minutes on such a line the start fails with the last reason. When an uncapped capacity wait reaches 30 minutes, the
-supervisor receives one `admission_wait` signal explaining that the task is still queued with its reason; the signal's
-fingerprint is the plan plus the queue stretch start, so later sweeps and a hub restart do not repeat it. A refused
-`agent_start` tool call is answered immediately.
+supervisor receives one `admission_wait` signal explaining that the task is still queued with its reason; this covers
+pinned, reroutable and automatic-placement tasks, and the signal's fingerprint is the plan plus the queue stretch
+start, so later sweeps and a hub restart do not repeat it. A refused `agent_start` tool call is answered immediately.
 
-A task with no named computer waits for automatic placement (`pending_placement`). The hub classifies each selection
-from the recorded candidate reasons: if a computer passes every hard constraint and is blocked only by capacity, the
-wait has no 30-minute deadline and starts when a slot frees; if no computer can satisfy the hard constraints (OS,
-capabilities, workspace, launcher present and usable) or the selection is unreachable/unknown, the existing 30-minute
-bound still fails the start. The classification is stored with the placement wait so a restart resumes it.
+A task with no named computer waits for automatic placement (`pending_placement`). The built-in and opt-in slow-candidate
+paths classify the same recorded candidate reasons: if a candidate passed the local hard constraints and its only
+recorded blockers are capacity lines, the wait has no 30-minute deadline and keeps its 30-second retry cadence; if no
+computer can satisfy the hard constraints (OS, capabilities, workspace, launcher present and usable) or the selection
+is unreachable/unknown, the existing 30-minute bound still fails the start. The classification is stored with the
+placement wait so a restart resumes it. If a capacity wait turns into an unknown or hard-miss reading, the placement
+clock and attempt count restart from that fallback write, exactly as the admission queue does; a later capacity-only
+reading is treated as a new capacity stretch.
 
 A start that a runtime refuses because it has no room right now waits in the same queue (#23413,
 `server/internal/assistant/runtime_busy_queue.go`). These are the Antigravity companion's `agy_pool_full` (its shared

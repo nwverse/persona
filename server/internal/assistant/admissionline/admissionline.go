@@ -338,15 +338,15 @@ func CapacityRefusal(key string) bool {
 	return false
 }
 
-// PlacementCapacityOnly classifies an automatic-placement selection from recorded reason keys only. It reports whether
-// some considered computer is blocked solely by capacity (hits are its per-machine keys; nil/empty means no block), or
-// the typed admission refusal of a chosen assignment was a capacity line.
-func PlacementCapacityOnly(considered []string, hits map[string][]string, assignKey string) bool {
+// PlacementCapacityOnly classifies an automatic-placement selection from its recorded candidate reason keys (the
+// same audit the built-in and slow-candidate paths write). It reports whether some candidate has at least one hit and
+// every hit is a capacity line, or the typed admission refusal of a chosen assignment was capacity. Hard-miss, launcher,
+// unknown-state and connectivity keys make a candidate ineligible; callers must not parse display text.
+func PlacementCapacityOnly(candidateKeys map[string][]string, assignKey string) bool {
 	if assignKey != "" {
 		return CapacityRefusal(assignKey)
 	}
-	for _, id := range considered {
-		keys := hits[id]
+	for _, keys := range candidateKeys {
 		if len(keys) == 0 {
 			continue
 		}

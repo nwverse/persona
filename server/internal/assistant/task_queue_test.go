@@ -200,6 +200,36 @@ func TestAdmissionQueueCapacityWaitNotifiesAndStartsOnce(t *testing.T) {
 	}
 }
 
+// A reroutable task on a constrained machine still gets the 30m waiting notice; the episode-key hold accepts it.
+func TestAdmissionQueueFlexibleCapacityWaitNotifiesOnce(t *testing.T) {
+	s, f, d := supervisedQueueHub(t)
+	stopSupervisionTimers(s)
+	f.hello.Locale = "en"
+	busyOverloaded(d)
+	task := admissionPlanTask("busy", machineFlexible)
+	task.PlacementConstraints = &assistantwire.PlacementConstraints{CandidateMachines: []string{"busy"}}
+	planID, _ := startAdmissionRecoveryTask(t, s, *task)
+	old := time.Now().Add(-admissionQueueMaxWait - time.Minute)
+	if err := s.patchPlanTask(context.Background(), planID, 0, func(pt *PlanTask) {
+		pt.Queue.Attempt = admissionQueueMaxAttempts
+		pt.Queue.QueuedAt, pt.Queue.NextAt = old, time.Now().Add(-time.Second)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.sweepAdmissionQueue(context.Background())
+	queueSettle(t, s)
+	s.sendDigest(context.Background())
+	notices := f.notices()
+	if len(notices) != 1 || !strings.Contains(notices[0], "queued and will start automatically") {
+		t.Fatalf("one neutral waiting notice expected for the movable task, got %v", notices)
+	}
+	s.sweepAdmissionQueue(context.Background())
+	s.sendDigest(context.Background())
+	if len(f.notices()) != 1 {
+		t.Fatalf("the same stretch must not notify again: %v", f.notices())
+	}
+}
+
 func TestAdmissionQueueTimeoutCannotFailNewRun(t *testing.T) {
 	ctx := t.Context()
 	database := todoTestDB(t)
@@ -224,6 +254,9 @@ func TestAdmissionQueueTimeoutCannotFailNewRun(t *testing.T) {
 	}
 }
 
+// queuedRetryTimedOut runs a supervised task whose start the gate refuses until the queue times out, then a
+// task_retry that is queued and times out again for the same reason. It returns the plan and todo, and checks the
+// first timeout reached the supervisor before the retry.
 func queuedRetryTimedOut(t *testing.T, s *Service, f *fakeHub, d *resourceDevs) (*TaskPlan, Todo) {
 	t.Helper()
 	busyStale(d)
@@ -252,12 +285,17 @@ func queuedRetryTimedOut(t *testing.T, s *Service, f *fakeHub, d *resourceDevs) 
 	return p, todoNow(s, todo.ID)
 }
 
+// A task_retry whose start waits in the queue and times out again, for the same gate reason, is still news to the
+// supervisor: task_retry promised it how the retry ends (#6027).
 func TestAdmissionQueueRetryThatTimesOutTheSameWayIsTold(t *testing.T) {
 	s, f, d := supervisedQueueHub(t)
 	queuedRetryTimedOut(t, s, f, d)
 	waitFor(t, "the retry's timeout told", func() bool { return len(f.notices()) == 2 })
 }
 
+// A task_retry that timed out in the queue is given up as any failed retry is: its start reads failed with a gave_up
+// step, and the next task_retry reopens the failed task in a new tab rather than retrying a kept tab under a task
+// that already ended (#8092).
 func TestAdmissionQueueTimedOutRetryIsGivenUp(t *testing.T) {
 	s, f, d := supervisedQueueHub(t)
 	p, todo := queuedRetryTimedOut(t, s, f, d)
@@ -476,6 +514,7 @@ func TestAdmissionQueueRetryStartsWhenGateOpensOnOlderPlan(t *testing.T) {
 	}
 }
 
+// A durable queue record outlives the recent-update window, so a long outage must not abandon it (#7722).
 func TestAdmissionQueueTimesOutAfterLookbackDowntime(t *testing.T) {
 	url := newMigratedDatabase(t, db.ManagerSet)
 	database, err := db.Open(context.Background(), url, db.ManagerSet)

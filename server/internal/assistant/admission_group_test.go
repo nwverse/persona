@@ -184,6 +184,8 @@ func TestAdmissionQueueWaitsOnFullLauncherGroupPastTheBounds(t *testing.T) {
 	waitFor(t, "the queued task to start once the group has room", func() bool { return len(taskStartMachines(f)) == 1 })
 }
 
+// Another line keeps its bounds while a group is configured, counted from when that line took over: a task that
+// waited hours on the group and is then held by stale metrics is queued, not failed, and fails only past the bounds.
 func TestAdmissionQueueOtherLinesKeepTheirBoundsWithGroups(t *testing.T) {
 	s, _, d := admissionHub(t)
 	p := fullPoolQueued(t, s, d)

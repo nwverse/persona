@@ -383,6 +383,161 @@ func TestPlacementFallbackZeroSecondFifteenSecondAndTimeout(t *testing.T) {
 	})
 }
 
+func placementLinuxIDs() []string { return []string{"hub-1", "linux-idle", "linux-heavy"} }
+
+func placementSamplesFull(d *resourceDevs) {
+	for _, id := range placementLinuxIDs() {
+		d.samples[id] = admissionSample(99.0, 32<<30, 8<<30, 0)
+	}
+}
+
+func placementSamplesStale(d *resourceDevs) {
+	for _, id := range placementLinuxIDs() {
+		s := admissionSample(0.2, 32<<30, 8<<30, 0)
+		s.T = time.Now().Add(-time.Minute).Unix()
+		d.samples[id] = s
+	}
+}
+
+func placementSamplesHealthy(d *resourceDevs) {
+	d.samples["hub-1"] = admissionSample(0.2, 32<<30, 8<<30, 0)
+	d.samples["linux-idle"] = admissionSample(0.5, 32<<30, 6<<30, 0)
+	d.samples["linux-heavy"] = admissionSample(4.0, 32<<30, 20<<30, 2)
+}
+
+func placementQueuedLinuxTask(t *testing.T, e *placementTestEnv) (string, string) {
+	return createPlanTodo(t, e, "conv_pub", string(queuedFallbackTask(t, map[string]any{"placement_constraints": map[string]any{"os": "linux"}})))
+}
+
+// A capacity wait that turns into unknown readings resets the bounded clock in the same write: the task stays queued,
+// then starts once after capacity returns. Continuous unknown readings still fail at the new 30m bound.
+func TestPlacementCapacityWaitUnknownReadingResetsClock(t *testing.T) {
+	ctx := context.Background()
+	e := newPlacementTestEnv(t)
+	placementSamplesFull(e.d)
+	planID, todoID := placementQueuedLinuxTask(t, e)
+	e.s.sweepPendingPlacement(ctx)
+	if q := loadedQueue(t, e.s, planID); q == nil || q.Placement == nil || !q.Placement.CapacityOnly {
+		t.Fatalf("capacity block must be classified: %+v", q)
+	}
+	e.advance(2 * time.Hour)
+	e.s.sweepPendingPlacement(ctx)
+	placementSamplesStale(e.d)
+	e.advance(pendingPlacementRetryInterval)
+	e.s.sweepPendingPlacement(ctx)
+	q := loadedQueue(t, e.s, planID)
+	if q == nil || q.Placement == nil || q.Placement.CapacityOnly || q.Attempt != 1 || !q.QueuedAt.Equal(e.clockNow()) {
+		t.Fatalf("unknown reading must reset the stretch: %+v", q)
+	}
+	// The next due sweep must not fail on the stale two-hour QueuedAt.
+	e.advance(pendingPlacementRetryInterval)
+	e.s.sweepPendingPlacement(ctx)
+	if todoNow(e.s, todoID).StartError != "" {
+		t.Fatalf("the reset stretch must not fail immediately: %+v", todoNow(e.s, todoID))
+	}
+	placementSamplesHealthy(e.d)
+	e.advance(pendingPlacementRetryInterval)
+	e.s.sweepPendingPlacement(ctx)
+	fallbackStartedOn(t, e, planID, "linux-idle")
+	if starts := taskStartMachines(e.f.Hub.(*fakeHub)); len(starts) != 1 {
+		t.Fatalf("must start exactly once after recovery: %v", starts)
+	}
+
+	// A second environment keeps the readings unknown for a full fresh bound and fails then.
+	e2 := newPlacementTestEnv(t)
+	placementSamplesFull(e2.d)
+	plan2, todo2 := placementQueuedLinuxTask(t, e2)
+	e2.s.sweepPendingPlacement(ctx)
+	e2.advance(2 * time.Hour)
+	e2.s.sweepPendingPlacement(ctx)
+	placementSamplesStale(e2.d)
+	e2.advance(pendingPlacementRetryInterval)
+	e2.s.sweepPendingPlacement(ctx)
+	e2.advance(admissionQueueMaxWait)
+	e2.s.sweepPendingPlacement(ctx)
+	if todoNow(e2.s, todo2).StartError == "" || loadedQueue(t, e2.s, plan2) != nil {
+		t.Fatalf("continuous unknown readings must fail at the reset 30m bound: %+v queue=%+v", todoNow(e2.s, todo2), loadedQueue(t, e2.s, plan2))
+	}
+}
+
+// The opt-in slow-candidate path records capacity hits on candidates it never probes; it must use the same
+// capacity-only classification as the default path.
+func TestPlacementSlowBackoffCapacityWaitHasNoDeadline(t *testing.T) {
+	ctx := context.Background()
+	on := true
+	e := newPlacementTestEnv(t)
+	e.s.admission.cached = &AdmissionSettings{Enabled: &on, SlowCandidateBackoff: &assistantwire.SlowCandidateBackoffConfig{
+		Enabled: true, ProbeTimeoutMS: 1000, CooldownSeconds: 0, MaxCandidates: 4,
+	}}
+	placementSamplesFull(e.d)
+	planID, _ := createPlanTodo(t, e, "conv_pub", string(queuedFallbackTask(t, map[string]any{
+		"placement_constraints": map[string]any{"os": "linux", "candidate_machines": []string{"linux-idle"}},
+	})))
+	e.s.sweepPendingPlacement(ctx)
+	e.advance(admissionQueueMaxWait + time.Minute)
+	e.s.sweepPendingPlacement(ctx)
+	q := loadedQueue(t, e.s, planID)
+	if q == nil || q.Placement == nil || !q.Placement.CapacityOnly {
+		t.Fatalf("slow path must keep a capacity-only wait past 30m: %+v", q)
+	}
+	placementSamplesHealthy(e.d)
+	e.advance(pendingPlacementRetryInterval)
+	e.s.sweepPendingPlacement(ctx)
+	fallbackStartedOn(t, e, planID, "linux-idle")
+
+	e2 := newPlacementTestEnv(t)
+	e2.s.admission.cached = &AdmissionSettings{Enabled: &on, SlowCandidateBackoff: &assistantwire.SlowCandidateBackoffConfig{
+		Enabled: true, ProbeTimeoutMS: 1000, CooldownSeconds: 0, MaxCandidates: 4,
+	}}
+	plan2, todo2 := createPlanTodo(t, e2, "conv_pub", `{"tasks":[{"title":"Windows only","prompt":"Build","cwd":"~/repo","role":"worker","readonly":true,"goal":"Build","user_requested":true,"why":"Windows","placement_constraints":{"os":"windows"}}]}`)
+	e2.s.sweepPendingPlacement(ctx)
+	e2.advance(admissionQueueMaxWait)
+	e2.s.sweepPendingPlacement(ctx)
+	if todoNow(e2.s, todo2).StartError == "" || loadedQueue(t, e2.s, plan2) != nil {
+		t.Fatal("system mismatch must still fail at 30m under slow backoff")
+	}
+}
+
+func TestPlacementCapacityWaitNotifiesSupervisorOnce(t *testing.T) {
+	ctx := context.Background()
+	e := newPlacementTestEnv(t)
+	shortSupervise(t, e.s)
+	stopSupervisionTimers(e.s)
+	e.f.Hub.(*fakeHub).hello.Locale = "en"
+	// Keep the queue clock slightly behind the real clock so the signal timestamp is not in the digest future.
+	e.now = time.Now().Add(-35 * time.Minute)
+	placementSamplesFull(e.d)
+	_, todoID := placementQueuedLinuxTask(t, e)
+	e.s.superviseTodo(ctx, todoID, "conv_pub", nil, 0)
+	e.s.sweepPendingPlacement(ctx)
+	e.advance(31 * time.Minute)
+	e.s.sweepPendingPlacement(ctx)
+
+	pending := func() []superviseSignal {
+		e.s.supervise.mu.Lock()
+		defer e.s.supervise.mu.Unlock()
+		var out []superviseSignal
+		for _, g := range e.s.supervise.pending {
+			if g.Todo == todoID && g.Kind == sigAdmissionWait {
+				out = append(out, g)
+			}
+		}
+		return out
+	}
+	got := pending()
+	if len(got) != 1 || !strings.Contains(got[0].Detail, "queued and will start automatically") || strings.Contains(got[0].Detail, "repeatedly refused") {
+		t.Fatalf("one neutral placement waiting signal expected, got %+v", got)
+	}
+	if holds, err := e.s.admissionWaitSignalHolds(ctx, todoNow(e.s, todoID), got[0]); !holds || err != nil {
+		t.Fatalf("the pending-placement episode must keep the signal valid: holds=%v err=%v", holds, err)
+	}
+	// A later sweep replaces the same stretch signal rather than adding a second one.
+	e.s.sweepPendingPlacement(ctx)
+	if got = pending(); len(got) != 1 {
+		t.Fatalf("the same stretch must not notify again: %+v", got)
+	}
+}
+
 func TestPlacementFallbackUsesHubWhenNoEligibleNonHubOnline(t *testing.T) {
 	t.Run("hub-only-online-remote-offline", func(t *testing.T) {
 		e := newPlacementTestEnv(t)

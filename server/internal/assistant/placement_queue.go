@@ -30,11 +30,17 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// Two-layer automatic placement kernel: a task_plan without machine is stored with Key "pending_placement"; visible
-// tasks emit placement.pending, and scheduler extensions with tasks.schedule poll GET /placement/pending (60s lease)
-// and CAS assign/defer. The kernel re-verifies hard constraints and atomically claims a slot before launch/audit.
-// Fallback runs at 0s without a lease (or for hidden spaces), else after 15s via recommendMachine. Capacity-only
-// candidates wait without a deadline; hard-incompatible candidates stay queued up to 30m.
+// Two-layer automatic machine placement kernel mechanism:
+//
+// When task_plan omits machine, the task is persisted inside its started plan with TaskQueue.Key == "pending_placement".
+// Visible tasks emit a one-way placement.pending wake event carrying only {plan_id, todo_id, batch_size}. External
+// scheduler extensions granted the named-only tasks.schedule scope poll GET /api/v1/assistant/placement/pending
+// (refreshing a short 60s active lease) and submit CAS assign/defer calls. The kernel re-verifies every hard constraint
+// and atomically reserves an admission slot (claimIfAllowed) before starting the Agent and writing placement.go audit.
+//
+// Fallback is never fail-closed: with no active tasks.schedule lease (or for hidden privacy-space tasks), fallback runs
+// at 0s; with an active lease, any task still unassigned after 15s falls back to admission.go:recommendMachine. Tasks
+// with no matching computer remain queued up to the existing 30m admissionQueueMaxWait bound.
 
 const (
 	pendingPlacementQueueKey = "pending_placement"
@@ -73,7 +79,8 @@ type taskPlacementWait struct {
 	DeferUntil time.Time `json:"defer_until,omitempty"`
 	LastReason string    `json:"last_reason,omitempty"`
 	Notified   bool      `json:"notified,omitempty"`
-	// CapacityOnly: a hard-eligible candidate was blocked only by capacity, so the wait has no 30m deadline.
+	// CapacityOnly marks the last selection as hard-eligible candidates blocked only by capacity; such a wait has
+	// no 30-minute deadline.
 	CapacityOnly bool `json:"capacity_only,omitempty"`
 }
 
@@ -577,16 +584,26 @@ func (s *Service) sweepPendingPlacement(ctx context.Context) time.Duration {
 				return
 			}
 			pw := cmp.Or(q.Placement, &taskPlacementWait{Version: 1, BatchID: p.ID, BatchSize: 1, EnqueuedAt: q.QueuedAt, FallbackAt: q.NextAt})
-			if now.Sub(q.QueuedAt) >= admissionQueueMaxWait && !pw.CapacityOnly {
+			deadlineDue := now.Sub(q.QueuedAt) >= admissionQueueMaxWait
+			if deadlineDue && !pw.CapacityOnly {
 				s.placementSched.cooldowns.ClearTask(pt.TodoID)
 				placementrank.WithFailWriteContext(ctx, func(wctx context.Context) {
 					s.failQueuedStart(wctx, p, i, pt, q)
 				})
 				return
 			}
+			if pw.CapacityOnly && deadlineDue {
+				s.noticeQueuedCapacityWait(ctx, p.ID, pt, *q, now)
+			}
+			clampDeadline := func() {
+				// An uncapped capacity wait keeps its 30s retry cadence instead of collapsing to the idle sweep.
+				if !pw.CapacityOnly {
+					nextWake = placementrank.ClampWake(nextWake, admissionQueueMaxWait-now.Sub(q.QueuedAt))
+				}
+			}
 			if !pw.DeferUntil.IsZero() && pw.DeferUntil.After(now) {
 				nextWake = placementrank.ClampWake(nextWake, pw.DeferUntil.Sub(now))
-				nextWake = placementrank.ClampWake(nextWake, admissionQueueMaxWait-now.Sub(q.QueuedAt))
+				clampDeadline()
 				return
 			}
 			pctx, cancelProbe := placementrank.ProbeContext(ctx)
@@ -605,24 +622,28 @@ func (s *Service) sweepPendingPlacement(ctx context.Context) time.Duration {
 			fallbackDue := !pw.FallbackAt.After(now) || (q.Attempt == 0 && (!visible || !activeLease))
 			if !fallbackDue {
 				nextWake = placementrank.ClampWake(nextWake, pw.FallbackAt.Sub(now))
-				nextWake = placementrank.ClampWake(nextWake, admissionQueueMaxWait-now.Sub(q.QueuedAt))
+				clampDeadline()
 				return
 			}
 			s.runPlacementFallback(pctx, p, i, pt, pw.Version, now)
 			nextWake = placementrank.ClampWake(nextWake, pendingPlacementRetryInterval)
-			nextWake = placementrank.ClampWake(nextWake, admissionQueueMaxWait-now.Sub(q.QueuedAt))
+			clampDeadline()
 		}()
 	}
 	return nextWake
 }
 
-// fallbackTaskLauncher resolves the launcher fallback assignment uses, so a task without an explicit launcher is not
-// recommended a computer whose resolved launcher is missing or unhealthy (#15953).
+// fallbackTaskLauncher is the launcher a deferred task would start on machine, judged by the selection ResolveLaunch
+// starts it with (models.TaskStartLauncher): its own launcher, else its tier's pick on that machine, else its direction
+// lead's pin or its space's default, else the profile's balanced pool, else agent.new. The fallback's candidate filter
+// must judge this launcher so a task without an explicit launcher never gets recommended a computer whose resolved
+// launcher is missing or unhealthy, which would reject the assignment every 30s until the 30m queue deadline.
 func (s *Service) fallbackTaskLauncher(ctx context.Context, pt PlanTask, machine string) (string, error) {
 	return s.models().TaskStartCompatibility(ctx, s.planTaskLaunchReq(ctx, &pt), machine)
 }
 
-// recommendPlanMachine is the read-only placement portion shared by owner review and the queued fallback.
+// recommendPlanMachine is the read-only portion of placement. An owner
+// reviewing permissions and a queued task use the same constraints and ranking.
 func (s *Service) recommendPlanMachine(ctx context.Context, pt PlanTask, pl *placement) (Device, bool) {
 	pctx := placementrank.WithManifestConstraints(context.WithValue(ctx, placementKey{}, pl), pt.PlacementConstraints)
 	workload := placementrank.TaskWorkload(pt.PlacementConstraints)
@@ -648,7 +669,7 @@ func (s *Service) recommendPlanMachine(ctx context.Context, pt PlanTask, pl *pla
 	return alt, ok
 }
 
-// placementCapacityOnly classifies the selection from recorded keys and the typed admission refusal (admissionline).
+// placementCapacityOnly classifies the selection from recorded candidate keys and the typed assignment refusal.
 func placementCapacityOnly(pl *placement, assignErr error) bool {
 	key := ""
 	if assignErr != nil {
@@ -657,13 +678,13 @@ func placementCapacityOnly(pl *placement, assignErr error) bool {
 			key = denied.reason.Key
 		}
 	}
-	hits := map[string][]string{}
+	keys := map[string][]string{}
 	for _, c := range pl.Candidates {
-		for _, h := range c.Hits {
-			hits[c.Machine] = append(hits[c.Machine], h.Key)
+		for _, hit := range c.Hits {
+			keys[c.Machine] = append(keys[c.Machine], hit.Key)
 		}
 	}
-	return admissionline.PlacementCapacityOnly(pl.considered, hits, key)
+	return admissionline.PlacementCapacityOnly(keys, key)
 }
 
 func (s *Service) runPlacementFallback(ctx context.Context, p *TaskPlan, idx int, pt PlanTask, version int, now time.Time) {
@@ -750,7 +771,15 @@ func (s *Service) runPlacementFallback(ctx context.Context, p *TaskPlan, idx int
 		if t.Queue.Placement.Version != version {
 			return
 		}
-		t.Queue.Attempt++
+		// Leaving a capacity wait for an unknown/hard-miss reading restarts the bounded clock from this change,
+		// mirroring admissionQueueEntry, so an old QueuedAt cannot fail the task on the next sweep.
+		resetStretch := t.Queue.Placement.CapacityOnly && !capacityOnly
+		if resetStretch {
+			t.Queue.QueuedAt = now
+			t.Queue.Attempt = 1
+		} else {
+			t.Queue.Attempt++
+		}
 		attempt = t.Queue.Attempt
 		t.Queue.Reason = failReason
 		t.Queue.NextAt = retryAt
