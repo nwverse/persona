@@ -1717,21 +1717,21 @@ struct AssistantHome: View {
             showsOpeningLine: openingLineVisible,
             useFallbackComposer: !ChatComposerKind.padCard
         ) { blocked, gate in
+            #if !os(iOS)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: Theme.Space.s) {
                     // The BeautifulUI style picks the launcher in the prompt bar's model menu.
-                    if !AppStyle.current.usesBeautifulUI { StarterModelChip(launcher: $launcher) }
+                    if StyleSpec.current.components != .beautiful { StarterModelChip(launcher: $launcher) }
                     NewSessionModePicker(mode: $mode, effort: $effort, modes: SessionModes.assistantModes,
                                          efforts: starterModels.options(for: effortSource))
                 }
                 .padding(.horizontal, Theme.Space.xs)
             }
-            if AppStyle.current.usesBeautifulUI {
-                BeautifulStarterComposer(disabled: blocked, launcher: $launcher, gate: gate,
+            StarterComposerDeck.fallback(disabled: blocked, launcher: $launcher, gate: gate,
                                          offersClear: cleared && pending == nil, send: sendChecked)
-            } else {
-                StarterComposer(disabled: blocked, gate: gate, offersClear: cleared && pending == nil, send: sendChecked)
-            }
+            #else
+            EmptyView()
+            #endif
         }
         .task(id: effortSource) {
             guard !ChatComposerKind.padCard else { return }
@@ -2089,12 +2089,10 @@ struct StarterComposer: View {
     }
     #endif
     @Environment(\.scenePhase) private var phase
-    /// What it holds for the next message, kept by the app for the new conversation as a chat's draft is (#2626): the
-    /// composer is built again with the whole tree when iOS snapshots the app in another width on its way to the
-    /// background (iPhone Duo open), and its text and photos were gone on the way back.
-    private var draft: StarterDraft { model.starterDraft(space.map { "space:" + $0 } ?? uploadDest ?? "") }
+    /// What it holds for the next message, kept by the app for the new conversation as a chat's draft is (#2626).
+    private var draft: StarterDraft { model.starterDraft(StarterAttachmentHost.draftKey(space: space, uploadDest: uploadDest)) }
     /// Health's and every space's new conversation are the default manager's, whichever the Persona page shows.
-    private var defaultManager: Bool { uploadDest == Session.healthSpace || space != nil }
+    private var defaultManager: Bool { StarterAttachmentHost.usesDefaultManager(space: space, uploadDest: uploadDest) }
     private var text: String {
         get { draft.text }
         nonmutating set { draft.text = newValue }
@@ -2124,11 +2122,6 @@ struct StarterComposer: View {
     private var quotesBinding: Binding<[ContextRef]> { Binding(get: { quotes }, set: { quotes = $0 }) }
     private var files: FileAttachments { draft.held.files }
     private var videos: VideoAttachments { draft.held.videos }
-
-    /// Files to the assistant's machine, as cards above the box until the first message carries them (#8361).
-    private func upload(_ urls: [URL]) {
-        files.start(urls, machine: machine, model: model, dest: uploadDest)
-    }
 
     private var canSend: Bool {
         !disabled && !draft.held.busy
@@ -2195,24 +2188,7 @@ struct StarterComposer: View {
     private var limits: ImageLimits { model.imageLimits(machine.group) }
 
     private func add(_ img: UIImage) {
-        let currentLimits = limits
-        let currentMachine = machine
-        let currentDest = uploadDest
-        let held = draft.held
-        let targetFiles = files
-        let appModel = model
-        Task { @MainActor in
-            guard let encoded = await MessagePhotos.encodeAsync(img, maxSide: CGFloat(currentLimits.maxSide)) else { return }
-            MessagePhotos.addPreencoded(encoded, original: img, to: &held.images, model: appModel, limits: currentLimits,
-                                        spill: MessagePhotos.spill(into: targetFiles, machine: currentMachine, model: appModel, dest: currentDest))
-        }
-    }
-
-    /// A scan's pages: the next message's photos while they fit, else one PDF uploaded as a picked file is (#3720).
-    private func addScan(_ pages: [UIImage]) {
-        #if os(iOS)
-        DocumentScanner.deliver(pages, room: limits.roomLeft(holding: images.count), model: model, add: { add($0) }, upload: { upload($0) })
-        #endif
+        StarterAttachmentHost.addImage(img, draft: draft, machine: machine, limits: limits, uploadDest: uploadDest, model: model)
     }
 
     #if os(iOS)
@@ -2465,9 +2441,7 @@ struct StarterComposer: View {
 
     @inline(never) private func buildComposerStack() -> AnyView {
         VStack(spacing: Theme.Space.s) {
-            if !files.items.isEmpty { FileAttachmentsBar(files: files) }
-            if !videos.items.isEmpty { VideoAttachmentsBar(videos: videos) }
-            if !images.isEmpty { ComposerImages.editable(draft.held) } // a tap marks it up, as in a conversation
+            StarterAttachmentsStrip(draft: draft)
             if let token = mentionShown {
                 ComposerMentionMenu(token: token, text: textBinding, selection: $selection, source: mentionSource, keys: mentionKeys) { ref in
                     if let updated = ContextRef.addingMention(ref, to: quotes) { quotes = updated }
@@ -2556,20 +2530,26 @@ struct StarterComposer: View {
 
     @inline(never) private func applyComposerPickers(_ base: AnyView) -> AnyView {
         base
-            .mediaPicker(isPresented: $showPhotos, selection: $picks, limit: limits.perMessage + VideoAttachments.most)
-            .fileUploadPicker(isPresented: $showFiles) { urls in
-                // The assistant runs on its machine (the hub's unless set otherwise): files go to that one's temp directory.
-                upload(urls)
-            }
+            .modifier(StarterAttachmentHost(
+                draft: draft,
+                machine: machine,
+                uploadDest: uploadDest,
+                space: space,
+                showPhotos: $showPhotos,
+                showFiles: $showFiles,
+                showCamera: $showCamera,
+                showScan: $showScan,
+                moduleSheet: $moduleSheet,
+                picks: $picks,
+                focused: Binding(get: { focused }, set: { focused = $0 })
+            ))
             #if os(iOS)
             .modifier(attachHost)
             .onChange(of: mentionToken != nil) { _, open in
                 if !open { mentionFilter = nil }
             }
-            .starterComposerKeyboard(model, request: uploadDest == nil && space == nil ? model.starterComposerFocus : nil, focused: Binding(get: { focused }, set: { focused = $0 }))
             // The Photos library warmed off the main thread, as a conversation's composer does (#4250).
             .task { if attachOpener != nil { AttachLibrary.prewarm() } }
-            .modifier(ComposerCaptureSheets(camera: $showCamera, module: $moduleSheet, scan: $showScan, pages: { addScan($0) }) { add($0) })
             .sheet(item: $contextPick) { kind in
                 ContextPickerSheet(kind: kind) { ref in
                     if !quotes.contains(where: { $0.title == ref.title && $0.text == ref.text }) { quotes.append(ref) }
@@ -2587,19 +2567,6 @@ struct StarterComposer: View {
 
     @inline(never) private func applyComposerObservers(_ base: AnyView) -> AnyView {
         base
-            .onChange(of: picks) { _, items in
-                guard !items.isEmpty else { return }
-                Task {
-                    let movies = items.filter(PickedMovie.isVideo) // sent as files (VideoAttach.swift)
-                    if !movies.isEmpty { videos.start(movies, machine: machine, model: model) }
-                    let currentLimits = limits
-                    await MessagePhotos.loadEncoded(items.filter { !PickedMovie.isVideo($0) }, maxSide: CGFloat(currentLimits.maxSide), model: model) { original, encoded in
-                        MessagePhotos.addPreencoded(encoded, original: original, to: &draft.held.images, model: model, limits: currentLimits,
-                                                    spill: MessagePhotos.spill(into: files, machine: machine, model: model, dest: uploadDest))
-                    }
-                    picks = []
-                }
-            }
             .animation(Theme.Motion.standard, value: slashList.isEmpty)
             .animation(Theme.Motion.standard, value: mentionShown == nil)
             // The skills, read each time the "/" list opens (#6171); an answer after it closed changes nothing.
@@ -2670,14 +2637,15 @@ struct BeautifulStarterComposer: View {
     @State private var launchers: [Launcher] = []
     @State private var showPhotos = false
     @State private var showFiles = false
+    @State private var showCamera = false
+    @State private var showScan = false
+    @State private var moduleSheet: ModuleComposerAction?
     @State private var selection: TextSelection?
     @FocusState private var focused: Bool
-    /// What it holds for the next message, kept by the app for the new conversation as a chat's draft is (#2626): the
-    /// composer is built again with the whole tree when iOS snapshots the app in another width on its way to the
-    /// background (iPhone Duo open), and its text and photos were gone on the way back.
-    private var draft: StarterDraft { model.starterDraft(space.map { "space:" + $0 } ?? uploadDest ?? "") }
+    /// What it holds for the next message, kept by the app for the new conversation as a chat's draft is (#2626).
+    private var draft: StarterDraft { model.starterDraft(StarterAttachmentHost.draftKey(space: space, uploadDest: uploadDest)) }
     /// Health's and every space's new conversation are the default manager's, whichever the Persona page shows.
-    private var defaultManager: Bool { uploadDest == Session.healthSpace || space != nil }
+    private var defaultManager: Bool { StarterAttachmentHost.usesDefaultManager(space: space, uploadDest: uploadDest) }
     private var text: String {
         get { draft.text }
         nonmutating set { draft.text = newValue }
@@ -2691,31 +2659,15 @@ struct BeautifulStarterComposer: View {
         nonmutating set { draft.quotes = newValue }
     }
     private var textBinding: Binding<String> { Binding(get: { text }, set: { text = $0 }) }
-    private var imagesBinding: Binding<[(UIImage, ImagePayload)]> { Binding(get: { images }, set: { images = $0 }) }
     private var quotesBinding: Binding<[ContextRef]> { Binding(get: { quotes }, set: { quotes = $0 }) }
     private var files: FileAttachments { draft.held.files }
     private var videos: VideoAttachments { draft.held.videos }
-
-    /// Files to the assistant's machine, as cards above the box until the first message carries them (#8361).
-    private func upload(_ urls: [URL]) {
-        files.start(urls, machine: machine, model: model, dest: uploadDest)
-    }
 
     /// The pictures a message here may carry (the hub's, #12973).
     private var limits: ImageLimits { model.imageLimits(machine.group) }
 
     private func add(_ img: UIImage) {
-        let currentLimits = limits
-        let currentMachine = machine
-        let currentDest = uploadDest
-        let held = draft.held
-        let targetFiles = files
-        let appModel = model
-        Task { @MainActor in
-            guard let encoded = await MessagePhotos.encodeAsync(img, maxSide: CGFloat(currentLimits.maxSide)) else { return }
-            MessagePhotos.addPreencoded(encoded, original: img, to: &held.images, model: appModel, limits: currentLimits,
-                                        spill: MessagePhotos.spill(into: targetFiles, machine: currentMachine, model: appModel, dest: currentDest))
-        }
+        StarterAttachmentHost.addImage(img, draft: draft, machine: machine, limits: limits, uploadDest: uploadDest, model: model)
     }
 
     private var launcherMachine: String { defaultManager ? model.healthMachineID : model.assistantConfig?.machineID ?? model.hubMachineID }
@@ -2733,15 +2685,26 @@ struct BeautifulStarterComposer: View {
         return [PromptModel(id: currentLauncher, name: currentLauncher, tag: "")]
     }
 
+    private var attachSources: [PromptSource] {
+        #if os(iOS)
+        let canScan = DocumentScanner.isAvailable
+        #else
+        let canScan = false
+        #endif
+        return PromptItems.attachments(
+            camera: CameraPicker.isAvailable,
+            scan: canScan,
+            modules: Modules.registry.composerActions
+        )
+    }
+
     var body: some View {
         VStack(spacing: Theme.Space.s) {
             if currentLauncher == nil { StarterLauncherStatus() }
-            if !files.items.isEmpty { FileAttachmentsBar(files: files) }
-            if !videos.items.isEmpty { VideoAttachmentsBar(videos: videos) }
-            if !images.isEmpty { ComposerImages.editable(draft.held) } // a tap marks it up, as in a conversation
+            StarterAttachmentsStrip(draft: draft)
             PromptComposer(placeholder: placeholder ?? String(localized: "Ask \(model.assistantShownName)…"), text: textBinding, selection: $selection, focused: $focused,
                            hasAttachments: !images.isEmpty || !videos.items.isEmpty || !files.items.isEmpty || !quotes.isEmpty, disabled: disabled,
-                           attach: PromptItems.attachments(camera: false),
+                           attach: attachSources,
                            offersRoles: model.collaborationRolesEnabled(in: machine.group,
                                 manager: defaultManager ? nil : model.api(machine.group)?.currentAssistantSettings().managerID),
                            mentions: { PromptItems.sessions(model.sessionsNow, except: nil) },
@@ -2753,8 +2716,11 @@ struct BeautifulStarterComposer: View {
                                Haptics.tap()
                            },
                            onAttach: { source in
+                               if let action = Modules.registry.composerAction(id: source.id) { moduleSheet = action; return }
                                switch source.id {
                                case "photo": showPhotos = true
+                               case "camera": showCamera = true
+                               case "scan": showScan = true
                                default: showFiles = true
                                }
                            },
@@ -2804,55 +2770,21 @@ struct BeautifulStarterComposer: View {
                 launchers = answer.launchers.filter(\.runsAssistant)
             }
         }
-        .mediaPicker(isPresented: $showPhotos, selection: $picks, limit: limits.perMessage + VideoAttachments.most)
-        .fileUploadPicker(isPresented: $showFiles) { urls in
-            // The assistant runs on its machine (the hub's unless set otherwise): files go to that one's temp directory.
-            upload(urls)
-        }
-        #if os(iOS)
-        .starterComposerKeyboard(model, request: uploadDest == nil && space == nil ? model.starterComposerFocus : nil, focused: Binding(get: { focused }, set: { focused = $0 }))
-        #endif
-        .onChange(of: picks) { _, items in
-            Task {
-                guard !items.isEmpty else { return }
-                let movies = items.filter(PickedMovie.isVideo) // sent as files (VideoAttach.swift)
-                if !movies.isEmpty { videos.start(movies, machine: machine, model: model) }
-                let currentLimits = limits
-                let currentMachine = machine
-                let currentDest = uploadDest
-                let held = draft.held
-                let targetFiles = files
-                let appModel = model
-                await MessagePhotos.loadEncoded(items.filter { !PickedMovie.isVideo($0) }, maxSide: CGFloat(currentLimits.maxSide), model: appModel) { original, encoded in
-                    MessagePhotos.addPreencoded(encoded, original: original, to: &held.images, model: appModel, limits: currentLimits,
-                                                spill: MessagePhotos.spill(into: targetFiles, machine: currentMachine, model: appModel, dest: currentDest))
-                }
-                picks = []
-            }
-        }
+        .modifier(StarterAttachmentHost(
+            draft: draft,
+            machine: machine,
+            uploadDest: uploadDest,
+            space: space,
+            showPhotos: $showPhotos,
+            showFiles: $showFiles,
+            showCamera: $showCamera,
+            showScan: $showScan,
+            moduleSheet: $moduleSheet,
+            picks: $picks,
+            focused: Binding(get: { focused }, set: { focused = $0 })
+        ))
     }
 }
-
-#if os(iOS)
-private extension View {
-    /// A widget may open the app before the field can become first responder. Keep the request through a tree swap.
-    func starterComposerKeyboard(_ model: AppModel, request: UUID?, focused: FocusState<Bool>.Binding) -> some View {
-        starterComposerKeyboard(model, request: request, focused: Binding(get: { focused.wrappedValue }, set: { focused.wrappedValue = $0 }))
-    }
-
-    func starterComposerKeyboard(_ model: AppModel, request: UUID?, focused: Binding<Bool>) -> some View {
-        tabActiveTask(id: request) {
-            guard let request, model.assistantCurrent == nil, model.starterComposerFocus == request else { return }
-            for _ in 0..<10 {
-                focused.wrappedValue = true
-                do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
-                if focused.wrappedValue { break }
-            }
-            if model.starterComposerFocus == request { model.starterComposerFocus = nil }
-        }
-    }
-}
-#endif
 
 /// Tool activity in the assistant: one quiet line ("Tools 4 · Run 3 · Read 1"), expandable to the steps.
 struct AssistantToolsRow: View {
