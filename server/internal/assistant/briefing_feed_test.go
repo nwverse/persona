@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -264,7 +265,7 @@ func TestBriefFeedReadsCurrentAcceptanceRounds(t *testing.T) {
 func TestBriefFeedUnreadableAcceptanceIsRetryable(t *testing.T) {
 	s, _, st := modelService(t)
 	st.failing(true)
-	item := FeedItem{Kind: feedBrief, Body: json.RawMessage(`{"accept":[{"id":"example","asked_at":"2026-01-01T08:00:00Z"}]}`)}
+	item := assistantwire.FeedItem{Kind: feedBrief, Body: json.RawMessage(`{"accept":[{"id":"example","asked_at":"2026-01-01T08:00:00Z"}]}`)}
 	if got := s.presentFeedItem(t.Context(), item, nil); string(got.Body) != string(item.Body) {
 		t.Fatalf("unreadable book settled a row: %s", got.Body)
 	}

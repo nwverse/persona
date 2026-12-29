@@ -99,7 +99,7 @@ func TestNeedsUserIsRefusedWithoutEachPartOfADecision(t *testing.T) {
 func TestDecisionIsOnTheTodoWithoutTheBot(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	ctx := context.Background()
-	if _, err := s.appendFeed(ctx, "conv1", feedRouted, todo.ID, map[string]string{"text": "登录页横屏崩了，先修这个"}); err != nil {
+	if _, err := s.appendFeedAt(ctx, "conv1", feedRouted, todo.ID, map[string]string{"text": "登录页横屏崩了，先修这个"}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	s.putWork(ctx, db.SessionWork{MachineID: "box", SessionID: "s1", Work: proto.WorkState{Line: "等灰度方案",
@@ -176,7 +176,7 @@ func TestDecisionBackgroundDoesNotGuess(t *testing.T) {
 		t.Fatalf("the option chosen is not kept on the ask: %+v", a)
 	}
 	for _, body := range []map[string]string{{"text": "按 A 做", "from": routedFromAssistant}, {"text": "用户选了", "relay": routedRelay}, {"text": "后来补的一句"}} {
-		if _, err := s.appendFeed(ctx, "conv1", feedRouted, todo.ID, body); err != nil {
+		if _, err := s.appendFeedAt(ctx, "conv1", feedRouted, todo.ID, body, time.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -217,7 +217,7 @@ func TestDecisionBackgroundReadsTheBrief(t *testing.T) {
 		briefstest.ReplaceRecord(t, &s.tbriefs, s, todo.ID, func(rec *briefs.BriefRecord) {
 			rec.StartedBy, rec.Request, rec.Reason = tc.rec.StartedBy, tc.rec.Request, tc.rec.Reason
 		})
-		if _, err := s.appendFeed(ctx, "conv1", feedRouted, todo.ID, map[string]string{"text": "顺手把图标也换了"}); err != nil {
+		if _, err := s.appendFeedAt(ctx, "conv1", feedRouted, todo.ID, map[string]string{"text": "顺手把图标也换了"}, time.Now()); err != nil {
 			t.Fatal(err)
 		}
 		from, _ := s.decisionBackground(ctx, todoNow(s, todo.ID))

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -28,7 +29,7 @@ import (
 func TestStoreLessFeedKeepsAnEarlierCardAtItsPosition(t *testing.T) {
 	s := New(Options{Hub: newFakeHub()})
 	ctx := t.Context()
-	later, err := s.appendFeed(ctx, "conv1", feedTask, "task1", nil)
+	later, err := s.appendFeedAt(ctx, "conv1", feedTask, "task1", nil, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,14 +154,14 @@ func TestTodayCard(t *testing.T) {
 	ctx := context.Background()
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusBlocked,
 		State: proto.StateNeedsYou, PendingInteractions: 1, UpdatedAt: time.Now()})
-	if _, err := s.appendFeed(ctx, "conv1", feedReceipt, "todo_old", receiptBody{Title: "夜里的活", State: "done"}); err != nil {
+	if _, err := s.appendFeedAt(ctx, "conv1", feedReceipt, "todo_old", receiptBody{Title: "夜里的活", State: "done"}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	it, made, err := s.ensureToday(ctx, "conv1")
 	if err != nil || !made || it.Kind != feedToday {
 		t.Fatalf("today = %+v made=%v err=%v", it, made, err)
 	}
-	var body todayBody
+	var body assistantwire.TodayBody
 	_ = json.Unmarshal(it.Body, &body)
 	if len(body.Done) != 1 || body.Done[0].Title != "夜里的活" || body.Date != it.Ref || body.Done[0].At.IsZero() {
 		t.Fatalf("body = %+v", body)
@@ -207,7 +208,7 @@ func TestTodayCardListsWhatFailed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var body todayBody
+	var body assistantwire.TodayBody
 	_ = json.Unmarshal(it.Body, &body)
 	if body.FailedTotal != 3 || len(body.Failed) != 3 {
 		t.Fatalf("failed: %d of %d, want 3 of 3 (the run before yesterday 18:00 and the one that worked left out)", len(body.Failed), body.FailedTotal)
@@ -217,7 +218,7 @@ func TestTodayCardListsWhatFailed(t *testing.T) {
 			t.Fatalf("not newest first: %+v", body.Failed)
 		}
 	}
-	byID := map[string]todayFailed{}
+	byID := map[string]assistantwire.TodayFailed{}
 	for _, x := range body.Failed {
 		byID[string(x.Kind)+"/"+string(x.ID)] = x
 	}
@@ -250,7 +251,7 @@ func TestTodayCardListsWhatFailed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var body2 todayBody
+	var body2 assistantwire.TodayBody
 	_ = json.Unmarshal(it2.Body, &body2)
 	if len(body2.Failed) != 8 || body2.FailedTotal != 12 {
 		t.Fatalf("capped: %d of %d, want 8 of 12", len(body2.Failed), body2.FailedTotal)
@@ -892,7 +893,7 @@ func TestTodayCardListsEachTaskOnce(t *testing.T) {
 		ref   string
 		state string
 	}{{"todo_a", "done"}, {"todo_a", "done"}, {"todo_b", "done"}, {"todo_b", "interrupted"}, {"todo_c", "done"}} {
-		if _, err := s.appendFeed(ctx, "conv1", feedReceipt, r.ref, receiptBody{Title: r.ref, State: r.state}); err != nil {
+		if _, err := s.appendFeedAt(ctx, "conv1", feedReceipt, r.ref, receiptBody{Title: r.ref, State: r.state}, time.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -900,7 +901,7 @@ func TestTodayCardListsEachTaskOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var body todayBody
+	var body assistantwire.TodayBody
 	_ = json.Unmarshal(it.Body, &body)
 	var ids []string
 	for _, d := range body.Done {
@@ -916,14 +917,14 @@ func TestTodayCardListsOnlyFinishedTasks(t *testing.T) {
 	s, f := newTaskService(t)
 	open := startedTask(t, s, f)
 	ctx := context.Background()
-	if _, err := s.appendFeed(ctx, "conv1", feedReceipt, open.ID, receiptBody{Title: open.Title, State: "done"}); err != nil {
+	if _, err := s.appendFeedAt(ctx, "conv1", feedReceipt, open.ID, receiptBody{Title: open.Title, State: "done"}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	it, _, err := s.ensureToday(ctx, "conv1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var body todayBody
+	var body assistantwire.TodayBody
 	_ = json.Unmarshal(it.Body, &body)
 	if len(body.Done) != 0 {
 		t.Fatalf("done = %+v, want nothing: the todo is still open", body.Done)
