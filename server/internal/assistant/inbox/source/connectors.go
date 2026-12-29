@@ -346,6 +346,11 @@ func moveApplies(open *record.InboxItem, t connector.InboxThing) bool {
 	if !t.At.IsZero() && !open.UpdatedAt.IsZero() && !t.At.Equal(open.UpdatedAt) {
 		return t.At.After(open.UpdatedAt)
 	}
+	// Telegram reports the top message position within the dialog. Other
+	// sources may mix positions and numeric message IDs in the same thread.
+	if open.Source == "telegram" && inboxcontext.PositionAfter(open.Last, t.Last) {
+		return false
+	}
 	return open.Tier != record.TierAction || t.Tier == "" || t.Tier == connector.TierAction
 }
 

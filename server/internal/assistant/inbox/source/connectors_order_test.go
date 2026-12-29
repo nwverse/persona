@@ -249,3 +249,101 @@ func TestConnectorSameTimeReplyEvidenceRespectsSettlement(t *testing.T) {
 		})
 	}
 }
+
+func TestConnectorOrderedBatch(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	current := orderMove("103", now)
+	current.Kind, current.Preview = "dm", "Current request"
+	reply, old := current, current
+	reply.Last, reply.Done = "102", connector.DoneReplied
+	old.Last, old.Tier, old.Preview = "101", "", "Old request"
+	for _, at := range []time.Time{now, {}} {
+		old.At = at
+		for _, batch := range [][]connector.InboxThing{{reply, current, old}, {current, old, reply}, {reply, old, current}} {
+			t.Run(batch[0].Last+"-"+batch[1].Last+"-"+batch[2].Last+"/"+at.String(), func(t *testing.T) {
+				b := orderDesk()
+				b.Things("telegram", "", batch, nil, now)
+				items := ledgertest.Look(b.book).Items()
+				if len(items) != 1 {
+					t.Fatalf("got %d rows", len(items))
+				}
+				for _, it := range items {
+					if !it.Open() || it.Last != current.Last || it.Preview != current.Preview || it.Read {
+						t.Fatalf("open=%t last=%s preview=%q read=%t", it.Open(), it.Last, it.Preview, it.Read)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestConnectorOrderedReplay(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	current := orderMove("103", now)
+	current.Kind, current.Preview, current.Context = "dm", "Current", "Current context"
+	for _, at := range []time.Time{now, {}} {
+		t.Run(at.String(), func(t *testing.T) {
+			b := orderDesk()
+			row := b.Things("telegram", "", []connector.InboxThing{current}, nil, now)[0]
+			var restored record.InboxItem
+			if err := json.Unmarshal(record.StateOf(row), &restored); err != nil {
+				t.Fatal(err)
+			}
+			b = orderDesk()
+			ledgertest.Look(b.book).Items()[row.ID] = &restored
+			old := current
+			old.Last, old.At, old.Read, old.Tier = "101", at, true, ""
+			old.Preview, old.Context = "Old", "Old context"
+			classified := old
+			classified.Tier = connector.TierFYI
+			for _, move := range []connector.InboxThing{old, current, old, current, classified} {
+				b.Things("telegram", "", []connector.InboxThing{move}, nil, now)
+				if restored.Last != current.Last || restored.Read || restored.Count != 1 || restored.Preview != current.Preview ||
+					restored.Context != current.Context || !restored.UpdatedAt.Equal(now) || restored.Tier != record.TierAction ||
+					!restored.Open() || len(ledgertest.Look(b.book).Items()) != 1 {
+					t.Fatalf("after %s last=%s read=%t count=%d preview=%q context=%q tier=%s", move.Last, restored.Last, restored.Read, restored.Count, restored.Preview, restored.Context, restored.Tier)
+				}
+			}
+		})
+	}
+}
+
+func TestConnectorUnclassifiedCursorOrder(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, tc := range []struct{ source, first, next string }{
+		{"telegram", "99", "100"},
+		{"telegram", "opaque", "101"},
+		{"larkx", "70000001", "103"},
+		{"example", "103", "101"},
+	} {
+		t.Run(tc.source+"/"+tc.first, func(t *testing.T) {
+			b := orderDesk()
+			move := orderMove(tc.first, now)
+			move.Kind = "dm"
+			it := b.Things(tc.source, "", []connector.InboxThing{move}, nil, now)[0]
+			move.Last, move.Tier = tc.next, ""
+			b.Things(tc.source, "", []connector.InboxThing{move}, nil, now)
+			if it.Last != tc.next || it.Count != 2 || it.Tiered() {
+				t.Fatalf("last=%s count=%d tiered=%t", it.Last, it.Count, it.Tiered())
+			}
+			move.Tier = connector.TierFYI
+			b.Things(tc.source, "", []connector.InboxThing{move}, nil, now)
+			if !it.Tiered() || it.Tier != record.TierFYI || it.Count != 2 {
+				t.Fatal("new message was not classified exactly once")
+			}
+		})
+	}
+}
+
+func TestConnectorConflictingReplyPositions(t *testing.T) {
+	b := orderDesk()
+	now := time.Now().UTC().Truncate(time.Second)
+	it := b.Things("example", "", []connector.InboxThing{orderMove("103", now)}, nil, now)[0]
+	reply := orderMove("104", now)
+	reply.Done = connector.DoneReplied
+	reply.OwnerResponse = &connectorwire.OwnerResponse{Kind: connectorwire.OwnerResponseReply, Position: "102", At: now}
+	b.Things("example", "", []connector.InboxThing{reply}, nil, now)
+	if !it.Open() || it.OwnerResponse == nil {
+		t.Fatal("expected deferred evidence from the later Last")
+	}
+}
