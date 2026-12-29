@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
@@ -151,7 +152,7 @@ func (n *Node) paneFSMDeps() agy.PaneFSMDeps {
 		OKResult: okResult,
 
 		MediaImage: func(media agyMedia, brain *os.Root) (*proto.Image, error) {
-			return agytranscript.MediaImage(media, brain, openNoBlock, openKnowledgeFile)
+			return agytranscript.MediaImage(media, brain, localpath.OpenNoBlock, localpath.OpenNoBlockInRoot)
 		},
 		ReadVisualization: secgate.ReadAgyBrain,
 		ReadFile:          agyReadFile,
