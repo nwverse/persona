@@ -143,6 +143,13 @@ func (s *Service) needsUserExternalInfoStillHolds(ctx context.Context, t Todo, g
 		foreign, err = s.inboxForeignPRChecked(ctx, t, g.Inbox.Item, s.inboxLinks().PRsNow(g.Inbox.Item, g.Inbox.URL, g.Inbox.PRs...))
 		delivers = !foreign && err == nil
 	}
+	if delivers && g.Inbox != nil { // hidden after enqueue: do not carry its sender, title or preview
+		allowed, visErr := s.inboxSignalAllowed(ctx, g.Inbox.Item)
+		if visErr != nil {
+			return false, visErr
+		}
+		delivers = allowed
+	}
 	if round := "@round:" + s.needsUserRoundKey(t); !delivers || g.PREventID == "" {
 		return delivers && strings.HasSuffix(g.Key, round), err
 	} else if p := s.prFeedbackBinding(t, g.PRURL); p != nil {

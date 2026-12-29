@@ -144,6 +144,10 @@ func (s *Service) superviseInbox(ctx context.Context, items []*record.InboxItem,
 	}
 	for _, g := range out {
 		allowed, err := s.inboxSignalAllowed(ctx, g.Inbox.Item)
+		if err != nil {
+			// Configuration unreadable: count it again next pass, as the unread PR roles do below.
+			s.inboxLinks().Untell(g.Inbox.Item, g.Key, g.Inbox.Count)
+		}
 		if err != nil || !allowed {
 			continue
 		}
@@ -167,7 +171,11 @@ func (s *Service) inboxToAgent(ctx context.Context, g superviseSignal) {
 		return
 	}
 	allowed, err := s.inboxSignalAllowed(ctx, g.Inbox.Item)
-	if err != nil || !allowed || !taskapp.InboxLinkAllowsAutomation(ctx, s.store(), g.Todo, g.Inbox.Item, "") {
+	if err != nil {
+		s.inboxLinks().Untell(g.Inbox.Item, g.Key, g.Inbox.Count)
+		return
+	}
+	if !allowed || !taskapp.InboxLinkAllowsAutomation(ctx, s.store(), g.Todo, g.Inbox.Item, "") {
 		return
 	}
 	in := *g.Inbox

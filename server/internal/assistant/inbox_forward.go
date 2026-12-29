@@ -883,7 +883,9 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, f inboxlink.For
 
 	if res.commitLedger {
 		if err := s.finishTodoForward(ctx, rec, true); err != nil {
-			// Ledger persistence failed: do not mark the Inbox item as delivered so the next pass retries.
+			// Device delivery succeeded but the record failed: advance the supervisor cursor so its second route
+			// does not resend, and the next pass retries the record with the same message id.
+			s.inboxLinks().Reached(f, curTodo.ID)
 			return
 		}
 	} else {

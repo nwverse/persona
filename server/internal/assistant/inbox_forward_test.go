@@ -725,14 +725,16 @@ func TestInboxTodoForwardLedgerWriteFailureRetries(t *testing.T) {
 		t.Fatal(err)
 	}
 	forwardInbox(t, s, f, nil)
+	turnInboxSignalsOn(t, s)
 
 	todo := agentTask(t, s, f)
 	setTodoPRURL(s, "https://github.com/example/repo/pull/501", todo)
 
 	it := &record.InboxItem{
 		ID: "github:pr501", Source: "github", Kind: KindMention, Title: "PR #501", Sender: "reviewer",
-		Preview: "Please fix", Last: "c1", UpdatedAt: time.Now(),
+		Preview: "Please fix", Last: "c1", Count: 1, UpdatedAt: time.Now(),
 		Connector: &InboxConnector{URL: "https://github.com/example/repo/pull/501"},
+		Agent:     &record.InboxAgent{State: record.AgentQueued, TodoID: todo.ID},
 	}
 	s.inbox.Hold()
 	s.inbox.look().Items()[it.ID] = it
@@ -750,6 +752,13 @@ func TestInboxTodoForwardLedgerWriteFailureRetries(t *testing.T) {
 	}
 	if it.TodoForward != nil {
 		t.Fatalf("failed ledger write must not mark TodoForward committed, got %+v", it.TodoForward)
+	}
+	// Device delivery succeeded: the supervisor route must not resend the same comment (#43790).
+	if c, l := it.Agent.Signaled(); c != it.Count || l != it.Last {
+		t.Fatalf("Reached cursor = %d %q, want %d %q", c, l, it.Count, it.Last)
+	}
+	if _, ok := inboxSignalOf(it, false); ok {
+		t.Fatal("the supervisor route would send the forwarded comment again")
 	}
 
 	// Pass 2: PutSetting succeeds; retry must reuse the same client_msg_id, persist durably, and deduplicate Pass 3.

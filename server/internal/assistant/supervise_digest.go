@@ -1503,6 +1503,11 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		} else if foreign, err := s.inboxForeignPRChecked(ctx, t, g.Inbox.Item, s.inboxLinks().PRsNow(g.Inbox.Item, g.Inbox.URL, g.Inbox.PRs...)); foreign || err != nil {
 			return prompts.SuperviseEntry{}, false, err != nil // another task's PR, or its PR roles unread now
 		}
+		if allowed, err := s.inboxSignalAllowed(ctx, g.Inbox.Item); err != nil {
+			return prompts.SuperviseEntry{}, false, true // visibility unreadable: keep it and try again
+		} else if !allowed {
+			return prompts.SuperviseEntry{}, false, false // hidden after it was queued
+		}
 		if !s.supervise.inboxReminders.taskReceivesReminder(t, g.Inbox) {
 			if needsUserWakeEligible(t) && !s.agentSupervised(t) && g.Inbox.ToAgent != "unhandled" {
 				// Task entered reviewNeedsUser while this inbox signal waited: deliver it as non-destructive external info
