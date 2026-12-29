@@ -203,6 +203,10 @@ func RunEvidenceBackfillCLI(opts EvidenceBackfillCLIOptions) (EvidenceBackfillCL
 			return rep, fmt.Errorf("save ledger (state saved; backup at %s): %w", backupRoot, err)
 		}
 	}
+	if err := os.WriteFile(filepath.Join(backupRoot, "apply-complete.json"),
+		[]byte(fmt.Sprintf(`{"completed_at":%q}`+"\n", time.Now().UTC().Format(time.RFC3339Nano))), 0o600); err != nil {
+		return rep, fmt.Errorf("write apply receipt: %w", err)
+	}
 	if opts.JSON {
 		return rep, json.NewEncoder(opts.Out).Encode(rep)
 	}
@@ -381,6 +385,30 @@ func evidenceFileSHA256(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+func rejectWritesAfterApply(stateDir, backupRoot string) error {
+	raw, err := os.ReadFile(filepath.Join(backupRoot, "apply-complete.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil // backups created before receipts remain usable in the same stopped pass
+	}
+	if err != nil {
+		return err
+	}
+	var receipt struct{ CompletedAt time.Time `json:"completed_at"` }
+	if err := json.Unmarshal(raw, &receipt); err != nil {
+		return fmt.Errorf("invalid apply receipt: %w", err)
+	}
+	cutoff := receipt.CompletedAt.Add(2 * time.Second)
+	return filepath.WalkDir(stateDir, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() {
+			return walkErr
+		}
+		if info, err := d.Info(); err == nil && info.ModTime().After(cutoff) {
+			return fmt.Errorf("state has writes after backfill apply; refusing restore: %s", path)
+		}
+		return nil
+	})
+}
+
 var copyDirectoryForEvidenceRestore = copyDirectory
 
 func restoreEvidenceBackup(stateDir, backupRoot string, dryRun bool) error {
@@ -393,6 +421,9 @@ func restoreEvidenceBackup(stateDir, backupRoot string, dryRun bool) error {
 	}
 	if dryRun {
 		return nil
+	}
+	if err := rejectWritesAfterApply(stateDir, backupRoot); err != nil {
+		return err
 	}
 	staging := uniquePath(stateDir + ".restore-stage-" + time.Now().UTC().Format("20060102T150405Z"))
 	if err := copyDirectoryForEvidenceRestore(backupState, staging); err != nil {
