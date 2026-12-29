@@ -410,6 +410,20 @@ func claimGroupCorrections(g entry.ClaimGroup, cs []ClaimsCorrection) []Applicab
 	return out
 }
 
+func claimRefAllVerified(p entry.ClaimCoord, ctx ClaimsContext) bool {
+	if ctx.CurrentEntry == nil { return false }
+	evs := ctx.CurrentEntry.Evidence
+	if ctx.EntryEvidence != nil { evs = ctx.EntryEvidence(ctx.CurrentEntry) }
+	if len(evs) == 0 { evs = ctx.CurrentEntry.Evidence }
+	ref, matched := claimCoordRef(p), 0
+	for _, ev := range evs {
+		if ev.Ref != ref { continue }
+		matched++
+		if !entry.IsVerifiedOwnerEvidenceResolved(ev, entry.SessionQuoteHint{}, "", true) { return false }
+	}
+	return matched > 0
+}
+
 // ClaimGroupInput builds the ComputeApplicability input of one group.
 func ClaimGroupInput(g entry.ClaimGroup, ctx ClaimsContext) ApplicabilityInput {
 	verifiedPlace := len(g.P) == 0 || g.K.B != "" || claimSeedOnly(g)
@@ -420,23 +434,9 @@ func ClaimGroupInput(g entry.ClaimGroup, ctx ClaimsContext) ApplicabilityInput {
 				continue
 			}
 			agentGroup = true
-			if p.Ow == entry.ClaimOwnerVerified {
+			if p.Ow == entry.ClaimOwnerVerified || (p.Ow == 0 && claimRefAllVerified(p, ctx)) {
 				verifiedPlace = true
-				continue
-			}
-			if p.Ow != 0 || ctx.CurrentEntry == nil {
-				continue
-			}
-			ref := claimCoordRef(p)
-			evs := ctx.CurrentEntry.Evidence
-			if ctx.EntryEvidence != nil {
-				if resolved := ctx.EntryEvidence(ctx.CurrentEntry); len(resolved) > 0 { evs = resolved }
-			}
-			for _, ev := range evs {
-				if ev.Ref == ref && entry.IsVerifiedOwnerEvidenceResolved(ev, entry.SessionQuoteHint{}, "", true) {
-					verifiedPlace = true
-					break
-				}
+				break
 			}
 		}
 		if !agentGroup {

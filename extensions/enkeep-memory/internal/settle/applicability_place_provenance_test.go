@@ -103,3 +103,36 @@ func TestClaimGroupInputLegacyUnknownKDDoesNotReplaceEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestClaimGroupInputLegacyRefRequiresEveryRowVerified(t *testing.T) {
+	owner := entry.Evidence{
+		Source: entry.SrcAgent, Ref: "agents/synthetic-session", Day: "2026-12-01", N: 1,
+		Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfStatement,
+		SessionClass: entry.SessionDirectHuman,
+	}
+	unverified := owner
+	unverified.N = 2
+	unverified.Who = ""
+	unverified.Authority = ""
+	unverified.Speaker = "来源待核"
+	e := &entry.Entry{
+		ID: "u-synthetic-mixed-ref", Facet: entry.Persona, Type: "current_work",
+		Scopes:   []entry.Scope{{Kind: entry.ScopeProject, Name: "project-alpha"}},
+		Evidence: []entry.Evidence{owner, unverified},
+	}
+	claims, err := entry.LegacyClaims(e, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := claims.G[0]
+	for i := range g.P {
+		g.P[i].Ow = 0
+	}
+	in := ClaimGroupInput(g, ClaimsContext{
+		ID: e.ID, KnownProjects: []string{"Project-Alpha"}, CurrentEntry: e,
+	})
+	app := ComputeApplicability(in)
+	if app.Place.Value != TriUnstated || len(app.Place.LimitedTo) != 0 {
+		t.Fatalf("one owner row promoted a mixed session coordinate: %+v", app.Place)
+	}
+}
