@@ -1,19 +1,20 @@
 // Settings › General › Appearance › Language (docs/protocol/i18n.md): Match system, or one of the three languages, each by its own name.
 import { useState } from "react";
 import { LANG_NAMES, LANGS, languagePreference, setLanguagePreference, systemLanguage, t, type LangPreference } from "../../i18n";
-import { cx } from "../../ui/atoms";
+import { SettingsSelect, type SettingsSelectOption } from "./SettingsSelect";
 import { Row } from "./SettingsParts";
-
-export const controlClass = "h-8 rounded-control bg-field px-2.5 text-[12.5px] text-ink shadow-inset-field outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)]";
 
 // Let the system choose a local font for names written in non-Latin scripts.
 const nonLatin = /[^\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}]/u;
-export function LanguageOptions() {
-  return LANGS.map((l) => (
-    <option key={l} value={l} lang={l} className={nonLatin.test(LANG_NAMES[l]) ? "font-system" : undefined}>
-      {LANG_NAMES[l]}
-    </option>
-  ));
+
+/** Every configured language as a SettingsSelect option, each named and tagged by its own language. */
+export function languageOptions(): SettingsSelectOption[] {
+  return LANGS.map((l) => ({
+    value: l,
+    label: LANG_NAMES[l],
+    lang: l,
+    labelClassName: nonLatin.test(LANG_NAMES[l]) ? "font-system" : undefined,
+  }));
 }
 
 export function LanguageRow() {
@@ -22,13 +23,20 @@ export function LanguageRow() {
     setPref(p);
     setLanguagePreference(p);
   };
+  const options: SettingsSelectOption[] = [
+    { value: "system", label: t("language.system_detail", { language: LANG_NAMES[systemLanguage()] }) },
+    ...languageOptions(),
+  ];
   return (
     <Row label={t("language.label")} hint={t("language.hint")} wrapHint stackOnNarrow anchor="language">
       {/* on a phone under its sentence, the width of the row */}
-      <select value={pref} onChange={(e) => choose(e.target.value as LangPreference)} className={cx(controlClass, "min-w-[140px] max-sm:w-full")} aria-label={t("language.label")}>
-        <option value="system">{t("language.system_detail", { language: LANG_NAMES[systemLanguage()] })}</option>
-        <LanguageOptions />
-      </select>
+      <SettingsSelect
+        value={pref}
+        options={options}
+        onChange={(value) => choose(value as LangPreference)}
+        ariaLabel={t("language.label")}
+        className="min-w-[140px] max-sm:w-full"
+      />
     </Row>
   );
 }

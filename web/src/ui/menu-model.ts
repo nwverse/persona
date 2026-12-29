@@ -25,6 +25,10 @@ export interface MenuItem {
   /** Optional registered UI placement wire ID bound to this menu entry. */
   placementId?: string;
   label: string;
+  /** BCP 47 language tag for a language-name row, so non-Latin scripts pick a system font (#49039). */
+  lang?: string;
+  /** Extra classes for the row's label text, such as `font-system` for a non-Latin language name (#49039). */
+  labelClassName?: string;
   /** A short note at the row's end that never wraps (a count, a unit, a shortcut). A sentence goes in `detail`. */
   hint?: string;
   /** A sentence under the label that explains the choice (#5584): it wraps at word breaks instead of crowding the

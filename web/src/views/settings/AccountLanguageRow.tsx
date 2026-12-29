@@ -3,8 +3,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { api, errorText, isAbort, onCredentialChange } from "../../lib/api";
-import { Button, cx, Spinner, toast } from "../../ui/atoms";
-import { controlClass, LanguageOptions } from "./LanguageRow";
+import { Button, Spinner, toast } from "../../ui/atoms";
+import { languageOptions } from "./LanguageRow";
+import { SettingsSelect } from "./SettingsSelect";
 import { Row, RowFailed } from "./SettingsParts";
 
 type AccountLanguage = { locale: string; configured: boolean };
@@ -83,15 +84,14 @@ export function AccountLanguageRow() {
         <Spinner />
       ) : state === "unsupported" ? null : (
         <>
-          <select
+          <SettingsSelect
             value={state.locale}
-            onChange={(e) => choose(e.target.value)}
+            options={languageOptions()}
+            onChange={choose}
             disabled={busy}
-            className={cx(controlClass, "min-w-[140px] disabled:opacity-60 max-sm:w-full")}
-            aria-label={label}
-          >
-            <LanguageOptions />
-          </select>
+            ariaLabel={label}
+            className="min-w-[140px] max-sm:w-full"
+          />
           {state.configured ? null : (
             <Button tone="secondary" disabled={busy} onClick={() => void save(state.locale, true)} className="max-sm:w-full">
               {t("language.account_apply")}

@@ -6855,3 +6855,16 @@ Overview reuses its section rule, text roles, borders and status words for Direc
 server counts and task/Agent nesting; never calculate supervision state in the client. Omit the new section when
 older hubs omit its data or no space supervisor exists. Private rows show a generic private-space label and counts,
 without names, task trees, progress text or links. Existing light/dark theme tokens apply without a new visual style.
+
+## Settings dropdowns (web, #49039)
+
+Audience: everyone choosing a setting from a dropdown in Settings › General. `SettingsSelect`
+(`web/src/views/settings/SettingsSelect.tsx`) replaces the recessed native `<select>` look on the General Settings
+dropdown rows (`LanguageRow`, `AccountLanguageRow`, and the reply-display, target-language, start-page and
+return-position rows) with an elevated surface trigger (`bg-surface`, `shadow-btn`, hover and focus-visible states, a
+chevron that turns while open, `pointer-coarse:min-h-11`) backed by the shared `Menu` / `useMenu` popover: radio rows
+with the selected check mark, `ArrowDown` / `ArrowUp` open from the trigger, ↑/↓ move, `Enter` chooses, `Esc` / `Tab`
+closes and returns focus, and a disabled option stays inert. Language names keep their `lang` tag and system font for
+non-Latin scripts. Remaining native `<select>` elements inside `[data-settings-row]` and `[data-group]` take the same
+raised surface, hover and focus-visible look, while inputs and textareas keep their recessed field look. No new token
+or style is introduced; light and dark follow the existing surface, hover and accent tokens.

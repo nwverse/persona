@@ -1767,6 +1767,23 @@ select:not([multiple], [size], .appearance-none) {
   background-position: right 10px center;
   background-size: 12px 12px;
 }
+/* Settings dropdown rows (#49039): remaining native selects read as elevated triggers on a raised surface, like
+   SettingsSelect; text inputs and textareas keep their recessed field look. Unlayered on purpose, so the look wins
+   over the field utilities on the element. */
+[data-settings-row] select:not([multiple], [size], .appearance-none),
+[data-group] select:not([multiple], [size], .appearance-none) {
+  background-color: var(--surface);
+  box-shadow: var(--shadow-btn);
+  transition: background-color 150ms ease, box-shadow 150ms ease;
+}
+[data-settings-row] select:not([multiple], [size], .appearance-none):enabled:hover,
+[data-group] select:not([multiple], [size], .appearance-none):enabled:hover {
+  background-color: var(--hover);
+}
+[data-settings-row] select:not([multiple], [size], .appearance-none):focus-visible,
+[data-group] select:not([multiple], [size], .appearance-none):focus-visible {
+  box-shadow: 0 0 0 1px var(--accent);
+}
 
 /* Provider names and their distinguishing suffixes can wrap in the browser's native picker. */
 @supports (appearance: base-select) and selector(::picker(select)) {

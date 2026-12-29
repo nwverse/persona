@@ -35,6 +35,10 @@ let root: Root;
 let host: HTMLDivElement;
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  window.matchMedia = ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
+  // jsdom has no CSS.escape; the menu's outside-press check calls it
+  const css = ((globalThis as { CSS?: Partial<typeof CSS> }).CSS ??= {});
+  css.escape ??= (s: string) => s.replace(/[^\w-]/g, (c) => `\\${c}`);
   calls.length = 0;
   ui.pref = "system";
   ui.setPreference.mockReset();
@@ -49,23 +53,38 @@ afterEach(() => {
   localStorage.clear();
 });
 
-function choose(select: HTMLSelectElement, value: string) {
-  select.value = value;
-  select.dispatchEvent(new Event("change", { bubbles: true }));
+function openMenu(trigger: HTMLButtonElement) {
+  act(() => trigger.click());
+}
+
+function menuItems() {
+  return [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')];
+}
+
+function choose(trigger: HTMLButtonElement, labelText: string) {
+  openMenu(trigger);
+  const item = menuItems().find((button) => button.textContent === labelText)!;
+  expect(item, labelText).toBeDefined();
+  act(() => item.click());
 }
 
 describe("language controls", () => {
-  it("uses system fonts for native non-Latin names in both language pickers", async () => {
+  it("uses system fonts for non-Latin names in both language pickers", async () => {
     act(() => root.render(<><LanguageRow /><AccountLanguageRow /></>));
     await act(async () => calls[0].resolve({ locale: "ja", configured: true }));
-    const pickers = host.querySelectorAll("select");
+    expect(host.querySelectorAll("select")).toHaveLength(0);
+    const pickers = host.querySelectorAll<HTMLButtonElement>('button[aria-haspopup="menu"]');
     expect(pickers).toHaveLength(2);
     for (const picker of pickers) {
+      openMenu(picker);
       for (const lang of ["zh-Hans", "ja", "en"]) {
-        const option = picker.querySelector<HTMLOptionElement>(`option[value="${lang}"]`)!;
-        expect(option.lang).toBe(lang);
-        expect(option.classList.contains("font-system")).toBe(lang !== "en");
+        const label = { "zh-Hans": "简体中文", ja: "日本語", en: "English" }[lang];
+        const item = menuItems().find((button) => button.textContent === label)!;
+        const text = item.querySelector<HTMLElement>("[lang]")!;
+        expect(text.lang).toBe(lang);
+        expect(text.classList.contains("font-system")).toBe(lang !== "en");
       }
+      openMenu(picker); // close it again
     }
   });
 
@@ -85,22 +104,22 @@ describe("language controls", () => {
     await act(async () => calls[0].resolve({ locale: "zh-Hans", configured: false }));
     expect(host.textContent).toContain("language.account_unset_hint");
 
-    const account = host.querySelector<HTMLSelectElement>('select[aria-label="language.account_label"]')!;
-    act(() => choose(account, "ja"));
+    const account = host.querySelector<HTMLButtonElement>('button[aria-label="language.account_label"]')!;
+    choose(account, "日本語");
     expect(calls.at(-1)).toMatchObject({ path: "/settings/account-language", method: "PUT", json: { locale: "ja" } });
     expect(localStorage.getItem("persona.language")).toBe("en");
     expect(ui.setPreference).not.toHaveBeenCalled();
     await act(async () => calls.at(-1)!.resolve({ locale: "ja", configured: true }));
-    expect(account.value).toBe("ja");
+    expect(account.textContent).toContain("日本語");
     expect(host.textContent).toContain("language.account_hint");
     expect(host.textContent).not.toContain("language.account_unset_hint");
 
-    const browser = host.querySelector<HTMLSelectElement>('select[aria-label="language.label"]')!;
+    const browser = host.querySelector<HTMLButtonElement>('button[aria-label="language.label"]')!;
     const before = calls.length;
-    act(() => choose(browser, "ja"));
+    choose(browser, "日本語");
     expect(ui.setPreference).toHaveBeenCalledWith("ja");
     expect(localStorage.getItem("persona.language")).toBe("ja");
     expect(calls).toHaveLength(before); // the UI selector made no account API request
-    expect(account.value).toBe("ja");
+    expect(account.textContent).toContain("日本語");
   });
 });

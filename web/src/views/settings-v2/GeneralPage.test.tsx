@@ -23,7 +23,7 @@ vi.hoisted(() => {
   })) as typeof window.matchMedia;
 });
 
-import { initI18n } from "../../i18n";
+import { initI18n, t } from "../../i18n";
 import { feedCacheScope, scopedKey } from "../../lib/feed-cache";
 import { loadPages } from "../../lib/lazy-page";
 import { resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
@@ -31,7 +31,7 @@ import { defaultReplyMode } from "../../lib/reply-translation-mode";
 import { writeSettingsScrollMode } from "../../lib/settings/scroll-mode";
 import { keepStartPage } from "../../lib/start-page";
 import { getState, reset as resetStore } from "../../lib/store";
-import { getTranslatePrefs, setTranslatePrefs } from "../../lib/translate";
+import { getTranslatePrefs, LANGUAGES, setTranslatePrefs } from "../../lib/translate";
 import { Toasts } from "../../ui/atoms";
 import { SettingsV2Shell } from "./SettingsV2Shell";
 
@@ -140,6 +140,19 @@ async function revealGroup(anchor: string) {
   }
 }
 
+/** Opens a SettingsSelect trigger in `row` and picks the menu row whose text is `label`. */
+async function pickOption(row: HTMLElement, label: string) {
+  const trigger = row.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!;
+  await act(async () => trigger.click());
+  const menu = document.body.querySelector<HTMLElement>("[data-menu]")!;
+  expect(menu, label).not.toBeNull();
+  const item = [...menu.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')].find((button) => button.textContent === label);
+  expect(item, label).toBeDefined();
+  await act(async () => item!.click());
+  await flush();
+  return trigger;
+}
+
 async function searchAndPick(query: string, title: string) {
   const input = host.querySelector<HTMLInputElement>("[data-settings-search-input]")!;
   const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
@@ -208,8 +221,8 @@ describe("Settings v2 GeneralPage", () => {
     await flush();
 
     const language = host.querySelector<HTMLElement>('[data-settings-group="general-basics"]')!;
-    expect(language.querySelector("[aria-expanded]")).toBeNull();
-    expect(language.querySelector("select")!.closest("[inert]")).toBeNull();
+    expect(language.querySelector("[data-group-title] button[aria-expanded]")).toBeNull();
+    expect(language.querySelector('button[aria-haspopup="menu"]')!.closest("[inert]")).toBeNull();
 
     for (const anchor of ["settings-translation", "start-page", "templates", "about-persona"]) {
       const group = host.querySelector<HTMLElement>(`[data-settings-group="${anchor}"]`)!;
@@ -535,22 +548,13 @@ describe("Settings v2 GeneralPage", () => {
     expect(host.querySelectorAll("[data-group]")).toHaveLength(5);
 
     // Change target language and reply display mode.
-    const targetSelect = host.querySelector<HTMLSelectElement>(
-      '[data-settings-row="translate-target"] select',
-    )!;
-    await act(async () => {
-      targetSelect.value = "ja";
-      targetSelect.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    const targetRow = host.querySelector<HTMLElement>('[data-settings-row="translate-target"]')!;
+    expect(targetRow.querySelector("select")).toBeNull();
+    await pickOption(targetRow, LANGUAGES.find((l) => l.code === "ja")!.name);
     expect(getTranslatePrefs().target).toBe("ja");
 
-    const replySelect = host.querySelector<HTMLSelectElement>(
-      '[data-settings-row="translate-reply-display"] select',
-    )!;
-    await act(async () => {
-      replySelect.value = "translation";
-      replySelect.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    const replyRow = host.querySelector<HTMLElement>('[data-settings-row="translate-reply-display"]')!;
+    await pickOption(replyRow, t("chat-messageactions.translation_only"));
     expect(defaultReplyMode()).toBe("translation");
 
     // Toggle main chat controls and verify persistence.
@@ -561,14 +565,9 @@ describe("Settings v2 GeneralPage", () => {
     await act(async () => starredSwitch.click());
     expect(starredSwitch.getAttribute("aria-checked")).toBe("true");
 
-    const returnSelect = host.querySelector<HTMLSelectElement>(
-      '[data-settings-row="main-chat-return-position"] select',
-    )!;
-    await act(async () => {
-      returnSelect.value = "restore";
-      returnSelect.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    expect(returnSelect.value).toBe("restore");
+    const returnRow = host.querySelector<HTMLElement>('[data-settings-row="main-chat-return-position"]')!;
+    const returnTrigger = await pickOption(returnRow, t("settings.main_chat_return_restore"));
+    expect(returnTrigger.textContent).toBe(t("settings.main_chat_return_restore"));
 
     // Clicking Translation model navigates to Models › uses › translate.
     const modelRow = host.querySelector<HTMLButtonElement>('[data-settings-row="translate-model"]')!;
@@ -655,10 +654,16 @@ describe("Settings v2 GeneralPage", () => {
       await revealGroup("start-page");
 
       const row = host.querySelector<HTMLElement>('[data-settings-row="open-on"]')!;
-      const select = row.querySelector<HTMLSelectElement>("select")!;
-      expect(select.value).toBe("p:health/home");
-      expect([...select.options].some((o) => o.disabled)).toBe(false);
-      expect(row.textContent).not.toContain("isn't available");
+      const trigger = row.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!;
+      expect(trigger.textContent).toContain("Health");
+      await act(async () => trigger.click());
+      const menu = document.body.querySelector<HTMLElement>("[data-menu]")!;
+      const health = [...menu.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')]
+        .find((item) => item.textContent?.includes("Health"))!;
+      expect(health.getAttribute("aria-checked")).toBe("true");
+      expect([...menu.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')].some((item) => item.disabled)).toBe(false);
+      expect(menu.textContent).not.toContain("isn't available");
+      await act(async () => trigger.click()); // close the menu again
     } finally {
       keepStartPage("");
       resetStore();
