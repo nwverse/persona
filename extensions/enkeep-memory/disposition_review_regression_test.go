@@ -3,11 +3,15 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
 )
 
 func TestDispositionRejectsWrongCorrectionWithoutReviving(t *testing.T) {
@@ -94,5 +98,59 @@ func TestDispositionRoutePreservesConfirmedOriginalText(t *testing.T) {
 	got := a.ledgerSnapshot().Rules[r.ID]
 	if got.ConfirmedBy != ledger.ConfirmedBySupervisor || got.UserConfirmedText != original {
 		t.Fatalf("route authority=%q original saved=%q", got.ConfirmedBy, got.UserConfirmedText)
+	}
+}
+
+type releaseLedgerMapModel struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (m *releaseLedgerMapModel) Complete(ctx context.Context, req model.Request) (model.Response, error) {
+	if req.Step != "ledger_map" {
+		return model.Response{Text: `{}`}, nil
+	}
+	select {
+	case m.entered <- struct{}{}:
+	default:
+	}
+	select {
+	case <-m.release:
+		return model.Response{Text: `{}`}, nil
+	case <-ctx.Done():
+		return model.Response{}, ctx.Err()
+	}
+}
+
+func TestRunLedgerMapRefusesToOverwriteConcurrentDisposition(t *testing.T) {
+	r := dispRule("rule-r1", ledger.StatusActive)
+	e := dispEntry("entry-a", "2026-12-28")
+	a, _ := newDispositionApp(t, map[string]*entry.Entry{e.ID: e}, r)
+	m := &releaseLedgerMapModel{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	a.c.Model = m
+	result := make(chan error, 1)
+	go func() {
+		_, err := a.runLedgerMap(context.Background(), "2026-12-29", false, true)
+		result <- err
+	}()
+	select {
+	case <-m.entered:
+	case <-time.After(15 * time.Second):
+		t.Fatal("ledger map model did not start")
+	}
+	if _, err := callDecide(a, dispositionDecision{Action: "harden", RuleID: r.ID, ExpectedRevision: dispRev(0)}); err != nil {
+		t.Fatal(err)
+	}
+	close(m.release)
+	select {
+	case err := <-result:
+		if !errors.Is(err, curate.ErrBusy) {
+			t.Fatalf("ledger map error=%v, want curate.ErrBusy", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("ledger map did not finish")
+	}
+	if got := a.ledgerSnapshot().Rules[r.ID]; got.ConfirmedBy != ledger.ConfirmedBySupervisor {
+		t.Fatalf("concurrent disposition was lost: %+v", got)
 	}
 }
