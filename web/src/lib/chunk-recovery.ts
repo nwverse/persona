@@ -63,6 +63,12 @@ export async function staleBuild(error: unknown): Promise<boolean> {
   const named = /(?:https?:\/\/[^\s'")]+)?\/assets\/[^\s'"?#)]+/.exec(msg)?.[0];
   const page = typeof document === "undefined" ? undefined : document;
   const target = named ?? page?.querySelector<HTMLScriptElement>('script[type="module"][src*="assets/"]')?.src;
+  let url: URL;
+  try {
+    url = new URL(target ?? "", page?.baseURI);
+  } catch {
+    return false;
+  }
   if (!target || typeof fetch !== "function") return false;
   // A timer of its own, not AbortSignal.timeout, which older browsers lack (Safari before 16): the reload waits at most
   // ASK_MS for the answer wherever it runs.
@@ -74,7 +80,7 @@ export async function staleBuild(error: unknown): Promise<boolean> {
       resolve(false);
     }, ASK_MS);
   });
-  const ask = fetch(new URL(target, page?.baseURI), { method: "HEAD", cache: "no-store", credentials: "same-origin", signal: abort?.signal }).then(
+  const ask = fetch(url, { method: "HEAD", cache: "no-store", credentials: "same-origin", signal: abort?.signal }).then(
     (r) => r.status === 404 || r.status === 410,
     () => false,
   );

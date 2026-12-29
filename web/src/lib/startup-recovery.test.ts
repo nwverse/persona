@@ -134,6 +134,15 @@ describe("startup and stale-chunk recovery", () => {
     }
   });
 
+  it("reloads when the error names an address that cannot be read", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 404 })));
+    vi.stubGlobal("caches", { delete: async () => true });
+    const reload = vi.fn();
+    expect(reloadForStaleChunk(new TypeError("Failed to fetch dynamically imported module: http://[bad/assets/App-1.js"), reload)).toBe(true);
+    await vi.waitFor(() => expect(reload).toHaveBeenCalledOnce());
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it("does not loop-reload when sessionStorage is blocked and the current navigation is already a reload", () => {
     vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new DOMException("Blocked", "SecurityError"); });
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new DOMException("Blocked", "SecurityError"); });
