@@ -318,6 +318,7 @@ class TaskDomainMigrationHttpTest {
             val made = apiFor(it).setTodoDue(
                 "p1",
                 TodoDue.Day(LocalDate.parse("2026-12-24")),
+                java.time.ZoneOffset.UTC,
             )
             assertEquals("2026-12-24", made.dueDate)
             val write = seen.single { it.method == "PATCH" }
@@ -633,7 +634,11 @@ class TaskDomainMigrationHttpTest {
             upgraded = true
             features.value = setOf("todo_revision", "tasks_contracts_v1")
 
-            api.setTodoDue("old1", TodoDue.Day(LocalDate.parse("2026-12-24")))
+            api.setTodoDue(
+                "old1",
+                TodoDue.Day(LocalDate.parse("2026-12-24")),
+                java.time.ZoneOffset.UTC,
+            )
             assertEquals(
                 1,
                 seen.count { it.method == "PATCH" && it.path == "/api/v1/todos/old1" },
