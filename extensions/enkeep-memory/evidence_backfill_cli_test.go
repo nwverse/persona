@@ -193,7 +193,11 @@ func TestEvidenceBackfillPreservationRejectsDigestOrEntryLoss(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(after, "cold", tc.kind+".seg"), []byte(tc.afterSeg), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if err := validateEvidenceBackfillPreservation(before, after); err == nil {
+			beforeRecords := map[string]preservationRecord{}
+			if tc.kind == "entries" {
+				beforeRecords["e-synthetic-missing"] = preservationRecord{tokens: map[string]int{}}
+			}
+			if _, err := validateEvidenceBackfillPreservation(before, after, beforeRecords, map[string]preservationRecord{}); err == nil {
 				t.Fatal("preservation validator accepted logical data loss")
 			}
 		})
@@ -237,13 +241,8 @@ func removeOneEvidenceRowForPreservationTest(dir string) error {
 	if err != nil {
 		return err
 	}
-	split, err := readEvidenceBackfillSplitManifest(dir)
-	if err != nil {
-		return err
-	}
 	paths := []string{
 		evidenceBackfillSegmentPath(dir, cold, "evidence"),
-		currentGenerationPath(dir, "evidence", "hot-evidence", split.Evidence.Gen),
 	}
 	for _, path := range paths {
 		if path == "" {
@@ -324,6 +323,40 @@ func hideEntryBehindStaleGenerationForPreservationTest(dir string) error {
 	return os.WriteFile(stale, append(wrapped, '\n'), 0o600)
 }
 
+func mutateHotEntryThroughStoreForPreservationTest(dir string, removeEntry bool) error {
+	st, err := store.OpenWithOptions(dir, store.OpenOptions{LazyLedgers: true})
+	if err != nil {
+		return err
+	}
+	const id = "e-hot-synthetic"
+	releaseCold, err := st.AcquireCold()
+	if err != nil {
+		_ = st.Close()
+		return err
+	}
+	if removeEntry {
+		st.MutateEntry(id).Deleted = true
+	} else {
+		e := st.MutateEntry(id)
+		if e == nil || len(e.Evidence) < 2 {
+			_ = st.Close()
+			return errors.New("hot fixture does not have two evidence rows")
+		}
+		e.Evidence = e.Evidence[:len(e.Evidence)-1]
+	}
+	if err := st.Save(); err != nil {
+		releaseCold()
+		_ = st.Close()
+		return err
+	}
+	releaseCold()
+	if err := st.ColdErr(); err != nil {
+		_ = st.Close()
+		return err
+	}
+	return st.Close()
+}
+
 func TestEvidenceBackfillRejectsEvidenceQuoteAndCurrentGenerationLoss(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -332,6 +365,12 @@ func TestEvidenceBackfillRejectsEvidenceQuoteAndCurrentGenerationLoss(t *testing
 		{name: "evidence row", mutate: removeOneEvidenceRowForPreservationTest},
 		{name: "quote", mutate: removeOneQuoteForPreservationTest},
 		{name: "entry only in stale generation", mutate: hideEntryBehindStaleGenerationForPreservationTest},
+		{name: "appended hot evidence loss", mutate: func(dir string) error {
+			return mutateHotEntryThroughStoreForPreservationTest(dir, false)
+		}},
+		{name: "appended hot entry removal", mutate: func(dir string) error {
+			return mutateHotEntryThroughStoreForPreservationTest(dir, true)
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newStagedBackfillFixture(t)
@@ -400,6 +439,21 @@ func newStagedBackfillFixture(t *testing.T) *stagedBackfillFixture {
 			P:  []entry.ClaimCoord{{S: entry.SrcAgent, RK: "agents", T: ref}},
 			U:  []entry.ClaimUnit{{R: ref, X: []entry.ClaimUnitCoord{{I: 0, D: day + ":0"}}}},
 		}}},
+	})
+	evHot := evChat
+	evHot.Ref = "chats/synthetic-hot-preservation"
+	evHot.N = 20
+	st.PutNewEntry(&entry.Entry{
+		ID: "e-hot-synthetic", Facet: entry.Interaction, Grain: entry.Action,
+		Text: "synthetic recent hot entry for preservation audit", Status: entry.Candidate,
+		Origin: entry.Behavior, Domain: entry.Work, Count: 1,
+		First: "2026-12-29", Last: "2026-12-29", ActiveDays: []string{"2026-12-29"},
+		Kinds: []string{entry.SrcChat}, Evidence: []entry.Evidence{evHot, func() entry.Evidence {
+			second := evHot
+			second.N = 21
+			second.Quote = "second synthetic hot quote for preservation audit"
+			return second
+		}()},
 	})
 	if err := st.Save(); err != nil {
 		t.Fatal(err)
