@@ -236,6 +236,9 @@ func TestPhoneFieldLabelsHideUnknownMachineNames(t *testing.T) {
 	if got := tr.fieldLabel("任务推进"); got != "任务推进" {
 		t.Fatalf("ordinary type changed to %q", got)
 	}
+	if got := tr.sourceLabel("seed", ""); got != "最初确认记录" {
+		t.Fatalf("seed source label = %q", got)
+	}
 }
 
 func TestPhoneOwnWordsRankFirstInSamePager(t *testing.T) {

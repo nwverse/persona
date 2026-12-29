@@ -154,6 +154,8 @@ func (t tr) sourceLabel(code, name string) string {
 		return t.s("助手的手写记忆", "The assistant's hand-written memory")
 	case entry.SrcAbout:
 		return t.s("「关于我」", "\"About me\"")
+	case "seed":
+		return t.s("最初确认记录", "confirmed seed record")
 	case entry.SrcChat:
 		return t.s("消息来源 · ", "Messages · ") + name
 	case entry.SrcKB:
