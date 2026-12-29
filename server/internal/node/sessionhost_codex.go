@@ -282,6 +282,10 @@ func (r codexRunner) spawn(n *Node, id, cwd, launcher string, resume, spare bool
 }
 
 func (r codexRunner) handOff(_ string, p *assistantProc, cursor uint64, gp runnerLeases) ([]byte, error) {
+	return r.checkpoint(p, cursor, gp, true)
+}
+
+func (r codexRunner) checkpoint(p *assistantProc, cursor uint64, gp runnerLeases, detach bool) ([]byte, error) {
 	c := p.cx
 	if c == nil || p.runner == nil {
 		return nil, errors.New("not an app-server conversation")
@@ -319,7 +323,9 @@ func (r codexRunner) handOff(_ string, p *assistantProc, cursor uint64, gp runne
 		o.mu.Unlock()
 	}
 	// The ledger goes with the state: nothing of this process answers for the conversation any more.
-	forgetCodexLedger(c)
+	if detach {
+		forgetCodexLedger(c)
+	}
 	return json.Marshal(h)
 }
 

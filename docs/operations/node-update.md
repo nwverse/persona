@@ -405,6 +405,9 @@ Audience: maintainers of the node's handover (`server/internal/node/runner_hando
   `committed` the last one a node took its sessions over from. A generation is taken over only when it is exactly one
   above `committed`, its digest matches, every entry was reattached with its process identity unchanged or finished
   with exit evidence (`before == reattached + finished`), and the host holds nothing the generation does not list.
+  A retry checks only the reserved stdio sessions. Later admissions already have their own readers.
+  A resident exiting before adoption forwards the reservation, merging any readers it detached locally.
+  After a successful adoption even an empty inventory replaces the old one.
 - **Entries.** The stdio host reports each session from the runner's own files: its metadata (host and child identity,
   runtime) and, once the child exited, its `<id>.ended` evidence. The node adds the cursor it let go at (output
   sequence, last input sequence) and the runtime's state (`adapter_blob`; for Claude its handover record).
@@ -443,15 +446,21 @@ Audience: maintainers of the node's handover (`server/internal/node/runner_hando
   answered, and every approval or question the node has not answered with its expiry (a ledger of what was read and
   what was written). The node that takes it over numbers its requests above every earlier id, so a late answer to an
   earlier request is dropped, and asks each unanswered approval again: its interaction id is derived from the request,
-  so the hub keeps the same card, waiting no longer than the original expiry. Its periodic handover record (written
-  under the session id) names no runner, so a node killed outright reclaims app-server runners instead of taking them
-  over.
-- **Failure.** A `Resume` that fails leaves the generation pending and refuses `node.update.confirm`; the update
-  watchdog restores the previous image, which takes the same generation back. A `TakeBack` that fails is final: the
-  sessions it could not account for are released, the rest written as the same generation again and taken back once
-  more (only when it named such sessions: a digest or generation mismatch would fail the same way), and, should that
-  fail too, every session of the generation is released and the generation closed. When the exit handover gate is
-  closed, a starting node closes any pending generation and reclaims its sessions.
+  so the hub keeps the same card, waiting no longer than the original expiry. The periodic record under the session id
+  also carries the app-server checkpoint so startup can match the process key and preserve pending approvals.
+- **Recovery.** A failed generation rename leaves a sealed fallback in `pending.json` when the directory is
+  writable. Startup repairs a missing pointer for the immediate successor and merges verified live records.
+  The `installing` marker spans commit through reader installation. A crash in that interval lets startup
+  carry the committed adapters into the next generation. An ordinary committed snapshot cannot do that.
+  On publication or commit failure the node retries once before keeper adoption. If storage still fails,
+  verified readers resume and the recording loop retries only the disk transaction. The failed update
+  remains unconfirmed. A failed verification can retry surviving entries without killing a replacement by name.
+  Disabling handover still reclaims the runners.
+- **Detached output.** A heartbeat asks an upgraded runner to retain its journal if the CLI exits during
+  transfer. The next reader releases that hold, including at cursor zero. Retention is bounded by the orphan
+  timeout or 15 minutes, whichever is shorter, and explicit shutdown can end it sooner. Old runners ignore
+  the optional field. A v2 reader can parse the snapshot but an older intermediate resident can still lose
+  a pending generation. Avoid rollback during transfer.
 - **Rollback drill injection.** For controlled rollback exercises, a node started with the explicit drill variable
   `PERSONA_HANDOVER_INJECT_VERIFY_FAIL=1` makes the taking-over image's `Resume` Verify stage return a synthetic
   mismatch wrapping `handover.ErrVerify`, which drives the same automatic chain as a real verification failure: the

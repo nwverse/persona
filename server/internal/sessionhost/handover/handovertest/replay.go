@@ -63,7 +63,7 @@ func ReplayCases(t *testing.T, run func(*testing.T, string, int)) {
 		extra int
 	}{
 		{"double", 1}, {"triple", 2}, {"crash", 0}, {"stale", 1},
-		{"commit", 1}, {"publish", 1}, {"pointerCrash", 1},
+		{"commit", 1}, {"persistent", 0}, {"publish", 1}, {"pointerCrash", 1},
 		{"during", 0}, {"after", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -207,4 +207,35 @@ func (r Resident) Codex(t *testing.T, dir string, entry sessionhost.Hosted, extr
 	}
 	entry = snap.Entries[0]
 	return entry
+}
+
+// BlockStorage keeps committed unreadable through both adoption attempts.
+// Restore storage only after the answer arrives on the first connection.
+func (r Resident) BlockStorage(t *testing.T, dir string, record func(context.Context)) func() {
+	t.Helper()
+	root := r.StoreDir(dir)
+	marker := filepath.Join(root, "committed")
+	if err := os.Mkdir(marker, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if err := os.Remove(marker); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		done := make(chan struct{})
+		go func() { defer close(done); record(ctx) }()
+		defer func() { cancel(); <-done }()
+		store := handover.NewStore(root)
+		for {
+			select {
+			case <-ctx.Done():
+				t.Fatal("commit did not recover on the same connection")
+			case <-time.After(50 * time.Millisecond):
+				if gen, err := store.Committed(); err == nil && gen == 1 {
+					return
+				}
+			}
+		}
+	}
 }

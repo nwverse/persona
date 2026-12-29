@@ -129,8 +129,12 @@ func (st Store) Write(s sessionhost.Snapshot) (sessionhost.Snapshot, error) {
 		return sessionhost.Snapshot{}, fmt.Errorf("handover: encode snapshot: %w", err)
 	}
 	if err := writeAtomic(st.genPath(s.Generation), append(data, '\n')); err != nil {
-		return sessionhost.Snapshot{}, fmt.Errorf("handover: write generation %d: %w", s.Generation, err)
+		if backup := st.spare(s); backup != nil {
+			err = errors.Join(err, backup)
+		}
+		return sessionhost.Snapshot{}, fmt.Errorf("%w: write generation %d: %w", ErrPublish, s.Generation, err)
 	}
+	_ = os.Remove(filepath.Join(st.dir, spareFile))
 	if err := writeAtomic(filepath.Join(st.dir, currentFile), genText(s.Generation)); err != nil {
 		return sessionhost.Snapshot{}, fmt.Errorf("%w %d: %w", ErrPublish, s.Generation, err)
 	}

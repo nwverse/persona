@@ -125,12 +125,15 @@ func (r *runnerProcess) start(ctx context.Context, child runnerproto.Child) erro
 	if err != nil {
 		return err
 	}
-	r.attach(c, meta, 0)
+	nodeassistant.W123RunnerAttach(r, c, meta, 0)
 	return nil
 }
 
 // attach makes c the runner's control connection and reads its events, the first one after cursor base.
 func (r *runnerProcess) attach(c *noderunner.Client, meta runnerproto.Metadata, base uint64) {
+	// A companion can be adopted before its first output (base zero).
+	hold := false
+	_ = c.Send(runnerproto.Request{Type: runnerproto.RequestHeartbeat, HoldReplay: &hold})
 	nodeassistant.W123RunnerAttach(r, c, meta, base)
 }
 
@@ -437,11 +440,18 @@ func recordRunners(ctx context.Context, keeper *assistantKeeper) {
 		case <-tick.C:
 		}
 		runnerHandover.Lock()
-		frozen := runnerHandover.frozen
+		frozen, repair := runnerHandover.frozen, runnerHandover.repair
 		runnerHandover.Unlock()
 		if runnerHandoverPossible() && !frozen {
 			recordRunnersOnce(keeper)
 			recordCompanionsOnce() // sessionhost_external.go
+			if repair != nil && repair.Finish() {
+				runnerHandover.Lock()
+				if runnerHandover.repair == repair {
+					runnerHandover.repair = nil
+				}
+				runnerHandover.Unlock()
+			}
 		}
 	}
 }
@@ -455,6 +465,13 @@ func recordRunnersOnce(keeper *assistantKeeper) {
 		o := p.owner.Load()
 		gp := keeper.runnerLeases()
 		rec := p.snapshot(p.runner.appliedCursor(), gp)
+		if adapter, ok := runnerRuntimes[p.runner.runtime].(codexRunner); ok {
+			data, err := adapter.checkpoint(p, rec.LastSeq, gp, false)
+			if err != nil {
+				return true
+			}
+			rec.AppServer = data
+		}
 		// Handed over or ended meanwhile: the final word is not this one's.
 		if err := writeRunnerRecord(o.dir, rec, p.handoverCapable); err != nil {
 			o.logf("runner conv=%s: handover record: %v", short(p.id), err)
@@ -750,7 +767,11 @@ func (n *Node) installRunnerAdoptions() {
 		restore: n.restoreRunner, hosts: func(h sessionhost.Host, snap sessionhost.Snapshot) []sessionhost.Host {
 			return handoverReadHosts(h, snap, herdr)
 		}}
-	adoption.install()
+	if adoption.install() {
+		// One bounded retry before keeper adoption. Even if storage is still
+		// unavailable, verified streams can resume without confirming the update.
+		adoption.install()
+	}
 }
 
 // W123RunnerAttachSink implementation: the root runner keeps its fields and

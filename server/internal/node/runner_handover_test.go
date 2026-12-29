@@ -31,6 +31,7 @@ func resetRunnerHandover(t *testing.T) {
 	reset := func() {
 		stopRunnerExit() // a hot exit's state machine of this test process ends with the test
 		runnerHandover.Lock()
+		runnerHandover.repair = nil
 		runnerHandover.dataDir, runnerHandover.armed, runnerHandover.armedID, runnerHandover.frozen = "", false, "", false
 		runnerHandover.tx, runnerHandover.pending, runnerHandover.adopting, runnerHandover.report = nil, nil, false, nil
 		runnerHandover.Unlock()
@@ -827,7 +828,10 @@ func parkResidentExit(t *testing.T) {
 	t.Cleanup(stop)
 }
 
-var replayResident = handovertest.Resident{StoreDir: runnerHandoverStoreDir, ID: newUUID, RecordPath: runnerRecordPath, Scan: adoptOrReclaimRunnersIn, Exit: func(t *testing.T) { ArmRunnerHandover(""); newAssistantKeeper().stopAll(); parkResidentExit(t) }}
+var replayResident = handovertest.Resident{
+	StoreDir: runnerHandoverStoreDir, ID: newUUID, RecordPath: runnerRecordPath, Scan: adoptOrReclaimRunnersIn,
+	Exit: func(t *testing.T) { ArmRunnerHandover(""); newAssistantKeeper().stopAll(); parkResidentExit(t) },
+}
 
 type blockRunnerCommit = handovertest.BlockRunnerCommit
 
@@ -869,7 +873,7 @@ func TestResidentConsecutiveReplay(t *testing.T) {
 			marker := filepath.Join(runnerHandoverStoreDir(dir), "committed")
 			adoption := runnerAdoption{dir: dir, version: "middle", logf: t.Logf, restore: b.n.restoreRunner,
 				hosts: func(h sessionhost.Host, _ sessionhost.Snapshot) []sessionhost.Host {
-					return []sessionhost.Host{blockRunnerCommit{h, marker}}
+					return []sessionhost.Host{blockRunnerCommit{Host: h, Path: marker}}
 				}}
 			adoption.install()
 			if err := os.Remove(marker); err != nil {
@@ -892,6 +896,10 @@ func TestResidentConsecutiveReplay(t *testing.T) {
 		forwardUnconnected(t, dir, extra)
 		if !alive() {
 			t.Fatal("runner reclaimed before adoption")
+		}
+		var recoverDisk func()
+		if name == "persistent" {
+			recoverDisk = replayResident.BlockStorage(t, dir, func(ctx context.Context) { recordRunners(ctx, b.n.keeper()) })
 		}
 		if name == "during" {
 			// AttachWithTransport joins Serve before draining the keeper.
@@ -923,6 +931,9 @@ func TestResidentConsecutiveReplay(t *testing.T) {
 		}
 		b.n.resumeAssistants(adopted)
 		cliWait(t, "gap replay", func() bool { return deltaHellos(b) > 0 })
+		if recoverDisk != nil {
+			recoverDisk()
+		}
 		total := deltaHellos(b)
 		if name == "during" || name == "after" {
 			exitHot(t, b, "")

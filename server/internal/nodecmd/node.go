@@ -213,6 +213,10 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 			return err
 		}
 		if files == nil {
+			if node.ResidentHandoverSupported {
+				markRestart(log.Default())
+				return (&residentExec{image: image}).exec()
+			}
 			return spawnResidentReplacement(updater.Executable(), dataDir, transport, nil, log.Default())
 		}
 		defer files.Close()
