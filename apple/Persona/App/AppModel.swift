@@ -711,6 +711,7 @@ final class AppModel {
             if visualAnswersDensity != nextDensity { visualAnswersDensity = nextDensity }
             let nextIntelligentUI = assistantConfig?.intelligentUIV1 == true
             if intelligentUIV1Enabled != nextIntelligentUI { intelligentUIV1Enabled = nextIntelligentUI }
+            syncNarrowAssistantConfigProperties()
             DeviceFeatureChannel.record(assistantConfig?.featureDecisions)
             saveSnapshot()
             #if os(iOS)
@@ -728,6 +729,16 @@ final class AppModel {
     var visualAnswersDensity: VisualAnswersDensity = .auto
     /// Narrow Phase 1 seamless HTML container Lab flag (`intelligent_ui_v1`, P5).
     var intelligentUIV1Enabled = false
+    /// Narrow effective leader conversation IDs (excluding main) synced from `assistantConfig` and `conversationPinsPending` (P5).
+    var assistantLeaderIDs: Set<String> = []
+    /// Narrow flag synced from `assistantConfig?.foldRoutineRelayReplies` so chat/speech views avoid coarse observation (P5).
+    var foldRoutineRelayReplies = false
+    /// Narrow flag synced from `assistantConfig?.mainBackgroundToNotifications` so chat/speech views avoid coarse observation (P5).
+    var mainBackgroundToNotifications = false
+    /// Narrow hub-acknowledged leader list (excluding main) backing `savedAssistantLeaders` / `assistantLeaders` without observing `assistantConfig` (P5).
+    var savedAssistantLeadersCache: [String] = []
+    /// Narrow main conversation session ID synced from `assistantConfig?.main` (P5).
+    var assistantMainID: String?
     /// Confirmed by the current assistant; a cached snapshot does not start role requests.
     var collaborationRolesManager: String?
     var collaborationRolesEnabled: Bool { collaborationRolesManager != nil }
@@ -741,7 +752,9 @@ final class AppModel {
     @ObservationIgnored var assistantRoleSnapshotApplied = 0
     /// Per-manager pending optimistic state for ordinary conversation pins, direction-to-pin conversions (#31269),
     /// and unified pin ↔ sidebar tag group transitions (#45539).
-    var conversationPinsPending = ConversationPinsPending()
+    var conversationPinsPending = ConversationPinsPending() {
+        didSet { syncAssistantLeaderIDs() }
+    }
     /// Per-manager pending optimistic state for sidebar conversation groups and per-chat tag overrides (#45539).
     var conversationGroupsPending = ConversationGroupsPending()
     @ObservationIgnored lazy var modelRoles = ModelRolesModel { [weak self] in
@@ -2954,25 +2967,50 @@ final class AppModel {
     @ObservationIgnored var defaultAssistantReads: Set<String> = []
 
     /// Applies state loaded by `SnapshotStore` onto `AppModel`'s private backing stores during cold-start restoration.
+    /// Preserves any live hub state that arrived while the snapshot was decoding off `@MainActor`.
     func applyRestoredSnapshot(_ restored: SnapshotStore.Restored) {
-        for (group, roster) in restored.managerRosters where managerRosters[group] == nil {
+        let activeGroups = Set(groupIDs)
+        for (group, roster) in restored.managerRosters where activeGroups.contains(group) && managerRosters[group] == nil {
             managerRosters[group] = roster
         }
-        rostersKept.formUnion(restored.rostersKept)
-        for (group, state) in restored.assistantByGroup {
+        rostersKept.formUnion(restored.rostersKept.intersection(activeGroups))
+        for (group, state) in restored.assistantByGroup where activeGroups.contains(group) && assistantByGroup[group] == nil {
             assistantByGroup[group] = state
         }
-        for (key, state) in restored.assistantByManager {
+        for (key, state) in restored.assistantByManager where assistantByManager[key] == nil {
             assistantByManager[key] = state
         }
-        machines = restored.machines
-        sessionsByMachine = Dictionary(grouping: restored.sessions.filter { $0.deleted != true }, by: \.machineRef)
-        interactionStore.interactionSourceObservedAt = [:]
-        interactionStore.interactions = Dictionary(restored.interactions.map { ($0.uid, $0) }, uniquingKeysWith: { a, _ in a })
-        assistantConfig = heldAssistant(hub?.group ?? "")
-        _ = keepingUndeletedConversations(restored.sessions)
+        let liveMachineGroups = Set(machines.map(\.group))
+        let restoredMachines = restored.machines.filter { activeGroups.contains($0.group) && !liveMachineGroups.contains($0.group) }
+        if !restoredMachines.isEmpty {
+            machines += restoredMachines
+        }
+        let liveSessionGroups = Set(sessionsByMachine.keys.map(\.group))
+        let activeRestoredSessions = restored.sessions.filter { activeGroups.contains($0.group) && !liveSessionGroups.contains($0.group) }
+        let undeletedRestoredSessions = activeRestoredSessions.filter { $0.deleted != true }
+        if !undeletedRestoredSessions.isEmpty {
+            let grouped = Dictionary(grouping: undeletedRestoredSessions, by: \.machineRef)
+            for (ref, list) in grouped where sessionsByMachine[ref] == nil {
+                sessionsByMachine[ref] = list
+            }
+        }
+        let liveInteractionGroups = Set(interactionStore.interactions.values.map(\.group))
+        let restoredInteractions = restored.interactions.filter { activeGroups.contains($0.group) && !liveInteractionGroups.contains($0.group) }
+        if !restoredInteractions.isEmpty {
+            for ix in restoredInteractions where interactionStore.interactions[ix.uid] == nil {
+                interactionStore.interactions[ix.uid] = ix
+            }
+        }
+        if assistantConfig == nil {
+            assistantConfig = heldAssistant(hub?.group ?? "")
+        }
+        if !activeRestoredSessions.isEmpty {
+            _ = keepingUndeletedConversations(activeRestoredSessions)
+        }
         #if os(iOS)
-        if usesPhoneChats { phoneChats.resume(phoneChatScope, in: self) }
+        if usesPhoneChats, openChat == nil, assistantCurrent == nil {
+            phoneChats.resume(phoneChatScope, in: self)
+        }
         #endif
         followedScope = assistantScope // what was just restored was worked out for it
     }

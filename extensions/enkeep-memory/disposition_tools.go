@@ -88,7 +88,7 @@ func ruleForCorrection(ls *ledger.State, e *entry.Entry) *ledger.LedgerRule {
 func originalCorrectionQuote(st *store.State, e *entry.Entry) (string, bool) {
 	for _, ev := range st.EntryEvidence(e) {
 		q := strings.TrimSpace(st.QuoteOf(ev))
-		if q != "" && entry.IsDirectUserCorrectionEvidenceResolved(ev, st.QuoteHint(ev.Ref), q, true) {
+		if q != "" && entry.IsVerifiedOwnerEvidenceResolved(ev, st.QuoteHint(ev.Ref), q, true) {
 			return q, true
 		}
 	}

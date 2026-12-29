@@ -1020,7 +1020,6 @@ func (a *app) markWrongTool(ctx context.Context, raw json.RawMessage) (string, e
 	// and schedule background drain once the active Daily/Weekly pass releases runMu/St.Lock().
 	unlock, ok := a.c.TryLockPrimary()
 	if !ok {
-		a.warmMemoryPoolAsync()
 		a.scheduleLiveDeltaDrain()
 		return a.queuedLiveDeltaMarkText(ids, unknown), nil
 	}
@@ -1086,7 +1085,6 @@ func (a *app) markWrongTool(ctx context.Context, raw json.RawMessage) (string, e
 
 	if len(marked) > 0 {
 		a.invalidateMemoryCaches("mark_wrong")
-		a.warmMemoryPoolAsync()
 	}
 	if len(marked) == 0 && len(missing) > 0 {
 		return "", fmt.Errorf("mark_wrong: unsupported or unknown id(s): %s", strings.Join(missing, ", "))
