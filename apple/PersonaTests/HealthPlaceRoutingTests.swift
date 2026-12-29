@@ -256,63 +256,26 @@ struct HealthPlaceRoutingTests {
         )) == .readOnlyHistory)
     }
 
-    /// The legacy Health workspace hides intake/strength only when the *resolved* route is the extension
-    /// home. A slot that the resolver falls back on (runtime unsupported, low page version, offline,
-    /// Demo, legacy Manager) must keep every block visible, otherwise both surfaces are empty (#41753 U-Apple-2).
-    @Test func dashboardSectionsHideOnlyForResolvedExtensionHomeRoute() {
-        func input(
-            isDemo: Bool = false,
-            connected: Bool = true,
-            features: Set<String> = ["modules", "module.health", "extension_ui_slots"],
-            hasLegacyModulePage: Bool = true,
-            hasExtensionHomeSlot: Bool = true,
-            extensionSlotsReady: Bool = true,
-            extensionHomeUnsupported: Bool = false,
-            pageVersion: Int = 18
-        ) -> HealthPlaceRouteInput {
-            HealthPlaceRouteInput(
-                isDemo: isDemo,
-                connected: connected,
-                features: features,
-                hasLegacyModulePage: hasLegacyModulePage,
-                hasExtensionHomeSlot: hasExtensionHomeSlot,
-                extensionSlotsReady: extensionSlotsReady,
-                extensionHomeUnsupported: extensionHomeUnsupported,
-                pageVersion: pageVersion
-            )
-        }
+    /// The legacy dashboard keeps every section unless the host explicitly offers the extension home
+    /// as a sibling tab. The pure filter removes only today's intake and strength in that workspace;
+    /// direct sidebar/drawer/iPad openings pass the default `false` and keep the full page (#41753 P1).
+    @Test func dashboardSectionsHideOnlyWhenTheExtensionHomeTabBesideThem() {
+        let all: [HealthItemsModel.SectionID] = [.today, .activity, .trends, .strength]
+        #expect(HealthView.visibleDashboardSections(all, besideExtensionHome: false) == all)
+        #expect(HealthView.visibleDashboardSections(all, besideExtensionHome: true) == [.activity, .trends])
+        #expect(HealthView.visibleDashboardSections([.activity, .trends], besideExtensionHome: true)
+                == [.activity, .trends])
 
-        let cases: [(name: String, input: HealthPlaceRouteInput, expectedMode: HealthPlaceRouteMode)] = [
-            ("extension home available", input(), .extensionHome),
-            ("extension home unsupported at runtime", input(extensionHomeUnsupported: true), .legacy),
-            ("page version below requirement", input(pageVersion: 3), .legacy),
-            ("offline", input(connected: false), .legacy),
-            ("demo", input(isDemo: true), .legacy),
-            ("legacy manager without home slot", input(hasExtensionHomeSlot: false), .legacy),
-            ("health module disabled, data retained",
-             input(features: ["modules", "extension_ui_slots"], hasLegacyModulePage: false, hasExtensionHomeSlot: false),
-             .readOnlyHistory)
-        ]
-
-        for scenario in cases {
-            let mode = HealthPlaceRouteResolver.resolve(scenario.input)
-            #expect(mode == scenario.expectedMode, "\(scenario.name): resolved mode")
-            for section in HealthDashboardSection.allCases {
-                let retired = HealthPlaceRouteResolver.isDashboardSectionRetired(section, input: scenario.input)
-                let expectedRetired: Bool
-                switch section {
-                case .today, .strength:
-                    expectedRetired = scenario.expectedMode == .extensionHome
-                case .activity, .trends:
-                    expectedRetired = false
-                }
-                #expect(retired == expectedRetired,
-                        "\(scenario.name): \(section) retirement (mode \(mode))")
-            }
-            // The mode-based entry point must agree with the input-based one.
-            #expect(HealthPlaceRouteResolver.isDashboardSectionRetired(.today, mode: mode)
-                    == HealthPlaceRouteResolver.isDashboardSectionRetired(.today, input: scenario.input))
-        }
+        // The host context defaults to a direct page with no extension-home tab beside it.
+        let context = PersonaHostApp.ShellContext(
+            disabled: false,
+            launcher: .constant(nil),
+            launcherModel: .constant(nil),
+            mode: .constant(""),
+            effort: .constant(""),
+            send: { _, _ in }
+        )
+        #expect(context.besideExtensionHome == false)
     }
 
     @Test func extensionHomeProbeUsesDefaultManagerWhenSecondaryManagerIsSelected() async {
