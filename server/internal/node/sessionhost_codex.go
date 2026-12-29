@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/noderunner/runnerproto"
@@ -100,7 +100,7 @@ type codexHandover struct {
 
 // codexProtocolLedger keeps what codexConn itself does not: the app-server's own requests the node has not answered.
 type codexProtocolLedger struct {
-	nodekit.CodexLedger[codexPendingAsk]
+	codexask.Ledger[codexPendingAsk]
 }
 
 func (l *codexProtocolLedger) asked(a codexPendingAsk)    { l.Asked(string(a.ID), a.Params, a) }
@@ -419,7 +419,7 @@ func (r codexRunner) restore(ctx context.Context, n *Node, entry sessionhost.Hos
 	n.publishSession(p)
 	liveAssistants.Store(p, struct{}{})
 	for _, a := range h.Asks { // before anything is read: the end of their turn must find them
-		if h.EndedTurnID == "" || nodekit.CodexAskTurn(a.Params) != h.EndedTurnID {
+		if h.EndedTurnID == "" || codexask.AskTurn(a.Params) != h.EndedTurnID {
 			c.resumeCodexAsk(ledger, a, func(ctx context.Context) { runner.streams.AwaitApplied(ctx, client.OutSeq(), runnerHandoverWithin) })
 		}
 	}

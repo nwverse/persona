@@ -1,4 +1,4 @@
-package nodekit
+package codexask
 
 import (
 	"encoding/json"
@@ -6,8 +6,8 @@ import (
 	"testing"
 )
 
-func TestCodexLedgerForgetsOnlyTheEndedTurn(t *testing.T) {
-	var l CodexLedger[string]
+func TestLedgerForgetsOnlyTheEndedTurn(t *testing.T) {
+	var l Ledger[string]
 	for id, params := range map[string]string{`"a"`: `{"turnId":"turn-1"}`, `"b"`: `{"turnId":"turn-2"}`, `3`: `{"message":"no turn"}`} {
 		l.Asked(id, json.RawMessage(params), id)
 	}

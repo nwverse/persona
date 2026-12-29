@@ -1,4 +1,4 @@
-package nodekit
+package codexask
 
 import (
 	"encoding/json"
@@ -7,39 +7,41 @@ import (
 	"sync"
 )
 
-// CodexAskTurn is the turn a request of the app-server's own names, "" for one that belongs to no turn.
-func CodexAskTurn(params json.RawMessage) string {
-	var r codexRequest
+// AskTurn is the turn a request of the app-server's own names, "" for one that belongs to no turn.
+func AskTurn(params json.RawMessage) string {
+	var r struct {
+		TurnID string `json:"turnId"`
+	}
 	if json.Unmarshal(params, &r) != nil {
 		return ""
 	}
 	return r.TurnID
 }
 
-// CodexLedger keeps every request of an app-server's own, as the caller describes it, from the moment it is read
+// Ledger keeps every request of an app-server's own, as the caller describes it, from the moment it is read
 // until an answer was written or its turn ended. The zero value is ready to use.
-type CodexLedger[A any] struct {
+type Ledger[A any] struct {
 	mu   sync.Mutex
-	asks map[string]codexAsk[A] // by the request's raw id
+	asks map[string]ledgerAsk[A] // by the request's raw id
 }
 
-type codexAsk[A any] struct {
+type ledgerAsk[A any] struct {
 	turn string
 	ask  A
 }
 
 // Asked notes a request that was read.
-func (l *CodexLedger[A]) Asked(id string, params json.RawMessage, ask A) {
+func (l *Ledger[A]) Asked(id string, params json.RawMessage, ask A) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.asks == nil {
-		l.asks = map[string]codexAsk[A]{}
+		l.asks = map[string]ledgerAsk[A]{}
 	}
-	l.asks[id] = codexAsk[A]{turn: CodexAskTurn(params), ask: ask}
+	l.asks[id] = ledgerAsk[A]{turn: AskTurn(params), ask: ask}
 }
 
-// codexAnswers is the request a line written to the app-server answers (an id, no method), "" for any other line.
-func codexAnswers(line []byte) string {
+// answers is the request a line written to the app-server answers (an id, no method), "" for any other line.
+func answers(line []byte) string {
 	var m struct {
 		ID     json.RawMessage `json:"id"`
 		Method string          `json:"method"`
@@ -51,20 +53,20 @@ func codexAnswers(line []byte) string {
 }
 
 // Stale says whether line answers a request nobody waits for any more: its turn ended, or it was answered.
-func (l *CodexLedger[A]) Stale(line []byte) bool {
-	id := codexAnswers(line)
+func (l *Ledger[A]) Stale(line []byte) bool {
+	id := answers(line)
 	return id != "" && !l.Open(id)
 }
 
 // Wrote notes a line written to the app-server: an answer settles its request.
-func (l *CodexLedger[A]) Wrote(line []byte) {
+func (l *Ledger[A]) Wrote(line []byte) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	delete(l.asks, codexAnswers(line))
+	delete(l.asks, answers(line))
 }
 
 // Open says whether the request still waits for an answer.
-func (l *CodexLedger[A]) Open(id string) bool {
+func (l *Ledger[A]) Open(id string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	_, ok := l.asks[id]
@@ -73,7 +75,7 @@ func (l *CodexLedger[A]) Open(id string) bool {
 
 // TurnCompleted drops the requests of the turn a turn/completed notification ends, whichever way it ended: the
 // app-server no longer waits for them, and a handover must not ask them again. It returns their ids.
-func (l *CodexLedger[A]) TurnCompleted(params json.RawMessage) (ids []string) {
+func (l *Ledger[A]) TurnCompleted(params json.RawMessage) (ids []string) {
 	var p struct {
 		Turn struct {
 			ID string `json:"id"`
@@ -94,7 +96,7 @@ func (l *CodexLedger[A]) TurnCompleted(params json.RawMessage) (ids []string) {
 }
 
 // Pending is every unanswered request, ordered by id.
-func (l *CodexLedger[A]) Pending() []A {
+func (l *Ledger[A]) Pending() []A {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	out := make([]A, 0, len(l.asks))
