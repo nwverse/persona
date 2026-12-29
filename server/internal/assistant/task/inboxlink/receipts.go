@@ -108,7 +108,11 @@ func (b *ForwardLedger) Claim(ctx context.Context, st ForwardStore, item, task, 
 		if !same(r) {
 			continue
 		}
-		if r.TodoID.String() != task || r.SessionID == "" || r.MachineID == "" {
+		if r.TodoID.String() != task {
+			// The new owner may request verification, never resend this event.
+			return false, &r, nil
+		}
+		if r.SessionID == "" || r.MachineID == "" {
 			return false, nil, nil
 		}
 		retry = &r

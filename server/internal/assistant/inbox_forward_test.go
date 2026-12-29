@@ -1187,6 +1187,23 @@ func TestInboxForwardSuspendsUncertainRetry(t *testing.T) {
 			if len(sentToAgent(f)) != before || it.TodoForward != nil || hasFallbackDelivery(s, f, "conv1", it.ID) {
 				t.Fatal("uncertain send changed destination or woke an ineligible worker")
 			}
+			s.forwardInboxToTodos(t.Context())
+			rows, err := s.feedItems(t.Context(), "conv1", time.Time{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			notices := 0
+			for _, row := range rows {
+				if row.Kind == feedNotice && strings.Contains(string(row.Body), "/pull/777") {
+					notices++
+				}
+				if row.Kind == feedRouted && strings.Contains(string(row.Body), todoForwardUncertain) {
+					t.Fatal("preparation exposed as a delivery")
+				}
+			}
+			if change == "release" && notices != 1 || change == "park" && notices != 0 {
+				t.Fatalf("verification notices after %s: %d", change, notices)
+			}
 			s.todos.mu.Lock()
 			s.todos.todos[task.ID].Supervision = task.Supervision
 			s.todos.todos[task.ID].Agents[0].ReleasedAt = nil
