@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -135,7 +138,7 @@ func RunEvidenceBackfillCLI(opts EvidenceBackfillCLIOptions) (EvidenceBackfillCL
 	return rep, nil
 }
 
-func runEvidenceBackfillStaged(opts EvidenceBackfillCLIOptions, raw []byte, rows []store.EvidenceBackfillRow, rep EvidenceBackfillCLIReport) (EvidenceBackfillCLIReport, error) {
+func runEvidenceBackfillStaged(opts EvidenceBackfillCLIOptions, raw []byte, rows []store.EvidenceBackfillRow, rep EvidenceBackfillCLIReport) (retRep EvidenceBackfillCLIReport, retErr error) {
 	started := time.Now()
 	timing := &EvidenceBackfillTiming{}
 	rep.Timing = timing
@@ -183,14 +186,23 @@ func runEvidenceBackfillStaged(opts EvidenceBackfillCLIOptions, raw []byte, rows
 			_ = stStore.Close()
 		}
 	}()
-	stStore.NoEvents = true
 	stStore.SetColdKeep(tierColdKeep(staging))
 	if pending, _ := stStore.LiveDelta().PendingUpTo(); len(pending) > 0 {
 		return rep, fmt.Errorf("live delta has %d pending event(s); drain before backfill", len(pending))
 	}
-	if err := stStore.EnsureColdFor(); err != nil {
-		return rep, fmt.Errorf("load cold tier: %w", err)
+	releaseCold, err := stStore.AcquireCold()
+	if err != nil {
+		return rep, fmt.Errorf("acquire cold tier: %w", err)
 	}
+	coldReleased := false
+	defer func() {
+		if !coldReleased {
+			releaseCold()
+			if cerr := stStore.ColdErr(); cerr != nil && retErr == nil {
+				retErr = fmt.Errorf("release cold tier: %w", cerr)
+			}
+		}
+	}()
 	st := stStore.S
 
 	var ls *ledger.State
@@ -210,6 +222,11 @@ func runEvidenceBackfillStaged(opts EvidenceBackfillCLIOptions, raw []byte, rows
 	rep.AlreadyTarget = plan.AllTarget && !plan.AllExpected
 	rep.Changed = len(plan.Changes)
 	if len(plan.Changes) == 0 {
+		releaseCold()
+		coldReleased = true
+		if cerr := stStore.ColdErr(); cerr != nil {
+			return rep, fmt.Errorf("release cold tier: %w", cerr)
+		}
 		closed = true
 		if err := stStore.Close(); err != nil {
 			return rep, fmt.Errorf("close staged state: %w", err)
@@ -247,8 +264,6 @@ func runEvidenceBackfillStaged(opts EvidenceBackfillCLIOptions, raw []byte, rows
 		lr, _ = ledger.RecomputeProvenanceCacheForSessions(ls, st, nil, plan.AffectedEntries)
 		rep.LedgerCache = &lr
 	}
-	// Event suppression must not disable Save's normal cold retier and member-summary rebuild.
-	stStore.NoEvents = false
 	if err := stStore.Save(); err != nil {
 		return rep, fmt.Errorf("save staged state: %w", err)
 	}
@@ -258,6 +273,11 @@ func runEvidenceBackfillStaged(opts EvidenceBackfillCLIOptions, raw []byte, rows
 		}
 	}
 	timing.ApplySaveMS = time.Since(applyStarted).Milliseconds()
+	releaseCold()
+	coldReleased = true
+	if cerr := stStore.ColdErr(); cerr != nil {
+		return rep, fmt.Errorf("release cold tier: %w", cerr)
+	}
 	if err := stStore.Close(); err != nil {
 		return rep, fmt.Errorf("close staged state: %w", err)
 	}
@@ -268,9 +288,15 @@ func runEvidenceBackfillStaged(opts EvidenceBackfillCLIOptions, raw []byte, rows
 	if err != nil {
 		return rep, fmt.Errorf("reopen staged state: %w", err)
 	}
-	if err := reopened.EnsureColdFor(); err != nil {
+	releasedReopenedCold, err := reopened.AcquireCold()
+	if err != nil {
 		_ = reopened.Close()
-		return rep, fmt.Errorf("reopen staged cold tier: %w", err)
+		return rep, fmt.Errorf("acquire reopened cold tier: %w", err)
+	}
+	releasedReopenedCold()
+	if cerr := reopened.ColdErr(); cerr != nil {
+		_ = reopened.Close()
+		return rep, fmt.Errorf("release reopened cold tier: %w", cerr)
 	}
 	if err := reopened.Close(); err != nil {
 		return rep, fmt.Errorf("close reopened state: %w", err)
@@ -281,6 +307,10 @@ func runEvidenceBackfillStaged(opts EvidenceBackfillCLIOptions, raw []byte, rows
 		}
 	}
 	timing.ReopenVerifyMS = time.Since(reopenStarted).Milliseconds()
+
+	if err := validateEvidenceBackfillPreservation(opts.StateDir, staging); err != nil {
+		return rep, err
+	}
 
 	manifestStarted := time.Now()
 	if err := os.WriteFile(filepath.Join(backupRoot, "input.jsonl"), raw, 0o600); err != nil {
@@ -438,6 +468,176 @@ func copyDirectory(src, dst string) error {
 		}
 		return closeErr
 	})
+}
+
+type evidenceBackfillColdManifest struct {
+	Segments []struct {
+		Kind string `json:"kind"`
+		File string `json:"file"`
+	} `json:"segments"`
+	Counts struct {
+		DigestBodies int `json:"digest_bodies"`
+		PersonKeys   int `json:"person_keys"`
+	} `json:"counts"`
+}
+
+func readEvidenceBackfillColdManifest(dir string) (*evidenceBackfillColdManifest, error) {
+	raw, err := os.ReadFile(filepath.Join(dir, "cold", "manifest.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return &evidenceBackfillColdManifest{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var man evidenceBackfillColdManifest
+	if err := json.Unmarshal(raw, &man); err != nil {
+		return nil, fmt.Errorf("parse cold manifest: %w", err)
+	}
+	return &man, nil
+}
+
+func evidenceBackfillSegmentPath(dir string, man *evidenceBackfillColdManifest, kind string) string {
+	for _, seg := range man.Segments {
+		if seg.Kind == kind {
+			return filepath.Join(dir, "cold", seg.File)
+		}
+	}
+	return ""
+}
+
+func validateEvidenceBackfillPreservation(beforeDir, afterDir string) error {
+	before, err := readEvidenceBackfillColdManifest(beforeDir)
+	if err != nil {
+		return err
+	}
+	after, err := readEvidenceBackfillColdManifest(afterDir)
+	if err != nil {
+		return err
+	}
+	if after.Counts.DigestBodies < before.Counts.DigestBodies {
+		return fmt.Errorf("cold digest-body count decreased %d -> %d; refusing swap", before.Counts.DigestBodies, after.Counts.DigestBodies)
+	}
+	if after.Counts.PersonKeys < before.Counts.PersonKeys {
+		return fmt.Errorf("cold person-index count decreased %d -> %d; refusing swap", before.Counts.PersonKeys, after.Counts.PersonKeys)
+	}
+	if before.Counts.DigestBodies > 0 {
+		beforePath := evidenceBackfillSegmentPath(beforeDir, before, "digest_bodies")
+		afterPath := evidenceBackfillSegmentPath(afterDir, after, "digest_bodies")
+		if beforePath == "" || afterPath == "" {
+			return errors.New("cold digest-body segment missing from manifest; refusing swap")
+		}
+		bodiesBefore, err := readColdDigestBodies(beforePath)
+		if err != nil {
+			return err
+		}
+		bodiesAfter, err := readColdDigestBodies(afterPath)
+		if err != nil {
+			return err
+		}
+		for key, want := range bodiesBefore {
+			got, ok := bodiesAfter[key]
+			if !ok {
+				return fmt.Errorf("cold digest body %q disappeared; refusing swap", key)
+			}
+			if !reflect.DeepEqual(want, got) {
+				return fmt.Errorf("cold digest body %q changed outside evidence recomputation; refusing swap", key)
+			}
+		}
+	}
+	beforeIDs, err := allStateEntryIDs(beforeDir, before)
+	if err != nil {
+		return fmt.Errorf("index original entries: %w", err)
+	}
+	afterIDs, err := allStateEntryIDs(afterDir, after)
+	if err != nil {
+		return fmt.Errorf("index staged entries: %w", err)
+	}
+	for id := range beforeIDs {
+		if !afterIDs[id] {
+			return fmt.Errorf("entry %q disappeared from hot and cold tiers; refusing swap", id)
+		}
+	}
+	return nil
+}
+
+func readColdDigestBodies(path string) (map[string]any, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	out := map[string]any{}
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal(line, &rec); err != nil {
+			return nil, fmt.Errorf("parse cold digest segment: %w", err)
+		}
+		key, _ := rec["k"].(string)
+		if key == "" {
+			return nil, errors.New("cold digest record without key")
+		}
+		out[key] = rec
+	}
+	return out, sc.Err()
+}
+
+func allStateEntryIDs(dir string, cold *evidenceBackfillColdManifest) (map[string]bool, error) {
+	ids := map[string]bool{}
+	stateRaw, err := os.ReadFile(filepath.Join(dir, "state.json"))
+	if err == nil {
+		var state struct {
+			Entries map[string]json.RawMessage `json:"entries"`
+		}
+		if err := json.Unmarshal(stateRaw, &state); err != nil {
+			return nil, err
+		}
+		for id := range state.Entries {
+			ids[id] = true
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	hotPaths, err := filepath.Glob(filepath.Join(dir, "entries", "hot-entries-gen-*.jsonl"))
+	if err != nil {
+		return nil, err
+	}
+	if coldPath := evidenceBackfillSegmentPath(dir, cold, "entries"); coldPath != "" {
+		hotPaths = append(hotPaths, coldPath)
+	}
+	for _, path := range hotPaths {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
+		for sc.Scan() {
+			var rec struct {
+				ID string `json:"id"`
+			}
+			if err := json.Unmarshal(sc.Bytes(), &rec); err != nil {
+				_ = f.Close()
+				return nil, err
+			}
+			if rec.ID != "" {
+				ids[rec.ID] = true
+			}
+		}
+		if err := sc.Err(); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		if err := f.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return ids, nil
 }
 
 func writeTreeSHA256(root, manifest string) error {

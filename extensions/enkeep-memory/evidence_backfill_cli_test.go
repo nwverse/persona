@@ -150,6 +150,56 @@ func TestDefaultEvidenceBackupRootLivesInExtensionsBackups(t *testing.T) {
 	}
 }
 
+func TestEvidenceBackfillPreservationRejectsDigestOrEntryLoss(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		beforeManifest string
+		afterManifest  string
+		beforeSeg      string
+		afterSeg       string
+		kind           string
+	}{
+		{
+			name: "digest body", kind: "digest_bodies",
+			beforeManifest: `{"segments":[{"kind":"digest_bodies","file":"digest_bodies.seg"}],"counts":{"digest_bodies":1}}`,
+			afterManifest:  `{"segments":[{"kind":"digest_bodies","file":"digest_bodies.seg"}],"counts":{"digest_bodies":0}}`,
+			beforeSeg:      `{"k":"digest-synthetic","points":[{"text":"synthetic"}]}`, afterSeg: "",
+		},
+		{
+			name: "entry", kind: "entries",
+			beforeManifest: `{"segments":[{"kind":"entries","file":"entries.seg"}],"counts":{}}`,
+			afterManifest:  `{"segments":[{"kind":"entries","file":"entries.seg"}],"counts":{}}`,
+			beforeSeg:      `{"id":"e-synthetic-missing"}`, afterSeg: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := t.TempDir()
+			before := filepath.Join(parent, "before")
+			after := filepath.Join(parent, "after")
+			for _, dir := range []string{before, after} {
+				if err := os.MkdirAll(filepath.Join(dir, "cold"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(before, "cold", "manifest.json"), []byte(tc.beforeManifest), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(after, "cold", "manifest.json"), []byte(tc.afterManifest), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(before, "cold", tc.kind+".seg"), []byte(tc.beforeSeg+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(after, "cold", tc.kind+".seg"), []byte(tc.afterSeg), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := validateEvidenceBackfillPreservation(before, after); err == nil {
+				t.Fatal("preservation validator accepted logical data loss")
+			}
+		})
+	}
+}
+
 type stagedBackfillFixture struct {
 	parent     string
 	stateDir   string
@@ -185,6 +235,10 @@ func newStagedBackfillFixture(t *testing.T) *stagedBackfillFixture {
 	st, err := store.OpenWithOptions(stateDir, store.OpenOptions{})
 	if err != nil {
 		t.Fatal(err)
+	}
+	st.S.Digests["chats/synthetic@2026-08-01"] = &store.Digest{
+		Chat: "chats/synthetic", Day: day, Key: "synthetic-digest-key",
+		Points: []store.Point{{Text: "synthetic digest point"}}, Items: []string{"i-synthetic-digest"},
 	}
 	st.PutNewEntry(&entry.Entry{
 		ID: "e-cold-synthetic", Facet: entry.Interaction, Grain: entry.Action,
@@ -307,7 +361,8 @@ func TestEvidenceBackfillStagedColdApplyAndExactRestore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.EnsureColdFor(); err != nil {
+	releaseCold, err := st.AcquireCold()
+	if err != nil {
 		t.Fatal(err)
 	}
 	e := st.S.Entries["e-cold-synthetic"]
@@ -318,6 +373,16 @@ func TestEvidenceBackfillStagedColdApplyAndExactRestore(t *testing.T) {
 	if got := e.Claims.G[0].P[0].Ow; got != -1 {
 		_ = st.Close()
 		t.Fatalf("cold legacy coordinate Ow=%d, want -1", got)
+	}
+	d := st.S.Digests["chats/synthetic@2026-08-01"]
+	if d == nil || len(d.Points) != 1 || len(d.Items) != 1 || d.Points[0].Text != "synthetic digest point" {
+		releaseCold()
+		_ = st.Close()
+		t.Fatalf("cold digest body lost after apply: %+v", d)
+	}
+	releaseCold()
+	if err := st.ColdErr(); err != nil {
+		t.Fatal(err)
 	}
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
