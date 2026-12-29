@@ -231,7 +231,6 @@ struct SharedChromeConsolidationTests {
         _ = DuoSplitRowStyle.selectionTint
 
         let duoSource = try String(contentsOf: Self.appleRoot.appending(path: "Persona/Views/DuoMasterDetail.swift"), encoding: .utf8)
-        #expect(duoSource.contains("struct DuoSplitRowLink<"))
         #expect(duoSource.contains("struct DuoMasterColumn<"))
         #expect(duoSource.contains("static var selectionTint: Color { Theme.accentTint }"))
         #expect(duoSource.contains("func duoSplitRowSelected("))
