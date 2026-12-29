@@ -86,17 +86,13 @@ func TestConversationFeedToAnExtension(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := e.s.appendFeedAt(ctx, "conv1", feedTask, task.ID, nil, time.Now()); err != nil {
-				t.Fatal(err)
-			}
+			keepFeed(t, e.s, "conv1", feedTask, task.ID, nil, time.Now())
 			e.must("PUT", "/api/v1/todos/"+task.ID+"/agents/server/"+sid, "")
 			return task.ID
 		}
 		feed := func(conversation, kind, ref string, body any) {
 			t.Helper()
-			if _, err := e.s.appendFeedAt(ctx, conversation, kind, ref, body, time.Now()); err != nil {
-				t.Fatal(err)
-			}
+			keepFeed(t, e.s, conversation, kind, ref, body, time.Now())
 		}
 		plan := func(id string, tasks ...PlanTask) {
 			t.Helper()
@@ -196,16 +192,13 @@ func TestConversationFeedToAnExtension(t *testing.T) {
 func TestFeedOfAHealthChatUnderASessionStartedUnderItsID(t *testing.T) {
 	const notice = "Switched to the sleep-clinic model for the follow-up"
 	todoStores(t, func(t *testing.T, e *todoEnv, database *db.DB) {
-		ctx := context.Background()
 		setSettings(t, e.s, func(v *Settings) { v.Main = "conv1" })
 		main, h0 := scopeSession("conv1", "Persona", ""), scopeSession("h0", "Sleep", identity.HealthDir("/home/owner"))
 		main.Assistant, h0.Assistant = true, true
 		e.sessions("server", main, h0) // h0 noted in the space; h1 never noted
 		waitFor(t, "the notes written", e.s.listedSpacesWritten)
 		for _, id := range []string{"h0", "h1", "conv1"} {
-			if _, err := e.s.appendFeedAt(ctx, id, feedNotice, "", map[string]string{"text": notice}, time.Now().UTC()); err != nil {
-				t.Fatal(err)
-			}
+			keepFeed(t, e.s, id, feedNotice, "", map[string]string{"text": notice}, time.Now().UTC())
 		}
 		if database != nil { // the manager starts again: what it noted is read from the store
 			e = newTodoEnv(t, database)
@@ -240,10 +233,7 @@ func TestFeedPlanRefreshChecksStoredVisibilityBeforeProjection(t *testing.T) {
 	if err := e.s.savePlan(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
-	item, err := e.s.appendFeedAt(ctx, plan.Conversation, feedPlan, plan.ID, map[string]any{"plan": plan}, at)
-	if err != nil {
-		t.Fatal(err)
-	}
+	item := keepFeed(t, e.s, plan.Conversation, feedPlan, plan.ID, map[string]any{"plan": plan}, at)
 	plan.Tasks[0] = PlanTask{Title: "Check the public checklist", Cwd: "/home/owner/checklist"}
 	plan.State = planStarted
 	if moved, err := e.s.movePlanVersion(ctx, plan, planOpen, nil); err != nil || !moved {
@@ -286,9 +276,7 @@ func TestFeedOfNeverNotedChatIsNotToldByAnotherComputersAssistantRow(t *testing.
 
 		e.s.originSet(ctx, "studio", "conv_far", OriginLarkAgent, "", "")
 		for _, id := range []string{"h1", "conv_far", "conv1"} {
-			if _, err := e.s.appendFeedAt(ctx, id, feedNotice, "", map[string]string{"text": notice}, time.Now().UTC()); err != nil {
-				t.Fatal(err)
-			}
+			keepFeed(t, e.s, id, feedNotice, "", map[string]string{"text": notice}, time.Now().UTC())
 		}
 
 		devs.setSessions("server", []proto.Session{main})
@@ -350,7 +338,6 @@ func TestConversationFeedViewsToAnExtension(t *testing.T) {
 	}
 	e := newTodoEnv(t, st)
 	e.sessions("server", scopeListed()...)
-	ctx := context.Background()
 	for _, entry := range []struct {
 		conv, ref string
 		body      any
@@ -360,9 +347,7 @@ func TestConversationFeedViewsToAnExtension(t *testing.T) {
 		{"conv1", "", map[string]any{"view": map[string]any{"title": "Missing ref view"}}},
 		{"h0", healthChatID, map[string]any{"view": map[string]any{"id": healthChatID, "title": "Sleep review"}}},
 	} {
-		if _, err := e.s.appendFeedAt(ctx, entry.conv, assistantwire.FeedView, entry.ref, entry.body, at); err != nil {
-			t.Fatal(err)
-		}
+		keepFeed(t, e.s, entry.conv, assistantwire.FeedView, entry.ref, entry.body, at)
 	}
 
 	for _, q := range []string{"", "?paginate=1"} {
@@ -537,9 +522,7 @@ func TestConversationFeedDigestsFilteredForExtension(t *testing.T) {
 		},
 		FailedTotal: 5,
 	}
-	if _, err := e.s.appendFeedAt(ctx, "conv1", feedToday, "2026-12-03", today, at); err != nil {
-		t.Fatal(err)
-	}
+	keepFeed(t, e.s, "conv1", feedToday, "2026-12-03", today, at)
 
 	// Append Brief item exercising every section, including handled accept row and provider contributions.
 	brief := extBriefBody{
@@ -631,20 +614,12 @@ func TestConversationFeedDigestsFilteredForExtension(t *testing.T) {
 			},
 		},
 	}
-	if _, err := e.s.appendFeedAt(ctx, "conv1", modapi.FeedKindBrief, "routine_shown", json.RawMessage(append(mustMarshal(brief)[:len(mustMarshal(brief))-1], []byte(`,"topic_progress":[{"conversation_id":"conv1","topic_id":"topic-private","title":"Private topic","changed":"Private topic delta"}]}`)...)), at.Add(time.Second)); err != nil {
-		t.Fatal(err)
-	}
+	keepFeed(t, e.s, "conv1", modapi.FeedKindBrief, "routine_shown", json.RawMessage(append(mustMarshal(brief)[:len(mustMarshal(brief))-1], []byte(`,"topic_progress":[{"conversation_id":"conv1","topic_id":"topic-private","title":"Private topic","changed":"Private topic delta"}]}`)...)), at.Add(time.Second))
 	// A brief whose ref belongs to a hidden-space routine must be omitted whole.
-	if _, err := e.s.appendFeedAt(ctx, "conv1", modapi.FeedKindBrief, "routine_health", extBriefBody{Title: "Health routine brief title"}, at.Add(2*time.Second)); err != nil {
-		t.Fatal(err)
-	}
+	keepFeed(t, e.s, "conv1", modapi.FeedKindBrief, "routine_health", extBriefBody{Title: "Health routine brief title"}, at.Add(2*time.Second))
 	// Malformed digest bodies must fail closed.
-	if _, err := e.s.appendFeedAt(ctx, "conv1", feedToday, "2026-12-04", json.RawMessage(`"not-an-object"`), at.Add(3*time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := e.s.appendFeedAt(ctx, "conv1", modapi.FeedKindBrief, "bad_brief", json.RawMessage(`"not-an-object"`), at.Add(4*time.Second)); err != nil {
-		t.Fatal(err)
-	}
+	keepFeed(t, e.s, "conv1", feedToday, "2026-12-04", json.RawMessage(`"not-an-object"`), at.Add(3*time.Second))
+	keepFeed(t, e.s, "conv1", modapi.FeedKindBrief, "bad_brief", json.RawMessage(`"not-an-object"`), at.Add(4*time.Second))
 
 	hiddenWords := []string{
 		hiddenTodo,

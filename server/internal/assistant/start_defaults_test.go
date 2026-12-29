@@ -1381,23 +1381,13 @@ func TestStoredCodexFallbackRowsLeaveConversation(t *testing.T) {
 			todo := Todo{ID: "todo_effort", Origin: "owner"}
 			putTodo(s, todo)
 			text := i18n.T(lang, "assistant-tasks.codex_effort_terminal")
-			if _, err := s.appendFeedAt(ctx, todo.Origin, feedReport, todo.ID, reportBody{Kind: upReportProgress, Text: text}, time.Now()); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := s.appendFeedAt(ctx, todo.Origin, feedNotice, todo.ID, noticeBody{Text: text}, time.Now()); err != nil {
-				t.Fatal(err)
-			}
+			keepFeed(t, s, todo.Origin, feedReport, todo.ID, reportBody{Kind: upReportProgress, Text: text}, time.Now())
+			keepFeed(t, s, todo.Origin, feedNotice, todo.ID, noticeBody{Text: text}, time.Now())
 			if _, err := s.appendFeedOnce(ctx, "feed_codex_effort_0011", todo.Origin, feedNotice, todo.ID, noticeBody{Text: "An earlier wording"}); err != nil {
 				t.Fatal(err)
 			}
-			other, err := s.appendFeedAt(ctx, todo.Origin, feedNotice, todo.ID, noticeBody{Text: "The task moved to another computer."}, time.Now())
-			if err != nil {
-				t.Fatal(err)
-			}
-			done, err := s.appendFeedAt(ctx, todo.Origin, feedReport, todo.ID, reportBody{Kind: upReportDone, Text: "Export verified."}, time.Now())
-			if err != nil {
-				t.Fatal(err)
-			}
+			other := keepFeed(t, s, todo.Origin, feedNotice, todo.ID, noticeBody{Text: "The task moved to another computer."}, time.Now())
+			done := keepFeed(t, s, todo.Origin, feedReport, todo.ID, reportBody{Kind: upReportDone, Text: "Export verified."}, time.Now())
 			check := func(items []assistantwire.FeedItem, err error) {
 				t.Helper()
 				if err != nil {

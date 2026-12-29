@@ -150,8 +150,11 @@ func TestTodayTimeoutThenConfirmedEmpty(t *testing.T) {
 
 func TestTodayReleasesDateAndCalendar(t *testing.T) {
 	// Longer than the one-second fast-read window, so the slow path keeps the
-	// calendar key until its bounded read returns.
-	h := &calendarHost{delay: 1500 * time.Millisecond}
+	// calendar key until its bounded read returns. An explicit empty meeting
+	// list makes the calendar ready (zero events), not unavailable, so a second
+	// opener that arrives after the read cannot legitimately start another one.
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	h := &calendarHost{delay: 1500 * time.Millisecond, meetings: []connector.SnapshotMeeting{}}
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	for range 2 {
@@ -159,7 +162,7 @@ func TestTodayReleasesDateAndCalendar(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			_, _, err := h.memory.EnsureToday(context.Background(), h, "main", time.Now().UTC())
+			_, _, err := h.memory.EnsureToday(context.Background(), h, "main", now)
 			if err != nil {
 				t.Errorf("open: %v", err)
 			}
@@ -172,7 +175,7 @@ func TestTodayReleasesDateAndCalendar(t *testing.T) {
 	// date then calendar keys. Wait until the table is empty.
 	deadline := time.Now().Add(10 * time.Second)
 	for h.dayCount() != 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond) // sleep-ok: poll until the slow reader releases the date keys
 	}
 	if n := h.dayCount(); n != 0 {
 		t.Fatalf("%d date or calendar keys kept after opens, want none", n)

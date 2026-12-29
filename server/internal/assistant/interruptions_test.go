@@ -161,10 +161,7 @@ func TestInterruptedReceiptResumedAcceptedDone(t *testing.T) {
 
 	// After a restart the hub no longer remembers the turn: the later receipt says it went on.
 	later := cutTask(t, s, "写文档", "mlx", gatewayDown)
-	if _, err := s.appendFeedAt(ctx, "conv1", feedReceipt, later.ID,
-		receiptBody{Title: "写文档", State: "done", Summary: "好了"}, interruptedAt(t, s, later).Add(time.Nanosecond)); err != nil {
-		t.Fatal(err)
-	}
+	keepFeed(t, s, "conv1", feedReceipt, later.ID, receiptBody{Title: "写文档", State: "done", Summary: "好了"}, interruptedAt(t, s, later).Add(time.Nanosecond))
 	items, _, _ := s.feed(ctx, "conv1", time.Time{})
 	for _, it := range items {
 		if rb, ok := interruptedBody(it); ok && it.Ref == later.ID && rb.Resolution != resolutionResumed {
@@ -194,11 +191,11 @@ func TestInterruptedReceiptsBatch(t *testing.T) {
 		ctx := context.Background()
 		a := cutTask(t, s, "任务一", "mlx", gatewayDown)
 		// Advance between triggers so equal timestamps cannot reorder the batch.
-		time.Sleep(time.Microsecond)
+		time.Sleep(time.Microsecond) // sleep-ok: synctest fake clock preserves trigger order
 		b := cutTask(t, s, "任务二", "mlx", "API Error: 503 upstream unavailable")
-		time.Sleep(time.Microsecond)
+		time.Sleep(time.Microsecond) // sleep-ok: synctest fake clock preserves trigger order
 		c := cutTask(t, s, "任务三", "mlx", "API Error: Connection lost mid-response.")
-		time.Sleep(time.Microsecond)
+		time.Sleep(time.Microsecond) // sleep-ok: synctest fake clock preserves trigger order
 		other := cutTask(t, s, "任务四", "mlx", "API Error: 429 Too Many Requests")
 		now := time.Now().UTC()
 		changeTodo(s, a.ID, func(x *Todo) { x.CancelledAt, x.DoneAt, x.DoneBy = &now, &now, db.DoneByCancelled })
@@ -248,7 +245,7 @@ func TestInterruptedReceiptsBatch(t *testing.T) {
 		}
 
 		// After the window a new interruption starts its own batch.
-		time.Sleep(interruptBatchWindow + time.Minute)
+		time.Sleep(interruptBatchWindow + time.Minute) // sleep-ok: advance synctest fake clock past the batch window
 		late := cutTask(t, s, "任务五", "mlx", gatewayDown)
 		if rb := receiptsOf(t, s)[late.ID]; rb.Group != "" {
 			t.Fatalf("after the window: %+v", rb)

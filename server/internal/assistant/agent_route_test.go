@@ -214,9 +214,7 @@ func TestLeaderPlanWaitingIsADecision(t *testing.T) {
 		if err := e.s.savePlan(ctx, p); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := e.s.appendFeedAt(ctx, conv, feedPlan, p.ID, map[string]any{"plan": p}, time.Now()); err != nil {
-			t.Fatal(err)
-		}
+		keepFeed(t, e.s, conv, feedPlan, p.ID, map[string]any{"plan": p}, time.Now())
 		return p
 	}
 	own := put("conv_lead_a", "", planOpen, "Android sidebar groups", "Tablet layout")

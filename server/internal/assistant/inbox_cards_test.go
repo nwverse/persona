@@ -199,9 +199,7 @@ func TestMessageCardsKeepDoneStateAfterInboxEviction(t *testing.T) {
 		if err := database.PutInboxItem(ctx, id, raw, at, it.DoneAt); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.appendFeedAt(ctx, "conv1", feedMessage, id, MessageCard{Draft: "A draft"}, at.Add(-time.Minute)); err != nil {
-			t.Fatal(err)
-		}
+		keepFeed(t, s, "conv1", feedMessage, id, MessageCard{Draft: "A draft"}, at.Add(-time.Minute))
 	}
 	if err := s.inboxReady(ctx); err != nil {
 		t.Fatal(err)

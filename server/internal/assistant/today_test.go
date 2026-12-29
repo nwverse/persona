@@ -49,9 +49,7 @@ func TestTodayCardListsPendingReviewBeforeAgentState(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.appendFeedAt(ctx, "conv1", feedReceipt, todo.ID, receiptBody{Title: todo.Title, State: "done"}, time.Now()); err != nil {
-				t.Fatal(err)
-			}
+			keepFeed(t, s, "conv1", feedReceipt, todo.ID, receiptBody{Title: todo.Title, State: "done"}, time.Now())
 			it, made, err := s.ensureToday(ctx, "conv1")
 			if err != nil || !made {
 				t.Fatalf("today made=%v err=%v", made, err)
@@ -167,10 +165,7 @@ func TestTodayCardAcrossMainReplacement(t *testing.T) {
 	setSettings(t, s, func(v *Settings) {
 		v.Main, v.Former = "new", []FormerMain{{SessionID: "middle"}, {SessionID: "old"}}
 	})
-	old, err := s.appendFeedAt(ctx, "old", feedToday, "2026-11-10", assistantwire.TodayBody{Date: "2026-11-10"}, feedwindow.DayStart(today))
-	if err != nil {
-		t.Fatal(err)
-	}
+	old := keepFeed(t, s, "old", feedToday, "2026-11-10", assistantwire.TodayBody{Date: "2026-11-10"}, feedwindow.DayStart(today))
 	if item, made, err := s.tasks.memory.EnsureToday(ctx, todayHost{s, s}, "new", today); err != nil || made || item.ID != old.ID || item.Conversation != "old" {
 		t.Fatalf("same day: item=%+v made=%v err=%v", item, made, err)
 	}
@@ -205,16 +200,11 @@ func TestTodayCardReadsNoPlans(t *testing.T) {
 		if err := e.s.savePlan(ctx, p); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := e.s.appendFeedAt(ctx, conversation, feedPlan, p.ID, map[string]any{"plan": p}, at); err != nil {
-			t.Fatal(err)
-		}
+		keepFeed(t, e.s, conversation, feedPlan, p.ID, map[string]any{"plan": p}, at)
 	}
 	const todayPlans = 20
 	planCard(0, day.Add(-4*time.Hour)) // yesterday 20:00: only the second read has it
-	if _, err := e.s.appendFeedAt(ctx, conversation, feedReceipt, "todo_night",
-		receiptBody{Title: "Overnight fix", State: "done"}, day.Add(-2*time.Hour)); err != nil {
-		t.Fatal(err)
-	}
+	keepFeed(t, e.s, conversation, feedReceipt, "todo_night", receiptBody{Title: "Overnight fix", State: "done"}, day.Add(-2*time.Hour))
 	for i := 1; i <= todayPlans; i++ {
 		planCard(i, now)
 	}

@@ -29,14 +29,8 @@ import (
 func TestStoreLessFeedKeepsAnEarlierCardAtItsPosition(t *testing.T) {
 	s := New(Options{Hub: newFakeHub()})
 	ctx := t.Context()
-	later, err := s.appendFeedAt(ctx, "conv1", feedTask, "task1", nil, time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	earlier, err := s.appendFeedAt(ctx, "conv1", feedPlan, "plan1", nil, later.At.Add(-time.Minute))
-	if err != nil {
-		t.Fatal(err)
-	}
+	later := keepFeed(t, s, "conv1", feedTask, "task1", nil, time.Now())
+	earlier := keepFeed(t, s, "conv1", feedPlan, "plan1", nil, later.At.Add(-time.Minute))
 	items, err := s.feedItems(ctx, "conv1", time.Time{})
 	if err != nil {
 		t.Fatal(err)
@@ -154,9 +148,7 @@ func TestTodayCard(t *testing.T) {
 	ctx := context.Background()
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusBlocked,
 		State: proto.StateNeedsYou, PendingInteractions: 1, UpdatedAt: time.Now()})
-	if _, err := s.appendFeedAt(ctx, "conv1", feedReceipt, "todo_old", receiptBody{Title: "夜里的活", State: "done"}, time.Now()); err != nil {
-		t.Fatal(err)
-	}
+	keepFeed(t, s, "conv1", feedReceipt, "todo_old", receiptBody{Title: "夜里的活", State: "done"}, time.Now())
 	it, made, err := s.ensureToday(ctx, "conv1")
 	if err != nil || !made || it.Kind != feedToday {
 		t.Fatalf("today = %+v made=%v err=%v", it, made, err)
@@ -893,9 +885,7 @@ func TestTodayCardListsEachTaskOnce(t *testing.T) {
 		ref   string
 		state string
 	}{{"todo_a", "done"}, {"todo_a", "done"}, {"todo_b", "done"}, {"todo_b", "interrupted"}, {"todo_c", "done"}} {
-		if _, err := s.appendFeedAt(ctx, "conv1", feedReceipt, r.ref, receiptBody{Title: r.ref, State: r.state}, time.Now()); err != nil {
-			t.Fatal(err)
-		}
+		keepFeed(t, s, "conv1", feedReceipt, r.ref, receiptBody{Title: r.ref, State: r.state}, time.Now())
 	}
 	it, _, err := s.ensureToday(ctx, "conv1")
 	if err != nil {
@@ -917,9 +907,7 @@ func TestTodayCardListsOnlyFinishedTasks(t *testing.T) {
 	s, f := newTaskService(t)
 	open := startedTask(t, s, f)
 	ctx := context.Background()
-	if _, err := s.appendFeedAt(ctx, "conv1", feedReceipt, open.ID, receiptBody{Title: open.Title, State: "done"}, time.Now()); err != nil {
-		t.Fatal(err)
-	}
+	keepFeed(t, s, "conv1", feedReceipt, open.ID, receiptBody{Title: open.Title, State: "done"}, time.Now())
 	it, _, err := s.ensureToday(ctx, "conv1")
 	if err != nil {
 		t.Fatal(err)

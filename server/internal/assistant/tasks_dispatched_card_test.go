@@ -90,10 +90,7 @@ func TestDispatchedPlanCardRefreshesAnOlderItemInPlace(t *testing.T) {
 	if err := s.savePlan(ctx, p); err != nil {
 		t.Fatal(err)
 	}
-	item, err := s.appendFeedAt(ctx, p.Conversation, feedPlan, p.ID, map[string]any{"plan": p}, at)
-	if err != nil {
-		t.Fatal(err)
-	}
+	item := keepFeed(t, s, p.Conversation, feedPlan, p.ID, map[string]any{"plan": p}, at)
 	p.State, p.Tasks[0].TodoID = planStarted, "todo_existing"
 	if ok, err := s.movePlanVersion(ctx, p, planOpen, nil); err != nil || !ok {
 		t.Fatalf("save start: %v %v", ok, err)

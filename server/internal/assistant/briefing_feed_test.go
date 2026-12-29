@@ -227,10 +227,7 @@ func TestBriefFeedReadsCurrentAcceptanceRounds(t *testing.T) {
 	rows := []round{{"closed", old, "kept"}, {"again", old, "kept"}, {"again", fresh, "kept"},
 		{"reopened", old, "kept"}, {"accepted", old, "kept"}, {"automatic", old, "kept"},
 		{"retry", old, "kept"}, {"deleted", old, "kept"}}
-	saved, err := s.appendFeedAt(ctx, "brief-chat", feedBrief, "routine", map[string]any{"accept": rows, "future": true}, closed)
-	if err != nil {
-		t.Fatal(err)
-	}
+	saved := keepFeed(t, s, "brief-chat", feedBrief, "routine", map[string]any{"accept": rows, "future": true}, closed)
 	for _, query := range []string{"", "?paginate=1"} {
 		code, response := inboxCall(t, s, "GET", "/api/v1/assistant/conversations/brief-chat/feed"+query, "")
 		items := pageItems(t, response)

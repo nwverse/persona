@@ -119,9 +119,7 @@ func feedCardsHTTP(t *testing.T, s *Service, conv string) ([]assistantwire.FeedI
 func TestFeedHTTPAddsTaskCardsWithoutReplacingAuditItems(t *testing.T) {
 	s, _ := newTaskService(t)
 	plan := cardPlan(t, s, time.Now().UTC().Truncate(time.Microsecond), planOpen, PlanTask{Title: "Improve search"})
-	if _, err := s.appendFeedAt(t.Context(), plan.Conversation, feedPlan, plan.ID, nil, plan.CreatedAt); err != nil {
-		t.Fatal(err)
-	}
+	keepFeed(t, s, plan.Conversation, feedPlan, plan.ID, nil, plan.CreatedAt)
 	if items, cards := feedCardsHTTP(t, s, plan.Conversation); len(items) != 1 || len(cards) != 1 || items[0].Kind != feedPlan {
 		t.Fatalf("items=%+v cards=%+v", items, cards)
 	}
@@ -183,9 +181,7 @@ func TestTaskCardsReadEachMachineOnceAndKeepFailuresUnknown(t *testing.T) {
 func TestFeedTaskCardReadFailurePreservesOriginalEvents(t *testing.T) {
 	s, hub := newTaskService(t)
 	putTodo(s, Todo{ID: "one", CreatedAt: time.Now().UTC(), Agents: []TodoAgent{{MachineID: "box", SessionID: "one"}}})
-	if _, err := s.appendFeedAt(t.Context(), "card_chat", feedTask, "one", nil, time.Now().UTC()); err != nil {
-		t.Fatal(err)
-	}
+	keepFeed(t, s, "card_chat", feedTask, "one", nil, time.Now().UTC())
 	hub.mu.Lock()
 	hub.sessionsFail["box"] = 1
 	hub.mu.Unlock()
