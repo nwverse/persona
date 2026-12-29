@@ -538,11 +538,12 @@ func (s *Service) threadBindingForTest(ctx context.Context, id string, m channel
 }
 
 func (s *Service) channelReceive(id string, m channel.Message, action string) {
-	binding, _, err := s.threadBindingForTest(context.Background(), id, m)
+	ctx := context.Background()
+	m.Owner = new(true) // Simulate the paired owner for command and card reply fixtures.
+	binding, _, err := s.threadBindingForTest(ctx, id, m)
 	if err != nil {
 		panic(err)
 	}
-	ctx := context.Background()
 	run, err := s.receiveChannelMessage(ctx, binding, m, action, nil)
 	if err != nil && s.threadBindingCurrent(binding) {
 		_ = s.channelTell(ctx, id, m.ID, channelFailureNotice(s.botLang(ctx), err), channel.OutNote)
@@ -565,15 +566,13 @@ func (s *Service) followTestChannelTurn(ctx context.Context, binding threadBindi
 		return
 	}
 	if binding.isThread() {
-		if topic := s.storedThreadBindingByIDForTest(binding); !s.refreshThreadBinding(topic, run.MachineID, run.SessionID) {
+		binding = s.storedThreadBindingByIDForTest(binding)
+		if !s.refreshThreadBinding(binding, run.MachineID, run.SessionID) {
 			return
-		} else {
-			binding = topic
 		}
 	} else if target, _ := s.channelTarget(ctx, binding.channel); target.isNew && !target.main {
-		_ = s.setChannelTarget(ctx, binding, channel.Target{
-			Kind: channel.TargetConversation, MachineID: run.MachineID, SessionID: run.SessionID,
-		})
+		target := channel.Target{Kind: channel.TargetConversation, MachineID: run.MachineID, SessionID: run.SessionID}
+		_ = s.setChannelTarget(ctx, binding, target)
 	}
 	s.startChannelRunForBinding(run, &binding)
 }
