@@ -56,7 +56,7 @@ func (h *Hub) setAllowReadOnlySessions(allow bool) {
 
 // readOnlyPrincipalAllowed reports whether a roleReadOnly credential of the given kind may currently
 // access read-only routes and WebSockets. Admin-issued read-only verification sessions require
-// security.allow_readonly_sessions; ephemeral DM view links (tokenKindViewLink) are always permitted
+// security.allow_readonly_sessions; ephemeral DM view links (httpauth.ViewLinkKind) are always permitted
 // until their expiry.
 func (h *Hub) readOnlyPrincipalAllowed(kind string) bool {
 	return kind == tokenKindViewLink || h.readOnlySessionsAllowed()
