@@ -15,6 +15,8 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
+var afterDispositionLedgerCommit func() error
+
 func schemaFromJSON(raw string) map[string]any {
 	var out map[string]any
 	_ = json.Unmarshal([]byte(raw), &out)
@@ -426,6 +428,11 @@ func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage) (st
 	})
 	if err != nil {
 		return "", err
+	}
+	if afterDispositionLedgerCommit != nil {
+		if err := afterDispositionLedgerCommit(); err != nil {
+			return "", fmt.Errorf("ledger op %s committed but correction registration did not run: %w", op.ID, err)
+		}
 	}
 	for _, d := range in.Decisions {
 		rec := &entry.DispositionRecord{OpID: op.ID, Action: d.Action, Destination: d.Destination, Target: d.Target,
