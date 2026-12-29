@@ -27,8 +27,8 @@ type TrayInput struct {
 	// task trays (verify, running, shelved, parked, review, finished) while preserving escalated owner requests.
 	ExcludeDirectionTasks bool                `json:"exclude_direction_tasks,omitempty"`
 	Todos                 []TrayTodo          `json:"todos"`
-	Sessions     []proto.Session     `json:"sessions"`
-	Interactions []proto.Interaction `json:"interactions"`
+	Sessions              []proto.Session     `json:"sessions"`
+	Interactions          []proto.Interaction `json:"interactions"`
 	// Plans are the task plans by id.
 	Plans map[string]TrayPlan `json:"plans"`
 	// Feed is the conversation's feed; Cards its task card slots (the feed route's task_cards).

@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
+	"github.com/nwverse/persona/server/internal/assistant/featurechannel/featurechanneladapt"
 	"github.com/nwverse/persona/server/internal/assistant/tray"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -145,6 +147,22 @@ func TestRoundStampInvalidatesOnExcludeDirectionTasksToggle(t *testing.T) {
 	ev3 := tl.run(base)
 	if len(ev3) != 1 || ev3[0].Conversation != "main-chat" || ev3[0].Tray.Entries.Running.N != 2 {
 		t.Fatalf("toggle off events = %+v, want main-chat restored to n=2", ev3)
+	}
+}
+
+func TestBuildInputResolvesExcludeDirectionTasks(t *testing.T) {
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	off := BuildInput("main-chat", "bg-sup", featurechannel.ChannelStable(), assistantwire.UILabs{}, featurechanneladapt.Record{}, nil, now)
+	if off.Main != "main-chat" || off.BackgroundSupervisor != "bg-sup" || off.ExcludeDirectionTasks {
+		t.Fatalf("stable default BuildInput = %+v, want ExcludeDirectionTasks=false", off)
+	}
+	on := BuildInput("main-chat", "bg-sup", featurechannel.ChannelStable(), assistantwire.UILabs{MainTrayExcludeDirections: assistantwire.LabOn}, featurechanneladapt.Record{}, nil, now)
+	if !on.ExcludeDirectionTasks {
+		t.Fatalf("explicit LabOn BuildInput = %+v, want ExcludeDirectionTasks=true", on)
+	}
+	devOff := BuildInput("main-chat", "bg-sup", featurechannel.ChannelDev(), assistantwire.UILabs{MainTrayExcludeDirections: assistantwire.LabOff}, featurechanneladapt.Record{}, nil, now)
+	if devOff.ExcludeDirectionTasks {
+		t.Fatalf("explicit LabOff on dev channel = %+v, want ExcludeDirectionTasks=false", devOff)
 	}
 }
 
