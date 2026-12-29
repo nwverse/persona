@@ -41,7 +41,11 @@ func facetChoice(t tr, f entry.Facet) string {
 
 // entrySub is an entry's one-line facts in a list.
 func entrySub(t tr, e *entry.Entry, exits []string) string {
-	parts := []string{t.grainLabel(e.Grain)}
+	parts := []string{}
+	if selfReported(e) {
+		parts = append(parts, t.s("你自己说的", "you said this yourself"))
+	}
+	parts = append(parts, t.grainLabel(e.Grain))
 	if typ := t.fieldLabel(e.Type); typ != "" {
 		parts = append(parts, typ)
 	}
@@ -261,9 +265,13 @@ func (a *app) coldEntryCount() int {
 	return m.Counts.Entries
 }
 
-// sortEntries orders as the exits and EntriesOf do: count × kinds of source, then the latest, then id.
+// sortEntries keeps the user's own words and assistant notes first, then grain; the old score orders each group.
 func sortEntries(es []*entry.Entry) {
 	sort.SliceStable(es, func(i, j int) bool {
+		ri, rj := browsingRank(es[i]), browsingRank(es[j])
+		if ri != rj {
+			return ri < rj
+		}
 		wi, wj := es[i].Count*max(1, len(es[i].Kinds)), es[j].Count*max(1, len(es[j].Kinds))
 		if wi != wj {
 			return wi > wj
@@ -273,6 +281,21 @@ func sortEntries(es []*entry.Entry) {
 		}
 		return es[i].ID < es[j].ID
 	})
+}
+
+func browsingRank(e *entry.Entry) int {
+	switch {
+	case selfReported(e):
+		return 0
+	case entry.IsAssistantNote(e.Origin):
+		return 1
+	case e.Grain == entry.Abstract:
+		return 2
+	case e.Grain == entry.Class:
+		return 3
+	default:
+		return 4
+	}
 }
 
 // typesOf lists a facet's types with how many live entries each has: the type table's, and any an entry uses.
@@ -519,6 +542,14 @@ func (a *app) entryPage(t tr, st *store.State, id string, sub ...string) *wire.V
 }
 
 func evidenceSections(t tr, st *store.State, ev []entry.Evidence, sub, title string) []wire.Section {
+	ev = append([]entry.Evidence(nil), ev...)
+	sort.SliceStable(ev, func(i, j int) bool {
+		ri, rj := evidenceRank(ev[i]), evidenceRank(ev[j])
+		if ri != rj {
+			return ri < rj
+		}
+		return ev[i].Day > ev[j].Day
+	})
 	w := newPager(parseOffset(sub), len(ev), 20)
 	items := []wire.Component{}
 	if len(ev) == 0 {
@@ -567,6 +598,16 @@ func evidenceSections(t tr, st *store.State, ev []entry.Evidence, sub, title str
 		out = append(out, pagerSection(t, "evidence", w))
 	}
 	return out
+}
+
+func evidenceRank(x entry.Evidence) int {
+	if x.Who == entry.WhoSelf {
+		return 0
+	}
+	if x.Source == entry.SrcMemory {
+		return 2
+	}
+	return 1
 }
 
 // evidenceOpenTarget is the only place that maps a provenance ref to a runnable page link.

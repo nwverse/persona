@@ -43,6 +43,33 @@ func lastDailyDay(st *store.State) string {
 
 func (a *app) lastUpdatedDay(st *store.State) string { return lastDailyDay(st) }
 
+func lastDailyFinished(st *store.State) time.Time {
+	var latest time.Time
+	if st == nil {
+		return latest
+	}
+	for _, r := range st.Runs {
+		if r == nil || r.Kind != "daily" || r.DryRun || r.Finished == "" {
+			continue
+		}
+		if finished, err := time.Parse(time.RFC3339, r.Finished); err == nil && finished.After(latest) {
+			latest = finished
+		}
+	}
+	return latest
+}
+
+func (a *app) curationRunning() bool {
+	if a.c != nil && a.c.Live != nil {
+		if _, ok := a.c.Live.Progress(); ok {
+			return true
+		}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.running != ""
+}
+
 func (a *app) curationStatus(t tr, st *store.State) string {
 	dailyAt := ""
 	paused := false
@@ -54,19 +81,25 @@ func (a *app) curationStatus(t tr, st *store.State) string {
 			now = now.In(a.c.Loc)
 		}
 	}
-	return curationStatusAt(t, st, dailyAt, paused, now)
+	return curationStatusAt(t, st, dailyAt, paused, a.curationRunning(), now)
 }
 
-func curationStatusAt(t tr, st *store.State, dailyAt string, paused bool, now time.Time) string {
+func curationStatusAt(t tr, st *store.State, dailyAt string, paused, running bool, now time.Time) string {
 	day := lastDailyDay(st)
+	finished := lastDailyFinished(st)
+	active := running || (!finished.IsZero() && now.Sub(finished) <= 36*time.Hour)
+	expected := expectedDailyPeriod(now, dailyAt)
+	behind := day == "" || (expected != "" && day < expected)
 	state := t.s("自动整理开着", "automatic curation is on")
 	switch {
 	case paused:
 		state = t.s("自动整理现在暂停着", "automatic curation is paused")
 	case dailyAt == "":
 		state = t.s("自动整理现在关着", "automatic curation is off")
-	case day == "" || (expectedDailyPeriod(now, dailyAt) != "" && day < expectedDailyPeriod(now, dailyAt)):
+	case !active:
 		state = t.s("自动整理现在停着", "automatic curation has stalled")
+	case behind:
+		state = t.s("正在补前面的", "catching up on earlier days")
 	}
 	if day == "" {
 		return t.s("还没有完成的日级整理；", "No finished daily run yet; ") + state

@@ -161,19 +161,23 @@ func TestPhoneCurationStatusThreeStatesAndSharedDay(t *testing.T) {
 	a.c.St.Unlock()
 	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
 	tr := tr{en: true}
-	if got := curationStatusAt(tr, a.c.St.S, "03:30", false, now); !strings.Contains(got, "stalled") {
+	if got := curationStatusAt(tr, a.c.St.S, "03:30", false, false, now); !strings.Contains(got, "stalled") {
 		t.Fatalf("stale status = %q, want stalled", got)
 	}
-	if got := curationStatusAt(tr, a.c.St.S, "03:30", true, now); !strings.Contains(got, "paused") {
+	if got := curationStatusAt(tr, a.c.St.S, "03:30", true, false, now); !strings.Contains(got, "paused") {
 		t.Fatalf("paused status = %q", got)
 	}
-	if got := curationStatusAt(tr, a.c.St.S, "", false, now); !strings.Contains(got, "off") {
+	if got := curationStatusAt(tr, a.c.St.S, "", false, false, now); !strings.Contains(got, "off") {
 		t.Fatalf("off status = %q", got)
+	}
+	if got := curationStatusAt(tr, a.c.St.S, "03:30", false, true, now); !strings.Contains(got, "catching up") {
+		t.Fatalf("running backfill status = %q, want catching up", got)
 	}
 	a.c.St.Lock()
 	a.c.St.S.Runs[0].Period = "2026-12-28"
+	a.c.St.S.Runs[0].Finished = now.Add(-time.Hour).Format(time.RFC3339)
 	a.c.St.Unlock()
-	if got := curationStatusAt(tr, a.c.St.S, "03:30", false, now); !strings.Contains(got, "on") {
+	if got := curationStatusAt(tr, a.c.St.S, "03:30", false, false, now); !strings.Contains(got, "on") || strings.Contains(got, "catching up") {
 		t.Fatalf("current status = %q, want on", got)
 	}
 
@@ -201,6 +205,51 @@ func TestPhoneFieldLabelsHideUnknownMachineNames(t *testing.T) {
 	}
 	if got := tr.fieldLabel("任务推进"); got != "任务推进" {
 		t.Fatalf("ordinary type changed to %q", got)
+	}
+}
+
+func TestPhoneOwnWordsRankFirstInSamePager(t *testing.T) {
+	a := v4App(t)
+	a.c.St.Lock()
+	a.c.St.S.Entries["e-normal"] = &entry.Entry{ID: "e-normal", Facet: entry.Workflow, Text: "synthetic normal", Status: entry.Stable, Count: 100}
+	a.c.St.S.Entries["e-own"] = &entry.Entry{ID: "e-own", Facet: entry.Workflow, Text: "synthetic own", Status: entry.Stable, Count: 1, Origin: entry.FromOnboarding}
+	a.c.St.Unlock()
+	v, _ := render(t, a, page{Tab: tabFacets, Facet: string(entry.Workflow)}, "en")
+	for _, it := range viewItems(v) {
+		if it.Type != wire.ComponentRow || it.Action == nil || it.Action.Push == nil {
+			continue
+		}
+		if !strings.Contains(it.Action.Push.State, "e:") {
+			continue
+		}
+		if !strings.Contains(it.Action.Push.State, "e-own") || !strings.Contains(it.Subtitle, "you said this yourself") {
+			t.Fatalf("first memory row is not the user's own low-count entry: %+v", it)
+		}
+		return
+	}
+	t.Fatal("no memory row rendered")
+}
+
+func TestPhoneEvidenceOrderSelfThenOthersThenNotes(t *testing.T) {
+	a := v4App(t)
+	ev := []entry.Evidence{
+		{Source: entry.SrcAssistant, Who: entry.WhoSelf, Day: "2026-01-01", Quote: "self-old"},
+		{Source: entry.SrcMemory, Day: "2026-12-31", Quote: "memory-new"},
+		{Source: entry.SrcChat, Who: "person:other", Day: "2026-12-01", Quote: "other"},
+		{Source: entry.SrcAssistant, Who: entry.WhoSelf, Day: "2026-02-01", Quote: "self-new"},
+	}
+	secs := evidenceSections(tr{en: true}, a.c.St.S, ev, "", "Evidence")
+	var got []string
+	for _, it := range viewItems(&wire.View{Sections: secs}) {
+		for _, q := range []string{"self-old", "self-new", "other", "memory-new"} {
+			if it.Text == "「"+q+"」" {
+				got = append(got, q)
+			}
+		}
+	}
+	want := []string{"self-new", "self-old", "other", "memory-new"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("evidence order = %v, want %v", got, want)
 	}
 }
 
