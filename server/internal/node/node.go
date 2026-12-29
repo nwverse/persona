@@ -3923,10 +3923,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		var a struct {
 			Keep     []int    `json:"keep"`
 			Expected []string `json:"expected_queue"`
+			Revision string   `json:"expected_queue_revision"`
 		}
 		_ = json.Unmarshal(params, &a)
 		if n.isAssistantSession(p.SessionID) { // a Persona conversation's queue is claude's, over stream-json (#4342)
-			return n.assistantEditQueue(ctx, p.SessionID, a.Keep, a.Expected)
+			return n.assistantEditQueueRevision(ctx, p.SessionID, a.Keep, a.Expected, a.Revision)
 		}
 		queue, err := n.editQueue(ctx, p.SessionID, a.Keep, a.Expected)
 		return map[string]any{"queue": queue}, err

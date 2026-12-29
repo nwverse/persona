@@ -275,7 +275,7 @@ function QueuePanelBody({
       return { ...(confirmed[i] ?? { raw, id: `${nth}:${raw}` }), i, own: i < own, unconfirmed: session.queued_unconfirmed?.includes(i) };
     });
   }, [queued, own, confirmed, session.queued_unconfirmed]);
-  const queueKey = `${session.queued_unconfirmed ?? ""}:${own}\u0000${queued.join("\u0000")}`;
+  const queueKey = `${session.capabilities?.queue_revision ?? ""}:${session.queued_unconfirmed ?? ""}:${own}\u0000${queued.join("\u0000")}`;
   // A delayed pre-edit snapshot reuses the held queue key; show it briefly instead of applying the old keep order.
   const holdOrder = held && held.queue === queueKey && !staleShape ? held.order : null;
   const locked = busy !== null || withdraw !== null || holdOrder !== null || drag !== null;
@@ -472,6 +472,7 @@ function QueuePanelBody({
               json: {
                 keep,
                 ...(checked?.session || source.capabilities?.queue_expected || source.agent === "codex" || source.queued_unconfirmed?.length ? { expected_queue: before.map((row) => row.raw) } : {}),
+                ...(source.capabilities?.queue_revision ? { expected_queue_revision: source.capabilities.queue_revision } : {}),
                 ...(source.queued_unconfirmed?.length ? { expected_unconfirmed: source.queued_unconfirmed } : {}),
               },
             });
@@ -594,6 +595,8 @@ function QueuePanelBody({
   const finishWithdraw = useEffectEvent((source: Session | undefined, originalQueue: string, second: boolean) => {
     if (!withdraw || !mounted.current) return;
     if (!editable || waitingForPeers || originalQueue !== queueKey || Date.now() >= withdraw.deadline) return retryWithdraw();
+    // A later lookup cannot authorize deleting a replacement with the same caption.
+    if (source && session.capabilities?.queue_revision && source.capabilities?.queue_revision !== session.capabilities.queue_revision) return retryWithdraw();
     const { id, del, entry, deadline } = withdraw;
     const rows = source ? preview(source, optimistic) : ownRows;
     const i = rows.findIndex(row => row.id === id);

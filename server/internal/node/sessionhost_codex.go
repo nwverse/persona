@@ -58,11 +58,37 @@ type codexPendingAsk struct {
 }
 
 // codexHandoverSendNowDoubt is the only Send-now state handed over: the queue
-// submission whose steer was acknowledged but whose removal is unconfirmed.
+// submission whose steer or removal is unconfirmed.
 // It carries opaque ids only, never message content or file paths (#44358).
 type codexHandoverSendNowDoubt struct {
-	SubmissionID string `json:"submission_id"`
-	ClientMsgID  string `json:"client_message_id,omitempty"`
+	// Older readers treat SubmissionID as permission to delete. Never put
+	// an unacknowledged steer in that field.
+	PendingSteerID string `json:"pending_steer_id,omitempty"`
+	SubmissionID   string `json:"submission_id"`
+	ClientMsgID    string `json:"client_message_id,omitempty"`
+}
+
+func (d *codexSendNowDoubt) handover() *codexHandoverSendNowDoubt {
+	h := &codexHandoverSendNowDoubt{ClientMsgID: d.clientMsgID}
+	if d.steerUnknown {
+		h.PendingSteerID = d.submissionID
+	} else {
+		h.SubmissionID = d.submissionID
+	}
+	return h
+}
+
+func (h *codexHandoverSendNowDoubt) restore() *codexSendNowDoubt {
+	if h == nil {
+		return nil
+	}
+	if h.PendingSteerID != "" {
+		return &codexSendNowDoubt{steerUnknown: true, submissionID: h.PendingSteerID, clientMsgID: h.ClientMsgID}
+	}
+	if h.SubmissionID == "" {
+		return nil
+	}
+	return &codexSendNowDoubt{submissionID: h.SubmissionID, clientMsgID: h.ClientMsgID}
 }
 
 // codexHandover is a runner-hosted app-server conversation's adapter state (sessionhost.Hosted.AdapterBlob). It holds no
@@ -92,7 +118,7 @@ type codexHandover struct {
 	SpeedModel  string              `json:"speed_model,omitempty"`
 	ServiceTier string              `json:"service_tier,omitempty"`
 	RefuseAsks  bool                `json:"refuse_asks,omitempty"`
-	// SendNowDoubt preserves a steer whose queue removal was unconfirmed across
+	// SendNowDoubt preserves either unconfirmed stage of Send now across
 	// the runner handoff; older snapshots omit it and restore without a doubt.
 	SendNowDoubt *codexHandoverSendNowDoubt `json:"send_now_doubt,omitempty"`
 }
@@ -304,7 +330,7 @@ func (r codexRunner) handOff(_ string, p *assistantProc, cursor uint64, gp runne
 	h.Files = maps.Clone(c.files)
 	h.SpeedModel, h.ServiceTier, h.RefuseAsks = c.speedModel, c.serviceTier, c.refuseAsks
 	if doubt := c.sendNowDoubt; doubt != nil && doubt.submissionID != "" {
-		h.SendNowDoubt = &codexHandoverSendNowDoubt{SubmissionID: doubt.submissionID, ClientMsgID: doubt.clientMsgID}
+		h.SendNowDoubt = doubt.handover()
 	}
 	c.mu.Unlock()
 	p.mu.Lock()
@@ -398,10 +424,7 @@ func (r codexRunner) restore(ctx context.Context, n *Node, entry sessionhost.Hos
 	if files == nil {
 		files = map[string][]string{}
 	}
-	var sendNowDoubt *codexSendNowDoubt
-	if h.SendNowDoubt != nil && h.SendNowDoubt.SubmissionID != "" {
-		sendNowDoubt = &codexSendNowDoubt{submissionID: h.SendNowDoubt.SubmissionID, clientMsgID: h.SendNowDoubt.ClientMsgID}
-	}
+	sendNowDoubt := h.SendNowDoubt.restore()
 	c := &codexConn{n: n, p: p, key: h.Key, visitorID: h.VisitorID, memDir: h.MemDir, pending: map[int64]chan codexReply{}, asks: map[string]context.CancelFunc{},
 		files: files, resumeSource: codexSource{home: h.ResumeHome, thread: h.ResumeThread, path: h.ResumePath},
 		nextID: max(h.NextID, slices.Max(append([]int64{0}, h.Pending...))), threadID: h.ThreadID, turnID: h.TurnID, endedTurnID: h.EndedTurnID,

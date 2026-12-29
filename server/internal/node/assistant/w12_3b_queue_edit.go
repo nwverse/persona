@@ -1,10 +1,9 @@
-// Wave 12-3b Codex queue edit planning: validate the kept indices and split
-// them into entries to delete and entries to re-add after a reorder. The wire
-// calls and queue cache stay in the node root.
 package assistant
 
 import (
-	"slices"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -21,14 +20,32 @@ func ListedCodexQueueTexts(entries []CodexQueueEntry) []string {
 	return texts
 }
 
-// PlanCodexQueueEdit projects the listed entries into display texts and images,
-// validates the keep list, which holds positions among those, and partitions
-// the edit into positions among all entries. An entry the session list leaves
-// out is never dropped, and keeps its place among the ones that stay. ok is
-// false when a kept position is out of range or repeated; the returned
-// texts/images still populate the answer returned with the refusal.
-func PlanCodexQueueEdit(entries []CodexQueueEntry, keep []int) (queue []string, images [][]proto.Image, drop, again []int, ok bool) {
-	var listed []int // the entry at each listed position
+// CodexQueueRevision binds the displayed positions to the persistent submissions.
+// A text-only optimistic projection cannot authorize a destructive edit.
+func CodexQueueRevision(thread string, entries []CodexQueueEntry) string {
+	ids := []string{thread}
+	seen := make(map[string]bool)
+	for _, e := range entries {
+		if e.ID() == "" || seen[e.ID()] {
+			return ""
+		}
+		seen[e.ID()] = true
+		if codexqueue.Listed(e.Text()) {
+			ids = append(ids, e.ID())
+		}
+	}
+	if len(ids) == 1 {
+		return ""
+	}
+	raw, _ := json.Marshal(ids)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// PlanCodexQueueEdit maps visible positions to persistent entries. Unlisted
+// inputs (including standalone images) are never selected for deletion.
+func PlanCodexQueueEdit(entries []CodexQueueEntry, keep []int) (queue []string, images [][]proto.Image, drop []int, ok bool) {
+	var listed []int
 	var shown []CodexQueueEntry
 	for i, e := range entries {
 		if text := e.Text(); codexqueue.Listed(text) {
@@ -37,36 +54,17 @@ func PlanCodexQueueEdit(entries []CodexQueueEntry, keep []int) (queue []string, 
 		}
 	}
 	images = CodexQueueImages(shown)
-	kept := map[int]bool{}
+	kept := make([]bool, len(listed))
 	for _, k := range keep {
-		if k < 0 || k >= len(listed) || kept[listed[k]] {
-			return queue, images, nil, nil, false
+		if k < 0 || k >= len(listed) || kept[k] {
+			return queue, images, nil, false
 		}
-		kept[listed[k]] = true
+		kept[k] = true
 	}
-	// The queue to end with: the kept ones take the places of the listed ones that stay, in the order of keep.
-	var final []int
-	next := 0
-	for i, e := range entries {
-		switch {
-		case !codexqueue.Listed(e.Text()):
-			final = append(final, i)
-		case kept[i]:
-			final = append(final, listed[keep[next]])
-			next++
+	for i, index := range listed {
+		if !kept[i] {
+			drop = append(drop, index)
 		}
 	}
-	same := 0
-	for same < len(final) && final[same] == same {
-		same++
-	}
-	if !slices.IsSorted(final[same:]) {
-		again = final[same:]
-	}
-	for i := same; i < len(entries); i++ {
-		if again != nil || !slices.Contains(final, i) {
-			drop = append(drop, i)
-		}
-	}
-	return queue, images, drop, again, true
+	return queue, images, drop, true
 }

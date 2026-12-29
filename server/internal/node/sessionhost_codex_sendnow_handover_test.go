@@ -198,3 +198,20 @@ func TestCodexHandoverOldSnapshotWithoutDoubt(t *testing.T) {
 		t.Fatalf("old snapshot unexpectedly carries doubt state: %v", raw["send_now_doubt"])
 	}
 }
+
+// The legacy removal field is a delete authorization. A missing steer
+// receipt must survive a round trip without granting it to older readers.
+func TestCodexHandoverUnacknowledgedSteer(t *testing.T) {
+	pending := &codexSendNowDoubt{submissionID: "qa", clientMsgID: "ca", steerUnknown: true}
+	raw, err := json.Marshal(pending.handover())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire codexHandoverSendNowDoubt
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if got := wire.restore(); wire.SubmissionID != "" || got == nil || *got != *pending {
+		t.Fatalf("handover=%s restored=%+v", raw, got)
+	}
+}

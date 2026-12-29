@@ -571,8 +571,13 @@ func TestAssistantCodexSendNowStartsMixedPausedQueue(t *testing.T) {
 // Edit keeps the same answer contract as Claude: the pre-edit queue with display texts, and only
 // the omitted entry is deleted.
 func TestAssistantCodexEditQueueDelete(t *testing.T) {
-	n, _, _, _, q := newAssistantCodexQueueProc(t, "a", "b", "c")
-	answer, err := n.assistantEditQueue(context.Background(), testThread, []int{0, 2}, nil)
+	n, _, c, _, q := newAssistantCodexQueueProc(t, "a", "b", "c")
+	n.rememberAssistantCodexQueue(t.Context(), c, testThread)
+	row := codexAssistantRow(t, n)
+	if row.Capabilities.QueueRevision == "" {
+		t.Fatal("missing queue revision")
+	}
+	answer, err := n.assistantEditQueueRevision(t.Context(), testThread, []int{0, 2}, row.Queued, row.Capabilities.QueueRevision)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -588,33 +593,15 @@ func TestAssistantCodexEditQueueDelete(t *testing.T) {
 	}
 }
 
-// Reorder deletes the moved suffix and re-adds the kept entries in order with fresh client ids
-// and the original inputs.
+// An edit mixing deletion and reorder must refuse before either mutation.
 func TestAssistantCodexEditQueueReorder(t *testing.T) {
-	n, _, _, _, q := newAssistantCodexQueueProc(t, "a", "b", "c")
-	answer, err := n.assistantEditQueue(context.Background(), testThread, []int{1, 0}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(answer.Queue) != 3 {
-		t.Fatalf("answer queue = %#v", answer.Queue)
-	}
-	_, deleted, added, _, _ := q.snapshot()
-	if len(deleted) != 3 {
-		t.Fatalf("reorder must delete the whole suffix (all three): %v", deleted)
-	}
-	if len(added) != 2 {
-		t.Fatalf("re-added = %d, want 2", len(added))
-	}
-	for i, want := range []string{"b", "a"} {
-		input, _ := added[i]["input"].([]any)
-		first, _ := input[0].(map[string]any)
-		if first["text"] != want {
-			t.Fatalf("re-added[%d] text = %v, want %s", i, first["text"], want)
-		}
-		if added[i]["clientUserMessageId"] == "" || added[i]["clientUserMessageId"] == "client-q"+string(rune('a'+i)) {
-			t.Fatalf("re-added[%d] must carry a fresh client id: %+v", i, added[i])
-		}
+	n, _, c, _, q := newAssistantCodexQueueProc(t, "a", "b", "c")
+	n.rememberAssistantCodexQueue(t.Context(), c, testThread)
+	row := codexAssistantRow(t, n)
+	answer, err := n.assistantEditQueueRevision(t.Context(), testThread, []int{1, 0}, row.Queued, row.Capabilities.QueueRevision)
+	entries, deleted, added, _, _ := q.snapshot()
+	if refusalCode(err) != "queue_edit_unsupported" || len(answer.Queue) != 3 || len(entries) != 3 || len(deleted) != 0 || len(added) != 0 {
+		t.Fatalf("reorder: %v deleted=%v added=%v entries=%v", err, deleted, added, entries)
 	}
 }
 
@@ -626,8 +613,8 @@ func TestAssistantCodexEditQueueRejectsBadIndexes(t *testing.T) {
 	if _, err := n.assistantEditQueue(context.Background(), testThread, []int{0, 0}, nil); refusalCode(err) != "queue_changed" {
 		t.Fatalf("duplicate index = %v, want queue_changed", err)
 	}
-	if _, err := n.assistantEditQueue(context.Background(), testThread, nil, nil); err != nil {
-		t.Fatalf("keep nothing deletes all without refusal: %v", err)
+	if _, err := n.assistantEditQueue(context.Background(), testThread, nil, nil); refusalCode(err) != "queue_changed" {
+		t.Fatalf("unversioned delete: %v", err)
 	}
 }
 
@@ -681,4 +668,49 @@ func TestAssistantCodexQueueConcurrentAccess(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+// Exercise the session projection, JSON request and locked edit together.
+func TestAssistantCodexQueueRevisionRoundTrip(t *testing.T) {
+	n, _, c, _, q := newAssistantCodexQueueProc(t, "same")
+	n.rememberAssistantCodexQueue(t.Context(), c, testThread)
+	old := codexAssistantRow(t, n)
+	edit := func(row proto.Session) error {
+		raw, err := json.Marshal(row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var shown struct {
+			Capabilities struct {
+				Revision string `json:"queue_revision"`
+			} `json:"capabilities"`
+		}
+		if err := json.Unmarshal(raw, &shown); err != nil || shown.Capabilities.Revision == "" {
+			t.Fatalf("missing revision: %v", err)
+		}
+		body, err := json.Marshal(map[string]any{"session_id": testThread, "keep": []int{}, "expected_queue": row.Queued, "expected_queue_revision": shown.Capabilities.Revision})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = n.handleMethod(t.Context(), "session.queue.edit", body)
+		return err
+	}
+	q.seedInputs(map[string]any{"id": "replacement", "input": []map[string]any{{"type": "text", "text": "same"}}})
+	if err := edit(old); refusalCode(err) != "queue_changed" {
+		t.Fatalf("stale request: %v", err)
+	}
+	waitAssistantCodexCond(t, "replacement revision", func() bool {
+		return codexAssistantRow(t, n).Capabilities.QueueRevision != old.Capabilities.QueueRevision
+	})
+	fresh := codexAssistantRow(t, n)
+	if listKey([]proto.Session{old}) == listKey([]proto.Session{fresh}) {
+		t.Fatal("replacement not published")
+	}
+	if err := edit(fresh); err != nil {
+		t.Fatal(err)
+	}
+	entries, deleted, _, _, _ := q.snapshot()
+	if len(entries) != 0 || !reflect.DeepEqual(deleted, []string{"replacement"}) {
+		t.Fatalf("entries=%v deleted=%v", entries, deleted)
+	}
 }

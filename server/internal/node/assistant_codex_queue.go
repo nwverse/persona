@@ -56,19 +56,27 @@ func (n *Node) rememberAssistantCodexQueue(ctx context.Context, c *codexConn, th
 	if err != nil {
 		return
 	}
-	n.codexQueues.Remember(threadID, nodeassistant.ListedCodexQueueTexts(entries), time.Now())
+	n.codexQueues.RememberRevision(threadID, nodeassistant.ListedCodexQueueTexts(entries), nodeassistant.CodexQueueRevision(threadID, entries), time.Now())
 }
 
 // refreshAssistantCodexQueue schedules a coalesced, generation-fenced wire
 // refresh for a queue/changed notification. The shared WireCache is typed on
 // *codexRemote; a carrier carrying only this connection's wire is enough for
-// listCodexQueueSnapshot, which uses wire.call and a background context.
+// the assistant queue read.
 func (n *Node) refreshAssistantCodexQueue(c *codexConn, threadID string) {
 	if c == nil || threadID == "" {
 		return
 	}
 	carrier := &codexRemote{wire: c}
-	n.codexQueues.Refresh(threadID, carrier, listCodexQueueSnapshot,
+	n.codexQueues.RefreshRevision(threadID, carrier, func(remote *codexRemote, thread string) ([]string, []string, string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		entries, err := assistantCodexQueueListAll(ctx, remote.wire, thread)
+		if err != nil {
+			return nil, nil, "", err
+		}
+		return nodeassistant.ListedCodexQueueTexts(entries), nil, nodeassistant.CodexQueueRevision(thread, entries), nil
+	},
 		func(_ *codexRemote, _ []string) { n.notifySessionsSoon() })
 }
 
@@ -117,8 +125,8 @@ func (d w123SendNowDeps) CachedWant(thread string) ([]string, bool) {
 	return d.n.codexCachedQueue(thread)
 }
 
-func (d w123SendNowDeps) RememberTexts(thread string, texts []string) {
-	d.n.codexQueues.Remember(thread, texts, time.Now())
+func (d w123SendNowDeps) RememberTexts(thread string, texts []string, revision string) {
+	d.n.codexQueues.RememberRevision(thread, texts, revision, time.Now())
 }
 
 func (d w123SendNowDeps) RememberQueue(ctx context.Context, thread string) {
@@ -131,16 +139,16 @@ func (d w123SendNowDeps) RefreshQueue(thread string) {
 
 func (d w123SendNowDeps) NotifySessions() { d.n.notifySessions() }
 
-func (d w123SendNowDeps) SendNowDoubt(thread string) (submissionID, clientMsgID string, ok bool) {
+func (d w123SendNowDeps) SendNowDoubt(thread string) (submissionID, clientMsgID string, steerUnknown bool) {
 	d.c.mu.Lock()
 	defer d.c.mu.Unlock()
 	if doubt := d.c.sendNowDoubt; doubt != nil && d.c.threadID == thread {
-		return doubt.submissionID, doubt.clientMsgID, true
+		return doubt.submissionID, doubt.clientMsgID, doubt.steerUnknown
 	}
 	return "", "", false
 }
 
-func (d w123SendNowDeps) SetSendNowDoubt(thread, submissionID, clientMsgID string) {
+func (d w123SendNowDeps) SetSendNowDoubt(thread, submissionID, clientMsgID string, steerUnknown bool) {
 	d.c.mu.Lock()
 	defer d.c.mu.Unlock()
 	if d.c.threadID != thread {
@@ -148,15 +156,14 @@ func (d w123SendNowDeps) SetSendNowDoubt(thread, submissionID, clientMsgID strin
 	}
 	d.c.sendNowDoubt = nil
 	if submissionID != "" {
-		d.c.sendNowDoubt = &codexSendNowDoubt{submissionID: submissionID, clientMsgID: clientMsgID}
+		d.c.sendNowDoubt = &codexSendNowDoubt{steerUnknown: steerUnknown, submissionID: submissionID, clientMsgID: clientMsgID}
 	}
 }
 
 // assistantCodexEditQueue applies the same keep-index contract as
 // assistantEditQueue against the Codex persistent queue: omitted entries are
-// deleted, and a reorder deletes the moved suffix and re-adds the kept entries
-// in the new order with their original inputs (#40262).
-func (n *Node) assistantCodexEditQueue(ctx context.Context, p *assistantProc, keep []int, expected []string) (proto.QueueEdit, error) {
+// deleted by stable submission ID only after a matching revision.
+func (n *Node) assistantCodexEditQueue(ctx context.Context, p *assistantProc, keep []int, expected []string, revision string) (proto.QueueEdit, error) {
 	c := p.cx
 	if c == nil {
 		return proto.QueueEdit{}, refusal("queue_unsupported", "this conversation's agent takes messages as they come: nothing waits", nil)
@@ -167,5 +174,5 @@ func (n *Node) assistantCodexEditQueue(ctx context.Context, p *assistantProc, ke
 	if thread == "" {
 		return proto.QueueEdit{}, refusal("nothing_queued", "nothing is queued for the conversation any more", nil)
 	}
-	return nodeassistant.CodexEditQueue(ctx, w123QueueCall(c), w123SendNowDeps{n: n, c: c, p: p}, thread, keep, expected, func() string { return newUUID() })
+	return nodeassistant.CodexEditQueue(ctx, w123QueueCall(c), w123SendNowDeps{n: n, c: c, p: p}, thread, keep, expected, revision)
 }

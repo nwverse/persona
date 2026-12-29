@@ -78,9 +78,10 @@ func (w *codexWire) call(_ context.Context, method string, params json.RawMessag
 	return errors.New("unknown method " + method)
 }
 
-func (w *codexWire) RefreshQueue(string)                   {}
-func (w *codexWire) RememberQueue(context.Context, string) {}
-func (w *codexWire) NotifySessions()                       {}
+func (w *codexWire) SendNowDoubt(string) (string, string, bool) { return "", "", false }
+func (w *codexWire) RefreshQueue(string)                        {}
+func (w *codexWire) RememberQueue(context.Context, string)      {}
+func (w *codexWire) NotifySessions()                            {}
 
 // listed is what the session list shows of the queue: the projection the clients choose their edits on.
 func (w *codexWire) listed() (shown []string, tags []string) {
@@ -113,9 +114,9 @@ func TestCodexQueueEditLeavesUnlistedMessages(t *testing.T) {
 		want     []string // tags
 	}{
 		{"delete the only listed one", []string{"", "A"}, []int{}, []string{"A"}, []string{"0"}},
-		{"delete the only listed one, an older client", []string{"", "A"}, []int{}, nil, []string{"0"}},
+		{"delete the only listed one, without expected text", []string{"", "A"}, []int{}, nil, []string{"0"}},
 		{"delete before a picture", []string{"A", "", "B"}, []int{1}, []string{"A", "B"}, []string{"1", "2"}},
-		{"delete after a picture, an older client", []string{"A", "", "B"}, []int{0}, nil, []string{"0", "1"}},
+		{"delete after a picture, without expected text", []string{"A", "", "B"}, []int{0}, nil, []string{"0", "1"}},
 		{"keep all", []string{"", "A", "", "B"}, []int{0, 1}, []string{"A", "B"}, []string{"0", "1", "2", "3"}},
 		{"reorder around a picture", []string{"A", "", "B"}, []int{1, 0}, []string{"A", "B"}, []string{"2", "1", "0"}},
 		{"reorder and delete", []string{"A", "", "B", "C"}, []int{2, 1}, []string{"A", "B", "C"}, []string{"1", "3", "2"}},
@@ -126,7 +127,14 @@ func TestCodexQueueEditLeavesUnlistedMessages(t *testing.T) {
 				w.entries = append(w.entries, wireEntry(fmt.Sprint(i), text))
 			}
 			listed, _ := w.listed()
-			edit, err := CodexEditQueue(t.Context(), w.call, w, "thread", c.keep, c.expected, func() string { return "new" })
+			before := wireTags(w.entries)
+			edit, err := CodexEditQueue(t.Context(), w.call, w, "thread", c.keep, c.expected, CodexQueueRevision("thread", w.entries))
+			if !slices.IsSorted(c.keep) {
+				if refusalCode(err) != "queue_edit_unsupported" || len(w.writes) > 0 || !slices.Equal(before, wireTags(w.entries)) {
+					t.Fatalf("unsafe reorder: %v, writes %v", err, w.writes)
+				}
+				return
+			}
 			if got := wireTags(w.entries); err != nil || !slices.Equal(got, c.want) {
 				t.Fatalf("edit = %v, queue %q; want %q", err, got, c.want)
 			}
@@ -136,7 +144,7 @@ func TestCodexQueueEditLeavesUnlistedMessages(t *testing.T) {
 		})
 	}
 	w := &codexWire{entries: []CodexQueueEntry{wireEntry("0", "")}}
-	if _, err := CodexEditQueue(t.Context(), w.call, w, "thread", []int{}, nil, nil); refusalCode(err) != "nothing_queued" || len(w.writes) != 0 {
+	if _, err := CodexEditQueue(t.Context(), w.call, w, "thread", []int{}, nil, ""); refusalCode(err) != "nothing_queued" || len(w.writes) != 0 {
 		t.Fatalf("a queue that lists nothing = %v, writes %q", err, w.writes)
 	}
 }
@@ -201,13 +209,15 @@ func TestCodexQueueEditProperty(t *testing.T) {
 		listed, tags := w.listed()
 		before := wireTags(w.entries)
 		keep, expected := drawEdit(t, listed)
-		_, err := CodexEditQueue(t.Context(), w.call, w, "thread", keep, expected, func() string { return "new" })
+		_, err := CodexEditQueue(t.Context(), w.call, w, "thread", keep, expected, CodexQueueRevision("thread", w.entries))
 		after := wireTags(w.entries)
 		want := ""
 		if len(listed) == 0 {
 			want = "nothing_queued"
 		} else if refusedEdit(listed, keep, expected) {
 			want = "queue_changed"
+		} else if !slices.IsSorted(keep) {
+			want = "queue_edit_unsupported"
 		}
 		if want != "" {
 			if refusalCode(err) != want || len(w.writes) != 0 {

@@ -172,7 +172,11 @@ func (n *Node) assistantQueueProc(id string) (*assistantProc, error) {
 // ones are written again in the new order. A message taken in meanwhile can't be cancelled: it is not written again,
 // and when it was one to take out the answer is a refusal (it went to Persona).
 func (n *Node) assistantEditQueue(ctx context.Context, id string, keep []int, expected []string) (proto.QueueEdit, error) {
-	return nodeassistant.W122QueueEdit(w122QueueDeps{n}, ctx, id, keep, expected)
+	return n.assistantEditQueueRevision(ctx, id, keep, expected, "")
+}
+
+func (n *Node) assistantEditQueueRevision(ctx context.Context, id string, keep []int, expected []string, revision string) (proto.QueueEdit, error) {
+	return nodeassistant.W122QueueEdit(w122QueueDeps{n: n, revision: revision}, ctx, id, keep, expected)
 }
 
 // ownerInputsLocked is what the owner's apps sent an interactive Claude Code (p.mu held); nil for any other process.
@@ -267,7 +271,7 @@ func (n *Node) assistantCancelSupervisionRPC(ctx context.Context, p cancelSuperv
 // is never taken back. It answers how many were cancelled; a conversation with nothing written, no live process or not
 // on claude has none.
 func (n *Node) assistantCancelSupervision(ctx context.Context, id string) (int, error) {
-	return nodeassistant.W122QueueCancelSupervision(w122QueueDeps{n}, ctx, id)
+	return nodeassistant.W122QueueCancelSupervision(w122QueueDeps{n: n}, ctx, id)
 }
 
 // assistantSendNow gives claude what waits in its queue now (#4342), with Claude Code's own send-now: an interrupt with
@@ -305,7 +309,7 @@ func (n *Node) assistantSendNow(ctx context.Context, id string) error {
 // Claude process while preserving all cancelled normal inputs in their original order behind it.
 // Caller must already hold n.execution().Writes().Take(id).
 func (n *Node) writeUrgentInput(ctx context.Context, p *assistantProc, in assistantInput) error {
-	return nodeassistant.W122QueueWriteUrgent(w122QueueDeps{n}, ctx, w122QueueProcAdapter{p}, in)
+	return nodeassistant.W122QueueWriteUrgent(w122QueueDeps{n: n}, ctx, w122QueueProcAdapter{p}, in)
 }
 
 // interruptSendNowBestEffort asks Claude Code's control channel to deliver waiting urgent input
@@ -322,7 +326,10 @@ func (n *Node) interruptSendNowBestEffort(p *assistantProc) {
 
 // w122QueueDeps adapts node locks, process lookup and Codex dispatch to the
 // assistant subpackage queue ports.
-type w122QueueDeps struct{ n *Node }
+type w122QueueDeps struct {
+	n        *Node
+	revision string
+}
 
 func (d w122QueueDeps) W122WritesTake(id string) func() { return d.n.execution().Writes().Take(id) }
 func (d w122QueueDeps) W122LifeTake(id string) func()   { return d.n.assistantExec().Life().Take(id) }
@@ -348,7 +355,7 @@ func (d w122QueueDeps) W122ProcFor(process any) nodeassistant.W122QueueProc {
 }
 func (d w122QueueDeps) W122CodexEdit(ctx context.Context, process any, keep []int, expected []string) (proto.QueueEdit, error) {
 	p, _ := process.(*assistantProc)
-	return d.n.assistantCodexEditQueue(ctx, p, keep, expected)
+	return d.n.assistantCodexEditQueue(ctx, p, keep, expected, d.revision)
 }
 func (d w122QueueDeps) W122WriteAgain(ctx context.Context, process any, item nodeassistant.W122QueueItem) error {
 	p, _ := process.(*assistantProc)
