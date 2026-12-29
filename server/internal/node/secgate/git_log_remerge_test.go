@@ -1,6 +1,7 @@
 package secgate
 
 import (
+	"encoding/json"
 	"testing"
 
 	"pgregory.net/rapid"
@@ -64,4 +65,40 @@ func TestRapidGitLogShowDiffNeverAllowsRemerge(t *testing.T) {
 			rt.Fatalf("CheckGitLogShowDiff(%q, %q) allowed remerge option", sub, args)
 		}
 	})
+}
+
+func TestEvaluateWithServerRejectsGitRangeDiffRemerge(t *testing.T) {
+	cwd := t.TempDir()
+	denied := []string{
+		`git range-diff --remerge-diff A...B`,
+		`git range-diff --no-dual-color --remerge-diff A...B`,
+		`git range-diff --diff-merges remerge A...B`,
+		`git range-diff --diff-merges=remerge A...B`,
+		`git range-diff --diff-merges r A...B`,
+		`git range-diff --diff-merges=r A...B`,
+		`git range-diff --diff-merges=unknown A...B`,
+	}
+	for _, cmd := range denied {
+		raw, err := json.Marshal(map[string]string{"command": cmd})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res := EvaluateWithServer("Bash", "", raw, cwd, nil); res.Allowed {
+			t.Errorf("EvaluateWithServer(Bash, %q) allowed, want denied", cmd)
+		}
+	}
+
+	allowed := []string{
+		`git range-diff --diff-merges first-parent --no-dual-color A...B`,
+		`git range-diff --diff-merges=combined A...B`,
+	}
+	for _, cmd := range allowed {
+		raw, err := json.Marshal(map[string]string{"command": cmd})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res := EvaluateWithServer("Bash", "", raw, cwd, nil); !res.Allowed {
+			t.Errorf("EvaluateWithServer(Bash, %q) denied (%+v), want allowed", cmd, res)
+		}
+	}
 }
