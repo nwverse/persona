@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -368,7 +369,7 @@ func ruleOwnAnswer(row db.TodoDecisionRow, passed map[string]ruleEscalation, dec
 		return !up || e.question
 	case db.DecisionManual:
 		why, chosen := decided[row.ID]
-		return chosen && !neverDefault(why)
+		return chosen && !acceptance.NeverDefault(why)
 	}
 	return false
 }
@@ -532,17 +533,7 @@ func (s *Service) rulePlansForDecisions(ctx context.Context, decisions []db.Todo
 	if len(ids) == 0 {
 		return seen
 	}
-	st := s.store()
-	if st == nil {
-		for _, id := range ids {
-			if p, err := s.loadPlan(ctx, id); err == nil {
-				seen[id] = p
-			}
-		}
-		s.markMissingRulePlans(ids, seen)
-		return seen
-	}
-	rows, err := st.TaskPlansByID(ctx, ids)
+	rows, err := s.tasks.planBook.ByID(ctx, s.store(), ids)
 	if err != nil {
 		s.logf("rule suggestions: read %d plans: %v", len(ids), err)
 		return seen
@@ -678,8 +669,8 @@ func (s *Service) planWithSuggestion(ctx context.Context, p *TaskPlan, l i18n.La
 
 // askSuggestion is the suggestion on task id's decision a: one of its options is the go-ahead the owner gave
 // ruleSuggestAfter times for this directory. Never for a decision that cannot be undone or that others will see.
-func (s *Service) askSuggestion(ctx context.Context, id string, a *acceptAsk, l i18n.Lang) *proto.RuleSuggestion {
-	if !decideAsk(a) || neverDefault(a.WhyOwner) || a.Response != "" {
+func (s *Service) askSuggestion(ctx context.Context, id string, a *acceptance.Ask, l i18n.Lang) *proto.RuleSuggestion {
+	if !a.IsDecision() || acceptance.NeverDefault(a.WhyOwner) || a.Response != "" {
 		return nil
 	}
 	for _, o := range a.Options {
@@ -767,14 +758,12 @@ func (s *Service) suggestOnCard(ix proto.Interaction) proto.Interaction {
 // since) off the pending cards that carry it, and shows them again: a card keeps its copy from when it was rung, unlike
 // a plan or a to-do's decision, which are worded each time they are read.
 func (s *Service) ruleCardsChanged(ctx context.Context) {
-	s.fleet.mu.Lock()
 	var cards []proto.Interaction
-	for _, p := range s.fleet.interactions {
-		if p.ix.Suggestion != nil {
-			cards = append(cards, p.ix)
+	for _, v := range s.fleet.activeCardViews() {
+		if ix := v.Ix(); ix.Suggestion != nil {
+			cards = append(cards, ix)
 		}
 	}
-	s.fleet.mu.Unlock()
 	l := s.lang(ctx)
 	for _, ix := range cards {
 		sg := s.cardSuggestion(ctx, ix, l)

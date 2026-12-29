@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -40,7 +42,7 @@ func newOrcaCloseFixture(t *testing.T) orcaCloseFixture {
 		t.Fatal(err)
 	}
 	pane := created.Pane.String()
-	n.putAgentState(ctx, h, sidA, sessionState{Pane: pane, Cwd: cwd, Launcher: "claude"})
+	n.state.startOtherAgent(ctx, sidA, n.resolveAlias, startPlaceOf(ctx, h, pane, sidA), "claude", cwd, "", "", false)
 	n.bindPane(pane, sidA)
 	st, _ := n.state.get(sidA)
 	if st.OrcaTerminal == nil || mark.pane != pane {
@@ -188,6 +190,7 @@ func TestOrcaRekeyedFinishedTerminalKeepsItsOwner(t *testing.T) {
 				if len(got[0]) != 0 || !slices.Equal(got[1], []string{f.owner.Pane}) {
 					t.Fatalf("grace close = %v", got)
 				}
+				staysBound(t, f.n, f.owner.Pane)
 			case "after exit":
 				closed, err := f.n.closeExited(t.Context(), sidA)
 				if !closed || err != nil {
@@ -196,6 +199,36 @@ func TestOrcaRekeyedFinishedTerminalKeepsItsOwner(t *testing.T) {
 			}
 			f.closeCalls(t, 1)
 		})
+	}
+}
+
+// Each look of the round that would close the terminal, the last one right before the close included, sees who came.
+func TestOrcaGraceCloseLooksAgain(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		looks int // at the shell: at rest, original, screen unchanged, still original
+		comes func(n *Node, pane string)
+	}{
+		{"viewer", 4, func(n *Node, pane string) { n.setTermStream(panePrefix+pane, newTestStream(func() {}, nil)) }},
+		{"Codex start", 3, markStarting},
+	} {
+		for at := 1; at <= tc.looks; at++ {
+			t.Run(fmt.Sprintf("%s at look %d", tc.name, at), func(t *testing.T) {
+				f := newOrcaCloseFixture(t)
+				t0, look, looks := time.Now(), f.h.inspectCloseShell, 0
+				rounds(t, f.n, t0, 0)
+				f.h.inspectCloseShell = func(ctx context.Context, owner orcaTerminalOwner, pid int) (orcaShell, bool) {
+					if looks++; looks == at {
+						tc.comes(f.n, f.owner.Pane)
+					}
+					return look(ctx, owner, pid)
+				}
+				if got := rounds(t, f.n, t0, testGrace); len(got[0]) != 0 || looks < at {
+					t.Fatalf("closed %v after %d looks", got[0], looks)
+				}
+				f.closeCalls(t, 0)
+			})
+		}
 	}
 }
 
@@ -233,7 +266,7 @@ func TestOrcaRekeyedTerminalNeedsLiveProof(t *testing.T) {
 func TestOrcaCloseDoesNotUseCachedLiveAgentAfterExit(t *testing.T) {
 	f := newOrcaCloseFixture(t)
 	f.n.mu.Lock()
-	f.n.agents[sidA] = host.Agent{PaneID: f.owner.Pane, Agent: "claude", AgentStatus: proto.StatusIdle}
+	seedLiveAgentLocked(f.n, sidA, host.Agent{PaneID: f.owner.Pane, Agent: "claude", AgentStatus: proto.StatusIdle})
 	f.n.mu.Unlock()
 	if _, err := request(t, f.n, "session.close", map[string]any{"session_id": sidA}); err != nil {
 		t.Fatal(err)
@@ -287,7 +320,7 @@ func TestOrcaFinishedTerminalSurvivesNodeRestart(t *testing.T) {
 	f.idleShell()
 	n.hosts = host.NewRegistry(f.h)
 	n.state.merge(map[string]sessionState{sidA: st})
-	n.panes = n.state.panes()
+	n.panes = boundPanes(n.state.panes())
 	listed, err := n.listPanes(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -345,7 +378,7 @@ func (f orcaCloseFixture) task(t *testing.T, pid int) devicewire.TaskTerminal {
 	f.o.SetAgentStatus(term.Handle, true, "idle")
 	f.o.SetProcess(term.Handle, orcarttest.Running("claude", 42))
 	f.o.SetScreen(term.Handle, "Fixture finished.\n\n❯ ")
-	f.procs.set(l, orcaProc{pid: pid, agent: "claude", cwd: f.cwd})
+	f.procs.set(l, orca.NewProc(pid, "claude", f.cwd, time.Time{}, ""))
 	writeClaudePID(t, f.n.home, pid, sidA)
 	writeTranscript(t, f.n.home, f.cwd, sidA, time.Now().Add(-time.Hour),
 		`{"type":"user","message":{"role":"user","content":"Finish fixture"},"uuid":"u1"}`,
@@ -369,6 +402,7 @@ func TestOrcaTaskTerminalCloseAfterAcceptance(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			f := newOrcaCloseFixture(t)
 			target := f.task(t, idleTaskTerminalPID(t))
+			grant := bindReadonlyReport(t, f.n, target.PaneID, sidA)
 			allow := func() bool { return true }
 			want := devicewire.TaskTerminalSkipped
 			switch scenario {
@@ -429,6 +463,7 @@ func TestOrcaTaskTerminalCloseAfterAcceptance(t *testing.T) {
 			}
 			if scenario == "closed" || scenario == "suggestion" || scenario == "write fails" {
 				f.closeCalls(t, 1)
+				staysBound(t, f.n, target.PaneID, grant)
 			} else {
 				f.closeCalls(t, 0)
 			}

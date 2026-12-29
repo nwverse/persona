@@ -5,12 +5,13 @@ import type { WorkbenchController } from "./useWorkbenchController";
 
 export function RegionAdoptButton({ regionId, controller }: { regionId: string; controller: WorkbenchController }) {
   const { layout, status, adoption, overallAdoption } = controller;
-  const plan = adoption.plansByRegion.get(regionId);
-  if (!plan || plan.safeCount === 0 || !layout.publicWritable || overallAdoption.dismissed) return null;
+  const region = adoption.serverRegionsById.get(regionId);
+  if (!region || region.safeCount === 0 || !layout.publicWritable || overallAdoption.dismissed) return null;
+  const customCount = region.overrideCount + region.dormantCount;
   const label = [
-    t("settings-ui-layout.adopt_banner_title", { count: plan.changes.length }),
-    t("settings-ui-layout.adopt_banner_safe", { count: plan.safeCount }),
-    ...(plan.overrideCount > 0 ? [t("settings-ui-layout.adopt_banner_custom_kept", { count: plan.overrideCount })] : []),
+    t("settings-ui-layout.adopt_banner_title", { count: region.totalChanges }),
+    t("settings-ui-layout.adopt_banner_safe", { count: region.safeCount }),
+    ...(customCount > 0 ? [t("settings-ui-layout.adopt_banner_custom_kept", { count: customCount })] : []),
   ].join(" · ");
   return (
     <button
@@ -25,7 +26,7 @@ export function RegionAdoptButton({ regionId, controller }: { regionId: string; 
       onClick={() => adoption.expand(regionId)}
     >
       <Icon name="spark" size={12} stroke={1.9} />
-      <span>{plan.changes.length}</span>
+      <span>{region.totalChanges}</span>
     </button>
   );
 }

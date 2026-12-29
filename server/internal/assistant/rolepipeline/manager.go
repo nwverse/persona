@@ -233,6 +233,17 @@ func PlanStageDispatch(ctx context.Context, h ManagerHost, todoID string, p *ass
 			return nil, nil
 		}
 	}
+	if p.State == assistantwire.RolePipelineStateRework && !p.Stages[stageIndex].ReadOnly && prev.ReadOnly {
+		// The reviewer may have changed directories or already been released.
+		// Keep its identity for release, but pin the launch to the last writer's
+		// checkout before resolving permissions and saving the restart claim.
+		if writer, found := latestWriter(p); found {
+			if writer.MachineID != prev.MachineID || writer.Cwd == "" {
+				return nil, ErrConflict
+			}
+			prev.Cwd, prev.Worktree = writer.Cwd, writer.Worktree
+		}
+	}
 	return planStageFrom(ctx, h, todoID, p, stageIndex, prev, active)
 }
 
@@ -300,7 +311,7 @@ func planStageFrom(ctx context.Context, h ManagerHost, todoID string, p *assista
 // BlockStage records a bounded blocked receipt when a stage cannot be dispatched at all.
 func BlockStage(ctx context.Context, h ManagerHost, todoID string, p *assistantwire.RolePipeline, stageIndex int, err error) error {
 	h.Logf("task %s: stage %d handoff: %v", todoID, stageIndex+1, err)
-	in := assistantwire.RolePipelineReceipt{StageIndex: stageIndex, Kind: assistantwire.RoleReceiptBlocked, Summary: textfmt.Clip(textfmt.OneLine(err.Error()), 300)}
+	in := assistantwire.RolePipelineReceipt{StageIndex: stageIndex, Kind: assistantwire.RoleReceiptBlocked, Summary: textfmt.Clip(textfmt.OneLine(err.Error()), 500)}
 	in.NotStarted, in.StartRefusal = notStartedKind(err)
 	_, _, saveErr := h.ApplyReceipt(ctx, todoID, in, p.Revision, time.Now())
 	return saveErr
@@ -476,6 +487,10 @@ func HandoffStageWithKey(ctx context.Context, h ManagerHost, todoID string, p *a
 			if key != "" && string(latest.Delivery.Key) == key && latest.Delivery.Target.StageIndex == stageIndex {
 				return recoveryInProgressErr(h.Lang(ctx))
 			}
+			if attempt > 0 && key == "" && latest.Delivery.Target.StageIndex == stageIndex &&
+				sameStageLaunch(p, latest) && latest.Delivery.HotSwapKey == pendingHotSwapKey(latest, stageIndex) {
+				return nil
+			}
 			return ErrConflict
 		}
 		if attempt > 0 {
@@ -484,6 +499,9 @@ func HandoffStageWithKey(ctx context.Context, h ManagerHost, todoID string, p *a
 				if key != "" {
 					return ErrConflict
 				}
+				return nil
+			}
+			if key == "" && !needsStageHandoff(latest) && boundThisRound(latest) {
 				return nil
 			}
 		}
@@ -729,6 +747,22 @@ func dispatchHotSwap(ctx context.Context, host RouteHost, todoID string, p *assi
 		return p, ErrConflict
 	}
 	if err := host.Dispatch(ctx, todoID, p); err != nil {
+		if !errors.Is(err, ErrConflict) {
+			return p, err
+		}
+		if cur, lerr := host.Load(ctx, todoID); lerr == nil && cur != nil && cur.ArchivedAt.IsZero() && cur.CreatedAt.Equal(p.CreatedAt) {
+			for i := len(cur.HotSwaps) - 1; i >= 0; i-- {
+				got := cur.HotSwaps[i]
+				if got.StageIndex != swap.StageIndex {
+					continue
+				}
+				if got.RequestKey == swap.RequestKey && got.At.Equal(swap.At) && got.ToRole == swap.ToRole &&
+					(got.HandoffSent || sameStageRound(p, cur) && cur.Delivery != nil && ownsHotSwapDelivery(cur.Delivery, got)) {
+					return cur, nil
+				}
+				break
+			}
+		}
 		return p, err
 	}
 	cur, err := host.Load(ctx, todoID)

@@ -242,6 +242,9 @@ func appendProjectMemoryFile(path string, payload []byte) error {
 // ProjectMemoryHas reports whether a project's durable memory already holds id. An unreadable file counts as absent;
 // the append that follows reports the error instead.
 func (e *Engine) ProjectMemoryHas(slug, id string) bool {
+	if id == "" {
+		return false
+	}
 	s := e.Store
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -303,7 +306,7 @@ func (e *Engine) ProjectMemory(slug string, limit int) []ProjectMemoryRecord {
 	var out []ProjectMemoryRecord
 	_ = linesBack(f, info.Size(), logChunk, func(line []byte) bool {
 		var record ProjectMemoryRecord
-		if len(bytes.TrimSpace(line)) != 0 && json.Unmarshal(line, &record) == nil {
+		if len(bytes.TrimSpace(line)) != 0 && json.Unmarshal(line, &record) == nil && record.ID != "" {
 			out = append(out, record)
 		}
 		return len(out) < limit
@@ -329,7 +332,7 @@ func (e *Engine) ProjectMemoryForDispatch(slug string, outcomesMost, decisionsMo
 	superseded := map[string]bool{}
 	_ = linesBack(f, info.Size(), logChunk, func(line []byte) bool {
 		var record ProjectMemoryRecord
-		if len(bytes.TrimSpace(line)) == 0 || json.Unmarshal(line, &record) != nil {
+		if len(bytes.TrimSpace(line)) == 0 || json.Unmarshal(line, &record) != nil || record.ID == "" {
 			return true
 		}
 		if record.SupersedesID != "" {
@@ -446,6 +449,10 @@ func (in *AcceptedProjectMemoryInput) AddDecision(question, choice, reason strin
 	in.decisions = append(in.decisions, AcceptedProjectMemoryDecision{question: question, choice: choice, reason: reason})
 }
 
+func (in AcceptedProjectMemoryInput) settlementID() string {
+	return "accepted:" + in.todoID + ":" + in.doneAt.UTC().Format(time.RFC3339Nano)
+}
+
 // SettleAcceptedProjectMemory appends supervisor-accepted settlement records to a project's memory.jsonl, keyed
 // idempotently by accepted:<todo_id>:<done_at>. Existing unsuperseded agent_reported outcome, decision, and pitfall
 // records for the same todo are promoted via supersedes_id with verification="accepted"; when no worker records exist
@@ -466,7 +473,7 @@ func (e *Engine) SettleAcceptedProjectMemory(slug string, in AcceptedProjectMemo
 			s.notify(KindProject, slug, "memory")
 		}
 	}()
-	baseID := "accepted:" + in.todoID + ":" + in.doneAt.UTC().Format(time.RFC3339Nano)
+	baseID := in.settlementID()
 	recorded := in.recordedAt
 	if recorded.IsZero() {
 		recorded = time.Now().UTC()
@@ -831,7 +838,7 @@ func (e *Engine) RetireProjectMemoryDetailed(slug, id, reason, by string, now ti
 			superseded[r.SupersedesID] = true
 		}
 	}
-	if superseded[id] {
+	if superseded[id] || superseded[target.ID] {
 		// The target is already hidden by a newer version (or its synthesized legacy decision is). Retiring an old
 		// version is idempotent and must not append another line or count a new retirement (S3).
 		return ProjectMemoryRecord{}, retireStatusHidden, nil

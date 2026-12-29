@@ -18,6 +18,7 @@ import (
 
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/capturelive"
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/docwriter"
+	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/livealgo"
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/transcribeport"
 	"github.com/nwverse/persona/sdk/go/kbdoc"
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -41,6 +42,8 @@ type replayEnd struct {
 	fatal  string
 	window float64 // seconds of the job's audio it finished as a window before the fatal error (0: none, nothing billed)
 	hang   bool    // answers ready, then nothing until the client leaves
+	kept   bool    // its window keeps the live text: the job has nothing better
+	silent bool    // it heard no words
 }
 
 func (h *replayHost) paid() []float64 {
@@ -131,8 +134,10 @@ func (h *replayHost) serve(w http.ResponseWriter, r *http.Request) {
 			if to > at {
 				start, stop, text := at, at+0.5, "paid text"
 				send(wire.TranscriptionFrame{Type: wire.TFUsage, Seconds: to - at})
-				send(wire.TranscriptionFrame{Type: wire.TFSentence, Start: &start, End: &stop, Text: &text})
-				send(wire.TranscriptionFrame{Type: wire.TFWindow, From: &start, To: &to})
+				if !end.kept && !end.silent {
+					send(wire.TranscriptionFrame{Type: wire.TFSentence, Start: &start, End: &stop, Text: &text})
+				}
+				send(wire.TranscriptionFrame{Type: wire.TFWindow, From: &start, To: &to, Kept: end.kept})
 			}
 			if end.fatal != "" {
 				send(wire.TranscriptionFrame{Type: wire.TFError, Code: end.fatal, Fatal: true})
@@ -150,13 +155,34 @@ type finalDocs struct {
 	meta docwriter.Meta
 	tr   docwriter.TranscriptionInfo
 	hub  docwriter.HubTranscript
+
+	failed          int  // the most tries that were stored as failed
+	unread, unsaved bool // the hub's transcript cannot be read, or its failed tries not be stored
+
+	capture json.RawMessage                       // meeting.json's capture block
+	record  []docwriter.Segment                   // the transcript of record
+	cleared bool                                  // the owner deleted the speakers
+	imports []docwriter.SpeakerTurnsImportRequest // the speaker timelines stored
+	stateAt []string                              // and the transcription's state when each was
+}
+
+func (d *finalDocs) TranscriptOfRecord(context.Context, string) ([]docwriter.Segment, error) {
+	return d.record, nil
+}
+
+func (d *finalDocs) ImportSpeakerTurns(_ context.Context, _ string, req docwriter.SpeakerTurnsImportRequest) (bool, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.imports, d.stateAt = append(d.imports, req), append(d.stateAt, d.tr.State+" "+d.hub.Pass)
+	return true, docwriter.ValidateSpeakerImportRequest(req)
 }
 
 func (d *finalDocs) ReadRecordingState(context.Context, string) (*docwriter.RecordingState, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	meta, tr := d.meta, d.tr
-	return &docwriter.RecordingState{Meta: &meta, Transcription: &tr, HubTranscribed: true, Stopped: meta.Stopped()}, nil
+	return &docwriter.RecordingState{Meta: &meta, Transcription: &tr, Capture: d.capture, HubTranscribed: true, Stopped: meta.Stopped(),
+		SpeakerSupported: true, SpeakersCleared: d.cleared}, nil
 }
 
 func (d *finalDocs) ReadLiveContext(context.Context, string) (*docwriter.LiveContext, error) {
@@ -171,7 +197,16 @@ func (d *finalDocs) UpdateTranscription(_ context.Context, _ string, fn func(*do
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	_, err := fn(&d.tr)
+	d.tr = asCoreKeeps(d.tr)
 	return err
+}
+
+func (d *finalDocs) FinishTranscription(_ context.Context, _ string, end func(*docwriter.TranscriptionInfo)) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	end(&d.tr)
+	d.tr = asCoreKeeps(d.tr)
+	return nil
 }
 
 func (d *finalDocs) MergeTranscriptionTimeline(context.Context, string, *docwriter.MeetingTimeline) error {
@@ -195,6 +230,9 @@ func (d *finalDocs) SetTranscriptionGaps(_ context.Context, _ string, gaps [][2]
 func (d *finalDocs) ReadHubTranscript(context.Context, string) (docwriter.HubTranscript, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.unread {
+		return docwriter.HubTranscript{}, docwriter.ErrReadOnly
+	}
 	return d.hub, nil
 }
 
@@ -208,7 +246,25 @@ func (d *finalDocs) WriteHubTranscriptFinal(_ context.Context, _, timing string,
 func (d *finalDocs) SaveHubReplay(_ context.Context, _ string, replay docwriter.HubReplay) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.hub.Replay != nil {
+		replay.Failed = d.hub.Replay.Failed
+	}
 	d.hub.Replay = &replay
+	return nil
+}
+
+func (d *finalDocs) SaveHubFailures(_ context.Context, _ string, failed int) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.unsaved {
+		return docwriter.ErrReadOnly
+	}
+	replay := docwriter.HubReplay{Windows: []docwriter.HubReplayWindow{}}
+	if d.hub.Replay != nil {
+		replay = *d.hub.Replay
+	}
+	replay.Failed = max(replay.Failed, failed)
+	d.hub.Replay, d.failed = &replay, replay.Failed
 	return nil
 }
 
@@ -236,7 +292,12 @@ type finalRig struct {
 // newFinalRig is a meeting of seconds that completed ago, whose audio the hub holds in held (seconds).
 func newFinalRig(t *testing.T, seconds float64, ago time.Duration, held ...[2]float64) *finalRig {
 	t.Helper()
-	audio, audioClient := newFakeAudio(t)
+	// The scripted sentences need signal throughout the recording.
+	audio, audioClient := newFakeAudioWithPCM(t, func(pcm []byte) {
+		for i := 0; i < len(pcm); i += 2 * audioRate {
+			pcm[i] = 1
+		}
+	})
 	for _, h := range held {
 		audio.addLocked(int64(h[0]*audioRate), int64((h[1]-h[0])*audioRate))
 	}
@@ -247,7 +308,11 @@ func newFinalRig(t *testing.T, seconds float64, ago time.Duration, held ...[2]fl
 		tr:   docwriter.TranscriptionInfo{Mode: "hub", State: "live", End: seconds, CompleteAt: now.Add(-ago)},
 	}}
 	rig.start = func() {
-		capture, err := capturelive.New(capturelive.WithToken("t"), capturelive.WithAudioClient(audioClient))
+		capture, err := capturelive.New(capturelive.WithToken("t"), capturelive.WithAudioClient(audioClient),
+			capturelive.WithHubSegments(func(ctx context.Context, id string) ([]livealgo.TranscriptSegment, livealgo.TranscriptTiming, error) {
+				h, err := rig.docs.ReadHubTranscript(ctx, id)
+				return algoSegments(h.Segments), livealgo.TranscriptTiming(h.Timing), err
+			}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -515,4 +580,138 @@ func TestFinalPassWaitsOnlyForAudioThatCanCome(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The hub's audio goes once the minutes of the final transcript are settled, never before the pass ended. A deletion
+// that fails is tried again at the next look, and the time is noted when it went.
+func TestAudioGoesOnceTheMinutesOfTheFinalTranscriptAreSettled(t *testing.T) {
+	rig := newFinalRig(t, 10, 20*time.Minute, [2]float64{0, 9})
+	settle := func(state docwriter.MinutesState, rev int64) {
+		rig.docs.mu.Lock()
+		defer rig.docs.mu.Unlock()
+		rig.docs.meta.Chars, rig.docs.meta.Revision = 10, 5
+		rig.docs.meta.MinutesState, rig.docs.meta.MinutesRev = state, rev
+	}
+	held := func(when string, want int) {
+		t.Helper()
+		rig.look(t)
+		rig.audio.mu.Lock()
+		tries := rig.audio.deleteCalls
+		rig.audio.mu.Unlock()
+		if tries != want {
+			t.Fatalf("%s: %d deletions tried, want %d", when, tries, want)
+		}
+	}
+	settle("ready", 5)
+	held("minutes of the phone's text, the pass still waiting for audio", 0)
+	(summaryNotifier{app: rig.app}).dropAudioAfterMinutes(t.Context(), audioTestID)
+	held("told of those minutes", 0)
+
+	rig.docs.tr.CompleteAt = rig.docs.tr.CompleteAt.Add(-time.Hour)
+	settle("pending", 0)
+	held("the pass runs", 0)
+	held("its minutes are not written yet", 0)
+	settle("ready", 5)
+	rig.audio.mu.Lock()
+	rig.audio.failDeletes = 2
+	rig.audio.mu.Unlock()
+	held("written, the disk refuses", 1)
+	held("and again", 2)
+	if tr := rig.docs.transcription(); tr.State != "final" || !tr.AudioGoneAt.IsZero() {
+		t.Fatalf("after refused deletions: %+v, want no deletion time", tr)
+	}
+	held("the disk is back", 3)
+	if tr := rig.docs.transcription(); tr.AudioGoneAt.IsZero() {
+		t.Fatal("the deletion time was not noted")
+	}
+	held("nothing is left to delete", 3)
+}
+
+// Audio of a recording whose pass ended before this version stays: no sweep goes over the older recordings.
+func TestOlderRecordingsKeepTheirAudioAfterAnUpgrade(t *testing.T) {
+	rig := newFinalRig(t, 10, 48*time.Hour, [2]float64{0, 10})
+	rig.docs.meta.Chars, rig.docs.meta.Revision = 10, 5
+	rig.docs.meta.MinutesState, rig.docs.meta.MinutesRev = "ready", 5
+	rig.docs.tr.State, rig.docs.tr.FinalAt = "final", time.Now().Add(-47*time.Hour)
+	for range 3 {
+		rig.look(t)
+	}
+	rig.audio.mu.Lock()
+	defer rig.audio.mu.Unlock()
+	if rig.audio.deleteCalls != 0 || len(rig.replay.paid()) != 0 {
+		t.Fatalf("%d deletions and jobs at %v for an older recording, want none", rig.audio.deleteCalls, rig.replay.paid())
+	}
+}
+
+func TestFinalPassClearsStatsAfterFinalizeAndCancel(t *testing.T) {
+	t.Run("finalized", func(t *testing.T) {
+		rig := newFinalRig(t, 10, time.Hour, [2]float64{0, 10})
+		rig.look(t)
+		if tr := rig.docs.transcription(); tr.State != "final" {
+			t.Fatalf("state = %q, want final", tr.State)
+		}
+		rig.app.final.mu.Lock()
+		n := len(rig.app.final.stats)
+		rig.app.final.mu.Unlock()
+		if n != 0 {
+			t.Fatalf("stats entries after finalize = %d, want 0", n)
+		}
+	})
+
+	t.Run("waiting for audio", func(t *testing.T) {
+		rig := newFinalRig(t, 10, 10*time.Minute, [2]float64{0, 9})
+		rig.look(t)
+		rig.app.final.mu.Lock()
+		n := len(rig.app.final.stats)
+		rig.app.final.mu.Unlock()
+		if n != 0 {
+			t.Fatalf("stats entries while awaiting audio = %d, want 0", n)
+		}
+	})
+
+	t.Run("canceled", func(t *testing.T) {
+		rig := newFinalRig(t, 10, time.Hour, [2]float64{0, 10})
+		started := make(chan struct{})
+		rig.replay.script = func(int) replayEnd {
+			close(started)
+			return replayEnd{hang: true}
+		}
+		ctx, stop := context.WithCancel(context.Background())
+		rig.app.final.run(ctx)
+		<-started
+		stop()
+		if err := rig.app.final.drain(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		rig.app.final.mu.Lock()
+		n := len(rig.app.final.stats)
+		rig.app.final.mu.Unlock()
+		if n != 0 {
+			t.Fatalf("stats entries after cancel = %d, want 0", n)
+		}
+	})
+
+	t.Run("scheduled retry keeps nextAt and clears cancel", func(t *testing.T) {
+		rig := newFinalRig(t, 10, time.Hour, [2]float64{0, 10})
+		rig.replay.script = func(int) replayEnd { return replayEnd{fatal: wire.TEUpstreamFailed} }
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		rig.app.final.run(ctx)
+		if err := rig.app.final.drain(ctx); err != nil {
+			t.Fatal(err)
+		}
+		rig.app.final.mu.Lock()
+		st := rig.app.final.stats[audioTestID]
+		var running, hasCancel, hasNext bool
+		if st != nil {
+			running = st.running
+			hasCancel = st.cancel != nil
+			hasNext = !st.nextAt.IsZero()
+		}
+		rig.app.final.mu.Unlock()
+		if st == nil || running || hasCancel || !hasNext {
+			t.Fatalf("retry stat = (present=%v running=%v hasCancel=%v hasNext=%v), want (true false false true)",
+				st != nil, running, hasCancel, hasNext)
+		}
+	})
 }

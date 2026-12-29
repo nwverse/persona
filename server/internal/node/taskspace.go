@@ -89,49 +89,13 @@ func (ts *taskSpace) current() string {
 	return ts.id
 }
 
-// putAgentState persists task ownership with every kind of terminal Agent. An adopted or moved shell does not
-// transfer that ownership to its user workspace: only a tab this start actually created updates ts.got.
-func (n *Node) putAgentState(ctx context.Context, launch host.Launcher, id string, state sessionState) {
-	if ts := taskSpaceIn(ctx, launch); ts != nil {
-		state.TaskID = ts.task
-		if _, ok := launch.(*orcaHost); ok {
-			state.WorkspaceHost = host.Orca
-		}
-		previous, hadPrevious := n.state.get(id)
-		switch {
-		case ts.adopted && hadPrevious && previous.WorkspaceHost == state.WorkspaceHost && previous.TaskID == state.TaskID:
-			// A kept or user-picked shell does not move the task to its current user workspace.
-			state.WorkspaceID, state.WorkspaceLabel = previous.WorkspaceID, previous.WorkspaceLabel
-		case ts.adopted:
-			state.WorkspaceID, state.WorkspaceLabel = "", ts.label
-		default:
-			state.WorkspaceID = ts.current()
-			state.WorkspaceLabel = ts.label
-			if hadPrevious && previous.WorkspaceHost == state.WorkspaceHost && previous.TaskID == state.TaskID {
-				if state.WorkspaceID == "" {
-					state.WorkspaceID = previous.WorkspaceID
-				}
-				if state.WorkspaceLabel == "" {
-					state.WorkspaceLabel = previous.WorkspaceLabel
-				}
-			}
-		}
-	}
-	if host.ParsePane(state.Pane).Kind == host.Herdr {
-		if adoptedPane(ctx) == nil {
-			state.PersonaTab = true
-		} else if prev, ok := n.state.get(id); ok && prev.PersonaTab && prev.Pane == state.Pane {
-			state.PersonaTab = true
-		} else {
-			state.PersonaTab = false
-		}
-	}
+// startPlaceOf is what launch proves of the pane a start put session id in. In Orca it claims the tab for the session.
+func startPlaceOf(ctx context.Context, launch host.Launcher, pane, id string) startPlace {
+	at := startPlace{pane: pane, task: taskSpaceIn(ctx, launch), adopted: adoptedPane(ctx) != nil, cleared: clearingSession(ctx)}
 	if h, ok := launch.(*orcaHost); ok {
-		state.OrcaTerminal = h.claimTerminalOwner(state.Pane, id)
-		state.OrcaBackendWorkspace = localws.LaunchFrom(ctx) != nil
+		at.taskHost, at.owner, at.backend = host.Orca, h.claimTerminalOwner(pane, id), localws.LaunchFrom(ctx) != nil
 	}
-	keepClearMetadata(ctx, &state)
-	n.state.put(id, state)
+	return at
 }
 
 // tabSpace keeps ordinary directory placement unless a classic herdr or Orca task supplies its placement. A recorded task workspace
@@ -240,16 +204,7 @@ func (n *Node) closeTaskSpace(ctx context.Context, task, id string) (map[string]
 	if session, _ := herdr.SplitID(id); !ok || session != "" {
 		return nil, refusal(notTaskSpace, "only a task workspace on this computer's own herdr is closed", nil)
 	}
-	n.state.mu.Lock()
-	owned := false
-	for _, state := range n.state.Sessions {
-		if state.WorkspaceHost == "" && state.TaskID == task && state.WorkspaceID == id {
-			owned = true
-			break
-		}
-	}
-	n.state.mu.Unlock()
-	if !owned {
+	if !n.state.ownsTaskSpace(task, id) {
 		return nil, refusal(notTaskSpace, "the workspace is not the one this node recorded for the task", nil)
 	}
 	layout, err := h.Snapshot(ctx)

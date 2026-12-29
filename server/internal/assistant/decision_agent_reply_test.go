@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -70,9 +72,8 @@ func TestUserPromptSubmitPausesPendingAgentDecision(t *testing.T) {
 func TestHookPromptReadOnceItLandsDecidesTheDecision(t *testing.T) {
 	// The production second and window scaled down (they took 11 s here): the prompt lands after the first look and a
 	// retry well inside the window finds it, then the test waits past the window and its last retry, as before.
-	oldWait, oldRetry := hookPromptSyncWait, hookPromptRetry
-	hookPromptSyncWait, hookPromptRetry = 500*time.Millisecond, 100*time.Millisecond
-	t.Cleanup(func() { hookPromptSyncWait, hookPromptRetry = oldWait, oldRetry })
+	shorten(t, &hookPromptSyncWait, 500*time.Millisecond)
+	shorten(t, &hookPromptRetry, 100*time.Millisecond)
 	for _, tc := range []struct {
 		text  string
 		pause bool
@@ -101,9 +102,9 @@ func TestHookPromptReadOnceItLandsDecidesTheDecision(t *testing.T) {
 
 // On a computer that reports its Agents' lines, a hook prompt waits for its line's judgement, the deadline default with it (#28478): the owner's typed line pauses the default, another sender's does not, and a prompt whose line never comes pauses it as before, so the owner's words are never taken for a script's.
 func TestHookPromptWaitsForItsLinesJudgement(t *testing.T) {
-	old := promptHoldFor
-	promptHoldFor = 400 * time.Millisecond
-	t.Cleanup(func() { promptHoldFor = old })
+	shorten(t, &promptHoldFor, 400*time.Millisecond)
+	shorten(t, &hookPromptSyncWait, 20*time.Millisecond) // no prompt reaches the transcript here: the hold starts after it
+	shorten(t, &hookPromptRetry, 5*time.Millisecond)
 	for _, tc := range []struct {
 		name         string
 		judged, mine bool // a line judged (NodeLines; its rule: ownerwords), the owner's
@@ -151,13 +152,8 @@ func TestDecisionPromptDoesNotBlockOnAcceptActionLock(t *testing.T) {
 	s, _, todo := decisionAgentReplyService(t)
 	a := askOf(s, todo.ID)
 	params, _ := json.Marshal(map[string]any{"session_id": a.SessionID, "event": "UserPromptSubmit", "prompt_source": "user"})
-	s.reviewDismissals.actions.acquire(todo.ID)
-	locked := true
-	defer func() {
-		if locked {
-			s.reviewDismissals.actions.release(todo.ID)
-		}
-	}()
+	turn := s.accept.BeginTurn(todo.ID)
+	defer turn.End()
 	answered := make(chan bool, 1)
 	go func() { answered <- s.NodeEvent(a.MachineID, "hook.event", params) }()
 	select {
@@ -168,8 +164,7 @@ func TestDecisionPromptDoesNotBlockOnAcceptActionLock(t *testing.T) {
 	case <-time.After(250 * time.Millisecond):
 		t.Fatal("NodeEvent waited for the accept action lock on the read loop")
 	}
-	s.reviewDismissals.actions.release(todo.ID)
-	locked = false
+	turn.End()
 	waitFor(t, "the ordered decision hook", func() bool {
 		got := askOf(s, todo.ID)
 		return got != nil && got.AgentReply != nil && !got.DueAt.IsZero()
@@ -293,8 +288,8 @@ func TestDecisionAgentReplyPauseSurvivesReload(t *testing.T) {
 	s.supervise.pending = map[string]superviseSignal{}
 	s.supervise.mu.Unlock()
 	s.supervise.digestMu.Unlock()
-	var stored map[string]*acceptAsk
-	if _, err := database.Setting(context.Background(), acceptanceKey, &stored); err != nil {
+	var stored map[string]*acceptance.Ask
+	if _, err := database.Setting(context.Background(), acceptancetest.Key, &stored); err != nil {
 		t.Fatal(err)
 	}
 	paused := stored[todo.ID]
@@ -307,10 +302,10 @@ func TestDecisionAgentReplyPauseSurvivesReload(t *testing.T) {
 	}
 	reloaded.sweepDecisionDeadlines(time.Now().Add(48 * time.Hour))
 	waitFor(t, "the recovered supervisor handoff", func() bool {
-		a, ok := reloaded.askCopy(todo.ID)
+		a, ok := reloaded.accept.Ask(todo.ID)
 		return ok && a.AgentReply != nil && !a.AgentReply.ToldAt.IsZero()
 	})
-	again, ok := reloaded.askCopy(todo.ID)
+	again, ok := reloaded.accept.Ask(todo.ID)
 	if !ok || again.AgentReply == nil || again.DueAt.IsZero() || !again.AcceptedAt.IsZero() || again.ByDefault {
 		t.Fatalf("reloaded decision lost the pause: %+v", again)
 	}
@@ -463,9 +458,8 @@ func agentChatLine(seq int, at time.Time, from, text string, queued bool) proto.
 // Another session's message leaves the pending decision and its default alone. The owner's own reply pauses it, also
 // when it lands in the transcript only after the other session's was read (#41246).
 func TestAnotherSessionsMessageLeavesTheDecisionToTheOwner(t *testing.T) {
-	oldWait, oldRetry := hookPromptSyncWait, hookPromptRetry
-	hookPromptSyncWait, hookPromptRetry = 500*time.Millisecond, 100*time.Millisecond
-	t.Cleanup(func() { hookPromptSyncWait, hookPromptRetry = oldWait, oldRetry })
+	shorten(t, &hookPromptSyncWait, 500*time.Millisecond)
+	shorten(t, &hookPromptRetry, 100*time.Millisecond)
 	s, f, todo := decisionAgentReplyService(t)
 	a := askOf(s, todo.ID)
 	submit := func() {

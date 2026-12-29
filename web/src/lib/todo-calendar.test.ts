@@ -25,6 +25,7 @@ import {
   openDays,
   parseDayKey,
   slotAt,
+  startOfDay,
   startOfWeek,
   stepAnchor,
   todoEntry,
@@ -56,6 +57,16 @@ describe("to-dos on the calendar (#2029)", () => {
     const day = todoEntry(todo("day", { due_date: "2026-11-11" }), undefined, now)!;
     expect(day).toMatchObject({ allDay: true, start: at(11, 0) });
     expect(todoEntry(todo("late", { due_at: iso(at(9, 11, 30)) }), undefined, now)!.overdue).toBe(true);
+    const futureWait = iso(at(12, 20));
+    expect(todoEntry(todo("waiting-future", {
+      due_at: iso(at(9, 11, 30)),
+      wait: { kind: "date", until: futureWait, wake_at: futureWait } as Todo["wait"],
+    }), undefined, now)!.overdue).toBe(false);
+    const pastWait = iso(at(8, 0));
+    expect(todoEntry(todo("waiting-past", {
+      due_at: iso(at(9, 11, 30)),
+      wait: { kind: "date", until: pastWait, wake_at: pastWait } as Todo["wait"],
+    }), undefined, now)!.overdue).toBe(true);
     const done = todoEntry(todo("done", { done_at: iso(at(9, 10)), due_at: iso(at(9, 10)), priority: "high" }), undefined, now)!;
     expect(done).toMatchObject({ done: true, overdue: false, high: false, status: "done" });
     expect(todoEntry(todo("pushed", { due_at: iso(at(10, 9)), remind_at: iso(at(9, 8)), reminded_at: iso(at(9, 8)) }), undefined, now)!.reminding).toBe(false);
@@ -278,6 +289,23 @@ describe("to-dos on the calendar (#2029)", () => {
     expect(dayKey(at(9, 23, 59))).toBe("2026-11-09");
     expect(parseDayKey("2026-11-09")).toBe(at(9, 0));
     expect(parseDayKey("nope")).toBeUndefined();
+    expect(parseDayKey("2026-02-31")).toBeUndefined();
+    expect(parseDayKey("2025-02-29")).toBeUndefined();
+    expect(parseDayKey("2026-13-01")).toBeUndefined();
+    expect(parseDayKey("2026-00-10")).toBeUndefined();
+    expect(parseDayKey("2024-02-29")).toBe(new Date(2024, 1, 29).getTime());
+
+    // Early 4-digit years (0000..0099) must not shift into 1900..1999 across parseDayKey and calendar helpers.
+    const early = parseDayKey("0050-01-01");
+    expect(early).toBeDefined();
+    expect(dayKey(early!)).toBe("0050-01-01");
+    expect(dayKey(startOfDay(early!))).toBe("0050-01-01");
+    expect(dayKey(addDays(early!, 1))).toBe("0050-01-02");
+    expect(dayKey(stepAnchor(early!, "month", 1))).toBe("0050-02-01");
+    expect(dayKey(yearMonths(early!)[0])).toBe("0050-01-01");
+    expect(dayKey(parseDayKey("0000-02-29")!)).toBe("0000-02-29");
+    expect(todoEntry(todo("bad-date", { due_date: "2026-02-31" }))).toBeUndefined();
+    expect(undatedCount([todo("bad-date", { due_date: "2026-02-31" })])).toBe(1);
   });
 });
 

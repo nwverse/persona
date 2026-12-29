@@ -65,6 +65,12 @@ internal class MeetingsViewModel(
     private var appForeground = true
     private var joinGeneration = 0L
 
+    /**
+     * Bookings read generation, matching the web `bookingsGen`: an answer to a read that started before a cancel
+     * was answered is dropped so the stale list can never resurrect a booking the hub already removed.
+     */
+    private var bookingsGen = 0L
+
     private var upcomingJob: Job? = null
     private var moreJob: Job? = null
     private var bookingsJob: Job? = null
@@ -194,6 +200,8 @@ internal class MeetingsViewModel(
     private fun applyUpcoming(response: MeetingsUpcoming) {
         val providers = response.providers.mapNotNull(::normalizeProvider)
         val events = response.events.filter(::usableEvent)
+        val providerIds = providers.mapTo(HashSet()) { it.provider.raw }
+        val now = nowMillis()
         _state.update {
             it.copy(
                 upcoming = MeetingsUpcomingState.Ready(
@@ -203,8 +211,32 @@ internal class MeetingsViewModel(
                     pages = 1,
                     more = false,
                 ),
-                grantErrors = it.grantErrors - providers.map { p -> p.provider.raw }.toSet(),
+                grantErrors = it.grantErrors - providerIds,
+                manualGrants = pruneManualGrants(
+                    it.manualGrants,
+                    providers.associateBy { p -> p.provider.raw },
+                    now,
+                ),
             )
+        }
+    }
+
+    /**
+     * Keeps manual guidance only while the provider is still asking for a grant and no grant link has actually been
+     * opened; Ready, a pending normal grant, a vanished provider or an expired link drops it (Issue #39762 P1).
+     */
+    private fun pruneManualGrants(
+        grants: Map<String, ManualCalendarGrant>,
+        providersById: Map<String, MeetingProviderStatus>,
+        now: Long,
+    ): Map<String, ManualCalendarGrant> {
+        if (grants.isEmpty()) return grants
+        return grants.filter { (providerRaw, grant) ->
+            val status = providersById[providerRaw]
+            status != null &&
+                status.calendar == MeetingCalendarAccess.NeedsGrant &&
+                status.grantPending != true &&
+                !grant.isExpired(now)
         }
     }
 
@@ -311,9 +343,11 @@ internal class MeetingsViewModel(
                 if (!scopeCurrent(scope, scopeGen)) return@launch
                 val link = safeExternalWebUrl(answer.link)
                 if (link == null) {
+                    clearManualAuthorize(provider)
                     _state.update { it.copy(grantErrors = it.grantErrors + provider.raw) }
                     return@launch
                 }
+                _state.update { it.copy(manualGrants = it.manualGrants - provider.raw) }
                 patchProvider(provider) { it.copy(grantPending = true, grantLink = link) }
                 onOpenLink(link)
                 startGrantPolling(provider)
@@ -324,11 +358,44 @@ internal class MeetingsViewModel(
                 val parsed = parseMeetingsError(error)
                 when {
                     parsed?.code?.hidesMeetingsEntry() == true -> hideEntry()
-                    parsed?.code == MeetingsErrorCode.CalendarGrantUnavailable ->
-                        patchProvider(provider) {
-                            it.copy(calendar = MeetingCalendarAccess.Unavailable, grantPending = false, grantLink = null)
+                    parsed?.code == MeetingsErrorCode.CalendarGrantUnavailable -> {
+                        val manual = parsed?.let { manualCalendarGrant(it, nowMillis()) }
+                        if (manual != null) {
+                            _state.update { current ->
+                                val ready = current.upcoming as? MeetingsUpcomingState.Ready
+                                current.copy(
+                                    upcoming = ready?.copy(
+                                        providers = ready.providers.map { status ->
+                                            if (status.provider == provider) {
+                                                status.copy(
+                                                    calendar = MeetingCalendarAccess.NeedsGrant,
+                                                    grantPending = false,
+                                                    grantLink = null,
+                                                )
+                                            } else status
+                                        },
+                                    ) ?: current.upcoming,
+                                    manualGrants = current.manualGrants + (provider.raw to manual),
+                                    grantErrors = current.grantErrors - provider.raw,
+                                )
+                            }
+                        } else {
+                            patchProvider(provider) {
+                                it.copy(
+                                    calendar = MeetingCalendarAccess.Unavailable,
+                                    grantPending = false,
+                                    grantLink = null,
+                                )
+                            }
+                            _state.update { current ->
+                                current.copy(manualGrants = current.manualGrants - provider.raw)
+                            }
                         }
-                    else -> _state.update { it.copy(grantErrors = it.grantErrors + provider.raw) }
+                    }
+                    else -> {
+                        clearManualAuthorize(provider)
+                        _state.update { it.copy(grantErrors = it.grantErrors + provider.raw) }
+                    }
                 }
             } finally {
                 _state.update { it.copy(busy = it.busy - key) }
@@ -342,6 +409,32 @@ internal class MeetingsViewModel(
         val link = ready.providers.firstOrNull { it.provider == provider }?.grantLink ?: return
         onOpenLink(link)
         startGrantPolling(provider)
+    }
+
+    /**
+     * Opens the retained one-time `authorize_url` and starts quiet polling. When no usable link is retained (missing,
+     * consumed or expired) the UI routes the primary action to [requestGrant] instead.
+     */
+    fun continueManualGrant(provider: MeetingProviderID, onOpenLink: (String) -> Unit) {
+        val grant = _state.value.manualGrants[provider.raw] ?: return
+        if (grant.isExpired(nowMillis())) {
+            _state.update { current -> current.copy(manualGrants = current.manualGrants - provider.raw) }
+            return
+        }
+        val url = grant.authorizeUrl ?: return
+        onOpenLink(url)
+        startGrantPolling(provider)
+    }
+
+    /** Drops the retained one-time link after a failed exchange so the primary action re-requests a fresh one (P2). */
+    private fun clearManualAuthorize(provider: MeetingProviderID) {
+        _state.update { current ->
+            val grant = current.manualGrants[provider.raw] ?: return@update current
+            current.copy(
+                manualGrants = current.manualGrants +
+                    (provider.raw to grant.copy(authorizeUrl = null)),
+            )
+        }
     }
 
     private fun startGrantPolling(provider: MeetingProviderID) {
@@ -381,20 +474,22 @@ internal class MeetingsViewModel(
         if (!featureEnabled) return
         val scope = repo.scope
         val scopeGen = scopeGeneration
+        val mine = ++bookingsGen
         bookingsJob?.cancel()
         bookingsJob = viewModelScope.launch {
             try {
                 val response: MeetingBookings = repo.meetingsBookings()
-                if (!scopeCurrent(scope, scopeGen)) return@launch
+                if (!scopeCurrent(scope, scopeGen) || mine != bookingsGen) return@launch
                 _state.update { it.copy(bookings = response.bookings, bookingsLoaded = true, bookingsFailed = false) }
             } catch (cancelled: CancellationException) {
                 currentCoroutineContext().ensureActive()
             } catch (error: Exception) {
-                if (!scopeCurrent(scope, scopeGen)) return@launch
+                if (!scopeCurrent(scope, scopeGen) || mine != bookingsGen) return@launch
                 val parsed = parseMeetingsError(error)
                 if (parsed?.code?.hidesMeetingsEntry() == true || meetingsCollectionMissing(error, parsed)) {
                     hideEntry(); return@launch
                 }
+                // Keep the list already shown: the protocol says a failed refresh must never read as an empty list.
                 _state.update { it.copy(bookingsFailed = true, bookingsLoaded = true) }
             }
         }
@@ -490,17 +585,30 @@ internal class MeetingsViewModel(
     }
 
     fun cancelBooking(booking: MeetingBooking, repeat: MeetingBookingRepeat) {
+        // The hub cancels exactly the scope the owner was shown; an unknown repeat cannot name it, so never send.
+        val allowedRepeat = meetingRepeatOrNull(repeat) ?: return
+        // A failed refresh keeps the stale list locked until Retry succeeds; an open confirmation must not bypass it.
+        if (_state.value.bookingsFailed) return
         val key = "cancel:${booking.id.raw}"
         if (key in _state.value.busy) return
         val repo = repository() ?: return
         val scope = repo.scope
         val scopeGen = scopeGeneration
+        val sent = bookingsGen
         val job = viewModelScope.launch {
             _state.update { it.copy(busy = it.busy + key) }
             try {
-                val answer = repo.meetingsCancelBooking(booking.id, repeat)
+                val answer = repo.meetingsCancelBooking(booking.id, allowedRepeat)
                 if (!scopeCurrent(scope, scopeGen)) return@launch
-                _state.update { it.copy(bookings = answer.bookings, bookingsLoaded = true, bookingsFailed = false) }
+                if (sent == bookingsGen) {
+                    // The hub's list is newest only when no read started meanwhile; bump the generation so a read
+                    // sent before the cancel answer cannot land afterwards and resurrect the booking.
+                    bookingsGen++
+                    _state.update { it.copy(bookings = answer.bookings, bookingsLoaded = true, bookingsFailed = false) }
+                } else {
+                    _state.update { st -> st.copy(bookings = st.bookings.filterNot { it.id == booking.id }) }
+                    loadBookings()
+                }
                 loadUpcoming(quiet = true)
             } catch (cancelled: CancellationException) {
                 currentCoroutineContext().ensureActive()

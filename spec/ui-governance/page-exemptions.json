@@ -42,8 +42,18 @@
     },
     {
       "client": "apple",
+      "path": "apple/Persona/Views/Settings/ExtensionAuthViews.swift",
+      "rationale": "Local sign-in controls for two secondary Settings screens. ExtensionsViews hosts ExtensionAuthSection, and ConnectorSignInViews reuses OAuthAuthorizationCard. This file hosts no registered slot and contains no shell, navigation or conversation UI. Both callers remain governed."
+    },
+    {
+      "client": "apple",
       "path": "apple/Persona/Views/Settings/ModelLaunchersView.swift",
       "rationale": "Standalone secondary Settings › Model Providers / Launcher detail page body. Not a registered slot host, carries no protected shell or conversation symbol, and is opened only from governed Settings routes."
+    },
+    {
+      "client": "apple",
+      "path": "apple/Persona/Views/Settings/WorkoutReportSettingsView.swift",
+      "rationale": "Standalone secondary Settings › Health page body (intake sync, offline cache and automatic workout report rows). Not a registered slot host, carries no protected shell or conversation symbol, and is opened only from the governed Settings › Health route. Its healthSettings module mount has no registered view today; the exemption does not pass to imported sections or to views a module mounts there."
     },
     {
       "client": "apple",
@@ -181,7 +191,7 @@
     {
       "client": "web",
       "root": "web/src/views/settings-v2/",
-      "rationale": "Secondary settings category pages and their helpers. The v2 shell and route entry, NotificationsMessagesCard, the Interface Layout workbench composition shell and preview canvas, the workbench's root-level layout model/catalog/history engine (used only by the excluded workbench and preview, never by a clean category page), protected message/sidebar-named cards, and the fullscreen workbench portal stay carved out and governed. Inside layout-workbench/ the governed exceptions are explicit rather than directory-wide: the whole preview/ directory (sidebar/chat/message preview scenes and hosts), the protected navigation/sidebar-named workbench files (SidebarPagesEditor.tsx, useWorkbenchNavigation.ts and useWorkbenchSidebar.ts), and every host that mounts a document.body portal (ControlFloatBar.tsx, CopyDiffDialog.tsx, OverallAdoptionDialog.tsx, PresetApplyDialog.tsx, RegionAdoptionDialog.tsx, RegionQuickPopover.tsx, UndoToast.tsx and WorkbenchStage.tsx). The remaining workbench files are pure secondary settings editors, feed/inspector/search/toolbar/status panels and read-only formatting or state helpers with no protected name, portal, imperative root, registered slot host or shared conversation symbol, so the settings-v2 root covers them instead of treating them as primary interface hosts. The General category page is a clean secondary settings body after the 6C-1 contract cleanup.",
+      "rationale": "Secondary settings category pages and their helpers. The v2 shell and route entry, NotificationsMessagesCard, the Interface Layout workbench composition shell and preview canvas, the workbench's root-level layout model/catalog/history engine (used only by the excluded workbench and preview, never by a clean category page), protected message/sidebar-named cards, and the fullscreen workbench portal stay carved out and governed. Inside layout-workbench/ the governed exceptions are explicit rather than directory-wide: the whole preview/ directory (sidebar/chat/message preview scenes and hosts), the protected navigation/sidebar-named workbench files (SidebarPagesEditor.tsx, useWorkbenchNavigation.ts and useWorkbenchSidebar.ts), and every host that mounts a document.body portal (ControlFloatBar.tsx, CopyDiffDialog.tsx, RegionQuickPopover.tsx, UndoToast.tsx and WorkbenchStage.tsx). The remaining workbench files are pure secondary settings editors, feed/inspector/search/toolbar/status panels and read-only formatting or state helpers with no protected name, portal, imperative root, registered slot host or shared conversation symbol, so the settings-v2 root covers them instead of treating them as primary interface hosts. The General category page is a clean secondary settings body after the 6C-1 contract cleanup.",
       "exclude": [
         "web/src/views/settings-v2/SettingsV2Shell.tsx",
         "web/src/views/settings-v2/SettingsV2Entry.tsx",
@@ -194,9 +204,6 @@
         "web/src/views/settings-v2/layout-workbench/preview/",
         "web/src/views/settings-v2/layout-workbench/ControlFloatBar.tsx",
         "web/src/views/settings-v2/layout-workbench/CopyDiffDialog.tsx",
-        "web/src/views/settings-v2/layout-workbench/OverallAdoptionDialog.tsx",
-        "web/src/views/settings-v2/layout-workbench/PresetApplyDialog.tsx",
-        "web/src/views/settings-v2/layout-workbench/RegionAdoptionDialog.tsx",
         "web/src/views/settings-v2/layout-workbench/RegionQuickPopover.tsx",
         "web/src/views/settings-v2/layout-workbench/SidebarPagesEditor.tsx",
         "web/src/views/settings-v2/layout-workbench/UndoToast.tsx",
@@ -214,7 +221,6 @@
         "web/src/views/settings/OutboundMessages.tsx",
         "web/src/views/settings/SentChatRules.tsx",
         "web/src/views/settings/SidebarNavVisibility.tsx",
-        "web/src/views/settings/SidebarPages.tsx",
         "web/src/views/settings/WebShellPicker.tsx",
         "web/src/views/settings/SavedPromptDialog.tsx",
         "web/src/views/settings/WhatsNewOverlay.tsx",
@@ -374,6 +380,11 @@
       "rationale": "Body of the iPhone rewind sheet (the confirmation of what a rewind removes and the list of turns to choose from), matching the Web's web/src/pages/rewind/ under the web/src/pages/ root. The directory holds only that sheet: the message menu and the stuck-turn action that open it stay in the governed apple/Persona/Views/Chat/ files, no file under it carries a protected shell or conversation symbol, and slots.json registers no host under it."
     },
     {
+      "client": "apple",
+      "root": "apple/Persona/Views/Photos/",
+      "rationale": "Body of the iOS photo cleanup review sheet (grouped thumbnail grid, full-resolution preview with keep/select toggle, and bottom delete/archive action bar), matching apple/Persona/Views/Rewind/ and apple/Persona/Views/Mail/. The directory holds only the standalone review sheet and its local PhotoKit helpers: deep-link routing (HubPageRouting.swift) and sheet presentation (HubLinkSheet.swift) stay outside it, no file under it carries a protected shell or conversation symbol, and slots.json registers no host under it."
+    },
+    {
       "client": "web",
       "root": "web/src/admin/pages/",
       "rationale": "Standalone server-administration sub-app pages (/admin, built separately via build-subapps.mjs); verified independent of main client shell, conversation, and navigation surfaces."
@@ -382,6 +393,16 @@
       "client": "harmony",
       "root": "harmony/entry/src/main/ets/components/health/",
       "rationale": "Harmony Health business components (read-only history and export views, native health sync settings card, and Health route-switching subcomponents), matching the existing web/src/modules/health/, apple/Modules/Health/, and android/feature/assistant/src/main/kotlin/persona/feature/assistant/health/ roots. The directory holds only standalone Health page bodies and cards: the root shell and route definitions (Index.ets and ShellRoutes.ets) stay outside it, no file under it carries a protected shell or conversation symbol, and slots.json registers no host under it."
+    },
+    {
+      "client": "harmony",
+      "root": "harmony/entry/src/main/ets/components/rewind/",
+      "rationale": "Body of the HarmonyOS rewind sheet (the confirmation of what a rewind removes and the list of turns to choose from), matching Web's web/src/pages/rewind/ under web/src/pages/ and Apple's apple/Persona/Views/Rewind/ (#41771). The directory holds only that sheet: the message menu (Conversation.ets) and the stuck-turn recovery action that open it stay outside in governed conversation files, no file under it carries a protected shell or conversation symbol, and slots.json registers no host under it."
+    },
+    {
+      "client": "harmony",
+      "root": "harmony/entry/src/main/ets/components/settings/",
+      "rationale": "Standalone secondary HarmonyOS leaf settings page bodies (starting with InboxTwinSettingsPage.ets for #46884), matching Web's web/src/views/settings/, Apple's apple/Persona/Views/Settings/, and Android's android/feature/settings/ roots. The directory holds only leaf settings page bodies: settings categories, routing, and directory hosts (SettingsPage.ets, SettingsV2View.ets, SettingsDirectory.ets, Index.ets, ShellRoutes.ets) stay outside in governed files, no file under it carries a protected shell or conversation symbol, and slots.json registers no host under it."
     }
   ]
 }

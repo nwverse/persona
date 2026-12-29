@@ -106,7 +106,7 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "general", group: t("settings-translationsettings.model"), anchor: "translate-model" },
   { tab: "general", group: t("settings-translationsettings.reply_display"), hint: words(t("settings-translationsettings.reply_group"), t("chat-messageactions.translation_bilingual"), t("chat-messageactions.translation_only")), anchor: "translate-reply-display" },
   { tab: "general", group: t("settings-translationsettings.target"), hint: words(t("settings-translationsettings.mail"), t("settings-translationsettings.mail_switch"), t("settings-translationsettings.lark_chats")), anchor: "settings-translation" },
-  // General › Agents
+  // Capabilities › Agents
   // "Show Terminal in the sidebar" and "Offer Put in terminal…" are drawn only where the hub opens My terminals: found by
   // their group, always there
   { tab: "general", group: t("settings.agent_preferences"), hint: words(t("terminal-full.mode_group"), t("settings.sidebar_terminals"), t("settings.sidebar_shell"), t("settings.sidebar_shell_hint"), t("settings.put_in_terminal"), t("settings.put_in_terminal_hint")), anchor: "agent-preferences" },
@@ -130,6 +130,8 @@ const SHARED_INDEX: SearchGroup[] = [
     group: t("settings-inbox-twin.title"),
     hint: words(
       t("settings-inbox-twin.search"),
+      t("settings-inbox-twin.machine"),
+      t("settings-inbox-twin.machine_default"),
       t("settings-inbox-twin.auto_start_agent_title"),
       t("settings-inbox-twin.auto_start_delay_title"),
       t("settings-inbox-twin.off_hours_only_title"),
@@ -190,6 +192,9 @@ const SHARED_INDEX: SearchGroup[] = [
       t("settings-assistantsettings.workspace_cleanup_retention_immediate"),
       t("settings-assistantsettings.workspace_cleanup_retention_24h"),
       t("settings-assistantsettings.workspace_cleanup_retention_168h"),
+      t("settings-assistantsettings.workspace_reclaim_on_pr_merged"),
+      t("settings-assistantsettings.workspace_reclaim_on_archive"),
+      t("settings-assistantsettings.workspace_reclaim_summary_label"),
     ),
     anchor: "workspace-cleanup-retention",
   },
@@ -231,6 +236,7 @@ const SHARED_INDEX: SearchGroup[] = [
       t("settings-assistantsettings.auto_naming"), t("settings-assistantsettings.auto_naming_max"), t("settings-assistantsettings.auto_naming_periodic"),
       t("settings-assistantsettings.auto_naming_interval"), t("settings-assistantsettings.agent_tasks"), t("settings-assistantsettings.close_ended_terminals"),
       t("settings-assistantsettings.inbox_signals"), t("settings-assistantsettings.idle_close"), t("settings-assistantsettings.done_close"), t("settings-assistantsettings.archive_closed"),
+      t("settings-assistantsettings.keep_open_pr_sessions"), t("settings-assistantsettings.archive_merged_pr"),
     ),
     anchor: "agents",
   },
@@ -320,6 +326,7 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "integrations", sub: "builtin_module:recording", group: t("settings-assistantsettings.recordings_title"), hint: words(t("settings-assistantsettings.recording_days"), t("settings-assistantsettings.recording_audio_days"), t("settings-assistantsettings.recording_text_days"), t("settings-assistantsettings.minutes_days")), anchor: "recordings" },
   { tab: "persona", group: t("settings-assistantsettings.knows_title"), hint: words(t("settings-assistantsettings.about_me"), t("settings-assistantsettings.memory")), anchor: "knows" },
   { tab: "persona", group: t("settings-assistantsettings.memory_dreaming"), hint: t("settings-assistantsettings.memory_dreaming_hint"), anchor: "memory-dreaming" },
+  { tab: "persona", group: t("settings-assistantsettings.memory_turn_display"), hint: t("settings-assistantsettings.memory_turn_display_hint"), anchor: "memory-turn-display" },
   { tab: "persona", group: t("settings-assistantsettings.idle_auto_rotate"), hint: t("settings-assistantsettings.idle_auto_rotate_hint"), anchor: "main-auto-rotate" },
   { tab: "persona", group: t("settings-assistantsettings.fresh_section_title"), hint: t("settings-assistantsettings.fresh_section_hint"), anchor: "auto-fresh-segment" },
   { tab: "persona", group: t("settings-assistantsettings.standing_memory"), hint: t("settings-assistantsettings.standing_memory_hint"), anchor: "standing-memory" },
@@ -345,7 +352,6 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "persona", group: t("settings-triagesettings.reply_reminder"), anchor: "triage-reply-reminder" },
   // the hub's
   { tab: "avatar", group: t("settings.avatar"), anchor: "avatar" },
-  { tab: "hub", group: t("workspace-board.setting_group"), anchor: "agent-group" },
   // Models' sections and Agents' sections (their element ids)
   { tab: "models", group: t("settings-nav.tab_providers"), anchor: "settings-providers" },
   // a provider's key is "API Key" in every language, and people call it a key or a secret too
@@ -388,6 +394,8 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "notifications", group: t("settings-notifications.low_distraction"), hint: t("settings-notifications.low_distraction_hint"), anchor: "low-distraction" },
   { tab: "notifications", group: t("settings-notifications.decay_title"), hint: words(t("settings-notifications.decay_toggle"), t("settings-notifications.decay_toggle_hint")), anchor: "attention-decay" },
   { tab: "notifications", group: t("settings-notifications.extension_alerts_title"), hint: t("settings-notifications.extension_alerts_footer"), anchor: "extension-alerts" },
+  // manual mark as read moved from Persona Server to Notifications (#44167); the switch is the hub's
+  { tab: "notifications", group: t("settings-manualread.group"), hint: words(t("settings-manualread.label"), t("settings-manualread.hint")), anchor: "read-group" },
   // Shortcuts: each command by its name
   { tab: "shortcuts", group: t("settings-shortcutsettings.enable_all"), anchor: "shortcuts-all" },
   ...SHORTCUTS.map((s): SearchGroup => ({ tab: "shortcuts", group: s.label, anchor: `shortcut-${s.id}` })),
@@ -408,10 +416,10 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "labs", group: path(t("settings-labs.area_agents"), t("settings-labs.agents_highlights_title")), hint: t("settings-labs.agents_highlights_hint"), anchor: "configuration-assistant-agents-highlights-agents_highlights", target: "agents.highlights" },
   { tab: "labs", group: path(t("settings-labs.area_sidebar"), t("settings-labs.sidebar_keep_place_title")), hint: t("settings-labs.sidebar_keep_place_hint"), anchor: "configuration-sidebar-keep-place-keep_place", target: "appearance.sidebar-keep-place" },
   { tab: "labs", group: path(t("settings-labs.area_knowledge"), t("settings-labs.kb_topic_tree_title")), hint: t("settings-labs.kb_topic_tree_hint"), anchor: "configuration-kb-topic-tree-topic_tree" },
-  { tab: "labs", group: path(t("settings-labs.health_workspace_area"), t("settings-labs.health_strength_atlas_title")), hint: t("settings-labs.health_strength_atlas_hint"), anchor: "configuration-assistant-health-strength-atlas-health_strength_atlas" },
   { tab: "labs", group: path(t("settings-labs.area_agents"), t("settings-labs.terminal_local_output_title")), hint: t("settings-labs.terminal_local_output_hint"), anchor: "configuration-terminal-local-output-local_output" },
   { tab: "labs", group: path(t("settings-labs.meeting_auto_join_area"), t("settings-labs.meeting_auto_join_title")), hint: t("settings-labs.meeting_auto_join_hint"), anchor: "meeting-auto-join-lab" },
   { tab: "labs", group: path(t("settings-labs.online_meetings_area"), t("settings-labs.online_meetings_title")), hint: t("settings-labs.online_meetings_hint"), anchor: "online-meetings-lab" },
+  { tab: "labs", group: path(t("settings-labs.area_compaction_single_editor"), t("settings-labs.compaction_single_editor_title")), hint: t("settings-labs.compaction_single_editor_hint"), anchor: "compaction-single-editor-lab" },
   // This hub
   { tab: "hub", group: t("settings-hubsettings.sharing_title"), hint: words(t("settings-hubsettings.sharing_address"), t("settings-hubsettings.sharing_address_hint")), anchor: "hub-sharing-site" },
   { tab: "hub", group: t("settings-recovery.title"), hint: t("settings-recovery.entry_hint"), anchor: "hub-recovery" },
@@ -419,7 +427,8 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "hub", group: t("settings-hubsettings.channel"), hint: words(t("settings-hubsettings.source"), t("settings-hubsettings.web_dev"), t("settings-hubsettings.branch"), t("settings-hubsettings.current_commit"), t("settings-hubsettings.latest_commit")), anchor: "hub-channel" },
   { tab: "hub", group: t("settings-hubsettings.check_interval"), hint: t("settings-hubsettings.source"), anchor: "hub-check-interval" },
   { tab: "hub", group: t("settings-hubsettings.update"), hint: words(t("settings-hubsettings.update_version"), t("settings-hubsettings.target_commit"), t("settings-hubsettings.backup_created_at")), anchor: "hub-update" },
-  { tab: "hub", group: t("settings-hubsettings.auto_update"), hint: t("settings-hubsettings.computer_auto"), anchor: "hub-auto-update" },
+  { tab: "hub", group: t("settings-hubsettings.auto_update"), anchor: "hub-auto-update" },
+  { tab: "hub", group: t("settings-hubsettings.computer_auto"), anchor: "hub-computer-auto-update" },
   { tab: "hub", group: t("settings-hubsettings.hide_update_notice"), anchor: "hub-hide-update-notice" },
   { tab: "hub", group: t("settings-hubsettings.dev_backup"), hint: words(t("settings-hubsettings.backup_folder"), t("settings-hubsettings.backup_retain"), t("settings-hubsettings.backup_contents")), anchor: "hub-dev-backup" },
   { tab: "agents", group: t("settings.turn_changes_card"), hint: t("settings.turn_changes_card_hint"), anchor: "turn-changes-card" },
@@ -436,7 +445,7 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "agents", group: t("settings-agents.unread_quiet_prefixes"), hint: t("settings-agents.unread_quiet_prefixes_hint"), anchor: "quiet-unread-prefixes" },
   { tab: "agents", group: t("settings-agents.unread_settle_hours"), hint: t("settings-agents.unread_settle_hours_hint"), anchor: "quiet-unread-settle-hours" },
   { tab: "agents", group: t("herdr-sessions.title"), hint: t("herdr-sessions.footer"), anchor: "settings-herdr-sessions" },
-  { tab: "hub", group: t("workspace-board.setting_label"), anchor: "workflow-board" },
+  { tab: "agents", group: t("workspace-board.setting_label"), hint: t("workspace-board.setting_hint"), anchor: "workflow-board" },
   { tab: "integrations", sub: "-markets", group: t("settings-hubsettings.mirrors"), hint: words(t("settings-hubsettings.registry_mirror"), t("settings-hubsettings.catalog_mirror")), anchor: "mirrors" },
   // Devices: the list (each with its own token, revoked there) and pairing a new one
   { tab: "devices", group: t("settings.device_tokens"), anchor: "devices" },

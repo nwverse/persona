@@ -1,6 +1,6 @@
 {
   "name": "todo_update",
-  "description": "Set supplied fields; \"\" clears text fields (clearing waiting_kind clears waiting_on); [] clears after. Use todo_complete/reopen. outward_reply records only (HTTPS source, permalink, text, RFC3339; promise overrides; due_at 24h).",
+  "description": "\"\" clears; waiting_kind clears waiting_on; [] clears after. outward_reply: HTTPS/RFC3339, 24h unless promised. id + one ask_* fact; ask_superseded may retire.",
   "input_schema": {
     "type": "object",
     "required": [
@@ -8,6 +8,15 @@
     ],
     "properties": {
       "id": {
+        "type": "string"
+      },
+      "ask_valid": {
+        "type": "string"
+      },
+      "ask_unknown": {
+        "type": "string"
+      },
+      "ask_superseded": {
         "type": "string"
       },
       "title": {
@@ -58,8 +67,7 @@
         "maxLength": 500
       },
       "part_of": {
-        "type": "string",
-        "description": "Parent ID."
+        "type": "string"
       },
       "after": {
         "type": "array",

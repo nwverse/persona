@@ -1096,6 +1096,7 @@ func TestTurnResumeDoesNotContinueSafeguardsRefusal(t *testing.T) {
 		toolOK             = `{"type":"user","uuid":"tr-t1","timestamp":"2026-01-01T12:00:03Z","isSidechain":false,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok","is_error":false}]}}`
 		narrationWithQuote = `{"type":"assistant","uuid":"a-nq","timestamp":"2026-01-01T12:00:02Z","isSidechain":false,"message":{"id":"m-nq","model":"fallback-model","role":"assistant","stop_reason":"tool_use","content":[{"type":"text","text":"Checking why the doc mentions: This request has been flagged for possible cybersecurity risk. Safeguards sometimes flag harmless images."},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"sample"}}]}}`
 		claudeRefusal      = `{"type":"assistant","uuid":"a1","timestamp":"2026-01-01T12:00:04Z","isSidechain":false,"isApiErrorMessage":true,"message":{"id":"m1","model":"<synthetic>","role":"assistant","stop_reason":"refusal","content":[{"type":"text","text":"API Error: Opus 5.5's safeguards flagged this message"}]}}`
+		geminiRefusal      = `{"type":"assistant","uuid":"a1g","timestamp":"2026-01-01T12:00:04Z","isSidechain":false,"error":"invalid_request","apiErrorStatus":400,"isApiErrorMessage":true,"message":{"id":"m1g","model":"<synthetic>","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"API Error: 400 Request blocked due to prohibited content guidelines. Please modify your input and retry."}]}}`
 		claudePolicy       = `{"type":"assistant","uuid":"a2","timestamp":"2026-01-01T12:00:04Z","isSidechain":false,"isApiErrorMessage":true,"message":{"id":"m2","model":"<synthetic>","role":"assistant","stop_reason":"refusal","content":[{"type":"text","text":"API Error: unable to respond to this request, which appears to violate our Usage Policy."}]}}`
 		claudeBusy         = `{"type":"assistant","uuid":"a-503","timestamp":"2026-01-01T12:00:04Z","isSidechain":false,"error":"server_error","apiErrorStatus":503,"isApiErrorMessage":true,"message":{"id":"m-503","model":"<synthetic>","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"API Error: 503 Service Unavailable"}]}}`
 		claudeBusyNamed    = `{"type":"assistant","uuid":"a-503m","timestamp":"2026-01-01T12:00:04Z","isSidechain":false,"error":"server_error","apiErrorStatus":503,"isApiErrorMessage":true,"message":{"id":"m-503m","model":"<synthetic>","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"API Error: 503 Service Unavailable for fallback-model"}]}}`
@@ -1120,6 +1121,7 @@ func TestTurnResumeDoesNotContinueSafeguardsRefusal(t *testing.T) {
 	}{
 		{"claude no-fallback row and refusal reply", []string{noFallbackRow, claudeRefusal}},
 		{"claude text-only safeguards refusal", []string{claudeRefusal}},
+		{"gemini prohibited content guidelines refusal", []string{geminiRefusal}},
 		{"claude tool work followed by refusal", []string{toolUse, toolOK, noFallbackRow, claudeRefusal}},
 		{"claude no-fallback row and policy wording", []string{noFallbackRow, claudePolicy}},
 		{"claude fallback row then fallback 404 record", []string{fallbackRow, fallback404Record}},
@@ -1158,6 +1160,7 @@ func TestTurnResumeDoesNotContinueSafeguardsRefusal(t *testing.T) {
 		{"failed tool quoting codex bio_policy wording", []string{toolUse, toolErr("fixture: This content was flagged for possible biological risk.")}},
 		{"failed tool quoting codex invalid_prompt wording", []string{toolUse, toolErr("fixture: Invalid prompt: we've limited access to this content for safety reasons.")}},
 		{"failed tool quoting claude safeguards sometimes flag wording", []string{toolUse, toolErr("fixture: Safeguards sometimes flag harmless images.")}},
+		{"failed tool quoting gemini prohibited content guidelines wording", []string{toolUse, toolErr("fixture: Request blocked due to prohibited content guidelines.")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sent, state := runParsed(t, tc.lines...)
@@ -1173,6 +1176,7 @@ func TestTurnResumeDoesNotContinueSafeguardsRefusal(t *testing.T) {
 		"The doc notes: This content was flagged for possible biological risk.",
 		"Example message: Invalid prompt: we've limited access to this content for safety reasons.",
 		"Claude says: Safeguards sometimes flag harmless images.",
+		"Gemini says: Request blocked due to prohibited content guidelines. Please modify your input and retry.",
 		"Explanation: The model's safeguards flagged this message.",
 	} {
 		t.Run("ordinary assistant text quoting refusal/"+quote[:24], func(t *testing.T) {
@@ -1205,6 +1209,9 @@ func TestRestartInterruptedNoticeRecovery(t *testing.T) {
 		{"new input", proto.StopRestart, proto.StopRestart, db.TurnCancelled, 0},
 		{"answered", proto.StopRestart, proto.StopRestart, db.TurnDone, 0},
 		{"unsafe tool", proto.StopRestart, proto.StopRestart, db.TurnNeedsManual, 0},
+		{"command ended behind the notice", proto.StopRestart, proto.StopRestart, db.TurnResuming, 1},
+		{"command killed behind the notice", proto.StopRestart, proto.StopRestart, db.TurnResuming, 1},
+		{"command killed behind an answer", proto.StopRestart, proto.StopRestart, db.TurnDone, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newResumeHarness()
@@ -1219,12 +1226,22 @@ func TestRestartInterruptedNoticeRecovery(t *testing.T) {
 				old := notice
 				old.ID, old.Seq = "old", 13
 				h.fh.items = append(h.fh.items, old)
-			case "answered":
+			case "answered", "command killed behind an answer":
 				h.fh.items = append(h.fh.items, proto.Item{ID: "answer", Seq: 13, Role: "assistant", Kind: proto.KindText, Text: "All done."})
 			case "unsafe tool":
 				h.fh.items = append(h.fh.items, proto.Item{ID: "write", Seq: 13, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Write", ToolUseID: "w"})
 			}
+			notice.TS = time.Now().Add(-time.Minute)
 			h.fh.items = append(h.fh.items, notice)
+			if strings.HasPrefix(tc.name, "command ") {
+				code, ran := 0, int64(9000)
+				if strings.Contains(tc.name, "killed") {
+					code = -1
+				}
+				h.fh.items = append(h.fh.items,
+					proto.Item{ID: "c#0", Seq: 15, TS: notice.TS, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash", ToolUseID: "c"},
+					proto.Item{ID: "c#1", Seq: 15, TS: notice.TS, Role: "user", Kind: proto.KindToolResult, ToolUseID: "c", Outcome: &proto.ToolOutcome{ExitCode: &code, DurationMS: &ran}})
+			}
 			if tc.name == "new input" {
 				h.fh.items = append(h.fh.items, proto.Item{ID: "new", Seq: 15, Role: "user", Kind: proto.KindText, ClientMsgID: "other", Text: "New question"})
 			}
@@ -1278,6 +1295,103 @@ func TestSweepNativeRestartBeforeHistoryRefresh(t *testing.T) {
 			}
 			if row := h.row(); row.State != tc.state || h.sends() != tc.sends || tc.name == "maintenance tail" && row.CheckpointSeq != 13 {
 				t.Fatalf("state=%s reason=%s checkpoint=%d sends=%d", row.State, row.Reason, row.CheckpointSeq, h.sends())
+			}
+		})
+	}
+}
+
+func TestLateCodexTaskCompleteSettlesOnlyVerifiedAnswer(t *testing.T) {
+	h := newResumeHarness()
+	row := proto.Session{SessionID: "s1", Assistant: true, Status: proto.StatusDone}
+	before := h.row().State
+	h.comp.CheckAnswer(t.Context(), "m1", row)
+	if h.row().State != before || h.sends() != 0 {
+		t.Fatal("tool output settled or resumed a turn")
+	}
+	var meta transcript.Meta
+	for i, line := range []string{
+		`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"answer","phase":"final_answer","content":[{"type":"text","text":"All checks passed."}]}}}`,
+		`{"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn","duration_ms":42}}`,
+	} {
+		h.fh.items = append(h.fh.items, transcript.ParseLine(13+i, []byte(line), &meta)...)
+	}
+	if meta.CodexClosedTurnID != "turn" {
+		t.Fatal("missing completion boundary")
+	}
+	h.comp.CheckAnswer(t.Context(), "m1", row)
+	if h.row().State != db.TurnDone || h.sends() != 0 {
+		t.Fatalf("state=%s sends=%d", h.row().State, h.sends())
+	}
+}
+
+// movedTurnStore distinguishes a projected root from its active physical segment.
+type movedTurnStore struct {
+	*rapidFenceLedger
+	physicalReads, scans int
+}
+
+func (s *movedTurnStore) LogicalConversation(_ context.Context, machine, session string) (*db.LogicalConversation, error) {
+	if machine == s.conv.MachineID && session == s.conv.SessionID {
+		return s.conv, nil
+	}
+	return nil, nil
+}
+
+func (s *movedTurnStore) LogicalConversationForPhysicalSession(_ context.Context, machine, session string) (*db.LogicalConversation, error) {
+	s.physicalReads++
+	active, _ := s.conv.Active()
+	if machine == active.MachineID && session == active.SessionID {
+		return s.conv, nil
+	}
+	return nil, nil
+}
+
+func (s *movedTurnStore) LogicalConversations(ctx context.Context) ([]db.LogicalConversation, error) {
+	s.scans++
+	return s.fakeTurnStore.LogicalConversations(ctx)
+}
+
+type movedTurnHost struct {
+	*rapidFenceHost
+	store                    *movedTurnStore
+	readMachine, readSession string
+}
+
+func (h *movedTurnHost) Store() platform.Store { return h.store }
+
+func (h *movedTurnHost) ReadOnlyPhysical(ctx context.Context, machine, method string, params any) (json.RawMessage, error) {
+	if method == assistantwire.DeviceSessionItems {
+		h.readMachine = machine
+		h.readSession, _ = params.(map[string]any)["session_id"].(string)
+	}
+	return h.fakeTurnHost.ReadOnlyPhysical(ctx, machine, method, params)
+}
+
+func TestCheckAnswerAcrossSegments(t *testing.T) {
+	for _, tc := range []struct {
+		name, machine, session string
+		physicalReads          int
+	}{
+		{"logical root", "m1", "s1", 0},
+		{"physical segment", "m2", "s2", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newResumeHarness()
+			h.conv.Segments[0].State = "closed"
+			h.conv.Epoch++
+			active := logwire.Segment{ID: "seg-2", MachineID: "m2", SessionID: "s2", State: "active", Engine: "codex", Launcher: "codex"}
+			h.conv.Segments = append(h.conv.Segments, active)
+			row := h.fs.rows[rapidOwnerID]
+			row.Epoch, row.SegmentID, row.SegmentMachine, row.SegmentSession = h.conv.Epoch, active.ID, active.MachineID, active.SessionID
+			h.fh.items = append(h.fh.items, proto.Item{ID: "answer", Seq: 13, Role: "assistant", Kind: proto.KindText, Text: "Finished"})
+			st := &movedTurnStore{rapidFenceLedger: h.led}
+			host := &movedTurnHost{rapidFenceHost: h.host, store: st}
+			New(host).CheckAnswer(t.Context(), tc.machine, proto.Session{SessionID: tc.session, Assistant: true, Status: proto.StatusDone})
+			if row.State != db.TurnDone || h.sends() != 0 || st.claimCalls != 0 || st.scans != 0 || st.physicalReads != tc.physicalReads {
+				t.Fatalf("state=%s sends=%d claims=%d scans=%d physical=%d", row.State, h.sends(), st.claimCalls, st.scans, st.physicalReads)
+			}
+			if host.readMachine != active.MachineID || host.readSession != active.SessionID {
+				t.Fatalf("read transcript on %s/%s", host.readMachine, host.readSession)
 			}
 		})
 	}

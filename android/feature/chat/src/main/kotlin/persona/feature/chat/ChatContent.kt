@@ -288,7 +288,7 @@ internal fun DrawChatMarkdownBlock(
                     if (gallery != null && group != null) ReplyPictureRun(gallery, group)
                     else {
                         val fence = content.fence
-                        val diagram = renderedFence(fence.language)
+                        val diagram = if (content.open) null else renderedFence(fence.language)
                         if (diagram != null) RenderedFence(diagram, fence.code, color, bodyStyle) {
                             CodeText(fence.code, fence.language, syntax = true, bar = true, disclosureKey = "code")
                         } else CodeText(fence.code, fence.language, syntax = true, bar = true, disclosureKey = "code")
@@ -311,8 +311,8 @@ internal fun DrawChatMarkdownBlock(
  * carrying an image (standalone, link-wrapped or inline) must stay full-width, so the cap is decided per node rather
  * than only from the enclosing block modifier.
  */
-private fun proseComponentModifier(node: ASTNode): Modifier =
-    if (MarkdownProse.shouldCapMeasure(node)) Modifier.widthIn(max = ProseMaxWidth) else Modifier
+private fun proseComponentModifier(node: ASTNode, source: String): Modifier =
+    if (MarkdownProse.shouldCapMeasure(node, source)) Modifier.widthIn(max = ProseMaxWidth) else Modifier
 
 @Composable
 private fun DrawFormattedChatMarkdown(
@@ -338,19 +338,19 @@ private fun DrawFormattedChatMarkdown(
         codeInk = codeInk, selecting = selecting, copy = copyWords,
     )
     val inlinePictures = rememberInlineReplyPictures(gallery, bodyStyle)
-    val capMeasure = remember(node) { MarkdownProse.shouldCapMeasure(node) }
+    val capMeasure = remember(node, content.source) { MarkdownProse.shouldCapMeasure(node, content.source) }
     val proseModifier = Modifier.widthIn(max = ProseMaxWidth)
-    val components = remember(color, bodyStyle, gallery) {
+    val components = remember(color, bodyStyle, gallery, content.openFence) {
         markdownComponents(
-            paragraph = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.paragraph, modifier = proseComponentModifier(model.node)) },
-            heading1 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h1, modifier = proseComponentModifier(model.node), contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
-            heading2 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h2, modifier = proseComponentModifier(model.node), contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
-            heading3 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h3, modifier = proseComponentModifier(model.node), contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
-            heading4 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h4, modifier = proseComponentModifier(model.node), contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
-            heading5 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h5, modifier = proseComponentModifier(model.node), contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
-            heading6 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h6, modifier = proseComponentModifier(model.node), contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
-            setextHeading1 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h1, modifier = proseComponentModifier(model.node), contentChildType = MarkdownTokenTypes.SETEXT_CONTENT, isHeading = true) },
-            setextHeading2 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h2, modifier = proseComponentModifier(model.node), contentChildType = MarkdownTokenTypes.SETEXT_CONTENT, isHeading = true) },
+            paragraph = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.paragraph, modifier = proseComponentModifier(model.node, model.content)) },
+            heading1 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h1, modifier = proseComponentModifier(model.node, model.content), contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
+            heading2 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h2, modifier = proseComponentModifier(model.node, model.content), contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
+            heading3 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h3, modifier = proseComponentModifier(model.node, model.content), contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
+            heading4 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h4, modifier = proseComponentModifier(model.node, model.content), contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
+            heading5 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h5, modifier = proseComponentModifier(model.node, model.content), contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
+            heading6 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h6, modifier = proseComponentModifier(model.node, model.content), contentChildType = MarkdownTokenTypes.ATX_CONTENT, isHeading = true) },
+            setextHeading1 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h1, modifier = proseComponentModifier(model.node, model.content), contentChildType = MarkdownTokenTypes.SETEXT_CONTENT, isHeading = true) },
+            setextHeading2 = { model -> LinkAwareMarkdownText(model.content, model.node, model.typography.h2, modifier = proseComponentModifier(model.node, model.content), contentChildType = MarkdownTokenTypes.SETEXT_CONTENT, isHeading = true) },
             orderedList = { model -> MarkdownOrderedList(model.content, model.node, depth = model.listDepth,
                 markerModifier = { firstBaselineAligned().padding(end = 8.dp.dense) },
                 listModifier = { firstBaselineAligned(Modifier.weight(1f)) }) },
@@ -362,7 +362,8 @@ private fun DrawFormattedChatMarkdown(
             codeFence = { model ->
                 val raw = model.content.substring(model.node.startOffset, model.node.endOffset)
                 val group = gallery?.document?.picturesIn(raw)
-                if (group != null) ReplyPictureRun(gallery, group) else MarkdownFence(raw, color, bodyStyle) {
+                if (group != null) ReplyPictureRun(gallery, group)
+                else MarkdownFence(raw, color, bodyStyle, open = content.openFence && model.node.isOpenFence) {
                     // A card fence the hub's rules do not take as standalone (in a list or a quote): an example, drawn as
                     // code. Standalone ones have their own compiled card rows.
                     CodeText(it.code, it.language, syntax = true, bar = true, disclosureKey = "code:${model.node.startOffset}")

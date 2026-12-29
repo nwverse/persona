@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { READ_TIMEOUT_MS, setPairedToken } from "./api";
 import { UI_PLACEMENTS_FEATURE } from "./early-contract";
 import { chooseManager, fromShownManager, setRosterDefault } from "./manager-choice";
-import { connect, reset } from "./store";
+import { GRACE_MS } from "./reconnect";
+import { connect, getState, reset } from "./store";
 import {
   patchPrivateUIPlacements, patchPublicUIPlacements, privatePlacementsGeneration, privatePlacementsReadOnly,
   privatePlacementsSnapshot, publicPlacementsReadOnly, publicPlacementsSnapshot, subscribePrivateUIPlacements,
-  type PrivatePlacements, type PublicPlacements,
+  subscribePublicUIPlacements, type PrivatePlacements, type PublicPlacements,
 } from "./ui-placements-client";
 import {
   buildAdoptTimelineBaselineEdit, buildResetTimelineScopeOps, copyUIPlacementRegion, scopePlacementEdit,
@@ -16,7 +17,7 @@ import {
 import { projectUIPlacements, webUIPlacementScope } from "./ui-placements-projection";
 import { releasedSpecFromDefaults, resolveRegionPlacements } from "./ui-placements-resolve";
 import {
-  uIPlacementID, uIPlacementManagerID, uIPlacementPresetID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope, uIPlacementVariantID,
+  uIPlacementID, uIPlacementManagerID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope, uIPlacementVariantID,
   type UIPlacementBucket, type UIPlacementID, type UIPlacementOwnerRef, type UIPlacementPatch, type UIPlacementResolvedBucket,
 } from "./ui-placements-wire";
 
@@ -26,8 +27,9 @@ class Socket {
   readyState = Socket.OPEN;
   onopen?: () => void;
   onmessage?: (event: { data: string }) => void;
+  onclose?: (event: { code: number; reason: string }) => void;
   sent: string[] = [];
-  constructor() { Socket.last = this; }
+  constructor(readonly url = "") { Socket.last = this; }
   send(message: string) { this.sent.push(message); }
   close() { this.readyState = 3; }
   push(message: Record<string, unknown>) { this.onmessage?.({ data: JSON.stringify(message) }); }
@@ -269,6 +271,137 @@ const clear: UIPlacementEdit = { op: "clear_override", target: { region_id, id: 
 const edit = (base = state(), operations: readonly UIPlacementEdit[] = [hide]) =>
   patchPublicUIPlacements({ base, formFactor: "regular", operations });
 
+describe("features_changed after the hello", () => {
+  const view = "ui_placements_entry_presentation_v1";
+  const entryState = (value: string) => ({ ...state(value), effective: [] });
+  const change = (socket: Socket, ...features: string[]) =>
+    socket.push({ type: "features_changed", features, ui_placements_owner: { ...owner } });
+
+  it("reads the public layout and unlocks editing when the assistant connects after the page", async () => {
+    const socket = open();
+    expect(new URL(socket.url).searchParams.get("features")?.split(",")).toContain("features_changed");
+    hello(socket, owner);
+    expect(publicPlacementsReadOnly()).toBe("owner_unavailable");
+    expect(reads).toHaveLength(0);
+
+    change(socket, UI_PLACEMENTS_FEATURE, "example");
+    expect(getState().features).toEqual([UI_PLACEMENTS_FEATURE, "example"]);
+    expect(reads.map((read) => read.url)).toEqual([path]);
+    reads[0].finish(Response.json(state()));
+    await vi.waitFor(() => expect(publicPlacementsReadOnly()).toBeUndefined());
+    void edit();
+    expect(writes).toHaveLength(1);
+  });
+
+  it("neither reads again nor ends an edit when the placements stay the same", async () => {
+    const socket = open();
+    const stop = subscribePrivateUIPlacements(() => {});
+    hello(socket, owner, true);
+    reads[0].finish(Response.json(state()));
+    await vi.waitFor(() => expect(revision()).toBe("first"));
+    const shown = publicPlacementsSnapshot();
+    const personal = privateReads.length;
+    const saving = edit();
+
+    change(socket, UI_PLACEMENTS_FEATURE, "example");
+    change(socket, UI_PLACEMENTS_FEATURE);
+    expect(publicPlacementsSnapshot()).toBe(shown);
+    expect(publicPlacementsReadOnly()).toBeUndefined();
+    expect(reads).toHaveLength(1);
+    expect(privateReads).toHaveLength(personal);
+    expect(writes[0].init.signal?.aborted).toBe(false);
+    writes[0].finish(Response.json({ layout: state("second").layout }));
+    expect(await saving).toEqual({ status: "saved", revision: "second" });
+    stop();
+  });
+
+  it("keeps the layout on screen, read-only, while the assistant is away and reads once when it is back", async () => {
+    const socket = open();
+    change(socket, UI_PLACEMENTS_FEATURE); // before the hello: not this connection's yet
+    expect(reads).toHaveLength(0);
+    socket.push({ type: "hello", features: [UI_PLACEMENTS_FEATURE, view], ui_placements_owner: owner });
+    reads[0].finish(Response.json(entryState("first")));
+    await vi.waitFor(() => expect(revision()).toBe("first"));
+
+    change(socket);
+    expect(publicPlacementsReadOnly()).toBe("owner_unavailable");
+    expect(revision()).toBe("first");
+    expect(await edit()).toEqual({ status: "read_only", reason: "owner_unavailable" });
+    expect(reads).toHaveLength(1);
+
+    change(socket, UI_PLACEMENTS_FEATURE, view);
+    expect(reads.map((read) => read.url)).toEqual([`${path}?view=${view}`, `${path}?view=${view}`]);
+    expect(revision()).toBe("first");
+    reads[1].finish(Response.json(entryState("second")));
+    await vi.waitFor(() => expect(revision()).toBe("second"));
+    expect(publicPlacementsReadOnly()).toBeUndefined();
+  });
+});
+
+describe("a dropped connection", () => {
+  const drop = (socket: Socket) => { socket.readyState = 3; socket.onclose!({ code: 1006, reason: "" }); };
+  /** The page's own reconnect after a drop. */
+  async function reconnected(after: Socket) {
+    await vi.waitFor(() => expect(Socket.last).not.toBe(after));
+    Socket.last.onopen!();
+    return Socket.last;
+  }
+
+  it("never turns read-only over a quick reconnect, finishes the edit being saved and reads once in the background", async () => {
+    chooseManager("shown-assistant");
+    const readOnly: unknown[] = [];
+    onTestFinished(subscribePublicUIPlacements(() => readOnly.push(publicPlacementsReadOnly())));
+    onTestFinished(subscribePrivateUIPlacements(() => readOnly.push(privatePlacementsReadOnly())));
+    const socket = await load();
+    privateReads[0].finish(response("personal", { kind: "assistant_private", hub_scope: owner.hub_scope, manager_id: "shown-assistant" }));
+    await vi.waitFor(() => expect(privatePlacementsReadOnly()).toBeUndefined());
+    const shown = publicPlacementsSnapshot();
+    const saving = edit();
+    readOnly.length = 0;
+
+    drop(socket);
+    const back = await reconnected(socket);
+    expect(publicPlacementsSnapshot()).toBe(shown);
+    hello(back, { ...owner }, true);
+    expect(publicPlacementsSnapshot()).toBe(shown);
+    expect(reads).toHaveLength(2);
+    expect(privateReads).toHaveLength(2);
+
+    expect(writes[0].init.signal?.aborted).toBe(false);
+    writes[0].finish(Response.json({ layout: state("second").layout }));
+    expect(await saving).toEqual({ status: "saved", revision: "second" });
+    reads.at(-1)!.finish(Response.json(state("changed-meanwhile")));
+    await vi.waitFor(() => expect(revision()).toBe("changed-meanwhile"));
+    expect(readOnly.filter(Boolean)).toEqual([]);
+  });
+
+  it("saves nothing without the server, is read-only once the page shows the drop, and editable again after the hello", async () => {
+    vi.useFakeTimers();
+    drop(await load());
+    const unsent = edit();
+    writes[0].fail(new TypeError("fetch failed"));
+    await vi.waitFor(() => expect(reads).toHaveLength(2)); // whether it was saved after all
+    reads[1].fail(new TypeError("fetch failed"));
+    expect(await unsent).toMatchObject({ status: "conflict", reason: "outcome_unknown" });
+    expect(revision()).toBe("first");
+
+    for (let waited = 0; waited < GRACE_MS; waited += 500) {
+      await vi.advanceTimersByTimeAsync(500);
+      if (Socket.last.readyState === Socket.OPEN) drop(Socket.last);
+    }
+    expect(getState().conn).not.toBe("online");
+    expect(publicPlacementsReadOnly()).toBe("not_ready");
+    expect(revision()).toBe("first");
+    expect(await edit()).toEqual({ status: "read_only", reason: "not_ready" });
+    expect(writes).toHaveLength(1);
+
+    await load(state("second"));
+    expect(publicPlacementsReadOnly()).toBeUndefined();
+    void edit(state("second"));
+    expect(writes).toHaveLength(2);
+  });
+});
+
 describe("atomic public UI placement writes", () => {
   it("negotiates the public GET and PATCH together and retires that view on downgrade", async () => {
     const view = "ui_placements_entry_presentation_v1";
@@ -488,6 +621,7 @@ describe("atomic public UI placement writes", () => {
     await load();
     hello(open(), { ...owner }, true);
     reads.at(-1)!.finish(unavailable());
+    await vi.waitFor(() => expect(publicPlacementsReadOnly()).toBe("owner_unavailable"));
     await vi.waitFor(async () => expect(await edit()).toEqual({ status: "read_only", reason: "owner_unavailable" }));
     expect(writes).toHaveLength(0);
     expect(revision()).toBe("first");
@@ -906,91 +1040,61 @@ describe("server-protected grouped adoption undo (#35732)", () => {
     expect(writes).toHaveLength(0);
   });
 
-  it("preserves protected_undo.preset_id on GET, forwards preset_id with mixed explicit op scopes, and never replays preset 409s (#36368)", async () => {
-    const presetId = uIPlacementPresetID("compact_focus");
+  it("keeps an explicit scope beside the client's own, and says whether the server can take the write back", async () => {
     const processRegion = uIPlacementRegionID("core/message.process-blocks");
     const bgId = uIPlacementID("core/message.background-activity");
     const globalScope = uIPlacementScope("global");
-
-    const base = state("rev-preset-base");
+    const base = state("rev-base");
     await load(base);
-
-    // 1. Sends preset_id and preserves explicit target.scope (global) alongside default client scope (web:regular).
-    const ops: UIPlacementEdit[] = [
-      { op: "set_limit", target: { region_id }, limit: 2 },
-      { op: "set_visibility", target: { region_id, id: tasks }, visibility: "more" },
-      { op: "set_visibility", target: { scope: globalScope, region_id: processRegion, id: bgId }, visibility: "hidden" },
-    ];
-    const applyPending = patchPublicUIPlacements({
-      base,
-      formFactor: "regular",
-      scope: webRegular,
-      presetId,
-      operations: ops,
-    });
-    expect(writes).toHaveLength(1);
-    expect(sent(0)).toEqual({
-      owner,
-      revision: "rev-preset-base",
-      preset_id: "compact_focus",
+    const pending = patchPublicUIPlacements({
+      base, formFactor: "regular", scope: webRegular,
       operations: [
-        { op: "set_limit", target: { scope: webRegular, region_id }, limit: 2 },
+        { op: "set_visibility", target: { region_id, id: tasks }, visibility: "more" },
+        { op: "set_visibility", target: { scope: globalScope, region_id: processRegion, id: bgId }, visibility: "hidden" },
+      ],
+    });
+    expect(sent(0)).toEqual({
+      owner, revision: "rev-base",
+      operations: [
         { op: "set_visibility", target: { scope: webRegular, region_id, id: tasks }, visibility: "more" },
         { op: "set_visibility", target: { scope: globalScope, region_id: processRegion, id: bgId }, visibility: "hidden" },
       ],
     });
+    const applied = state("rev-applied");
+    writes[0].finish(Response.json({
+      layout: applied.layout, protected_undo: { revision: "rev-applied", scopes: [webRegular, globalScope] },
+    }));
+    expect(await pending).toEqual({ status: "saved", revision: "rev-applied", undoable: true });
+  });
 
-    const applied: PublicPlacements = {
-      ...state("rev-preset-applied"),
-      protected_undo: {
-        revision: uIPlacementRevision("rev-preset-applied"),
-        scopes: [webRegular, globalScope],
-        preset_id: presetId,
-      },
-    };
-    writes[0].finish(Response.json({ layout: applied.layout, protected_undo: applied.protected_undo }));
-    expect(await applyPending).toEqual({ status: "saved", revision: "rev-preset-applied" });
-
-    // Canonical GET retains protected_undo.preset_id alongside revision and scopes.
-    await vi.waitFor(() => expect(reads.length).toBeGreaterThanOrEqual(2));
-    reads.at(-1)!.finish(Response.json(applied));
-    await vi.waitFor(() => expect(revision()).toBe("rev-preset-applied"));
-    expect(publicPlacementsSnapshot()?.protected_undo).toEqual({
-      revision: "rev-preset-applied",
-      scopes: [webRegular, globalScope],
-      preset_id: "compact_focus",
+  it("asks for the template state only from a hub that has templates, and never replays a switch over a newer layout", async () => {
+    const entryView = [UI_PLACEMENTS_FEATURE, "ui_placements_entry_presentation_v1", "ui_placements_resolved_v1"];
+    const socket = open();
+    socket.push({ type: "hello", features: entryView, ui_placements_owner: owner });
+    expect(reads.at(-1)!.url).not.toContain("templates");
+    socket.push({ type: "hello", features: [...entryView, "ui_placements_templates_v1"], ui_placements_owner: owner });
+    expect(reads.at(-1)!.url).toBe(`${path}?view=ui_placements_entry_presentation_v1&resolved=web&templates=1`);
+    const answer = (rev: string, mode: string) => ({
+      layout: { owner, revision: rev, baseline: [], overrides: [] },
+      recommendation: { digest: "d", baseline: [] }, effective: [], resolved: [], web_template: { mode, has_custom: false },
     });
+    reads.at(-1)!.finish(Response.json(answer("r-1", "standard")));
+    await vi.waitFor(() => expect(revision()).toBe("r-1"));
+    expect(publicPlacementsSnapshot()?.web_template).toEqual({ mode: "standard", has_custom: false });
 
-    // 2. Rejects combining presetId with undo_grouped_adoption without sending any request.
-    await expect(patchPublicUIPlacements({
-      base: applied,
-      formFactor: "regular",
-      scope: webRegular,
-      presetId,
-      operations: [{ op: "undo_grouped_adoption", revision: applied.layout.revision }],
-    })).rejects.toThrow(/preset_id/);
+    const pending = patchPublicUIPlacements({
+      base: publicPlacementsSnapshot(), formFactor: "regular", scope: webRegular,
+      operations: [{ op: "switch_template", revision: uIPlacementRevision("r-1"), template: "compact" }],
+    });
+    expect(sent(0)).toEqual({
+      owner, revision: "r-1", operations: [{ op: "switch_template", revision: "r-1", template: "compact" }],
+    });
+    const before = reads.length;
+    writes[0].finish(reject("revision_conflict"));
+    await vi.waitFor(() => expect(reads.length).toBeGreaterThan(before));
+    reads.at(-1)!.finish(Response.json(answer("r-2", "custom")));
+    expect(await pending).toMatchObject({ status: "conflict", reason: "revision_conflict" });
     expect(writes).toHaveLength(1);
-
-    // 3. On 409 conflict, a preset batch MUST reread canonical state and fail closed without silently replaying,
-    //    even when the concurrent edit touched an unrelated scope.
-    const conflictPending = patchPublicUIPlacements({
-      base: applied,
-      formFactor: "regular",
-      scope: webRegular,
-      presetId,
-      operations: [{ op: "set_limit", target: { region_id }, limit: 2 }],
-    });
-    expect(writes).toHaveLength(2);
-    writes[1].finish(reject("revision_conflict"));
-    await vi.waitFor(() => expect(reads.length).toBeGreaterThanOrEqual(3));
-    const latestAfterOtherScope = state("rev-other-scope", [bucket(macRegular, { limit: 1 })]);
-    reads.at(-1)!.finish(Response.json(latestAfterOtherScope));
-    expect(await conflictPending).toEqual({
-      status: "conflict",
-      reason: "revision_conflict",
-      latest: latestAfterOtherScope,
-    });
-    expect(writes).toHaveLength(2);
   });
 
   it("negotiates composer_slots=1 only when both entry_presentation_v1 and composer_slots_v1 are announced", async () => {
@@ -1186,7 +1290,7 @@ describe("server-protected grouped adoption undo (#35732)", () => {
         protectedUndo: { revision: uIPlacementRevision("rev-tl-adopted"), scopes: [uIPlacementScope("global")] },
       });
       writes[0].finish(Response.json({ layout: adoptedSnap.layout, protected_undo: adoptedSnap.protected_undo }));
-      expect(await adopting).toEqual({ status: "saved", revision: "rev-tl-adopted" });
+      expect(await adopting).toEqual({ status: "saved", revision: "rev-tl-adopted", undoable: true });
       reads.at(-1)!.finish(Response.json(adoptedSnap));
       await vi.waitFor(() => expect(revision()).toBe("rev-tl-adopted"));
 

@@ -1,8 +1,10 @@
 package uiplacementsadapt
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -38,11 +40,18 @@ func Plan(
 	if !ok {
 		return assistantwire.UIPlacementPlan{}, &assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation}, nil
 	}
+	if host == assistantwire.UIPlacementHostWeb {
+		visible, err := shown(current, recommendation)
+		if err != nil {
+			return assistantwire.UIPlacementPlan{}, nil, err
+		}
+		current = visible
+	}
 	row, layout, err := decodeRow(current)
 	if err != nil {
 		return assistantwire.UIPlacementPlan{}, nil, err
 	}
-	rec, err := readRecommendation(recommendation)
+	rec, err := current.recommendation(recommendation)
 	if err != nil {
 		return assistantwire.UIPlacementPlan{}, nil, err
 	}
@@ -89,6 +98,14 @@ func ApplyPlan(
 	if released == nil || catalogSource == nil {
 		return Record{}, errors.New("UI placements: plan catalog unavailable")
 	}
+	image := current.Stored
+	if len(request.Operations) == 1 && isWebScope(request.Operations[0].Scope) {
+		visible, err := shown(current, recommendation)
+		if err != nil {
+			return Record{}, err
+		}
+		current = visible
+	}
 	row, layout, err := decodeRow(current)
 	if err != nil {
 		return Record{}, err
@@ -112,7 +129,7 @@ func ApplyPlan(
 		return Record{Rejection: &assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation}}, nil
 	}
 
-	rec, err := readRecommendation(recommendation)
+	rec, err := current.recommendation(recommendation)
 	if err != nil {
 		return Record{}, err
 	}
@@ -226,22 +243,103 @@ func ApplyPlan(
 	} else {
 		stored = row.Value().merge(wire.value)
 	}
+	beforeAdopted := row.Value().Timeline != nil && row.Value().Timeline.Value().Adopted
+	var targetFold *bool
+	timelineAdopted := beforeAdopted
 	if applied.IsTimelineTouched() {
+		timelineAdopted = av.layout.TimelineAdopted()
+		var mirrored *bool
+		if timelineAdopted {
+			derived, derivedErr := derivedLegacyFoldBool(av.layout, rec)
+			if derivedErr != nil {
+				return Record{}, derivedErr
+			}
+			mirrored = &derived
+			targetFold = &derived
+		}
 		tv := newTimelineWireVisitor()
 		av.layout.AcceptTimeline(tv)
-		stored.Timeline = mergeTimeline(stored.Timeline, tv.value)
+		stored.Timeline = mergeTimeline(row.Value().Timeline, tv.value, mirrored)
+	} else if beforeAdopted && row.Value().Timeline != nil {
+		restoredTL, tlErr := restoreStoredTimeline(row.Value().Timeline.Value())
+		if tlErr != nil {
+			return Record{}, tlErr
+		}
+		adoptedLayout := av.layout.WithTimeline(restoredTL)
+		if !current.IncludeTimeline {
+			if legacyTarget := catalogSource.LegacyFoldTarget(); legacyTarget != nil {
+				visKey := string(legacyTarget.RegionID) + ":" + string(legacyTarget.ID) + ":visibility"
+				bindKey := string(legacyTarget.RegionID) + ":" + string(legacyTarget.ID) + ":binding"
+				if slices.Contains(op.Selected, visKey) || slices.Contains(op.Selected, bindKey) {
+					projected, projFail := outcome.Unpack(uiplacements.Project(av.layout, rec, uiplacements.ParseScope(op.Scope.String())))
+					if projFail != nil {
+						return Record{}, failureError("apply plan legacy fold projection", projFail)
+					}
+					if targetBool, ok := legacyFoldBoolFromBuckets(sheetToWire(projected), *legacyTarget); ok {
+						foldedLayout, foldErr := applyLegacyFoldDomain(adoptedLayout, rec, currentOwner, next, targetBool)
+						if foldErr != nil {
+							return Record{}, foldErr
+						}
+						adoptedLayout = foldedLayout
+						tv := newTimelineWireVisitor()
+						adoptedLayout.AcceptTimeline(tv)
+						derived, derivedErr := derivedLegacyFoldBool(adoptedLayout, rec)
+						if derivedErr != nil {
+							return Record{}, derivedErr
+						}
+						targetFold = &derived
+						stored.Timeline = mergeTimeline(row.Value().Timeline, tv.value, &derived)
+						if !reflect.DeepEqual(timelineSectionWire(row.Value().Timeline), &tv.value) {
+							for _, scope := range []assistantwire.UIPlacementScope{"global", "compact", "regular"} {
+								if !slices.Contains(av.scopes, scope) {
+									av.scopes = append(av.scopes, scope)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if targetFold == nil {
+			derived, derivedErr := derivedLegacyFoldBool(adoptedLayout, rec)
+			if derivedErr != nil {
+				return Record{}, derivedErr
+			}
+			targetFold = &derived
+		}
 	}
-	if err := recordPlanProtectedUndo(&stored, current.Stored, av.scopes, av.presetID, applied.IsTimelineOnly(), true, next); err != nil {
+	var previousFold *bool
+	if !beforeAdopted && current.TimelineFold != nil {
+		if legacyTarget := catalogSource.LegacyFoldTarget(); legacyTarget != nil {
+			legacyKey := string(legacyTarget.RegionID) + ":" + string(legacyTarget.ID) + ":visibility"
+			if slices.Contains(op.Selected, legacyKey) {
+				prev := *current.TimelineFold
+				previousFold = &prev
+			}
+		}
+	}
+	if !bytes.Equal(image, current.Stored) {
+		settled, stays, err := staysOnTemplate(current, image, recommendation, row, stored)
+		if err != nil {
+			return Record{}, err
+		}
+		stored = settled
+		if !stays {
+			av.scopes = withWebScopes(av.scopes)
+		}
+	}
+	if err := recordPlanProtectedUndo(&stored, image, av.scopes, av.presetID, applied.IsTimelineOnly(), true, next, previousFold); err != nil {
 		return Record{}, err
 	}
 	encoded, err := json.Marshal(row.With(stored))
 	if err != nil {
 		return Record{}, err
 	}
-	receipt := &assistantwire.UIPlacementReceipt{
-		Layout:        stored.receipt(current.EntryPresentation, current.ComposerSlots),
-		ProtectedUndo: ProtectedUndoProjection(stored),
+	visible, err := shownReceipt(current, recommendation, row.With(stored))
+	if err != nil {
+		return Record{}, err
 	}
+	receipt := &assistantwire.UIPlacementReceipt{Layout: visible, ProtectedUndo: ProtectedUndoProjection(stored)}
 	projectTimelineMembership(&receipt.Layout, current.IncludeTimeline)
 	return Record{
 		EntryPresentation: current.EntryPresentation,
@@ -250,7 +348,9 @@ func ApplyPlan(
 		Stored:            encoded,
 		Receipt:           receipt,
 		Scopes:            av.scopes,
-		TimelineOnly:      applied.IsTimelineOnly(),
+		TimelineOnly:      applied.IsTimelineOnly() && !timelineAdopted,
+		TargetFold:        targetFold,
+		TimelineAdopted:   timelineAdopted,
 	}, nil
 }
 
@@ -272,28 +372,12 @@ func resolvePlanContext(
 	scope assistantwire.UIPlacementScope,
 	released ReleasedSource,
 ) (releasedCatalog uiplacements.ReleasedCatalog, resolvedView uiplacements.ResolvedView, transient []uiplacements.TransientEntryDefault, err error) {
-	parsedHost, failure := outcome.Unpack(uiplacements.ParseHost(string(host)))
-	if failure != nil {
-		return releasedCatalog, resolvedView, nil, failureError("host", failure)
-	}
-	releasedRows := released.ReleasedForHost(host)
-	var mergedComposerScopes map[assistantwire.UIPlacementScope]bool
-	var composerStatusSet map[assistantwire.UIPlacementID]bool
-	if current.EntryPresentation {
-		releasedRows, mergedComposerScopes, composerStatusSet = normalizeResolvedComposerReleased(row, layout, rec, host, releasedRows)
-	}
-	releasedCatalog, err = decodeReleasedCatalog(releasedRows, released.OrderGroups())
+	hosted, err := resolveHost(row, layout, rec, current.EntryPresentation, host, released)
+	releasedCatalog = hosted.catalog
 	if err != nil {
 		return releasedCatalog, resolvedView, nil, err
 	}
-	view, failure := outcome.Unpack(uiplacements.Resolve(layout, rec, releasedCatalog, parsedHost))
-	if failure != nil {
-		return releasedCatalog, resolvedView, nil, failureError("resolve", failure)
-	}
-	resolved := resolvedViewToWire(view)
-	if len(mergedComposerScopes) != 0 {
-		row.arrangeResolvedComposer(resolved, mergedComposerScopes, composerStatusSet)
-	}
+	resolved := hosted.buckets
 
 	if current.BotsListed && host == assistantwire.UIPlacementHostAndroid && (scope == "android:compact" || scope == "android:regular") {
 		d := decoder{presentation: current.EntryPresentation}
@@ -316,7 +400,7 @@ func resolvePlanContext(
 	}
 
 	planResolved := resolved
-	if current.EntryPresentation && !mergedComposerScopes[scope] {
+	if current.EntryPresentation && !hosted.mergedComposer[scope] {
 		planResolved = attachUnmergedComposerStatusForPlan(resolved, scope)
 	}
 	resolvedView, err = decodeResolvedView(planResolved)
@@ -381,7 +465,7 @@ func attachUnmergedComposerStatusForPlan(rows []assistantwire.UIPlacementResolve
 			case composerStatus:
 				continue
 			case composerActions:
-				bucket.Entries = concatUniqueResolvedEntries(bar.Entries, bucket.Entries)
+				bucket.Entries = weaveReleasedComposer(bar.Entries, bucket.Entries)
 				merged = true
 			}
 		}
@@ -474,26 +558,12 @@ func reconcileAppliedComposerOrder(
 	if err != nil {
 		return stored, err
 	}
-	parsedHost, failure := outcome.Unpack(uiplacements.ParseHost(string(host)))
-	if failure != nil {
-		return stored, failureError("host", failure)
-	}
-	releasedRows := released.ReleasedForHost(host)
-	releasedRows, mergedScopes, statusSet := normalizeResolvedComposerReleased(stored, postLayout, rec, host, releasedRows)
-	catalog, err := decodeReleasedCatalog(releasedRows, released.OrderGroups())
+	resolved, err := resolveHost(stored, postLayout, rec, true, host, released)
 	if err != nil {
 		return stored, err
 	}
-	view, failure := outcome.Unpack(uiplacements.Resolve(postLayout, rec, catalog, parsedHost))
-	if failure != nil {
-		return stored, failureError("resolve", failure)
-	}
-	resolved := resolvedViewToWire(view)
-	if len(mergedScopes) != 0 {
-		stored.arrangeResolvedComposer(resolved, mergedScopes, statusSet)
-	}
 	var activeIDs []assistantwire.UIPlacementID
-	for _, bucket := range resolved {
+	for _, bucket := range resolved.buckets {
 		if bucket.Scope == scope && bucket.RegionID == composerActions && bucket.Mount == "" {
 			for _, entry := range bucket.Entries {
 				if entry.Source != assistantwire.UIPlacementResolvedSourceReleased {
@@ -537,6 +607,26 @@ func reconcileAppliedComposerOrder(
 		wire.Overrides[idx].Order = desiredActive
 	}
 	return before.mergeComposer(wire), nil
+}
+
+func legacyFoldBoolFromBuckets(buckets []assistantwire.UIPlacementBucket, target assistantwire.UIPlacementTarget) (bool, bool) {
+	for _, bucket := range buckets {
+		if bucket.RegionID != target.RegionID {
+			continue
+		}
+		for _, entry := range bucket.Entries {
+			if entry.ID != target.ID {
+				continue
+			}
+			switch entry.Visibility {
+			case assistantwire.UIPlacementVisibilityHidden:
+				return true, true
+			case assistantwire.UIPlacementVisibilityPinned:
+				return false, true
+			}
+		}
+	}
+	return false, false
 }
 
 func planScopeHost(scope assistantwire.UIPlacementScope) (assistantwire.UIPlacementHost, bool) {

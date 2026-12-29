@@ -215,4 +215,66 @@ func TestUIPlacementConvergenceFixturesRoundTrip(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("web recovery", func(t *testing.T) {
+		data, err := os.ReadFile("../../../spec/fixtures/ui-placements/recovery.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fixture struct {
+			Cases []struct{ Input, Expected json.RawMessage }
+		}
+		if err := json.Unmarshal(data, &fixture); err != nil {
+			t.Fatal(err)
+		}
+		for _, sample := range fixture.Cases {
+			var command UIPlacementSwapCustom
+			var op UIPlacementOp
+			roundTrip(t, sample.Input, &command)
+			roundTrip(t, sample.Input, &op)
+			if op.Op != UIPlacementOpSwapCustom || op.Revision != command.Revision {
+				t.Fatalf("the patch envelope changed the swap: %+v", op)
+			}
+			var recovery UIPlacementCustomRecovery
+			roundTrip(t, sample.Expected, &recovery)
+		}
+	})
+
+	t.Run("templates", func(t *testing.T) {
+		data, err := os.ReadFile("../../../spec/fixtures/ui-placements/templates.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fixture struct {
+			Cases []struct {
+				Name  string
+				Input struct {
+					Patch json.RawMessage `json:"patch"`
+				}
+				Expected struct {
+					WebTemplate json.RawMessage `json:"web_template"`
+					Rejection   json.RawMessage `json:"rejection"`
+				}
+			}
+		}
+		if err := json.Unmarshal(data, &fixture); err != nil {
+			t.Fatal(err)
+		}
+		for _, sample := range fixture.Cases {
+			t.Run(sample.Name, func(t *testing.T) {
+				var patch UIPlacementPatch
+				roundTrip(t, sample.Input.Patch, &patch)
+				if len(patch.Operations) != 1 || patch.Operations[0].Op != UIPlacementOpSwitchTemplate || !patch.Operations[0].Template.Valid() {
+					t.Fatalf("expected one switch_template: %+v", patch.Operations)
+				}
+				var state UIPlacementTemplateState
+				roundTrip(t, sample.Expected.WebTemplate, &state)
+				if !state.Mode.Valid() {
+					t.Fatalf("invalid mode %q", state.Mode)
+				}
+				var rejection UIPlacementRejection
+				roundTrip(t, sample.Expected.Rejection, &rejection)
+			})
+		}
+	})
 }

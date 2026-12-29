@@ -1,4 +1,4 @@
-# Legacy business-prefixed production files in the extmgr root. Remove retired files.
+# Legacy production files in extmgr that serve one extension, by name (extmgrBusinessFile). Remove retired files.
 github_auth.go
 github_checks_extension.go
 imessage.go
@@ -17,4 +17,5 @@ lark_reply.go
 larkcli_profile.go
 larkmeeting_host.go
 larksync_host.go
+recording_c5d.go
 voice_extension.go

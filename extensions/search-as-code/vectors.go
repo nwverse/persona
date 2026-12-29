@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -65,6 +66,10 @@ const (
 	vecMaxPerRefresh = 4000 // chunks embedded per refresh with a remote endpoint (the rest next time)
 	vecFormat        = 2
 )
+
+// maxVectorIndexBytes bounds the vector index file read at startup; a larger or non-regular file is ignored and
+// rebuilt by the next refresh. A var so tests can shrink it.
+var maxVectorIndexBytes = int64(1 << 30)
 
 // semHint is a session the hub's vector index found close to a query, on the computer it is sent to.
 type semHint struct {
@@ -126,14 +131,18 @@ func openVectorIndex(dir string, emb embedder) *vectorIndex {
 	v := &vectorIndex{emb: emb, sessions: map[string]*vecSession{}}
 	if dir != "" {
 		v.path = vectorPath(dir, emb)
-		if f, err := os.Open(v.path); err == nil {
-			var vf vecFile
-			if gob.NewDecoder(f).Decode(&vf) == nil && vf.Format == vecFormat && vf.Embedder == emb.ID() {
-				for _, s := range vf.Sessions {
-					v.sessions[vecKey(s.Machine, s.SessionID)] = s
+		if f, err := openRegularFile(v.path); err == nil {
+			defer f.Close()
+			if fi, err := f.Stat(); err == nil && fi.Size() <= maxVectorIndexBytes {
+				var vf vecFile
+				if gob.NewDecoder(io.LimitReader(f, maxVectorIndexBytes+1)).Decode(&vf) == nil && vf.Format == vecFormat && vf.Embedder == emb.ID() {
+					for _, s := range vf.Sessions {
+						if s != nil {
+							v.sessions[vecKey(s.Machine, s.SessionID)] = s
+						}
+					}
 				}
 			}
-			f.Close()
 		}
 	}
 	return v
@@ -165,25 +174,25 @@ func (v *vectorIndex) save() error {
 // write stores vf at v.path through a temporary file of its own in the same directory.
 func (v *vectorIndex) write(vf *vecFile) error {
 	if err := os.MkdirAll(filepath.Dir(v.path), 0o700); err != nil {
-		return err
+		return withoutPath(err)
 	}
 	f, err := os.CreateTemp(filepath.Dir(v.path), filepath.Base(v.path)+".*.tmp")
 	if err != nil {
-		return err
+		return withoutPath(err)
 	}
 	tmp := f.Name()
 	if err := gob.NewEncoder(f).Encode(vf); err != nil {
-		f.Close()
-		os.Remove(tmp)
-		return err
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return withoutPath(err)
 	}
 	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return err
+		_ = os.Remove(tmp)
+		return withoutPath(err)
 	}
 	if err := os.Rename(tmp, v.path); err != nil {
-		os.Remove(tmp)
-		return err
+		_ = os.Remove(tmp)
+		return withoutPath(err)
 	}
 	return nil
 }
@@ -377,6 +386,13 @@ func (v *vectorIndex) refreshPaced(ctx context.Context, sets []sessionSet, pc pa
 		if err == nil && len(vecs) != len(texts) {
 			err = fmt.Errorf("embedder returned %d vectors for %d texts", len(vecs), len(texts))
 		}
+		if err == nil {
+			for _, vec := range vecs {
+				if len(vec) == 0 || !finiteVector(vec) {
+					return nil, errors.New("embedder returned empty or non-finite vector")
+				}
+			}
+		}
 		return vecs, err
 	}
 	store := func(c chunkText, vec []float32) {
@@ -478,30 +494,39 @@ func (v *vectorIndex) refreshPaced(ctx context.Context, sets []sessionSet, pc pa
 	return true, embedErr
 }
 func quantize(vec []float32) ([]int8, float32) {
-	var mx float32
+	var mx float64
 	for _, x := range vec {
-		mx = max(mx, float32(math.Abs(float64(x))))
+		f := float64(x)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return make([]int8, len(vec)), 0
+		}
+		mx = max(mx, math.Abs(f))
 	}
 	if mx == 0 {
 		return make([]int8, len(vec)), 0
 	}
-	scale := 127 / mx
+	scale := 127.0 / mx
 	out := make([]int8, len(vec))
 	for i, x := range vec {
-		out[i] = int8(math.Round(float64(x * scale)))
+		q := math.Round(float64(x) * scale)
+		out[i] = int8(min(max(q, -127), 127))
 	}
-	return out, 1 / scale
+	return out, float32(mx / 127.0)
 }
 
 func dotQ(a []float32, b []int8, inv float32) float64 {
-	if len(a) != len(b) {
+	if len(a) != len(b) || inv == 0 || math.IsNaN(float64(inv)) || math.IsInf(float64(inv), 0) {
 		return 0
 	}
-	var s float32
+	var s float64
 	for i, x := range b {
-		s += a[i] * float32(x)
+		s += float64(a[i]) * float64(x)
 	}
-	return float64(s * inv)
+	res := s * float64(inv)
+	if math.IsNaN(res) || math.IsInf(res, 0) {
+		return 0
+	}
+	return res
 }
 
 // vecFilter is what a query's scan_sessions steps narrow the sessions to.
@@ -568,6 +593,9 @@ func (v *vectorIndex) search(qv []float32, f vecFilter, machineName func(string)
 	all = all[:min(len(all), vecTopSessions)]
 	out := map[string]map[string]semHint{}
 	lo, hi := v.emb.band()
+	if hi <= lo || math.IsNaN(lo) || math.IsNaN(hi) || math.IsInf(lo, 0) || math.IsInf(hi, 0) {
+		return out, scanned
+	}
 	for _, b := range all {
 		conf := math.Min(1, math.Max(0, (b.sim-lo)/(hi-lo)))
 		if conf < vecMinConfidence {
@@ -634,8 +662,8 @@ func (v *vectorIndex) semanticHints(ctx context.Context, prog SearchProgram, now
 	cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	vecs, err := v.emb.Embed(cctx, []string{query})
 	cancel()
-	if err == nil && (len(vecs) != 1 || len(vecs[0]) == 0) {
-		err = errors.New("empty query vector")
+	if err == nil && (len(vecs) != 1 || len(vecs[0]) == 0 || !finiteVector(vecs[0])) {
+		err = errors.New("empty or invalid query vector")
 	}
 	if err != nil {
 		res.trace.Note = "查询向量化失败，本次只用关键词检索：" + clipRunes(err.Error(), 80)
@@ -683,6 +711,11 @@ func hintMap(list []semHint) map[string]semHint {
 	m := make(map[string]semHint, len(list))
 	for _, h := range list {
 		if h.SessionID != "" {
+			if math.IsNaN(h.Sim) || math.IsInf(h.Sim, -1) {
+				h.Sim = 0
+			} else if math.IsInf(h.Sim, 1) {
+				h.Sim = 1
+			}
 			h.Sim = math.Min(1, math.Max(0, h.Sim))
 			m[h.SessionID] = h
 		}

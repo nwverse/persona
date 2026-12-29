@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 )
 
 // An Agent's closeout (or the done judge) can hold a supervised task's delivery for the owner (unblock: user) when
@@ -49,7 +50,7 @@ func deliveryHoldStands(t Todo, g superviseSignal) bool {
 
 // deliveryHoldAcceptError refuses accepting task t while a live supervisor-level delivery hold still stands (#32651).
 func deliveryHoldAcceptError(t Todo, outcome string, userCheck, withdraw, leader bool, note, reason string) error {
-	if c := currentDelivery(t); (t.DoneAt == nil || t.followUpStartFailed()) && outcome != outcomeCannot && !userCheck && !withdraw && t.Delivery != nil && c != nil {
+	if c := currentDelivery(t); (t.DoneAt == nil || t.followUpStartFailed()) && outcome != acceptance.OutcomeCannot && !userCheck && !withdraw && t.Delivery != nil && c != nil {
 		return supervisepure.DeliveryHoldAcceptErrorFor(t.ID, c.held(), c.Unblock, c.Gate, !t.Delivery.SupervisorTold.IsZero(), leader, note, reason)
 	}
 	return nil
@@ -76,7 +77,7 @@ func (s *Service) markDeliveryHoldTold(ctx context.Context, id string, at, now t
 	cur.Delivery = &d
 	next := maps.Clone(b.stages)
 	next[id] = cur
-	if err := s.putStages(ctx, next); err != nil {
+	if err := s.putStages(ctx, id, next); err != nil {
 		s.logf("task %s: delivery hold: %v", id, err)
 		b.mu.Unlock()
 		return false

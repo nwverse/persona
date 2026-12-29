@@ -50,7 +50,7 @@ func TestAssistantSessionsIncludeNativeSubagents(t *testing.T) {
 	writeSubagent(t, dir, "a1", `{"agentType":"general-purpose","description":"scan documents","requestShape":"background","finished":false}`, time.Minute)
 	n.paths[id] = path
 	p := &assistantProc{id: id, agent: "claude", launcher: "claude", cwd: cwd, lastActive: time.Now()}
-	if _, _, err := p.recordBackgroundTasksChanged(json.RawMessage(`[{"task_id":"agent-1","task_type":"local_agent","description":"scan documents"}]`)); err != nil {
+	if _, _, err := p.recordBackgroundTasksChanged(n, json.RawMessage(`[{"task_id":"agent-1","task_type":"local_agent","description":"scan documents"}]`)); err != nil {
 		t.Fatal(err)
 	}
 	n.processes.Register(id, "", p)
@@ -92,7 +92,7 @@ func TestSpaceSystemDenyRulesInClaudeLaunchFlags(t *testing.T) {
 	}
 	wantSpace := "Edit(/" + filepath.ToSlash(filepath.Join(cwd, ".space")) + "/**)"
 
-	flags := n.claudeAssistantMCPAndTools("sess-space-guard", cwd, true)
+	flags := n.claudeAssistantMCPAndTools("sess-space-guard", cwd)
 	i := slices.Index(flags, "--disallowedTools")
 	if i < 0 || !slices.Contains(flags[i+1:], wantSpace) {
 		t.Fatalf("launch flags miss the .space deny rule: %q", flags)

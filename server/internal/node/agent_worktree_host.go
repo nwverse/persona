@@ -9,7 +9,6 @@ package node
 
 import (
 	"context"
-	"maps"
 	"path/filepath"
 	"strings"
 
@@ -141,7 +140,11 @@ func (n *Node) worktreeRemove(ctx context.Context, kind, path string, deleteBran
 	var forget func()
 	if h, _ := n.hostOfKind(kind); h != nil {
 		if o, ok := h.(*orcaHost); ok {
-			if w := o.agentWorktreeAt(ctx, st.Path); w != nil {
+			w, lookupErr := o.AgentWorktreeAt(ctx, st.Path)
+			if lookupErr != nil {
+				return res, refusal("worktree_failed", lookupErr.Error(), nil)
+			}
+			if w != nil {
 				if project := o.orcaProjectRootAt(ctx, w); project != "" {
 					if len(w.ChildWorktreeIDs) > 0 {
 						return res, refusal("worktree_failed", composerError(ctx, "children").Error(), nil)
@@ -176,7 +179,7 @@ func (n *Node) agentRunningIn(dir string) (string, string, bool) {
 func (n *Node) workspaceAgent(dir string) (string, string, string) {
 	d := realPath(filepath.Clean(dir))
 	n.mu.Lock()
-	agents := maps.Clone(n.agents)
+	agents := n.panes.AgentsSnapshot()
 	n.mu.Unlock()
 	for id, a := range agents {
 		if a.AgentStatus == proto.StatusOffline {

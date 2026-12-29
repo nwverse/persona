@@ -2,7 +2,6 @@
 // The most important one is shown; the list of all of them, in full, floats over the page.
 import { useLayoutEffect, useRef, type ReactNode } from "react";
 import { t } from "../../../i18n";
-import { COMPACT_FOCUS_PRESET_ID } from "../../../lib/ui-placements-edits";
 import { Icon, type IconName } from "../../../ui/icons";
 import type { WorkbenchController } from "./useWorkbenchController";
 import { scopeLabelFor } from "./useWorkbenchNavigation";
@@ -48,53 +47,44 @@ function workbenchNotices({ layout, status, protectedUndo, overallAdoption }: Wo
   }
   const undo = readOnlyReason ? undefined : protectedUndo.available;
   if (undo) {
-    const preset = undo.preset_id;
     notices.push({
       id: "undo",
       tone: "accent",
       icon: "undo",
-      text: t(
-        preset === COMPACT_FOCUS_PRESET_ID
-          ? "settings-ui-layout.protected_undo_preset_compact_focus_hint"
-          : preset
-            ? "settings-ui-layout.protected_undo_preset_generic_hint"
-            : "settings-ui-layout.protected_undo_hint",
-      ),
+      text: t("settings-ui-layout.protected_undo_hint"),
       detail: undo.scopes?.map((scope) => (
         <span key={scope} className="uil-pop-scope-pill" data-protected-undo-scope={scope}>{scopeLabelFor(scope)}</span>
       )),
       data: {
         "data-testid": "uil-protected-undo-banner",
         "data-protected-undo-revision": undo.revision,
-        "data-protected-undo-preset": preset || undefined,
       },
       action: {
-        label: protectedUndo.undoing
-          ? t("settings-ui-layout.undo_in_progress")
-          : t(preset ? "settings-ui-layout.protected_undo_preset_btn" : "settings-ui-layout.protected_undo_btn"),
+        label: t(protectedUndo.undoing ? "settings-ui-layout.undo_in_progress" : "settings-ui-layout.protected_undo_btn"),
         testId: "uil-protected-undo-btn",
         disabled: !canWritePlacements || protectedUndo.undoing || status.busy,
         run: () => void protectedUndo.execute(),
       },
     });
   }
-  if (overallAdoption.canShowBanner) {
-    const { plan } = overallAdoption;
+  if (overallAdoption.canShowBanner && overallAdoption.serverSummary) {
+    const { serverSummary } = overallAdoption;
+    const customCount = serverSummary.overrideCount + serverSummary.dormantCount;
     notices.push({
       id: "recommendation",
       tone: "accent",
       icon: "spark",
-      text: t("settings-ui-layout.overall_adopt_banner_title", { count: plan.totalChanges }),
+      text: t("settings-ui-layout.overall_adopt_banner_title", { count: serverSummary.totalChanges }),
       detail: [
-        t("settings-ui-layout.overall_adopt_banner_regions", { count: plan.regions.length }),
-        ...(plan.safeCount > 0 ? [t("settings-ui-layout.adopt_banner_safe", { count: plan.safeCount })] : []),
-        ...(plan.overrideCount > 0 ? [t("settings-ui-layout.adopt_banner_custom_kept", { count: plan.overrideCount })] : []),
+        t("settings-ui-layout.overall_adopt_banner_regions", { count: serverSummary.regionCount }),
+        ...(serverSummary.safeCount > 0 ? [t("settings-ui-layout.adopt_banner_safe", { count: serverSummary.safeCount })] : []),
+        ...(customCount > 0 ? [t("settings-ui-layout.adopt_banner_custom_kept", { count: customCount })] : []),
       ].join(" · "),
       data: {
         "data-testid": "uil-overall-adopt-banner",
-        "data-overall-adopt-digest": plan.recommendationDigest,
-        "data-overall-adopt-scope": plan.scope,
-        "data-overall-adopt-total": plan.totalChanges,
+        "data-overall-adopt-digest": serverSummary.digest,
+        "data-overall-adopt-scope": serverSummary.scope,
+        "data-overall-adopt-total": serverSummary.totalChanges,
       },
       action: {
         label: t("settings-ui-layout.overall_adopt_review_btn"),

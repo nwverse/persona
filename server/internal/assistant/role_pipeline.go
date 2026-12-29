@@ -39,6 +39,28 @@ func (s *Service) collaborationRoles(ctx context.Context) []assistantwire.Collab
 func (s *Service) rolePipelineOn(ctx context.Context) bool {
 	return s.settings(ctx).collaborationRolesOn()
 }
+func (s *Service) checkRolePipelineMachine(ctx context.Context, t PlanTask, machine string, checkPresence, allowOffline bool) error {
+	if !s.rolePipelineOn(ctx) || t.RolePipeline == nil || !t.RolePipeline.Enabled || machine == "" {
+		return nil
+	}
+	var pipe *assistantwire.RolePipeline
+	if t.TodoID != "" {
+		pipe, _ = s.loadRolePipeline(ctx, t.TodoID)
+	}
+	if pipe == nil {
+		var err error
+		if pipe, err = s.previewRolePlan(ctx, t); err != nil || pipe == nil {
+			return err
+		}
+	}
+	return s.checkRolePipelineStages(ctx, t, pipe.Stages, machine, checkPresence, allowOffline)
+}
+func (s *Service) checkRolePipelineStages(ctx context.Context, t PlanTask, stages []assistantwire.RolePipelineStage, machine string, checkPresence, allowOffline bool) error {
+	if m, ok := s.machineByName(ctx, machine); ok {
+		machine = m.ID
+	}
+	return s.models().PipelineStageCompatibility(ctx, s.planTaskLaunchReq(ctx, &t), stages, machine, checkPresence, allowOffline)
+}
 func (s *Service) dispatchRolePipelineForTodo(ctx context.Context, todoID string) {
 	if p, err := s.loadRolePipeline(ctx, todoID); s.rolePipelineOn(ctx) && err == nil && p != nil {
 		if t, ok := s.todoNow(todoID); ok {
@@ -516,7 +538,7 @@ func (s *Service) readRolePipelineTask(ctx context.Context, id string, doc *assi
 	ids, _ := s.todoDetailNeighborhood(id, false)
 	unavailable := rolepipeline.TaskFacts{ReadFailed: true}
 	// The list tolerates an unavailable decision ledger by omitting asks. An action cannot.
-	if _, readable, _ := s.askCopyReadable(id); !ok || ids == nil || !readable {
+	if _, readable, _ := s.accept.Read(id); !ok || ids == nil || !readable {
 		return unavailable, nil
 	}
 	legacy := !rolepipeline.TaskRoute(ctx)
@@ -544,6 +566,7 @@ func (s *Service) rolePipelineRouteHost() rolepipeline.RouteHost {
 	h := rolepipeline.NewRouteHost()
 	h.HandleTodoAndTaskFn = s.handleTodoAndTask
 	h.HandleFn = s.handle
+	h.HandleTaskFn = s.handleTask
 	h.FullRoleFn = fullRole
 	h.EnabledFn = s.rolePipelineOn
 	h.LoadFn = s.loadRolePipeline
@@ -966,7 +989,7 @@ func (s *Service) pollRoleDeliveries(ctx context.Context) {
 		return
 	}
 	now := time.Now().UTC()
-	rolepipeline.PollPendingTodo(ctx, s.rolePipelines.Outstanding(), now, s.todoNow,
+	rolepipeline.PollPendingTodo(ctx, &s.rolePipelines, s.rolePipelines.Outstanding(), now, s.todoNow,
 		func(t Todo) rolepipeline.TaskFacts { return s.rolePipelineTaskFacts(ctx, t, now) },
 		func(ctx context.Context, id string, t Todo, p *assistantwire.RolePipeline, now time.Time) error {
 			if rolepipeline.PendingParallelStarts(p) {

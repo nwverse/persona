@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
@@ -28,6 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/featurechannel/featurechanneladapt"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/instprep"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance"
@@ -66,14 +68,16 @@ const settingsKey = settings.ProfileKey
 type profileSave func(context.Context, settings.ProfileEdit, storedSettings) error
 
 type profileEditOptions struct {
-	selectMain  bool
-	menu        *settings.MenuIntent // menu-only edit, in place of the general callback
-	notify      *bool                // let the HTTP writer combine pin and settings notifications
-	save        profileSave
-	changed     *bool // conditional profile edit, including the first migration
-	check       func(Settings) error
-	sideRowOnly func(Settings) bool // the JSON profile was checked but not written
-	leaders     func(*[]string, settings.ProfileEdit) error
+	selectMain   bool
+	menu         *settings.MenuIntent // menu-only edit, in place of the general callback
+	notify       *bool                // let the HTTP writer combine pin and settings notifications
+	save         profileSave
+	changed      *bool // conditional profile edit, including the first migration
+	check        func(Settings) error
+	sideRowOnly  func(Settings) bool // the JSON profile was checked but not written
+	leaders      func(*[]string, settings.ProfileEdit) error
+	inMemory     *Settings // mutate resident leaders on an already-locked CAS proposal without persisting here
+	onCommitBook func()    // optional callback run under s.prefs.change after commit (e.g. update s.tags cache)
 }
 
 var errAssistantSettingsUnread = errors.New("the assistant's settings could not be read")
@@ -260,9 +264,9 @@ type Settings struct {
 	// (the default); only the owner changes it (a device with full access).
 	Dashboards *bool `json:"dashboards,omitempty"`
 	// MainBackgroundFolded folds main-chat background rounds (#4314); nil is on.
-	MainBackgroundFolded *bool `json:"main_background_folded,omitempty"`
-	// FoldRoutineRelayReplies opts the main chat into quiet completed relay reports when its background rounds fold.
-	FoldRoutineRelayReplies *bool `json:"fold_routine_relay_replies,omitempty"`
+	MainBackgroundFolded    *bool `json:"main_background_folded,omitempty"`
+	FoldRoutineRelayReplies *bool `json:"fold_routine_relay_replies,omitempty"` // quiet routine relay reports in main chat
+	RoutineRelayPushQuiet   *bool `json:"routine_relay_push_quiet,omitempty"`   // internal decoupled push flag (#37328); nil falls back to legacy coupled condition until migrated
 	// MainBackgroundHoldsTurn holds routine main-chat background messages until the owner's next message; nil is off.
 	MainBackgroundHoldsTurn *bool `json:"main_background_holds_turn,omitempty"`
 	// MainBackgroundToNotifications routes routine main-chat background rounds and routine scheduled conclusions out of main chat (#24004); nil is off.
@@ -300,6 +304,7 @@ type Settings struct {
 	AgentNotesDispatch        *bool `json:"agent_notes_dispatch,omitempty"`
 	AgentNotesDispatchBytes   *int  `json:"agent_notes_dispatch_bytes,omitempty"`
 	AgentBackgroundSearch     *bool `json:"agent_background_search,omitempty"`
+	AgentMemorySearch         *bool `json:"agent_memory_search,omitempty"`
 	assistantwire.ToolBudgets       // tool and pinned skill budget keys stay flat in the profile JSON
 	// ConversationTopicsContext adds the conversation's open topics to <persona-context> and to compaction recovery
 	// (#24589). The topic board itself does not depend on it. An unset preference is off.
@@ -405,6 +410,8 @@ type Settings struct {
 	// MemoryDreaming consolidates durable preferences and explicit corrections from the idle main chat into
 	// dreaming.md (memory_dream.go). nil falls back to manager.json's assistant.memory_dreaming (default off).
 	MemoryDreaming *bool `json:"memory_dreaming,omitempty"`
+	// MemoryTurnDisplay shows per-turn automatically injected reference memories above assistant replies (default false).
+	MemoryTurnDisplay *bool `json:"memory_turn_display,omitempty"`
 	// OutboundVoiceGate selects the opt-in outbound voice gate mode (off, advisory, strict).
 	// nil falls back to manager.json's assistant.outbound_voice_gate (default off).
 	OutboundVoiceGate    *proto.OutboundVoiceGateMode `json:"outbound_voice_gate,omitempty"`
@@ -466,6 +473,13 @@ type Settings struct {
 	// ArchiveClosedDays: a closed session idle this many days, on no to-do or only on done ones, is archived by itself
 	// (agent_archive_auto.go, #3618); 0 turns it off, nil is 3 (the default).
 	ArchiveClosedDays *int `json:"archive_closed_days,omitempty"`
+	// KeepOpenPRSessions: protect sessions with a locally observed open PR from automatic archiving (agent_archive_auto.go,
+	// #44352); nil is true (the default).
+	KeepOpenPRSessions *bool `json:"keep_open_pr_sessions,omitempty"`
+	// ArchiveMergedPRHours: closed sessions whose associated delivery PRs are all observed merged (with no open to-do,
+	// pin, desktop-sidebar ownership, direction filing, snooze, or awaiting reply) auto-archive after this many hours
+	// (agent_archive_auto.go, #44352); 0 turns it off, nil is 2 (the default).
+	ArchiveMergedPRHours *int `json:"archive_merged_pr_hours,omitempty"`
 	// ReviewSamplePercent: the share (0–100) of the finished supervised tasks that passed the judge's own check whose
 	// review still goes to the main conversation (#3128, supervise_sample.go); the rest the judge closes. nil is 100:
 	// every finished task waits for task_review, as before.
@@ -672,20 +686,14 @@ type settingsBook struct {
 
 // savedSettings returns the last persisted profile and distinguishes an outage from an empty row.
 func (s *Service) savedSettings(ctx context.Context) (Settings, bool) {
-	p, ok := s.prefs.profile.Load(ctx, s.store, withProfileDigest, s.logf)
-	if !ok {
-		return Settings{}, false
-	}
-	return p.Value(), true
+	p, _ := s.prefs.profile.Load(ctx, s.store, withProfileDigest, s.logf)
+	return settings.ProfileValue(p)
 }
 
 // cachedSettingsRead returns the last in-memory Settings snapshot without DB or hub RPC.
 func (s *Service) cachedSettingsRead() (Settings, bool) {
 	p, _, _ := s.prefs.profile.Snapshot()
-	if p == nil {
-		return Settings{}, false
-	}
-	return p.Value(), true
+	return settings.ProfileValue(p)
 }
 
 func (s *Service) updateSettings(ctx context.Context, fn func(*Settings) error) (Settings, error) {
@@ -712,21 +720,23 @@ func (v Settings) normalizedPins() []assistantwire.ConversationPin {
 
 func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings.ProfileEdit) error, edit profileEditOptions) (Settings, error) {
 	b := &s.prefs
-	b.profileFlight.Invalidate()
-	b.change.Lock()
 	var gateChanged, notify, migrated bool
-	defer func() {
+	if edit.inMemory == nil {
 		b.profileFlight.Invalidate()
-		b.change.Unlock()
-		if edit.notify != nil {
-			*edit.notify = notify
-		} else if notify {
-			broadcastSettingsChanged(ctx, s)
-		}
-		if gateChanged {
-			s.reconcileDeploymentPolicy(ctx)
-		}
-	}()
+		b.change.Lock()
+		defer func() {
+			b.profileFlight.Invalidate()
+			b.change.Unlock()
+			if edit.notify != nil {
+				*edit.notify = notify
+			} else if notify {
+				broadcastSettingsChanged(ctx, s)
+			}
+			if gateChanged {
+				s.reconcileDeploymentPolicy(ctx)
+			}
+		}()
+	}
 	mcpSettings := func(v Settings) settings.MCPToolSettings {
 		v = s.effective(ctx, v)
 		return settings.NewMCPToolSettings(v.ToolFolding, v.LoadAllTools, v.WorkGuide, v.Dashboards, v.OwnerReplyApproval,
@@ -740,39 +750,48 @@ func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings
 	}
 	change := func(v *Settings, write settings.ProfileEdit, changes *settings.ChangeSet) error {
 		previous = *v
-		// Seed leaders before the first unpin. Side-row writers defer migration.
-		if !v.PinnedDirectionsMigrated && settings.Conditional(write.Store()) && edit.sideRowOnly == nil {
-			if err := convpins.Migrate(ctx, write, &v.PinnedConversations, v.Leaders, s.sameMachine, func(id string) string {
-				return s.directionMachine(ctx, s.effective(ctx, *v), id)
-			}); err != nil {
+		if edit.inMemory == nil {
+			// Seed leaders before the first unpin. Side-row writers defer migration.
+			if !v.PinnedDirectionsMigrated && settings.Conditional(write.Store()) && edit.sideRowOnly == nil {
+				if err := convpins.Migrate(ctx, write, &v.PinnedConversations, v.Leaders, s.sameMachine, func(id string) string {
+					return s.directionMachine(ctx, s.effective(ctx, *v), id)
+				}, func() (func(string) bool, error) {
+					return convtags.ReadGroupedChecker(ctx, write, v.ConversationGroups, v.ConversationTagFilters)
+				}); err != nil {
+					return err
+				}
+				migrated, v.PinnedDirectionsMigrated = true, true
+				changes.RequireMigration()
+			}
+			if edit.menu != nil {
+				if migrated {
+					v.PinnedConversations = v.normalizedPins()
+				}
+				return changes.ApplyMenu(&v.UILabs, *edit.menu)
+			}
+			before, floor = mcpSettings(previous), deliveryGateOf(previous)
+			if err := fn(v, write); err != nil {
 				return err
 			}
-			migrated, v.PinnedDirectionsMigrated = true, true
-			changes.RequireMigration()
-		}
-		if edit.menu != nil {
-			if migrated {
-				v.PinnedConversations = v.normalizedPins()
-			}
-			return changes.ApplyMenu(&v.UILabs, *edit.menu)
-		}
-		before, floor = mcpSettings(previous), deliveryGateOf(previous)
-		if err := fn(v, write); err != nil {
-			return err
-		}
-		if edit.selectMain || previous.Main != v.Main || previous.MainMachineID != v.MainMachineID {
-			v.MainSelection = rand.Text()
+			v.setMain(v.mainSelection().Renewed(previous.mainSelection(), edit.selectMain, rand.Text()))
 		}
 		if edit.leaders != nil {
 			if err := edit.leaders(&v.Leaders, write); err != nil {
 				return err
 			}
 		}
+		if edit.inMemory != nil {
+			return nil
+		}
 		v.PinnedConversations = v.normalizedPins()
 		if proto.IsExternalLauncher(v.Launcher) {
 			return i18n.Err("external-adapter.purpose_unsupported")
 		}
 		return nil
+	}
+	if edit.inMemory != nil {
+		err := change(edit.inMemory, settings.ProfileEdit{}, nil)
+		return *edit.inMemory, err
 	}
 	v, result, err := settings.Update(ctx, &b.profile, s.store(), withProfileDigest, change, edit.check, edit.sideRowOnly, edit.save, errAssistantSettingsUnread, s.logf)
 	if err != nil || result.NoOp() {
@@ -782,7 +801,9 @@ func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings
 		notify = result.Menu().SavedChanged() || migrated && !slices.Equal(previous.normalizedPins(), v.PinnedConversations)
 		return v, nil
 	}
-	if result.Unpair() {
+	if edit.onCommitBook != nil {
+		edit.onCommitBook()
+	} else if result.Unpair() {
 		s.tags.Unpair() // still under change, never take the book lock while holding prefs.mu
 	}
 	priorLeads, currentLeads := previous.Leaders, v.Leaders
@@ -973,12 +994,12 @@ func (s *Service) prEventsRouteToAgentOn(ctx context.Context) bool {
 	return autonomy.BoolSetting(v.OrchestrationPolicy, "assistant.pr_events_route_to_agent", v.PREventsRouteToAgent)
 }
 
-// settings are the settings in effect, what the rest of the package reads (the main conversation, the machine, the time
-// zone; isMain and mainTasksQuiet for short): the machine one the hub has (else the hub's default), the launcher the
-// assistant's own (else hub.json's, else claude; Model configuration › Main chat goes over it: launcherNow). A read that fails once
-// they were read serves those (settingsLastGood): the zero value would say there is no main conversation, which
-// would let it be archived and title it by its first message for that moment.
+// A snapshot pins one effective profile for this manager, including nested readers.
+// Outside a build, keep Main on a transient read failure so it cannot be archived.
 func (s *Service) settings(ctx context.Context) Settings {
+	if cfg, ok := ctx.Value(&s.prefs.profile).(*Settings); ok {
+		return *cfg
+	}
 	v, _ := s.settingsLastGood(ctx)
 	return s.effective(ctx, v)
 }
@@ -1217,7 +1238,7 @@ func (s *Service) minutesDaysNow() int {
 func (s *Service) kbTopics(ctx context.Context) bool { return quietOn(s.settings(ctx).KBTopics) }
 
 func (s *Service) mainBackgroundFolded(ctx context.Context) bool {
-	return quietOn(s.settings(ctx).MainBackgroundFolded)
+	return s.resolvedMainBackgroundFolded(ctx, quietOn(s.settings(ctx).MainBackgroundFolded))
 }
 func (v Settings) foldRoutineRelayReplies() bool { return settings.BoolOn(v.FoldRoutineRelayReplies) }
 func (v Settings) mainBackgroundHoldsTurn() bool { return settings.BoolOn(v.MainBackgroundHoldsTurn) }
@@ -1226,6 +1247,18 @@ func (v Settings) mainBackgroundToNotifications() bool {
 }
 func (s *Service) recentTaskChats(ctx context.Context) bool {
 	return settings.BoolOn(s.settings(ctx).RecentTaskChats)
+}
+
+// MigrateRoutineRelayPushQuiet snapshots legacy routine relay push eligibility once on startup (#37328).
+func (s *Service) MigrateRoutineRelayPushQuiet(ctx context.Context) {
+	s.prefs.profileFlight.Invalidate()
+	s.prefs.change.Lock()
+	defer func() { s.prefs.profileFlight.Invalidate(); s.prefs.change.Unlock() }()
+	settings.MigrateRoutineRelayPushQuiet(ctx, &s.prefs.profile, s.store(), withProfileDigest,
+		func(v Settings) (*bool, *bool, *bool) {
+			return v.RoutineRelayPushQuiet, v.FoldRoutineRelayReplies, v.MainBackgroundFolded
+		},
+		func(v *Settings, quiet bool) { v.RoutineRelayPushQuiet = new(quiet) }, errAssistantSettingsUnread, s.logf)
 }
 
 // kbTopicsNow is kbTopics for the knowledge base loop, from the last settings read well: a database that does not
@@ -1255,16 +1288,16 @@ func (s *Service) mainLauncherNow(ctx context.Context) string {
 	return strings.TrimPrefix(binding.Provider, "launcher.")
 }
 
-// profile is what the hub's features need of the settings (Snapshot.Profile); tasks are the scheduled tasks and todos
-// the open todos' agents as reported (either nil: unreadable, and Keep is left out, so the nodes keep what they list;
-// Keep is left out too when what places the directions' sessions cannot be read, directionKeep). nil when the
-// settings could not be read.
 func (s *Service) profile(ctx context.Context, tasks []TaskView, todos *TodoReport) *Profile {
 	saved, ok := s.savedSettings(ctx)
+	return s.profileWith(ctx, s.effective(ctx, saved), ok, tasks, todos)
+}
+
+// Omit an unreadable profile. Omit Keep when its inputs are missing so nodes retain their lists.
+func (s *Service) profileWith(ctx context.Context, v Settings, ok bool, tasks []TaskView, todos *TodoReport) *Profile {
 	if !ok {
 		return nil
 	}
-	v := s.effective(ctx, saved)
 	p := &Profile{MachineID: v.MachineID, Main: v.Main, MainMachineID: v.MainMachineID, Launcher: v.Launcher, Timezone: v.Timezone,
 		ExtensionOwners: s.extensionOwners(ctx), Attention: s.attentionProfile(ctx),
 		SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(), BackgroundSupervisor: &v.BackgroundSupervisor, PinnedConversations: assistantwire.ConversationPinIDs(v.PinnedConversations)}
@@ -1284,7 +1317,7 @@ func (s *Service) profile(ctx context.Context, tasks []TaskView, todos *TodoRepo
 			if d := s.logicalHistory().PhysicalDevices(); d != nil {
 				canon = d.Canonical
 			}
-			p.Keep = logicalrow.ResolveKeep(keptSessions(v, tasks, todos.Links, s.leadSessions(ctx, v), convs, placed), rows, s.isArchived, canon)
+			p.Keep = logicalrow.ResolveKeep(keptSessions(v, tasks, todos.Links, s.leadSessions(ctx, v), convs, placed), rows, s.archive().Has, canon)
 		}
 	}
 	return p
@@ -1302,9 +1335,7 @@ func keptSessions(v Settings, tasks []TaskView, links []TodoLink, leads, convs, 
 	return logicalrow.ExplicitKeep(main, tasks, links, background, v.PinnedConversations, leads, convs, placed)
 }
 
-// leadSessions are the current leaders' conversations (assistant.leaders without the main one), each on the computer
-// its direction record names, else the assistant's (a leader not recorded yet, or the records unreadable). An ended
-// direction is no longer in assistant.leaders, so its conversation leaves the set.
+// Resolve leaders without a recorded machine after releasing the directions lock.
 func (s *Service) leadSessions(ctx context.Context, v Settings) []SessionRef {
 	spaces, _ := s.supervisors(ctx).Spaces(ctx)
 	if len(v.Leaders)+len(spaces) == 0 {
@@ -1313,8 +1344,7 @@ func (s *Service) leadSessions(ctx context.Context, v Settings) []SessionRef {
 	b := &s.directions
 	b.mu.Lock()
 	loaded := s.directionsLocked(ctx)
-	out := make([]SessionRef, 0, len(v.Leaders))
-	var resolveIdx []int
+	out := make([]SessionRef, 0, len(v.Leaders)+len(spaces))
 	for _, id := range v.Leaders {
 		if id == "" || id == v.Main {
 			continue
@@ -1325,22 +1355,20 @@ func (s *Service) leadSessions(ctx context.Context, v Settings) []SessionRef {
 			}
 			continue // never keep a synthetic direction id as though it were a conversation
 		}
-		machine := ""
-		if d := b.m[id]; loaded && d != nil && d.MachineID != "" {
-			machine = d.MachineID
+		ref := SessionRef{SessionID: id}
+		if d := b.m[id]; loaded && d != nil {
+			ref.MachineID = d.MachineID
 		}
-		if machine == "" {
-			resolveIdx = append(resolveIdx, len(out))
-		}
-		out = append(out, SessionRef{MachineID: machine, SessionID: id})
+		out = append(out, ref)
 	}
 	b.mu.Unlock()
 	for _, seat := range spaces {
-		resolveIdx = append(resolveIdx, len(out))
 		out = append(out, SessionRef{SessionID: seat.ID})
 	}
-	for _, idx := range resolveIdx {
-		out[idx].MachineID = cmp.Or(s.conversationMachine(ctx, out[idx].SessionID, ""), v.MachineID)
+	for i, ref := range out {
+		if ref.MachineID == "" {
+			out[i].MachineID = cmp.Or(s.conversationMachineWithSettings(ctx, v, ref.SessionID), v.MachineID)
+		}
 	}
 	return out
 }
@@ -1370,11 +1398,13 @@ type assistantView struct {
 	assistantwire.FeatureChannels
 	Sidebar *assistantwire.Sidebar `json:"sidebar,omitempty"`
 	assistantwire.TodoReadMetadata
-	MachineHandoffs           bool                    `json:"machine_handoffs,omitempty"`
-	WorkspaceNamingVersion    string                  `json:"workspace_naming_version"`
-	EffectiveWorkspaceRules   workspacenaming.Rules   `json:"effective_workspace_rules"`
-	WorkspaceCleanupRetention taskworkspace.Retention `json:"workspace_cleanup_retention,omitempty"`
-	SystemDefaults            *workspacenaming.Rules  `json:"system_defaults,omitempty"`
+	MachineHandoffs            bool                    `json:"machine_handoffs,omitempty"`
+	WorkspaceNamingVersion     string                  `json:"workspace_naming_version"`
+	EffectiveWorkspaceRules    workspacenaming.Rules   `json:"effective_workspace_rules"`
+	WorkspaceCleanupRetention  taskworkspace.Retention `json:"workspace_cleanup_retention,omitempty"`
+	WorkspaceReclaimOnPRMerged bool                    `json:"workspace_reclaim_on_pr_merged"`
+	WorkspaceReclaimOnArchive  bool                    `json:"workspace_reclaim_on_archive"`
+	SystemDefaults             *workspacenaming.Rules  `json:"system_defaults,omitempty"`
 	Settings
 	Manager                       string `json:"manager"`
 	DirectionLimit                int    `json:"direction_limit,omitempty"`
@@ -1437,12 +1467,12 @@ type assistantView struct {
 	CoveredByTask                   bool     `json:"covered_by_task"`
 	// RecordingDays, DeliveryGate and DoneNeedsDelivery are in effect, like MainTasksQuiet. RecordingDays is the old
 	// name of RecordingAudioDays, for clients from before #16412 (0: forever).
-	RecordingDays      int                            `json:"recording_days"`
-	RecordingAudioDays int                            `json:"recording_audio_days"`
-	RecordingTextDays  int                            `json:"recording_text_days"`
-	DeliveryGate       string                         `json:"delivery_gate"`
-	DoneNeedsDelivery  bool                           `json:"done_needs_delivery"`
-	GitHubAuthStatus   assistantwire.GitHubAuthStatus `json:"github_auth_status"`
+	RecordingDays      int                             `json:"recording_days"`
+	RecordingAudioDays int                             `json:"recording_audio_days"`
+	RecordingTextDays  int                             `json:"recording_text_days"`
+	DeliveryGate       string                          `json:"delivery_gate"`
+	DoneNeedsDelivery  bool                            `json:"done_needs_delivery"`
+	GitHubAuthStatus   *assistantwire.GitHubAuthStatus `json:"github_auth_status,omitempty"`
 	// MinutesDays is in effect: 0 means forever (the default); otherwise never fewer than RecordingTextDays.
 	MinutesDays int `json:"minutes_days"`
 	// KBTopics is in effect, like MainTasksQuiet.
@@ -1463,6 +1493,7 @@ type assistantView struct {
 	AgentNotesDispatchBytes       int      `json:"agent_notes_dispatch_bytes"`
 	assistantwire.ToolBudgetsView          // effective tool and pinned skill budgets
 	AgentBackgroundSearch         bool     `json:"agent_background_search"`
+	AgentMemorySearch             bool     `json:"agent_memory_search"`
 	ConversationTopicsContext     bool     `json:"conversation_topics_context"`
 	ConversationTopicsAuto        bool     `json:"conversation_topics_auto"`
 	TasksKernel                   bool     `json:"tasks_kernel"`       // Deprecated: Keep for clients that still check assistant.tasks-kernel.
@@ -1515,6 +1546,10 @@ type assistantView struct {
 	DoneCloseMinutes int `json:"done_close_minutes"`
 	// ArchiveClosedDays is in effect (0: off).
 	ArchiveClosedDays int `json:"archive_closed_days"`
+	// KeepOpenPRSessions is in effect (true by default).
+	KeepOpenPRSessions bool `json:"keep_open_pr_sessions"`
+	// ArchiveMergedPRHours is in effect (0: off, default 2).
+	ArchiveMergedPRHours int `json:"archive_merged_pr_hours"`
 	// ReviewSamplePercent is in effect (100: every finished task waits for task_review).
 	ReviewSamplePercent int `json:"review_sample_percent"`
 	// InterjectBackground is in effect, like DoneNeedsDelivery.
@@ -1538,6 +1573,8 @@ type assistantView struct {
 	HandoffRequiresStructure       bool `json:"handoff_requires_structure"`
 	// MemoryDreaming is in effect (saved setting, else manager.json's assistant.memory_dreaming; default false).
 	MemoryDreaming bool `json:"memory_dreaming"`
+	// MemoryTurnDisplay is in effect (false by default).
+	MemoryTurnDisplay bool `json:"memory_turn_display"`
 	// OutboundVoiceGate is in effect (saved setting, else manager.json's assistant.outbound_voice_gate; default off).
 	OutboundVoiceGate    proto.OutboundVoiceGateMode `json:"outbound_voice_gate"`
 	OutboundComposeMode  string                      `json:"outbound_compose_mode"`
@@ -1610,17 +1647,16 @@ func (s *Service) view(ctx context.Context, withArchived bool, space ...string) 
 
 func (s *Service) viewWithSettings(ctx context.Context, v Settings, withArchived bool, space ...string) assistantView {
 	v.PinnedConversations, _ = convpins.Project(ctx, s.store(), v.normalizedPins(), s.sameMachine)
-	out, _, _ := s.viewWithSettingsAndTopics(ctx, v, withArchived, true, space...)
+	out, _, _ := s.viewWithSettingsAndTopics(ctx, v, withArchived, true, true, space...)
 	return out
 }
 
-func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, withArchived, includeTopicSummaries bool, space ...string) (assistantView, bool, error) {
+func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, withArchived, includeTopicSummaries, includeAuthStatus bool, space ...string) (assistantView, bool, error) {
 	if setting, ok := s.moduleKernel(ctx).Setting(modapi.OwnerWordsTriageEnabledKey); ok {
 		v.OwnerWordsTriageEnabled = moduleValue(setting.Value(json.RawMessage(v.OwnerWordsTriageEnabled)))
 	}
 	v.Leaders = s.listedDirectionLeaders(ctx, v.Leaders)
-	v.PinnedDirectionsMigrated = false
-	v.MainSelection = ""
+	v.PinnedDirectionsMigrated, v.MainSelection, v.RoutineRelayPushQuiet = false, "", nil
 	sp := ""
 	if len(space) > 0 {
 		sp = space[0]
@@ -1645,6 +1681,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	_, machineHandoffs := s.store().(machineHandoffStore)
 	rotation := idleAutoRotateOf(v)
 	policy := supervisionDigestPolicyOf(v)
+	retention, reclaimOnPRMerged, reclaimOnArchive := s.managedWorkspace().ReclaimPolicy(ctx)
 	staleThresholds := staleTodoThresholdsOf(v)
 	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), Settings: v, Manager: s.managerIdentity(), DirectionLimit: leadersMost, ConversationGroupsConditional: convtags.GroupWritesSupported(s.store()), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: quietOn(v.MainTasksQuiet), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(), FeatureChannels: featurechanneladapt.Channels(v.UILabs, v.Record, s.healthOn()),
 		InternalFleetAutonomy:         s.hello(ctx).Assistant.InternalFleetAutonomy,
@@ -1675,7 +1712,9 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		DictationTranscriptionMode: dictationModeOf(v), DictationTranscriptionExtension: dictationExtensionOf(v), DictationTranscriptionReady: dictationReady,
 		TaskWorkspacePreference:         s.taskWorkspacePreference(ctx),
 		AgentReplyWakeDefault:           settings.FormatAgentReplyWakeDefault(v.AgentReplyWakeDefault),
-		WorkspaceCleanupRetention:       s.managedWorkspace().Retention(ctx),
+		WorkspaceCleanupRetention:       retention,
+		WorkspaceReclaimOnPRMerged:      reclaimOnPRMerged,
+		WorkspaceReclaimOnArchive:       reclaimOnArchive,
 		ReadonlyMode:                    readonlyModeOf(v),
 		ExtensionInstructionsMode:       instprep.NormalizeExtensionInstructionsMode(v.ExtensionInstructionsMode),
 		PermissionTier:                  permissionTierOf(v),
@@ -1689,7 +1728,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		PrioritizeOwnerRequests:         prioritizeOwnerRequestsOf(v),
 		SwitchReferenceHandoff:          settings.BoolOn(v.SwitchReferenceHandoff),
 		CoveredByTask:                   coveredByTaskOn(v),
-		MainBackgroundFolded:            quietOn(v.MainBackgroundFolded),
+		MainBackgroundFolded:            s.resolvedMainBackgroundFolded(ctx, quietOn(v.MainBackgroundFolded)),
 		FoldRoutineRelayReplies:         v.foldRoutineRelayReplies(),
 		MainBackgroundHoldsTurn:         v.mainBackgroundHoldsTurn(),
 		MainBackgroundToNotifications:   v.mainBackgroundToNotifications(),
@@ -1700,6 +1739,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		AgentNotesDispatchBytes:         v.NotesBudget(),
 		ToolBudgetsView:                 settings.ToolBudgetsView(v.ToolBudgets),
 		AgentBackgroundSearch:           settings.BoolOn(v.AgentBackgroundSearch),
+		AgentMemorySearch:               settings.BoolOn(v.AgentMemorySearch),
 		ConversationTopicsContext:       settings.BoolOn(v.ConversationTopicsContext),
 		ConversationTopicsAuto:          settings.BoolOn(v.ConversationTopicsAuto),
 		AutoApproveReversibleSettings:   s.autoApproveReversibleSettings(ctx, v),
@@ -1732,8 +1772,9 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		DeliveryGate:                    deliveryGateOf(v),
 		DoneNeedsDelivery:               deliveryGateOf(v) == deliveryGateLive, IdleCloseHours: int(idleclose.IdleAfter(v.IdleCloseHours) / time.Hour),
 		DoneCloseMinutes:               int(idleclose.DoneAfter(v.DoneCloseMinutes) / time.Minute),
-		GitHubAuthStatus:               s.githubAuthStatus(ctx),
 		ArchiveClosedDays:              int(s.archiveClosedAfter(ctx) / (24 * time.Hour)),
+		KeepOpenPRSessions:             archiveread.KeepOpenPRSessions(v.KeepOpenPRSessions),
+		ArchiveMergedPRHours:           int(archiveread.ArchiveMergedPRAfter(v.ArchiveMergedPRHours) / time.Hour),
 		ReviewSamplePercent:            s.reviewSamplePercent(ctx),
 		InterjectBackground:            v.InterjectBackground != nil && *v.InterjectBackground,
 		ClaudeInteractive:              v.ClaudeInteractive != nil && *v.ClaudeInteractive,
@@ -1748,6 +1789,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		AcceptUnlandedFollowupRequired: v.AcceptUnlandedFollowupRequired != nil && *v.AcceptUnlandedFollowupRequired,
 		HandoffRequiresStructure:       v.HandoffRequiresStructure != nil && *v.HandoffRequiresStructure,
 		MemoryDreaming:                 s.memoryDreamingOn(ctx, v),
+		MemoryTurnDisplay:              settings.BoolOn(v.MemoryTurnDisplay),
 		OutboundVoiceGate:              outboundvoice.ResolveGateMode(v.OutboundVoiceGate, s.hello(ctx).Assistant.OutboundVoiceGate),
 		OutboundComposeMode:            outboundcompose.ResolveMode(v.OutboundComposeMode, s.hello(ctx).Assistant.OutboundComposeMode).String(),
 		OutboundDocBriefMode:           outboundcompose.ResolveMode(v.OutboundDocBriefMode, s.hello(ctx).Assistant.OutboundDocBriefMode).String(),
@@ -1795,6 +1837,12 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	}
 	if d, ok := s.device(ctx, v.MachineID); ok {
 		out.Cwd = s.spaceCwd(ctx, d, sp)
+	}
+	// The inline chat preload only needs the main route and session list. A CLI status
+	// probe can outlast the entire first paint. Ordinary reads still carry the diagnostic.
+	if includeAuthStatus {
+		status := s.githubAuthStatus(ctx)
+		out.GitHubAuthStatus = &status
 	}
 	out.Conversations = s.viewConversations(ctx, v, withArchived, sp)
 	if sp == "" {
@@ -1882,10 +1930,10 @@ func (s *Service) preserveOfflineConversations(ctx context.Context, v Settings, 
 			return deleted, err
 		},
 		func(ctx context.Context) (map[string]bool, error) {
-			rows, err := s.archiveSnapshot(ctx)
-			archived := make(map[string]bool, len(rows))
-			for id, row := range rows {
-				archived[id] = row != nil
+			now, err := s.archive().Snapshot(ctx)
+			archived := map[string]bool{}
+			for id := range now.Machines() {
+				archived[id] = true
 			}
 			return archived, err
 		},
@@ -1936,28 +1984,26 @@ func (s *Service) preserveOfflineConversations(ctx context.Context, v Settings, 
 func (s *Service) profileRoutes() {
 	s.handle("GET /api/v1/assistant", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("view") == "main-runtime" {
-			apierr.WriteJSON(w, s.mainExecution(r.Context()))
+			apierr.WriteJSON(w, s.mainConversation().Execution(r.Context()))
 			return
 		}
-		archived := r.URL.Query().Get("archived")
-		space := r.URL.Query().Get("space")
+		archived, space := r.URL.Query().Get("archived"), r.URL.Query().Get("space")
 		if !s.trackKnown(r.Context(), space) {
 			apierr.Write(w, http.StatusBadRequest, fmt.Errorf("space %q: not a registered space", space))
 			return
 		}
 		isExt := r.Header.Get(RoleHeader) == roleExtension
 		topicsFilter := strings.TrimSpace(r.URL.Query().Get("topics"))
-		if topicsFilter != "" {
-			if isExt {
-				apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-model_pick.err_role"))
-				return
-			}
-			if topicsFilter != topics.FilterNeedsAction {
-				topics.WriteError(w, errors.New("invalid conversation topics filter"))
+		if !topics.ValidProfileFilter(w, topicsFilter, isExt) {
+			return
+		}
+		tag := strings.TrimSpace(r.URL.Query().Get("tag"))
+		if settings.WantsMainRoute(r, fullRole(r)) {
+			if v, ok := s.savedSettings(r.Context()); ok && v.Main != "" && v.MainMachineID != "" {
+				settings.WriteMainRoute(w, s.managerIdentity(), v.Main, s.confirmedMainMachine(r.Context(), v), s.resolvedMainBackgroundFolded(r.Context(), quietOn(v.MainBackgroundFolded)), v.mainBackgroundToNotifications())
 				return
 			}
 		}
-		tag := strings.TrimSpace(r.URL.Query().Get("tag"))
 		serve := func(w http.ResponseWriter, r *http.Request) {
 			cfg, membership, ok := s.settingsAndMembership(r.Context())
 			caps := convpins.Capabilities(r, space == "" && settings.Conditional(s.store()))
@@ -1975,6 +2021,7 @@ func (s *Service) profileRoutes() {
 				return
 			}
 			ctx := withCachedDevices(r.Context())
+			ctx = fleetinventory.ProfileSeedContext(ctx, fullRole(r), r.Header.Get(assistantwire.ExtensionHeader), space)
 			if !fullRole(r) || r.Header.Get(assistantwire.ExtensionHeader) != "" || space != "" {
 				cfg.PinnedConversations = nil
 			} else {
@@ -1985,7 +2032,8 @@ func (s *Service) profileRoutes() {
 				}
 				cfg.PinnedConversations = pins
 			}
-			out, topicsAvailable, topicsErr := s.viewWithSettingsAndTopics(ctx, s.effective(ctx, cfg), archived == "1" || archived == "true", !isExt, space)
+			startup := fullRole(r) && r.Header.Get(assistantwire.ExtensionHeader) == "" && settings.StartupProfile(r)
+			out, topicsAvailable, topicsErr := s.viewWithSettingsAndTopics(ctx, s.effective(ctx, cfg), archived == "1" || archived == "true", !isExt, !startup, space)
 			if fullRole(r) && !isExt && r.Header.Get(assistantwire.ExtensionHeader) == "" && space == "" && out.MainBackgroundToNotifications {
 				out.BackgroundSeen = s.notifyLog().BackgroundSeen(ctx)
 			}
@@ -2022,7 +2070,6 @@ func (s *Service) profileRoutes() {
 	s.handle(assistantwire.RoutePatchAssistantSettings, s.putSettings)
 	admissionapi.RegisterRoutes(s.handle, admissionAPIHost{s})
 	settings.CopyRoutes(s.handle, settingsHost{s, s})
-	settings.ModelLedBundleRoutes(s.handle)
 	settings.TemplateRoutes(s.handle, settingsHost{s, s})
 	s.autonomyRoutes()
 	s.approvalExplanationRoute()
@@ -2055,7 +2102,7 @@ func (s *Service) profileRoutes() {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(res)
 	})
-	provenance.Serve(provenance.NewHost(s, s, s.memory, func(ctx context.Context, machine, space string) (string, string, error) {
+	s.backgroundComponents.memoryProvenance = provenance.Serve(provenance.NewHost(s, s, s.memory, func(ctx context.Context, machine, space string) (string, string, error) {
 		return provenance.ResolveMemoryTarget(ctx, s, machine, s.settings(ctx).MachineID, space, s.trackKnown, s.spaceCwd, errNoAssistantMachine, errMemoryMachineOffline, badRequest)
 	}, s.skillImport().RestoreArchive, s.rulebooks().RestoreSnapshot, func(ctx context.Context) {
 		provenance.ResyncFleetSkills(ctx, s.ext, s.logicalHistory().PhysicalDevices(), s.DeviceList(ctx))
@@ -2079,9 +2126,7 @@ func (s *Service) warm(launcher string) {
 			machine = cfg.mainRouteMachine()
 		}
 	default: // after /clear: the next main conversation starts on the assistant's machine with the carried pick
-		if h := s.loadHandoff(ctx); h.Pick != nil {
-			pick, picked = *h.Pick, true
-		}
+		pick, picked = s.mainConversation().CarriedPick(ctx)
 	}
 	if proto.IsExternalLauncher(launcher) || picked && proto.IsExternalLauncher(pick.Launcher) {
 		return // no real session exists for a prewarm's external scope

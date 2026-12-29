@@ -2216,13 +2216,18 @@ export class DemoRepository extends HubRepository {
         }
         const rawText = Wire.text(body, 'text').replace(/\u0000/g, '');
         if (!rawText.trim()) throw new HttpFailure(400, 'demo_invalid_input');
-        const fp = Wire.text(body, 'source_fingerprint').toLowerCase();
+        const normalizeStarFp = (raw: string): string => {
+          const trimmed = raw.trim();
+          const match = /^(segment:[^:]+:)?([0-9a-fA-F]{32})$/.exec(trimmed);
+          return match ? (match[1] || '') + match[2].toLowerCase() : trimmed;
+        };
+        const fp = normalizeStarFp(Wire.text(body, 'source_fingerprint'));
         const existing = this.starredData.find((s: DemoRecord) =>
           Wire.text(s, 'machine_id') === machine &&
           Wire.text(s, 'session_id') === session &&
           Wire.text(s, 'item_id') === itemId &&
           Wire.text(s, 'conversation') === conversation &&
-          Wire.text(s, 'source_fingerprint').toLowerCase() === fp
+          normalizeStarFp(Wire.text(s, 'source_fingerprint')) === fp
         );
         if (existing) return demoRecord(['star'], [cloneRecord(existing)]);
         this.ensureRoom(this.starredData);
@@ -2476,7 +2481,6 @@ export class DemoRepository extends HubRepository {
           'delivery_gate',
           'github_auth_status',
           'timeline_highlights',
-          'tasks_kernel',
           'intelligent_ui_v1',
           'visual_answers_density',
           'todos_v2_auto_seen',
@@ -2512,7 +2516,6 @@ export class DemoRepository extends HubRepository {
           this.demoDeliveryGate,
           demoRecord(['state', 'reason'], ['missing', 'GitHub connector not signed in']),
           this.timelineHighlightsFlag,
-          true,
           this.intelligentUIV1Flag,
           this.visualAnswersDensityMode,
           this.todosV2AutoSeenMode,
@@ -2775,18 +2778,23 @@ export class DemoRepository extends HubRepository {
       const conv = this.conversationsData.find((item: DemoRecord) => (Wire.text(item, 'session_id') || Wire.text(item, 'id')) === id);
       if (!conv) throw new HttpFailure(404, 'demo_chat_not_found');
       if (method === 'DELETE') {
-        const before = this.pinnedConversationsData.length;
+        const beforePins = this.pinnedConversationsData.length;
+        const beforeLeaders = this.leaderIds.length;
         this.pinnedConversationsData = this.pinnedConversationsData.filter((entry: DemoRecord) => Wire.text(entry, 'conversation_id') !== id);
-        return demoRecord(['conversation_id', 'pinned', 'changed'], [id, false, this.pinnedConversationsData.length !== before]);
+        this.leaderIds = this.leaderIds.filter((entry: string) => entry !== id);
+        const changed = this.pinnedConversationsData.length !== beforePins || this.leaderIds.length !== beforeLeaders;
+        return demoRecord(['conversation_id', 'pinned', 'changed'], [id, false, changed]);
       }
-      if (Wire.bool(conv, 'main') || this.leaderIds.includes(id) || Wire.text(conv, 'origin').trim() === 'aside') {
+      if (Wire.bool(conv, 'main') || Wire.text(conv, 'origin').trim() === 'aside') {
         throw new HttpFailure(409, 'conversation_role_conflict');
       }
       if (Wire.bool(conv, 'archived')) throw new HttpFailure(409, 'conversation_archived');
       if (this.pinnedConversationsData.some((entry: DemoRecord) => Wire.text(entry, 'conversation_id') === id)) {
+        if (!this.leaderIds.includes(id)) this.leaderIds = this.leaderIds.concat([id]);
         return demoRecord(['conversation_id', 'pinned', 'changed'], [id, true, false]);
       }
       if (this.pinnedConversationsData.length >= 50) throw new HttpFailure(409, 'conversation_pin_limit');
+      if (!this.leaderIds.includes(id)) this.leaderIds = this.leaderIds.concat([id]);
       this.pinnedConversationsData = [
         demoRecord(['conversation_id', 'machine_id'], [id, Wire.text(conv, 'machine_id', DEMO_MACHINE)]),
         ...this.pinnedConversationsData
@@ -5073,7 +5081,7 @@ export class DemoRepository extends HubRepository {
   }
 
   private pushRoute(parts: string[], method: string, body: DemoRecord): DemoRecord {
-    if (parts.length === 2 && parts[1] === 'ln-mode') {
+    if (parts.length === 2 && (parts[1] === 'grading' || parts[1] === 'ln-mode')) {
       if (method === 'GET') return demoRecord(['enabled'], [this.lnModeEnabled]);
       if (method === 'PUT') {
         if (typeof body['enabled'] !== 'boolean') throw new HttpFailure(400, 'demo_invalid_input');

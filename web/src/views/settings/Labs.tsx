@@ -26,12 +26,12 @@ import { uiLabSource } from "../../lib/ui-lab-source";
 import { reviewReportLabsSource } from "../../lib/labs-review-report";
 import { sessionInsightsLabsSource } from "../../lib/labs-session-insights";
 import { graphNarrowLabsSource } from "../../lib/labs-graph-narrow";
+import { workflowPhaseBarsLabsSource } from "../../lib/labs-workflow-phase-bars";
 import { readableWorkRowsLabsSource } from "../../lib/labs-readable-work-rows";
 import { timelineHighlightsLabsSource } from "../../lib/labs-timeline-highlights";
 import { mainContextMenuLabsSource } from "../../lib/labs-main-context-menu";
 import { normalizeVisualAnswersDensity, visualAnswersLabsSource } from "../../lib/labs-visual-answers";
 import { healthMainChatLabsSource } from "../../lib/labs-health-main-chat";
-import { healthStrengthAtlasLabsSource } from "../../lib/labs-health-strength-atlas";
 import { useChosenManager, useKnownDefault, useShownManager, sameManager } from "../../lib/manager-choice";
 import { resolveFeaturePlacement, settledAdvancedFeatureIds } from "../../lib/settings/feature-targets";
 import { MODEL_ROLES_FEATURE } from "../../lib/model-profiles";
@@ -40,6 +40,8 @@ import { workspaceLabsSource } from "../../lib/labs-workspace";
 import { selectionAutofocusLabsSource } from "../../lib/labs-selection-autofocus";
 import { projectWorkspaceSource } from "../../lib/labs-project-workspace";
 import { directionOutlineLabsSource } from "../../lib/labs-direction-outline";
+import { compactionSingleEditorLabsSource } from "../../lib/labs-compaction-single-editor";
+import { clearCompactionDraft, useCompactionDraft } from "../../lib/settings/compaction-drafts";
 import { selectionMenuLabsSource } from "../../lib/labs-selection-menu";
 import { meetingAutoJoinLabsSource } from "./labs-meeting-auto-join";
 import { onlineMeetingsLabsSource } from "./labs-online-meetings";
@@ -51,6 +53,7 @@ import { FeatureChannelChoice, useFeatureMarks } from "./FeatureChannel";
 import { CollaborationWorkspacePreview, type CollaborationWorkspacePreviewField } from "./CollaborationWorkspacePreviews";
 import { VisualCardStylePreview, VisualDensityPreview } from "./VisualAnswerPreviews";
 import { GraphNarrowPreview } from "./GraphNarrowPreview";
+import { WorkflowBarsPreview } from "./WorkflowBarsPreview";
 import { categoryLabel, V2_CATEGORIES, type V2CategoryId } from "../settings-v2/registry";
 import { Group, Pill } from "./SettingsParts";
 import { useTocItem } from "./SettingsToc";
@@ -62,10 +65,45 @@ export interface LabsModule {
 
 const terminalLocalOutput = terminalLocalOutputLabsSource();
 const graphNarrow = graphNarrowLabsSource();
+const workflowBars = workflowPhaseBarsLabsSource();
 const selectionAutofocus = selectionAutofocusLabsSource();
 const directionOutline = directionOutlineLabsSource();
+const compactionSingleEditor = compactionSingleEditorLabsSource();
 const meetingAutoJoin = meetingAutoJoinLabsSource();
 const onlineMeetings = onlineMeetingsLabsSource();
+
+function withLifecycleDetails(source: ConfigurationSource, fieldId: string, activationKey: string, rollbackKey: string): ConfigurationSource {
+  const addDetails = (raw: unknown) => {
+    const doc = raw as ConfigurationDocument;
+    return {
+      ...doc,
+      groups: doc.groups.map((group) => ({
+        ...group,
+        fields: group.fields.map((field) => field.id === fieldId ? {
+          ...field,
+          details: [
+            ...(field.details ?? []),
+            { title: t("settings-labs.activation"), description: t(activationKey) },
+            { title: t("settings-labs.rollback"), description: t(rollbackKey) },
+          ],
+        } : field),
+      })),
+    };
+  };
+  return {
+    ...source,
+    read: async (signal) => addDetails(await source.read(signal)),
+    update: async (update, signal) => addDetails(await source.update(update, signal)),
+  };
+}
+
+const projectWorkspaceFormSource = withLifecycleDetails(
+  projectWorkspaceSource,
+  "project_workspace",
+  "settings-labs.project_workspace_activation",
+  "settings-labs.project_workspace_rollback",
+);
+
 function labTocTitle(doc: ConfigurationDocument, group: ConfigurationGroup): string | undefined {
   if (group.title && group.title !== t("settings-labs.trial")) return group.title;
   if (group.fields.length === 1 && group.fields[0].title) return group.fields[0].title;
@@ -119,6 +157,30 @@ function GraphNarrowLab({ labCard }: { labCard: boolean }) {
       fieldExtra={(field, _ctl, state) => {
         if (field.id !== "graph_narrow") return undefined;
         return <GraphNarrowPreview on={(state.fields[field.id]?.pending ?? state.doc?.values[field.id]) === true} />;
+      }}
+    />
+  );
+}
+
+/** The workflow-progress lab with its live Before / After miniature (docs/design/PRINCIPLES.md, "Visual and layout
+ *  switches"), following the pending choice before it is saved. */
+function WorkflowBarsLab({ labCard }: { labCard: boolean }) {
+  const [ctl, setCtl] = useState<ConfigurationController | null>(null);
+  useEffect(() => {
+    const controller = new ConfigurationController(workflowBars);
+    setCtl(controller);
+    controller.start();
+    return () => controller.dispose();
+  }, []);
+  if (!ctl) return <Group><div className="px-4 py-3"><Loading /></div></Group>;
+  return (
+    <ConfigurationFormView
+      ctl={ctl}
+      labCard={labCard}
+      tocTitle={labTocTitle}
+      fieldExtra={(field, _ctl, state) => {
+        if (field.id !== "workflow_phase_bars") return undefined;
+        return <WorkflowBarsPreview on={(state.fields[field.id]?.pending ?? state.doc?.values[field.id]) === true} />;
       }}
     />
   );
@@ -319,8 +381,19 @@ function LabCategory({ category, title, children }: { category: V2CategoryId; ti
   );
 }
 
-function LabCards({ manager, newIds = [], labCard }: { manager: string; newIds?: readonly LabId[]; labCard: boolean }) {
+function LabCards({
+  manager,
+  newIds = [],
+  labCard,
+  onNavigate,
+}: {
+  manager: string;
+  newIds?: readonly LabId[];
+  labCard: boolean;
+  onNavigate?: (cat: V2CategoryId, opts?: { anchor?: string }) => void;
+}) {
   const healthManager = useKnownDefault();
+  const compactionDraft = useCompactionDraft(manager);
   const decisions = useStore(({ assistant }) =>
     assistant && (!manager || sameManager(assistant.manager, manager)) ? assistant.features : undefined);
   const agentsHighlightsPlacement = resolveFeaturePlacement("agents_highlights", decisions);
@@ -364,14 +437,13 @@ function LabCards({ manager, newIds = [], labCard }: { manager: string; newIds?:
     meeting_auto_join: anchored("meeting-auto-join-lab", form(meetingAutoJoin)),
     online_meetings: anchored("online-meetings-lab", form(onlineMeetings)),
     readable_work_rows: manager && anchored("readable-work-rows-lab", form(readableWorkRowsLabsSource(manager))),
-    health_strength_atlas: healthManager && form(healthStrengthAtlasLabsSource(healthManager)),
     health_main_chat: healthManager && anchored("health-main-chat-lab",
       form(healthMainChatLabsSource(healthManager))),
     terminal_local_output: form(terminalLocalOutput, { fieldBadge: badge(TERMINAL_LOCAL_OUTPUT_LABS_ID, TERMINAL_LOCAL_OUTPUT_FIELD) }),
     sidebar_keep_place: sidebarKeepPlacePlacement.placement === "labs"
       ? targeted(sidebarKeepPlacePlacement.target?.target, form(sidebarKeepPlaceLabsSource(manager), { fieldBadge: badge("sidebar_keep_place", "keep_place") }))
       : null,
-    project_workspace: form(projectWorkspaceSource),
+    project_workspace: form(projectWorkspaceFormSource),
     kb_topic_tree: form(kbTopicTreeLabsSource(manager), { fieldBadge: badge("kb_topic_tree", "topic_tree") }),
     code_projects: form(codeProjectsLabsSource(manager), { fieldBadge: badge("code_projects", "enabled") }),
     verify_drawer: anchored("verify-drawer-lab", form(verifyDrawerLabsSource(manager), { fieldBadge: badge("verify_drawer", "enabled") })),
@@ -379,9 +451,48 @@ function LabCards({ manager, newIds = [], labCard }: { manager: string; newIds?:
     review_report: anchored("review-report-lab", form(reviewReportLabsSource(manager), { fieldBadge: badge("review_report") })),
     session_insights: anchored("session-insights-lab", form(sessionInsightsLabsSource(manager), { fieldBadge: badge("session_insights") })),
     graph_narrow: anchored("graph-narrow-lab", <GraphNarrowLab labCard={labCard} />),
+    workflow_phase_bars: anchored("workflow-phase-bars-lab", <WorkflowBarsLab labCard={labCard} />),
     selection_menu: anchored("selection-menu-lab", form(selectionMenuLabsSource(manager), { fieldBadge: badge("selection_menu", "enabled") })),
     selection_autofocus: anchored("selection-autofocus-lab", form(selectionAutofocus)),
     direction_outline: anchored("direction-outline-lab", form(directionOutline)),
+    compaction_single_editor: anchored("compaction-single-editor-lab", form(compactionSingleEditor, {
+      fieldExtra: (field, _ctl, state) => {
+        if (!compactionDraft) return undefined;
+        const on = (state.fields[field.id]?.pending ?? state.doc?.values[field.id]) === true;
+        const targetTab = on ? "automation" : compactionDraft.source;
+        return (
+          <div
+            data-compaction-draft-notice=""
+            className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-control border border-line bg-inset px-3 py-2 text-submeta text-ink-2"
+          >
+            <span>{t("settings-autocompact.draft_labs_notice")}</span>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <Button
+                size="sm"
+                tone="secondary"
+                className="pointer-coarse:min-h-11"
+                data-compaction-draft-continue=""
+                onClick={() => {
+                  if (onNavigate) onNavigate(targetTab, { anchor: "auto-compaction" });
+                  else navigate(`/settings?tab=${targetTab}#auto-compaction`);
+                }}
+              >
+                {t("settings-autocompact.draft_continue")}
+              </Button>
+              <Button
+                size="sm"
+                tone="quiet"
+                className="pointer-coarse:min-h-11"
+                data-compaction-draft-discard=""
+                onClick={() => clearCompactionDraft(manager)}
+              >
+                {t("settings-autocompact.draft_discard")}
+              </Button>
+            </div>
+          </div>
+        );
+      },
+    })),
   };
 
   if (!labCard) {
@@ -398,9 +509,9 @@ function LabCards({ manager, newIds = [], labCard }: { manager: string; newIds?:
     "interface-layout": ["focused_directions", "sidebar_keep_place", "code_projects", "side_workspace", "task_detail_tabs", "verify_drawer"],
     assistant: ["timeline_highlights", "switch_reference_handoff", "main_context_menu", "session_insights", "selection_menu", "selection_autofocus", "direction_outline"],
     knowledge: ["project_workspace", "kb_topic_tree"],
-    automation: ["collaboration_workspace", "covered_by_task", "review_report"],
-    agents: ["agents_highlights", "terminal_local_output"],
-    integrations: ["meeting_auto_join", "online_meetings", "health_main_chat", "health_strength_atlas"],
+    automation: ["collaboration_workspace", "covered_by_task", "review_report", "compaction_single_editor"],
+    agents: ["agents_highlights", "terminal_local_output", "workflow_phase_bars"],
+    integrations: ["meeting_auto_join", "online_meetings", "health_main_chat"],
   };
   return (
     <>
@@ -419,7 +530,7 @@ function LabCards({ manager, newIds = [], labCard }: { manager: string; newIds?:
 
 const NO_LABS: readonly LabId[] = [];
 
-function LabsVisit({ manager }: { manager: string }) {
+function LabsVisit({ manager, onNavigate }: { manager: string; onNavigate?: (cat: V2CategoryId, opts?: { anchor?: string }) => void }) {
   const shown = useShownManager();
   const confirmed = useStore(({ assistant, labsSeen }) => labsProfileMatches(assistant, shown) ? labsSeen : undefined);
   const { fallback, waiting, terminal } = useLabsInputs(shown, confirmed === null);
@@ -442,10 +553,20 @@ function LabsVisit({ manager }: { manager: string }) {
     if (entry) void markLabsSeen(manager, entry.remaining, entry.synced);
   }, [entry, manager]);
   // What was new when the visit began stays marked until the visit ends.
-  return <LabCards manager={manager} newIds={entry?.unseen} labCard />;
+  return <LabCards manager={manager} newIds={entry?.unseen} labCard onNavigate={onNavigate} />;
 }
 
-export function LabsSettings({ modules, trackVisit = true, inDialog = false }: { modules?: readonly LabsModule[]; trackVisit?: boolean; inDialog?: boolean } = {}) {
+export function LabsSettings({
+  modules,
+  trackVisit = true,
+  inDialog = false,
+  onNavigate,
+}: {
+  modules?: readonly LabsModule[];
+  trackVisit?: boolean;
+  inDialog?: boolean;
+  onNavigate?: (cat: V2CategoryId, opts?: { anchor?: string }) => void;
+}) {
   const chosen = useChosenManager();
   const knownDefault = useKnownDefault();
   const manager = chosen ?? knownDefault;
@@ -458,7 +579,7 @@ export function LabsSettings({ modules, trackVisit = true, inDialog = false }: {
         <div key={source.key} className="mb-6">
           <ConfigurationForm source={source} guidance={guidance} tocTitle={labTocTitle} />
         </div>
-      )) : trackVisit ? <LabsVisit key={manager} manager={manager} /> : <LabCards manager={manager} labCard={!inDialog} />}
+      )) : trackVisit ? <LabsVisit key={manager} manager={manager} onNavigate={onNavigate} /> : <LabCards manager={manager} labCard={!inDialog} onNavigate={onNavigate} />}
     </FieldMarksContext>
   );
 }

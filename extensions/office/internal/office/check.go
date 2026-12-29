@@ -2,6 +2,7 @@ package office
 
 import (
 	"archive/zip"
+	"bytes"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -26,6 +27,7 @@ const (
 	maxCheckSheets           = 256
 	maxCheckSlides           = 500
 	maxDocxParaDepth         = 64
+	maxCheckXMLDepth         = 256
 )
 
 // errCheckLimitExceeded marks an archive that crosses one of the check bounds.
@@ -43,6 +45,7 @@ type checkLimits struct {
 	sheets     int
 	slides     int
 	paraDepth  int
+	xmlDepth   int
 }
 
 func defaultCheckLimits() checkLimits {
@@ -54,6 +57,7 @@ func defaultCheckLimits() checkLimits {
 		sheets:     maxCheckSheets,
 		slides:     maxCheckSlides,
 		paraDepth:  maxDocxParaDepth,
+		xmlDepth:   maxCheckXMLDepth,
 	}
 }
 
@@ -116,29 +120,38 @@ func Check(file string) (map[string]any, error) {
 }
 
 func checkFile(file string, lim checkLimits) (map[string]any, error) {
+	base := filepath.Base(file)
+	// Stat before Open so a FIFO/named pipe is rejected without blocking.
 	info, err := os.Stat(file)
 	if err != nil {
-		return nil, fmt.Errorf("%s is not an Office file: %w", filepath.Base(file), err)
+		return nil, fmt.Errorf("%s is not an Office file: %w", base, err)
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", filepath.Base(file))
+		return nil, fmt.Errorf("%s is not a regular file", base)
 	}
 	if info.Size() > lim.zipBytes {
 		return nil, fmt.Errorf("%s is too large: %d bytes (limit %d): %w",
-			filepath.Base(file), info.Size(), lim.zipBytes, errCheckLimitExceeded)
+			base, info.Size(), lim.zipBytes, errCheckLimitExceeded)
 	}
-	z, err := zip.OpenReader(file)
+	f, err := os.Open(file)
 	if err != nil {
-		return nil, fmt.Errorf("%s is not an Office file: %w", filepath.Base(file), err)
+		return nil, fmt.Errorf("%s is not an Office file: %w", base, err)
 	}
-	defer z.Close()
-	if len(z.File) > lim.zipEntries {
-		return nil, fmt.Errorf("%s has too many entries: %d (limit %d): %w",
-			filepath.Base(file), len(z.File), lim.zipEntries, errCheckLimitExceeded)
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("%s is not an Office file: %w", base, err)
 	}
-	files := map[string]*zip.File{}
-	for _, f := range z.File {
-		files[f.Name] = f
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", base)
+	}
+	if fi.Size() > lim.zipBytes {
+		return nil, fmt.Errorf("%s is too large: %d bytes (limit %d): %w",
+			base, fi.Size(), lim.zipBytes, errCheckLimitExceeded)
+	}
+	files, err := openCheckZip(f, fi.Size(), base, lim)
+	if err != nil {
+		return nil, err
 	}
 	g := newCheckGuard(lim)
 	switch {
@@ -149,7 +162,71 @@ func checkFile(file string, lim checkLimits) (map[string]any, error) {
 	case files["ppt/presentation.xml"] != nil:
 		return checkPptx(files, g)
 	}
-	return nil, fmt.Errorf("%s is not a Word, Excel or PowerPoint file", filepath.Base(file))
+	return nil, fmt.Errorf("%s is not a Word, Excel or PowerPoint file", base)
+}
+
+func checkBytes(data []byte, name string, lim checkLimits) (any, error) {
+	if int64(len(data)) > lim.zipBytes {
+		return nil, fmt.Errorf("%s is too large: %d bytes (limit %d): %w",
+			name, len(data), lim.zipBytes, errCheckLimitExceeded)
+	}
+	files, err := openCheckZip(bytes.NewReader(data), int64(len(data)), name, lim)
+	if err != nil {
+		return nil, err
+	}
+	g := newCheckGuard(lim)
+	switch {
+	case files["word/document.xml"] != nil:
+		return checkDocx(files, g)
+	case files["xl/workbook.xml"] != nil:
+		return checkXlsx(files, g)
+	case files["ppt/presentation.xml"] != nil:
+		return checkPptx(files, g)
+	}
+	return nil, fmt.Errorf("%s is not a Word, Excel or PowerPoint file", name)
+}
+
+func openCheckZip(r io.ReaderAt, size int64, name string, lim checkLimits) (map[string]*zip.File, error) {
+	z, err := zip.NewReader(r, size)
+	if err != nil {
+		return nil, fmt.Errorf("%s is not an Office file: %w", name, err)
+	}
+	if len(z.File) > lim.zipEntries {
+		return nil, fmt.Errorf("%s has too many entries: %d (limit %d): %w",
+			name, len(z.File), lim.zipEntries, errCheckLimitExceeded)
+	}
+	files := make(map[string]*zip.File, len(z.File))
+	for _, f := range z.File {
+		if files[f.Name] != nil {
+			return nil, fmt.Errorf("%s: duplicate archive member", name)
+		}
+		files[f.Name] = f
+	}
+	return files, nil
+}
+
+// nextToken reads the next XML token while enforcing the archive's element nesting depth bound.
+func (g *checkGuard) nextToken(d *xml.Decoder, depth *int) (xml.Token, error) {
+	tok, err := d.Token()
+	if err != nil {
+		return nil, err
+	}
+	limit := g.lim.xmlDepth
+	if limit <= 0 {
+		limit = maxCheckXMLDepth
+	}
+	switch tok.(type) {
+	case xml.StartElement:
+		*depth++
+		if *depth > limit {
+			return nil, fmt.Errorf("%w: XML nesting deeper than %d", errCheckLimitExceeded, limit)
+		}
+	case xml.EndElement:
+		if *depth > 0 {
+			*depth--
+		}
+	}
+	return tok, nil
 }
 
 // open returns a bounded XML decoder for one archive member. A declared size
@@ -195,9 +272,9 @@ func checkDocx(files map[string]*zip.File, g *checkGuard) (map[string]any, error
 	var headings []string
 	var stack []*docxPara
 	paras, items, tables, pictures, chars := 0, 0, 0, 0, 0
-	inT, depth, boxDepth := false, 0, 0
+	inT, depth, boxDepth, xmlDepth := false, 0, 0, 0
 	for {
-		tok, err := d.Token()
+		tok, err := g.nextToken(d, &xmlDepth)
 		if errors.Is(err, io.EOF) {
 			break
 		}
@@ -286,19 +363,9 @@ var refRE = lazyre.New(`^\$?([A-Z]+)\$?(\d+)$`)
 const firstRowLimit = 30
 
 func checkXlsx(files map[string]*zip.File, g *checkGuard) (map[string]any, error) {
-	type sheet struct {
-		Name string `xml:"name,attr"`
-		ID   string `xml:"http://schemas.openxmlformats.org/officeDocument/2006/relationships id,attr"`
-	}
-	var wb struct {
-		Sheets []sheet `xml:"sheets>sheet"`
-	}
-	if err := decode(files, g, "xl/workbook.xml", &wb); err != nil {
+	sheets, err := readWorkbookSheets(files, g)
+	if err != nil {
 		return nil, err
-	}
-	if len(wb.Sheets) > g.lim.sheets {
-		return nil, fmt.Errorf("xl/workbook.xml: %w: %d sheets exceeds the %d limit",
-			errCheckLimitExceeded, len(wb.Sheets), g.lim.sheets)
 	}
 	targets, err := relTargets(files, g, "xl/_rels/workbook.xml.rels", "xl")
 	if err != nil {
@@ -309,127 +376,245 @@ func checkXlsx(files map[string]*zip.File, g *checkGuard) (map[string]any, error
 		return nil, err
 	}
 	var out []map[string]any
-	for _, s := range wb.Sheets {
-		info, err := checkSheetWith(files, g, targets[s.ID], shared)
-		if err != nil {
-			return nil, fmt.Errorf("sheet %q: %w", s.Name, err)
+	for _, s := range sheets {
+		rel := targets[s.id]
+		if rel.target == "" {
+			return nil, fmt.Errorf("sheet %q: missing relationship target %q", s.name, s.id)
 		}
-		info["name"] = s.Name
+		root, ok := sheetRelationshipRoot(rel.typ)
+		if !ok {
+			return nil, fmt.Errorf("sheet %q: unsupported relationship type", s.name)
+		}
+		info, err := checkSheetWith(files, g, rel.target, shared, root)
+		if err != nil {
+			return nil, fmt.Errorf("sheet %q: %w", s.name, err)
+		}
+		info["name"] = s.name
+		if s.state == "hidden" || s.state == "veryHidden" {
+			info["visibility"] = s.state
+		}
 		out = append(out, info)
 	}
 	return map[string]any{"type": "xlsx", "sheets": out}, nil
 }
 
-// checkSheet keeps the historical signature used by direct package tests; the
-// production path shares one guard across every sheet via checkSheetWith.
-func checkSheet(files map[string]*zip.File, name string, shared []string) (map[string]any, error) {
-	return checkSheetWith(files, newCheckGuard(defaultCheckLimits()), name, shared)
+type workbookSheetRef struct {
+	name  string
+	id    string
+	state string
 }
 
-func checkSheetWith(files map[string]*zip.File, g *checkGuard, name string, shared []string) (map[string]any, error) {
-	d, done, err := g.open(files, name)
+func readWorkbookSheets(files map[string]*zip.File, g *checkGuard) ([]workbookSheetRef, error) {
+	d, done, err := g.open(files, "xl/workbook.xml")
 	if err != nil {
 		return nil, err
 	}
 	defer done()
+	var sheets []workbookSheetRef
+	xmlDepth, inSheets := 0, false
+	for {
+		tok, err := g.nextToken(d, &xmlDepth)
+		if errors.Is(err, io.EOF) {
+			return sheets, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("xl/workbook.xml: %w", err)
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			switch {
+			case xmlDepth == 2 && t.Name.Local == "sheets":
+				inSheets = true
+			case inSheets && xmlDepth == 3 && t.Name.Local == "sheet":
+				sheets = append(sheets, workbookSheetRef{
+					name:  sheetAttr(t, "name"),
+					id:    relIDAttr(t),
+					state: sheetAttr(t, "state"),
+				})
+				if len(sheets) > g.lim.sheets {
+					return nil, fmt.Errorf("xl/workbook.xml: %w: %d sheets exceeds the %d limit",
+						errCheckLimitExceeded, len(sheets), g.lim.sheets)
+				}
+			}
+		case xml.EndElement:
+			if xmlDepth == 1 {
+				inSheets = false
+			}
+		}
+	}
+}
+
+func parseSheetRef(ref string) (col, row int) {
+	m := refRE.FindStringSubmatch(ref)
+	if m == nil {
+		return 0, 0
+	}
+	return colNumber(m[1]), atoi(m[2])
+}
+
+// checkSheet keeps the historical signature used by direct package tests; the
+// production path shares one guard across every sheet via checkSheetWith.
+func checkSheet(files map[string]*zip.File, name string, shared []string) (map[string]any, error) {
+	return checkSheetWith(files, newCheckGuard(defaultCheckLimits()), name, shared, "worksheet")
+}
+
+// sheetRelationshipRoot maps a workbook sheet relationship type to the root
+// element its target part must have. A missing type keeps the historical
+// worksheet behavior used by simplified producers and fixtures.
+func sheetRelationshipRoot(typ string) (string, bool) {
+	if typ == "" {
+		return "worksheet", true
+	}
+	for _, prefix := range []string{
+		"http://schemas.openxmlformats.org/officeDocument/2006/relationships/",
+		"http://purl.oclc.org/ooxml/officeDocument/relationships/",
+	} {
+		kind, ok := strings.CutPrefix(typ, prefix)
+		if !ok {
+			continue
+		}
+		switch kind {
+		case "worksheet", "chartsheet", "dialogsheet":
+			return kind, true
+		}
+		return "", false
+	}
+	const microsoftPrefix = "http://schemas.microsoft.com/office/2006/relationships/"
+	if kind, ok := strings.CutPrefix(typ, microsoftPrefix); ok {
+		switch kind {
+		case "xlMacrosheet", "xlIntlMacrosheet":
+			return "macrosheet", true
+		}
+		return "", false
+	}
+	return "", false
+}
+
+// sheetRootNamespace reports whether space is valid for the expected sheet
+// root. Excel 4.0 macro sheets use the Microsoft Excel 2006 namespace.
+func sheetRootNamespace(root, space string) bool {
+	if root == "macrosheet" && space == "http://schemas.microsoft.com/office/excel/2006/main" {
+		return true
+	}
+	return space == sheetNamespace || space == strictSheetNamespace
+}
+
+func checkSheetWith(files map[string]*zip.File, g *checkGuard, name string, shared []string, root string) (map[string]any, error) {
+	validRoot := func(n xml.Name) bool {
+		return n.Local == root && sheetRootNamespace(root, n.Space)
+	}
+	if root == "chartsheet" || root == "dialogsheet" || root == "macrosheet" {
+		err := g.walkPart(files, name, validRoot, fmt.Errorf("%s is not a %s", name, root), func(partPath, xml.Token) error {
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"cells": 0, "formulas": 0, "first_row": capped(nil, 30)}, nil
+	}
 	cells, formulas, maxCol, maxRow, curRow, curCol, firstCols := 0, 0, 0, 0, 0, 0, 0
 	var first []string
 	var ref, typ string
 	var val, inline strings.Builder
-	in, rPh := "", 0
-	for {
-		tok, err := d.Token()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-		switch t := tok.(type) {
+	var saved sheetErrors
+	rowInvalid := false
+	err := g.walkPart(files, name, validRoot, fmt.Errorf("%s is not a %s", name, root), func(p partPath, token xml.Token) error {
+		switch t := token.(type) {
 		case xml.StartElement:
-			switch t.Name.Local {
-			case "row":
-				if r := atoi(attr(t, "r")); r > 0 {
-					curRow = r
+			saved.start(t, val.Len())
+			switch {
+			case p.matches("sheetData", "row"):
+				if rawR := sheetAttr(t, "r"); rawR != "" {
+					r := parseRowNumber(rawR)
+					switch {
+					case r > 0 && r <= maxRows:
+						curRow = r
+						rowInvalid = false
+					case r > maxRows:
+						curRow = maxRows + 1
+						rowInvalid = true
+					default:
+						if curRow <= maxRows {
+							curRow++
+						}
+						rowInvalid = true
+					}
 				} else {
-					curRow++
+					if curRow <= maxRows {
+						curRow++
+					}
+					rowInvalid = curRow <= 0 || curRow > maxRows
 				}
 				curCol = 0
-			case "c":
-				ref, typ, rPh = attr(t, "r"), attr(t, "t"), 0
+			case p.matches("sheetData", "row", "c"):
+				ref, typ = sheetAttr(t, "r"), sheetAttr(t, "t")
 				curCol++
 				val.Reset()
 				inline.Reset()
-			case "f":
+			case p.matches("sheetData", "row", "c", "f"):
 				formulas++
-			case "rPh":
-				rPh++
-			case "v":
-				in = "v"
-			case "t":
-				if rPh == 0 {
-					in = "t"
-				}
 			}
 		case xml.CharData:
-			switch in {
-			case "v":
+			switch {
+			case p.matches("sheetData", "row", "c", "v"):
 				val.Write(t)
-			case "t":
+			case p.matches("sheetData", "row", "c", "is", "t"),
+				p.matches("sheetData", "row", "c", "is", "r", "t"):
 				inline.Write(t)
 			}
 		case xml.EndElement:
-			switch t.Name.Local {
-			case "rPh":
-				if rPh > 0 {
-					rPh--
+			saved.end(&val)
+			if !p.matches("sheetData", "row", "c") {
+				return nil
+			}
+			cells++
+			col, row := curCol, curRow
+			if ref != "" {
+				col, row = parseSheetRef(ref)
+				if col <= 0 || row <= 0 || row > maxRows {
+					return nil
 				}
-			case "v", "t":
-				in = ""
-			case "c":
-				cells++
-				col, row := curCol, curRow
-				if ref != "" {
-					m := refRE.FindStringSubmatch(ref)
-					if m == nil {
-						continue
-					}
-					col, row = colNumber(m[1]), atoi(m[2])
-					if col <= 0 || row <= 0 {
-						continue
-					}
-					curCol = col
-				} else if row <= 0 {
-					row = 1
-				}
-				if col <= 0 || col > maxCols || row <= 0 {
-					continue
-				}
-				maxCol, maxRow = max(maxCol, col), max(maxRow, row)
-				if row == 1 {
-					firstCols = max(firstCols, col)
-					if col <= firstRowLimit {
-						s := val.String()
-						switch typ {
-						case "s":
-							if i := atoi(s); i >= 0 && i < len(shared) {
-								s = shared[i]
-							} else {
-								s = ""
-							}
-						case "inlineStr":
-							s = inline.String()
+				curCol = col
+			} else if rowInvalid {
+				return nil
+			} else if row <= 0 {
+				row = 1
+			}
+			if col <= 0 || col > maxCols || row <= 0 || row > maxRows {
+				return nil
+			}
+			maxCol, maxRow = max(maxCol, col), max(maxRow, row)
+			if row == 1 {
+				firstCols = max(firstCols, col)
+				if col <= firstRowLimit {
+					s := val.String()
+					switch typ {
+					case "s":
+						if i := atoi(s); i >= 0 && i < len(shared) {
+							s = shared[i]
+						} else {
+							s = ""
 						}
-						for len(first) < col {
-							first = append(first, "")
-						}
-						first[col-1] = s
+					case "inlineStr":
+						s = inline.String()
 					}
+					for len(first) < col {
+						first = append(first, "")
+					}
+					first[col-1] = s
 				}
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	info := map[string]any{"cells": cells, "formulas": formulas, "first_row": capped(first, 30)}
+	if saved.count > 0 {
+		info["error_count"] = saved.count
+		info["error_samples"] = saved.samples
+	}
 	if firstCols > firstRowLimit {
 		// firstCols counts the columns' positions, so a sparse far-right cell reports the omitted span even though
 		// only the retained prefix was built.
@@ -470,81 +655,130 @@ func atoi(s string) int {
 	return n
 }
 
+// parseRowNumber parses a 1-based worksheet row number, saturating oversized positive integers
+// to maxRows+1 so huge coordinates never wrap around or look like invalid text.
+func parseRowNumber(s string) int {
+	if s == "" {
+		return -1
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return -1
+		}
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) {
+			return maxRows + 1
+		}
+		return -1
+	}
+	if n == 0 {
+		return -1
+	}
+	return n
+}
+
+func relIDAttr(t xml.StartElement) string {
+	for _, a := range t.Attr {
+		if a.Name.Local == "id" && (a.Name.Space == "http://schemas.openxmlformats.org/officeDocument/2006/relationships" ||
+			a.Name.Space == "http://purl.oclc.org/ooxml/officeDocument/relationships") {
+			return a.Value
+		}
+	}
+	return ""
+}
+
 func sharedStrings(files map[string]*zip.File, g *checkGuard) ([]string, error) {
 	if files["xl/sharedStrings.xml"] == nil {
 		return nil, nil
 	}
-	d, done, err := g.open(files, "xl/sharedStrings.xml")
-	if err != nil {
-		return nil, err
-	}
-	defer done()
 	var out []string
 	var cur strings.Builder
-	inT, rPh := false, 0
-	for {
-		tok, err := d.Token()
-		if errors.Is(err, io.EOF) {
-			return out, nil
-		}
-		if err != nil {
-			return nil, err
-		}
-		switch t := tok.(type) {
+	validRoot := func(n xml.Name) bool {
+		return n.Local == "sst" && (n.Space == sheetNamespace || n.Space == strictSheetNamespace)
+	}
+	err := g.walkPart(files, "xl/sharedStrings.xml", validRoot, fmt.Errorf("xl/sharedStrings.xml is not valid shared strings"), func(p partPath, token xml.Token) error {
+		switch t := token.(type) {
 		case xml.StartElement:
-			switch t.Name.Local {
-			case "si":
+			if p.matches("si") {
 				cur.Reset()
-				rPh = 0
-			case "rPh":
-				rPh++
 			}
-			inT = t.Name.Local == "t" && rPh == 0
 		case xml.CharData:
-			if inT {
+			if p.matches("si", "t") || p.matches("si", "r", "t") {
 				cur.Write(t)
 			}
 		case xml.EndElement:
-			inT = false
-			switch t.Name.Local {
-			case "rPh":
-				if rPh > 0 {
-					rPh--
-				}
-			case "si":
+			if p.matches("si") {
 				out = append(out, cur.String())
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
+	return out, nil
 }
 
 func checkPptx(files map[string]*zip.File, g *checkGuard) (map[string]any, error) {
-	type sldID struct {
-		ID string `xml:"http://schemas.openxmlformats.org/officeDocument/2006/relationships id,attr"`
-	}
-	var pres struct {
-		Slides []sldID `xml:"sldIdLst>sldId"`
-	}
-	if err := decode(files, g, "ppt/presentation.xml", &pres); err != nil {
+	slideIDs, err := readPresentationSlides(files, g)
+	if err != nil {
 		return nil, err
-	}
-	if len(pres.Slides) > g.lim.slides {
-		return nil, fmt.Errorf("ppt/presentation.xml: %w: %d slides exceeds the %d limit",
-			errCheckLimitExceeded, len(pres.Slides), g.lim.slides)
 	}
 	targets, err := relTargets(files, g, "ppt/_rels/presentation.xml.rels", "ppt")
 	if err != nil {
 		return nil, err
 	}
 	var slides []map[string]any
-	for i, s := range pres.Slides {
-		info, err := checkSlide(files, g, targets[s.ID])
+	for i, id := range slideIDs {
+		rel := targets[id]
+		if rel.target == "" {
+			return nil, fmt.Errorf("slide %d: missing relationship target %q", i+1, id)
+		}
+		info, err := checkSlide(files, g, rel.target)
 		if err != nil {
 			return nil, fmt.Errorf("slide %d: %w", i+1, err)
 		}
 		slides = append(slides, info)
 	}
 	return map[string]any{"type": "pptx", "slides": slides}, nil
+}
+
+func readPresentationSlides(files map[string]*zip.File, g *checkGuard) ([]string, error) {
+	d, done, err := g.open(files, "ppt/presentation.xml")
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	var slideIDs []string
+	xmlDepth, inSlideList := 0, false
+	for {
+		tok, err := g.nextToken(d, &xmlDepth)
+		if errors.Is(err, io.EOF) {
+			return slideIDs, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("ppt/presentation.xml: %w", err)
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			switch {
+			case xmlDepth == 2 && t.Name.Local == "sldIdLst":
+				inSlideList = true
+			case inSlideList && xmlDepth == 3 && t.Name.Local == "sldId":
+				slideIDs = append(slideIDs, relIDAttr(t))
+				if len(slideIDs) > g.lim.slides {
+					return nil, fmt.Errorf("ppt/presentation.xml: %w: %d slides exceeds the %d limit",
+						errCheckLimitExceeded, len(slideIDs), g.lim.slides)
+				}
+			}
+		case xml.EndElement:
+			if xmlDepth == 1 {
+				inSlideList = false
+			}
+		}
+	}
 }
 
 func checkSlide(files map[string]*zip.File, g *checkGuard, name string) (map[string]any, error) {
@@ -556,8 +790,10 @@ func checkSlide(files map[string]*zip.File, g *checkGuard, name string) (map[str
 	title, pictures, tables, paras := "", 0, 0, 0
 	var text strings.Builder
 	inShape, isTitle, inT := false, false, false
+	hidden := false
+	xmlDepth := 0
 	for {
-		tok, err := d.Token()
+		tok, err := g.nextToken(d, &xmlDepth)
 		if errors.Is(err, io.EOF) {
 			break
 		}
@@ -566,6 +802,9 @@ func checkSlide(files map[string]*zip.File, g *checkGuard, name string) (map[str
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
+			if xmlDepth == 1 {
+				hidden = slideHidden(t)
+			}
 			switch t.Name.Local {
 			case "sp":
 				inShape, isTitle = true, false
@@ -600,47 +839,82 @@ func checkSlide(files map[string]*zip.File, g *checkGuard, name string) (map[str
 			}
 		}
 	}
-	return map[string]any{"title": title, "paragraphs": paras, "pictures": pictures, "tables": tables}, nil
+	info := map[string]any{"title": title, "paragraphs": paras, "pictures": pictures, "tables": tables}
+	if hidden {
+		info["hidden"] = true
+	}
+	return info, nil
 }
 
-func decode(files map[string]*zip.File, g *checkGuard, name string, v any) error {
+// Only an explicit false value on the slide root hides it from the default show.
+func slideHidden(root xml.StartElement) bool {
+	if root.Name.Local != "sld" {
+		return false
+	}
+	switch root.Name.Space {
+	case "http://schemas.openxmlformats.org/presentationml/2006/main", "http://purl.oclc.org/ooxml/presentationml/main":
+		for _, a := range root.Attr {
+			if a.Name == (xml.Name{Local: "show"}) {
+				show := strings.TrimSpace(a.Value)
+				return show == "0" || show == "false"
+			}
+		}
+	}
+	return false
+}
+
+type relTarget struct {
+	target string
+	typ    string
+}
+
+// relTargets are a relationships file's targets and types by id, as part names (relative ones from dir).
+func relTargets(files map[string]*zip.File, g *checkGuard, name, dir string) (map[string]relTarget, error) {
 	d, done, err := g.open(files, name)
 	if err != nil {
-		return err
-	}
-	defer done()
-	if err := d.Decode(v); err != nil {
-		return fmt.Errorf("%s: %w", name, err)
-	}
-	return nil
-}
-
-// relTargets are a relationships file's targets by id, as part names (relative ones from dir).
-func relTargets(files map[string]*zip.File, g *checkGuard, name, dir string) (map[string]string, error) {
-	var rs struct {
-		Rels []struct {
-			ID         string `xml:"Id,attr"`
-			Target     string `xml:"Target,attr"`
-			TargetMode string `xml:"TargetMode,attr"`
-		} `xml:"Relationship"`
-	}
-	if err := decode(files, g, name, &rs); err != nil {
 		return nil, err
 	}
-	out := map[string]string{}
-	for _, r := range rs.Rels {
-		if strings.EqualFold(r.TargetMode, "External") {
+	defer done()
+	out := map[string]relTarget{}
+	seen := map[string]bool{}
+	xmlDepth := 0
+	for {
+		tok, err := g.nextToken(d, &xmlDepth)
+		if errors.Is(err, io.EOF) {
+			return out, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		t, ok := tok.(xml.StartElement)
+		if !ok || xmlDepth != 2 || t.Name.Local != "Relationship" {
 			continue
 		}
-		t := strings.ReplaceAll(r.Target, "\\", "/")
-		if strings.HasPrefix(t, "/") {
-			t = strings.TrimPrefix(path.Clean(t), "/")
-		} else {
-			t = path.Clean(path.Join(dir, t))
+		id := sheetAttr(t, "Id")
+		if id == "" {
+			continue
 		}
-		out[r.ID] = t
+		if seen[id] {
+			return nil, fmt.Errorf("%s: duplicate relationship id", name)
+		}
+		seen[id] = true
+		if strings.EqualFold(sheetAttr(t, "TargetMode"), "External") {
+			continue
+		}
+		target := strings.ReplaceAll(sheetAttr(t, "Target"), "\\", "/")
+		if target == "" {
+			continue
+		}
+		if strings.HasPrefix(target, "/") {
+			target = strings.TrimPrefix(path.Clean(target), "/")
+		} else {
+			target = path.Clean(path.Join(dir, target))
+		}
+		if target == "" || target == "." || target == ".." || strings.HasPrefix(target, "../") {
+			continue
+		}
+		out[id] = relTarget{target: target, typ: sheetAttr(t, "Type")}
 	}
-	return out, nil
 }
 
 func attr(t xml.StartElement, local string) string {

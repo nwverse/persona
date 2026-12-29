@@ -124,41 +124,46 @@ final class MessagingMultiSourceModel {
                             return copy
                         }
                     }
-                    do {
-                        var rows: [LarkConversation] = []
-                        var seenKeys = Set<String>()
-                        var seenCursors = Set<String>()
-                        var cursor: String?
-                        var fetchedPages = 0
-                        repeat {
-                            let page = try await api.messagingConversations(source.id, cursor: cursor, pinned: false)
-                            for item in stamp(page.conversations) where seenKeys.insert(item.key).inserted {
-                                rows.append(item)
-                            }
-                            fetchedPages += 1
-                            cursor = page.nextCursor.flatMap { $0.isEmpty || !seenCursors.insert($0).inserted ? nil : $0 }
-                        } while cursor != nil && fetchedPages < targetPages
+                    // The do/catch stays in a helper that returns the Result: a task-group child that returns a tuple from both
+                    // arms of a do/catch is miscompiled at -O by Swift 6.4 (#44905).
+                    func load() async -> Result<RefreshPayload, Error> {
+                        do {
+                            var rows: [LarkConversation] = []
+                            var seenKeys = Set<String>()
+                            var seenCursors = Set<String>()
+                            var cursor: String?
+                            var fetchedPages = 0
+                            repeat {
+                                let page = try await api.messagingConversations(source.id, cursor: cursor, pinned: false)
+                                for item in stamp(page.conversations) where seenKeys.insert(item.key).inserted {
+                                    rows.append(item)
+                                }
+                                fetchedPages += 1
+                                cursor = page.nextCursor.flatMap { $0.isEmpty || !seenCursors.insert($0).inserted ? nil : $0 }
+                            } while cursor != nil && fetchedPages < targetPages
 
-                        let pinnedList: [LarkConversation]?
-                        if caps.hasPinned {
-                            do {
-                                pinnedList = stamp(try await api.messagingConversations(source.id, cursor: nil, pinned: true).conversations)
-                            } catch {
-                                // Failed reads are unknown: preserve the last known pinned snapshot on transient errors.
-                                pinnedList = nil
+                            let pinnedList: [LarkConversation]?
+                            if caps.hasPinned {
+                                do {
+                                    pinnedList = stamp(try await api.messagingConversations(source.id, cursor: nil, pinned: true).conversations)
+                                } catch {
+                                    // Failed reads are unknown: preserve the last known pinned snapshot on transient errors.
+                                    pinnedList = nil
+                                }
+                            } else {
+                                pinnedList = []
                             }
-                        } else {
-                            pinnedList = []
+                            return .success(RefreshPayload(
+                                conversations: rows,
+                                nextCursor: cursor,
+                                loadedPages: fetchedPages,
+                                pinned: pinnedList
+                            ))
+                        } catch {
+                            return .failure(error)
                         }
-                        return (source.id, .success(RefreshPayload(
-                            conversations: rows,
-                            nextCursor: cursor,
-                            loadedPages: fetchedPages,
-                            pinned: pinnedList
-                        )))
-                    } catch {
-                        return (source.id, .failure(error))
                     }
+                    return (source.id, await load())
                 }
             }
             var collected: [(String, Result<RefreshPayload, Error>)] = []
@@ -215,21 +220,26 @@ final class MessagingMultiSourceModel {
                 let stampAccount = useLarkAccount ? reqAccount : nil
                 let stampAccountName = useLarkAccount ? reqAccountName : nil
                 group.addTask {
-                    do {
-                        let page = try await api.messagingConversations(source.id, cursor: cursor, pinned: false)
-                        let stamped = page.conversations.map { item -> LarkConversation in
-                            var copy = item
-                            copy.sourceID = source.id
-                            copy.sourceName = source.name
-                            if let stampAccount { copy.account = stampAccount }
-                            if let stampAccountName { copy.accountName = stampAccountName }
-                            return copy
+                    // The do/catch stays in a helper that returns the Result: a task-group child that returns a tuple from both
+                    // arms of a do/catch is miscompiled at -O by Swift 6.4 (#44905).
+                    func load() async -> Result<([LarkConversation], String?), Error> {
+                        do {
+                            let page = try await api.messagingConversations(source.id, cursor: cursor, pinned: false)
+                            let stamped = page.conversations.map { item -> LarkConversation in
+                                var copy = item
+                                copy.sourceID = source.id
+                                copy.sourceName = source.name
+                                if let stampAccount { copy.account = stampAccount }
+                                if let stampAccountName { copy.accountName = stampAccountName }
+                                return copy
+                            }
+                            let cleanNext = page.nextCursor.flatMap { $0.isEmpty || $0 == cursor ? nil : $0 }
+                            return .success((stamped, cleanNext))
+                        } catch {
+                            return .failure(error)
                         }
-                        let cleanNext = page.nextCursor.flatMap { $0.isEmpty || $0 == cursor ? nil : $0 }
-                        return (source.id, .success((stamped, cleanNext)))
-                    } catch {
-                        return (source.id, .failure(error))
                     }
+                    return (source.id, await load())
                 }
             }
             var collected: [(String, Result<([LarkConversation], String?), Error>)] = []
@@ -679,12 +689,10 @@ private struct LarkConversationsPage: View {
         .onChange(of: shelf.isEmpty) { _, empty in
             if empty { pins = LarkPinnedInteraction(); scroll.resetShelf() }
         }
-        // The Agents and their pins, read again on the hub's `agents` events (PersonalAgentSync).
+        // The Agents and their pins, read again on the hub's `agents` and `agents.prefs` events (PersonalAgentSync).
         .tabActiveTask(id: (model.connection.shown == .online) && mixesAgents) {
             guard mixesAgents, let api = model.hub?.api else { return }
-            async let pinsRead: Void = PersonalAgentPrefsStore.shared.load(api)
-            await agentFeed.watch(api)
-            await pinsRead
+            await agentFeed.watch(api, prefs: .shared)
         }
         .onDisappear { pins.cancelDrag(); store.holdScrolling(false); store.willChange = {} }
         .onChange(of: path.isEmpty, initial: true) { _, root in
@@ -893,7 +901,9 @@ private struct LarkConversationsPage: View {
                     Button(pinned ? String(localized: "lark.agent.unpin", defaultValue: "Unpin", comment: "Messages: unpin a personal AI assistant")
                                   : String(localized: "lark.agent.pin", defaultValue: "Pin", comment: "Messages: pin a personal AI assistant to the shelf"),
                            systemImage: pinned ? Theme.Icon.unpin : Theme.Icon.pin) {
-                        PersonalAgentPrefsStore.shared.update(model.hub?.api) { $0.togglePin(s.id) }
+                        PersonalAgentPrefsStore.shared.update(model.hub?.api, { $0.togglePin(s.id) }) { message in
+                            model.toast = Toast(String(localized: "Couldn't save: \(message)"), style: .error)
+                        }
                     }
                 }
         case .coding(let s):

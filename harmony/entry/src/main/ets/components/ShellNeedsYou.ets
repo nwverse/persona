@@ -7,7 +7,7 @@ import { selectShellNeedsYouItems } from '../core/OnboardingReadiness';
 import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
 import { Motion } from '../design/Motion';
-import { CraftDualShadowUnderlay, CraftSpecularTopRim, PhoneStyle } from '../design/PhoneStyle';
+import { CraftDualShadowUnderlay, CraftSpecularTopRim, PhoneStyle, TabBarCount } from '../design/PhoneStyle';
 import { Symbols } from '../design/Symbols';
 import { formatCount } from '../core/LocalePluralize';
 import { tr } from '../design/Strings';
@@ -298,23 +298,19 @@ export struct ShellNeedsYou {
             .maxFontScale(Tokens.typeMaxScale('sectionHeader'))
             .fontWeight(600)
             .fontColor(Colors.ink)
-          Text(String(this.bundle.summary.totalCount))
-            .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('label'))
-            .maxFontScale(Tokens.typeMaxScale('label'))
-            .fontFeature(Tokens.tabularNumerals)
-            .fontWeight(600)
-            .fontColor(Colors.needsMark)
-            .padding({ left: 7, right: 7, top: 2, bottom: 2 })
-            .backgroundColor(Colors.needsWash)
-            .borderRadius(Tokens.radiusCapsule)
+          TabBarCount({
+            count: this.bundle.summary.totalCount,
+            ring: Colors.canvas,
+            identity: 'shell.needs_you.count'
+          })
           Blank().layoutWeight(1)
         }
         .width('100%')
         .padding({ left: 2, right: 2 })
 
-        Column({ space: 0 }) {
-          ForEach(
+        Stack({ alignContent: Alignment.Top }) {
+          Column({ space: 0 }) {
+            ForEach(
             this.bundle.summary.visible.slice(),
             (item: ShellNeedsYouInputItem, index: number) => {
               this.needsRow(
@@ -378,11 +374,13 @@ export struct ShellNeedsYou {
             })
             .id('welcome.needs_you.more')
           }
+          }
+          .width('100%')
+          this.dockSpecularTopRim()
         }
         .width('100%')
         .backgroundColor(Colors.surface)
         .background(this.dockDualShadowUnderlay)
-        .overlay(this.dockSpecularTopRim(), { align: Alignment.Top })
         .borderRadius(Tokens.radiusCard)
         .clip(true)
         .border({

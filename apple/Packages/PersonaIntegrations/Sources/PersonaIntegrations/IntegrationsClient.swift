@@ -11,19 +11,15 @@ public actor IntegrationsClient {
     private static let managerHeader = "X-Persona-Manager"
     private static let builtInManager = IntegrationManagerID("assistant")
     private let baseURL: URL
-    private let extensionRoot: String
     private let language: @Sendable () -> String?
     private let transport: Transport
 
-    /// Pass false when the hub hello does not advertise the renamed extension routes.
     public init(
         baseURL: URL,
-        usesExtensionRoutes: Bool,
         language: @escaping @Sendable () -> String? = { nil },
         transport: @escaping Transport
     ) {
         self.baseURL = baseURL
-        self.extensionRoot = usesExtensionRoutes ? "extensions" : "plugins"
         self.language = language
         self.transport = transport
     }
@@ -145,13 +141,7 @@ public actor IntegrationsClient {
     private func legacyCatalog(for manager: IntegrationManagerID) async -> LegacyIntegrationsCatalog {
         await withTaskGroup(of: (LegacyIntegrationDomain, IntegrationLoad<[LegacyIntegrationRow]>).self) { group in
             for domain in LegacyIntegrationDomain.allCases {
-                group.addTask {
-                    do throws(IntegrationFailure) {
-                        return (domain, .loaded(try await self.legacyRows(domain, manager: manager)))
-                    } catch {
-                        return (domain, .failed(error))
-                    }
-                }
+                group.addTask { (domain, await self.legacyLoad(domain, manager: manager)) }
             }
             var collections: [LegacyIntegrationDomain: IntegrationLoad<[LegacyIntegrationRow]>] = [:]
             for await (domain, value) in group { collections[domain] = value }
@@ -166,16 +156,26 @@ public actor IntegrationsClient {
         }
     }
 
+    /// One domain's rows, its failure as a failed load. The do/catch stays out of the task group's child: a child that
+    /// returns a tuple from both arms of a do/catch is miscompiled at -O by Swift 6.4 (#44905).
+    private func legacyLoad(_ domain: LegacyIntegrationDomain, manager: IntegrationManagerID) async -> IntegrationLoad<[LegacyIntegrationRow]> {
+        do throws(IntegrationFailure) {
+            return .loaded(try await legacyRows(domain, manager: manager))
+        } catch {
+            return .failed(error)
+        }
+    }
+
     private func legacyRows(_ domain: LegacyIntegrationDomain, manager: IntegrationManagerID) async throws(IntegrationFailure) -> [LegacyIntegrationRow] {
         let key: String
         switch domain {
-        case .extensions: key = extensionRoot
+        case .extensions: key = "extensions"
         case .channels: key = "channels"
         case .connectors: key = "connectors"
         case .subscriptions: key = "subscriptions"
         }
         let body: [String: JSONValue] = try await get([key], manager: manager)
-        let collection = domain == .extensions ? body["extensions"] ?? body["plugins"] : body[key]
+        let collection = domain == .extensions ? body["extensions"] : body[key]
         if collection == .null { return [] } // Older Go lists can marshal a nil slice.
         guard let rows = collection?.array else { throw .invalidResponse }
         var result: [LegacyIntegrationRow] = []
@@ -193,7 +193,7 @@ public actor IntegrationsClient {
         case .channel:
             return (["channels", ref.id.rawValue], [])
         case .extension:
-            return ([extensionRoot, ref.id.rawValue, "-", writing ? "config" : ""], [URLQueryItem(name: "entry_lists", value: "1")])
+            return (["extensions", ref.id.rawValue, "-", writing ? "config" : ""], [URLQueryItem(name: "entry_lists", value: "1")])
         default:
             throw .unsupportedResource
         }

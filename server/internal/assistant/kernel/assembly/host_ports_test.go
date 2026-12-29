@@ -70,11 +70,13 @@ func TestModelsHostExplicitPorts(t *testing.T) {
 	ctx := t.Context()
 	controller := &workflowbudget.Controller{}
 	var changed string
+	var reportedChanged string
 	var visitorMachine, visitorSession string
 	var allowedPurpose string
 	var resumed assistantwire.WorkflowID
 	h := modelsHost{modelsPorts: modelsPorts{
-		ModelPickChanged: func(_ context.Context, sid string) { changed = sid },
+		ModelPickChanged:      func(_ context.Context, sid string) { changed = sid },
+		ReportedModelsChanged: func(_ context.Context, launcher string) { reportedChanged = launcher },
 		IsVisitorConversation: func(_ context.Context, machine, sid string) bool {
 			visitorMachine, visitorSession = machine, sid
 			return true
@@ -115,6 +117,10 @@ func TestModelsHostExplicitPorts(t *testing.T) {
 	}
 	if !policy.FollowAcrossAgents(ctx) {
 		t.Fatal("FollowAcrossAgents did not delegate")
+	}
+	policy.ReportedModelsChanged(ctx, "team-gw")
+	if reportedChanged != "team-gw" {
+		t.Fatalf("ReportedModelsChanged saw %q, want team-gw", reportedChanged)
 	}
 
 	var budget models.WorkflowBudgetPort = h
@@ -166,6 +172,7 @@ func TestModelsHostExplicitPorts(t *testing.T) {
 			ModelPurposeAllowed:     func(context.Context, string) bool { return true },
 			IsVisitorConversation:   func(context.Context, string, string) bool { return false },
 			ModelPickChanged:        func(context.Context, string) {},
+			ReportedModelsChanged:   func(context.Context, string) {},
 			SwitchAllConversation: func(_ context.Context, _, sid string) (string, assistantwire.ModelConversationRole, string) {
 				return sid, assistantwire.ModelConversationRoleOther, "assistant"
 			},
@@ -188,6 +195,7 @@ func TestModelsHostExplicitPorts(t *testing.T) {
 		{"ModelPurposeAllowed", func(p *ModelsPorts) { p.ModelPurposeAllowed = nil }},
 		{"IsVisitorConversation", func(p *ModelsPorts) { p.IsVisitorConversation = nil }},
 		{"ModelPickChanged", func(p *ModelsPorts) { p.ModelPickChanged = nil }},
+		{"ReportedModelsChanged", func(p *ModelsPorts) { p.ReportedModelsChanged = nil }},
 		{"SwitchAllConversation", func(p *ModelsPorts) { p.SwitchAllConversation = nil }},
 		{"FollowAcrossAgents", func(p *ModelsPorts) { p.FollowAcrossAgents = nil }},
 		{"IsDirectionLead", func(p *ModelsPorts) { p.IsDirectionLead = nil }},
@@ -1255,7 +1263,7 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			Tool:             func(context.Context, assistantwire.ToolCall) proto.ToolResult { return proto.ToolResult{} },
 			ModuleRuntime:    func() *modruntime.Runtime { return nil },
 			Models:           func() *models.Component { return nil },
-			Schedule:         func() *schedule.Component { return nil },
+			WakeSchedule:     func() {},
 			ActiveSupervisor: func(context.Context, string) (supervisionstore.Record, bool) { return supervisionstore.Record{}, false },
 			SupervisionRoleOf: func(context.Context, string) supervisionrole.Role {
 				var zero supervisionrole.Role
@@ -1304,7 +1312,7 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 				return assistantwire.FeedItem{}, false, nil
 			},
 			SetSessions:          func(m string, _ []proto.Session) { setMachine = m },
-			SetSessionsFromNode:  func(string, []proto.Session) {},
+			SetSessionsFromNode:  func(string, []proto.Session, logicalhistory.Projection) {},
 			InOrder:              func(func()) {},
 			ForgetSearchRefusals: func() {},
 			PhysicalCall: func(context.Context, logicalhistory.PhysicalBasis, int64, *logicalhistory.HeldLease, string, string, any) (json.RawMessage, error) {
@@ -1350,7 +1358,7 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			{"Tool", func(p *LogicalHistoryPorts) { p.Tool = nil }},
 			{"ModuleRuntime", func(p *LogicalHistoryPorts) { p.ModuleRuntime = nil }},
 			{"Models", func(p *LogicalHistoryPorts) { p.Models = nil }},
-			{"Schedule", func(p *LogicalHistoryPorts) { p.Schedule = nil }},
+			{"WakeSchedule", func(p *LogicalHistoryPorts) { p.WakeSchedule = nil }},
 			{"ActiveSupervisor", func(p *LogicalHistoryPorts) { p.ActiveSupervisor = nil }},
 			{"SupervisionRoleOf", func(p *LogicalHistoryPorts) { p.SupervisionRoleOf = nil }},
 			{"SupervisionRuntimeRefusal", func(p *LogicalHistoryPorts) { p.SupervisionRuntimeRefusal = nil }},
@@ -1400,7 +1408,7 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			t.Fatal("NewLogicalHistory returned nil without optional SetSessionsFromNode")
 		}
 		h := logicalHistoryHost{Base: nonNilBase, Routes: nonNilRoutes, logicalHistoryPorts: noNodeSetter}
-		h.SetSessionsFromNode("m-fallback", nil)
+		h.SetSessionsFromNode("m-fallback", nil, logicalhistory.Projection{})
 		if setMachine != "m-fallback" {
 			t.Fatalf("SetSessionsFromNode fallback saw %q, want m-fallback", setMachine)
 		}

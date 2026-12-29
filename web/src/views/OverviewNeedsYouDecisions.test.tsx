@@ -341,6 +341,32 @@ describe("OverviewNeedsYouDecisions", () => {
     toastSpy.mockRestore();
   });
 
+  it("distinguishes newer outcomes from uncertain checks without offering a quick answer to either", () => {
+    const checkedAt = "2026-12-04T11:00:00Z";
+    const todo: Todo = {
+      id: "todo_ask_checked", title: "Send the draft?", created_at: at, updated_at: at,
+      ask: { outcome: "decide", asked_at: at, verdict: "Send the draft?", options: [{ label: "Send now", leads_to: "" }, { label: "Hold", leads_to: "" }] },
+      view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+      freshness: "current", freshness_reason: "source_valid", freshness_checked_at: checkedAt,
+    };
+    act(() => root.render(<OverviewNeedsYouDecisions todos={[todo]} />));
+    expect(host.querySelector("[data-overview-decision-age]")?.getAttribute("title")).toBe(at);
+    expect(host.querySelector("[data-overview-decision-check]")?.textContent).toContain(t("assistant-decisionrow.still_needed"));
+    expect(host.querySelector("[data-overview-decision-check] time")?.getAttribute("datetime")).toBe(checkedAt);
+    expect([...host.querySelectorAll("button")].some((button) => button.textContent?.includes("Send now"))).toBe(true);
+    for (const [reason, label] of [
+      ["source_unknown", "assistant-decisionrow.could_not_verify"],
+      ["source_superseded", "assistant-decisionrow.newer_outcome"],
+    ] as const) {
+      act(() => root.render(<DecisionRevalidationGroup todos={[{ ...todo, freshness: "recheck", freshness_reason: reason }]} />));
+      const check = host.querySelector("[data-overview-decision-check]");
+      expect(check?.textContent).toContain(t(label));
+      expect(check?.querySelector("time")?.getAttribute("datetime")).toBe(checkedAt);
+      expect(host.querySelector("[data-overview-decision] a")?.getAttribute("href")).toBe("/todos?id=todo_ask_checked");
+      expect(host.textContent).not.toContain("Send now");
+    }
+  });
+
   it("renders the revalidation group collapsed with a separate count and keeps each row link reachable", async () => {
     const stale: Todo = {
       id: "todo_recheck_one",

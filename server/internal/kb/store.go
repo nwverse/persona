@@ -55,10 +55,12 @@ type Chat struct {
 	Projects  []string `json:"projects,omitempty"`
 	Tagging
 	// Archive state: the newest position read, when the newest archived message was written, how many lines so far.
-	Cursor   string    `json:"cursor,omitempty"`
-	LastAt   time.Time `json:"last_at,omitempty"`
-	Messages int       `json:"messages"`
-	Mine     bool      `json:"mine,omitempty"` // the owner wrote in it (a mail exchange, not just mail received)
+	Cursor         string                `json:"cursor,omitempty"`
+	SourceRevision kbwire.SourceRevision `json:"source_revision,omitempty"`
+	SourceEpoch    kbwire.SourceEpoch    `json:"source_epoch,omitempty"`
+	LastAt         time.Time             `json:"last_at,omitempty"`
+	Messages       int                   `json:"messages"`
+	Mine           bool                  `json:"mine,omitempty"` // the owner wrote in it (a mail exchange, not just mail received)
 	// HistoryMode: how its older history was imported (WriteHistory): HistoryFull, every message; HistoryAnchor, only
 	// windows around the owner's messages, the gaps marked by an omission line. "": none imported.
 	HistoryMode string `json:"history_mode,omitempty"`
@@ -162,6 +164,7 @@ type Project struct {
 	Dirty              bool                          `json:"dirty,omitempty"` // has news its summary does not reflect yet
 	OneLine            string                        `json:"one_line,omitempty"`
 	Mode               string                        `json:"project_mode,omitempty"`
+	SummaryPolicy      string                        `json:"summary_policy,omitempty"`
 	SourceURLs         []string                      `json:"source_urls,omitempty"`
 	FieldCoverage      map[string]projectFieldRecord `json:"field_coverage,omitempty"`
 	OneLineNeedsReview bool                          `json:"one_line_needs_summary_review,omitempty"`
@@ -169,6 +172,8 @@ type Project struct {
 	Parent string `json:"parent,omitempty"`
 	// Milestones: the user's milestone flags on it (project_tree.go).
 	Milestones []Milestone `json:"milestones,omitempty"`
+	// LocalOnly prevents a later refresh from sharing partitioned edits.
+	LocalOnly bool `json:"local_only,omitempty"`
 	// SummaryOrigin records whether summary.md was last written by an automated agent ("agent") or manually by a human ("human").
 	SummaryOrigin string    `json:"summary_origin,omitempty"`
 	Created       time.Time `json:"created"`
@@ -286,6 +291,8 @@ type Item struct {
 
 // Store reads and writes the data dir. Writes of one entity are serialized; files are replaced atomically.
 type Store struct {
+	historyMu               sync.Mutex
+	historyRevision         uint64
 	prompt                  atomic.Pointer[promptSnapshot]
 	readOnly                bool
 	Dir                     string
@@ -300,10 +307,12 @@ type Store struct {
 	mu          sync.Mutex
 	metaMu      sync.Mutex // acquire before mu when both are needed (projectInput reads Log under metaMu)
 	applyMu     sync.Mutex
+	purgeEpoch  atomic.Uint64 // invalidates derived jobs that read before Forget
 
-	recMu      sync.Mutex   // a recording's read-compare-write (the upload, a hand edit, delete, retention)
-	recFilesMu sync.RWMutex // acquire before metaMu for recording snapshots and recovery
-	meetMu     sync.Mutex   // meeting.json's read-modify-write (meeting_keep.go); after recMu, before recFilesMu
+	recMu          sync.Mutex   // a recording's read-compare-write (the upload, a hand edit, delete, retention)
+	journalVersion uint64       // guarded by recFilesMu
+	recFilesMu     sync.RWMutex // acquire before metaMu for recording snapshots and recovery
+	meetMu         sync.Mutex   // meeting.json's read-modify-write (meeting_keep.go); after recMu, before recFilesMu
 	// Two more locks sit between meetMu and recFilesMu and are the recording module's own
 	// (internal/modules/recording/writers, storeState): the live log's (liveMu, a live log's read-modify-write) and,
 	// after it, each hub-mode recording's audio mutex (audioRec.mu); an audio append holds recFilesMu for reading.
@@ -370,7 +379,10 @@ type Store struct {
 	personMu  sync.Mutex
 	observeMu sync.RWMutex
 	changed   func(Change)
-	zone      *time.Location // the user's zone, the archive's days and times are written in (zone.go); nil: time.Local
+	// sourceEvents protects the archive's committed event receipts.
+	sourceEvents       sourceEventJournal
+	RecordSourceEvents func() bool
+	zone               *time.Location // the user's zone, the archive's days and times are written in (zone.go); nil: time.Local
 	// settled: the zone every file was last moved into without an error (Rezone skips the walk while it holds).
 	settled string
 	// ingestWrite is a per-store failure-injection seam; nil uses fsync and atomic replacement.
@@ -390,6 +402,9 @@ type Store struct {
 	indexWritten   uint64 // requests covered by the last successful render, under indexMu
 	// mutationVersion advances on every store mutation so short-TTL read caches invalidate immediately.
 	mutationVersion atomic.Uint64
+	// countsVersion advances only on mutations that can change EntryCounts (entity creation, deletion,
+	// live/visibility status transitions, topic point-emptiness flips, and meeting/recording updates).
+	countsVersion atomic.Uint64
 	// chatFactsIdx and sources keep chat scalar facts and the project source catalog across calls
 	// (source_catalog_cache.go). Lock order: metaMu, then sources.mu (held across a build), then chatFactsIdx.mu and
 	// meta.mu, both leaves.
@@ -411,13 +426,29 @@ func (s *Store) bumpMutationVersion() {
 	}
 }
 
-func NewStore(dir string) (*Store, error) {
+// CountsVersion returns a monotonic counter that advances whenever an in-process store mutation
+// can change Engine.EntryCounts (creation, removal, visibility/status transitions, or meeting/recording updates).
+func (s *Store) CountsVersion() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.countsVersion.Load()
+}
+
+func (s *Store) bumpCountsVersion() {
+	if s != nil {
+		s.countsVersion.Add(1)
+	}
+}
+
+func NewStore(dir string) (*Store, error) { return NewStoreWithEvents(dir, nil) }
+func NewStoreWithEvents(dir string, enabled func() bool) (*Store, error) {
 	for _, k := range []string{KindChat, KindPerson, KindProject, KindDoc, KindMeeting, KindEvent, KindRecording, KindTopic} {
 		if err := os.MkdirAll(filepath.Join(dir, k), 0o700); err != nil {
 			return nil, err
 		}
 	}
-	s := &Store{Dir: dir}
+	s := &Store{Dir: dir, RecordSourceEvents: enabled}
 	s.configureCacheLimits()
 	if err := s.recoverRecordings(); err != nil {
 		return nil, err
@@ -615,34 +646,14 @@ func writeIfMissing(p string, content func() string) error {
 }
 
 func (s *Store) Chat(id string) (*Chat, bool) {
-	var c Chat
-	ok, err := s.readMeta(s.path(KindChat, id, "meta.json"), &c)
-	if !ok || err != nil {
-		return nil, false
-	}
-	c.Persisted = true
-	if c.CommunicationStyle != "" {
-		c.CommunicationStyle = SanitizeCommunicationStyle(c.CommunicationStyle)
-	}
-	return &c, true
+	c, ok, _ := s.readChat(id, false)
+	return c, ok
 }
 
 // ChatStrict reads chat id distinguishing missing files (nil, false, nil) from symlink,
 // non-regular file, I/O, or JSON decode errors so security/privacy callers can fail closed.
 func (s *Store) ChatStrict(id string) (*Chat, bool, error) {
-	if s == nil || SafeID(id) == "" {
-		return nil, false, fmt.Errorf("invalid chat id %q", id)
-	}
-	var c Chat
-	ok, err := s.readMetaStrict(s.path(KindChat, id, "meta.json"), &c)
-	if err != nil || !ok {
-		return nil, false, err
-	}
-	c.Persisted = true
-	if c.CommunicationStyle != "" {
-		c.CommunicationStyle = SanitizeCommunicationStyle(c.CommunicationStyle)
-	}
-	return &c, true, nil
+	return s.readChat(id, true)
 }
 
 func (s *Store) PutChat(c *Chat) error { return s.putEntity(KindChat, c.ID, c, &c.Tagging, false) }
@@ -708,6 +719,9 @@ func (s *Store) ProjectStrict(slug string) (*Project, bool, error) {
 }
 
 func (s *Store) PutProject(p *Project) error {
+	if err := validateSummaryPolicy(p.SummaryPolicy); err != nil {
+		return err
+	}
 	p.Updated = time.Now().UTC()
 	return s.putEntity(KindProject, p.Slug, p, &p.Tagging, false)
 }

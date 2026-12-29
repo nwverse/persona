@@ -1896,6 +1896,9 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// The model the session was last asked to run (`requested_model`, #26373): what it was started with, or picked in
     /// the app since; "" for its launcher's default. Nil from an older node and for an observed session.
     var requestedModel: String? = nil
+    /// Configured provider pick -> expected upstream echoed model ID mappings for this session's launcher (#43195).
+    /// Nil when none is configured or from an older hub.
+    var reportedModels: [String: String]? = nil
     /// Claude Code's permission mode and effort level right now (`SessionModes`); nil while unknown and for Codex
     /// (a Codex thread the hub drives through its app-server has an effort, never a mode).
     var permissionMode: String? = nil
@@ -2607,6 +2610,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         case listBackgroundTasksCount = "background_tasks_count", listWorkflowProgress = "workflow_progress"
         case title, cwd, status, launcher, model, agent, effort, efforts, capabilities, attached
         case requestedModel = "requested_model"
+        case reportedModels = "reported_models"
         case workspaceCWD = "workspace_cwd"
         case pendingEffort = "pending_effort", effortChangeFailed = "effort_change_failed"
         case hiddenByDirectory = "hidden_by_directory"
@@ -2698,6 +2702,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         model = try c.decodeIfPresent(String.self, forKey: .model)
         // Another type reads as absent and never drops the session; "" stays: it names the launcher's default.
         requestedModel = (try? c.decodeIfPresent(String.self, forKey: .requestedModel)).flatMap { $0 }
+        reportedModels = (try? c.decodeIfPresent([String: String].self, forKey: .reportedModels)).flatMap { $0.isEmpty ? nil : $0 }
         permissionMode = try c.decodeIfPresent(String.self, forKey: .permissionMode)
         pendingPermissionMode = Self.lenientText(c, .pendingPermissionMode)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -2722,9 +2727,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         ultracodeNote = (try? c.decodeIfPresent(String.self, forKey: .ultracodeNote)).flatMap { $0 }.flatMap { $0.isEmpty ? nil : $0 }
         ultracodePending = (try? c.decodeIfPresent(Bool.self, forKey: .ultracodePending)).flatMap { $0 } ?? false
         ultracodeLostAt = (try? c.decodeIfPresent(Date.self, forKey: .ultracodeLostAt)).flatMap { $0 }.flatMap { $0.isMeaningful ? $0 : nil }
-        let legacy = try decoder.container(keyedBy: HubNaming.Field.self)
-        startedByPersona = try c.decodeIfPresent(Bool.self, forKey: .startedByPersona)
-            ?? legacy.decodeIfPresent(Bool.self, forKey: HubNaming.Field(LegacyNames.startedByField)) ?? false
+        startedByPersona = try c.decodeIfPresent(Bool.self, forKey: .startedByPersona) ?? false
         assistant = try c.decodeIfPresent(Bool.self, forKey: .assistant) ?? false
         archived = try c.decodeIfPresent(Bool.self, forKey: .archived)
         archiveSource = try c.decodeIfPresent(AgentArchiveSource.self, forKey: .archiveSource)
@@ -4550,6 +4553,11 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     var branchGroup: BranchGroup? = nil
     /// Present on `GET .../items/{iid}/full` when the requested item lives in an archived branch (`branch_ref`, #18238).
     var branchRef: BranchRef? = nil
+    /// Optional U7 transcript causal sequence (`causal_seq`): when present it replaces `seq` as the item's effective
+    /// causal sequence for chat timeline ordering; nil from older hubs.
+    var causalSeq: Int? = nil
+    /// Optional U7 transcript turn identity (`turn_id`) used by branch-rewind turn retirement; nil from older hubs.
+    var turnID: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, seq, ts, role, kind, text, image, queued, from, wake, fold, task, compact, injected, source, outcome, usage, model, botmux
@@ -4562,6 +4570,13 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
         case toolViews = "tool_views"
         case planSnapshot = "plan_snapshot"
         case beforeCompact = "before_compact", retiredSegment = "retired_segment", branchGroup = "branch_group", branchRef = "branch_ref"
+        case causalSeq = "causal_seq", turnID = "turn_id"
+    }
+
+    /// Effective U7 causal sequence of this transcript item: positive `causal_seq` when present, else positive `seq`, else 0.
+    var effectiveCausalSeq: Int {
+        if let causalSeq, causalSeq > 0 { return causalSeq }
+        return seq > 0 ? seq : 0
     }
 
     /// Claude Code took the message back unanswered (`withdrawn`); absent reads as false.
@@ -4659,9 +4674,39 @@ nonisolated enum InteractionKind: String, Codable, Sendable {
 nonisolated struct QuestionOption: Codable, Hashable, Sendable {
     var label: String
     var description: String?
+    /// Optional code / ASCII mockup / config preview attached to an individual option (`options[].preview`, aligned
+    /// with Web `lib/option-preview.ts`).
+    var preview: String?
     /// "defer" on a manager work card's put-off choices (#6753): picking one only clears the card on the hub and sends
     /// nothing to the Agent. Missing on every other option.
     var action: String?
+
+    /// Mirrors Web `lib/option-preview.ts` (`optionPreviewText`): strips only leading/trailing blank lines (preserving
+    /// first-line indentation) and removes a single enclosing Markdown fence (` ``` ` or `~~~`) only when the whole
+    /// preview is one fenced block whose body does not contain the same fence marker.
+    static func previewText(_ raw: String?) -> String? {
+        guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        var text = normalized
+        if let leading = text.range(of: #"^[ \t]*\n"#, options: .regularExpression) {
+            text.removeSubrange(leading)
+        }
+        if let trailing = text.range(of: #"\n[ \t]*$"#, options: .regularExpression) {
+            text.removeSubrange(trailing)
+        }
+        let fencePattern = #"^[ \t]*(`{3,}|~{3,})[^\n`]*\n([\s\S]*?)\n[ \t]*\1[ \t]*$"#
+        if let regex = try? NSRegularExpression(pattern: fencePattern),
+           let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+           let markerRange = Range(match.range(at: 1), in: text),
+           let bodyRange = Range(match.range(at: 2), in: text) {
+            let marker = String(text[markerRange])
+            let body = String(text[bodyRange])
+            if !body.contains(marker) {
+                return body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : body
+            }
+        }
+        return text
+    }
 
     /// "Take the longest one (Recommended)" → ("Take the longest one", true): the words to show and whether Claude recommends it.
     /// The answer sent back keeps the original label. Phone and watch draw 「推荐」 instead of the suffix.
@@ -4876,10 +4921,15 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     }
     /// Form fields or password-run inputs that route to `PermissionInputForm`.
     var requiresFieldInput: Bool { !(fields ?? []).isEmpty || isSecretRun }
+    /// True when the manager requires the owner to open the complete card before quick Allow is offered
+    /// (`requires_review: true` on the interaction or its generated `PendingCard`). Absent or false keeps
+    /// quick-Allow paths enabled.
+    var requiresFullCardReview: Bool { requiresReview == true || card?.requiresReview == true }
     /// Something to fill in or confirm before it can be allowed: every quick Allow (lists, menus, Siri, notifications,
     /// Live Activity, urgent call, and the watch) is off. The password card counts even without its field, so no path
-    /// allows it without a password, and so do MCP forms/links, hand-off cards, and interactive outbound approval cards.
-    var requiresInput: Bool { requiresFieldInput || isSecretHandoff || kind == .elicitation || requiresInteractiveApproval }
+    /// allows it without a password, and so do MCP forms/links, hand-off cards, interactive outbound approval cards, and
+    /// cards marked `requires_review`.
+    var requiresInput: Bool { requiresFieldInput || isSecretHandoff || kind == .elicitation || requiresInteractiveApproval || requiresFullCardReview }
     /// Who asks when it is not Claude Code: "codex" / "traex" (a card read off a Codex TUI, docs/integrations/codex.md「Questions and approvals」).
     var agent: String?
     /// Why the agent asks for this permission, in its words.
@@ -4986,6 +5036,9 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var ownerApprovalPhrases: [String]?
     /// True when the card has no interactive computer terminal or UI to hand back to; absent/false keeps hand-back.
     var noHandBack: Bool?
+    /// True when the manager requires opening the complete card before offering quick Allow (`requires_review`).
+    /// Additive: omitted or false on ordinary cards and older managers.
+    var requiresReview: Bool? = nil
     /// Display-only evidence attached to an Assistant question. Its absence does not affect the answer.
     var contextView: InteractionContextView? = nil
     /// An explicit independent session review (`persona_session_review`) keeps its Markdown report and provenance
@@ -5056,7 +5109,7 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
              foldedUnderMachineIDText = "folded_under_machine_id", foldedAsText = "folded_as",
              foldedSideText = "folded_side", approvalBatchID = "approval_batch_id", approvalItemID = "approval_item_id",
              ownerProposal = "owner_proposal", noExpiry = "no_expiry", ownerApprovalPhrases = "owner_approval_phrases",
-             noHandBack = "no_hand_back", senderOptions = "sender_options", defaultSender = "default_sender",
+             noHandBack = "no_hand_back", requiresReview = "requires_review", senderOptions = "sender_options", defaultSender = "default_sender",
              editableText = "editable_text", lintReport = "lint_report", draftSHA256 = "draft_sha256",
              card, contextView = "context_view",
              reviewReport = "review_report", reviewCount = "review_count", reviewBlockingCount = "blocking_count",
@@ -5137,6 +5190,7 @@ nonisolated extension Interaction {
         noExpiry = try c.decodeIfPresent(Bool.self, forKey: .noExpiry)
         ownerApprovalPhrases = try c.decodeIfPresent([String].self, forKey: .ownerApprovalPhrases)
         noHandBack = try c.decodeIfPresent(Bool.self, forKey: .noHandBack)
+        requiresReview = (try? c.decodeIfPresent(Bool.self, forKey: .requiresReview)) ?? nil
         contextView = kind == .question ? try? c.decodeIfPresent(InteractionContextView.self, forKey: .contextView) : nil
         senderOptions = try c.decodeIfPresent([SenderOption].self, forKey: .senderOptions)
         defaultSender = try c.decodeIfPresent(String.self, forKey: .defaultSender)
@@ -5220,6 +5274,7 @@ nonisolated extension Interaction {
         try c.encodeIfPresent(noExpiry, forKey: .noExpiry)
         try c.encodeIfPresent(ownerApprovalPhrases, forKey: .ownerApprovalPhrases)
         try c.encodeIfPresent(noHandBack, forKey: .noHandBack)
+        try c.encodeIfPresent(requiresReview, forKey: .requiresReview)
         try c.encodeIfPresent(contextView, forKey: .contextView)
         try c.encodeIfPresent(senderOptions, forKey: .senderOptions)
         try c.encodeIfPresent(defaultSender, forKey: .defaultSender)
@@ -5969,6 +6024,67 @@ nonisolated struct ScreenDialog: Codable, Hashable, Sendable {
         case deadlineAction = "deadline_action", deadlineAt = "deadline_at", held
     }
 
+    init(header: String? = nil, question: String, detail: String? = nil, options: [Option], rev: String,
+         multi: Bool? = nil, submit: String? = nil, steps: [Step]? = nil, review: Bool? = nil, incomplete: Bool? = nil,
+         command: String? = nil, commandDescription: String? = nil, warning: String? = nil, risk: String? = nil,
+         deadline: String? = nil, deadlineAction: String? = nil, deadlineAt: Date? = nil, held: Held? = nil) {
+        self.header = header
+        self.question = question
+        self.detail = detail
+        self.options = options
+        self.rev = rev
+        self.multi = multi
+        self.submit = submit
+        self.steps = steps
+        self.review = review
+        self.incomplete = incomplete
+        self.command = command
+        self.commandDescription = commandDescription
+        self.warning = warning
+        self.risk = risk
+        self.deadline = deadline
+        self.deadlineAction = deadlineAction
+        self.deadlineAt = deadlineAt
+        self.held = held
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        header = try c.decodeIfPresent(String.self, forKey: .header)
+        question = try c.decode(String.self, forKey: .question)
+        detail = try c.decodeIfPresent(String.self, forKey: .detail)
+        options = try c.decode([Option].self, forKey: .options)
+        rev = try c.decode(String.self, forKey: .rev)
+        multi = try c.decodeIfPresent(Bool.self, forKey: .multi)
+        submit = try c.decodeIfPresent(String.self, forKey: .submit)
+        steps = try c.decodeIfPresent([Step].self, forKey: .steps)
+        review = try c.decodeIfPresent(Bool.self, forKey: .review)
+        incomplete = try c.decodeIfPresent(Bool.self, forKey: .incomplete)
+        command = try c.decodeIfPresent(String.self, forKey: .command)
+        commandDescription = try c.decodeIfPresent(String.self, forKey: .commandDescription)
+        warning = try c.decodeIfPresent(String.self, forKey: .warning)
+        risk = try c.decodeIfPresent(String.self, forKey: .risk)
+        deadline = try c.decodeIfPresent(String.self, forKey: .deadline)
+        deadlineAction = try c.decodeIfPresent(String.self, forKey: .deadlineAction)
+        deadlineAt = Self.decodeDeadlineAt(in: c)
+        held = try c.decodeIfPresent(Held.self, forKey: .held)
+    }
+
+    /// Empty, unparseable, or placeholder timestamps decode as nil rather than failing the dialog or falling back to
+    /// the 1970 epoch (`JSON.decoder`'s default for bad dates), so a bad `deadline_at` never shows an expired clock.
+    private static func decodeDeadlineAt(in c: KeyedDecodingContainer<CodingKeys>) -> Date? {
+        guard c.contains(.deadlineAt), (try? c.decodeNil(forKey: .deadlineAt)) != true else { return nil }
+        if let raw = try? c.decode(String.self, forKey: .deadlineAt) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, let date = JSON.parseDate(trimmed), date.isMeaningful else { return nil }
+            return date
+        }
+        if let date = try? c.decode(Date.self, forKey: .deadlineAt), date.isMeaningful {
+            return date
+        }
+        return nil
+    }
+
     var parsed: ScreenParser.Dialog {
         var d = ScreenParser.Dialog(
             header: header.flatMap { $0.isEmpty ? nil : $0 }, question: question, detail: detail.flatMap { $0.isEmpty ? nil : $0 },
@@ -5982,6 +6098,8 @@ nonisolated struct ScreenDialog: Codable, Hashable, Sendable {
         d.submit = submit
         d.review = review ?? false
         d.incomplete = incomplete ?? false
+        d.notice = ScreenNotice(warning: warning, risk: risk, deadline: deadline,
+                                deadlineAction: deadlineAction, deadlineAt: deadlineAt)
         d.commandAsk = CommandAsk(command: command, description: commandDescription, warning: warning, risk: risk,
                                   deadline: deadline, deadlineAction: deadlineAction, deadlineAt: deadlineAt)
         return d

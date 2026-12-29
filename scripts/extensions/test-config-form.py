@@ -108,6 +108,62 @@ class SubsetTests(unittest.TestCase):
             {"sender_id": "ou_a", "chat_id": "", "rules": "be brief"}]
         self.assertEqual(refused(with_default), "")
 
+    def test_an_entry_list_with_a_secret_follows_the_hub(self):
+        # The Hub's entry lists (schema_entries.go validateEntryList): a flat text object with one secret each.
+        def form(entries=None, **extra):
+            field = {"type": "array", "maxItems": 32, "x-secret": {"name": "key", "title": "API key"},
+                     "x-from": {"url": "old_url"},
+                     "items": {"type": "object", "properties": {
+                         "name": {"type": "string"}, "url": {"type": "string", "format": "uri"}}}}
+            field.update(entries or {})
+            field = {k: v for k, v in field.items() if v is not None}
+            return {"type": "object", "properties": {"services": field, **extra}}
+
+        self.assertEqual(refused(form()), "")
+        with self.assertRaises(config_form.Refused):
+            config_form.check({"configuration": form()}, allow_section=False)
+        text = {"type": "object", "properties": {"name": {"type": "string"}}}
+        for entries, why in (
+            ({"x-secret": None}, "x-from: only with"),
+            ({"x-secret": {"name": "Key", "title": "t"}}, "x-secret.name"),
+            ({"x-secret": {"name": "key"}}, "x-secret.title"),
+            ({"x-secret": {"name": "key", "title": "t", "hint": "all"}}, "x-secret.hint"),
+            ({"x-secret": {"name": "key", "title": "t", "extra": "x"}}, "x-secret.extra"),
+            ({"x-secret": {"name": "key", "title": "t", "required": "yes"}}, "x-secret.required"),
+            ({"maxItems": None}, "maxItems"),
+            ({"maxItems": 33}, "maxItems"),
+            ({"uniqueItems": True}, "uniqueItems"),
+            ({"default": []}, "default"),
+            ({"x-from": {"missing": "old"}}, "x-from.missing"),
+            ({"x-from": {"url": "services"}}, "x-from.url"),
+            ({"x-from": {"url": "old", "name": "old"}}, "mapped twice"),
+            ({"items": {"type": "string"}}, "flat entry objects"),
+            ({"items": dict(text, default={})}, "default"),
+            ({"x-from": None, "items": {"type": "object", "properties": {"n": {"type": "integer"}}}}, "text fields only"),
+            ({"x-from": None, "items": {"type": "object", "properties": {"n": {"type": "string", "default": "x"}}}}, "no defaults"),
+            ({"x-from": None, "items": {"type": "object", "properties": {"f%d" % i: {"type": "string"} for i in range(9)}}}, "from 1 to 8"),
+        ):
+            self.assertIn(why, refused(form(entries)), (entries, why))
+        self.assertIn("remains a fixed field", refused(form(old_url={"type": "string"})))
+        second = json.loads(json.dumps(form()["properties"]["services"]))
+        self.assertIn("already mapped", refused(form(others=second)))
+        # The annotations belong on a top-level list.
+        self.assertIn("x-secret", refused({"type": "object", "properties": {"a": {"type": "string", "x-secret": {}}}}))
+
+        def network(entry):
+            try:
+                config_form.check({"configuration": form(), "permissions": {"network": [entry]}})
+            except config_form.Refused as error:
+                return str(error)
+            return ""
+
+        for entry in ("config:services[].url", "config:services[].url:http"):
+            self.assertEqual(network(entry), "")
+        for entry, why in (("config:services[]", "config:<list>"), ("config:services[].a.b", "config:<list>"),
+                           ("config:nothing[].url", "no entry list"), ("config:services[].port", "has no field"),
+                           ("config:services[].name", "format uri")):
+            self.assertIn(why, network(entry))
+
     def test_an_unbounded_or_nested_object_list_says_where(self):
         # weather up to 0.2.0 (#493) was refused because its object list had no maxItems; the Hub still refuses that.
         weather = {"type": "object", "properties": {"cities": {"type": "array", "items": {"type": "object", "properties": {
@@ -420,6 +476,64 @@ class ValidationBoundsAndTypeTests(unittest.TestCase):
         ):
             with self.subTest(equal_bounds=field):
                 self.assertEqual(refused({"type": "object", "properties": {"x": field}}), "")
+
+    def test_model_and_effort_forbid_enum_oneof_and_validate_defaults(self):
+        base = {
+            "launcher": {"type": "string", "format": "launcher"},
+            "model": {"type": "string", "format": "model", "x-launcher-field": "launcher"},
+            "effort": {"type": "string", "format": "effort", "x-model-field": "model"},
+        }
+        # enum and oneOf are forbidden on format model and format effort (server/internal/extension/schema.go).
+        for field_name in ("model", "effort"):
+            for extra in ({"enum": ["high"]}, {"oneOf": [{"const": "high", "title": "High"}]}):
+                props = json.loads(json.dumps(base))
+                props[field_name].update(extra)
+                with self.subTest(field=field_name, extra=extra):
+                    self.assertIn("cannot be combined with enum or oneOf",
+                                  refused({"type": "object", "properties": props}))
+
+        # Valid model and effort defaults pass.
+        for model_default in ("opus", "~vendor/model-latest", "qwen3:32b", "opus[1m]", "claude-x@20250101"):
+            props = json.loads(json.dumps(base))
+            props["model"]["default"] = model_default
+            with self.subTest(valid_model=model_default):
+                self.assertEqual(refused({"type": "object", "properties": props}), "")
+        for effort_default in ("auto", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"):
+            props = json.loads(json.dumps(base))
+            props["effort"]["default"] = effort_default
+            with self.subTest(valid_effort=effort_default):
+                self.assertEqual(refused({"type": "object", "properties": props}), "")
+
+        # Invalid model and effort defaults fail like the Hub.
+        for bad_model in ("", " opus", "-flag", "~", "~-bad", "bad model", "a" * 257):
+            props = json.loads(json.dumps(base))
+            props["model"]["default"] = bad_model
+            with self.subTest(bad_model=bad_model):
+                self.assertIn("not a model name", refused({"type": "object", "properties": props}))
+        for bad_effort in ("", "bogus", "HIGH", " high"):
+            props = json.loads(json.dumps(base))
+            props["effort"]["default"] = bad_effort
+            with self.subTest(bad_effort=bad_effort):
+                self.assertIn("not an effort level", refused({"type": "object", "properties": props}))
+
+    def test_object_list_refuses_reserved_id_property(self):
+        schema = {"type": "object", "properties": {"rows": {
+            "type": "array", "maxItems": 4,
+            "items": {"type": "object", "properties": {"_id": {"type": "string"}, "name": {"type": "string"}}},
+        }}}
+        self.assertIn("_id: reserved", refused(schema))
+
+    def test_check_configured_refuses_malformed_permissions_and_secrets_containers(self):
+        schema = {"type": "object", "properties": {"url": {"type": "string", "format": "uri"}}}
+        for manifest_extra, needle in (
+            ({"permissions": ["config:url"]}, "permissions: an object"),
+            ({"permissions": {"network": "config:url"}}, "permissions.network"),
+            ({"secrets": {"key": "bad"}}, "secrets: a list"),
+            ({"secrets": ["not-an-object"]}, "each entry must be an object"),
+            ({"secrets": [{"name": "key", "hint": 123}]}, "hint"),
+        ):
+            with self.subTest(manifest_extra=manifest_extra):
+                self.assertIn(needle, refused(schema, manifest_extra))
 
 
 if __name__ == '__main__':

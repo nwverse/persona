@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -275,7 +276,7 @@ func TestSensitiveTextOutsideHealth(t *testing.T) {
 		t.Fatalf("pushes: %+v", p)
 	}
 	// Words the owner just confirmed on the phone (an Inbox suggestion's instruction) are not asked about again.
-	if ok, _, err := s.confirmOutbound(ownerConfirmed(context.Background()), "server", "work-0000-0000", "agent_start", "qa invoice total",
+	if ok, _, err := s.outboundGate().Confirm(outboundonce.WithOwnerConfirmed(context.Background()), "server", "work-0000-0000", "agent_start", "qa invoice total",
 		"qa", nil); err != nil || !ok {
 		t.Fatalf("owner-confirmed words: %v %v", ok, err)
 	}
@@ -350,8 +351,7 @@ func TestConnectorCallContext(t *testing.T) {
 	}
 }
 
-// Tagging timeouts (context.DeadlineExceeded) use only the source space's default categories for every registered
-// space, while sensitive-default and unknown tracks stay strict across scenes 2-7.
+// Tagging timeouts use only the source space's default categories; sensitive-default and unknown tracks stay strict.
 func TestTaggingTimeoutUsesSourceSpaceDefaultCategories(t *testing.T) {
 	ctx := context.Background()
 	s, _, _ := infoUseService(t)
@@ -437,10 +437,11 @@ func TestPutConversationCategories(t *testing.T) {
 	}
 }
 
-// SendParams uses manager-attested categories and strips client-supplied category fields.
+// SendParams uses manager-attested categories and strips client category fields.
 func TestSendParamsAttestsConversationCategories(t *testing.T) {
 	ctx := context.Background()
 	s, f, _ := infoUseService(t)
+	newClaimedHealthExt(s) // #38749: a Health conversation's send is refused while Health is off
 	f.sessions["qa-machine"] = []proto.Session{
 		{SessionID: "qa-main", Cwd: "/home/me/.persona/assistant", Assistant: true, Agent: "claude"},
 		{SessionID: "qa-health-1", Cwd: "/home/me/.persona/health", Space: SpaceHealth, Assistant: true, Agent: "claude"},

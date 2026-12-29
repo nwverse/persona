@@ -4,14 +4,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { appSocketReady, syncConversationFeatures, applyMachine, checkSocket, connect, disconnect, evaluateHubCompat, getState, onAppSocket, onHello, onPrivateUIStream, onHubEvent, onUIPlacementMessage, reconnectNow, refresh, refreshAssistant, refreshTodos, reset, send } from "./store";
 import { clientCompatRefusal, isWriteBlockedByCompat } from "./api";
 import { offlineNow } from "./feedback";
+import { resetRoster, setRoster } from "./managers";
 import { liveEntry, resetLive } from "./live";
 import { messageFeedback } from "./message-send";
 import { clientInstance } from "./device-id";
+import { CROSS_TAB_RELOAD_LOCK_KEY, RELOAD_LOCK_LEASE_MS, resetEdgeAuthForTests } from "./edge-auth";
+import { preserveForSignInReload, registerSignInPreserver, resetSignInPreservationForTests, signInPreservationState } from "./sign-in-preservation";
 
 let firstMessages: Promise<void> | undefined;
+let mainPending = false;
 vi.mock("./first-screen-gate", () => ({
   afterFirstMessages: () => firstMessages ?? Promise.resolve(),
   isFirstScreenGateOpen: () => firstMessages === undefined,
+  isMainFirstScreenPending: () => mainPending,
+  startupSidebarRead: (_current: unknown, read: () => Promise<void>) => read,
 }));
 
 class FakeSocket {
@@ -53,6 +59,7 @@ let fetcher: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
   vi.useFakeTimers();
+  mainPending = false;
   firstMessages = undefined;
   FakeSocket.all = [];
   vi.stubGlobal("WebSocket", FakeSocket);
@@ -65,6 +72,7 @@ beforeEach(() => {
 
 afterEach(() => {
   reset();
+  resetRoster();
   resetLive();
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -209,12 +217,12 @@ describe("reconnecting", () => {
   });
   it("first connect sends no resume point; reconnects resume from the last broadcast seen", () => {
     const s = online();
-    expect(s.url).toBe("ws://hub/api/v1/ws?features=sessions_list,sessions_list_changes,sessions_delta,session_live,extension_ui_stream_v1,persona_contracts_v1,approval_mirrors&platform=web&client_protocol=3&min_hub_protocol=1"); // the session list comes as deltas; status lines are pushed
+    expect(s.url).toBe("ws://hub/api/v1/ws?features=sessions_list,sessions_list_changes,sessions_delta,session_live,features_changed,extension_ui_stream_v1,persona_contracts_v1,approval_mirrors&platform=web&client_protocol=3&min_hub_protocol=1"); // the session list comes as deltas; status lines are pushed
     s.push({ type: "todos", event_seq: 6 });
     s.push({ type: "items", machine_id: "m", session_id: "x", items: [] });
     s.drop();
     vi.advanceTimersByTime(600);
-    expect(last().url).toBe("ws://hub/api/v1/ws?event_stream=s1&event_seq=6&features=sessions_list,sessions_list_changes,sessions_delta,session_live,extension_ui_stream_v1,persona_contracts_v1,approval_mirrors&platform=web&client_protocol=3&min_hub_protocol=1");
+    expect(last().url).toBe("ws://hub/api/v1/ws?event_stream=s1&event_seq=6&features=sessions_list,sessions_list_changes,sessions_delta,session_live,features_changed,extension_ui_stream_v1,persona_contracts_v1,approval_mirrors&platform=web&client_protocol=3&min_hub_protocol=1");
   });
 
   it("an ordinary drop stays invisible for 8 s, then shows as before", () => {
@@ -482,6 +490,107 @@ describe("a slow refresh() does not put back an older snapshot", () => {
     .filter(([url]) => new URL(String(url), "http://hub").pathname === `/api/v1${path}`)
     .map(([, init]) => new Headers(init?.headers).get("If-None-Match"));
   const todoValidators = () => validators("/todos");
+
+  it("waits for task discovery even when another sidebar caller reads before hello", async () => {
+    mainPending = true;
+    const held = holdFetch(["/assistant", "/tasks"]);
+    connect();
+    mainPending = false;
+    const pending = Promise.all([refreshTodos({ coalesce: true }), refreshTodos({ invalidate: true })]);
+    await settle();
+    expect(fetched(fetcher)).not.toContain("/api/v1/todos");
+    last().open();
+    last().push({ type: "hello", features: ["tasks_contracts_v1"] });
+    await settle();
+    expect(held["/tasks"]).toHaveLength(1);
+    const headers = { "X-Persona-Tasks-Owner-Rows": "1" };
+    for (const reply of held["/tasks"]) reply({ tasks: [] }, { headers });
+    await settle();
+    for (const reply of held["/tasks"]) reply({ tasks: [] }, { headers });
+    await pending;
+    expect(fetched(fetcher)).not.toContain("/api/v1/todos");
+  });
+
+  it("does not assume a legacy hub when hello precedes manager registration", async () => {
+    mainPending = true;
+    const held = holdFetch(["/assistant", "/tasks"]);
+    online([]);
+    await settle();
+    expect(fetched(fetcher)).not.toContain("/api/v1/todos");
+    held["/assistant"][0]({ main: "main" });
+    await vi.advanceTimersByTimeAsync(4250);
+    expect(fetched(fetcher)).not.toContain("/api/v1/tasks");
+    expect(fetched(fetcher)).not.toContain("/api/v1/todos");
+    last().push({ type: "features_changed", features: ["tasks_contracts_v1"] });
+    await settle();
+    expect(fetched(fetcher)).toContain("/api/v1/tasks");
+    expect(fetched(fetcher)).not.toContain("/api/v1/todos");
+  });
+
+  it("releases immediately on the first interval once the default manager roster entry is known without the contract", async () => {
+    mainPending = true;
+    setRoster({ default: "assistant", managers: [{ id: "assistant", name: "assistant", online: true }] });
+    const held = holdFetch(["/assistant", "/tasks"]);
+    online([]);
+    held["/assistant"][0]({ main: "main" });
+    await vi.advanceTimersByTimeAsync(3999);
+    expect(fetched(fetcher)).not.toContain("/api/v1/todos");
+    await vi.advanceTimersByTimeAsync(1);
+    // The roster entry exists and omits the contract (hub omits false), so a legacy hub is known and does not wait
+    // through the second four-second interval.
+    expect(fetched(fetcher)).toContain("/api/v1/todos");
+    expect(fetched(fetcher)).not.toContain("/api/v1/tasks");
+  });
+
+  it("extends discovery only while the default manager roster entry has not arrived", async () => {
+    mainPending = true;
+    // No roster yet: the profile alone must not settle the contract status.
+    setRoster(null);
+    const held = holdFetch(["/assistant", "/tasks"]);
+    online([]);
+    held["/assistant"][0]({ main: "main" });
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(fetched(fetcher)).not.toContain("/api/v1/todos");
+    // The roster arrives without the contract: the next interval releases to legacy.
+    setRoster({ default: "assistant", managers: [{ id: "assistant", name: "assistant", online: true }] });
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(fetched(fetcher)).toContain("/api/v1/todos");
+    expect(fetched(fetcher)).not.toContain("/api/v1/tasks");
+  });
+
+  it("keeps waiting while the default manager is offline in the roster", async () => {
+    mainPending = true;
+    // The hub sends no task flags for a disconnected manager, so the entry says nothing about its contract yet.
+    setRoster({ default: "assistant", managers: [{ id: "assistant", name: "assistant", online: false }] });
+    const held = holdFetch(["/assistant", "/tasks"]);
+    online([]);
+    held["/assistant"][0]({ main: "main" });
+    await vi.advanceTimersByTimeAsync(4250);
+    expect(fetched(fetcher)).not.toContain("/api/v1/todos");
+    last().push({ type: "features_changed", features: ["tasks_contracts_v1"] });
+    await settle();
+    expect(fetched(fetcher)).toContain("/api/v1/tasks");
+    expect(fetched(fetcher)).not.toContain("/api/v1/todos");
+  });
+
+  it("bounds the wait for an older hub and drops a deferred read at logout", async () => {
+    mainPending = true;
+    holdFetch(["/assistant"]);
+    connect();
+    const pending = refreshTodos();
+    await settle();
+    expect(fetched(fetcher)).not.toContain("/api/v1/todos");
+    await vi.advanceTimersByTimeAsync(4000);
+    await pending;
+    expect(todoValidators()).toHaveLength(1);
+    reset();
+    connect();
+    const stale = refreshTodos();
+    reset();
+    await vi.advanceTimersByTimeAsync(4000);
+    await stale;
+    expect(todoValidators()).toHaveLength(1);
+  });
 
   it("starts both cold sidebar reads before the socket opens and waits for them on hello", async () => {
     const turns = holdFetch(["/assistant", "/todos"]);
@@ -1388,6 +1497,39 @@ describe("resumed hello requires the same non-empty stream (I8_ResumedNeedsCurso
       expect(query.get("event_seq")).toBe("7");
     } finally {
       off();
+    }
+  });
+
+  it("clears the edge-auth reload lock and notifies recovery on WebSocket hello", () => {
+    const storageMap = new Map<string, string>([
+      ["persona.token", "tok"],
+      [CROSS_TAB_RELOAD_LOCK_KEY, JSON.stringify({ owner: "peer-tab", nonce: "n-1", at: Date.now(), expiresAt: Date.now() + RELOAD_LOCK_LEASE_MS })],
+    ]);
+    const dispatchEvent = vi.fn();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => void storageMap.set(k, v),
+      removeItem: (k: string) => void storageMap.delete(k),
+    });
+    vi.stubGlobal("window", {
+      setTimeout: (f: () => void, ms: number) => setTimeout(f, ms),
+      clearTimeout: (t: number) => clearTimeout(t),
+      dispatchEvent,
+    });
+    const unregister = registerSignInPreserver({ hasWork: () => true });
+    try {
+      expect(preserveForSignInReload()).toBe(false);
+      expect(signInPreservationState().required).toBe(true);
+
+      online();
+
+      expect(signInPreservationState().required).toBe(false);
+      expect(storageMap.has(CROSS_TAB_RELOAD_LOCK_KEY)).toBe(false);
+      expect(dispatchEvent).toHaveBeenCalledWith(expect.objectContaining({ type: "persona:edge-auth-recovered" }));
+    } finally {
+      unregister();
+      resetSignInPreservationForTests();
+      resetEdgeAuthForTests(null);
     }
   });
 });

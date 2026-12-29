@@ -36,7 +36,7 @@ func TestSensitiveOwnedAgentDelegationAsksOwnerOutsideCustody(t *testing.T) {
 	defer cancel()
 	done := make(chan bool, 1)
 	go func() {
-		ok, _, err := e.s.confirmOutbound(ctx, "server", "side-chat", "agent_send", "synthetic sensitive identity text",
+		ok, _, err := e.s.outboundGate().Confirm(ctx, "server", "side-chat", "agent_send", "synthetic sensitive identity text",
 			"Delegate verification", json.RawMessage(`{"session_id":"owned-agent","text":"synthetic sensitive identity text"}`))
 		done <- ok && err == nil
 	}()
@@ -157,7 +157,7 @@ func TestInternalOutboundCardReturnsToApp(t *testing.T) {
 					e.s.fleet.mu.Unlock()
 					t.Fatal("the busy reviewer did not hold the card")
 				}
-				routedAt := p.route.routedAt
+				routedAt := p.route.RoutedAt()
 				e.s.fleet.mu.Unlock()
 				releaseAt := routedAt.Add(min(askHoldFor, ix.ExpiresAt.Sub(routedAt)/2))
 				e.s.askTick(releaseAt.Add(-time.Nanosecond))
@@ -232,7 +232,7 @@ func TestInternalOutboundApprovalIsScopedToCurrentBoundary(t *testing.T) {
 					t.Fatal(err)
 				}
 				go func() {
-					ok, outcome, err := e.s.confirmOutbound(callCtx, "server", "side-chat", "agent_send",
+					ok, outcome, err := e.s.outboundGate().Confirm(callCtx, "server", "side-chat", "agent_send",
 						"synthetic sensitive identity text", "Same display label", input)
 					done <- gateResult{ok, outcome, err}
 				}()

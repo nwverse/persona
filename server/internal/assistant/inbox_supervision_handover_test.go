@@ -41,12 +41,12 @@ func TestInboxConfirmedAgentIsSupervisedByMainAndKeepsRecap(t *testing.T) {
 	if todo.Origin != "s1" || todo.Supervision == nil || todo.Supervision.Supervisor != "conv1" {
 		t.Fatalf("confirmed Inbox Agent ownership = origin %q, supervision %+v; want supervisor conv1", todo.Origin, todo.Supervision)
 	}
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	if it.Handling == nil || it.Handling.State != HandlingAgent {
-		h.Service.inbox.mu.Unlock()
+		h.Service.inbox.Release()
 		t.Fatalf("confirmed Agent handling = %+v, want HandlingAgent", it.Handling)
 	}
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	toldConv(t, h, "Inspect the request and report the result")
 
 	h.f.setSessions("server",
@@ -94,7 +94,7 @@ func TestPlanTaskSupervisorUsesSideEligibility(t *testing.T) {
 			s.origins.mu.Unlock()
 		}},
 		{name: "archive ledger", want: "conv1", prepare: func(t *testing.T, ctx context.Context, s *Service, _ *fakeHub, _ *proto.Session) {
-			if _, err := s.setArchived(ctx, "server", "side1", true, titleByUser); err != nil {
+			if _, err := s.archive().Set(ctx, "server", "side1", true, titleByUser); err != nil {
 				t.Fatal(err)
 			}
 		}},
@@ -169,7 +169,7 @@ func TestSupervisionDigestWaitsForIneligibleSideConversation(t *testing.T) {
 			s.origins.mu.Unlock()
 		}},
 		{name: "archive ledger", source: "plan", prepare: func(t *testing.T, ctx context.Context, s *Service, _ *fakeHub, _ *sideFeedStore, _ *proto.Session) {
-			if _, err := s.setArchived(ctx, "server", "side1", true, titleByUser); err != nil {
+			if _, err := s.archive().Set(ctx, "server", "side1", true, titleByUser); err != nil {
 				t.Fatal(err)
 			}
 		}},

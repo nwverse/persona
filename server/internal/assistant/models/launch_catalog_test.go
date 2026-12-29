@@ -738,6 +738,90 @@ func TestResolveLaunchInitializesRuntimeCatalog(t *testing.T) {
 	}
 }
 
+func TestLoadChannelModelsNormalizesClaudeAliasesConsistently(t *testing.T) {
+	c, h, _ := modelService(t)
+	h.answerNode(assistantwire.DeviceLaunchersModels, func(string, json.RawMessage) (any, error) {
+		return proto.LauncherModels{
+			Agent: "claude",
+			Models: []proto.AgentModel{
+				{ID: "opus", Name: "Opus 5.5", Resolved: "claude-opus-5-5", Efforts: []string{"low", "high", "xhigh"}},
+				{ID: "sonnet", Name: "Sonnet 5.5", Resolved: "claude-sonnet-5-5"},
+			},
+		}, nil
+	})
+	d := ExecDecl{
+		Channels: map[string]proto.ChannelSupply{
+			proto.NativeChannel("claude"): {Name: proto.NativeChannel("claude"), Kind: proto.ChannelNative, Runtime: "claude"},
+		},
+		Aliases: []ExecAlias{{Name: "claude", Spec: proto.ExecutionSpec{Runtime: "claude", Channel: proto.NativeChannel("claude")}}},
+	}
+	if !c.loadChannelModels(t.Context(), &d, "server", "claude", proto.NativeChannel("claude"), "") {
+		t.Fatal("expected loadChannelModels to succeed")
+	}
+	if target, conflict := d.modelAlias("server", "claude", "opus"); conflict || target != "claude-opus-5-5" {
+		t.Fatalf("modelAlias(opus) = (%q, %v), want (claude-opus-5-5, false)", target, conflict)
+	}
+	models := d.machineChannels["server"][proto.NativeChannel("claude")].Models
+	if len(models) == 0 || models[0].Canonical != "claude-opus-5-5" {
+		t.Fatalf("hydrated models = %+v, want canonical claude-opus-5-5", models)
+	}
+}
+
+func TestHydrateExecDeclTargetFiltersByExplicitRuntimeAndSkipsSignedOut(t *testing.T) {
+	launchers := []proto.Launcher{
+		{Name: "claude", Agent: "claude", Source: "builtin"},
+		{Name: "codex", Agent: "codex", Source: "builtin"},
+		{Name: "cursor", Agent: "cursor", Source: "builtin"},
+	}
+	c, h := newRoleLaunchComponent(t, launchers[2])
+	var probed []string
+	h.HandleCalls(func(_ context.Context, _, method string, params any) (any, error) {
+		switch method {
+		case assistantwire.DeviceLaunchersList:
+			return map[string]any{"launchers": launchers}, nil
+		case assistantwire.DeviceLaunchersModels:
+			var in struct {
+				Name string `json:"name"`
+			}
+			if raw, err := json.Marshal(params); err == nil {
+				_ = json.Unmarshal(raw, &in)
+			}
+			probed = append(probed, in.Name)
+			if in.Name == "claude" {
+				return proto.LauncherModels{
+					Agent:  "claude",
+					Models: []proto.AgentModel{{ID: "opus", Resolved: "claude-opus-5-5", Efforts: []string{"low", "high", "xhigh"}}},
+				}, nil
+			}
+			return nil, errors.New("unrelated launcher should not be probed")
+		}
+		return nil, assistantwire.ErrNoDevice
+	})
+	ctx := t.Context()
+	wire, _, err := c.ResolveLaunch(ctx, LaunchResolveReq{
+		DraftFn:      launchadapt.DraftFromTaskPlan,
+		TaskDispatch: true,
+		Draft: assistantwire.LaunchDraftInput{
+			Machine:    "box",
+			Runtime:    "claude",
+			Model:      "opus",
+			Effort:     "xhigh",
+			Capability: "full",
+		},
+	})
+	if err != nil {
+		t.Fatalf("ResolveLaunch(runtime=claude, model=opus): %v", err)
+	}
+	if wire.Runtime != "claude" || wire.Model != "claude-opus-5-5" || wire.Effort != "xhigh" {
+		t.Fatalf("resolved = %+v, want claude / claude-opus-5-5 / xhigh", wire)
+	}
+	for _, name := range probed {
+		if name != "claude" {
+			t.Fatalf("probed unrelated launcher %q when runtime=claude was explicit (all=%v)", name, probed)
+		}
+	}
+}
+
 func TestOrderedRoleReadonlyFallback(t *testing.T) {
 	c, h := newRoleLaunchComponent(t,
 		proto.Launcher{Name: "agy-first", Agent: "agy", Source: "zshrc"},
@@ -2774,4 +2858,211 @@ func TestPaseoHostStrictReadonlyPerRow(t *testing.T) {
 			t.Fatalf("tiers = %v, want %s", tiers, want)
 		}
 	}
+}
+
+func TestReadonlyAgyPreflightAlignment(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("configured hub.json agy launcher is classified as agy and refused read-only", func(t *testing.T) {
+		c, h := newRoleLaunchComponent(t,
+			proto.Launcher{Name: "claude", Agent: "claude", Source: "zshrc"},
+			proto.Launcher{Name: "codex", Agent: "codex", Source: "zshrc"},
+		)
+		hello := assistantwire.Hello{Locale: string(i18n.En)}
+		hello.Models.Launchers = map[string][]assistantwire.ConfiguredLauncher{
+			"box": {{Launcher: proto.Launcher{Name: "my-agy"}, AgentType: "agy"}},
+		}
+		h.SetHello(hello)
+
+		_, _, err := c.ResolveLaunch(ctx, LaunchResolveReq{
+			Draft:              assistantwire.LaunchDraftInput{Machine: "box", Launcher: "my-agy", ReadonlyWork: true},
+			DraftFn:            launchadapt.DraftFromTaskPlan,
+			EntryPoint:         "task_plan",
+			TaskDispatch:       true,
+			FailClosedReadonly: true,
+			Lang:               i18n.En,
+			Caller:             assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+		})
+		if !IsReadonlyRefusal(err) {
+			t.Fatalf("configured hub.json agy launcher must refuse readonly_unsupported, got %v", err)
+		}
+
+		// A compatible launcher on the same node still succeeds.
+		wire, _, err := c.ResolveLaunch(ctx, LaunchResolveReq{
+			Draft:              assistantwire.LaunchDraftInput{Machine: "box", Launcher: "claude", ReadonlyWork: true},
+			DraftFn:            launchadapt.DraftFromTaskPlan,
+			EntryPoint:         "task_plan",
+			TaskDispatch:       true,
+			FailClosedReadonly: true,
+			Lang:               i18n.En,
+			Caller:             assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+		})
+		if err != nil || wire.LegacyLauncher != "claude" || wire.Capability != "readonly" {
+			t.Fatalf("compatible claude on same node = %+v, err=%v", wire, err)
+		}
+	})
+
+	t.Run("shell-shadowed managed agy and local agy cannot ride companion EnforceReadonly", func(t *testing.T) {
+		c, h := newRoleLaunchComponent(t,
+			proto.Launcher{Name: "agy", Agent: "agy", Source: proto.HostAgy, EnforceReadonly: true},
+			proto.Launcher{Name: "agy-shadow", Agent: "agy", Source: "zshrc"},
+			proto.Launcher{Name: "claude", Agent: "claude", Source: "zshrc"},
+		)
+		if err := h.MemStore().PutSetting(ctx, LaunchersManagedKey, []StoredLauncher{
+			{ManagedLauncher: proto.ManagedLauncher{Name: "agy-shadow", Kind: "launcher", Agent: "agy", BaseURL: "https://gw.example.com", Model: "m1"}},
+			{ManagedLauncher: proto.ManagedLauncher{Name: "agy-ok", Kind: "launcher", Agent: "agy", BaseURL: "https://gw.example.com", Model: "m1"}},
+			{ManagedLauncher: proto.ManagedLauncher{Name: "agy-local", Kind: "launcher", Agent: "agy", Local: true, Program: "/usr/local/bin/agy"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		reqFor := func(launcher, host string) LaunchResolveReq {
+			return LaunchResolveReq{
+				Draft:              assistantwire.LaunchDraftInput{Machine: "box", Launcher: launcher, Host: host, ReadonlyWork: true},
+				DraftFn:            launchadapt.DraftFromTaskPlan,
+				EntryPoint:         "task_plan",
+				TaskDispatch:       true,
+				FailClosedReadonly: true,
+				Lang:               i18n.En,
+				Caller:             assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+			}
+		}
+		for _, host := range []string{"", proto.HostAgy} {
+			if _, _, err := c.ResolveLaunch(ctx, reqFor("agy-shadow", host)); !IsReadonlyRefusal(err) {
+				t.Fatalf("shell-shadowed managed agy (host=%q) must refuse readonly_unsupported, got %v", host, err)
+			}
+			if _, _, err := c.ResolveLaunch(ctx, reqFor("agy-local", host)); !IsReadonlyRefusal(err) {
+				t.Fatalf("local registered agy (host=%q) must refuse readonly_unsupported, got %v", host, err)
+			}
+		}
+		wire, _, err := c.ResolveLaunch(ctx, reqFor("agy-ok", ""))
+		if err != nil || wire.Host != "companion" || wire.Capability != "readonly" {
+			t.Fatalf("unshadowed managed agy-ok = %+v, err=%v", wire, err)
+		}
+	})
+
+	t.Run("terminal host on enforced agy returns concrete remediation without switching choice", func(t *testing.T) {
+		c, h := newRoleLaunchComponent(t,
+			proto.Launcher{Name: "agy", Agent: "agy", Source: proto.HostAgy, EnforceReadonly: true},
+		)
+		h.settings.collaborationRoles = false
+		_, _, err := c.ResolveLaunch(ctx, LaunchResolveReq{
+			Draft:              assistantwire.LaunchDraftInput{Machine: "box", Launcher: "agy", Host: proto.EngineHerdr, ReadonlyWork: true},
+			DraftFn:            launchadapt.DraftFromTaskPlan,
+			EntryPoint:         "task_plan",
+			TaskDispatch:       true,
+			FailClosedReadonly: true,
+			Lang:               i18n.En,
+			Caller:             assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+		})
+		var re *rpc.Error
+		if !errors.As(err, &re) || re.Code != "readonly_unsupported" {
+			t.Fatalf("agy on herdr = %v, want readonly_unsupported", err)
+		}
+		for _, want := range []string{"agy", "box", "herdr", "host to agy", "claude", "codex", "readonly false"} {
+			if !strings.Contains(re.Message, want) {
+				t.Fatalf("remediation %q missing %q", re.Message, want)
+			}
+		}
+		var payload map[string]string
+		if err := json.Unmarshal(re.Data, &payload); err != nil || payload["launcher"] != "agy" || payload["delivered"] != "none" ||
+			!strings.Contains(payload["launchers"], "claude") || !strings.Contains(payload["launchers"], "codex") {
+			t.Fatalf("structured data = %s (err=%v)", re.Data, err)
+		}
+	})
+
+	t.Run("supported agy profile resolves onto companion when host is omitted", func(t *testing.T) {
+		c, _ := newRoleLaunchComponent(t,
+			proto.Launcher{Name: "agy", Agent: "agy", Source: proto.HostAgy, EnforceReadonly: true},
+			proto.Launcher{Name: "agy@work", Agent: "agy", Source: proto.AgyProfileSource, ProfileID: "work", EnforceReadonly: true},
+		)
+		wire, _, err := c.ResolveLaunch(ctx, LaunchResolveReq{
+			Draft:              assistantwire.LaunchDraftInput{Machine: "box", Launcher: "agy@work", ReadonlyWork: true},
+			DraftFn:            launchadapt.DraftFromTaskPlan,
+			EntryPoint:         "task_plan",
+			TaskDispatch:       true,
+			FailClosedReadonly: true,
+			Lang:               i18n.En,
+			Caller:             assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+		})
+		if err != nil || wire.Host != "companion" || wire.LegacyLauncher != "agy@work" || wire.Capability != "readonly" {
+			t.Fatalf("agy@work without explicit host = %+v, err=%v", wire, err)
+		}
+	})
+
+	t.Run("unplaced preflight and TaskStartCompatibilityModel enforce fail-closed read-only per machine", func(t *testing.T) {
+		c, h := newRoleLaunchComponent(t)
+		h.SetDevices(
+			assistantwire.Device{ID: "box-old", Name: "Old", Online: true, Reachable: true},
+			assistantwire.Device{ID: "box-ok", Name: "OK", Online: true, Reachable: true},
+		)
+		c.models.Zshrc = map[string][]proto.Launcher{
+			"box-old": {
+				{Name: "agy", Agent: "agy", Source: proto.HostAgy, EnforceReadonly: false},
+				{Name: "claude", Agent: "claude", Source: "zshrc"},
+			},
+			"box-ok": {
+				{Name: "agy", Agent: "agy", Source: proto.HostAgy, EnforceReadonly: false},
+				{Name: "claude", Agent: "claude", Source: "zshrc"},
+			},
+		}
+		h.HandleCalls(func(_ context.Context, machine, method string, _ any) (any, error) {
+			if method == assistantwire.DeviceLaunchersList {
+				return map[string]any{"launchers": c.models.Zshrc[machine]}, nil
+			}
+			return nil, assistantwire.ErrNoDevice
+		})
+
+		unplaced := LaunchResolveReq{Draft: assistantwire.LaunchDraftInput{Launcher: "agy", ReadonlyWork: true}, Lang: i18n.En}
+		if err := c.PreflightTaskDraft(ctx, unplaced); !IsReadonlyRefusal(err) {
+			t.Fatalf("unplaced read-only agy with no compatible node = %v, want readonly_unsupported", err)
+		}
+
+		// Once box-ok advertises EnforceReadonly=true, unplaced preflight passes while placement rejects box-old and accepts box-ok.
+		c.models.Zshrc["box-ok"][0].EnforceReadonly = true
+		if err := c.PreflightTaskDraft(ctx, unplaced); err != nil {
+			t.Fatalf("unplaced read-only agy with compatible box-ok refused: %v", err)
+		}
+		if _, _, err := c.TaskStartCompatibilityModel(ctx, unplaced, "box-old"); !IsReadonlyRefusal(err) {
+			t.Fatalf("TaskStartCompatibilityModel(box-old) = %v, want readonly_unsupported", err)
+		}
+		if launcher, _, err := c.TaskStartCompatibilityModel(ctx, unplaced, "box-ok"); err != nil || launcher != "agy" {
+			t.Fatalf("TaskStartCompatibilityModel(box-ok) = (%q, %v), want (agy, nil)", launcher, err)
+		}
+		// Explicit terminal host on unplaced read-only agy must still refuse preflight.
+		unplacedHerdr := unplaced
+		unplacedHerdr.Draft.Host = proto.EngineHerdr
+		if err := c.PreflightTaskDraft(ctx, unplacedHerdr); !IsReadonlyRefusal(err) {
+			t.Fatalf("unplaced read-only agy on herdr = %v, want readonly_unsupported", err)
+		}
+	})
+
+	t.Run("ReadonlyLaunchersOn excludes agy companion without EnforceReadonly and managed agy preserves liveKnown", func(t *testing.T) {
+		c, h := newRoleLaunchComponent(t,
+			proto.Launcher{Name: "agy", Agent: "agy", Source: proto.HostAgy, EnforceReadonly: false},
+			proto.Launcher{Name: "claude", Agent: "claude", Source: "zshrc"},
+		)
+		got := c.ReadonlyLaunchersOn(ctx, "box", "2.1.300")
+		if slices.Contains(got, "agy") || !slices.Contains(got, "claude") {
+			t.Fatalf("ReadonlyLaunchersOn = %v, want claude without non-enforcing agy", got)
+		}
+		if err := h.MemStore().PutSetting(ctx, LaunchersManagedKey, []StoredLauncher{
+			{ManagedLauncher: proto.ManagedLauncher{Name: "agy", Kind: "launcher", Agent: "agy", BaseURL: "https://gw.example.com", Model: "m1"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		c.models.Zshrc["box"] = []proto.Launcher{
+			{Name: "agy", Agent: "agy", Source: proto.HostAgy, EnforceReadonly: false},
+		}
+		if _, _, err := c.ResolveLaunch(ctx, LaunchResolveReq{
+			Draft:              assistantwire.LaunchDraftInput{Machine: "box", Launcher: "agy", ReadonlyWork: true},
+			DraftFn:            launchadapt.DraftFromTaskPlan,
+			EntryPoint:         "task_plan",
+			TaskDispatch:       true,
+			FailClosedReadonly: true,
+			Lang:               i18n.En,
+			Caller:             assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+		}); !IsReadonlyRefusal(err) {
+			t.Fatalf("managed native agy backed by non-enforcing companion must refuse readonly_unsupported, got %v", err)
+		}
+	})
 }

@@ -3,7 +3,6 @@ package node
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -19,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/node/secgate/cmdrules"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/voicelint"
 	"github.com/nwverse/persona/server/internal/writeboundary"
 )
@@ -26,24 +26,18 @@ import (
 // Assistant Bash gate for skill command gates and lark-cli (docs/assistant/assistant.md, #25228).
 // Gated calls follow their rules/risk levels; secret exposure and Inbox limits always deny; other commands pass through.
 
-// larkGate decides an assistant Bash call (see the top of the file); nil leaves it to the usual permission flow.
-func (n *Node) larkGate(ctx context.Context, in hookInput, ix proto.Interaction) (any, error) {
-	var a struct {
-		Command string `json:"command"`
-	}
-	if json.Unmarshal(in.ToolInput, &a) != nil || a.Command == "" {
-		return nil, nil
-	}
-	out, err := n.larkCheckOutcomeWithMode(ctx, string(in.SessionID), in.Cwd, a.Command, ix, in.PermissionMode)
+// larkGate decides command, an assistant Bash call's (see the top of the file); zero leaves it to the usual permission flow.
+func (n *Node) larkGate(ctx context.Context, in hookInput, command string, ix proto.Interaction) (hooks.Decision, error) {
+	out, err := n.larkCheckOutcomeWithMode(ctx, string(in.SessionID), in.Cwd, command, ix, in.PermissionMode)
 	if err != nil || out.decision == "" {
-		return nil, err
+		return hooks.Decision{}, err
 	}
 	if out.decision == "allow" && out.card.Kind != proto.LarkThroughCard {
 		if guest, _, _, _, _ := n.guestSessionInfo(string(in.SessionID), in.Cwd); guest {
-			return nil, nil
+			return hooks.Decision{}, nil
 		}
 	}
-	return preToolDecision(out.decision, out.reason), nil
+	return hooks.ParseDecision(out.decision, out.reason), nil
 }
 
 // larkCheckOutcome carries the full decision details from larkCheckOutcome for callers that apply edited text or
@@ -693,12 +687,6 @@ func (n *Node) confirmLark(ctx context.Context, session string, ix proto.Interac
 	}, nil
 }
 
-func preToolDecision(decision, reason string) any {
-	return map[string]any{"hookSpecificOutput": map[string]any{
-		"hookEventName": "PreToolUse", "permissionDecision": decision, "permissionDecisionReason": reason,
-	}}
-}
-
 func (n *Node) larkAlways(session, pattern string) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -729,12 +717,7 @@ func (n *Node) assistantLarkKnown(ctx context.Context) (proto.AssistantLark, boo
 }
 
 func (n *Node) policySnapshot(ctx context.Context) execpolicy.Snapshot {
-	n.observeAssistantLarkTransport()
-	snap := n.policy.Snapshot()
-	if time.Since(snap.FetchedAt()) < time.Minute || n.peer == nil {
-		return snap
-	}
-	return n.pullPolicy(ctx)
+	return n.pullPolicyWithAge(ctx, time.Minute)
 }
 
 // pullAssistantLark commits a response only at the generation at which its call started. An invalidation during the
@@ -745,40 +728,42 @@ func (n *Node) pullAssistantLark(ctx context.Context) proto.AssistantLark {
 }
 
 func (n *Node) pullPolicy(ctx context.Context) execpolicy.Snapshot {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	for attempt := 0; attempt < 2; attempt++ {
-		before := n.policy.Snapshot()
-		if n.peer == nil {
-			return before
-		}
-		var cfg proto.AssistantLark
-		err := n.peer.Call(ctx, "assistant.lark", struct{}{}, &cfg)
-		n.observeAssistantLarkTransport()
-		if err != nil {
-			current := n.policy.Snapshot()
-			if attempt == 0 && current.Generation() != before.Generation() {
-				continue
-			}
-			n.logf("assistant: Feishu gate config from hub: %v", err)
-			return current
-		}
-		relayGates(&cfg)
-		snap, changed, ok := n.policy.Publish(before, cfg, time.Now())
-		if !ok {
-			if attempt == 0 {
-				continue
-			}
-			return snap
-		}
-		policy, generation, _ := snap.Boundary()
-		n.recordWriteBoundary(policy, snap.Sequence())
-		if changed {
-			go n.refreshRuntimeWriteProfiles(policy, generation)
-		}
+	return n.pullPolicyWithAge(ctx, 0)
+}
+
+func (n *Node) pullPolicyWithAge(ctx context.Context, maxAge time.Duration) execpolicy.Snapshot {
+	n.observeAssistantLarkTransport()
+	if snap := n.policy.Snapshot(); (maxAge > 0 && snap.Fresh(maxAge)) || n.peer == nil {
 		return snap
 	}
-	panic("unreachable")
+	return execpolicy.Refresh(ctx, &n.policy, 10*time.Second, maxAge,
+		func() (*rpc.Peer, uint64, bool, bool) {
+			peer := n.peer
+			if peer == nil {
+				return nil, 0, false, false
+			}
+			n.observeAssistantLarkTransport()
+			epoch, live := peer.TransportEpoch()
+			return peer, epoch, live, true
+		},
+		func(callCtx context.Context, peer *rpc.Peer) (proto.AssistantLark, error) {
+			var cfg proto.AssistantLark
+			if err := peer.Call(callCtx, "assistant.lark", struct{}{}, &cfg); err != nil {
+				return proto.AssistantLark{}, err
+			}
+			relayGates(&cfg)
+			return cfg, nil
+		},
+		n.observeAssistantLarkTransport,
+		func(snap execpolicy.Snapshot, changed bool) {
+			policy, generation, _ := snap.Boundary()
+			n.recordWriteBoundary(policy, snap.Sequence())
+			if changed {
+				go n.refreshRuntimeWriteProfiles(policy, generation)
+			}
+		},
+		func(err error) { n.logf("assistant: Feishu gate config from hub: %v", err) },
+	)
 }
 
 // gateRefreshInterval: how often gatePolicy asks the hub again when a gate's address is missing.

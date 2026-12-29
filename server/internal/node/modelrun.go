@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agygeminidir"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/node/modelrunreg"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate/cmdrules"
@@ -86,7 +87,7 @@ func (n *Node) modelRun(ctx context.Context, params json.RawMessage) (any, error
 	// Resolve the read-only agent decision through the unified Rules engine at
 	// the model-invocation purpose; the resulting family drives the strict
 	// closed-set parse and the registered headless invoker.
-	plan, err := n.resolveLauncherPlan(ctx, p.Launcher, agentexec.ModelInvocation)
+	plan, err := n.resolveLauncherPlan(ctx, proto.Launcher{Name: p.Launcher}, agentexec.ModelInvocation)
 	if err != nil {
 		return nil, fmt.Errorf("model.run: %s: %w", p.Launcher, err)
 	}
@@ -141,6 +142,13 @@ func (n *Node) modelRun(ctx context.Context, params json.RawMessage) (any, error
 // SetDriverRegistry injects the process-level agentexec registry; direct
 // construction and tests use the built-in default.
 func (n *Node) SetDriverRegistry(registry *agentexec.Registry) { n.driverRegistry = registry }
+
+// WithDriverRegistry is the construction-time form of SetDriverRegistry, used
+// by the node process assembly so the descriptor facts are present before the
+// first request resolves a launcher.
+func WithDriverRegistry(registry *agentexec.Registry) NodeOption {
+	return func(n *Node) { n.driverRegistry = registry }
+}
 
 func (n *Node) modelRunRegistry() *agentexec.Registry {
 	if n.driverRegistry != nil {
@@ -444,9 +452,7 @@ if [[ -n "${ZSH_VERSION-}" ]] && (( $+functions[codex] )); then
   functions[__persona_run]=$functions[codex]
 fi
 ` + probeScript("__persona_run")
-	cmd := loginShell(ctx, script)
-	killGroupOnCancel(cmd)
-	out, err := cmd.Output()
+	out, err := oneShot(loginShell(ctx, script)).Output()
 	if err != nil {
 		return Probe{}, err
 	}
@@ -455,7 +461,7 @@ fi
 		return launch, nil
 	}
 	if !ok {
-		return Probe{}, errProbeUnseen
+		return Probe{}, usagequota.ErrProbeUnseen
 	}
 	return launch, nil
 }

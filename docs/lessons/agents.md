@@ -1,5 +1,11 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## A waiting Orca chat can have no blocking requests (#48553)
+
+Check the main agent's state alongside the journal. A Codex asynchronous question leaves the turn running and
+can sit several pages behind newer tool calls. Test a live structured block, a later owner reply and a dismissal
+that changes only the waiting state. Keep the owner's quoted reply separate from approvals restricted to Orca.
+
 ## A partial Cursor login line can follow a ready composer (#39457)
 
 Cursor can leave its composer text in the PTY output before drawing a login prompt. A quiet period can end after
@@ -859,11 +865,17 @@ may legitimately repeat an earlier answer, so retirement follows the landed stre
 - AskUserQuestion: a PermissionRequest hook returning `decision.behavior: allow` + `updatedInput.answers` answers on the user's behalf (real pty on 2.1.319). Persona's PreToolUse lets the terminal dialog open and PermissionRequest waits for the phone; AskUserQuestion keys use only `questions` because an answered input can also carry `annotations` or other extra fields (#19630). PostToolUse completes every waiter of its exact `tool_use_id` in the same session, subagent and tool, even when the event omits the questions. Don't complete by question text or an empty-id wildcard: a late receipt would cancel the next identical question. Keep the PreToolUse pairing by hook attempt: a resume must reuse its assignment, not consume a newer pending id, and overlapping first / resumed requests need the same binding. After a Node replacement, recover only an unambiguous recent transcript tool_use / tool_result; several possible calls hand that ambiguous generation to the terminal and withdraw its restored cards until each PostToolUse arrives, rather than guess or wait for an unmatchable Post. Standby replay must restore Pre / Permission / Post even when stale event reports are filtered, retained for the hook + reconnect lifetime, not the two-minute `hook.decided` dedup window. Don't route receipts through `decisions.decide`: after a phone answer they would be saved for and wrongly suppress that next question (#2382).
 - ExitPlanMode: uses PermissionRequest, not PreToolUse. `allow` must carry `updatedInput` + `updatedPermissions:[{type:setMode,...}]`
   to work; plain `{behavior:allow}` still shows the TUI dialog. `deny` + `message` delivers feedback to the model as tool_result.
+- Ordinary `PermissionRequest` allows must NOT echo back an unmodified `tool_input` as `updatedInput` (#43204, measured on Claude Code 2.1.353):
+  Claude Code re-runs `safetyCheck` / `dangerousRemoval` when `updatedInput` is present and rejects the approved call even if the input is unchanged.
+  Return `{behavior: "allow"}` (with optional `updatedPermissions`) for unmodified ordinary tool, MCP and folded meta-tool allows; reserve
+  `updatedInput` for `AskUserQuestion` (`answers`), `ExitPlanMode` (`PlanAllowDecision`), and edited `PreToolUse` commands (`larkgate_edit.go`).
 - A recorded post-plan mode must reach the interaction, not only the node's session state: the clients' legacy primary actions hard-code different modes. Put `plan_then` on the card, show that one mode, and normalize the answer in the manager as well as the hook so old clients cannot make history disagree with Claude's actual `setMode` (#3784). Terminal decisions use `answered_by: "terminal"`; a dismissal alone also covers other hand-backs and does not prove the source.
 - Every `enforce_readonly` Claude dispatch launches in `default` (ask) mode with `PERSONA_DISPATCH_READONLY=1` and a dedicated wildcard `onFailure: "block"` `PreToolUse` hook (`claude-hooks/readonly` or merged `launcher-settings/readonly-*.json`; older Claude versions that ignore `onFailure` fall back to the hook client's fail-closed denial and the `PermissionRequest` second gate), refusing `EnterPlanMode` and `session.modes` → `plan`, keeping persisted `AppMode: "plan"` for older-node rollback safety, and clamping both `SourcePermission` and reported session rows to `plan`, while the hub keeps sending wire `permission_mode: "plan"` (#4864, #34501). Keeping Claude in Plan Mode contradicts `readonlyguard` because Plan Mode requires writing a plan file (`plansDirectory` cannot leave the workspace root per #32759) and calling `ExitPlanMode` (which cannot be allowed because leaving Plan Mode lifts read-only). Using `bypassPermissions` would drop Claude's `PermissionRequest` → hub capability-rule/card second gate, whereas `default` mode avoids Plan Mode while preserving that second gate (`--allowedTools` pre-allows `assistantwire.AgentOwnTools` plus built-in skill no-ask Bash rules, so `file_transfer`, folded `persona_tool_call`, and any tool reaching `PermissionRequest` if hooks fail or are disabled by project settings are still checked or denied by the hub). As the first gate, `PERSONA_DISPATCH_READONLY=1` / `--dispatch-readonly` routes `PowerShell` to the node and fails closed on invalid JSON, unreachable node, or standby; `readonlyguard` is default-deny (allowing only known read-only built-ins, provably read-only `Bash`, and Persona's exact MCP namespace, deliberately denying `Skill`, `Task`, `Agent` including `Agent(Explore)`, and internal task/output tools such as `TodoWrite`, `TaskCreate`/`TaskUpdate`/`TaskList`/`TaskGet`, and `TaskOutput` because the node cannot verify nested skill, subagent, or local task-file side effects pre-execution); `dispatchReadonlyDecision` runs before muted-session/folder early returns; non-readonly sessions never load the wildcard `onFailure: "block"` hook and never fail closed on missing state; and `DispatchReadonly` is propagated across resume, herdr backfill (including non-plugin merged settings), engine switch, fork/aside, session clear, and secret-ticket wrapping (`withSecretTicket` before `PERSONA_DISPATCH_READONLY=1`), keeping one-shot `fastMode` out of the persisted resume spec. Codex read-only tasks keep the plan-mode sandbox; TRAE CLI and omp start with no mode at all, so the hub must not send `plan`, a default mode or a tier's effort to them, or the node refuses the start (#7559); the work agents pi, cursor and agy (`proto.WorkAgentTypes`) get none either, but the node ignores rather than refuses one, so the hub drops a caller's instead of refusing it (#8151); a read-only task for one of them is refused when it is planned instead, since sending no mode would bypass the node's `plan` refusal and leave only the prompt line (#8316). Name the agents that take no modes (`proto.NoModeAgentTypes`, `proto.WorkAgentTypes`) rather than the ones that do: Paseo providers report the agent `paseo` and take `bypassPermissions` through their bridge (#8141), and an allow-list of Claude and Codex would drop it. If a read-only task is already in plan mode, resolve its `ExitPlanMode` request with a denial and instructions to return findings before registering a card; allowing the exit would lift that constraint. Look up the task's saved `readonly` value, including a reused topic to-do whose plan carries its binding instead of `Todo.PlanID` (#3985).
 - After approving a plan in `herdr`, the `PermissionRequest` hook may not exit promptly, and `interaction.cancel` may not reach hub (2026-11-01: the transcript already had a successful `ExitPlanMode` tool_result, session working, phone still needs_you). On sessions / revs changes, hub reads bounded transcript pages for pending plans and ends them using the matching tool_use_id's tool_result. For old hooks without an id, accept only a unique ExitPlanMode call within 30 seconds before creation, with a result no earlier than card creation. Ambiguous matches, offline nodes, "working" alone, or model text never clear it. A 30-second timer covers lost events; per-card rate limiting and single-flight avoid duplicate disk reads.
   Cleanup only removes stale cards, broadcasts `interaction_resolved`, and records dismissed history; it doesn't fabricate phone approval, permission mode, or answers. A still-waiting hook receives only Dismiss, not allow. New plans, questions / tool permissions aren't affected by old plan results. Regressions: `assistant/fleet_cards_test.go` (missing tool_use_id, cross-page matching, local deny / interrupt, fake approval text, old/new card races, App push and persistence).
 - Tool permissions have the same issue (#3563): answering the terminal permission dialog doesn't end PermissionRequest, leaving the phone card until timeout. Permission cards likewise end from the tool_use_id's tool_result, but require an exact id (don't guess for id-less cards); don't collect phone-answered (claimed) cards, to avoid rewriting resolved as dismissed.
+- Parallel tool calls of one Claude message are written one by one, some after the first call's permission card is up (#45661). They do not show that the agent moved on.
+  A card without a `tool_use_id` ends on its call's own result, or on an item of a later message (`assistant_round`); with a round missing, only the result counts.
 - TRAE startup, identity and history are separate checks (#7559). A new task can work while SQLite-only history remains unreadable.
   Test both retained rollouts and paginated-only history; exclude existing thread IDs before a fresh start, and do not preallocate a Claude ID.
   An Orca workspace can merely contain a terminal that changed directory: derive the TRAE session cwd from its metadata and preserve the real container separately.
@@ -946,7 +958,7 @@ may legitimately repeat an earlier answer, so retirement follows the landed stre
   the model saw the picture but had no file to copy or resize. A line starting with a word (`path: <path>`) stays text, so the node adds one per path for Claude (`keepImagePaths`).
   The apps take only block lines starting with `/` or `~` as photos; reading `path:` lines as photos would show each picture twice next to the transcript's image item.
   The `path:` lines and the block's tags make a message with words more than the two line breaks Claude shows inline (2.1.316 folds a paste with more into `[Pasted text #n +k lines]`, or one over 800 characters),
-  so its box shows `[Image #1][Pasted text #2 +3 lines]`: the stuck-prompt check (`ensureSubmitted`) takes that placeholder after image chips as the message (`pastePlaceholder`, `longPaste`).
+  so its box shows `[Image #1][Pasted text #2 +3 lines]`: the stuck-prompt check (`claude.Confirm`) takes that placeholder after image chips as the message (`pastePlaceholder`, `longPaste`).
 - Startup submission needs the same placeholder recognition as ordinary sends (#4794, Claude Code 2.1.322):
   `stillPrompted` removes `[Image #n]` and `[Pasted text #n +k lines]`; a chip-only draft has no visible words left,
   so using it alone both skips recovery Enter and reports the owned draft as someone else's. Use `pendingPrompt`
@@ -969,7 +981,7 @@ may legitimately repeat an earlier answer, so retirement follows the landed stre
   after readiness waits before re-pasting. The normal and swallowed-Enter real tests must both record exactly
   one image prompt.
 - An image message once remained unsent in Claude's input box (2026-10-31, Claude Code 2.1.206: `[Image #1]` and text in the box, Agent `done`, Enter on the computer sent it).
-  Forty-two later attempts in a separate herdr session (small PNG, 1.8 MB JPEG, saturated CPU) didn't reproduce it; cause unknown. On 11-01 a phone photo did it again. node fallback (`ensureSubmitted`): 2 seconds after sending,
+  Forty-two later attempts in a separate herdr session (small PNG, 1.8 MB JPEG, saturated CPU) didn't reproduce it; cause unknown. On 11-01 a phone photo did it again. node fallback (`claude.Confirm`): 2 seconds after sending,
   read the input box once; if it's still the just-sent text (strip `[Image #n]` / `[Pasted text #n]`, compare the first few words), press Enter once more. If empty or different, press nothing.
   Use only that post-wait read: the first version read immediately and gave up on a mismatch, which missed the 11-01 case (right after pasting the box may not yet contain this text).
 - Codex app-server integration (2026-11-02): Unix sockets carry WebSocket, not JSON-lines; external stdio has no second attach port. Directory discovery doesn't resume; control goes only to the original loaded owner. Unknown / cancelled requests must not send error / decline, which could consume the desktop approval callback. `serverRequest/resolved` withdraws cards as dismissed without fabricating approval; deduplicate using generation and typed request ID together. Generic server errors after send admission aren't "definitely not sent" and must not auto-retry; old outbox operation ids don't expire after one day (`docs/integrations/codex-app-server.md`).
@@ -1252,6 +1264,16 @@ arbitrary hooks or rewrite an existing profile; the extension still owns the pol
 A synthetic real-Claude check on 2.1.322 also rejected a plausible but wrong event attribution: storing an `ssh` command in
 a variable and expanding it as the command did not emit `PermissionRequest` in bypass mode and the command ran. Do not infer
 the prompt's command from elapsed time; capture the hook event or use a known bypass-immune call.
+
+## A box whose text survives ctrl+k ctrl+u may hold Claude's suggestion (2026-12-28, #46483)
+
+Under `NO_COLOR` Claude Code draws its suggested next message exactly like typed text, so the color check called it a
+draft and refused every message. Clear and Send could not help: `ctrl+k` `ctrl+u` empty a draft but do nothing to a
+suggestion, and the refusal offered the same clear again. Don't answer a new look of the suggestion with only another
+color rule. When colors say nothing, or a clear changes nothing, ask the box (`node/boxprobe.go`): a typed character
+replaces a suggestion and joins a draft. Ask only for a message someone sends: a restart that retries in the background would
+keep typing into a box its owner may be using. Forget a remembered draft after clearing it, since a suggestion taken with Tab
+and then cleared comes back with the same words.
 
 ## `--setting-sources project` still reads `~/.claude` as the home's project files (2026-11-12, #5786)
 
@@ -2798,6 +2820,11 @@ passing once capacity is available.
 - When a preflight draft or dialog refusal parks an interrupt attempt, a newly queued answer gets a new interrupt
   channel and a cleared request flag. Otherwise the replacement delivery silently loses its recovery action.
 
+- An action the card offers must work in every delivery state the card is shown in. Skip was offered on queued,
+  unconfirmed and unlisted native questions while the resolve path answered "queued" or refused, so the card could
+  not be closed (#43890). A skip and a delivery attempt take turns on one slot, held until the node's result is
+  applied: a skip is refused while an answer is at the node and never saved around one.
+
 - Keep the delivery phase and accepted-at time in one closed value. Preserve legacy flat JSON through an adapter;
   old undated queued records stay undated, and unknown phases must never reopen an uncertain answer.
 
@@ -3128,7 +3155,7 @@ published idle row. Include that change in the session list key even when no rec
 - **herdr's blocked status lags the screen.** After an interrupt's Esc closed the picker, the next instruction passed
   the node's screen check and was then refused by herdr's `agent.prompt` as `agent_blocked`. When the host refuses a
   Claude prompt as blocked and the screen shows no dialog, read the screen again and retry for a few seconds
-  (`promptPastStaleBlock`). A dialog that appears meanwhile refuses the send as that dialog, and nothing is typed.
+  (`claude.Type`). A dialog that appears meanwhile refuses the send as that dialog, and nothing is typed.
 - To see the real picker, start `claude` in a throwaway `tmux` session in an empty directory and type `/effort`. Its
   footer changes between versions (2.1.325: `←/→ to adjust · Enter to confirm · s for this session only · Esc to
   cancel`), so recognise it by the `Effort` heading and the `←/→ … adjust … Esc … cancel` footer, not by the keys in

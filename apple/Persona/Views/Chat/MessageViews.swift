@@ -26,6 +26,7 @@ extension MarkdownUI.Theme {
                 // (`runFonts`); its ink is `InlineCodeInk`'s. A thin space where it meets a CJK letter (`InlineCodeGap`).
                 FontFamilyVariant(.monospaced)
                 FontSize(.em(ReplyMetrics.inlineCode))
+                MarkdownTracking(points: 0) // monospace keeps neutral tracking, not the prose negative tracking
                 InlineCodeInk()
             }
             .strong { FontWeight(.semibold) }
@@ -113,23 +114,43 @@ extension MarkdownUI.Theme {
     /// The reply's paragraph (also `personaBilingual`'s, with a block's translation under it). Its words and headings',
     /// cells' and list items' (paragraphs too) are drawn with their inline formulas on the baseline (`formulaBaselines`).
     @MainActor static func personaParagraph(_ config: BlockConfiguration) -> some View {
-        // Words a reading surface makes tappable for lookup (#10977, `textLookupSurface`); as they were elsewhere.
-        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).fixedSize(horizontal: false, vertical: true).relativeLineSpacing(.em(ReplyMetrics.lineSpacing))
+        let markdown = config.content.renderMarkdown()
+        // Wide screens cap plain prose at `MarkdownProse.measure`; image-bearing paragraphs opt out inside the helper.
+        return config.label
+            .inlineFormulaSizing(markdown: markdown)
+            .markdownMeasure(markdown)
+            .markdownTracking(.body)
+            .lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).fixedSize(horizontal: false, vertical: true).relativeLineSpacing(.em(ReplyMetrics.lineSpacing))
             .markdownMargin(top: 0, bottom: ReplyMetrics.paragraphBottom)
     }
 
     @MainActor static func personaHeading1(_ config: BlockConfiguration) -> some View {
-        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).markdownMargin(top: ReplyMetrics.heading1.top, bottom: ReplyMetrics.heading1.bottom)
+        let markdown = config.content.renderMarkdown()
+        return config.label
+            .inlineFormulaSizing(markdown: markdown)
+            .markdownMeasure(markdown)
+            .markdownTracking(.title)
+            .lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).markdownMargin(top: ReplyMetrics.heading1.top, bottom: ReplyMetrics.heading1.bottom)
             .markdownTextStyle { FontWeight(.bold); FontSize(.em(ReplyMetrics.heading1.size)) }
     }
 
     @MainActor static func personaHeading2(_ config: BlockConfiguration) -> some View {
-        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).markdownMargin(top: ReplyMetrics.heading2.top, bottom: ReplyMetrics.heading2.bottom)
+        let markdown = config.content.renderMarkdown()
+        return config.label
+            .inlineFormulaSizing(markdown: markdown)
+            .markdownMeasure(markdown)
+            .markdownTracking(.heading)
+            .lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).markdownMargin(top: ReplyMetrics.heading2.top, bottom: ReplyMetrics.heading2.bottom)
             .markdownTextStyle { FontWeight(.semibold); FontSize(.em(1)) }
     }
 
     @MainActor static func personaHeading3(_ config: BlockConfiguration) -> some View {
-        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).markdownMargin(top: ReplyMetrics.heading3.top, bottom: ReplyMetrics.heading3.bottom)
+        let markdown = config.content.renderMarkdown()
+        return config.label
+            .inlineFormulaSizing(markdown: markdown)
+            .markdownMeasure(markdown)
+            .markdownTracking(.heading)
+            .lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).markdownMargin(top: ReplyMetrics.heading3.top, bottom: ReplyMetrics.heading3.bottom)
             .markdownTextStyle { FontWeight(.semibold); FontSize(.em(1)) }
     }
 
@@ -137,7 +158,12 @@ extension MarkdownUI.Theme {
     /// below the third level (the secondary level's size), semibold in the quieter ink, more space above than below.
     /// Its label is built as heading1–3's are: a modifier theirs gains (the style's run fonts, say) belongs here too.
     @MainActor static func minorHeading(_ config: BlockConfiguration) -> some View {
-        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).markdownMargin(top: ReplyMetrics.heading4.top, bottom: ReplyMetrics.heading4.bottom)
+        let markdown = config.content.renderMarkdown()
+        return config.label
+            .inlineFormulaSizing(markdown: markdown)
+            .markdownMeasure(markdown)
+            .markdownTracking(.secondary)
+            .lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).markdownMargin(top: ReplyMetrics.heading4.top, bottom: ReplyMetrics.heading4.bottom)
             .markdownTextStyle {
                 FontWeight(.semibold)
                 FontSize(.em(ReplyMetrics.heading4.size))
@@ -176,7 +202,7 @@ struct MaxWidthLayout: Layout {
 /// leading gutter aligned to the single-line center or multi-line last line, keeping bubble width and height invariant.
 struct UserBubbleGutterLayout: Layout {
     /// The room a bubble leaves on its left at least; a message's pictures leave it too (`MessagePictureBlock`).
-    static let gutter: CGFloat = 48
+    static let gutter: CGFloat = 36
     var gutterMinWidth: CGFloat = UserBubbleGutterLayout.gutter
     var lastLineAnchor: CGFloat = Theme.Space.l + Theme.Space.s
 
@@ -1099,7 +1125,7 @@ struct AssistantText: View, Equatable {
     @Environment(\.assistantCardConversation) private var cardConversation
 
     /// In the new layout's box (not the words between an agent's steps).
-    private var boxed: Bool { layout.on && !quiet }
+    private var boxed: Bool { layout.on && !layout.reading && !quiet }
     /// Keep inline `persona-view` cards directly on the chat canvas instead of nesting them inside the prose box.
     private var splitsCardsOutOfBox: Bool {
         boxed && cardConversation != nil && !AssistantViewBlocks.parse(item.text ?? "").isEmpty
@@ -1748,15 +1774,241 @@ struct StreamingText: View {
 /// characters a frame. Parsing and laying out all of it each time cost a long reply 10–20 ms on the simulator: the
 /// blocks already finished are their own Markdown views that stay as they are (`StreamChunks`), and only the block
 /// being written is parsed and laid out again.
+/// Incremental tail chunker for `StreamingMarkdown`: commits finished blocks once and scans only the active tail on
+/// monotonic appends, producing results identical to `StreamChunks.split(AssistantCardText.replacingCards(text))` and
+/// `Self.mayHaveFormula(text)`.
+nonisolated struct IncrementalStreamChunks: Sendable {
+    struct Output: Equatable, Sendable {
+        var done: [String]
+        var tail: String
+        var hasFormula: Bool
+    }
+
+    private var lastText = ""
+    private var lastOutput = Output(done: [], tail: "", hasFormula: false)
+    private var committedRawPrefix = ""
+    private var committedDone: [String] = []
+    private var committedHasFormula = false
+    private var hasDoubleNewline = false
+    private var wholeDocument = false
+
+    #if DEBUG
+    private(set) var incrementalUpdates = 0
+    private(set) var fullRebuilds = 0
+    #endif
+
+    mutating func update(_ text: String) -> Output {
+        if text == lastText { return lastOutput }
+        if !committedRawPrefix.isEmpty,
+           text.utf8.count >= committedRawPrefix.utf8.count,
+           text.utf8.starts(with: committedRawPrefix.utf8),
+           let suffixStart = text.utf8.index(text.startIndex, offsetBy: committedRawPrefix.utf8.count).samePosition(in: text) {
+            if wholeDocument {
+                return computeFull(text)
+            }
+            if let out = advanceIncrementally(fullText: text, suffixStart: suffixStart) {
+                #if DEBUG
+                incrementalUpdates += 1
+                #endif
+                lastText = text
+                lastOutput = out
+                return out
+            }
+            return computeFull(text)
+        }
+        return computeFull(text)
+    }
+
+    private mutating func computeFull(_ text: String) -> Output {
+        #if DEBUG
+        fullRebuilds += 1
+        #endif
+        committedRawPrefix = ""
+        committedDone = []
+        committedHasFormula = false
+        hasDoubleNewline = false
+        wholeDocument = false
+
+        if let out = advanceIncrementally(fullText: text, suffixStart: text.startIndex) {
+            lastText = text
+            lastOutput = out
+            return out
+        }
+
+        wholeDocument = true
+        let replaced = AssistantCardText.replacingCards(text)
+        let parts = StreamChunks.split(replaced)
+        let out = Output(done: parts.done, tail: parts.tail, hasFormula: Self.mayHaveFormula(text))
+        lastText = text
+        lastOutput = out
+        return out
+    }
+
+    /// Scans only `fullText[suffixStart...]`, advancing `committedRawPrefix` across verified blank-line split boundaries.
+    /// Returns `nil` when card blocks or whole-document syntax (`[ref]: url`, HTML block) require full fallback.
+    private mutating func advanceIncrementally(fullText: String, suffixStart: String.Index) -> Output? {
+        let rawSuffix = fullText[suffixStart...]
+        // Delegate any stream containing assistant card fences to `StreamChunks.split(AssistantCardText.replacingCards(_:))`
+        // so cards whose `fallback` begins with `- `, `> `, `1. `, etc. always split identically.
+        if Self.hasCardMarker(rawSuffix) { return nil }
+
+        // Enforce the exact `StreamChunks.split` fast-return gate before committing any chunk: without a literal
+        // `\n\n` or `\r\n\r\n`, whitespace-only blank lines (e.g. `\n \n`) never split the document.
+        if !hasDoubleNewline {
+            if fullText.contains("\n\n") || fullText.contains("\r\n\r\n") {
+                hasDoubleNewline = true
+            } else {
+                return Output(done: [], tail: fullText, hasFormula: Self.mayHaveFormula(fullText))
+            }
+        }
+
+        // Split `rawSuffix` strictly on UTF-8 byte `0x0A` (`\n`), matching `String.components(separatedBy: "\n")`
+        // so CRLF (`\r\n`) never hides a newline inside a Swift grapheme cluster.
+        let utf8 = fullText.utf8
+        var lineStarts: [String.Index] = [suffixStart]
+        var lineEnds: [String.Index] = []
+        var cursor = suffixStart
+        while cursor < utf8.endIndex {
+            if utf8[cursor] == 0x0A {
+                lineEnds.append(cursor)
+                let next = utf8.index(after: cursor)
+                lineStarts.append(next)
+                cursor = next
+            } else {
+                cursor = utf8.index(after: cursor)
+            }
+        }
+        lineEnds.append(utf8.endIndex)
+        let lineCount = lineStarts.count
+
+        var fence: MarkdownFence?
+        var math = false
+        var blockStartLine = 0
+        var newCommittedLine = 0
+
+        for i in 0..<lineCount {
+            let b = Self.bareLine(in: fullText, from: lineStarts[i], to: lineEnds[i])
+            let t = b.trimmingCharacters(in: .whitespaces)
+            if let f = fence {
+                if f.isClosed(by: t) { fence = nil }
+                continue
+            }
+            if let f = MarkdownFence.opening(t) {
+                fence = f
+                continue
+            }
+            if t == "$$" { math.toggle(); continue }
+            if t == "\\[" { math = true; continue }
+            if t == "\\]" { math = false; continue }
+            if !math, Self.needsWholeDocument(b) { return nil }
+            guard !math, t.isEmpty, i > blockStartLine, i + 1 < lineCount else { continue }
+            let next = Self.bareLine(in: fullText, from: lineStarts[i + 1], to: lineEnds[i + 1])
+            guard !next.isEmpty, !Self.continues(next),
+                  !(i + 2 == lineCount && Self.mayBecomeListItem(next)) else { continue }
+
+            // `fullText[lineStarts[blockStartLine]..<lineEnds[i - 1]]` is a finalized raw block before blank line `i`.
+            let rawBlock = String(fullText[lineStarts[blockStartLine]..<lineEnds[i - 1]])
+            committedDone.append(rawBlock)
+            if !committedHasFormula {
+                committedHasFormula = Self.mayHaveFormula(rawBlock)
+            }
+            blockStartLine = i + 1
+            newCommittedLine = i + 1
+        }
+
+        if newCommittedLine > 0 {
+            let commitEnd = lineStarts[newCommittedLine]
+            committedRawPrefix.append(contentsOf: fullText[suffixStart..<commitEnd])
+            if !committedHasFormula {
+                committedHasFormula = Self.mayHaveFormula(fullText[suffixStart..<commitEnd])
+            }
+        }
+
+        let tailRaw = String(fullText[lineStarts[newCommittedLine]...])
+        let hasFormula = committedHasFormula || Self.mayHaveFormula(tailRaw)
+        return Output(done: committedDone, tail: tailRaw, hasFormula: hasFormula)
+    }
+
+    private static func hasCardMarker(_ text: Substring) -> Bool {
+        text.range(of: AssistantCardText.view, options: .caseInsensitive) != nil
+            || text.range(of: AssistantCardText.card, options: .caseInsensitive) != nil
+    }
+
+    private static func mayHaveFormula(_ text: some StringProtocol) -> Bool {
+        text.contains("$") || text.contains("\\(")
+    }
+
+    /// Slices `fullText[start..<end]` without a trailing `\r` (`0x0D`) byte, staying on scalar boundaries for CRLF.
+    private static func bareLine(in fullText: String, from start: String.Index, to end: String.Index) -> Substring {
+        let utf8 = fullText.utf8
+        if end > start {
+            let prev = utf8.index(before: end)
+            if utf8[prev] == 0x0D {
+                return fullText[start..<prev]
+            }
+        }
+        return fullText[start..<end]
+    }
+
+    private static func continues(_ line: Substring) -> Bool {
+        guard let first = line.first else { return false }
+        if first == " " || first == "\t" || first == ">" { return true }
+        let rest: Substring
+        if "-+*".contains(first) {
+            rest = line.dropFirst()
+        } else {
+            let digits = line.prefix(while: isDigit)
+            guard (1...9).contains(digits.count), let mark = line.dropFirst(digits.count).first, mark == "." || mark == ")" else { return false }
+            rest = line.dropFirst(digits.count + 1)
+        }
+        return rest.first.map { $0 == " " || $0 == "\t" } ?? true
+    }
+
+    private static func mayBecomeListItem(_ line: Substring) -> Bool {
+        if line.count == 1, let c = line.first, "-+*".contains(c) { return true }
+        let digits = line.prefix(while: isDigit)
+        guard (1...9).contains(digits.count) else { return false }
+        let rest = line.dropFirst(digits.count)
+        return rest.isEmpty || rest == "." || rest == ")"
+    }
+
+    private static func isDigit(_ c: Character) -> Bool { ("0"..."9").contains(c) }
+
+    private static let referenceDefinition = try! NSRegularExpression(pattern: #"^\[(?:\\[^\r\n]|[^\]\\\r\n])+\]:"#)
+    private static let htmlBlock = try! NSRegularExpression(pattern: #"^<(?:!--|\?|!\[CDATA\[|![A-Za-z]|/?[A-Za-z][A-Za-z0-9-]*(?:[\t />]|$))"#)
+
+    private static func needsWholeDocument(_ line: Substring) -> Bool {
+        let spaces = line.prefix { $0 == " " }.count
+        guard spaces <= 3, let c = line.dropFirst(spaces).first, c == "<" || c == "[" else { return false }
+        let s = String(line.dropFirst(spaces))
+        let pattern = c == "<" ? htmlBlock : referenceDefinition
+        return pattern.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil
+    }
+
+}
+
+/// Non-observed per-view holder for `IncrementalStreamChunks` with trivial init (P3).
+@MainActor
+private final class StreamChunkCache {
+    var chunker: IncrementalStreamChunks?
+    func split(_ text: String) -> IncrementalStreamChunks.Output {
+        var current = chunker ?? IncrementalStreamChunks()
+        let out = current.update(text)
+        chunker = current
+        return out
+    }
+}
+
 private struct StreamingMarkdown: View {
     var text: String
     @Environment(\.rowMemoScope) private var memoScope
+    @State private var chunkCache = StreamChunkCache()
 
     var body: some View {
         #if DEBUG
         let _ = StreamCadence.shown = text.utf16.count
         #endif
-        let parts = StreamChunks.split(AssistantCardText.replacingCards(text))
+        let parts = chunkCache.split(text)
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(parts.done.enumerated()), id: \.offset) { i, chunk in
                 StreamChunk(text: chunk, scope: memoScope).equatable()
@@ -1768,7 +2020,7 @@ private struct StreamingMarkdown: View {
         }
         .markdownSoftBreakMode(.lineBreak) // as the finished reply (`AssistantText`)
         .environment(\.replyStreaming, true) // its quotes fold once it is done
-        .environment(\.drawsFormulas, InlineFormula.mayBeIn(text)) // formulas on the baseline (#36057)
+        .environment(\.drawsFormulas, parts.hasFormula) // formulas on the baseline (#36057)
         .readingContent()
         .frame(maxWidth: .infinity, alignment: .leading)
     }

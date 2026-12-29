@@ -1,8 +1,8 @@
 # Desktop app and Persona Link
 
-This guide covers the [Electron app](../../desktop/) for macOS and Windows. It loads the hub's web app.
-The [native macOS client](../../apple/Mac/Package.swift) uses Loom and has its own [design and parity plan](../plans/plan-loom-mac.md).
-Both are separate from [Persona Link](../operations/link.md), which connects a computer to the hub.
+This guide covers the [Electron app](../../desktop/) for macOS and Windows, which is the sole desktop client and loads the hub's web app.
+The former Loom-based native macOS client was removed in #45641 ([historical plan](../archive/apple/plan-loom-mac.md)).
+The desktop app is separate from [Persona Link](../operations/link.md), which connects a computer to the hub.
 
 ## Two independent installations
 
@@ -51,6 +51,13 @@ custom navigation callbacks, browsers and older desktop shells keep their existi
 entry, layout or single-server default changes. Older Hub pages are not intercepted: their `will-navigate`
 behavior stays unchanged.
 
+The additive version-1 `hubBadges()` and `onHubBadgesChange(callback)` capabilities expose positive unread counts
+for retained Hub views, keyed by normalized Hub base address without trailing slashes. The switcher menu shows a
+count beside a saved Hub with unread items, and the Assistant avatar's waiting indicator covers unread items on
+another Hub. Browsers and older desktop shells keep the existing menu and avatar behavior. The shell authorizes
+the synchronous snapshot against the calling Hub page and publishes changes only to retained pages still inside
+their own Hub origin and path.
+
 The main process authorizes only the current window's attached main frame inside its Hub origin and path. It
 accepts bounded HTTP(S) addresses without credentials, normalizes the base path and carries only a nonempty,
 valid JSON-array `#hubs=` parameter. Query parameters, tokens and other fragment keys are dropped. Switching to
@@ -68,14 +75,34 @@ default surfaces use opaque theme colors. No new controls or single-Hub layout c
 A new Hub loads in a hidden provisional view. Only a successful load and save commits it to the foreground;
 failure disposes the candidate and leaves the current page and saved connection untouched. At capacity, the
 least recently foreground idle background view is suspended. The foreground and pages reporting live calls or
-recordings are protected; if no idle slot exists the switch is refused. Suspension closes in-memory resources
+recordings or incoming calls are protected; if no idle slot exists the switch is refused. Suspension closes in-memory resources
 without deleting the persistent login partition, so returning loads the Hub with its saved sign-in.
 
 Hub bridge channels bind to each `webContents.ipc`, with exact sender, attached main-frame and Hub path checks.
-Foreground pages own focus-bound actions, dictation, local transcription, file menus and display capture.
-Presence, theme, surface style, zoom and fullscreen changes reach retained views. Dock badges, notch island,
-tray live state and ringing remain foreground-owned in this first step; aggregation and background call
-continuation belong to later steps. The existing active-call/recording switch warning remains.
+Foreground pages own focus-bound actions, dictation, starting local meeting transcription, file menus and display
+capture. Switching Hubs cancels dictation. Calls, recordings, incoming calls and transcription already in progress
+continue in the background without a confirmation prompt. The tray and island send controls to the Hub that owns
+the call or recording, and new calls and meetings start from the foreground Hub. Answering or opening a ringing call
+brings its Hub forward. Declining leaves the foreground where it is. Calls and recordings block latency-based route
+rechecks only on the foreground Hub. Quit confirmation and sleep prevention still cover all retained Hubs.
+
+The Dock or taskbar badge sums the Needs-you counts of retained Hubs. Navigating, closing or losing a Hub's
+renderer clears its contribution. With multiple retained Hubs, notifications and island rows show the Hub name in
+brackets. Clicking one brings its Hub forward and opens the original page without reloading the retained view.
+The island adds the counts across Hubs and shows up to five rows in urgency order, with the foreground Hub first
+among equally urgent rows. Presence, theme, surface style, zoom and fullscreen changes reach retained views.
+
+The desktop Assistant switcher groups assistants by Hub when multiple Hubs are saved and the desktop bridge supplies the current roster. Each
+group shows the Hub status and name, remote assistants keep a neutral built-in avatar for their default assistant, and
+an assistant row switches to that Hub and manager in one transaction. A cold Hub or one without a roster remains a clickable Hub row. The subtitle beside the current assistant includes the current Hub name and its waiting dot includes
+positive counts from other assistants and Hubs. The browser and single-Hub switcher keep their existing layout.
+
+The shell stores at most three recently opened Hub addresses and up to twenty user labels in `desktop-state.json`.
+After the foreground Hub is visible it starts a serial, non-blocking prewarm of recent Hubs. Prewarmed pages stay in
+the background and attach to the native window only when selected, because even a hidden attached view can take
+keyboard focus while loading. This preserves the foreground and LRU order. A failed, offline or TLS-unavailable prewarm
+is discarded silently. Removing a known Hub trims its saved address and label, and replacing the server from Local
+Options resets the recent list to the replacement before prewarm can start.
 
 Saved multi-address candidates are indexed by primary address in `desktop-state.json`'s optional `hubRoutes`
 map; legacy `hub` and active `hubRoute` fields remain readable and writable. Setup updates both, and switching
@@ -138,7 +165,7 @@ On a Mac the desktop app can show the Agents' state at the notch (#7669), as the
     ring stops;
   - the call: its name and clock, **Mute** or **Unmute**, **Hang Up** (red);
   - the recording: the meeting's name, Recording or Paused, **Pause** or **Resume**, **Stop** (red).
-  The Agents' rows follow. A click on a live row's words brings the desktop window forward; its buttons act as the
+  The Agents' rows follow. A click on a live row's words brings its Hub forward; its buttons act as the
   tray's (the bridge's `onLiveAction`, which gains `pause-recording` and `resume-recording`) and the notification's.
   The buttons' words are the app's, in the system's language, as the tray's; a ringing call's come with it, in the
   page's.
@@ -269,11 +296,14 @@ CI has a Linux job (policy tests, the web client's build and the headless accept
 
 `scripts/ci/desktop-smoke.sh` (`node desktop/scripts/smoke-with-hub.mjs [output directory]`) runs a real Electron process against the repository's synthetic hubs. A small local gateway (`desktop/scripts/smoke-gateway.mjs`) serves the built web client the way the hub does: its files, `index.html` for page routes, `/api/` and the WebSocket forwarded to the hub. Every service is on a port the script owns and is stopped by it. The hubs refuse every request without a credential; the app signs in with a temporary pairing code made for the run, through the same `persona://pair` path a person's pairing link takes. It needs `web/dist` (built when missing, which needs Go) and ends with one verdict line; `result.json` holds each scenario's steps, and each scenario's directory its screenshots, per-step details and Electron log.
 
-Four scenarios run, each in its own profile:
+Five scenarios run, each in its own profile:
 
 - **Origin root**, against a hub that lists `desktop_unregister`: the hub's sign-in page, sign-in, then the main chat (light and dark), the Agents list, an Agent session with a waiting card, Inbox and To-dos, each captured once the hub's data is in the page's DOM. With the window closed to the tray, a new Needs-you item from the hub must produce a notification request with the session's title, tag and route, the badge the web's own count, and a click must show the window on that session. Locking withdraws the desktop registration with `unregister_desktop`; unlocking registers again.
 - **Reverse-proxy prefix**, against an older hub: the gateway answers only below the prefix and rewrites `<base>` as the hub does, and any request of the page outside the prefix fails the run. Sign-in, the chat and the Agents list load; an in-hub link meant for a new window stays in the window; an off-hub link, an off-hub navigation and the same origin outside the prefix are refused and handed to the system browser. Locking withdraws the registration by closing the socket.
 - **Hub change**, against two independent hub origins, plus **same-origin prefix to parent**, against a prefixed hub and its origin-root parent: the signed-in local window submits Continue for the second hub; the old window is destroyed before the new one loads, its desktop registration is withdrawn, and the new origin-isolated session signs in. Notification permission, presence, a native notification request and both public login-item methods cross the production preload and IPC on the new hub. With the island on, none of the first hub's agents stay in it after its window is gone, and the second hub's arrive once it signs in (observed on every runner; only a Mac draws it, and there the island's page, loaded from its scheme, shows the first hub's count on its black pill). Closing the original local window in the root scenario also leaves those login-item methods working.
+  The bridge switch also checks a retained round trip without reload, a call and recording continuing across the
+  switch, badge totals before and after navigation, and background notification and island clicks opening the right Hub.
+- **Multi-Hub Assistant switcher** pairs two independent Hubs and checks both groups, status dots, the current Hub subtitle, and the remote Inbox count in the menu and the shell badge. One click selects a named non-default assistant in the retained view without a reload. A second Electron process starts with the same profile and no Hub override. It checks the recent Hub list, the original foreground, and the prewarmed Hub's group. It captures the open menu in light and dark.
 
 The driver, `desktop/scripts/e2e-main.mjs`, is Electron's entry point for the run and then loads the unmodified production main module. It is not part of `dist/`, so it is never packaged; it refuses to run packaged or without its switch, gives the hub renderer nothing and adds no IPC channel. It only watches or replaces the outer edge of the main process:
 
@@ -498,6 +528,6 @@ record; this audit does not backdate a new review or imply a prior one.
 
 ## Migration boundaries
 
-The 2026 migration retired the Xcode target in `apple/project.yml`. The separate [Swift package](../../apple/Mac/Package.swift) now uses the same executable name. Persona Link keeps its own Mac menu bar App and Windows tray (`linktray`) for pairing and the connection, with no notifications; the CLI/service works without the desktop app; Mac uses launchd `com.persona.link`, Windows retains its scheduled task.
+The 2026 migration retired the Xcode target in `apple/project.yml`, and the subsequent Loom-based native Mac client was removed in #45641, leaving the Electron app as the sole desktop client. Persona Link keeps its own Mac menu bar App and Windows tray (`linktray`) for pairing and the connection, with no notifications; the CLI/service works without the desktop app; Mac uses launchd `com.persona.link`, Windows retains its scheduled task.
 
 Remaining platform acceptance, signed/notarized artifacts, Windows installation and a published auto-update belong to the migration issue (#6770), not to a claim that the shell or independent Link packaging completes the migration.

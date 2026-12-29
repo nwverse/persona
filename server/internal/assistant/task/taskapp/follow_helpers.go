@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/softfail"
 )
@@ -590,21 +590,6 @@ func SameOptionalTime(a, b *time.Time) bool {
 	return a.Truncate(time.Microsecond).Equal(b.Truncate(time.Microsecond))
 }
 
-// WaitForRoutedStart keeps the same wait policy for ordinary input and a relayed owner answer.
-func WaitForRoutedStart(done <-chan struct{}, wait time.Duration, relayed bool) error {
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case <-done:
-		return nil
-	case <-timer.C:
-		if relayed {
-			return AgentUnavailable("assistant-tasks.route_starting")
-		}
-		return i18n.Err("assistant-tasks.route_starting")
-	}
-}
-
 // RoutedSuccessorBody identifies the session that took the first message, when known.
 func RoutedSuccessorBody(text string, started proto.Session) map[string]string {
 	body := map[string]string{"text": text, "new_agent": started.SessionID, "new_agent_machine": started.MachineID}
@@ -612,4 +597,14 @@ func RoutedSuccessorBody(text string, started proto.Session) map[string]string {
 		body["machine_id"], body["session_id"] = started.MachineID, started.SessionID
 	}
 	return body
+}
+
+// EmitSoftFailNotice hands write the feed id of res's notice when res asks for one and the task came from a chat.
+// The notice goes to that chat, which has no row of the Agent's turn: write gets a context without the turn anchor
+// its caller's context may carry for the turn's receipt, or a client holds the notice for a row that never arrives
+// and then leaves it under the newest message (#42620).
+func EmitSoftFailNotice(ctx context.Context, res softfail.Result, todoID, origin string, write func(ctx context.Context, feedID string)) {
+	if res.EmitNotice() && origin != "" {
+		write(feedwindow.WithoutTurnAnchor(ctx), res.NoticeFeedID(todoID))
+	}
 }

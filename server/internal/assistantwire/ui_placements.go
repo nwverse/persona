@@ -50,6 +50,13 @@ const (
 	// fold compatibility. Defined in the wire contract ahead of server activation.
 	CapabilityUIPlacementsTimelineV2 = "ui_placements_timeline_v2"
 
+	// CapabilityUIPlacementsTemplatesV1 advertises the built-in Web templates: the batch-exclusive switch_template write
+	// and ?templates=1|layouts on an entry-presentation GET, which adds web_template to the answer. layouts also
+	// returns the effective Web layout of both templates. Omission keeps the old response.
+	CapabilityUIPlacementsTemplatesV1 = "ui_placements_templates_v1"
+	UIPlacementTemplatesQuery         = "templates"
+	UIPlacementTemplatesLayouts       = "layouts"
+
 	// UIPlacementHubHeader is stamped by the Hub on placement requests forwarded over the Manager bus.
 	UIPlacementHubHeader        = "X-Persona-Placement-Hub"
 	UIPlacementChangedType      = "ui_placements_changed"
@@ -59,7 +66,7 @@ const (
 // UIPlacementCapabilities returns the public capability list supported by a live Manager connection.
 func UIPlacementCapabilities(present []string) []string {
 	capabilities := []string{CapabilityUIPlacementsV1}
-	for _, capability := range []string{CapabilityUIPlacementsEntryPresentationV1, CapabilityUIPlacementsTimelineV1, CapabilityUIPlacementsComposerSlotsV1, CapabilityUIPlacementsResolvedV1, CapabilityUIPlacementsPlanV1, CapabilityUIPlacementsUsageV1} {
+	for _, capability := range []string{CapabilityUIPlacementsEntryPresentationV1, CapabilityUIPlacementsTimelineV1, CapabilityUIPlacementsTimelineV2, CapabilityUIPlacementsComposerSlotsV1, CapabilityUIPlacementsResolvedV1, CapabilityUIPlacementsPlanV1, CapabilityUIPlacementsTemplatesV1, CapabilityUIPlacementsUsageV1} {
 		if slices.Contains(present, capability) {
 			capabilities = append(capabilities, capability)
 		}
@@ -73,9 +80,11 @@ func IsUIPlacementCapability(feature string) bool {
 	case CapabilityUIPlacementsV1,
 		CapabilityUIPlacementsEntryPresentationV1,
 		CapabilityUIPlacementsTimelineV1,
+		CapabilityUIPlacementsTimelineV2,
 		CapabilityUIPlacementsComposerSlotsV1,
 		CapabilityUIPlacementsResolvedV1,
 		CapabilityUIPlacementsPlanV1,
+		CapabilityUIPlacementsTemplatesV1,
 		CapabilityUIPlacementsUsageV1:
 		return true
 	default:
@@ -120,9 +129,15 @@ func ValidUIPlacementResolvedQuery(query url.Values) bool {
 	return !requested || len(values) == 1 && UIPlacementHost(values[0]).Valid()
 }
 
+// ValidUIPlacementTemplatesQuery accepts omission, ?templates=1 or ?templates=layouts.
+func ValidUIPlacementTemplatesQuery(query url.Values) bool {
+	return validOptionalOneQuery(query, UIPlacementTemplatesQuery) ||
+		slices.Equal(query[UIPlacementTemplatesQuery], []string{UIPlacementTemplatesLayouts})
+}
+
 // ValidUIPlacementQueries validates every optional query parameter on the placement routes.
 func ValidUIPlacementQueries(query url.Values) bool {
-	return ValidUIPlacementTimelineQuery(query) && ValidUIPlacementComposerSlotsQuery(query) && ValidUIPlacementResolvedQuery(query)
+	return ValidUIPlacementTimelineQuery(query) && ValidUIPlacementComposerSlotsQuery(query) && ValidUIPlacementResolvedQuery(query) && ValidUIPlacementTemplatesQuery(query)
 }
 
 // UIPlacementQueriesSupported reports whether capabilities cover every optional query parameter in query.
@@ -130,7 +145,8 @@ func UIPlacementQueriesSupported(query url.Values, capabilities []string) bool {
 	return (!query.Has("view") || slices.Contains(capabilities, CapabilityUIPlacementsEntryPresentationV1)) &&
 		(!query.Has(UIPlacementTimelineQuery) || slices.Contains(capabilities, CapabilityUIPlacementsTimelineV1)) &&
 		(!query.Has(UIPlacementComposerSlotsQuery) || slices.Contains(capabilities, CapabilityUIPlacementsComposerSlotsV1)) &&
-		(!query.Has(UIPlacementResolvedQuery) || slices.Contains(capabilities, CapabilityUIPlacementsResolvedV1))
+		(!query.Has(UIPlacementResolvedQuery) || slices.Contains(capabilities, CapabilityUIPlacementsResolvedV1)) &&
+		(!query.Has(UIPlacementTemplatesQuery) || slices.Contains(capabilities, CapabilityUIPlacementsTemplatesV1))
 }
 
 func validOptionalOneQuery(query url.Values, key string) bool {
@@ -151,6 +167,15 @@ type UIPlacementChangedEvent struct {
 // UIPlacementEventType identifies the placement invalidation envelope on the WebSocket.
 type UIPlacementEventType string
 
+// UIPlacementOpSwapCustom is a Web-only singleton carried by the existing patch envelope.
+const UIPlacementOpSwapCustom UIPlacementOpOp = "swap_custom"
+
+// UIPlacementWebTemplate adds the Web recovery flag to the shared template description.
+type UIPlacementWebTemplate struct {
+	UIPlacementTemplateState
+	UIPlacementCustomRecovery
+}
+
 // UIPlacementState contains the accepted layout, the previewable recommendation and the effective
 // Manager projections for the shared scopes and any projectable scopes named in the layout or recommendation.
 // ProtectedUndo is present only while the current revision still matches the latest grouped adoption commit.
@@ -165,4 +190,6 @@ type UIPlacementState struct {
 	// Resolved holds the server-computed effective layout for all form factors of the requested host when negotiated
 	// with ?resolved=<host>&view=ui_placements_entry_presentation_v1. Omitted on legacy requests.
 	Resolved []UIPlacementResolvedBucket `json:"resolved,omitempty"`
+	// WebTemplate tells which Web arrangement is in effect when negotiated with ?templates=. Omitted otherwise.
+	WebTemplate *UIPlacementWebTemplate `json:"web_template,omitempty"`
 }

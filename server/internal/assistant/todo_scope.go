@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/http"
@@ -10,9 +11,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
+	"github.com/nwverse/persona/server/internal/assistant/sidebar"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/routes"
+	"github.com/nwverse/persona/server/internal/assistant/task/supervisionpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/todo/timeline/timelinewire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -282,43 +287,13 @@ func (s *Service) todoVerdictsWithCopies(ctx context.Context, ids []string, gone
 // todoEvidenceNow is the evidence of the to-dos to decide: ids, and to each its steps and the to-dos on its brief (kin), until
 // none is new. nil is one not kept.
 func (s *Service) todoEvidenceNow(ids []string, gone, copied map[string]Todo) (ev map[string]*todoEvidence, kin func(id string, each func(string))) {
-	briefs := s.briefLinksNow()
-	ev = map[string]*todoEvidence{}
+	briefs := s.briefLinksWith(gone)
 	var steps map[string][]string // by the to-do they are steps of
-	kin = func(id string, each func(string)) {
-		if ev[id] == nil {
-			return
-		}
-		for _, c := range steps[id] {
-			each(c)
-		}
-		for mate := range briefs.On[briefs.Of[id]] {
-			each(mate)
-		}
-	}
 	s.todos.mu.RLock()
 	defer s.todos.mu.RUnlock()
 	steps = fleetinventory.Steps(s.todos.todos, gone, func(t *Todo) string { return t.PartOf }, func(t Todo) string { return t.PartOf })
-	for queue := slices.Clone(ids); len(queue) > 0; queue = queue[1:] {
-		id := queue[0]
-		if _, ok := ev[id]; ok {
-			continue
-		}
-		if t, ok := s.todos.todos[id]; ok {
-			ev[id] = evidenceOf(t)
-		} else if t, ok := gone[id]; ok {
-			ev[id] = evidenceOf(&t)
-		} else {
-			ev[id] = nil
-			continue
-		}
-		if cp, ok := copied[id]; ok {
-			mergeEvidence(ev[id], &cp)
-		}
-		ev[id].conversations = append(ev[id].conversations, briefs.Convs[briefs.Of[id]]...)
-		kin(id, func(k string) { queue = append(queue, k) })
-	}
-	return ev, kin
+	return records.Evidence(ids, s.todos.todos, gone, copied, steps, briefs.Of, briefs.On, briefs.Convs, evidenceOf, mergeEvidence,
+		func(e *todoEvidence, refs []string) { e.conversations = append(e.conversations, refs...) })
 }
 
 // toldHost is what the book of the to-dos extensions may be told of by name on sessions and cards asks (fleetinventory.ToldBook).
@@ -337,8 +312,9 @@ func (h toldHost) Evidence(ids []string, e *fleetinventory.ToldEvidence) {
 	}
 }
 
-func (h toldHost) Dirs(sessions map[string]bool) map[string][]string {
-	return h.s.sessionRuns(sessions).Spaces()
+func (h toldHost) Dirs(sessions map[string]bool) (map[string][]string, error) {
+	runs, err := h.s.sessionRunsOf(h.Context(), sessions)
+	return runs.Spaces(), err
 }
 
 func (h toldHost) History(ctx context.Context, ids []string) (map[string][]string, error) {
@@ -358,11 +334,7 @@ func (h toldHost) ShownSpaces(ctx context.Context) (map[string]bool, bool) {
 }
 
 func (h toldHost) Cards(machine string) []string {
-	f := &h.s.fleet
-	f.mu.Lock()
-	cards := fleetinventory.CardsOn(machine, f.interactions, func(p *pending) proto.Interaction { return p.ix })
-	f.mu.Unlock()
-	return fleetinventory.CardTodos(cards, h.s.sessionRuns)
+	return fleetinventory.CardTodos(h.s.fleet.cardsOn(machine), h.s.sessionRuns)
 }
 
 func (h toldHost) Retell(machine string) {
@@ -432,7 +404,10 @@ func (s *Service) extensionRows(ctx context.Context, list []listedTodo, p todoPr
 	for i := range list {
 		ids[i] = list[i].ID
 	}
-	verdicts, storeErr := s.todoVerdictsRead(ctx, ids, nil, read)
+	if p.historicalEvidence == nil {
+		p.historicalEvidence = historicalRows(list)
+	}
+	verdicts, storeErr := s.todoVerdictsRead(ctx, ids, p.historicalEvidence, read)
 	out := make([]listedTodo, 0, len(list))
 	for _, t := range list {
 		switch v, decided := verdicts[t.ID]; {
@@ -536,12 +511,9 @@ func (s *Service) todoScoped(fn http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *Service) todoScopedWith(fn http.HandlerFunc, allowed func(http.ResponseWriter, *http.Request, string, bool) bool) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
+	return s.taskItemWindow(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
 		if r.Header.Get(RoleHeader) == roleExtension {
-			ctx, id := r.Context(), r.PathValue("id")
-			if !s.todosReadable(ctx, w) {
-				return
-			}
 			s.todos.mu.RLock()
 			_, kept := s.todos.todos[id]
 			s.todos.mu.RUnlock()
@@ -550,7 +522,7 @@ func (s *Service) todoScopedWith(fn http.HandlerFunc, allowed func(http.Response
 			}
 		}
 		fn(w, r)
-	}
+	})
 }
 
 // todoDecisionVerdict is todoVerdicts' of the event n (todo.decision or leader.report; todoShown for any other event):
@@ -657,21 +629,13 @@ func (s *Service) todoTakeRefused(ctx context.Context, mid string, c proto.Sessi
 	if s.trackPolicy(ctx, runSpace(c)).HidesFromExtensions() {
 		return true
 	}
-	var holders []string
-	s.todos.mu.RLock()
-	for id, t := range s.todos.todos {
-		if slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
-			return a.MachineID == mid && a.SessionID == c.SessionID
-		}) {
-			holders = append(holders, id)
-		}
-	}
-	s.todos.mu.RUnlock()
-	if len(holders) == 0 {
-		return false
-	}
-	hidden := s.todosHidden(ctx, holders, nil)
-	return slices.ContainsFunc(holders, func(id string) bool { return hidden[id] })
+	b := &s.todos
+	return b.window.RefuseTake(ctx, mid, c.SessionID, &b.mu, &b.todos, func(t *Todo) bool {
+		return slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.MachineID == mid && a.SessionID == c.SessionID })
+	}, func(ids []string) bool {
+		verdicts, err := s.todoVerdictsRead(ctx, ids, nil, nil)
+		return err != nil || slices.ContainsFunc(ids, func(id string) bool { v, ok := verdicts[id]; return !ok || v != todoShown })
+	})
 }
 
 // takeComputer is how computer mid stands when a take finds no run of it listed (PUT …/agents/{mid}/{sid}), getErr
@@ -680,22 +644,15 @@ func (s *Service) todoTakeRefused(ctx context.Context, mid string, c proto.Sessi
 // manager's own fleet answers a computer that left from what it last listed, so its connection is read, never only
 // the read's error.
 func (s *Service) takeComputer(ctx context.Context, mid string, getErr error) string {
-	switch {
-	case errors.Is(getErr, ErrNoDevice):
-		return standingComputerRemoved
-	case getErr != nil:
-		return standingComputerOffline
-	case s.fleetOn():
+	if getErr != nil {
+		return sidebar.ReadFailureStanding(getErr, ErrNoDevice)
+	}
+	if s.fleetOn() {
 		return s.computerState(mid).state
 	}
 	ctx, cancel := context.WithTimeout(ctx, agentStartListTimeout)
 	defer cancel()
-	for _, d := range s.devices(ctx) {
-		if d.ID == mid && !d.Online && !d.Reachable {
-			return standingComputerOffline
-		}
-	}
-	return ""
+	return sidebar.InventoryStanding(s.deviceWithErr(ctx, mid))
 }
 
 // spaceTakeRefused says whether an extension's token may not link space mid/space to to-do id: the space is another
@@ -758,4 +715,94 @@ func (s *Service) keepLinksLocked(id, machine, key string, keep db.KeptLinks) {
 			delete(s.todos.activeBySession, run)
 		}
 	}
+}
+
+// What the work domain answers about a to-do's privacy and who follows it up. The outbound gate and the custody boundary
+// ask only this (outboundHost); the to-dos and their rules stay here until the work domain has a package of its own.
+
+// todoPolicy applies source privacy; isolated tasks follow their durable execution.
+func (s *Service) todoPolicy(ctx context.Context, t Todo) sceneuse.TrackPolicy {
+	space, known := s.todoSourceSpace(ctx, t)
+	if _, isolated := taskConversationBinding(t); isolated && !known {
+		return sceneuse.StrictPolicy()
+	}
+	return s.trackPolicy(ctx, space)
+}
+
+// todoSourceSpace uses the durable execution for isolated tasks, including older rows with a main or empty origin.
+func (s *Service) todoSourceSpace(ctx context.Context, t Todo) (string, bool) {
+	if binding, isolated := taskConversationBinding(t); isolated {
+		if binding.SessionID == "" {
+			return "", false
+		}
+		return s.conversationSpace(ctx, binding.SessionID)
+	}
+	return s.selfSpace(ctx, t.Origin)
+}
+
+// todoPolicyBlocked reports whether task t originates from, links to, or is supervised by an
+// isolated/redacting track (by live session space across machines, linked spaces, or noted
+// conversation space; store errors fail closed).
+func (s *Service) todoPolicyBlocked(ctx context.Context, hintMachine string, t Todo, toMain ...bool) bool {
+	if s.todoPolicy(ctx, t).BlocksTaskTransfer(toMain...) {
+		return true
+	}
+	for _, sp := range t.Spaces {
+		for _, slug := range []string{sp.Space, identity.SpaceAt(sp.Space)} {
+			if s.trackPolicy(ctx, slug).BlocksTaskTransfer(toMain...) {
+				return true
+			}
+		}
+	}
+	ids := []string{t.Origin}
+	if t.Supervision != nil && t.Supervision.Supervisor != t.Origin {
+		ids = append(ids, t.Supervision.Supervisor)
+	}
+	ids = slices.DeleteFunc(ids, func(id string) bool { return id == "" })
+	for _, id := range ids {
+		if s.sessionSpacePolicyBlocked(ctx, hintMachine, id, toMain...) {
+			return true
+		}
+	}
+	if len(ids) == 0 {
+		return false
+	}
+	noted, err := s.readNotedSpaces(ctx, ids)
+	return err != nil || slices.ContainsFunc(ids, func(id string) bool {
+		return s.trackPolicy(ctx, noted[id]).BlocksTaskTransfer(toMain...)
+	})
+}
+
+// openTaskRestricted is todoPolicyBlocked of the open task Agent or conversation machine/session is on; false with none.
+func (s *Service) openTaskRestricted(ctx context.Context, home, machine, session string, toMain bool) bool {
+	t, open := s.openTodoOfAgent(machine, session)
+	return open && s.todoPolicyBlocked(ctx, home, t, toMain)
+}
+
+// followsOpenTask says whether conversation follows up the open task machine/session is on, and whether there is one. A
+// task no conversation opened is nobody's.
+func (s *Service) followsOpenTask(conversation, machine, session string) (follows, open bool) {
+	t, open := s.openTodoOfAgent(machine, session)
+	return open && t.Origin != "" && cmp.Or(supervisorOf(t), t.Origin) == conversation, open
+}
+
+// taskForCaller is to-do id as conversation stands to it, for a write of its own.
+func (s *Service) taskForCaller(ctx context.Context, home, conversation, id string) (outboundonce.Task, bool, error) {
+	t, found, err := s.todo(ctx, id)
+	if err != nil || !found {
+		return outboundonce.Task{}, false, err
+	}
+	agents := make([][2]string, len(t.Agents))
+	for i, a := range t.Agents {
+		agents[i] = [2]string{a.MachineID, a.SessionID}
+	}
+	restricted := s.todoPolicyBlocked(ctx, home, t, true)
+	owned := supervisionpolicy.OwnsTask(conversation, t.Origin, supervisorOf(t), t.DirectionID, t.ConversationID, s.governsSpaceTask(ctx, conversation, t))
+	return outboundonce.NewTask(restricted, owned, t.Origin, []string{t.DirectionID, t.ConversationID}, agents), true, nil
+}
+
+// taskRestricted is todoPolicyBlocked of to-do id, for the main conversation too; false when there is none.
+func (s *Service) taskRestricted(ctx context.Context, home, id string) (bool, error) {
+	t, found, err := s.todo(ctx, id)
+	return found && s.todoPolicyBlocked(ctx, home, t, true), err
 }

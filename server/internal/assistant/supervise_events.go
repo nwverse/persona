@@ -356,6 +356,9 @@ func (s *Service) noteOwnerWait(ctx context.Context, t Todo, work time.Time, rea
 	if len(runs) > 0 {
 		run = runs[0]
 	}
+	if directiveAt := s.turnDirectiveAt(ctx, t.ID); !directiveAt.IsZero() && !work.After(directiveAt) {
+		return true
+	}
 	e, ok := s.turnOf(ctx, t.ID)
 	closed, keepAutoHold, untold := false, false, false
 	g := superviseSignal{Todo: t.ID, Kind: sigIdle, Key: work.UTC().Format(time.RFC3339Nano), Detail: ownerWaitDetail(reason)}
@@ -364,7 +367,7 @@ func (s *Service) noteOwnerWait(ctx context.Context, t Todo, work time.Time, rea
 		// otherwise a late judgment can recreate Waits after acceptance and then be closed with that wait still live.
 		closed = current.DoneAt != nil || reviewClosedSince(current.Supervision, work)
 		keepAutoHold = ok && e.State == turnDone && e.Work.Equal(work) && current.automaticReviewFollowsTurn(e.RecoveredEndAt, work)
-		return !closed && (current.Supervision.state(current) != reviewNeedsUser || !s.currentDecisionCardPending(current))
+		return !closed && (current.Supervision.state(current) != reviewNeedsUser || !s.accept.DecisionPending(current.ID, taskFacts(current)))
 	}, func(v *Supervision) bool {
 		if v.State == reviewUserCheck || v.Waits != nil && v.Waits.Work.Equal(work) && v.ResumedAt == nil {
 			untold = v.State != reviewUserCheck && ok && e.State == turnDone && e.Work.Equal(work) && !e.Signal.matches(g) // a manager stopped right after saving it

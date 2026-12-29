@@ -38,7 +38,8 @@ vi.mock("./router", () => ({ navigate: vi.fn() }));
 vi.mock("./edge-auth", async (actual) => ({ ...(await actual<typeof import("./edge-auth")>()), reloadForSignIn: vi.fn(() => true) }));
 vi.mock("../ui/atoms", async (actual) => ({ ...(await actual<typeof import("../ui/atoms")>()), toast: vi.fn() }));
 
-import { acceptOutgoing, arrived, canRecoverEdgeAuthToDraft, checkOutbox, conversationSwitching, degradePendingToUnconfirmed, entryReason, FAILED_RETENTION_MS, failureText, forgetOutgoing, askPersona, discardOutbox, inSendOrder, isFastSettleCommand, keepFailed, keepOutgoing, notePendingHandoff, noteSent, noteWritten, outboxMessage, outboxWhileLoading, placeFailed, pruneOutboxBefore, queueToSession, registerOutboxRecheck, resetOutboxClaimsForTests, resetRestoredForTests, restoreOutbox, retryCompactionWaiters, retryOutbox, retryOutboxEntry, sendToSession, waitsForCompaction, settle, settleOutbox, SENT_GRACE_MS, startOutboxRechecks, type OutboxEntry } from "./outbox";
+import { acceptOutgoing, arrived, canRecoverEdgeAuthToDraft, checkOutbox, conversationSwitching, degradePendingToUnconfirmed, entryReason, FAILED_RETENTION_MS, failureText, forgetOutgoing, discardOutbox, inSendOrder, isFastSettleCommand, keepFailed, keepOutgoing, noteWritten, outboxMessage, outboxWhileLoading, placeFailed, pruneOutboxBefore, registerOutboxRecheck, resetOutboxClaimsForTests, resetRestoredForTests, restoreOutbox, retryCompactionWaiters, retryOutbox, retryOutboxEntry, waitsForCompaction, settle, settleOutbox, SENT_GRACE_MS, startOutboxRechecks, type OutboxEntry } from "./outbox";
+import { askPersona, notePendingHandoff, noteSent, queueToSession, sendToSession } from "./outbox-ask";
 import { normalizeWords } from "./echo";
 import {
   IN_DOUBT_AUTO_CHECK_MAX_AGE_MS,
@@ -2390,6 +2391,24 @@ describe("messages kept across a reload", () => {
     expect(canRecoverEdgeAuthToDraft({ text: "edited prompt", images: [], reuseImagesFromItemId: "item-1" })).toBe(false);
     expect(canRecoverEdgeAuthToDraft({ text: "edited prompt", images: [], editGroupId: "grp-1" })).toBe(false);
     expect(canRecoverEdgeAuthToDraft({ text: "rewound prompt", images: [], afterRewind: true })).toBe(false);
+  });
+
+  it("skips corrupt or null localStorage entries instead of aborting restoreOutbox and pruneOutboxBefore", () => {
+    const now = Date.now();
+    store.set("outbox-msg:m/s/corrupt-json", "{broken");
+    store.set("outbox-msg:m/s/null-entry", "null");
+    store.set("outbox-msg:m/s/valid-sent", JSON.stringify({ id: "valid-sent", text: "still recoverable", at: now, state: "sent", acceptedAt: now }));
+    store.set("outbox-msg:m/s/old-failed", JSON.stringify({ id: "old-failed", text: "expired before clear", at: now - 10_000, state: "failed" }));
+
+    restoreOutbox("m", "s");
+    expect(outbox()["m/s"]?.map((e) => e.id)).toEqual(["old-failed", "valid-sent"]);
+
+    reload();
+    store.set("outbox-msg:m/s/corrupt-json", "{broken");
+    store.set("outbox-msg:m/s/null-entry", "null");
+    store.set("outbox-msg:m/s/old-failed", JSON.stringify({ id: "old-failed", text: "expired before clear", at: now - 10_000, state: "failed" }));
+    expect(pruneOutboxBefore("m", "s", now)).toBe(1);
+    expect(store.has("outbox-msg:m/s/old-failed")).toBe(false);
   });
 });
 

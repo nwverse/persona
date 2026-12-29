@@ -334,9 +334,9 @@ func (f *AgyFold) addWithMode(raw []byte, metaOnly bool) {
 			updatesRunning := false
 			if floor >= 0 {
 				prev := Steps[floor]
-				if prev.seq == step.seq && step.typ == prev.typ && prev.createdAt == step.createdAt {
+				if prev.seq == step.seq && stepType(step.typ) == stepType(prev.typ) && prev.createdAt == step.createdAt {
 					updatesRunning = liveStatus(prev.status)
-					if prev.typ == "GENERIC" {
+					if stepType(prev.typ) == "GENERIC" {
 						step.backgroundStart = prev.backgroundStart
 						if step.backgroundStart == "" && updatesRunning && BackgroundNotice(prev.content) != "" {
 							step.backgroundStart = prev.content
@@ -353,12 +353,20 @@ func (f *AgyFold) addWithMode(raw []byte, metaOnly bool) {
 			} else if step.seq < last.seq && (updatesRunning || step.backgroundStart != "") {
 				// An earlier RUNNING step (such as a background tool call) finished after later Steps were logged.
 				// Update it in place without treating it as a Branch rewind or discarding later Steps.
+				// Ordinary live step completions keep rev.native unchanged so PanePollWatch delivers the
+				// update in place via StepHashes (#12692). Background task updates (which can complete outside
+				// a cold reconnect's trailing-turn replay window) and failures/cancellations that drop or
+				// replace projected item IDs still advance rev.native so watchers reconcile cleanly.
 				step.branch = Steps[floor].branch
 				step.key = Steps[floor].key
+				if !metaOnly && step.rendered != Steps[floor].rendered && (step.backgroundStart != "" || stepReplacesProjectedItems(step)) {
+					sum := sha256.Sum256(line)
+					rev.native = fmt.Sprintf("%x", sum[:10])
+				}
 				Steps[floor] = step
 				continue
 			} else {
-				if step.seq < last.seq || step.typ != last.typ || step.createdAt != last.createdAt {
+				if step.seq < last.seq || stepType(step.typ) != stepType(last.typ) || step.createdAt != last.createdAt {
 					rev.branch = Digest(rev.branch + "\n" + string(line))
 					rev.native = ""
 				} else if !metaOnly && !liveStatus(last.status) && step.rendered != last.rendered {
@@ -373,7 +381,8 @@ func (f *AgyFold) addWithMode(raw []byte, metaOnly bool) {
 		}
 		// Pane item IDs mix in the conversation to isolate pane switches; suffixes survive completions.
 		step.branch = rev.branch
-		if !metaOnly || step.typ == "USER_INPUT" || step.typ == "CHECKPOINT" || (step.typ == "PLANNER_RESPONSE" && slices.ContainsFunc(step.toolCalls, func(tc *AgyToolCall) bool {
+		typ := stepType(step.typ)
+		if !metaOnly || typ == "USER_INPUT" || typ == "CHECKPOINT" || (typ == "PLANNER_RESPONSE" && slices.ContainsFunc(step.toolCalls, func(tc *AgyToolCall) bool {
 			return tc != nil && strings.TrimPrefix(strings.TrimSpace(tc.name), "default_api:") == "invoke_subagent"
 		})) {
 			step.key = strconv.Itoa(step.seq) + "@" + Digest(conversation+"\n"+step.createdAt+"\n"+rev.branch)
@@ -410,6 +419,17 @@ func isAgyCancelledErrorStep(step AgyStep) bool {
 	return promptnotice.CancelledErrorStep(step.typ, step.status)
 }
 
+func stepReplacesProjectedItems(step AgyStep) bool {
+	switch stepType(step.typ) {
+	case "PLANNER_RESPONSE":
+		return promptnotice.PlannerStepFailure(step.status, step.error, step.content, len(step.toolCalls) > 0).Kind() != ""
+	case "ERROR_MESSAGE":
+		return isAgyInterruptedStep(step) || isAgyCancelledErrorStep(step)
+	default:
+		return false
+	}
+}
+
 func isAgyCompactCommand(text string) bool { return agytext.IsCompactCommand(text) }
 
 func agyWorkspaceCwd(raw string) string { return agytext.WorkspaceCwd(raw) }
@@ -442,14 +462,19 @@ func (s AgyStep) WakeKey() string {
 }
 
 func exportedWork(step AgyStep) bool {
-	if step.typ == "GENERIC" || step.typ == "CHECKPOINT" || len(step.toolCalls) > 0 {
+	typ := stepType(step.typ)
+	if typ == "GENERIC" || typ == "CHECKPOINT" || len(step.toolCalls) > 0 {
 		return true
 	}
-	return step.typ == "PLANNER_RESPONSE" && strings.TrimSpace(step.content) != ""
+	return typ == "PLANNER_RESPONSE" && strings.TrimSpace(step.content) != ""
 }
 
 func ExplicitInput(step AgyStep) bool {
-	return step.typ == "USER_INPUT" && (step.source == "" || step.source == "USER_EXPLICIT")
+	if stepType(step.typ) != "USER_INPUT" {
+		return false
+	}
+	src := stepSource(step.source)
+	return src == "" || src == "USER_EXPLICIT"
 }
 
 func StepIndex(step AgyStep) int {
@@ -460,7 +485,7 @@ func StepIndex(step AgyStep) int {
 }
 
 func duplicateNotFound(step AgyStep) bool {
-	if step.typ != "ERROR_MESSAGE" {
+	if stepType(step.typ) != "ERROR_MESSAGE" {
 		return false
 	}
 	messages := []string{step.content, step.error}
@@ -535,17 +560,18 @@ func filterRetriedInputs(Steps []AgyStep, retries *agyinput.Retries) []AgyStep {
 					hidden[i] = true
 					continue
 				}
+				typ := stepType(step.typ)
 				warning := strings.HasPrefix(strings.TrimSpace(step.content), "⚠ ") && assistantwire.BareNotFound(step.content)
 				// An empty follow-up planner must not clear a concrete error.
-				if afterFailure && step.typ == "PLANNER_RESPONSE" && step.error == "" && len(step.toolCalls) == 0 &&
-					step.thinking == "" && (stepIsDone(step.status) || stepStatus(step.status) == "FINISHED") &&
+				if afterFailure && typ == "PLANNER_RESPONSE" && step.error == "" && len(step.toolCalls) == 0 &&
+					step.thinking == "" && stepIsDone(step.status) &&
 					(strings.TrimSpace(step.content) == "" || warning) {
 					hidden[i] = true
 					continue
 				}
-				afterFailure = step.typ == "ERROR_MESSAGE" && (step.error != "" || step.content != "") ||
-					step.typ == "PLANNER_RESPONSE" && step.error != ""
-				if step.typ == "PLANNER_RESPONSE" && warning {
+				afterFailure = typ == "ERROR_MESSAGE" && (step.error != "" || step.content != "") ||
+					typ == "PLANNER_RESPONSE" && step.error != ""
+				if typ == "PLANNER_RESPONSE" && warning {
 					warnings[i] = true
 					continue
 				}
@@ -558,7 +584,7 @@ func filterRetriedInputs(Steps []AgyStep, retries *agyinput.Retries) []AgyStep {
 			}
 			// As in the companion's withoutRetriedInputs: a non-401 error between the owner and the retried
 			// input stays visible; only exported work, an out-of-window step or another explicit input stops the scan.
-			if !marker.IsNotFound() && step.typ == "ERROR_MESSAGE" && hasAt && atMs <= marker.RetriedAt() && agyinput.Transient401(step.error, step.content) {
+			if !marker.IsNotFound() && stepType(step.typ) == "ERROR_MESSAGE" && hasAt && atMs <= marker.RetriedAt() && agyinput.Transient401(step.error, step.content) {
 				hidden[i] = true
 			}
 		}
@@ -677,13 +703,14 @@ func MapHistory(Steps []AgyStep, fallback time.Time, receipts map[string]bool) A
 		}
 		// Per the companion projection, a system message starts a new exchange only once work resumes.
 		// Block -1 precedes that work at its sequence, even if a watch already passed the notification.
+		typ := stepType(step.typ)
 		plannerText := ""
-		if step.typ == "PLANNER_RESPONSE" {
+		if typ == "PLANNER_RESPONSE" {
 			plannerText = strings.TrimSpace(agyAssistantText(step.content))
 		}
-		plannerWork := step.typ == "PLANNER_RESPONSE" && (plannerText != "" ||
+		plannerWork := typ == "PLANNER_RESPONSE" && (plannerText != "" ||
 			strings.TrimSpace(step.thinking) != "" || len(step.toolCalls) != 0)
-		if plannerWork || step.typ == "GENERIC" || (step.typ == "ERROR_MESSAGE" && !isAgyInterruptedStep(step)) {
+		if plannerWork || typ == "GENERIC" || (typ == "ERROR_MESSAGE" && !isAgyInterruptedStep(step) && !isAgyCancelledErrorStep(step)) {
 			observed := false
 			if delivered != "" && len(receipts) > 0 {
 				link := priorWakeKey + " " + step.WakeKey()
@@ -697,7 +724,7 @@ func MapHistory(Steps []AgyStep, fallback time.Time, receipts map[string]bool) A
 					Role: "system", Kind: proto.KindNotice, Wake: true, Text: transcript.BackgroundTaskUpdate})
 			}
 			delivered, notified = "", false
-			if step.typ == "PLANNER_RESPONSE" && stepIsDone(step.status) && step.error == "" && plannerText != "" && len(step.toolCalls) == 0 {
+			if typ == "PLANNER_RESPONSE" && stepIsDone(step.status) && step.error == "" && plannerText != "" && len(step.toolCalls) == 0 {
 				delivered = step.key
 				if len(receipts) > 0 {
 					priorWakeKey = step.WakeKey()
@@ -706,12 +733,12 @@ func MapHistory(Steps []AgyStep, fallback time.Time, receipts map[string]bool) A
 		}
 		// A call's result follows its planner step. One that never came (interrupted, dropped) must not stay queued
 		// to take the next result, which would shift every later result onto the wrong call.
-		pairing.ObserveType(step.typ)
-		switch step.typ {
-		case "SYSTEM_MESSAGE", "CORTEX_STEP_TYPE_SYSTEM_MESSAGE":
+		pairing.ObserveType(typ)
+		switch typ {
+		case "SYSTEM_MESSAGE":
 			notified = delivered != ""
 		case "USER_INPUT":
-			if step.source == "" || step.source == "USER_EXPLICIT" {
+			if ExplicitInput(step) {
 				rawText := agyUserText(step.content)
 				compact := isAgyCompactCommand(rawText)
 				steered := step.steered && !compact
@@ -719,6 +746,9 @@ func MapHistory(Steps []AgyStep, fallback time.Time, receipts map[string]bool) A
 					flushPendingNotice(lastSeq)
 					silentFinish.reset(rawText, step.clientMsgID)
 				} else {
+					if step.promptNotice != nil {
+						flushPendingNotice(lastSeq)
+					}
 					silentFinish.noteSteeredInput()
 				}
 				delivered, notified = "", false
@@ -766,7 +796,7 @@ func MapHistory(Steps []AgyStep, fallback time.Time, receipts map[string]bool) A
 				it.Compact = &proto.Compact{PreTokens: pre}
 			}
 		case "PLANNER_RESPONSE":
-			if failure := promptnotice.PlannerFailure(step.status, step.error, step.content); failure.Kind() != "" {
+			if failure := promptnotice.PlannerStepFailure(step.status, step.error, step.content, len(step.toolCalls) > 0); failure.Kind() != "" {
 				suppress := silentFinish.suppressFailure(failure.Kind(), failure.Text())
 				silentFinish.clearPending()
 				if suppress {
@@ -841,7 +871,7 @@ func MapHistory(Steps []AgyStep, fallback time.Time, receipts map[string]bool) A
 			}
 			addMedia("assistant", callID, "", nil)
 		case "ERROR_MESSAGE":
-			if isAgyInterruptedStep(step) {
+			if isAgyInterruptedStep(step) || isAgyCancelledErrorStep(step) {
 				silentFinish.clearPending()
 				break
 			}

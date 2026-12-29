@@ -29,7 +29,7 @@ import { NavPageIcon } from "../../extensions/NavPageIcon";
 import { arrangePageList, railPageRuns } from "../../SidebarPageList";
 import { requestDirectWaiting } from "../../../lib/direct-waiting";
 import { needsYouAutoOpen } from "../../../lib/needs-you-auto-open";
-import { mainDirectionCounts, sidebarHomes, useMainWaiting } from "../../assistant/use-main-waiting";
+import { mainScopeCounts, sidebarHomes, useMainWaiting } from "../../assistant/use-main-waiting";
 import type { UIColor } from "../../../lib/extension-ui-v6";
 import { ShellLive } from "../../../core/ShellSlots";
 import { usePublicUIPlacements } from "../../../lib/ui-placements-client";
@@ -141,8 +141,9 @@ export function SidebarRail({ route, onSearch: rawOnSearch, onNewAgent: rawOnNew
     : visibleChatIds(directions, order.displayedPins, order.tagGroups, isFolded, order.plan.waiting,
       convPlacement.showRecentSection ? order.plan.recent : [], recentFolded);
   const homes = sidebarHomes(tree, conversations, visible, assistant?.background_supervisor);
-  const background = mainDirectionCounts(secretaryDirection(unifiedTree, main?.session_id), mainWaiting, homes);
-  const pending = background.needs_you;
+  const mainScope = mainScopeCounts(secretaryDirection(unifiedTree, main?.session_id), mainWaiting, homes);
+  const background = mainScope.counts;
+  const pending = mainScope.total;
   const status = conversationTreeEnabled && (st === "working" || background.running)
     ? "working"
     : pending === 0 && (st === "working" || st === "needs_you" || st === "unread") ? st : undefined;
@@ -237,7 +238,6 @@ export function SidebarRail({ route, onSearch: rawOnSearch, onNewAgent: rawOnNew
       <ShellLive place="rail" />
       {/* a new Agent at the foot; the connection is the assistant's mark at the top, as in the open sidebar */}
       {agentsPlacement.showAdd && (
-        // starts an Agent from the rail footer
         <button type="button" data-ui-placement={NAV_SIDEBAR_AGENTS_ADD} onClick={onNewAgent} aria-label={t("sidebar.new_agent")} title={t("sidebar.new_agent")} className={cx(RAIL_ITEM, "mt-2 text-ink-3 hover:bg-hover hover:text-ink")}>
           <Icon name="plus" size={15} stroke={1.8} />
         </button>

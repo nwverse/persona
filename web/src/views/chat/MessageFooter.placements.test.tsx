@@ -282,15 +282,15 @@ describe("resolveMessageFooterPlacements (pure projection)", () => {
   });
 
   it("projects core/message.turn-usage summary/compact variants and falls back on unknown variants", () => {
-    expect(resolveMessageFooterPlacements(undefined, "regular").turnUsageVariant).toBe("summary");
-    expect(resolveMessageFooterPlacements(makePublicSnapshot(), "regular").turnUsageVariant).toBe("summary");
+    expect(resolveMessageFooterPlacements(undefined, "regular").turnUsageVariant).toBe("compact");
+    expect(resolveMessageFooterPlacements(makePublicSnapshot(), "regular").turnUsageVariant).toBe("compact");
 
     const variantSnap = makePublicSnapshot({
       overrides: [
         {
           scope: uIPlacementScope("web:regular"),
           region_id: MESSAGE_FOOTER_REGION,
-          entries: [{ id: uIPlacementID("core/message.turn-usage"), variant: uIPlacementEntryVariantID("compact") }],
+          entries: [{ id: uIPlacementID("core/message.turn-usage"), variant: uIPlacementEntryVariantID("summary") }],
         },
         {
           scope: uIPlacementScope("web:compact"),
@@ -299,8 +299,8 @@ describe("resolveMessageFooterPlacements (pure projection)", () => {
         },
       ],
     });
-    expect(resolveMessageFooterPlacements(variantSnap, "regular").turnUsageVariant).toBe("compact");
-    expect(resolveMessageFooterPlacements(variantSnap, "compact").turnUsageVariant).toBe("summary");
+    expect(resolveMessageFooterPlacements(variantSnap, "regular").turnUsageVariant).toBe("summary");
+    expect(resolveMessageFooterPlacements(variantSnap, "compact").turnUsageVariant).toBe("compact");
   });
 });
 
@@ -568,12 +568,73 @@ describe("MessageActions + ReplyBar live `core/message.footer` integration", () 
     act(() => { host.querySelector("p")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })); });
     await flush(3);
     expect(load).toHaveBeenCalledTimes(1);
-    expect(menuLabels()[0]).toBe(t("rewind.menu"));
+    expect(menuLabels()).toContain(t("rewind.menu"));
 
     act(() => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
     act(() => { host.querySelector("p")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })); });
     await flush(3);
     expect(load).toHaveBeenCalledTimes(1);
+    clearCheckpointSession("m/s");
+  });
+
+  it("closes a stale pinned rewind-code popover and opens checkpointPreview when checkpoints finish loading", async () => {
+    const rewindRun = vi.fn(async () => {});
+    const checkpointPreview = vi.fn();
+    const richChat: ChatActions = {
+      ...chat,
+      rewind: { block: liveValue(""), code: true, run: rewindRun, checkpointPreview },
+    };
+    let resolveLoad: (points: { turn: number; ref: string; hash: string; created_at: string; changed: number }[]) => void = () => {};
+    const load = vi.fn(() => new Promise<{ turn: number; ref: string; hash: string; created_at: string; changed: number }[]>((resolve) => {
+      resolveLoad = resolve;
+    }));
+    watchCheckpointSession("m/s", [
+      { id: "u1", role: "user", kind: "text", text: "one" },
+      { id: "u2", role: "user", kind: "text", text: "two" },
+    ] as unknown as Parameters<typeof watchCheckpointSession>[1], load);
+    const current = makePublicSnapshot({
+      revision: "rev-rewind-code-race",
+      overrides: [{
+        scope: uIPlacementScope("web:regular"),
+        region_id: MESSAGE_FOOTER_REGION,
+        order: ["core/message.rewind-code", "core/message.copy"].map((id) => uIPlacementID(id)),
+        entries: [
+          { id: uIPlacementID("core/message.rewind-code"), visibility: "pinned" },
+          { id: uIPlacementID("core/message.copy"), visibility: "pinned" },
+        ],
+      }],
+    });
+    installPlacementsFetch(() => current);
+    await connectHub(true);
+    await act(async () => {
+      root.render(
+        <ChatActionsContext.Provider value={richChat}>
+          <MessageActions text="Rewindable message" isUser side messageId="u2" onDelete={() => {}}>
+            <p>Rewindable message</p>
+          </MessageActions>
+        </ChatActionsContext.Provider>,
+      );
+    });
+    await flush(3);
+    expect(load).toHaveBeenCalledTimes(1);
+
+    // Click pinned rewind-code before checkpoints arrive: legacy confirm popover opens.
+    const pinnedBtn = host.querySelector<HTMLButtonElement>('[data-ui-placement="core/message.rewind-code"]')!;
+    expect(pinnedBtn).not.toBeNull();
+    act(() => pinnedBtn.click());
+    await flush(2);
+    expect(document.querySelector('[role="menu"]')).not.toBeNull();
+    expect(checkpointPreview).not.toHaveBeenCalled();
+
+    // Checkpoints arrive while the legacy popover is open: stale popover closes and hands off to checkpointPreview.
+    await act(async () => {
+      resolveLoad([{ turn: 1, ref: "refs/persona/checkpoints/s/1", hash: "a", created_at: "", changed: 2 }]);
+    });
+    await flush(3);
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    expect(checkpointPreview).toHaveBeenCalledTimes(1);
+    expect(checkpointPreview).toHaveBeenCalledWith("u2", "Rewindable message", { turn: 1, changed: 2 });
+    expect(rewindRun).not.toHaveBeenCalled();
     clearCheckpointSession("m/s");
   });
 
@@ -614,7 +675,7 @@ describe("MessageActions + ReplyBar live `core/message.footer` integration", () 
       t("chat-messageactions.translate"),
       t("chat-messagepins.pin"),
       t("chat-replybar.more_actions"),
-      null, // TurnUsage readout button has data-turn-usage
+      "1.3K tokens", // the compact turn usage says its unit only here
     ]);
     expect(bar.querySelector("[data-turn-usage]")).not.toBeNull();
   });
@@ -720,12 +781,14 @@ describe("MessageActions + ReplyBar live `core/message.footer` integration", () 
 
     const sideBar = host.querySelector<HTMLElement>("[data-side-bar]")!;
     const sideIds = [...sideBar.querySelectorAll<HTMLElement>("[data-ui-placement]")].map((el) => el.dataset.uiPlacement);
-    expect(sideIds).toEqual(["core/message.save-as-prompt", "core/message.copy", "core/message.edit"]);
+    // The two moved entries trade places; Edit, between them, stays.
+    expect(sideIds).toEqual(["core/message.save-as-prompt", "core/message.edit", "core/message.copy"]);
     expect(sideBar.querySelector(`button[aria-label="${t("chat-messageactions.quote")}"]`)).toBeNull();
   });
 
   it("counts unadopted pinned message tail entries toward limit and overflows them to More", async () => {
-    const phase3OnlyIds = MESSAGE_FOOTER_ENTRY_IDS.slice(0, 10);
+    const laterIds = new Set<string>(["core/message.edit", "core/message.scroll-to-top"]);
+    const phase3OnlyIds = MESSAGE_FOOTER_ENTRY_IDS.filter((id) => !laterIds.has(id)).slice(0, 10);
     const phase3Bucket: UIPlacementBucket = {
       scope: uIPlacementScope("global"),
       region_id: MESSAGE_FOOTER_REGION,
@@ -906,14 +969,14 @@ describe("MessageActions + ReplyBar live `core/message.footer` integration", () 
     expect(document.querySelector('[role="tooltip"]')).not.toBeNull();
     act(() => usageBtn.blur());
 
-    // Unknown variant falls back cleanly to summary readout without compact marker.
+    // The summary readout has its unit and no compact marker.
     current = makePublicSnapshot({
       revision: "rev-compact-2",
       overrides: [
         {
           scope: uIPlacementScope("web:regular"),
           region_id: MESSAGE_FOOTER_REGION,
-          entries: [{ id: uIPlacementID("core/message.turn-usage"), variant: uIPlacementEntryVariantID("unknown") }],
+          entries: [{ id: uIPlacementID("core/message.turn-usage"), variant: uIPlacementEntryVariantID("summary") }],
         },
       ],
     });

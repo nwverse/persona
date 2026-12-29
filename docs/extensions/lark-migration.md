@@ -114,7 +114,9 @@ Claude / Codex, host connections and the terminal keep using the Persona archite
 ## Moving to a standalone extension
 
 This is the plan for moving the built-in Lark module out into an extension of its own (#38391). The takeover is not
-built. Today `server/extensions/lark` holds a candidate that starts, says it is not enabled, and does nothing else.
+built. Today `server/extensions/lark` holds a candidate that says it is not enabled. It can trade the app's tokens for the
+host ([token providers](lark-token-providers.md#the-lark-extension-as-a-provider)) and read documents, chats and minutes
+([the sync in the extension](#the-sync-in-the-extension)), but no host asks it or gives it an account.
 File owners and steps are in the [migration inventory](lark-migration-inventory.md).
 
 ### What is decided
@@ -122,9 +124,12 @@ File owners and steps are in the [migration inventory](lark-migration-inventory.
 - Lark becomes its own extension. It does not merge into larkx, which signs in to the web client with a different
   identity and credentials, or into feishu-bots.
 - The lark-cli command gate stays on each computer. The extension never approves its own commands.
-- Meetings get no new public interface. Questions with buttons are separate work. The switch waits until both have an
-  equivalent for the extension, and until the owner approves it.
-- Data stays where it is. Only the process that writes it changes, and there is one writer at a time.
+- Capabilities move one at a time: first the sync of documents, chats and minutes, then the Inbox, then the bot. Each has
+  its own owner and its own switch. The owner approves every switch.
+- Meetings get no new public interface and stay in the hub when the bot moves. Questions with buttons are separate work.
+  Only the bot's switch waits for them.
+- There is one writer at a time. What the extension needs to go on is copied into its own storage at the switch, because
+  an extension cannot write the hub's tables. The hub's copy is frozen until a rollback.
 
 ### Where the candidate lives
 
@@ -163,12 +168,29 @@ The new extension's own ID is `lark`. A same-ID package from the official market
 | Channel `feishu` | The hub. `channel.Reserved` refuses it to every extension. | Keep it reserved. The host lets only the verified successor of the built-in serve it, as `HostManagedTool` does for reserved tool names. | The host serves it again. Conversations, bindings and `feishu-` message IDs never changed. |
 | API prefix `lark` | The hub for `GET /api/v1/lark/raw/documents/read`, or larkx when it runs. larkx also holds the API contribution ID `lark`. | Do not claim it. The host keeps the document route and calls the active implementation. | Nothing to undo. |
 | Connector `larkcli` | The hub. Extensions cannot take it. | Make it transferable, but only to the verified successor. The hub's connector leaves the registry first, and the Inbox source, mutes and archive names stay the same. | `restoreOwnConnector` puts the hub's connector back. |
-| Connector `larksync` | The hub. Extensions cannot take it. | As `larkcli`, and only after the running sync has committed or stopped. | As `larkcli`. The next run starts from the last committed cursor. |
+| Connector `larksync` | The hub. Extensions cannot take it. | The registry lets only the verified successor declare it (source rule below); the connector is registered on the extension side only while `lark.sync`'s saved owner is the extension. | The hub's connector is restored when the extension side is stopped, disabled or removed; the copy back completes first ([Rolling back the sync](#rolling-back-the-sync)). |
 | Connector `feishu` | feishu-sidebar | Never claim it. | Nothing to undo. |
 | Connector `lark` | A Lark gateway extension, when one is installed | Never claim it. | Nothing to undo. |
 
 Adding `larkcli` and `larksync` to `MigratableConnectors` is not enough, because that list lets any extension take an ID.
 It also changes how the Inbox reads the source (`isMigrated`), so check that path before the switch.
+
+The reserved-claim rule is one generic registry callback, `HostClaim`, shared by host-managed tools and successor
+connectors: the composition declares the successor extension and connector, and the registry passes the package's
+install source. Only a package compiled into Persona (`builtin`) or an official-market package whose signature was
+verified at preview may claim a reserved connector. A same-id package installed from a local directory, upload,
+remote socket, HTTPS download or a private market is refused in both preview and the install plan. The declaration
+(`lark.sync` capability, extension id, connector id) is supplied by the Lark module through `botport`; the core does
+not hard-code the ids.
+
+Which side provides `larksync` is decided only by the saved owner in `capability_owners`, never by whether the plugin
+process happens to be running. Before the handover the plugin may run to supply tokens while its `larksync` connector
+is not registered and the hub's connector stays in place. `Successor.Start` yields the hub connector and registers the
+plugin's; `Successor.Stop` removes the plugin's and restores the hub's. After a hub restart the extension is started
+and its connector registered only when the saved owner is the extension. While the extension owns the sync, turning
+it off restores the hub's connector: the built-in scheduler sees the extension owner and starts no run, so the frozen
+tables are only readable and the knowledge base's position does not move backwards or duplicate. It cannot be uninstalled
+then ([Keeping the extension](#keeping-the-extension-while-it-has-the-sync)).
 
 ### Old addresses
 
@@ -202,22 +224,40 @@ over the other's messages.
 
 | Data | Where it stays | Rule |
 | --- | --- | --- |
-| Bot app, owner pairing, sync bindings | Host settings, sealed | The extension asks the host for a short-lived token. It never receives the app secret or a refresh token. |
-| Refresh tokens | `bots.feishu.sync.bindings` | Each refresh voids the old token, so a copy would sign the owner out. Only the host refreshes, under the binding's lock. |
-| Sync cursors, index and outbox | The `lark_sync_*` tables | One run commits all three in one transaction. |
+| Bot app, owner pairing, sync bindings | Host settings, sealed | Pairing and bindings stay in the host. The app secret moves to the extension, which exchanges tokens for the host as a [token provider](lark-token-providers.md). The host then keeps no copy, so a rollback asks for the secret again. |
+| Refresh tokens | `bots.feishu.sync.bindings` | Each refresh voids the old token, so a copy would sign the owner out. Only the host stores them and starts a refresh, under the binding's lock. The extension sees one during the call that exchanges it and never stores it. It keeps only the short-lived access token. |
+| Sync cursors, index and outbox | The `lark_sync_*` tables, or the extension's `storage.records` while it has the sync | One run commits all three at once. The tables are frozen while the extension has the sync. |
 | lark-cli login | Each computer | Not moved. The extension never reads the login files. |
 | Chats, archive, Inbox items, mutes | Their current tables and names | Readable with either implementation, and with Lark switched off. |
 
 ### Switching writers
 
-The host stores one choice, `built-in` or `extension`, with a generation number. This follows the recording writer switch
-(#39639). Every write carries the generation, and the host refuses an old one.
+The host stores one owner per capability, `builtin` or `extension`, with a generation that grows by one at every change
+(table `capability_owners`). A capability without a row belongs to the built-in. While an extension is the owner the row
+also has its public ID (`extension_id`), written and cleared in the transaction that changes the owner. The ID means
+nothing while the built-in is the owner: v0.28.0, which does not know the column, takes the sync back without clearing it.
+An empty ID is refused by the code that writes it, not by a constraint, which would be new to a released table
+([N-1 rules](../operations/n1-compatibility.md#1-migration-gap-rules)).
+
+Only the sync, `lark.sync`, has an owner today. `HandOver` and `TakeBack` of the sync service change it
+(`service_switch.go`). Nothing calls them, and they refuse unless the host has a verified successor, which it does not
+have while the candidate is not registered.
+
+Every write to the sync's tables names the owner and generation its run began under. The database compares them in the
+same transaction and holds the row, so a change of owner waits for a commit under way, and a later one is refused. A run
+from an earlier generation is refused even when the built-in has the sync again. While the extension has the sync, the
+built-in starts no run and prunes nothing.
+
+The steps below are for one capability. The others go on as they were.
 
 1. Check the package, permissions, IDs and data version. Nothing has changed yet.
-2. Stop taking new work: bot messages, sends, sync runs and meeting joins. Refuse the switch while a meeting is live.
-3. Let running work finish. Record each send as sent, failed or unknown.
-4. Stop the old writer and confirm its bot connection is closed.
-5. Save the new choice and the next generation in one transaction.
+2. Stop taking this capability's new work: sync runs, Inbox reads, or bot messages and sends. Refuse the bot's switch
+   while a meeting is live.
+3. Let running work finish. Record each send as sent, failed or unknown. The sync's switch does not wait: it is refused
+   while a run is under way.
+4. Stop the old writer. For the bot, confirm its connection is closed.
+5. Copy the saved state, compare the copy with its source, and save the new owner and the next generation. Refuse a copy
+   that would not fit before anything is written.
 6. Start the new writer paused. Once it proves its identity and reads the saved state, let it take new work.
 
 A send with an unknown outcome is never sent again, by either writer. The new writer sees it as unknown and tells the
@@ -227,25 +267,120 @@ owner, who can check the chat and decide.
 
 | Failure | Result |
 | --- | --- |
-| Before step 5 | The old writer resumes. Its data and choice never changed. |
+| Before the new owner is saved in step 5 | The old writer resumes. Its data and the saved owner never changed. |
 | Work does not finish in time at step 3 | The switch is cancelled and the old writer resumes. |
-| The database does not confirm step 5 | Neither writer starts until the saved choice has been read back. |
-| The new writer does not start or stops later | Lark shows as unavailable. The old writer does not start by itself. The owner can retry or roll back. |
-| The owner rolls back | The same six steps in the other direction, with a new generation. |
+| The database does not confirm step 5 | Neither writer starts until the saved owner has been read back. |
+| The new writer does not start or stops later | The capability shows as unavailable. The old writer does not start by itself. The owner can retry or roll back. |
+| The owner rolls back | The same six steps in the other direction, with a new generation. The new writer loses its write access before anything is copied. |
 | Lark is switched off or the package is removed | No writer runs. History stays readable and the data is kept. |
 
 Rolling back works only while the built-in is still in the release and can read the data. Until the built-in is deleted,
 the extension must not write a format that the built-in cannot read.
 
+### The sync in the extension
+
+Code: `server/extensions/lark/syncjob`, `syncstore` and, shared with the built-in, `syncread` and `syncrun`.
+
+- **Accounts come from the host.** It writes one record per account into the extension's collection `accounts`: whose
+  content to read, the tier, the hour of the daily run and when the owner authorized. The records hold no token and no
+  secret. The extension only reads them, and looks every 5 minutes. Without one it does nothing. How the runs went is in
+  `runs`, which only the extension writes, in the form the binding's settings use.
+- **The same run and the same rules.** Reading, repairs, health, retries and the time of the next run are the built-in's
+  code, so an account goes on where the other side stopped.
+- **Tokens.** A run starts only with an access token the host's last refresh left. One the platform refuses is dropped. The
+  account then waits for the host's next refresh, which also finds out whether the owner has to authorize again.
+- **Chats** are fetched by the knowledge base through the connector `larksync`. Its position is the outbox sequence.
+- **Documents** are pushed with `connector.items.put`, at most 100 or about 16 MiB at a time. The position moves after the
+  acknowledgment. A batch whose answer was lost goes again, and the knowledge base skips what it has.
+- **Limits.** A cursor or document over the 96 KiB of one record is stored in parts. A run over one commit (32,768
+  operations or 64 MiB) is written ahead to a journal nobody reads, and counts from the commit that completes it.
+- **U+0000** is removed before writing, as the hub's tables do, because the copy back could not store it.
+- **Permissions.** Besides its own storage it needs `kb.read`, to find documents that other sources know only by link. That
+  listing leaves out sensitive entries, which the built-in would also fetch.
+
+### Rolling back the sync
+
+The built-in must not go on from its frozen tables. The knowledge base keeps its own position in the outbox, by sequence
+number, and that position moved on with the extension. New rows numbered below it are taken as read, so their messages
+never arrive. In a test 1542 messages were lost this way.
+
+The extension's process is stopped and its write access withdrawn first. The host binds the storage to a run of its own,
+so a process that is still about cannot store anything. How the accounts' runs went is saved to the bindings. Then the
+cursors, the index, the outbox, its sequence and the owner are restored in one transaction, which compares the new tables
+with their source before it ends. The sequence goes on after the extension's last one, which is never behind the
+knowledge base's position. If the transaction does not complete, the sync stays with the extension, which is started again
+because it trades the app's tokens. It may have no accounts by then and read nothing. The owner can try again or let the
+extension go on. No account has to be authorized again.
+
+The way back needs the extension switched on. While it is off the request is refused, the owner stays the extension and
+neither side reads.
+
+### Keeping the extension while it has the sync
+
+Only the extension's storage holds what the way back copies. So the registry asks the host before an extension leaves
+(`Registry.MayRemove`), and the rule in `extmgr/syncsucc` refuses for the extension that the saved owner names. It compares
+public IDs and asks for nothing else, so it holds in builds without the Lark module, which have no declaration of a
+successor. The refusal says to give the sync back first. Nothing is given back by itself.
+
+When the owner cannot be read, or the record says an extension without naming it, no extension can be uninstalled until it
+can. The grants of the installed version prove nothing: an upgrade or a rollback can drop `storage.records` and leave the
+records behind.
+
+**Do not register the candidate before there is a proper way for the owner to give the sync back.** Without one an owner
+who switched could neither uninstall the extension nor get the sync back.
+
+| What could take the extension away | What happens while it has the sync |
+| --- | --- |
+| Uninstalling it, keeping or dropping its data: from the app, the command line, the admin UI, with its pack or as a retried operation | Refused. All of them end in `Registry.Uninstall`. A pack's other members may go, and the answer names the one that stayed. |
+| An upgrade that gives it another ID (`replaces` in the market) | Refused. The owner record and the declaration name the old ID, so the way back would not find the extension and the uninstall rule would no longer apply. |
+| A rollback that gives it its earlier ID back | Refused, for the same reason. |
+| Rolling back to the version compiled into Persona, or to an earlier package of the same ID | Allowed. The row, its storage and the saved owner stay, and so does the rule. |
+| Upgrading to another package of the same ID | Allowed, with the same result. A package that may not use the record storage or does not declare the connector cannot sync or be taken back from until a proper version is installed again. |
+| Removing kept data of an earlier installation | Allowed. It never touches the storage of the present one, and is refused while a row of that ID exists. |
+| The market no longer lists it | Nothing. No code removes an installed extension because of the catalog. |
+| A Persona build without the compiled version, or a switched off module | It is not listed or run. Its row and its storage stay. |
+
+A switch and an uninstall at the same moment are not serialized with each other. What starts the switch in a release has
+to hold the manager's package lock (`packageMu`), as installs and uninstalls do.
+
+### Switching the sync
+
+- **Refused before anything is written:** without a verified successor; while the host still has the App Secret; while an
+  account in use reads through a sync app of its own, whose secret the extension does not have; while a run is under way;
+  when the copy would not leave 128 MiB of the extension's 1 GiB free; or when the token source cannot exchange a fresh
+  tenant token and read bot info again immediately before the copy. That last check uses the same call as choosing the
+  extension as the token source and changes nothing; `attend` and `TakeBack` do not repeat it. On any failure before the
+  owner row is saved, the built-in sync continues unchanged.
+- **The copy is whole:** all cursors, the index and the outbox with their sequences and times. Documents older than a week
+  are not offered to the knowledge base again, as the built-in does not either.
+- **It is compared twice:** the extension's records with what was read, and the tables once more in the transaction that
+  saves the owner, when nothing can write them any more. A run that another process stored in between refuses the switch.
+- **After the owner is saved** the extension gets its accounts, and only then reads. Until that succeeded neither side
+  runs. Asking for the switch again goes on from there, and asking for the way back works too.
+- **While the extension has the sync** the host refreshes the tokens, passes on what the owner changes on the accounts,
+  takes over how the runs went for the page and the notices, and sends `lark.messages` for what the extension stored. "Sync
+  now" does nothing then, and an account added through a sync app of its own is not read until the way back. After a restart
+  of the host the messages stored just before it may go untold, as with a run of the built-in. The host reaches the extension's storage beside the running process, not through its program.
+
+The host-side `Successor` is wired behind the module port: it starts and stops the verified program through the normal
+runtime and `specOf` sandbox, binds its storage to a process or host run, and moves the connector `larksync` between the
+two. The extension candidate itself is still not registered in a production build (`TestLarkCandidateIsNotRegistered`
+and `test_lark_candidate_unpublished.py` stay as they are), so until registration ships `SyncSuccessor` returns "no
+verified extension can take it over". The owner transaction and the source/connector rule live in `db/lark_sync_switch.go`,
+`internal/extension` and `internal/extmgr/syncsucc`; the later inbox and bot handovers reuse the same owner and verified-
+source rule rather than a second implementation.
+
 ### Order of work
 
-1. Finish the steps in the inventory that take the module's logic out from behind the host's internal types.
-2. Give questions with buttons and meetings an equivalent.
-3. Build the handling of IDs, the old addresses and the writer choice above. Test the switch and the rollback on a copy of
-   real data.
-4. Ask the owner. Only then register the candidate, switched off, and publish the package.
-5. Switch, and keep the built-in for the rollback period.
-6. Delete the module, its registration and the writer choice. The IDs and the data stay.
+Steps 1 to 4 are done once for each capability, in the order sync, Inbox, bot.
+
+1. Finish the steps in the inventory that the capability needs. The bot also needs an equivalent for questions with
+   buttons.
+2. Build its handling of IDs, old addresses and its owner. Test the switch and the rollback on a copy of realistic data.
+3. Ask the owner. Before the first switch, this includes registering the candidate, switched off, and publishing the
+   package.
+4. Switch, and keep the built-in for the rollback period.
+5. When every capability has moved, delete the module, its registration and the saved owners. The IDs and the data stay.
 
 ## Verification
 

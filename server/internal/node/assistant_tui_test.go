@@ -595,7 +595,7 @@ func checkStopBeforeWrite(t *testing.T, cooldown bool) {
 		t.Skip("interactive Claude Code uses a Unix terminal")
 	}
 	dest := filepath.Join(t.TempDir(), "received")
-	fakeClaudeHome(t, fakeClaudeSignedIn+"read line\necho \"$line\" > "+dest+"\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nread line\n")
+	fakeClaudeHome(t, fakeClaudeSignedIn+"read line\necho \"$line\" > "+dest+"\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nwhile read line; do :; done\n") // reads on: a later message still finds it
 	resetTUICooldown(t)
 	n := codexTestNode(t)
 	withFakeHub(t, n)
@@ -608,7 +608,8 @@ func checkStopBeforeWrite(t *testing.T, cooldown bool) {
 	tuisubmittest.CheckStopBeforeWrite(t, id, n.tuiInputPath(id), dest, cooldown, func() int64 { // the stand-in tracks no input: from here on its bridge would
 		p, path := n.localSessionProc(id), n.tuiInputPath(id)
 		func() { p.mu.Lock(); defer p.mu.Unlock(); p.inputJournal = path }()
-		return n.state.stopped(id, proto.StopUser)
+		at, _ := n.state.stopped(id, proto.StopUser)
+		return at
 	}, func(method string, raw []byte) error {
 		_, err := n.handleMethod(t.Context(), method, raw)
 		if method == "session.interrupt" {

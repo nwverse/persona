@@ -1,5 +1,77 @@
 # Lessons: hub / node and networking
 
+## Partial outbox acknowledgments during a write pause (#45608)
+
+A hub can return a successful reply for a prefix of a batch. Use the acknowledged IDs to distinguish a missing
+receipt from an item the hub never attempted. Keep audit failures separate from receipt settlement so a database
+error cannot force a fresh replay. Exercise the transport writer with a blocked store and a full queue to prove
+that one slow write leaves other devices free to receive alerts.
+
+## An ordered queue of whole snapshots needs a limit of its own (2026-12-28)
+
+`sessions.changed` was projected on the device worker, whose queue is held to 16 MiB per machine. Moving the projection
+to the assistant's ordered queue kept that worker free and moved the backlog to a queue without a limit: every waiting
+event held a copy of the machine's whole list (about 1.5 KB a session before its text), and two lists that differ in
+one session's status could not share a place. The same change handed every waiting list to `SessionsChanged`, which had
+taken only the newest one per machine since #27746, so the worker also got slower as the backlog grew. A manager whose
+worker was busy all the time grew by about 9 GB an hour in a soak.
+
+- Work moved off a bounded queue needs a limit where it lands. Say what gives way when it is full, and what that loses.
+- A rule that two events may not be merged is not a limit: with many Agents at work hardly any two lists are alike.
+- What reads only the latest state takes the newest value per key (`internal/assistant/coalesce`), however its caller is
+  scheduled.
+- A soak in which the consumer keeps up shows nothing. Slow the consumer down or raise the rate until it is never idle,
+  then compare heap profiles (`-sample_index=inuse_space`) taken minutes apart.
+
+## Pool headroom belongs to a PostgreSQL server (#45388)
+
+Different database names can share one connection limit. Idle clients still occupy slots and a separate
+backup process cannot borrow them. For preflight, compare the Hub budget with observed outside connections
+and separately with a known child Manager budget. Adding both would count open Manager sessions twice.
+Use the startup parser for all pool roles, including control and send, so overrides affect both paths.
+
+## Forwarded usage needs separate display and inventory identities (#45370)
+
+The generic reader can receive a second hub's public usage rows. Scoping each ID to the gateway protects the
+scheduler's inventory but loses the link to a subscription also read locally. Keep the original public ID for
+display reconciliation and test the actual JSON round trip. A reset time or a human-readable label can be shared
+by unrelated seats. Neither establishes identity.
+
+## A marker that two kinds of install share cannot decide a changed default (2026-12-27, #39560)
+
+Recording and Health went from on to off by default, and an upgrade kept them on where the settings proved an older
+manager. Hubs first installed on v0.19.0 to v0.26.0 had recorded the opposite (`migrations.builtin_prior_manager=false`),
+the same as a new v0.27.0 install, so eight stable releases lost both modules without a notice. The comment called this a
+narrow window; nobody had listed the releases in it.
+
+- Before flipping a default, list the stable releases whose installs reach the new code, and upgrade a real install of
+  the newest one, used and unused. A fixture written from memory of the settings repeats the same assumption.
+- Where the settings cannot tell, ask the owner of the data whether there is any (`modruntime.SavedData`): read-only,
+  stopping at the first row or name, and before the knowledge base and the modules start.
+- Rows a migration seeds are not use: the strength exercise catalog exists on a hub nobody logged a set on.
+
+## `FOR UPDATE` locks no row that is not there yet (2026-12-27, #44300)
+
+`mergeLarkSyncIndex` read the stored rows with `SELECT … FOR UPDATE`, merged in Go and wrote with `ON CONFLICT DO UPDATE`.
+Two transactions adding the same new key both read nothing. The second then waited on the insert and replaced the first
+one's row, so its source was lost, and an older revision could go over a newer one. When a merge happens outside SQL,
+insert the missing rows first (`INSERT … ON CONFLICT DO NOTHING RETURNING`, in key order), then lock and merge: the second
+transaction waits at the insert and reads what the first wrote. Insert in one fixed order, or overlapping writers deadlock.
+Test it with a second transaction that `pg_blocking_pids` shows waiting, not with goroutines that may never meet
+(`TestLarkSyncIndexMergesConcurrentNewKeys`, `TestLarkSyncIndexOverlappingCommits`).
+
+## A sequence that was never used also has `last_value` 1 (2026-12-27, #44300)
+
+`SELECT setval(…) … WHERE last_value < $1` did not move a sequence nobody had used to 1: it already read 1, only with
+`is_called` false. The next value would have been 1 again. Compare with `last_value` and `is_called` together, and let a
+property test draw 0 as "never used" (`TestLarkSyncTakesBackASequenceOfAnyLength`).
+
+## A type that stands for a string in kept JSON needs `MarshalText`, not `MarshalJSON` (2026-12-27, #44300)
+
+A `MarshalJSON` that calls `json.Marshal` escapes `<`, `>` and `&` whatever the encoder around it was told, so records
+written with `SetEscapeHTML(false)` changed their bytes. The encoder writes the text of a `MarshalText` as it writes a
+string (`TestFailureIsKeptAsItsWords`). With `omitempty` such a struct is always written: use `omitzero`.
+
 ## Compare a thing with the last list that showed it, not with the last list (2026-12-25, #41280)
 
 To notice that a workspace got another name at its computer, the list before and the new one look enough. They are not
@@ -213,6 +285,20 @@ A successful reopen misses writes made by the previous release. Exercise its upd
 the expanded schema, then query conflicts before reading the edited booking. A foreign key with `ON DELETE SET NULL`
 erases the evidence that an appointment had a reminder. Persist that evidence separately and test that a stale
 occurrence creates neither a call nor a receipt, even when the earlier writer's clock runs behind.
+
+## A first request can time out while its operation is still running (#45349)
+
+An agent process or thread may exist before its first input is accepted. Keep the operation's original claim
+while checking the bound node for a late answer. Writing the caller's timeout as the final receipt too early
+prevents the late result from landing. Test with just one POST and inspect both receipts before any retry,
+since a repeat can reconcile the start and hide the lost confirmation.
+
+## Keep a handover turn with the worker that can still dispatch (#45413)
+
+Let the worker release the turn on dispatch or on exit before dispatch. The caller can time out
+before the write, and the reply can come much later. Test both gaps with a queued successor.
+During recovery either manager can win a conditional receipt write. A successful database call
+can have changed zero rows, so both relays must read back the same terminal result.
 
 ## A receipt in front of a retry-safe send must not keep what typed nothing (2026-12-14)
 
@@ -572,6 +658,10 @@ while retrying the latter. A task-leader Agent reference is not a conversation i
 of the conversation above that leader for scheduler-triggered worker decisions, without taking over the worker.
 
 ## Journal recovery before changing live update files (#6921)
+
+Tests that call `Confirm` directly must stage the completed marker that `SwitchTxn.replace` or `Boot.countStart`
+writes (#42316). Without `InstallComplete`, the rename succeeds but the reader cannot recognize or retire the
+ordinary update. Check the record before package publication and its removal after history is saved.
 
 A fence saying an update started cannot restore a Web directory renamed before `pending.json`
 was saved. Save all program preimages first, then sync a complete recovery journal before
@@ -1024,6 +1114,19 @@ because that array contains its name: an older manager can declare both the feat
 hub's event against manager broadcasts, and advertise its transport version in a dedicated hub-owned hello field that
 old report merging cannot manufacture. Bind trust to the current authenticated connection and clear it on reconnect or
 credential changes; cached UI capabilities are not live socket proof. Test both old feature injection and old-socket frames.
+
+## A list computed at the upgrade is already old (#42743)
+
+The hello's features depend on which managers are connected, and a client's hello is written before the client is
+registered. A manager that connects in between reaches nobody. Compare again after registration, and keep what each
+connection was last told so that only a real difference is sent. Read the state inside the merged push, not when the
+change is noticed, and never let two pushes overlap: otherwise an older list can go out last. State that ends by a clock,
+such as the held module flags, needs its own trigger because no bus event marks its end.
+
+Pushing a list also makes a bad one stick. `features()` cannot say that it failed: without the database it takes the
+built-in assistant for the default manager and leaves flags out. A client that only had its hello kept a good list through
+that. Push only a list `healthstatus.GoodList` trusts, and otherwise try again, since no event says that the database is
+back. List the inputs too: a machine's manager counts for the features every manager must have, so a move is a change.
 
 ## Authority handover must include the trusted keeper roster (#5228)
 
@@ -1568,7 +1671,7 @@ Pitfalls, odd behavior, and the trade-offs made at the time (formerly "Lessons" 
 
 A project bucket can hold several leaders or workers. Partition it at the same point as the deduplicated request,
 including later increments of that request. Keep the original bucket authoritative and check all five counters
-before accepting a partition. Directory re-splits cannot recover ownership and must leave attributed rows intact.
+before accepting a partition. Directory partitioning cannot recover ownership and must leave attributed rows intact.
 Deleting the whole file window before replay also loses credited counts. Compare keys in the write transaction
 and discard only missing rows. Test that a filing change leaves each owner's counts intact, even when the sum agrees.
 
@@ -2133,6 +2236,19 @@ back) and only keeps the entry. Tell them apart by git's `CONFLICT` lines plus `
 
 ## Knowledge base (docs/assistant/knowledge.md)
 
+- Retained records can be absent from semantic search even when retention succeeds. The v2 `memory.entries`
+  request needs `include_assistant_only` when the hub verifies a personal `kb_search` caller in the main space.
+  Check both the JSON request and the returned records. Worker reads use the default scope. Personal search still
+  checks each record's origin space and current source sensitivity.
+
+- Archive retries hold immutable request content and recheck classification through the request frame write. A permanent
+  segment-level rejection must advance the checkpoint and leave a diagnostic without copying private content.
+- Keep the archive writer's scoped dataset separate from the legacy memory pool when clearing data. Save the exact
+  chat scope before local removal, then require independent extension readback for matching retained documents.
+- A pending deletion must stay resumable while its inputs move. The retain queue keeps passing a deleted chat's remaining
+  events, so a revision taken from the queue grows between retries and cannot be part of the deletion's identity. Bound
+  the engine's scan by the records it manages: a full scan of a shared bank can outlast the call timeout every time.
+
 - A saturated match counter says nothing about the rank of unread files (#33752). Check a late title and a
   missing-body document after the count fills, both with and without the index. Budget navigation rows in encoded
   bytes including line endings, reserving structured status before clipping free text.
@@ -2503,6 +2619,7 @@ and add that directory to image workflow PR paths.
 
 - Checking locks only before model calls misses corrections made during calls. Re-read metadata at actual persistence; manual writes lock touched fields by default, pipelines retain current pinned/field locks, and model waits don't hold write locks. Summaries persist field locks before body writes, preventing background writes between the steps. Clear old objects before refilling persistent values: omitted empty JSON associations don't clear old slices.
 - Source deletion must account for returning model calls. Old objects/summaries mustn't recreate entities whose metadata was deleted; discard stale project body if input associations changed, preventing forgotten sources from returning. Unlink existing reverse references too.
+- A mutable summary can change while an external delivery is pending. Stage only its reference, reread the exact current revision and classification on retry, and settle a superseded revision before delivering its replacement.
 - Declared extension permissions aren't grants: RPC and events check Granted. Explicitly list public kb methods; don't expose internal kb.forget / kb.posts_* wholesale. Read registry grant/subscription snapshots under its own lock to avoid async-event/toggle races.
 - A lock that doesn't say whose it is protects against the pipeline only (#6100): extension writes went through the same manual path as the user's and could overwrite user corrections. Attribute writes where the caller is known (the manager adds the extension id; never trust one in params), keep the holder next to the lock (`provenance`), and refuse rather than partially apply. Metadata fields the struct doesn't know are dropped on the next struct write: add new metadata to `Tagging` and to the background writes' preserved list together.
 - Owner raw handles and others' HMAC identity hints serve different purposes: encrypt separately, track sources, clean on source deletion, and exclude from ordinary metadata, search, and profile snapshots. Opaque IDs are case-sensitive; corrupted auxiliary ciphertext fails only owner reads, not the whole knowledge base.
@@ -3567,6 +3684,11 @@ computer every 2 s): the manager allocated 555 MB and used about 2.1 s of CPU a 
 - Watch the context for as long as `Wait` runs and stop the group at the deadline, sharing one "stopped" flag with `Cancel` so the group gets one SIGTERM (`runSecretCommand`). Classify the result by that flag, not the exit status: the shell exited 0.
 - A command that never started because the time was used up gets no result. A timed-out result for it reads as a command that ran and was stopped, and makes the Agent check the computer for one that never ran.
 - The same hole sat in the node's launcher scan (`launchers.go`, #10952): a `~/.zshrc` that left a job running in the background (or the script's children when the 20 s cap killed only the shell) kept `Output()` waiting, under the lock every launcher read takes. Each `GET /machines/{mid}/launchers` then ran into the hub's 30 s and nothing was cached. A login-shell read whose output matters takes `killGroupOnCancel`; `time zsh -ic true | cat` against `time zsh -ic true` shows such an rc file.
+- A shell that returns normally can leave a process too (#42682): Powerlevel10k's gitstatus, started from a cached
+  `~/.zshrc` prompt, keeps a `zsh` in the shell's own group waiting on a pipe nobody opens, one per probe. Killing the
+  group on a timeout never reached it. Run a read-only one-shot command through `osproc.OneShot`, which gives it a
+  session of its own first and then sweeps that group; sweeping a command that shares the node's group would end the
+  node. A launcher that runs a model is left out: it may have started a proxy other sessions share.
 
 ## An id the node makes up for a message ends up on its line (2026-11-12, #5225)
 

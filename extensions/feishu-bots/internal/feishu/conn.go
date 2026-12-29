@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/coder/websocket"
 )
@@ -40,22 +41,41 @@ type Conn struct {
 	handler Handler
 	logf    func(string, ...any)
 
-	mu    sync.Mutex
-	state ConnState
-	ping  time.Duration
-	parts map[string]*partialFrame
+	mu           sync.Mutex
+	state        ConnState
+	ping         time.Duration
+	parts        map[string]*partialFrame
+	partialBytes int
+	now          func() time.Time
 }
 
 type partialFrame struct {
-	bufs [][]byte
-	at   time.Time
+	bufs      [][]byte
+	bytes     int
+	at        time.Time
+	createdAt time.Time
 }
 
 const (
-	defaultPingInterval = 2 * time.Minute
-	pongGrace           = 5 * time.Second
-	minReconnectBackoff = 2 * time.Second
-	maxReconnectBackoff = time.Minute
+	defaultPingInterval  = 2 * time.Minute
+	minPingInterval      = 5 * time.Second
+	maxPingInterval      = 10 * time.Minute
+	pongGrace            = 5 * time.Second
+	minReconnectBackoff  = 2 * time.Second
+	maxReconnectBackoff  = time.Minute
+	partialIdleTTL       = 30 * time.Second
+	partialMaxAge        = 2 * time.Minute
+	maxPartialParts      = 256
+	maxCombinedBytes     = 16 << 20
+	maxPartialTotalBytes = 32 << 20
+	maxPartialMessages   = 64
+	maxConcurrentFrames  = 8
+
+	maxActivityItemsPerPayload  = 512
+	maxActivityMentionsPerItem  = 64
+	maxActivityPayloadBytes     = responseLimit
+	maxMeetingEventPayloadBytes = 1 << 20
+	maxActivityJSONDepth        = 64
 )
 
 // NewConn creates a long-connection runner for api.
@@ -69,7 +89,15 @@ func NewConn(api *Client, handler Handler, logf func(string, ...any)) *Conn {
 		logf:    logf,
 		ping:    defaultPingInterval,
 		parts:   map[string]*partialFrame{},
+		now:     time.Now,
 	}
+}
+
+func (c *Conn) nowTime() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
 }
 
 // State returns a snapshot of the current connection state.
@@ -122,15 +150,18 @@ func (c *Conn) fetchEndpoint(ctx context.Context) (string, *wsClientConfig, erro
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.api.domain+"/callback/ws/endpoint", bytes.NewReader(body))
 	if err != nil {
-		return "", nil, err
+		return "", nil, redactFeishuError(err, c.api.appSecret)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("locale", "zh")
 	resp, err := c.api.http.Do(req)
 	if err != nil {
-		return "", nil, err
+		return "", nil, redactFeishuError(err, c.api.appSecret)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return "", nil, fmt.Errorf("endpoint HTTP %d: %s", resp.StatusCode, http.StatusText(resp.StatusCode))
+	}
 
 	var out struct {
 		Code int    `json:"code"`
@@ -143,16 +174,62 @@ func (c *Conn) fetchEndpoint(ctx context.Context) (string, *wsClientConfig, erro
 	if err := decodeJSON(resp.Body, &out); err != nil {
 		return "", nil, fmt.Errorf("endpoint HTTP %d: %w", resp.StatusCode, err)
 	}
-	if out.Code != 0 || out.Data == nil || out.Data.URL == "" {
-		return "", nil, &APIError{Op: "ws_endpoint", Code: out.Code, Msg: out.Msg}
+	if out.Code != 0 {
+		return "", nil, redactFeishuError(&APIError{Op: "ws_endpoint", Code: out.Code, Msg: out.Msg}, c.api.appSecret)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", nil, fmt.Errorf("endpoint HTTP %d: %s", resp.StatusCode, http.StatusText(resp.StatusCode))
+	}
+	if out.Data == nil || out.Data.URL == "" {
+		return "", nil, redactFeishuError(&APIError{Op: "ws_endpoint", Code: out.Code, Msg: out.Msg}, c.api.appSecret)
 	}
 	return out.Data.URL, out.Data.ClientConfig, nil
+}
+
+func validateWSEndpoint(apiDomain, rawURL string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "wss" && u.Scheme != "ws") || u.Hostname() == "" {
+		return nil, errors.New("feishu ws: invalid endpoint url")
+	}
+	apiURL, err := url.Parse(strings.TrimSpace(apiDomain))
+	if err != nil || apiURL.Hostname() == "" {
+		return nil, errors.New("feishu ws: invalid api domain")
+	}
+	wsHost := strings.ToLower(u.Hostname())
+	apiHost := strings.ToLower(apiURL.Hostname())
+	if strings.EqualFold(apiURL.Scheme, "https") {
+		if u.Scheme != "wss" {
+			return nil, errors.New("feishu ws: refusing plaintext ws downgrade from https origin")
+		}
+		if !allowedWSHostForHTTPS(apiDomain, apiHost, wsHost) {
+			return nil, fmt.Errorf("feishu ws: refusing endpoint host %q outside %q", wsHost, apiHost)
+		}
+		return u, nil
+	}
+	if wsHost != apiHost {
+		return nil, fmt.Errorf("feishu ws: refusing cross-host endpoint %q for %q", wsHost, apiHost)
+	}
+	return u, nil
+}
+
+func allowedWSHostForHTTPS(apiDomain, apiHost, wsHost string) bool {
+	switch apiDomain {
+	case DomainFeishu, DomainLark:
+		cloud := strings.TrimPrefix(apiHost, "open.")
+		return hostMatchesDomain(wsHost, cloud)
+	default:
+		return hostMatchesDomain(wsHost, apiHost)
+	}
+}
+
+func hostMatchesDomain(host, domain string) bool {
+	return host == domain || strings.HasSuffix(host, "."+domain)
 }
 
 func (c *Conn) pingEvery() time.Duration {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.ping <= 0 {
+	if c.ping < minPingInterval || c.ping > maxPingInterval {
 		return defaultPingInterval
 	}
 	return c.ping
@@ -162,8 +239,16 @@ func (c *Conn) setPing(cfg *wsClientConfig) {
 	if cfg == nil || cfg.PingInterval <= 0 {
 		return
 	}
+	minSec := int(minPingInterval / time.Second)
+	maxSec := int(maxPingInterval / time.Second)
+	sec := cfg.PingInterval
+	if sec < minSec {
+		sec = minSec
+	} else if sec > maxSec {
+		sec = maxSec
+	}
 	c.mu.Lock()
-	c.ping = time.Duration(cfg.PingInterval) * time.Second
+	c.ping = time.Duration(sec) * time.Second
 	c.mu.Unlock()
 }
 
@@ -176,28 +261,34 @@ func (c *Conn) runOnce(ctx context.Context) error {
 	}
 	c.setPing(cfg)
 
-	u, err := url.Parse(rawURL)
-	if err != nil || (u.Scheme != "wss" && u.Scheme != "ws") {
-		return errors.New("feishu ws: invalid endpoint url")
+	u, err := validateWSEndpoint(c.api.domain, rawURL)
+	if err != nil {
+		return err
 	}
 	serviceID, _ := strconv.ParseInt(u.Query().Get("service_id"), 10, 32)
 
 	dctx, dcancel := context.WithTimeout(ctx, 15*time.Second)
-	ws, resp, err := websocket.Dial(dctx, rawURL, &websocket.DialOptions{HTTPClient: c.api.http})
+	ws, resp, err := websocket.Dial(dctx, u.String(), &websocket.DialOptions{HTTPClient: c.api.http})
 	dcancel()
 	if err != nil {
-		if resp != nil && resp.Header.Get("Handshake-Status") != "" {
-			return fmt.Errorf("handshake %s %s", resp.Header.Get("Handshake-Status"), resp.Header.Get("Handshake-Msg"))
-		}
-		return fmt.Errorf("dial: %w", err)
+		return sanitizeDialError(err, resp)
 	}
+	defer func() {
+		c.mu.Lock()
+		c.state.Connected = false
+		c.state.Since = c.nowTime()
+		c.mu.Unlock()
+	}()
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	defer ws.CloseNow()
-	ws.SetReadLimit(16 << 20)
+	ws.SetReadLimit(maxCombinedBytes)
 
 	c.mu.Lock()
 	clear(c.parts)
+	c.partialBytes = 0
 	c.state.Connected = true
-	c.state.Since = time.Now()
+	c.state.Since = c.nowTime()
 	c.state.Error = ""
 	c.mu.Unlock()
 	c.logf("feishu-bots [%s]: ws connected", c.api.AppID())
@@ -214,7 +305,9 @@ func (c *Conn) runOnce(ctx context.Context) error {
 		return ws.Write(wctx, websocket.MessageBinary, f.Marshal())
 	}
 
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		for {
 			ping := &Frame{
 				Service: int32(serviceID),
@@ -236,6 +329,7 @@ func (c *Conn) runOnce(ctx context.Context) error {
 		}
 	}()
 
+	frameSem := make(chan struct{}, maxConcurrentFrames)
 	for {
 		rctx, rcancel := context.WithTimeout(cctx, 2*c.pingEvery()+pongGrace)
 		typ, data, err := ws.Read(rctx)
@@ -262,7 +356,17 @@ func (c *Conn) runOnce(ctx context.Context) error {
 				}
 			}
 		case FrameData:
-			go c.handleDataFrame(cctx, f, writeFrame)
+			select {
+			case frameSem <- struct{}{}:
+				wg.Add(1)
+				go func(frame *Frame) {
+					defer wg.Done()
+					defer func() { <-frameSem }()
+					c.handleDataFrame(cctx, frame, writeFrame)
+				}(f)
+			case <-cctx.Done():
+				return errors.New("connection closed")
+			}
 		}
 	}
 }
@@ -333,40 +437,83 @@ func (c *Conn) handleDataFrame(ctx context.Context, f *Frame, writeFrame func(*F
 }
 
 func (c *Conn) combineParts(msgID string, sum, seq int, part []byte) []byte {
-	if msgID == "" || sum <= 1 || sum > 256 || seq < 0 || seq >= sum {
+	if msgID == "" || sum <= 1 || sum > maxPartialParts || seq < 0 || seq >= sum {
 		return nil
 	}
+	now := c.nowTime()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	p := c.parts[msgID]
-	if p == nil || len(p.bufs) != sum {
-		p = &partialFrame{bufs: make([][]byte, sum)}
-		c.parts[msgID] = p
+
+	if p := c.parts[msgID]; p != nil && now.Sub(p.createdAt) > partialMaxAge {
+		c.dropPartialLocked(msgID)
+		return nil
 	}
-	p.bufs[seq] = append([]byte(nil), part...)
-	p.at = time.Now()
-	total := 0
+	for k, q := range c.parts {
+		if k != msgID && (now.Sub(q.at) > partialIdleTTL || now.Sub(q.createdAt) > partialMaxAge) {
+			c.dropPartialLocked(k)
+		}
+	}
+
+	if part == nil {
+		part = []byte{}
+	}
+	p := c.parts[msgID]
+	messageBytes := len(part)
+	if p != nil && len(p.bufs) == sum {
+		messageBytes = p.bytes - len(p.bufs[seq]) + len(part)
+	}
+	totalBytes := c.partialBytes + messageBytes
+	if p == nil {
+		totalBytes += len(msgID)
+	} else {
+		totalBytes -= p.bytes
+	}
+	if messageBytes > maxCombinedBytes {
+		c.dropPartialLocked(msgID)
+		return nil
+	}
+	if totalBytes > maxPartialTotalBytes || (p == nil && len(c.parts) >= maxPartialMessages) {
+		return nil
+	}
+
+	if p == nil {
+		p = &partialFrame{bufs: make([][]byte, sum), createdAt: now}
+		c.parts[msgID] = p
+	} else if len(p.bufs) != sum {
+		p.bufs = make([][]byte, sum)
+	}
+	p.bufs[seq] = append([]byte{}, part...)
+	p.bytes = messageBytes
+	p.at = now
+	c.partialBytes = totalBytes
+
 	for _, b := range p.bufs {
 		if b == nil {
 			return nil
 		}
-		total += len(b)
 	}
-	delete(c.parts, msgID)
-	combined := make([]byte, 0, total)
+	combined := make([]byte, 0, p.bytes)
 	for _, b := range p.bufs {
 		combined = append(combined, b...)
 	}
+	c.dropPartialLocked(msgID)
 	return combined
 }
 
+func (c *Conn) dropPartialLocked(msgID string) {
+	if p := c.parts[msgID]; p != nil {
+		c.partialBytes -= p.bytes + len(msgID)
+		delete(c.parts, msgID)
+	}
+}
+
 func (c *Conn) sweepParts() {
-	cutoff := time.Now().Add(-30 * time.Second)
+	now := c.nowTime()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for id, p := range c.parts {
-		if p.at.Before(cutoff) {
-			delete(c.parts, id)
+		if now.Sub(p.at) > partialIdleTTL || now.Sub(p.createdAt) > partialMaxAge {
+			c.dropPartialLocked(id)
 		}
 	}
 }
@@ -439,6 +586,9 @@ type MeetingEndedEvent struct {
 // It uses a dynamic map decoder so unexpected numeric/object field types (e.g. user_type: 1)
 // can never fail JSON unmarshaling.
 func ParseMeetingInvitedEvent(raw []byte) (MeetingInvitedEvent, error) {
+	if len(raw) > maxMeetingEventPayloadBytes {
+		return MeetingInvitedEvent{}, fmt.Errorf("feishu meeting invite payload exceeds %d bytes", maxMeetingEventPayloadBytes)
+	}
 	var root map[string]any
 	if err := json.Unmarshal(raw, &root); err != nil {
 		return MeetingInvitedEvent{}, err
@@ -490,6 +640,9 @@ func ParseMeetingInvitedEvent(raw []byte) (MeetingInvitedEvent, error) {
 
 // ParseMeetingEndedEvent decodes vc.bot.meeting_ended_v1 across flat and nested layouts.
 func ParseMeetingEndedEvent(raw []byte) (MeetingEndedEvent, error) {
+	if len(raw) > maxMeetingEventPayloadBytes {
+		return MeetingEndedEvent{}, fmt.Errorf("feishu meeting ended payload exceeds %d bytes", maxMeetingEventPayloadBytes)
+	}
 	var root map[string]any
 	if err := json.Unmarshal(raw, &root); err != nil {
 		return MeetingEndedEvent{}, err
@@ -647,12 +800,12 @@ type activityMentionRaw struct {
 }
 
 type activityMessageRaw struct {
-	MessageID   string               `json:"message_id"`
-	MessageType string               `json:"message_type"`
-	MsgType     string               `json:"msg_type"`
-	Text        string               `json:"text"`
-	Content     string               `json:"content"`
-	Mentions    []activityMentionRaw `json:"mentions"`
+	MessageID   string          `json:"message_id"`
+	MessageType string          `json:"message_type"`
+	MsgType     string          `json:"msg_type"`
+	Text        string          `json:"text"`
+	Content     string          `json:"content"`
+	Mentions    boundedMentions `json:"mentions"`
 }
 
 type activityTranscriptItemRaw struct {
@@ -664,19 +817,127 @@ type activityTranscriptItemRaw struct {
 }
 
 type activityChatItemRaw struct {
-	Sender      *activityUser        `json:"sender"`
-	Operator    *activityUser        `json:"operator"`
-	Text        string               `json:"text"`
-	Content     string               `json:"content"`
-	Time        json.RawMessage      `json:"time"`
-	TimeMs      json.RawMessage      `json:"time_ms"`
-	CreateTime  json.RawMessage      `json:"create_time"`
-	MsgID       string               `json:"msg_id"`
-	MessageID   string               `json:"message_id"`
-	ItemID      string               `json:"item_id"`
-	MessageType json.RawMessage      `json:"message_type"`
-	MsgType     json.RawMessage      `json:"msg_type"`
-	Mentions    []activityMentionRaw `json:"mentions"`
+	Sender      *activityUser   `json:"sender"`
+	Operator    *activityUser   `json:"operator"`
+	Text        string          `json:"text"`
+	Content     string          `json:"content"`
+	Time        json.RawMessage `json:"time"`
+	TimeMs      json.RawMessage `json:"time_ms"`
+	CreateTime  json.RawMessage `json:"create_time"`
+	MsgID       string          `json:"msg_id"`
+	MessageID   string          `json:"message_id"`
+	ItemID      string          `json:"item_id"`
+	MessageType json.RawMessage `json:"message_type"`
+	MsgType     json.RawMessage `json:"msg_type"`
+	Mentions    boundedMentions `json:"mentions"`
+}
+
+type boundedTranscriptItems []activityTranscriptItemRaw
+
+func (b *boundedTranscriptItems) UnmarshalJSON(data []byte) error {
+	*b = nil
+	return decodeBoundedJSONArray(data, maxActivityItemsPerPayload, func(dec *json.Decoder) error {
+		var item activityTranscriptItemRaw
+		if err := dec.Decode(&item); err != nil {
+			return err
+		}
+		*b = append(*b, item)
+		return nil
+	})
+}
+
+type boundedChatItems []activityChatItemRaw
+
+func (b *boundedChatItems) UnmarshalJSON(data []byte) error {
+	*b = nil
+	return decodeBoundedJSONArray(data, maxActivityItemsPerPayload, func(dec *json.Decoder) error {
+		var item activityChatItemRaw
+		if err := dec.Decode(&item); err != nil {
+			return err
+		}
+		*b = append(*b, item)
+		return nil
+	})
+}
+
+type boundedMentions []activityMentionRaw
+
+func (b *boundedMentions) UnmarshalJSON(data []byte) error {
+	*b = nil
+	return decodeBoundedJSONArray(data, maxActivityMentionsPerItem, func(dec *json.Decoder) error {
+		var item activityMentionRaw
+		if err := dec.Decode(&item); err != nil {
+			return err
+		}
+		*b = append(*b, item)
+		return nil
+	})
+}
+
+func decodeBoundedJSONArray(data []byte, max int, decodeOne func(*json.Decoder) error) error {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if tok != json.Delim('[') {
+		return fmt.Errorf("expected JSON array")
+	}
+	count := 0
+	for dec.More() {
+		if count < max {
+			if err := decodeOne(dec); err != nil {
+				return err
+			}
+			count++
+			continue
+		}
+		if err := skipBoundedJSONValue(dec, 1); err != nil {
+			return err
+		}
+	}
+	_, err = dec.Token()
+	return err
+}
+
+func skipBoundedJSONValue(dec *json.Decoder, depth int) error {
+	if depth > maxActivityJSONDepth {
+		return fmt.Errorf("JSON nesting exceeds maximum depth")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		for dec.More() {
+			if _, err := dec.Token(); err != nil {
+				return err
+			}
+			if err := skipBoundedJSONValue(dec, depth+1); err != nil {
+				return err
+			}
+		}
+		_, err = dec.Token()
+		return err
+	case '[':
+		for dec.More() {
+			if err := skipBoundedJSONValue(dec, depth+1); err != nil {
+				return err
+			}
+		}
+		_, err = dec.Token()
+		return err
+	default:
+		return fmt.Errorf("unexpected JSON delimiter")
+	}
 }
 
 type activityPayloadRaw struct {
@@ -714,19 +975,22 @@ type activityPayloadRaw struct {
 		ID        string `json:"id"`
 		MeetingID string `json:"meeting_id"`
 	} `json:"meeting"`
-	Message                *activityMessageRaw         `json:"message"`
-	ChatMessage            *activityMessageRaw         `json:"chat_message"`
-	Caption                *activityMessageRaw         `json:"caption"`
-	Mentions               []activityMentionRaw        `json:"mentions"`
-	TranscriptReceivedItem []activityTranscriptItemRaw `json:"transcript_received_items"`
-	ChatReceivedItems      []activityChatItemRaw       `json:"chat_received_items"`
-	Payload                *activityPayloadRaw         `json:"payload"`
+	Message                *activityMessageRaw    `json:"message"`
+	ChatMessage            *activityMessageRaw    `json:"chat_message"`
+	Caption                *activityMessageRaw    `json:"caption"`
+	Mentions               boundedMentions        `json:"mentions"`
+	TranscriptReceivedItem boundedTranscriptItems `json:"transcript_received_items"`
+	ChatReceivedItems      boundedChatItems       `json:"chat_received_items"`
+	Payload                *activityPayloadRaw    `json:"payload"`
 }
 
 // ParseMeetingActivityEvents decodes a vc.bot.meeting_activity_v1 push event (or a raw
 // bots/events entry) into one or more normalized MeetingActivityEvent records, supporting
 // both Feishu's batched transcript_received_items/chat_received_items arrays and flat layouts.
 func ParseMeetingActivityEvents(headerEventID string, raw []byte) ([]MeetingActivityEvent, error) {
+	if len(raw) > maxActivityPayloadBytes {
+		return nil, fmt.Errorf("feishu meeting activity payload exceeds %d bytes", maxActivityPayloadBytes)
+	}
 	var body activityPayloadRaw
 	if err := json.Unmarshal(raw, &body); err != nil {
 		return nil, err
@@ -770,11 +1034,16 @@ func normalizeActivityPayload(headerEventID, defaultMeetingID, source string, bo
 		baseEventID := firstNonEmptyStr(body.EventID, sub.EventID, body.ID, sub.ID, headerEventID)
 		baseTS := parseFlexibleTimestamp(body.TimeMs, body.CreateTime, body.Time, body.Timestamp, sub.TimeMs, sub.CreateTime, sub.Time, sub.Timestamp)
 
+		remaining := maxActivityItemsPerPayload
 		for idx, it := range transcripts {
+			if remaining <= 0 {
+				break
+			}
 			text := strings.TrimSpace(it.Text)
 			if text == "" {
 				continue
 			}
+			remaining--
 			evID := strings.TrimSpace(it.SentenceID)
 			if evID == "" && baseEventID != "" {
 				evID = fmt.Sprintf("%s:tr:%d", baseEventID, idx)
@@ -801,6 +1070,9 @@ func normalizeActivityPayload(headerEventID, defaultMeetingID, source string, bo
 		}
 
 		for idx, it := range chats {
+			if remaining <= 0 {
+				break
+			}
 			msgType := strings.ToLower(firstNonEmptyStr(rawJSONString(it.MessageType), rawJSONString(it.MsgType)))
 			if msgType == "reaction" {
 				continue
@@ -810,6 +1082,7 @@ func normalizeActivityPayload(headerEventID, defaultMeetingID, source string, bo
 			if text == "" {
 				continue
 			}
+			remaining--
 			evID := firstNonEmptyStr(it.MsgID, it.MessageID, it.ItemID)
 			if evID == "" && baseEventID != "" {
 				evID = fmt.Sprintf("%s:ch:%d", baseEventID, idx)
@@ -824,8 +1097,11 @@ func normalizeActivityPayload(headerEventID, defaultMeetingID, source string, bo
 			if ts.IsZero() {
 				ts = baseTS
 			}
-			mentions := make([]MeetingMention, 0, len(it.Mentions))
+			mentions := make([]MeetingMention, 0, min(len(it.Mentions), maxActivityMentionsPerItem))
 			for _, m := range it.Mentions {
+				if len(mentions) >= maxActivityMentionsPerItem {
+					break
+				}
 				oid := firstNonEmptyStr(m.OpenID, extractRawOpenID(m.ID))
 				if strings.TrimSpace(m.Key) == "" && strings.TrimSpace(m.Name) == "" && oid == "" {
 					continue
@@ -924,8 +1200,25 @@ func normalizeActivityPayload(headerEventID, defaultMeetingID, source string, bo
 	)
 	text := normalizeActivityText(msgType, rawText)
 
-	var rawMentions []activityMentionRaw
-	for _, list := range [][]activityMentionRaw{
+	mentions := make([]MeetingMention, 0, maxActivityMentionsPerItem)
+	addMentions := func(list boundedMentions) bool {
+		for _, m := range list {
+			if len(mentions) >= maxActivityMentionsPerItem {
+				return false
+			}
+			oid := firstNonEmptyStr(m.OpenID, extractRawOpenID(m.ID))
+			if strings.TrimSpace(m.Key) == "" && strings.TrimSpace(m.Name) == "" && oid == "" {
+				continue
+			}
+			mentions = append(mentions, MeetingMention{
+				Key:    strings.TrimSpace(m.Key),
+				Name:   strings.TrimSpace(m.Name),
+				OpenID: oid,
+			})
+		}
+		return true
+	}
+	for _, list := range []boundedMentions{
 		body.Mentions,
 		sub.Mentions,
 		msgMentionsOf(body.ChatMessage),
@@ -933,19 +1226,9 @@ func normalizeActivityPayload(headerEventID, defaultMeetingID, source string, bo
 		msgMentionsOf(sub.ChatMessage),
 		msgMentionsOf(sub.Message),
 	} {
-		rawMentions = append(rawMentions, list...)
-	}
-	mentions := make([]MeetingMention, 0, len(rawMentions))
-	for _, m := range rawMentions {
-		oid := firstNonEmptyStr(m.OpenID, extractRawOpenID(m.ID))
-		if strings.TrimSpace(m.Key) == "" && strings.TrimSpace(m.Name) == "" && oid == "" {
-			continue
+		if !addMentions(list) {
+			break
 		}
-		mentions = append(mentions, MeetingMention{
-			Key:    strings.TrimSpace(m.Key),
-			Name:   strings.TrimSpace(m.Name),
-			OpenID: oid,
-		})
 	}
 
 	hasChatObj := body.ChatMessage != nil || body.Message != nil || sub.ChatMessage != nil || sub.Message != nil
@@ -987,28 +1270,79 @@ func rawJSONString(raw json.RawMessage) string {
 
 // IsEndedMeetingStatus reports whether a bots/events meeting status unambiguously means ended.
 func IsEndedMeetingStatus(status string) bool {
-	s := strings.ToLower(strings.TrimSpace(status))
-	if s == "" {
+	trimmed := strings.TrimSpace(status)
+	if trimmed == "" {
 		return false
 	}
-	if s == "3" {
+	if trimmed == "3" {
 		return true
 	}
-	for _, live := range []string{"ongoing", "start", "in_meeting", "in meeting", "active", "join"} {
-		if strings.Contains(s, live) {
+	tokens := statusTokens(trimmed)
+	for i, tok := range tokens {
+		switch tok {
+		case "ongoing", "start", "started", "starting", "active", "join", "joining", "joined",
+			"calling", "ringing", "live", "running", "pending":
 			return false
+		case "in":
+			if i+1 < len(tokens) && tokens[i+1] == "meeting" {
+				return false
+			}
 		}
 	}
-	for _, ended := range []string{"ended", "finished", "finish", "closed", "meeting_end", "meeting_over"} {
-		if strings.Contains(s, ended) {
-			return true
+	for i, tok := range tokens {
+		switch tok {
+		case "ended", "finished", "finish", "over", "closed", "end":
+			if !isNegatedEndedToken(tokens, i) {
+				return true
+			}
 		}
-	}
-	switch s {
-	case "end", "over":
-		return true
 	}
 	return false
+}
+
+func isNegatedEndedToken(tokens []string, idx int) bool {
+	if idx <= 0 {
+		return false
+	}
+	switch tokens[idx-1] {
+	case "not", "no", "never", "non":
+		return true
+	case "yet":
+		return idx >= 2 && tokens[idx-2] == "not"
+	}
+	return false
+}
+
+func statusTokens(s string) []string {
+	runes := []rune(s)
+	var out []string
+	start := -1
+	flush := func(end int) {
+		if start >= 0 && start < end {
+			out = append(out, strings.ToLower(string(runes[start:end])))
+		}
+		start = -1
+	}
+	for i, r := range runes {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			flush(i)
+			continue
+		}
+		if start < 0 {
+			start = i
+			continue
+		}
+		prev := runes[i-1]
+		isBoundary := (unicode.IsLower(prev) && unicode.IsUpper(r)) ||
+			(unicode.IsUpper(prev) && unicode.IsUpper(r) && i+1 < len(runes) && unicode.IsLower(runes[i+1])) ||
+			(unicode.IsDigit(prev) != unicode.IsDigit(r))
+		if isBoundary {
+			flush(i)
+			start = i
+		}
+	}
+	flush(len(runes))
+	return out
 }
 
 // ParseMeetingActivityEvent decodes a vc.bot.meeting_activity_v1 push event payload
@@ -1169,7 +1503,7 @@ func msgTypeOf(m *activityMessageRaw) string {
 	return firstNonEmptyStr(m.MessageType, m.MsgType)
 }
 
-func msgMentionsOf(m *activityMessageRaw) []activityMentionRaw {
+func msgMentionsOf(m *activityMessageRaw) boundedMentions {
 	if m == nil {
 		return nil
 	}

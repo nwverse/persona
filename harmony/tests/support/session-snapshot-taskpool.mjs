@@ -25,17 +25,18 @@ export function registerSnapshotTaskpool() {
           context.parentURL?.endsWith('/ForwardTransferCleanup.ets') && specifier.startsWith('.'))
         return resolveArkTSImport(specifier, context.parentURL);
       // Load the real delegates under the same platform mocks as their owning model.
-      if (/\/Client(ConnectionController|SessionStore|InteractionController|ResourceController|MessagingController)\.ets$/.test(context.parentURL))
+      if (/\/Client(ConnectionController|AssistantLabsController|HealthSnapshotStorage|SessionStore|InteractionController|ResourceController|MessagingController)\.ets$/.test(context.parentURL))
         context = { ...context, parentURL: new URL('./ClientModel.ets', context.parentURL).href };
       if (context.parentURL?.endsWith('/ClientModel.ets') &&
-          ['./ClientConnectionController', './ClientSessionStore', './ClientInteractionController',
+          ['./ClientConnectionController', './ClientAssistantLabsController', './ClientHealthSnapshotStorage', './ClientSessionStore', './ClientInteractionController',
             './ClientResourceController', './ClientMessagingController', './ConversationMembership'].includes(specifier) ||
           context.parentURL?.endsWith('/ConversationMembership.ets') && specifier === './Wire')
         return resolveArkTSImport(specifier, context.parentURL);
       if (context.parentURL?.endsWith('/ClientModel.ets') &&
-        ['../core/ReconnectEpochFence', '../core/CollaborationRoles', '../core/HealthKitBridge', '../core/CollaborationTranscript', '../core/UIPlacementReads',
+        ['../core/SideReplyDrafts',
+          '../core/ReconnectEpochFence', '../core/CollaborationRoles', '../core/HealthKitBridge', '../core/CollaborationTranscript', '../core/UIPlacementReads',
           '../core/UIPlacementsLegacyCompat', '../core/TimelinePolicy', '../core/ConversationPlacements', '../core/SecondaryPlacements', '../core/SavedPromptPlacements',
-          '../core/SavedPrompts', '../core/ChatDiagnostics', '../core/MentionMenu', '../core/LocalRagEngine'].includes(specifier))
+          '../core/SavedPrompts', '../core/ChatDiagnostics', '../core/MentionMenu', '../core/LocalRagEngine', '../core/QuickApprovalGuard', '../core/ScreenNotice'].includes(specifier))
         return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
       if (context.parentURL && specifier.startsWith('.') &&
         ['/UIPlacementReads.ts', '/TimelinePolicy.ts', '/ConversationPlacements.ts', '/UIPlacementProjection.ts', '/UIPlacementResolve.ts',

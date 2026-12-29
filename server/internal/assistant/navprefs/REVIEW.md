@@ -8,8 +8,7 @@ block below. Load every guide from the pull request's trusted base commit.
 <!-- BEGIN persona-ux-invariants -->
 ## Shared cross-client UX invariants
 
-Apply these invariants together with the root `REVIEW.md` and this surface's own guide. The block is
-the synced copy of `docs/review/ux-invariants.md`; edit the source and run
+This block is the synced copy of `docs/review/ux-invariants.md`; edit the source and run
 `python3 scripts/hooks/sync_review_ux.py --write`, never this copy.
 
 Report only defects introduced by this diff, anchored to a changed head line with a concrete
@@ -21,6 +20,30 @@ fixed or stopped for maintainers, never waived. The super rules in `docs/SUPER_R
 - **U1 [P0] What you see is what you approve.** The permission preview revision must equal the
   permission revision actually applied. A stale, missing, unknown or mismatched revision refuses
   fail-closed and never approves silently; a single decision is recorded once and is never replayed.
+  `U1-V1` Full-Content Visibility: every outward card (`outward_write=true`, non-empty `editable_text`,
+  non-empty `message_preview`, or outward channels `message_send`, `larkx_send`, `larkx_send_dm`,
+  `larkx_edit`, `mail_send`, `collab_send`, `mcp_outward` and `larkcli`) must allow viewing the full
+  outgoing body (including edited text, target, mentions, attachments and quoted reply) in-card or
+  within one explicit expand before an irreversible Approve, Send or Confirm. `U1-V2` No Unseen Direct
+  Send: no entry surface (`notification`, `lockscreen`, `watch`, `siri`, `tray`, `inbox_draft`,
+  `inbox_suggestion`, `feed_message`, `agents_list`, `glass_needs_you`, `overview`, `spacepro`,
+  `xiaoyi_inline` or `feishu_card`) may offer one-tap Allow, Send or Confirm while the body is
+  truncated, folded or absent; direct-send surfaces require full-body visibility or an explicit
+  full-body confirmation dialog. `U1-V3` Single Preview Source of Truth: the server canonical
+  additive `message_preview` (`proto.ApprovalMessagePreview`) is the single source of truth for the
+  outgoing body; `summary` is title and context only and is never treated as the body; a missing
+  `message_preview` without `editable_text` on an outward card requires server
+  `requires_review=true`. `U1-V4` Edit and Revision Consistency: the displayed edited text equals the
+  submitted `edited_text` equals the applied body, `draft_sha256` and `approved_text_sha256` bind the
+  displayed text, and a stale, missing or unknown revision fails closed. `U1-V5` Explicit Truncation Gate: any
+  body truncation carries `truncated=true`, a `truncation_reason` of `transport_cap`, `preview_cap`,
+  `summary_cap` or `card_cap`, and `original_runes`; a truncated state blocks no-card send
+  (`outbound_user_confirm=off`), autonomous approval, quick Allow and direct Send. `U1-V6` Target,
+  Sender and Attachments Visibility: the target, sender identity (`sender_options` and
+  `default_sender`), mentions, attachment names and quoted reply preview must be visible with the
+  body, and `sender_options` forbids a silent default quick-allow. `U1-V7` Backward Compatibility:
+  every server extension is strictly additive (`omitempty`), legacy clients ignore unknown fields
+  while the existing `requires_review=true` enforces the fail-closed review floor.
 - **U2 [P0] Native approval cards and terminal screen cards are mutually exclusive.** The same
   request is shown on exactly one surface. A settled card (approved, denied, expired or superseded)
   never resurrects on the other surface or after reconnect.
@@ -38,9 +61,8 @@ fixed or stopped for maintainers, never waived. The super rules in `docs/SUPER_R
 - **U6 [P1] Core UI governance.** Classify every new or changed optional Core entry with an owner in
   both base and head, verify unified placement and default-hidden behavior, and never weaken a slot,
   budget, exemption or guard. The authoritative objective rules and the only allowed exceptions live
-  in `docs/architecture/core-ui-governance.md` and the manifests under `spec/ui-governance/`; this
-  guide points there and does not restate them. Guard evasion through renamed callbacks, lazy mounts
-  or unregistered controls is P1.
+  in `docs/architecture/core-ui-governance.md` and the manifests under `spec/ui-governance/`.
+  Guard evasion through renamed callbacks, lazy mounts or unregistered controls is P1.
 - **U7 [P1] Chat timeline causal ordering and convergence.** One inline chat timeline merges the hub
   feed and the node transcript under a single causal order; the shared cross-client contract data is
   `spec/fixtures/chat-timeline/README.md`. `U7-CAUSAL-PRECEDENCE`: a card causally anchored to turn

@@ -6,7 +6,9 @@ import { FONT_FALLBACKS } from "./font-preference";
 
 const initial = readFileSync("src/styles.css", "utf8");
 const deferred = readFileSync("src/ui/font-assets/faces.css", "utf8");
+const streamInitial = readFileSync("src/ui/stream/stream.css", "utf8");
 const css = parse(initial);
+const streamCss = parse(streamInitial);
 const mono = [".font-mono", "code", "pre", "kbd", "samp", ".state-tally > span"];
 const latin = "U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD";
 
@@ -20,23 +22,32 @@ function faces(source: string) {
   return result;
 }
 
-function properties(selector: string) {
+function propertiesIn(root: ReturnType<typeof parse>, selector: string) {
   const values: Record<string, string> = {};
-  css.walkRules(rule => {
+  root.walkRules(rule => {
     if (rule.selectors.includes(selector)) rule.walkDecls(decl => { values[decl.prop] = decl.value; });
   });
   return values;
+}
+
+function properties(selector: string) {
+  return propertiesIn(css, selector);
 }
 
 it("keeps Inter variants out of code and preserves tabular digits", () => {
   expect(properties("body")).toMatchObject({
     "font-optical-sizing": "auto",
     "font-kerning": "normal",
+    "font-synthesis": "style",
+    "line-break": "strict",
     "font-feature-settings": '"cv02", "cv03", "cv04", "cv05", "cv11"',
   });
   expect(properties("body")["text-rendering"]).toBeUndefined();
   for (const selector of mono) {
     expect(properties(selector)["font-feature-settings"]).toBe('"liga" 0, "calt" 0');
+  }
+  for (const selector of ["code", "pre", "kbd", "samp"]) {
+    expect(properties(selector)["line-break"]).toBe("auto");
   }
   expect(properties(".state-tally > span")["font-variant-numeric"]).toBe("tabular-nums");
 });
@@ -135,6 +146,60 @@ it("keeps the more specific first-child reset and later compact overrides", () =
 it("sizes only inline code optically", () => {
   expect(properties(".prose-j code")["font-size"]).toBe(".88em");
   expect(properties(".prose-j pre code")["font-size"]).toBe("inherit");
+});
+
+it("sets fenced poetry and poem blocks in the literary face without touching default code", () => {
+  expect(properties(":root")["--font-literary"]).toBe('"LXGW WenKai", "Kaiti SC", "STKaiti", "Noto Serif CJK SC", "Source Han Serif SC", Georgia, serif');
+  const host = document.createElement("div");
+  host.innerHTML = '<div class="prose-j"><div class="code-block"><pre><code class="language-poetry"></code></pre></div>' +
+    '<pre><code class="language-poetry"></code></pre>' +
+    '<div class="md-code-block"><pre><code class="language-poem"></code></pre></div></div>';
+  const blockCode = host.querySelector(".code-block code")!;
+  const barePoetry = host.querySelector(".prose-j > pre code")!;
+  const wrappedBarePoem = host.querySelector(".md-code-block code")!;
+  for (const lang of ["language-poetry", "language-poem"]) {
+    const code = `.prose-j pre code.${lang}`;
+    expect(properties(code)).toMatchObject({
+      "font-family": "var(--font-literary)",
+      "font-size": "1em",
+      "font-weight": "400",
+      "letter-spacing": "0.1em",
+      "line-height": "2.1",
+      "line-break": "strict",
+      "hanging-punctuation": "allow-end",
+      "font-feature-settings": '"halt" 1',
+    });
+    // Neither the normal nor the .prose-j.prose-j verse rule may force wrapping on a CodeBlock: its Wrap button owns
+    // data-wrap, and an always-on pre-wrap/anywhere declaration would make that button lie.
+    for (const selector of [code, `.prose-j.prose-j pre code.${lang}`]) {
+      expect(propertiesIn(css, selector)["white-space"]).toBeUndefined();
+      expect(propertiesIn(css, selector)["overflow-wrap"]).toBeUndefined();
+    }
+    for (const bare of [
+      `.prose-j:not(.code-block) > pre code.${lang}`,
+      `.prose-j :not(.code-block) > pre code.${lang}`,
+    ]) {
+      expect(properties(bare)).toMatchObject({ "white-space": "pre-wrap", "overflow-wrap": "anywhere" });
+    }
+    expect(properties(`${code} :is(strong, b, .hljs-strong)`)["font-weight"]).toBe("400");
+  }
+  expect(blockCode.matches(".prose-j:not(.code-block) > pre code.language-poetry")).toBe(false);
+  expect(blockCode.matches(".prose-j :not(.code-block) > pre code.language-poetry")).toBe(false);
+  expect(barePoetry.matches(".prose-j:not(.code-block) > pre code.language-poetry")).toBe(true);
+  expect(wrappedBarePoem.matches(".prose-j :not(.code-block) > pre code.language-poem")).toBe(true);
+  // stream.css supplies the two states the button switches between: unwrapped pre by default, pre-wrap/anywhere under
+  // data-wrap="true", with the code inheriting both from its pre.
+  expect(propertiesIn(streamCss, ".prose-j.prose-j pre")).toMatchObject({ "white-space": "pre", "overflow-x": "auto" });
+  expect(propertiesIn(streamCss, ".prose-j.prose-j pre code")).toMatchObject({ "white-space": "inherit", "overflow-wrap": "inherit" });
+  expect(propertiesIn(streamCss, '.prose-j.prose-j :is([data-wrap="true"] pre, pre[data-wrap="true"])'))
+    .toMatchObject({ "white-space": "pre-wrap", "overflow-wrap": "anywhere", "overflow-x": "hidden" });
+  expect(properties(".prose-j pre:has(> code:is(.language-poetry, .language-poem))")).toMatchObject({
+    "font-size": "1em",
+    "line-height": "2.1",
+  });
+  expect(properties(".prose-j .code-block:has(> pre > code:is(.language-poetry, .language-poem))")["border-left"]).toContain("var(--accent)");
+  expect(properties(".prose-j pre code")["font-family"]).toBe("var(--font-mono)");
+  expect(properties("code")["font-feature-settings"]).toBe('"liga" 0, "calt" 0');
 });
 
 describe("font loading", () => {

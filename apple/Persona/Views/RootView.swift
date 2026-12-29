@@ -68,7 +68,7 @@ struct RootView: View {
     private var usesSidebar: Bool {
         #if os(iOS)
         // Nothing picked: Merged where wide, the shell at compact width (#4206).
-        NavigationLayout.offered
+        NavigationLayout.offered && !(usesShell && model.usesPhoneChats)
             && NavigationLayout.effective(picked: navigation, regular: !((heldWidthClass ?? widthClass) == .compact || flipped)) == .sidebar
         #else
         false
@@ -140,6 +140,7 @@ struct RootView: View {
         let _ = PerfTrace.body("RootView")
         #endif
         let extensionSource = ExtensionSlots.source(model)
+        let readingTypeSize = model.textSize.applied(to: systemTypeSize)
         Group {
             if let ref = model.pairingEngineMachine {
                 PairingEngineView(ref: ref)
@@ -150,7 +151,7 @@ struct RootView: View {
                 #if os(visionOS)
                 RootTabs().visionShell()
                 #elseif os(iOS)
-                if NativeTemplateStore.shared.enabled {
+                if NativeTemplateStore.shared.enabled && !(usesShell && model.usesPhoneChats) {
                     AgentConsoleRoot()
                         .id("agent-console")
                         .background { ToastWindowHook() }
@@ -171,16 +172,13 @@ struct RootView: View {
         .task(id: model.checklistPending && model.hubFeatures.contains(AssistantReadiness.feature)) {
             if model.checklistPending { await model.refreshReadiness() }
         }
-        // The plugins' main-navigation entries and cards, for Settings' badge (docs/extensions/extensions.md「UI slots」).
-        .task(id: extensionSource) {
-            await ExtensionSlots.shared.reload(for: extensionSource)
-        }
+        // The plugins' main-navigation entries and cards, for Settings' badge (docs/extensions/extensions.md「UI slots」),
+        // and the Health probe's sync with that catalog: owned by a child view so a badge push only re-renders it, not
+        // the whole RootView (#41753).
+        .background { ExtensionSlotsSyncDriver() }
         // Keep the default Manager's Health home probe warm even while a secondary Manager is selected in the sidebar.
         .task(id: HealthExtensionHomeProbe.scope(for: model)) {
             await HealthExtensionHomeProbe.shared.probe(scope: HealthExtensionHomeProbe.scope(for: model))
-        }
-        .onChange(of: ExtensionSlots.shared.pages) { _, _ in
-            HealthExtensionHomeProbe.shared.syncFromSharedSlots(scope: HealthExtensionHomeProbe.scope(for: model))
         }
         // Read the Inbox catalog independently, even while another extension is slow to list.
         .task(id: extensionSource) {
@@ -254,14 +252,14 @@ struct RootView: View {
         .tint(Theme.accent)
         .fontDesign(model.style.fontDesign)
         // The interface stops at xxxLarge; reading content takes the chosen size on to AX5 (`readingContent()`).
-        .dynamicTypeSize(Theme.interfaceTypeSize(model.textSize.applied(to: systemTypeSize)))
-        .environment(\.shellBaseTypeSize, Theme.interfaceTypeSize(model.textSize.applied(to: systemTypeSize)))
-        .environment(\.readingTypeSize, model.textSize.applied(to: systemTypeSize))
+        .dynamicTypeSize(Theme.interfaceTypeSize(readingTypeSize))
+        .environment(\.shellBaseTypeSize, Theme.interfaceTypeSize(readingTypeSize))
+        .environment(\.readingTypeSize, readingTypeSize)
         .buiTheme(.persona())
         // No scroll bars anywhere (2026-10-31, the user: they look bad); the environment reaches every ScrollView,
         // List and sheet below. UIKit scroll views (MonoTextView, the terminal, web views) turn theirs off themselves.
         .scrollIndicators(.hidden)
-        .markdownInlineImageProvider(MathInlineImages()).markdownImageProvider(WebMarkdownImages()) // inline formulas in every Markdown (MathMarkdown)
+        .mathInlineImages(typeSize: readingTypeSize).markdownImageProvider(WebMarkdownImages()) // inline formulas in every Markdown (MathMarkdown)
         // On iOS the shell and the tabs show the toasts in a window of their own (`ToastWindow`), over their covers and
         // sheets too: drawn here, the tabs' Saved to Photos was under the image viewer and the share card (#1492). Where
         // there is no such window they are drawn here: a pairing link that failed on the welcome page said nothing (#4273).
@@ -410,6 +408,23 @@ struct RootView: View {
     private(set) var request: (page: ShellPage, serial: Int)?
     /// Taken once by the Assistant stack beside the shared sidebar.
     var sidebarDirectionAgent: SessionKey?
+    /// One-shot request from regular-width sidebar direction tree to open a to-do directly in the main canvas (no sheet).
+    struct DirectionTodoRequest: Equatable {
+        var todoID: String
+        var directionID: String?
+        var serial: Int
+    }
+    /// One-shot request from regular-width sidebar direction tree `[💬]` shortcut to open a to-do's single Agent chat
+    /// directly in the main canvas while preserving its backing to-do return link.
+    struct DirectionTaskAgentRequest: Equatable {
+        var key: SessionKey
+        var todoID: String
+        var todoTitle: String
+        var directionID: String?
+        var serial: Int
+    }
+    private(set) var directionTodoRequest: DirectionTodoRequest?
+    private(set) var directionTaskAgentRequest: DirectionTaskAgentRequest?
     /// The tab in front, for Settings to go back to.
     @ObservationIgnored private var front = AppTab.assistant
     /// The Sidebar layout (#6332): no tabs, one page beside the sidebar. A route to Persona goes back to the conversation
@@ -425,6 +440,18 @@ struct RootView: View {
 
     func show(_ page: ShellPage) {
         request = (page, (request?.serial ?? 0) + 1)
+    }
+
+    func openDirectionTodo(_ todoID: String, directionID: String? = nil) {
+        directionTodoRequest = DirectionTodoRequest(todoID: todoID, directionID: directionID,
+                                                    serial: (directionTodoRequest?.serial ?? 0) + 1)
+    }
+
+    func openDirectionTaskAgent(_ key: SessionKey, todoID: String, todoTitle: String, directionID: String? = nil) {
+        directionTaskAgentRequest = DirectionTaskAgentRequest(
+            key: key, todoID: todoID, todoTitle: todoTitle, directionID: directionID,
+            serial: (directionTaskAgentRequest?.serial ?? 0) + 1
+        )
     }
 
     func attach(to model: AppModel) {
@@ -450,7 +477,9 @@ struct RootView: View {
             front = .assistant
             setTab(.assistant, in: model)
         case .settings:
-            model.shellSettings = true
+            // Defer one MainActor turn so cold-launch `.sheet`/`.fullScreenCover` never drops during initial
+            // `NavigationSplitView` mount on iPad / unfolded Duo.
+            Task { @MainActor in model.shellSettings = true }
             setTab(front, in: model)
         case .assistant where unified:
             front = t
@@ -526,8 +555,9 @@ private struct PadRoutes: ViewModifier {
                                  presentation.update(isPresented: false, isPhone: phone, isRegularWidth: width == .regular)
                                  model.consumePendingLinkSheet()
                              }) {
+                // Keep natural regular size class on unfolded iPhone Duo so Settings uses SplitNavigation master-detail
+                // in landscape and overlay sidebar + detail in portrait (matching Web & iPad).
                 settings
-                    .environment(\.horizontalSizeClass, .compact)
                     .accessibilityAction(.escape) { model.shellSettings = false } // VoiceOver's scrub, as on a sheet
             }
             .onChange(of: model.shellSettings, initial: true) { _, presented in
@@ -991,5 +1021,33 @@ private struct DemoStripAbove: ViewModifier {
             }
             content
         }
+    }
+}
+
+/// Owns the shared extension catalog reload and the Health default-Manager probe's sync with that catalog.
+///
+/// These observations used to be modifiers on `RootView` itself, so every plugin badge push mutated
+/// `ExtensionSlots.pages` and re-evaluated the whole root tree. Keeping them in this always-mounted child confines the
+/// observation (and its redraw) to this view (#41753).
+struct ExtensionSlotsSyncDriver: View {
+    @Environment(AppModel.self) private var model
+    var slots: ExtensionSlots = .shared
+    var probe: HealthExtensionHomeProbe = .shared
+
+    var body: some View {
+        let source = ExtensionSlots.source(model)
+        let scope = HealthExtensionHomeProbe.scope(for: model)
+        // A real zero-size shape (not `EmptyView`) guarantees the `.task` / `.onChange` lifecycle mounts in every
+        // container and iOS version; it is hidden from accessibility and never intercepts touches.
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .task(id: source) {
+                await slots.reload(for: source)
+            }
+            .onChange(of: slots.pages) { _, _ in
+                probe.syncFromSharedSlots(scope: scope)
+            }
     }
 }

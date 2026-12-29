@@ -50,9 +50,12 @@ type Ask struct {
 	// Text is what was sent to ask it, to say it again. Empty on an ask kept from before.
 	Text string `json:"text,omitempty"`
 	// Refused: the core takes no yes to its card from a channel (ReplyRefused), so it is answered elsewhere: refusedInApp
-	// or refusedInTerminal. It waits all the same, with Later, so that a yes, a no or a number meant for it reaches no
+	// or refusedInTerminal, or in the channel but by its buttons alone (RefusedTyped). It waits all the same, with Later, so that a yes, a no or a number meant for it reaches no
 	// earlier question; ReadAnswer then says where to go. Empty: a reply answers it.
 	Refused string `json:"refused,omitempty"`
+	// MessageID is the message with this ask's buttons, which says how the question ended once it is over. Empty: it was
+	// asked in text alone.
+	MessageID string `json:"message_id,omitempty"`
 }
 
 // NewAsk is ix as something to ask in channel.
@@ -96,6 +99,12 @@ func AskHead(l i18n.Lang, a *Ask) string {
 // (the text then says where it is answered). A card ReplyRefused also says where, but waits (Ask.Refused).
 func AskText(l i18n.Lang, ix proto.Interaction, a *Ask) (string, bool) {
 	head := AskHead(l, a)
+	reply := func(key string) string { // how to answer, unless the buttons under the text say it
+		if a.Refused == RefusedTyped {
+			return ""
+		}
+		return i18n.T(l, "channel-asks."+key)
+	}
 	switch {
 	case ix.AnswerIn == proto.AnswerAppOrca: // a card to read: what it asks, without the words that say how to reply
 		return head + ToReadText(ix) + "\n\n" + i18n.T(l, "card-answer_in.orca"), false
@@ -111,9 +120,9 @@ func AskText(l i18n.Lang, ix proto.Interaction, a *Ask) (string, bool) {
 		if ix.Reason != "" {
 			what += i18n.T(l, "channel-asks.reason", i18n.Args{"reason": ix.Reason})
 		}
-		return head + i18n.T(l, "channel-asks.permission", i18n.Args{"tool": toolName(l, ix), "what": Clip(what, maxPermissionText)}), true
+		return head + i18n.T(l, "channel-asks.permission", i18n.Args{"tool": toolName(l, ix), "what": Clip(what, maxPermissionText)}) + reply("reply_permission"), true
 	case ix.Kind == proto.IxPlan:
-		return head + i18n.T(l, "channel-asks.plan", i18n.Args{"plan": Clip(ix.Plan, 3000)}), true
+		return head + i18n.T(l, "channel-asks.plan", i18n.Args{"plan": Clip(ix.Plan, 3000)}) + reply("reply_plan"), true
 	case ix.Kind == proto.IxQuestion && len(ix.Questions) > 0:
 		return head + QuestionText(l, a, 0), true
 	case ix.Kind == proto.IxScreen && ix.Dialog != nil && len(ix.Dialog.Options) > 0 && !ix.Dialog.Multi:
@@ -126,7 +135,7 @@ func AskText(l i18n.Lang, ix proto.Interaction, a *Ask) (string, bool) {
 		if ix.Dialog.Detail != "" {
 			q = strings.TrimSpace(ix.Dialog.Detail) + "\n" + q
 		}
-		return head + i18n.T(l, "channel-asks.screen", i18n.Args{"question": Clip(q, 1500), "options": strings.Join(lines, "\n")}), true
+		return head + i18n.T(l, "channel-asks.screen", i18n.Args{"question": Clip(q, 1500), "options": strings.Join(lines, "\n")}) + reply("reply_screen"), true
 	}
 	return head + i18n.T(l, "channel-asks.other", i18n.Args{"summary": FirstLine(ix.Summary)}), false
 }
@@ -223,12 +232,41 @@ var (
 )
 
 // trailing is the punctuation a reply may end with, ignored when reading it: sentence stops, commas, a wave; not a
-// word of the answer itself.
-const trailing = "。.．,，、!！?？~～"
+// question mark ("allow?", "批准？" ask about the card rather than approve or refuse it).
+const trailing = "。.．,，、!！~～"
 
 func is(text string, words []string) bool {
 	t := strings.ToLower(strings.TrimRight(strings.TrimSpace(text), trailing))
 	return slices.Contains(words, t)
+}
+
+// denyWithReason reads text as a deny word followed by a colon (half- or full-width) and a non-empty reason. Spaces
+// may sit before the colon and around the reason. Only a colon separates the word from its reason: a comma, a space
+// or a newline after the word is ordinary speech ("no, use the other file", "不要，换一个方案"), so it is not an answer.
+// The reason is text for the agent, never parsed as a command.
+func denyWithReason(text string) (reason string, ok bool) {
+	t := strings.TrimSpace(text)
+	lower := strings.ToLower(t)
+	runes := []rune(t)
+	for _, word := range no {
+		w := []rune(word)
+		if len(runes) < len(w) || !strings.HasPrefix(lower, word) {
+			continue
+		}
+		i := len(w)
+		for i < len(runes) && (runes[i] == ' ' || runes[i] == '\t') {
+			i++
+		}
+		if i >= len(runes) || (runes[i] != ':' && runes[i] != '：') {
+			continue
+		}
+		reason = strings.TrimSpace(string(runes[i+1:]))
+		if reason == "" { // "deny:" asks for the reason but gives none: it is not an answer, as before
+			return "", false
+		}
+		return reason, true
+	}
+	return "", false
 }
 
 // IsApprovalWord says whether text is only a word that approves or refuses a card (yes, no, the plan's approve), in
@@ -306,14 +344,18 @@ func unwrappedNumber(text string) string {
 }
 
 // TypedAnswerKinds are the kinds of card ReadAnswer takes a channel's text answer for: what an owner's message in a
-// channel may answer (the hub's owner action for the message, extmgr issueMessageAction).
+// channel may answer (the hub's owner action for the message, extmgr/owneraction Ledger.Message).
 var TypedAnswerKinds = []string{proto.IxPermission, proto.IxPlan, proto.IxScreen, proto.IxQuestion}
 
 // ReadAnswer reads text as the answer to a: the resolution once complete (done), or what to say in l when text does
 // not answer it (again). A question of several takes one answer per message: a.Step moves on, and the caller asks
 // QuestionText(l, a, a.Step) next.
 func ReadAnswer(l i18n.Lang, a *Ask, text string) (r proto.Resolution, done bool, again string) {
-	if a.Refused != "" {
+	denyReason, denyWith := denyWithReason(text)
+	if a.Refused != "" &&
+		!(a.Refused == RefusedTyped && a.Kind == proto.IxPermission && denyWith) {
+		// A button channel answers a permission with its buttons, but the owner may still type "deny: reason": only
+		// that one case passes. Bare words and every other refusal keep pointing to the buttons or the app.
 		return r, false, AskHead(l, a) + refusedWhere(l, a)
 	}
 	t, f := true, false
@@ -324,6 +366,9 @@ func ReadAnswer(l i18n.Lang, a *Ask, text string) (r proto.Resolution, done bool
 			r.Allow = &t
 		case is(text, no):
 			r.Allow = &f
+		case denyWith:
+			r.Allow = &f
+			r.Message = denyReason
 		default:
 			return r, false, i18n.T(l, "channel-asks.again_permission")
 		}
@@ -373,7 +418,8 @@ func ReadAnswer(l i18n.Lang, a *Ask, text string) (r proto.Resolution, done bool
 func ReadsAsAnswer(a *Ask, text string) bool {
 	switch a.Kind {
 	case proto.IxPermission:
-		return is(text, yes) || is(text, no)
+		_, denyWith := denyWithReason(text)
+		return is(text, yes) || is(text, no) || denyWith
 	case proto.IxPlan:
 		n, numbered := number(text)
 		return numbered && (n == 1 || n == 2) || is(text, planRun) || is(text, planApprove) || is(text, yes) || is(text, no)

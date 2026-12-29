@@ -121,30 +121,28 @@ func (s *Service) clearOwnerActionCardWait(ix proto.Interaction) {
 // hasPendingOwnerOnlyCard reports whether there is already an active (unclaimed) owner-only timed
 // card pending for todo or sessionID, in which case the user already has a card to act on.
 func (s *Service) hasPendingOwnerOnlyCard(todo *Todo, sessionID string) bool {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	for _, p := range s.fleet.interactions {
-		if p.claimed {
+	for _, v := range s.fleet.activeCardViews() {
+		if v.Claimed() {
 			continue
 		}
-		if todo != nil && p.route != nil && p.route.todo == todo.ID && (p.told || p.route.wakeInFlight) {
+		if todo != nil && v.Routed() && v.RouteTodo() == todo.ID && (v.Told() || v.RouteWaking()) {
 			return true
 		}
-		if !ownerOnlyTimedCard(p.ix) {
+		if !ownerOnlyTimedCard(v.Ix()) {
 			continue
 		}
-		if sessionID != "" && p.ix.SessionID == sessionID {
+		if sessionID != "" && v.SessionID() == sessionID {
 			return true
 		}
 		if todo != nil {
-			if p.ix.SessionID == todo.Origin {
+			if v.SessionID() == todo.Origin {
 				return true
 			}
-			if todo.Supervision != nil && todo.Supervision.Supervisor != "" && p.ix.SessionID == todo.Supervision.Supervisor {
+			if todo.Supervision != nil && todo.Supervision.Supervisor != "" && v.SessionID() == todo.Supervision.Supervisor {
 				return true
 			}
 			for _, a := range todo.Agents {
-				if a.active() && a.MachineID == p.ix.MachineID && a.SessionID == p.ix.SessionID {
+				if a.active() && a.MachineID == v.MachineID() && a.SessionID == v.SessionID() {
 					return true
 				}
 			}
@@ -155,21 +153,7 @@ func (s *Service) hasPendingOwnerOnlyCard(todo *Todo, sessionID string) bool {
 
 // The acceptance book and fleet track different kinds of pending owner cards.
 func (s *Service) ownerCardAlreadyPending(t Todo) bool {
-	return s.currentDecisionCardPending(t) || s.hasPendingOwnerOnlyCard(&t, t.Supervision.Supervisor)
-}
-
-func (s *Service) currentDecisionCardPending(t Todo) bool {
-	b := &s.accept
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.loadAcceptLocked(context.Background()) {
-		return true // Cannot establish that the task needs a new card.
-	}
-	a := b.asks[t.ID]
-	if a != nil && a.prepared != nil {
-		a = a.prepared
-	}
-	return a != nil && decisionOpen(a, t) && !acceptAskEnded(a, t)
+	return s.accept.DecisionPending(t.ID, taskFacts(t)) || s.hasPendingOwnerOnlyCard(&t, t.Supervision.Supervisor)
 }
 
 // ownerAppeared is called when the hub observes that the user is present (an app came online or

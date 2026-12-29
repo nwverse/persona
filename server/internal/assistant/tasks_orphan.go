@@ -144,7 +144,11 @@ func (s *Service) orphanAgents(ctx context.Context, t Todo, now time.Time, reach
 		if a.ReleasedAt != nil || a.DismissedAt != nil {
 			continue
 		}
-		oa := orphanAgent{machine: a.MachineID, session: a.SessionID, reachable: reachable[a.MachineID]}
+		up, listed := reachable[a.MachineID]
+		if !listed {
+			return nil, false
+		}
+		oa := orphanAgent{machine: a.MachineID, session: a.SessionID, reachable: up}
 		if oa.reachable {
 			if s.devs != nil {
 				oa.connected = s.devs.ConnectedAt(a.MachineID)
@@ -234,28 +238,21 @@ func (s *Service) orphanWatch(ctx context.Context, now time.Time) {
 	}
 	reachable := map[string]bool{}
 	if len(open) > 0 {
-		devices := s.devices(ctx)
-		for _, d := range devices {
-			reachable[d.ID] = d.Reachable
-		}
+		reachable = s.machineReachability(ctx)
 	}
 	cache := taskapp.NewOrphanSessionCache()
 	found, unknown := map[string]TodoOrphan{}, map[string]bool{}
 	listed := map[string][]orphanAgent{}
 	for _, t := range open {
-		if len(reachable) == 0 && slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.active() }) {
-			unknown[t.ID] = true // an unavailable inventory says nothing about linked agents
-			continue
-		}
 		agents, known := s.orphanAgents(ctx, t, now, reachable, cache)
 		if !known {
-			unknown[t.ID] = true
+			unknown[t.ID] = !orphanWaitsOnDecision(t)
 			continue
 		}
 		listed[t.ID] = agents
 		o, orphaned := taskOrphan(t, agents, now)
 		if q, ok := queued[t.ID]; ok && len(agents) == 0 &&
-			!queuedStartWaits(t) && !s.taskStartOnWay(t.ID) {
+			!queuedStartWaits(t) && !s.taskStartInFlight(t.ID) {
 			found[t.ID] = q
 		} else if orphaned {
 			if group := workers[t.ID]; !group.incomplete && len(group.accepted) > 0 && slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
@@ -273,11 +270,11 @@ func (s *Service) orphanWatch(ctx context.Context, now time.Time) {
 	b.mu.Lock()
 	next, seen := map[string]TodoOrphan{}, map[string]time.Time{}
 	progress := map[string]map[[2]string]orphanProgress{}
-	for id := range unknown { // not asked: as before
-		if at, ok := b.seen[id]; ok {
+	for id, keep := range unknown { // A decision wait clears the finding but preserves session progress.
+		if at, ok := b.seen[id]; ok && keep {
 			seen[id] = at
 		}
-		if o, ok := b.now[id]; ok {
+		if o, ok := b.now[id]; ok && keep {
 			next[id] = o
 		}
 		if p, ok := b.progress[id]; ok {

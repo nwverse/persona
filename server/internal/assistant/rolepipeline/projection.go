@@ -164,7 +164,7 @@ func HasVerdictStage(p *assistantwire.RolePipeline) bool {
 
 // StageBoundToAgent says the current stage's prompt was delivered as the first prompt of this exact session.
 func StageBoundToAgent(p *assistantwire.RolePipeline, machine assistantwire.RolePipelineMachineID, session assistantwire.RolePipelineSessionID) bool {
-	if p == nil || p.Current < 0 || p.Current >= len(p.Stages) {
+	if p == nil || p.HandoffPending || p.Current < 0 || p.Current >= len(p.Stages) {
 		return false
 	}
 	ss, ok := StageSessionFor(p, p.Current)
@@ -239,10 +239,15 @@ func LiveStageSession(p *assistantwire.RolePipeline, machine assistantwire.RoleP
 // WriterFor returns only the latest writer of this checkout. An older assignment
 // cannot authorize work on a replacement machine or in a different directory.
 func WriterFor(p *assistantwire.RolePipeline, ref assistantwire.RolePipelineStageSession) (assistantwire.RolePipelineStageSession, bool) {
+	ss, found := latestWriter(p)
+	return ss, found && ss.MachineID == ref.MachineID && ss.Cwd != "" && ss.Cwd == ref.Cwd
+}
+
+func latestWriter(p *assistantwire.RolePipeline) (assistantwire.RolePipelineStageSession, bool) {
 	for i := len(p.StageSessions) - 1; i >= 0; i-- {
 		ss := p.StageSessions[i]
 		if !ss.ReadOnly && ss.SessionID != "" {
-			return ss, ss.MachineID == ref.MachineID && ss.Cwd != "" && ss.Cwd == ref.Cwd
+			return ss, true
 		}
 	}
 	return assistantwire.RolePipelineStageSession{}, false
@@ -366,6 +371,7 @@ func BindStageSession(p *assistantwire.RolePipeline, session assistantwire.RoleP
 	p.StageSessions = append(p.StageSessions, session)
 	if session.StageIndex == p.Current {
 		p.ReceiptNudge = nil
+		p.HandoffPending = false
 	}
 	return true
 }
@@ -413,6 +419,7 @@ func SyncTaskReviewWithRequest(p *assistantwire.RolePipeline, verdict, note stri
 		p.ReceiptNudge = nil
 		if p.State == assistantwire.RolePipelinePendingReview && FinalPassed(p) {
 			p.PersonalTurn = nil
+			p.HandoffPending = false
 			p.State = assistantwire.RolePipelineCompleted
 			p.UpdatedAt = now
 			return TaskReviewSync{Changed: true}
@@ -435,8 +442,8 @@ func SyncTaskReviewWithRequest(p *assistantwire.RolePipeline, verdict, note stri
 		if p.State == assistantwire.RolePipelineCompleted || p.State == assistantwire.RolePipelineCancelled {
 			return TaskReviewSync{}
 		}
-		changed := p.Delivery != nil || p.PersonalTurn != nil || p.ReceiptNudge != nil || p.HandedOffToSupervisor || !p.HandoffNotifiedAt.IsZero()
-		p.Delivery, p.PersonalTurn, p.ReceiptNudge = nil, nil, nil
+		changed := p.Delivery != nil || p.HandoffPending || p.PersonalTurn != nil || p.ReceiptNudge != nil || p.HandedOffToSupervisor || !p.HandoffNotifiedAt.IsZero()
+		p.Delivery, p.HandoffPending, p.PersonalTurn, p.ReceiptNudge = nil, false, nil, nil
 		endHandoff(p)
 		if p.State == assistantwire.RolePipelineNeedsUser || p.State == assistantwire.RolePipelineReady {
 			p.State = stageActiveState(p)
@@ -914,6 +921,21 @@ func ResolvedStage(stage assistantwire.RolePipelineStage, r assistantwire.Resolv
 		runtime = ""
 	}
 	return StageLaunch{Launcher: r.LegacyLauncher, Runtime: runtime, Model: r.EffectiveModel(), Channel: r.Channel, Effort: r.Effort, Speed: r.Speed, ReadOnly: r.Capability == "readonly", Worktree: stage.Worktree}
+}
+
+// PreviewPlan normalizes a planned task's role pipeline before approval, returning (nil, nil) when
+// collaboration roles are disabled or unavailable.
+func PreviewPlan(spec *assistantwire.RolePipelinePlanSpec, title string, readonly bool, maxRework int, now time.Time, roles []assistantwire.CollaborationRole) (*assistantwire.RolePipeline, error) {
+	if spec == nil || !spec.Enabled || roles == nil {
+		return nil, nil
+	}
+	in, _ := StartRequest(spec, roles, readonly)
+	return Normalize("plan", title, in, maxRework, now, roles)
+}
+
+// PureReadOnly reports whether every stage of p is read-only and requires no worktree.
+func PureReadOnly(p *assistantwire.RolePipeline) bool {
+	return p != nil && !slices.ContainsFunc(p.Stages, func(st assistantwire.RolePipelineStage) bool { return !st.ReadOnly || st.Worktree })
 }
 
 // PreviewDirect checks the entire plan before agent_start creates a terminal.

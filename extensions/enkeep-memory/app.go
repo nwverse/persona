@@ -69,6 +69,7 @@ type app struct {
 	route          *model.Route     // initial model route (runtime readers use currentRoute())
 	routeRef       *model.RouteRef  // atomic active model route swapped by UpdateConfig without disturbing in-flight calls
 	routeStats     *model.Stats     // shared model-routes.json stats preserved across hot route rebuilds
+	curationLimit  model.Limiter    // pass-scoped curation concurrency; the shared limiter keeps the process RPM
 	recalls        *store.RecallLog // the old enkeep_recall's counts (recall.json, up to 0.2.0-beta.43), with their own lock
 	marksMu        sync.Mutex       // the queued marks' file (marks.go)
 	rerunsMu       sync.Mutex       // the queued reruns' file (rerun_queue.go)
@@ -162,6 +163,7 @@ type app struct {
 	warmWG                 sync.WaitGroup        // tracks standalone warmMemoryPoolAsync worker
 	onPublishRefreshHook   func(st *store.State) // optional test observer invoked inside runPublishWorker
 	onPublishWorkerStart   func()                // optional test hook invoked when runPublishWorker starts
+	onCfgPublishSnap       func()                // optional test observer invoked under pubMu before config refresh reads Live.Snapshot
 	onWarmMemoryPoolDone   func()                // optional test hook invoked when warmMemoryPoolForSnapshot returns
 	idleReclaimMu          sync.Mutex            // protects one-shot idle memguard.Reclaim timer & shutdown flag
 	idleReclaimTimer       *time.Timer           // single-shot timer fired once after idleReclaimDelay of inactivity
@@ -256,6 +258,7 @@ type app struct {
 	recallBuildCancel     context.CancelFunc // cancels active background builder on Close
 	recallBuildDone       chan struct{}      // closed when the active background builder exits
 	recallBuildFallback   *store.State       // optional state for publish callers when Live snapshot is absent
+	recallBuildWarmPool   *store.State       // snapshot to warm after recall index/catalog update completes
 	recallBuildReclaimFn  func(phase string) bool
 	recallDerived         atomic.Pointer[recallSnapshotDerived]
 	recallRestoredToolMu  sync.Mutex
@@ -423,16 +426,22 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	var collect curate.Collector
 	var src kbsrc.Source = a.source
 	if src == nil {
-		withConversations := convsrc.With(kbsrc.Hub{H: hub, Ext: info.ID}, convsrc.Hub{H: hub}, loc)
+		conversations := convsrc.Hub{H: hub}
+		withConversations := convsrc.With(kbsrc.Hub{H: hub, Ext: info.ID}, conversations, loc)
 		withConversations.Logf = func(f string, args ...any) { log.Printf("enkeep-memory: "+f, args...) }
 		var h hubapi.Hub = hubapi.None{}
 		if hh := hubapi.FromInit(in); hh != nil {
-			hh.Call = hub.Call // assistant.memory is an RPC, not a route
+			hh.Call = hub.Call
+			if a.hubSupportsSessionPlaces() {
+				hh.LookupRoots = conversations.SessionRoots
+			}
+			hh.ItemsBackoff = hubapi.OpenItemsBackoff(dir, withConversations.Logf)
 			h = hh
 		}
 		a.hubAPI = h
 		more := sources.With(withConversations, h, loc)
 		more.Logf = withConversations.Logf
+		more.ProvenanceRules = entry.NewSessionProvenanceRulesLoader(dir, more.Logf)
 		src, collect = more, more
 	}
 	// The model route (docs/model-routes.md): each call names its model and falls back by length; its counts are kept
@@ -446,10 +455,7 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 		SupportsCandidateEffort: model.SupportsCandidateEffort(a.hubCapabilities()),
 		SupportsCacheSystem:     model.SupportsCacheSystem(a.hubCapabilities())}, St: st, Cfg: cfg, Loc: loc,
 		Lang: in.Hub.Locale, Extension: info.ID, Logf: func(f string, args ...any) { log.Printf(f, args...) }, Live: &curate.Live{},
-		Collect: collect, Hub: a.hubAPI, Cards: curate.PeopleCards{},
-		// Four calls at once in the daily pass: what the project's limit allows (model.LimitConcurrent);
-		// every call still waits for a turn of the shared limiter, reruns behind the scheduled passes.
-		Workers: model.LimitConcurrent}
+		Collect: collect, Hub: a.hubAPI, Cards: curate.PeopleCards{}, Workers: cfg.CurationConcurrency}
 	if hub != nil {
 		// The daily pass gives way to the hub's foreground through the typed Hub.HostPressure; a hub without
 		// host.pressure reads as no pressure (fail-open L0).
@@ -1256,6 +1262,12 @@ func (a *app) cfg() curate.Config {
 	return a.c.Config()
 }
 
+// withCurationLimit bounds background passes; fast-path contexts do not inherit it.
+func (a *app) withCurationLimit(ctx context.Context) context.Context {
+	a.curationLimit.SetGateConcurrency(a.cfg().CurationConcurrency)
+	return model.WithGate(ctx, &a.curationLimit)
+}
+
 // UpdateConfig publishes a new runtime configuration before invalidating its dependent views.
 // TestUpdateConfigFields classifies all settings, including those kept at their startup values.
 func (a *app) UpdateConfig(raw json.RawMessage) error {
@@ -1283,6 +1295,7 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 	a.mu.Lock()
 	old := a.cfg()
 	dailyAtChanged := old.DailyAt != cfg.DailyAt
+	curationConcurrencyChanged := old.CurationConcurrency != cfg.CurationConcurrency
 	languageChanged := old.Language != cfg.Language
 	timezoneChanged := old.Timezone != cfg.Timezone
 	// Compare the resolved policy, including the default-true S6 switch, by value.
@@ -1343,8 +1356,11 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		cf.PeoplePortraitDualChannel = cfg.PeoplePortraitDualChannel
 		cf.AllowS6CorroboratedFourFacets = nextS6
 		cf.PauseBackground = cfg.PauseBackground
+		cf.ReviewArchiveDays = cfg.ReviewArchiveDays
+		cf.ReviewArchiveThrough = cfg.ReviewArchiveThrough
 		cf.DailyAt = cfg.DailyAt
 		cf.WeeklyAt = cfg.WeeklyAt
+		cf.CurationConcurrency = cfg.CurationConcurrency
 		cf.HistoryLane = nextHistory
 		cf.StandingAutoPromote = cfg.StandingAutoPromote
 		cf.OverviewStanding = cfg.OverviewStanding
@@ -1369,7 +1385,14 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		cf.ModelLongAbove = cfg.ModelLongAbove
 		cf.ModelTimeout = cfg.ModelTimeout
 		cf.ModelEffort = cfg.ModelEffort
+		cf.Sources = cfg.Sources
+		cf.FastIncludeAgents = cfg.FastIncludeAgents
+		cf.IncludeMachines = cfg.IncludeMachines
+		cf.ExcludeMachines = cfg.ExcludeMachines
 	})
+	if curationConcurrencyChanged {
+		a.c.SetWorkers(cfg.CurationConcurrency)
+	}
 	if timezoneChanged {
 		a.readLoc.Store(readLoc)
 	}
@@ -1450,11 +1473,8 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		a.invalidateMemoryCaches("config")
 	}
 	publishRefresh := false
-	if refreshCfgChanged && a.c != nil && a.c.Live != nil && a.c.OnPublish != nil {
-		if snap := a.c.Live.Snapshot(); snap != nil && snap.State != nil {
-			a.onPublish(snap.State)
-			publishRefresh = true
-		}
+	if refreshCfgChanged {
+		publishRefresh = a.scheduleConfigPublishRefresh()
 	}
 	if modelRouteChanged {
 		log.Printf("enkeep-memory: model route updated (mode=%s, primary=%d, fallback=%d)",
@@ -2200,7 +2220,7 @@ func (a *app) dailyBackoffStatus(now time.Time) string {
 	}
 	var days []string
 	for d, st := range a.dailyBackoff {
-		if now.Before(st.nextTry) {
+		if now.Before(st.nextTry) || st.failures > 0 {
 			days = append(days, d)
 		}
 	}
@@ -2211,7 +2231,11 @@ func (a *app) dailyBackoffStatus(now time.Time) string {
 	parts := make([]string, 0, len(days))
 	for _, d := range days {
 		st := a.dailyBackoff[d]
-		parts = append(parts, fmt.Sprintf("%s (failures=%d, next_try=%s)", d, st.failures, st.nextTry.UTC().Format(time.RFC3339)))
+		if now.Before(st.nextTry) {
+			parts = append(parts, fmt.Sprintf("%s (failures=%d, next_try=%s)", d, st.failures, st.nextTry.UTC().Format(time.RFC3339)))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s (failures=%d, retry_due)", d, st.failures))
+		}
 	}
 	return "Daily failure backoff: " + strings.Join(parts, "; ") + "."
 }
@@ -2376,6 +2400,7 @@ func (a *app) start(ctx context.Context, kind, period string) bool {
 	if rerun {
 		runCtx = model.WithPriority(model.WithClass(runCtx, model.ClassRerun), model.PriorityLow)
 	}
+	runCtx = a.withCurationLimit(runCtx)
 	prompt := map[string]string{"daily": schema.DailyPrompt, "backfill": schema.DailyPrompt, "weekly": schema.WeeklyPrompt, "synth": schema.SynthPrompt,
 		kindOverview: overview.Prompt, kindOverviewMonth: overview.Prompt, kindBacktest: overview.Prompt, kindAudit: overview.Prompt}[kind]
 	log.Printf("enkeep-memory: %s %s starts (prompt=%s ruleset=%s)", kind, period, prompt, schema.Ruleset)

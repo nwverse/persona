@@ -6,6 +6,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A tab a start opens runs the user's shell, and its startup files run before anything the node types: oh-my-zsh's
@@ -35,16 +36,17 @@ var startShellEnv = []string{
 	"POWERLEVEL9K_DISABLE_CONFIGURATION_WIZARD=true",
 }
 
-// startShellEnvFor returns startShellEnv plus the node's 1Password CLI guard environment (op_guard.go) for Agent tabs.
+// startShellEnvFor returns startShellEnv plus the node's 1Password CLI guard environment (withOpGuardEnv) for Agent tabs.
 func startShellEnvFor(nodeDir string) []string {
 	env := append([]string(nil), startShellEnv...)
 	return append(env, secgate.OpGuardEnvList(nodeDir)...)
 }
 
 // startShellEnvAt is startShellEnvFor for a start tab whose shell opens in cwd: plus the ports of the linked worktree
-// cwd is in (worktreePortEnv), if any.
+// cwd is in (worktreePortEnv), and any sanitized per-task tool_env overrides in ctx, if any.
 func startShellEnvAt(ctx context.Context, nodeDir, cwd string) []string {
-	return append(startShellEnvFor(nodeDir), localws.WorktreePortEnv(ctx, cwd)...)
+	env := append(startShellEnvFor(nodeDir), localws.WorktreePortEnv(ctx, cwd)...)
+	return append(env, proto.ToolEnvList(startToolEnvFrom(ctx))...)
 }
 
 // createStartSpace is launch.CreateSpace for a start's new tab: its shell starts with startShellEnv where the engine

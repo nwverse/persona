@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -28,6 +29,9 @@ type ExtensionDetail struct {
 	Homepage        string `json:"homepage,omitempty"`
 	Origin          string `json:"origin,omitempty"`
 	PreviousVersion string `json:"previous_version,omitempty"`
+	// OfficialPackage reports installed package provenance for claim flows.
+	// False is authoritative. Older managers omit this field.
+	OfficialPackage *bool `json:"official_package,omitempty"`
 	// Rollback is the server-computed Roll back affordance, using the same acceptance as
 	// POST …/rollback (extension.Registry.RollbackTargetFor). It is always present on a detail;
 	// Available false means no rollback is accepted right now. Version names what rollback restores
@@ -43,6 +47,8 @@ type ExtensionDetail struct {
 	PendingPermissions []extension.PermissionLine `json:"pending_permissions,omitempty"`
 	PendingDigest      string                     `json:"pending_permissions_digest,omitempty"`
 	PendingVersion     string                     `json:"pending_version,omitempty"`
+	// MemoryInstallation lets the owner pin a memory provider in manager.json.
+	MemoryInstallation *memoryhost.Installation `json:"memory_installation,omitempty"`
 	// UI are the pages it draws, opened from its settings (plugin_page, and nav_page also on the main navigation;
 	// POST /api/v1/plugins/{id}/-/ui/{ui}).
 	UI []UIPlace `json:"ui,omitempty"`
@@ -159,6 +165,8 @@ func (ps *extensions) detail(ctx context.Context, p *extension.Extension) Extens
 	d := ExtensionDetail{ExtensionView: ps.view(ctx, p), Publisher: m.Publisher, Homepage: m.Homepage, Origin: p.Record.Origin,
 		PreviousVersion: p.Record.PreviousVersion, ReadOnly: p.ReadOnly(), Form: form, Permissions: extension.ExplainWith(l, m, ps.reg.Config(p)),
 		Contributions: ps.contributionViews(p), Depends: ps.reg.DependenciesContext(ctx, m), ExtensionPack: m.ExtensionPack}
+	official := ps.h.installedOfficialPackage(ctx, p.Record)
+	d.OfficialPackage = &official
 	// The Automatic runs rows are server-decided values in the request language; nil when the manifest has no jobs,
 	// so the field is omitted from the answer.
 	d.Schedules = ps.scheduleViews(ctx, p, l)
@@ -201,6 +209,10 @@ func (ps *extensions) detail(ctx context.Context, p *extension.Extension) Extens
 		d.Form = nodeConfirmForm(l, form, m, d.Name)
 	}
 	caller := principalOf(ctx)
+	if (caller.Owner || caller.Admin) && caller.Extension == "" && extension.DeclaresMemorySources(p) &&
+		!p.Record.InstalledAt.IsZero() && p.Record.GrantedDigest != "" {
+		d.MemoryInstallation = &memoryhost.Installation{InstalledAt: p.Record.InstalledAt, PermissionDigest: p.Record.GrantedDigest}
+	}
 	for _, u := range ps.localizeUI(l, ps.uiPlaces("", "", extwire.UIPlatform(caller.Client), caller.UICapabilities)) {
 		if u.Extension == p.Record.ID && extension.FullPage(u.Placement) {
 			d.UI = append(d.UI, u)
@@ -893,7 +905,9 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		}
 		rest := strings.TrimPrefix(r.URL.Path, "/api/v1/extensions/"+id)
 		// /transcription/ and /meeting-audio/ are the manager's only: meeting audio never comes from an app.
-		if hp == nil || hp.proxy == nil || hp.proc == nil || strings.HasPrefix(rest, "/-/") || transcriptionPath(rest) || meetingAudioPath(rest) {
+		_, _, voice := extwire.VoiceExtensionPath(r.URL.Path)
+		if hp == nil || hp.proxy == nil || hp.proc == nil || strings.HasPrefix(rest, "/-/") || transcriptionPath(rest) || meetingAudioPath(rest) ||
+			voice && hp.started != nil && len(hp.started.Full.Items("voice")) > 0 && !ps().servesVoice(hp.id) {
 			writeExtensionResponseError(w, r, http.StatusNotFound, "not_found", errNoExtension)
 			return
 		}
@@ -921,7 +935,7 @@ func (manager *Manager) dispatchHTTP(runtime *hubExtension, out http.ResponseWri
 	return nil
 }
 
-// listCtx is list with the request's context (for what needs the database).
+// listCtx resolves the views with the request context.
 func (ps *extensions) listCtx(ctx context.Context) []ExtensionView {
 	out := []ExtensionView{}
 	for _, p := range ps.reg.Snapshots() {

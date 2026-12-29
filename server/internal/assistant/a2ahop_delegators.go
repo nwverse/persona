@@ -151,14 +151,13 @@ type (
 )
 
 var (
-	errA2AUnavailable    = a2ahop.ErrA2AUnavailable
-	errA2ANotFound       = a2ahop.ErrA2ANotFound
-	errA2AConflict       = a2ahop.ErrA2AConflict
-	errA2ACancel         = a2ahop.ErrA2ACancel
-	errA2AInvalid        = a2ahop.ErrA2AInvalid
-	errA2ADuplicate      = a2ahop.ErrA2ADuplicate
-	errA2ATrackDir       = a2ahop.ErrA2ATrackDir
-	errA2ALaunchDisabled = a2ahop.ErrA2ALaunchDisabled
+	errA2AUnavailable = a2ahop.ErrA2AUnavailable
+	errA2ANotFound    = a2ahop.ErrA2ANotFound
+	errA2AConflict    = a2ahop.ErrA2AConflict
+	errA2ACancel      = a2ahop.ErrA2ACancel
+	errA2AInvalid     = a2ahop.ErrA2AInvalid
+	errA2ADuplicate   = a2ahop.ErrA2ADuplicate
+	errA2ATrackDir    = a2ahop.ErrA2ATrackDir
 )
 
 const (
@@ -494,7 +493,7 @@ func newA2AHopPorts(s *Service) assembly.A2AHopPorts {
 		HiddenByDirectory: func(machine string, sess proto.Session) bool {
 			return s.hiddenByDirectory(machine, sess)
 		},
-		IsArchived: func(id string) bool { return s.isArchived(id) },
+		IsArchived: func(id string) bool { return s.archive().Has(id) },
 		IsBackground: func(ctx context.Context, id string) bool {
 			return s.isBackground(ctx, id)
 		},
@@ -772,7 +771,13 @@ func newA2AHopPorts(s *Service) assembly.A2AHopPorts {
 			s.saveRelayBestEffortLocked()
 		},
 		TakeQueued: func(conversation string, durable, reserve bool, drop func(a2ahop.Conv) bool) []a2ahop.Conv {
-			msgs := s.takeQueued(conversation, durable, reserve, func(m relayMsg) bool {
+			take := s.delivery().Take
+			if reserve {
+				take = s.delivery().Look
+			} else if durable {
+				take = s.delivery().TakeSaved
+			}
+			msgs := take(context.Background(), conversation, func(m relayMsg) bool {
 				return drop(toHopConv(m))
 			})
 			out := make([]a2ahop.Conv, len(msgs))
@@ -786,7 +791,9 @@ func newA2AHopPorts(s *Service) assembly.A2AHopPorts {
 			for i, c := range msgs {
 				root[i] = fromHopConv(c)
 			}
-			return s.restoreQueued(conversation, root)
+			return conversation != "" && s.delivery().PutBack(context.Background(), conversation, root, func(a, b relayMsg) bool {
+				return a.CardRouted == b.CardRouted && a.Card == b.Card && a.At.Equal(b.At)
+			})
 		},
 		QueuedFor: func(id string) int { return s.queuedFor(id) },
 		RelayDelivered: func(ctx context.Context, to string, m a2ahop.Conv) {

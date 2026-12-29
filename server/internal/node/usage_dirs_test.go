@@ -4,27 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/usageledger"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func usageGit(t *testing.T, dir string, args ...string) string {
-	t.Helper()
-	cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com",
-		"-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"}, args...)...)
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("git %v: %v\n%s", args, err, out)
-	}
-	return strings.TrimSpace(string(out))
-}
 
 // usageTempRootsAre makes roots (and their physical paths) the temporary folders while the test runs: t.TempDir is in
 // the system's own, so a test of anything else says there are none.
@@ -87,12 +73,12 @@ func TestUsageMeterAsksTheManager(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatalf("keeps=%v: no report", keeps)
 		}
-		if keeps != (n.usageDirs.get() != nil) {
-			t.Errorf("keeps=%v: resolver %v", keeps, n.usageDirs.get())
+		if keeps != (n.usageDirs.p.Load() != nil) {
+			t.Errorf("keeps=%v: resolver %v", keeps, n.usageDirs.p.Load())
 		}
 		cancel()
 		<-done
-		if n.usageDirs.get() != nil {
+		if n.usageDirs.p.Load() != nil {
 			t.Error("the resolver outlived its connection")
 		}
 	}
@@ -136,7 +122,7 @@ func TestUsageMeterTempDirs(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatalf("temps=%v: no report", temps)
 		}
-		dirs := n.usageDirs.get()
+		dirs := n.usageDirs.p.Load()
 		dirs.Mu.Lock()
 		asked := dirs.Asked[want]
 		dirs.Mu.Unlock()

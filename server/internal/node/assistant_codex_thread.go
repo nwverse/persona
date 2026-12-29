@@ -15,6 +15,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -34,9 +35,9 @@ func (e modelExecution) codexRoutineScope(mode string) string {
 	return nodekit.CodexRoutineScope(codexModeIsReadOnly(mode), e.Strict, e.Source.Role, e.Source.Routine)
 }
 
-func (n *Node) codexAssistantConfig(key string, servers []string, opts codexThreadOptions) map[string]any {
+func (n *Node) codexAssistantConfig(key string, opts codexThreadOptions) map[string]any {
 	return nodekit.CodexAssistantConfig(nodekit.CodexThreadConfig(opts.compactLimit, opts.compactPrompt),
-		servers, n.bin, nodekit.AssistantMCPEnv(key, n.dir), codexToolTimeout, opts.routine)
+		[]string{"persona"}, n.bin, nodekit.AssistantMCPEnv(key, n.dir), codexToolTimeout, opts.routine)
 }
 
 // start does the handshake and opens the thread: thread/start for a new conversation (Codex picks the id),
@@ -95,7 +96,7 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	if c.p.agent == "codex" {
 		var config map[string]any
 		if c.p.visitor {
-			config = n.codexAssistantConfig(firstNonEmpty(c.visitorID, id, c.key), nodekit.CodexAssistantServers(true), codexThreadOptions{})
+			config = n.codexAssistantConfig(firstNonEmpty(c.visitorID, id, c.key), codexThreadOptions{})
 			config["shell_environment_policy.inherit"] = "none"
 			config["shell_environment_policy.ignore_default_excludes"] = false
 			config["project_doc_max_bytes"] = 0
@@ -108,7 +109,7 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 			}
 		} else {
 			opts.routine = c.p.codexRoutine
-			config = n.codexAssistantConfig(c.key, nodekit.CodexAssistantServers(c.p.personaMCPOnly), opts)
+			config = n.codexAssistantConfig(c.key, opts)
 		}
 		if writeBoundary {
 			if err := c.trustBoundaryHook(ctx, cwd, config); err != nil {
@@ -140,8 +141,12 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 			return err
 		}
 		memoryPrompt := ""
-		if c.p.origin != originInbox && n.assistantOrigin(id) != originInbox && !(oneMemory(cwd) && n.assistantLark(ctx).AutoMemoryOff) {
-			memoryPrompt = codexMemoryPrompt(c.memDir)
+		if c.p.origin != originInbox && n.assistantOrigin(id) != originInbox {
+			var cfg proto.AssistantLark
+			if oneMemory(cwd) {
+				cfg = n.assistantLark(ctx)
+			}
+			memoryPrompt = sessionassistant.CodexMemoryPrompt(c.memDir, cfg)
 		}
 		system := c.p.model.systemLayer()
 		if c.p.agent == "codex" && c.p.origin != originInbox {
@@ -312,28 +317,6 @@ func codexPolicy(mode string) (approval, sandbox string) {
 	return codex.ThreadPolicy(mode)
 }
 
-// The legacy turn builder and its source-permission attestor consume the same
-// parameter map. Only this boundary converts the typed native sandbox.
-func codexTurnPayload(policy codex.Turn) (string, map[string]any) {
-	approval, s := policy.ProjectTurn()
-	sandbox := map[string]any{"type": s.Type}
-	if s.NetworkAccess != nil {
-		sandbox["networkAccess"] = *s.NetworkAccess
-	}
-	if s.WritableRoots != nil {
-		sandbox["writableRoots"] = *s.WritableRoots
-		sandbox["excludeSlashTmp"] = *s.ExcludeSlashTmp
-		sandbox["excludeTmpdirEnvVar"] = *s.ExcludeTmpdirEnvVar
-	}
-	return approval, sandbox
-}
-
-func applyCodexTurn(params map[string]any, policy codex.Turn) {
-	if approval, sandbox := codexTurnPayload(policy); approval != "" {
-		params["approvalPolicy"], params["sandboxPolicy"] = approval, sandbox
-	}
-}
-
 // Validate the live Codex model, not the launcher's name or the model of
 // the previous rollout. A stopped conversation is checked again at delivery.
 func (n *Node) checkCodexAssistantPick(ctx context.Context, id, mode, effort string) error {
@@ -447,7 +430,8 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 	if err != nil {
 		return err
 	}
-	inputRaw := nodeassistant.W123BuildCodexInput(live, text, skills, paths)
+	wireText := n.attachOriginalImageNotes(text, images)
+	inputRaw := nodeassistant.W123BuildCodexInput(live, wireText, skills, paths)
 	var input []map[string]any
 	if err := json.Unmarshal(inputRaw, &input); err != nil {
 		return err

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -36,18 +35,7 @@ var actionTools = []tool{
 }
 
 func decode(raw json.RawMessage, out any) error {
-	if len(raw) == 0 || string(raw) == "null" {
-		raw = json.RawMessage(`{}`)
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(out); err != nil {
-		return fmt.Errorf("invalid arguments: %w", err)
-	}
-	if dec.More() {
-		return errors.New("invalid arguments: trailing JSON value")
-	}
-	return nil
+	return decodeStrictObject(raw, maxArgsBytes, out, true)
 }
 
 func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (string, error) {
@@ -58,10 +46,14 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 	if err := decode(raw, &in); err != nil {
 		return "", err
 	}
+	c, _, _ := a.snapshot()
+	if c == nil {
+		return "", errors.New("monday personal API token is not configured")
+	}
 	switch name {
 	case "monday_boards":
-		items, err := a.client.boards(ctx)
-		a.record(err)
+		items, err := c.boards(ctx)
+		a.record(c, err)
 		if err != nil {
 			return "", err
 		}
@@ -69,10 +61,13 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 		for _, item := range items {
 			fmt.Fprintf(&b, "- Board #%d: %s\n  URL: %s\n", item.ID, clipText(item.Name, 500), safeBoardLink(item.URL))
 		}
+		if len(items) >= maxBoards {
+			fmt.Fprintf(&b, "Only the first %d boards are shown.\n", maxBoards)
+		}
 		return clipText(b.String(), 90000), nil
 	case "monday_items":
-		page, err := a.client.items(ctx, in.BoardID, in.Cursor)
-		a.record(err)
+		page, err := c.items(ctx, in.BoardID, in.Cursor)
+		a.record(c, err)
 		if err != nil {
 			return "", err
 		}
@@ -88,8 +83,8 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 		}
 		return clipText(b.String(), 90000), nil
 	case "monday_board":
-		item, err := a.client.board(ctx, in.BoardID)
-		a.record(err)
+		item, err := c.board(ctx, in.BoardID)
+		a.record(c, err)
 		if err != nil {
 			return "", err
 		}

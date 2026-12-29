@@ -174,30 +174,27 @@ func (n *Node) processSession(pane string) string {
 	return n.processSessions[pane]
 }
 
-// bindPane records which session runs in a pane (from start() and from hook events).
-func (n *Node) bindPane(pane, id string) {
+// bindPane records that session id was just seen to run in pane: its start or one of its hooks said so.
+func (n *Node) bindPane(pane, id string) { n.bindPaneSeen(pane, id, time.Now) }
+
+// bindPaneSeen is bindPane for a session seen to run there at the time seen tells, zero when its agent is not up yet. A
+// session that takes the pane over has it as its RanAt, but not a process of the node's own: an assistant's pane is only
+// the one the node was started in, and observedRunning leaves it out too.
+func (n *Node) bindPaneSeen(pane, id string, seen func() time.Time) {
 	if pane == "" || (!validID(id) && !cursor.EIsCursorSessionID(id)) {
 		return
 	}
-	n.mu.Lock()
-	if n.panes == nil {
-		n.panes = map[string]string{}
-	}
-	previous := n.panes[pane]
-	if previous != id {
-		n.readonlyRegistryLocked().RevokePane(pane)
-	}
-	for oldPane, oldID := range n.panes {
-		if oldPane != pane && oldID == id {
-			delete(n.panes, oldPane)
-			n.readonlyRegistryLocked().RevokePane(oldPane)
+	var previous string
+	n.state.bindPane(id, pane, &n.mu, func() time.Time {
+		previous = n.panes.Bind(n.paneGrantsLocked(), pane, id)
+		if mark := n.agentTerms[pane]; previous != "" && previous != id && mark == previous && host.ParsePane(pane).Kind == host.Orca {
+			delete(n.agentTerms, pane)
 		}
-	}
-	n.panes[pane] = id
-	if mark := n.agentTerms[pane]; previous != "" && previous != id && mark == previous && host.ParsePane(pane).Kind == host.Orca {
-		delete(n.agentTerms, pane)
-	}
-	n.mu.Unlock()
+		if previous == id || n.processes.Has(id) {
+			return time.Time{}
+		}
+		return seen()
+	})
 	if ref := host.ParsePane(pane); previous != "" && previous != id && ref.Kind == host.Orca {
 		if h, ok := n.hosts.Get(host.Orca).(*orcaHost); ok {
 			h.mu.Lock()
@@ -214,21 +211,27 @@ func (n *Node) bindPane(pane, id string) {
 			return true
 		})
 	}
-	n.state.setPane(id, pane)
 }
 
-// forgetPane drops every binding of pane: the node's, and the pane an older session's record keeps, which the hub hands
-// back on every connection (stateFile.panes). pane is a tab the engine just made, so nothing that ran in a pane of that
-// id before runs in it. herdr numbers its workspaces again after its server restarts: without this, a Codex started in
-// such a tab was listed as that older session until its thread was known, which then stayed as an extra offline Codex
-// row in the new folder (#14682).
+// savePaneMove writes what a scan found once it has let go of n.mu (stateFile.movePane). seen is as bindPaneSeen has it.
+func (n *Node) savePaneMove(pane, id string, seen func() time.Time, st *sessionState, left ...string) {
+	n.state.movePane(id, pane, st, left, &n.mu, func() (holder, at string, ran time.Time) {
+		if at = n.panes.PaneOf(id, pane); at != "" && !n.processes.Has(id) {
+			ran = seen()
+		}
+		return n.panes.Session(pane), at, ran
+	})
+}
+
+// forgetPane drops every binding of pane, a tab the engine just made: the node's, with a row that waited there, and the
+// pane an older session's record keeps, which the hub hands back on every connection (stateFile.panes). herdr numbers its
+// workspaces again after a restart: a Codex started there was listed as the older session, left as an extra row (#14682).
 func (n *Node) forgetPane(pane string) {
 	if pane == "" {
 		return
 	}
 	n.mu.Lock()
-	delete(n.panes, pane)
-	n.readonlyRegistryLocked().RevokePane(pane)
+	n.panes.Evict(n.paneGrantsLocked(), pane) // the row's record is among those below
 	n.mu.Unlock()
 	if n.state != nil {
 		n.state.forgetPane(pane)

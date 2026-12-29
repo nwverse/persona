@@ -43,10 +43,6 @@ func codexDesktopUnavailable(ctx context.Context) error {
 	return refusal("codex_read_only", i18n.T(i18n.From(ctx), codexDesktopUnavailableKey), nil)
 }
 
-func codexDesktopQueuePausedError(ctx context.Context) error {
-	return refusal("codex_read_only", i18n.T(i18n.From(ctx), codexDesktopQueuePausedKey), nil)
-}
-
 // codexDesktopLoadWait: how long a thread the App has not loaded (one a thread just created, one not opened since the
 // App started) is given to load after the App is asked to open it.
 var codexDesktopLoadWait = 30 * time.Second
@@ -102,6 +98,7 @@ func (n *Node) sendCodexDesktop(ctx context.Context, src codexSource, text strin
 	if err != nil {
 		return refusal("bad_image", err.Error(), nil)
 	}
+	text = n.attachOriginalImageNotes(text, images)
 	clientID, _ := ctx.Value(sendTraceKey{}).(string)
 	if clientID == "" {
 		clientID = newUUID()
@@ -534,28 +531,21 @@ func (c *codexDesktop) owner(thread string) (codexdesktop.BusFrame, error) {
 // codexdesktop host bridge: adapters that bind the codexdesktop Driver to the
 // live Node collaborators and redirect the engine's node-bound leaf seams.
 
-// cdxDriverStore keeps one engine Driver per live Node without touching
-// node.go. Entries live for the process lifetime; Nodes are long-lived and
-// white-box tests create only a bounded number.
-var cdxDriverStore sync.Map // map[*Node]*codexdesktop.Driver
-
-// cdxDriver returns the engine driver bound to this Node's collaborators.
+// cdxDriver returns the engine driver bound to this Node's collaborators, made on first use and owned by the Node.
+// Making it takes no lock, so a caller may hold n.mu.
 func (n *Node) cdxDriver() *codexdesktop.Driver {
-	if v, ok := cdxDriverStore.Load(n); ok {
-		return v.(*codexdesktop.Driver)
-	}
-	h := &codexDesktopHost{n: n}
-	d := codexdesktop.NewDriver(codexdesktop.NewDeps(
-		h, &n.mu, n.home,
-		&cdxQueueCache{n: n},
-		&cdxWithdrawals{w: &n.codexWithdrawals},
-		&cdxEchoLog{l: &n.echoes},
-		&cdxCardStore{n: n},
-		&cdxRegistry{r: n.codices},
-		&cdxState{s: n.state},
-	))
-	actual, _ := cdxDriverStore.LoadOrStore(n, d)
-	return actual.(*codexdesktop.Driver)
+	n.cdxOnce.Do(func() {
+		n.cdx = codexdesktop.NewDriver(codexdesktop.NewDeps(
+			&codexDesktopHost{n: n}, &n.mu, n.home,
+			&cdxQueueCache{n: n},
+			&cdxWithdrawals{w: &n.codexWithdrawals},
+			&cdxEchoLog{l: &n.echoes},
+			&cdxCardStore{n: n},
+			&cdxRegistry{r: n.codices},
+			&cdxState{s: n.state},
+		))
+	})
+	return n.cdx
 }
 
 // installCdxSeams redirects the engine's node-bound leaf seams at the node
@@ -731,6 +721,7 @@ func (h *codexDesktopHost) NotifyEcho(sessionID, clientID string, rec codexdeskt
 		ClientMsgID: clientID,
 		Line:        rec.Line(),
 		Withdrawn:   rec.Withdrawn(),
+		Consumed:    rec.Consumed(),
 	})
 }
 
@@ -1151,7 +1142,7 @@ func (a *cdxWithdrawals) ObserveSnapshot(sessionID, home, threadID string, clien
 func (a *cdxWithdrawals) VerifyDeparture(cand codexdesktop.Candidate, looks []time.Duration,
 	checkTranscript func(string, string) (bool, bool, bool),
 	checkQueue func(codexdesktop.Candidate) (bool, bool),
-	matchedLine func(string, string) bool, onWithdraw func(string, string)) {
+	matchedLine func(string, string) bool, onWithdraw func(string, string, func(time.Time) bool)) {
 	nc, _ := cand.(codexqueue.Candidate)
 	a.w.VerifyDeparture(nc, looks, checkTranscript,
 		func(c codexqueue.Candidate) (bool, bool) { return checkQueue(c) },
@@ -1168,12 +1159,12 @@ type cdxEchoLog struct{ l *echoLog }
 
 func (a *cdxEchoLog) Record(sessionID, clientID string) (codexdesktop.EchoRecord, bool) {
 	r, ok := a.l.record(sessionID, clientID)
-	return codexdesktop.NewEchoRecord(r.Line, r.Withdrawn), ok
+	return codexdesktop.NewEchoRecord(r.Line, r.Withdrawn, r.Consumed), ok
 }
 func (a *cdxEchoLog) Forget(sessionID, clientID string) { a.l.forget(sessionID, clientID) }
-func (a *cdxEchoLog) MarkQueuedWithdrawn(sessionID, clientID string, now time.Time) (codexdesktop.EchoRecord, bool, bool) {
-	r, marked, matched := a.l.markQueuedWithdrawn(sessionID, clientID, now)
-	return codexdesktop.NewEchoRecord(r.Line, r.Withdrawn), marked, matched
+func (a *cdxEchoLog) MarkQueuedStatus(sessionID, clientID string, consumed bool, now time.Time) (codexdesktop.EchoRecord, bool, bool) {
+	r, changed, matched := a.l.markQueuedStatus(sessionID, clientID, consumed, now)
+	return codexdesktop.NewEchoRecord(r.Line, r.Withdrawn, r.Consumed), changed, matched
 }
 func (a *cdxEchoLog) HasExpected(sessionID, clientID string) bool {
 	return a.l.hasExpected(sessionID, clientID)
@@ -1280,17 +1271,12 @@ func (a *cdxState) Get(id string) (codexdesktop.DesktopPending, bool) {
 	return codexdesktop.NewDesktopPending(v.DesktopPendingModel, v.DesktopPendingEffort), true
 }
 
-func (a *cdxState) Update(id string, fn func(*codexdesktop.DesktopPending) bool) {
+// ConfirmSettings clears the pending model/effort pair after the window read
+// it back, only while the record still holds the pair the driver read before
+// applying the settings; a newer selection wins over a late confirmation.
+func (a *cdxState) ConfirmSettings(id, model, effort string) {
 	if a.s == nil {
 		return
 	}
-	a.s.update(id, func(v *sessionState) bool {
-		p := codexdesktop.NewDesktopPending(v.DesktopPendingModel, v.DesktopPendingEffort)
-		if !fn(&p) {
-			return false
-		}
-		v.DesktopPendingModel = p.DesktopPendingModel()
-		v.DesktopPendingEffort = p.DesktopPendingEffort()
-		return true
-	})
+	a.s.confirmDesktopPending(id, model, effort)
 }

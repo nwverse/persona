@@ -1,5 +1,12 @@
 # Lessons: web UI and interactions
 
+## A single edit and a replaced layout have different undo lifetimes (#45093)
+
+The second edit advances the protected undo revision. Keep the last displaced Web choices in the owner's row so
+reloading or editing from another browser cannot lose them. Test both widths after two edits and two swaps.
+An older server can return a protected undo without retaining the displaced layout, so confirm recovery from
+the negotiated template read for the saved revision before displaying the message.
+
 ## A browser download can be declined silently (#42118)
 
 - In Share as Image the same click on a download link returned normally both when the browser wrote a PNG and when it
@@ -386,9 +393,9 @@ New files need the named text tokens, not hard-coded pixel sizes with a zero fon
 
 A source import walk is not enough: Rollup can retain a different set of exports. Check the built cold application
 chunks (not the generated catalog chunks) with the same key-literal scan as `startupGaps`, and keep every dynamic prefix
-they name. Startup entries are prefixes, so `sidepanel.back` also keeps `background`, and `lib-workflows.agent` keeps
-`agents_progress` and `agent_failed`. Pin the exact eager set in a test, then let the production build prove no cold
-chunk needs a deferred key.
+they name. Startup entries are prefixes, so `sidepanel.back` also keeps `background`; leaving out `lib-workflows.agent`
+also left out `agents_progress` and `agent_failed` (#44953). Pin the exact eager set in a test, then let the production
+build prove no cold chunk needs a deferred key.
 
 ## Compact path data can read as an IP address to the privacy scan (#31830)
 
@@ -1994,6 +2001,15 @@ Hub scope and public owner from the authenticated socket hello, before page-even
 assistant. Keep the credential fence in that placement dispatch so other hello handlers can still refresh for the
 current sign-in. Test with a different assistant selected and let a retired read finish after switching credentials.
 
+## The hello's features are a snapshot (#42743)
+
+After a hub restart a page can reconnect before the assistant does. Its hello then lacks every capability that depends on
+a connected manager, and the layout page stayed read-only for hours on a healthy hub. Do not treat a missing feature as
+final: `features_changed` replaces the list on the same connection. It repeats every feature, so compare what a reader
+depends on before resetting anything: the same placements must not end an edit or be read again. When the owner leaves,
+keep the layout on screen and only lock it, or each assistant restart would flash the bundled layout. In a test, push the
+hello first and the capability second. A fixture whose first hello already has the feature cannot show this.
+
 ## Cache the main page without trusting old identity (#5025)
 
 - The saved device-token id can outlive the credential it described: pasting a device token and falling back to an old hub do not replace that id. Bind cache identity to a credential fingerprint as well as the device id, and include the proxy prefix in hub identity. Clear cached pages on sign-out/account change and fence asynchronous writes across logout followed by the same login.
@@ -2158,6 +2174,10 @@ first page. A list 300 rows deep became 50, the scroller clamped its offset, and
 every time they reached the bottom. Recover by reading a fresh view as deep as the reader has scrolled plus one page,
 keeping the old rows on screen until it arrives (web `SessionList.reread`, #4431; iOS `SessionListModel.rebaseline`); any
 recovery that publishes fewer rows than are on screen moves the reader.
+
+The same applies to the open Tasks list after another client changes a task (#44279). The shared list refresh is a
+signal to revalidate the current query, not its answer: its scope, filter and cursors can differ. A page's validator
+only covers that page. Follow the fresh cursor chain to the loaded depth before replacing multiple pages together.
 
 ## Running an assistant's HTML card (2026-11-12, #4215)
 
@@ -2704,3 +2724,23 @@ history from IndexedDB, or a reader without the hub has nothing to scroll throug
   be reread before the PATCH answers, so a new marker is not judged while a single edit is in flight.
 - Never disable every control for the length of a save. `usePlacementSaveQueue` sends edits one at a time, moves each
   adoption to the revision the previous save returned, and marks only the control being saved.
+- An undo's "before" is the layout the edit was made on: with every edit already sent, even if it is not reread yet, and
+  without the edit's own preview. Public edits take it from `editBase`, never from `displaySnapshot`, which also shows an
+  indent still being adjusted. Private edits have no preview, so theirs comes from the save queue (`unread`).
+
+## Layout templates: whose defaults, and what an untouched area draws (#44011)
+
+- The released defaults in `ui-placements-released.gen.ts` are the Standard template. An older hub releases others and says
+  so in `resolved`. Read its answer before this build's constants, also in the layout workbench and while an edit is still
+  unanswered, when `resolved` is dropped and `released` stands in for it.
+- A projector that returns fixed values while nobody has accepted anything (`if (!resolved.live) return fallback`) must draw
+  what the hub declares. Otherwise the first change in that area, or a template that changes one entry, moves its neighbours
+  too. `ui-placements-untouched.test.ts` compares both answers for every area the templates touch.
+- A setting kept in this browser only counts while the layout is read-only. Do not let its default mask what the hub shows.
+- While Web shows a built-in template, nothing counts as the person's change. A custom arrangement counts from Standard.
+- Recommendation updates (`/plan`) are off while Web is edited on a hub with templates: they would offer to hide entries the
+  templates keep, or to turn Compact back into Standard. Native layouts and older hubs still get them.
+- The settings page keeps a `transform`, so a `position: fixed` dialog rendered inside it is centred on the whole page, off
+  screen, although every DOM assertion passes. Mount it through the portal host in `InterfaceLayoutPage.tsx` and look at it.
+- Tests of a feature that starts hidden place it themselves with `web/src/test/placed-entries.ts`, so a later change of the
+  defaults does not break them.

@@ -202,7 +202,7 @@ func EvaluatePreparedCard(caller TrustDecision, ix proto.Interaction, privacySpa
 		ownersWithOutsideContent(prepared[0].SettingKey, "set", prepared[0].KeepsTier)) {
 		return denyGate(reasonOutsideContentSetting)
 	}
-	if reason := denyOutboundSender(ix); reason != "" {
+	if reason := denyOutboundSender(ix, caller.userSends); reason != "" {
 		return denyGate(reason)
 	}
 	switch strings.ToLower(canonicalInnerTool(ix.ToolName)) {
@@ -287,7 +287,7 @@ func EvaluateHubCard(caller TrustDecision, ix proto.Interaction, hasAuthLink boo
 	if privacySpaceOutbound() {
 		return denyGate("privacy_space_outbound_protected")
 	}
-	if reason := denyOutboundSender(ix); reason != "" {
+	if reason := denyOutboundSender(ix, false); reason != "" {
 		return denyGate(reason)
 	}
 	inner := strings.ToLower(canonicalInnerTool(ix.ToolName))
@@ -524,7 +524,8 @@ func evaluatePersonaSettingsCard(ix proto.Interaction, tainted, keepsTier bool, 
 //   - Login/OAuth/SSO auth links (hasAuthLink / HasAuthLink)
 //   - DecisionInPerson (including password-manager / keychain / secure_text_field device control)
 //   - Privacy-space cross-boundary confirmation (privacyConfirmOutbound, asked as EvaluatePreparedCard asks it)
-//   - Sensitive settings keys and orchestration_policy self-escalation to autonomous
+//   - Extension writes whose action name touches credentials or opens a physical lock (credentialOrLockWrite)
+//   - Sensitive settings keys, scheduled scripts, and orchestration_policy self-escalation to autonomous
 //
 // A gated command that sends as the owner is held too, unless the owner turned settings.OutboundUserConfirmKey off and
 // the command is one message the card shows in full (isPreviewedUserMessageSend).
@@ -555,7 +556,7 @@ func EvaluateAgentCard(
 		return denyGate("privacy_space_outbound_protected")
 	}
 	if !isPreExecutionPersonaMessageSendPrompt(ix) {
-		if reason := denyOutboundSender(ix); reason != "" {
+		if reason := denyOutboundSender(ix, false); reason != "" {
 			return denyGate(reason)
 		}
 	}
@@ -573,9 +574,18 @@ func EvaluateAgentCard(
 		})
 	case "schedule_routine":
 		return evaluateScheduleRoutineCard(ix, defaultRoutineCommandRisk)
+	case "schedule_followup":
+		if hasScript, err := schedulePayloadHasScript(ix.ToolInput); err != nil {
+			return denyGate("unparseable_schedule_payload")
+		} else if hasScript {
+			return denyGate("scheduled_script_owner_only")
+		}
 	}
 	if IsPhoneWriteTool(inner) {
 		return EvaluatePhoneWrite(caller, inner, ix.ToolInput, privacyConfirmOutbound)
+	}
+	if credentialOrLockWrite(ix.ToolName) {
+		return denyGate("credential_or_lock_write_protected")
 	}
 	kind := ClassifyCardAction(ix, assistantwire.AutonomousActionAgentPermission)
 	var target string

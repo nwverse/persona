@@ -161,7 +161,7 @@ func TestGitHubStandardHandoffPostgres(t *testing.T) {
 		m.startConnectors(ctx)
 		subOpts := m.subscriptionOptions(subscriptions.NewDBStore(store))
 		subOpts.Clock = clock
-		m.subs = subscriptions.New(subOpts)
+		m.subs.Use(subscriptions.New(subOpts))
 	}
 	stop := func(m *Manager) {
 		m.extensions.ops.wg.Wait()
@@ -255,21 +255,21 @@ func TestGitHubStandardHandoffPostgres(t *testing.T) {
 			var input subscriptions.CreateRequest
 			must(json.Unmarshal([]byte(`{"connector":"github","source":"github","label":"Issues","recipe":{"mode":"items","tool":"search","args":{"query":"repo:example/repo"},"fields":{"id":"$.id","title":"$.title","sender":"$.author","time":"$.time","body":"$.body","link":"$.link"},"kind":"sub_update","group_by":"thread"}}`), &input))
 			actor := subscriptions.Actor{ID: "dev_phone"}
-			sub, err := h.subs.Create(ctx, input, actor)
+			sub, err := h.Subscriptions().Create(ctx, input, actor)
 			must(err)
 			on := true
-			_, err = h.subs.Update(ctx, sub.ID, subscriptions.Patch{Revision: sub.Revision, ToInbox: &on}, actor)
+			_, err = h.Subscriptions().Update(ctx, sub.ID, subscriptions.Patch{Revision: sub.Revision, ToInbox: &on}, actor)
 			must(err)
 			subID = sub.ID
 		}
 		clock.advance(time.Hour)
-		h.subs.RunDue(ctx)
-		_, runs, err := h.subs.Get(ctx, subID)
+		h.Subscriptions().RunDue(ctx)
+		_, runs, err := h.Subscriptions().Get(ctx, subID)
 		must(err)
 		if len(runs) == 0 || runs[0].New != want || runs[0].Count != 1 || runs[0].Error != nil {
 			t.Fatalf("runs: %+v", runs)
 		}
-		sources, err := h.subs.InboxSources(ctx)
+		sources, err := h.Subscriptions().InboxSources(ctx)
 		must(err)
 		if len(sources) != 1 || len(sources[0].Things) == 0 || sources[0].ID != subID {
 			t.Fatalf("missing subscription %q", subID)
@@ -571,7 +571,7 @@ func changeGitHubUI(t *testing.T, m *extension.Manifest, change func([]extension
 func TestGitHubHandoffApprovedManifestShapes(t *testing.T) {
 	legacy, a2 := githubContractFixtures(t)
 	for name, m := range map[string]*extension.Manifest{"legacy": legacy, "a2": a2} {
-		if !githubHandoff(m) || !githubHandoffActive(m) {
+		if !githubHandoff(m) || !githubHandoffActive(m) || (name == "a2" && !githubRepositoryShape(m.Contributes["repository_providers"])) {
 			t.Fatalf("%s manifest rejected", name)
 		}
 	}
@@ -717,17 +717,11 @@ func TestGitHubHandoffRejectsAnyExtraOrChangedField(t *testing.T) {
 	}
 }
 
-// githubRepositoryFixture is the A2 package with the one repository_providers declaration the handoff accepts.
+// githubRepositoryFixture is the A2 package as shipped on disk, with its one repository_providers declaration.
 func githubRepositoryFixture(t *testing.T) *extension.Manifest {
 	t.Helper()
 	_, m := githubContractFixtures(t)
-	m = cloneGitHubContractManifest(t, m)
-	m.Contributes["repository_providers"] = json.RawMessage(`[{"id":"github","name":"GitHub",` +
-		`"hosts":["github.com","www.github.com","api.github.com","ssh.github.com"],"capabilities":["pr_status"]}]`)
-	if err := m.Validate(); err != nil {
-		t.Fatal(err)
-	}
-	return m
+	return cloneGitHubContractManifest(t, m)
 }
 
 func TestGitHubHandoffAcceptsTheRepositoryProvider(t *testing.T) {
@@ -756,10 +750,10 @@ func TestGitHubHandoffAcceptsTheRepositoryProvider(t *testing.T) {
 	}
 	cur := h.extensions.reg.SnapshotExact(githubwire.ID)
 	var asked bool
-	for _, line := range extension.Added(a2, m) {
+	for _, line := range extension.Added(legacy, m) {
 		asked = asked || line.Key == "repository_provider" && strings.Contains(line.Detail, "api.github.com")
 	}
-	if !asked || !extension.AutoUpgradeNeedsConsent(cur, m) || extension.Digest(a2) == extension.Digest(m) {
+	if !asked || !extension.AutoUpgradeNeedsConsent(cur, m) || extension.Digest(legacy) == extension.Digest(m) {
 		t.Fatal("the owner is not asked about the repository hosts")
 	}
 }

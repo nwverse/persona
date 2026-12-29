@@ -227,17 +227,39 @@ func provePsArgs(args []string) bool {
 }
 
 // JqFilterWithExpr reports whether w is a safe stdin jq stage carrying an explicit
-// filter expression (never an implicit `.`), suitable as the prefix before file operands.
+// filter expression (never an implicit `.` or explicit `-` stdin operand),
+// suitable as the prefix before a single file operand.
 func JqFilterWithExpr(w []string) bool {
-	return len(w) > 0 && w[0] == "jq" && stdinJq(w[1:], true)
+	if len(w) == 0 || w[0] != "jq" {
+		return false
+	}
+	files, hasStdinDash, ok := parseJqArgs(w[1:], true)
+	return ok && len(files) == 0 && !hasStdinDash
+}
+
+// JqFiles validates jq args with an explicit read-only filter expression and
+// safe options in any position before `--`, returning any file operands
+// (treating unescaped `-` after the filter as stdin rather than a file path).
+func JqFiles(args []string) ([]string, bool) {
+	files, _, ok := parseJqArgs(args, true)
+	if !ok {
+		return nil, false
+	}
+	return files, true
 }
 
 // stdinJq permits jq as a pure query filter with safe query/formatting flags
 // (blocking --run-tests, -f/--from-file, -L/--library-path, --rawfile,
-// --slurpfile, and --argfile), zero file operands, and a validated filter
-// expression. When requireFilter is false, zero operands are permitted because
-// jq defaults to the identity `.` filter on stdin.
+// --slurpfile, and --argfile), zero file operands (unescaped `-` stdin markers
+// after the filter are allowed), and a validated filter expression. When
+// requireFilter is false, zero operands are permitted because jq defaults to
+// the identity `.` filter on stdin.
 func stdinJq(args []string, requireFilter bool) bool {
+	files, _, ok := parseJqArgs(args, requireFilter)
+	return ok && len(files) == 0
+}
+
+func parseJqArgs(args []string, requireFilter bool) (files []string, hasStdinDash bool, ok bool) {
 	// Deliberately excludes -L/--library-path, -f/--from-file, --run-tests,
 	// --rawfile, --slurpfile, --argfile.
 	const shortBool = "rceSMasjCRnb"
@@ -249,7 +271,7 @@ func stdinJq(args []string, requireFilter bool) bool {
 			afterEnd = true
 			continue
 		}
-		if !afterEnd && !filterSeen && strings.HasPrefix(a, "--") {
+		if !afterEnd && strings.HasPrefix(a, "--") {
 			switch a {
 			case "--raw-output", "--compact-output", "--exit-status", "--sort-keys",
 				"--monochrome-output", "--ascii-output", "--slurp", "--unbuffered",
@@ -258,39 +280,48 @@ func stdinJq(args []string, requireFilter bool) bool {
 				continue
 			case "--indent":
 				if i+1 >= len(args) || !digits(args[i+1]) {
-					return false
+					return nil, false, false
 				}
 				i++
 				continue
 			case "--arg", "--argjson":
 				if i+2 >= len(args) || args[i+1] == "" || args[i+1] == "ENV" {
-					return false
+					return nil, false, false
 				}
 				i += 2
 				continue
 			default:
-				return false
+				return nil, false, false
 			}
 		}
-		if !afterEnd && !filterSeen && strings.HasPrefix(a, "-") && len(a) > 1 {
+		if !afterEnd && strings.HasPrefix(a, "-") && len(a) > 1 {
 			for j := 1; j < len(a); j++ {
 				if !strings.ContainsRune(shortBool, rune(a[j])) {
-					return false
+					return nil, false, false
 				}
 			}
 			continue
 		}
 		if !filterSeen {
-			if !isSafeJqFilterExpr(a) {
-				return false
+			if a == "-" || !isSafeJqFilterExpr(a) {
+				return nil, false, false
 			}
 			filterSeen = true
 			continue
 		}
-		// Any positional argument after the filter is a file operand: rejected for Tier 0.
-		return false
+		if a == "" || strings.ContainsRune(a, 0) {
+			return nil, false, false
+		}
+		if !afterEnd && a == "-" {
+			hasStdinDash = true
+			continue
+		}
+		files = append(files, a)
 	}
-	return filterSeen || !requireFilter
+	if requireFilter && !filterSeen {
+		return nil, false, false
+	}
+	return files, hasStdinDash, true
 }
 
 func CommandLookup(w []string) bool {
@@ -353,68 +384,67 @@ func isGuardedYqDotfile(expr string) bool {
 	return false
 }
 
-func parseYqFilter(args []string) ([]string, bool) {
-	i := 0
+func parseYqArgs(args []string) (files []string, hasStdinDash bool, ok bool) {
 	seenSub := false
-	for i < len(args) {
+	exprSeen := false
+	afterEnd := false
+	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if a == "--" {
-			i++
-			break
-		}
-		if !seenSub && (a == "eval" || a == "e") {
-			seenSub = true
-			i++
+		if !afterEnd && a == "--" {
+			afterEnd = true
 			continue
 		}
-		if strings.HasPrefix(a, "--") {
+		if !afterEnd && !exprSeen && !seenSub && (a == "eval" || a == "e") {
+			seenSub = true
+			continue
+		}
+		if !afterEnd && strings.HasPrefix(a, "--") {
 			flag, val, inline := strings.Cut(a, "=")
 			switch flag {
 			case "--unwrapScalar", "--prettyPrint", "--no-colors", "--colors", "--no-doc",
 				"--exit-status", "--compact-output", "--raw-output", "--sort-keys", "--monochrome-output":
 				if inline {
-					return nil, false
+					return nil, false, false
 				}
 			case "--output-format":
 				if !inline {
 					if i+1 >= len(args) {
-						return nil, false
+						return nil, false, false
 					}
 					i++
 					val = args[i]
 				}
 				if !validYqOutputFormat(val) {
-					return nil, false
+					return nil, false, false
 				}
 			case "--input-format":
 				if !inline {
 					if i+1 >= len(args) {
-						return nil, false
+						return nil, false, false
 					}
 					i++
 					val = args[i]
 				}
 				if !validYqInputFormat(val) {
-					return nil, false
+					return nil, false, false
 				}
 			case "--indent":
 				if !inline {
 					if i+1 >= len(args) {
-						return nil, false
+						return nil, false, false
 					}
 					i++
 					val = args[i]
 				}
 				if !digits(val) {
-					return nil, false
+					return nil, false, false
 				}
 			default:
-				return nil, false
+				return nil, false, false
 			}
-			i++
 			continue
 		}
-		if strings.HasPrefix(a, "-") && len(a) > 1 {
+		if !afterEnd && strings.HasPrefix(a, "-") && len(a) > 1 {
 			for j := 1; j < len(a); j++ {
 				switch a[j] {
 				case 'r', 'P', 'M', 'C', 'N', 'e', 'c':
@@ -422,7 +452,7 @@ func parseYqFilter(args []string) ([]string, bool) {
 					val := a[j+1:]
 					if val == "" {
 						if i+1 >= len(args) {
-							return nil, false
+							return nil, false, false
 						}
 						i++
 						val = args[i]
@@ -432,61 +462,80 @@ func parseYqFilter(args []string) ([]string, bool) {
 					switch a[j] {
 					case 'o':
 						if !validYqOutputFormat(val) {
-							return nil, false
+							return nil, false, false
 						}
 					case 'p':
 						if !validYqInputFormat(val) {
-							return nil, false
+							return nil, false, false
 						}
 					case 'I':
 						if !digits(val) {
-							return nil, false
+							return nil, false, false
 						}
 					}
 					j = len(a)
 				default:
-					return nil, false
+					return nil, false, false
 				}
 			}
-			i++
 			continue
 		}
-		break
+		if !exprSeen {
+			expr := strings.TrimSpace(a)
+			if expr == "" {
+				return nil, false, false
+			}
+			switch expr[0] {
+			case '.':
+				if isGuardedYqDotfile(expr) {
+					return nil, false, false
+				}
+			case '[', '{', '(':
+			default:
+				return nil, false, false
+			}
+			if !isSafeYqFilterExpr(expr) {
+				return nil, false, false
+			}
+			exprSeen = true
+			continue
+		}
+		if strings.ContainsRune(a, 0) {
+			return nil, false, false
+		}
+		if !afterEnd && a == "-" {
+			hasStdinDash = true
+		}
+		files = append(files, a)
 	}
-	if i >= len(args) || !strings.HasPrefix(args[i], ".") || isGuardedYqDotfile(args[i]) || !isSafeYqFilterExpr(args[i]) {
-		return nil, false
+	if !exprSeen {
+		return nil, false, false
 	}
-	return args[i+1:], true
+	return files, hasStdinDash, true
 }
 
 func YqQuery(w []string) bool {
 	if len(w) < 2 || w[0] != "yq" {
 		return false
 	}
-	rest, ok := parseYqFilter(w[1:])
-	return ok && len(rest) == 0
+	files, _, ok := parseYqArgs(w[1:])
+	return ok && len(files) == 0
+}
+
+// YqFiles validates yq args as a safe read-only projection and returns any
+// file operands (rejecting unescaped "-" stdin markers for file-path callers).
+func YqFiles(args []string) ([]string, bool) {
+	files, hasStdinDash, ok := parseYqArgs(args)
+	if !ok || hasStdinDash {
+		return nil, false
+	}
+	return files, true
 }
 
 // YqReads reports whether yq args run a safe read-only projection over stdin or file operands.
 func YqReads(args []string) bool {
-	rest, ok := parseYqFilter(args)
-	if !ok {
-		return false
-	}
-	afterEnd := false
-	for _, f := range rest {
-		if !afterEnd && f == "--" {
-			afterEnd = true
-			continue
-		}
-		if !afterEnd && strings.HasPrefix(f, "-") && f != "-" {
-			return false
-		}
-		if strings.ContainsRune(f, 0) {
-			return false
-		}
-	}
-	return true
+	_, _, ok := parseYqArgs(args)
+	return ok
 }
 
 // Consume a required flag argument exactly once, including the inline form.

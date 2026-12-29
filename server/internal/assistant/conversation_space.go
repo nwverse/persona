@@ -16,6 +16,10 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// spaceOf/runSpace are the state-independent space helpers in spacework, kept as root aliases for the call sites.
+func spaceOf(c proto.Session) string  { return spacework.SpaceOf(c) }
+func runSpace(c proto.Session) string { return spacework.RunSpace(c) }
+
 type conversationSpaceStore interface {
 	NoteConversationSpaces(ctx context.Context, rows []db.ConversationSpace) error
 	ConversationSpaces(ctx context.Context, sessions []string) (map[string]string, error)
@@ -480,6 +484,9 @@ func (s *Service) conversationSpaces(ctx context.Context, ids []string) map[stri
 }
 
 func (s *Service) deletedConversationsOf(ctx context.Context, machine string, ids []string, far map[string]string) map[string]deletedConversation {
+	if rows, ok := cachedDeletedConversationsFor(s, ctx, machine, ids, far); ok {
+		return rows
+	}
 	store, _ := s.store().(conversationDeletionsStore)
 	return spacework.CollectDeleted(ctx, machine, ids, far, store, s.deletedConversation, s.logf)
 }

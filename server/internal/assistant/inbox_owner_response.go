@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -40,10 +42,10 @@ import (
 func (b *inboxBook) deferOwnerReply(open *InboxItem, t connector.InboxThing, now time.Time) (deferred, changed bool) {
 	r := t.OwnerResponse
 	if t.Done != connector.DoneReplied || r == nil || r.Kind != connectorwire.OwnerResponseReply || r.Position == "" ||
-		!open.open() {
+		!open.Open() {
 		return false, false
 	}
-	if ownSend(open, t.Last) || (t.Last != "" && t.Last == r.Position && ownSend(open, "")) {
+	if open.OwnSend(t.Last) || (t.Last != "" && t.Last == r.Position && open.OwnSend("")) {
 		// Persona's own confirmed send already answered open.Last: keep open without storing evidence or falling
 		// through to settleThing (including connectors whose t.Last is the reply position r.Position).
 		return true, false
@@ -57,10 +59,10 @@ func (b *inboxBook) deferOwnerReply(open *InboxItem, t connector.InboxThing, now
 	}
 	b.noteOwnerChatActive(open, r.At, now)
 	canceledDebounce := false
-	if a := open.Agent; a != nil && a.SessionID == "" && !a.DebounceUntil.IsZero() && !a.savingRetry {
-		b.roundWrite(open)
+	if a := open.Agent; a != nil && a.SessionID == "" && !a.DebounceUntil.IsZero() && !a.SavingRetry() {
+		b.RoundWrite(open)
 		a.Pending, a.Wake, a.Back, a.RetryAfter, a.DebounceUntil, a.DeferredAt, a.WakeSlot = nil, false, "", nil, time.Time{}, nil, false
-		b.setHandling(open, HandlingDone, "", now)
+		open.SetHandling(HandlingDone, "", now)
 		canceledDebounce = true
 	}
 	if open.Tier == TierAction && blocksOwnerReplyFiling(open) {
@@ -68,12 +70,12 @@ func (b *inboxBook) deferOwnerReply(open *InboxItem, t connector.InboxThing, now
 		// repeated DoneReplied report must not file past that.
 		return true, canceledDebounce
 	}
-	if open.Tier == TierAction && !open.VisibilityExcluded && !open.externallyRouted() &&
-		!ownSend(open, "") && conversationHandles(open) {
+	if open.Tier == TierAction && !open.VisibilityExcluded && !open.ExternallyRouted() &&
+		!open.OwnSend("") && conversationHandles(open) {
 		// An active processing/retry turn owns this item: never file past it via settleThing. During savingRetry,
 		// avoid mutating open under inbox_retry's write; otherwise keep the new evidence so settleInbox judges it
 		// once handling settles back to HandlingDone/HandlingFailed.
-		if open.Agent != nil && open.Agent.savingRetry {
+		if open.Agent != nil && open.Agent.SavingRetry() {
 			return true, false
 		}
 		return true, b.keepOwnerResponse(open, r) || canceledDebounce
@@ -93,7 +95,7 @@ func (b *inboxBook) takeOwnerResponse(open *InboxItem, t connector.InboxThing) b
 		if open.OwnerResponse == nil {
 			return false
 		}
-		b.roundWrite(open)
+		b.RoundWrite(open)
 		open.OwnerResponse = nil
 		return true
 	}
@@ -107,9 +109,9 @@ func (b *inboxBook) keepOwnerResponse(it *InboxItem, r *connectorwire.OwnerRespo
 	if it.OwnerResponse != nil && *it.OwnerResponse == keep {
 		return false
 	}
-	b.roundWrite(it)
+	b.RoundWrite(it)
 	it.OwnerResponse = &keep
-	if it.externallyRouted() && it.ownerOK() {
+	if it.ExternallyRouted() && it.OwnerOK() {
 		it.Tier = TierAction
 		b.explainExternalAction(it)
 	}
@@ -130,7 +132,7 @@ func initOwnerResponse(it *InboxItem, r *connectorwire.OwnerResponse) {
 
 // suggestionVersion returns the item's current suggestion version, or 0 when none is present. Under b.mu.
 func suggestionVersion(it *InboxItem) int {
-	if g := currentSuggestion(it); g != nil {
+	if g := record.CurrentSuggestion(it); g != nil {
 		return g.Version
 	}
 	return 0
@@ -140,11 +142,11 @@ func replaceableReplyDraft(it *InboxItem, g *InboxSuggestion) bool {
 	if g == nil {
 		return false
 	}
-	a := suggestionAttempt(it, g.Version)
+	a := record.SuggestionAttempt(it, g.Version)
 	return inboxreconcile.ReplaceableReplyDraft(true, g.Kind, SuggestReply, g.Handback, g.ReplyPublicationPending, g.ReplyPublicationFailed, a != nil && a.Status != suggestionFailed)
 }
 func settleSuggestionAllowed(it *InboxItem) bool {
-	g := currentSuggestion(it)
+	g := record.CurrentSuggestion(it)
 	return g == nil || replaceableReplyDraft(it, g)
 }
 func blocksOwnerReplyFiling(it *InboxItem) bool { return !settleSuggestionAllowed(it) }
@@ -163,13 +165,13 @@ func (b *inboxBook) clearSupersededReplyDraft(it *InboxItem, closeWhy string, cl
 	}
 	closed := false
 	if close {
-		closed = b.closeHandling(it, closeWhy, now)
+		closed = b.CloseHandling(it, closeWhy, now)
 	}
 	it.Suggestion = nil
 	it.ReplyInstruction = nil
 	clearDraft(it)
 	if !close && it.Agent != nil && it.Handling != nil {
-		b.setHandling(it, HandlingDone, "", now)
+		it.SetHandling(HandlingDone, "", now)
 	}
 	return closed
 }
@@ -178,8 +180,8 @@ func (b *inboxBook) clearSupersededReplyDraft(it *InboxItem, closeWhy string, cl
 // visible, not externally routed, "Needs you", not actively handled by a conversation, not waiting on Persona's own
 // send, with no suggestion other than a replaceable reply draft. Under b.mu.
 func ownerResponseJudged(it *InboxItem) bool {
-	return it.open() && !it.VisibilityExcluded && !it.externallyRouted() &&
-		it.Tier == TierAction && !conversationHandles(it) && !ownSend(it, "") && settleSuggestionAllowed(it)
+	return it.Open() && !it.VisibilityExcluded && !it.ExternallyRouted() &&
+		it.Tier == TierAction && !conversationHandles(it) && !it.OwnSend("") && settleSuggestionAllowed(it)
 }
 
 func conversationHandles(it *InboxItem) bool {
@@ -190,7 +192,7 @@ func conversationHandles(it *InboxItem) bool {
 	}
 	var wake, hasDef, wakeSlot, savingRetry bool
 	if a != nil {
-		aState, wake, hasDef, wakeSlot, savingRetry = a.State, a.Wake, a.DeferredAt != nil, a.WakeSlot, a.savingRetry
+		aState, wake, hasDef, wakeSlot, savingRetry = a.State, a.Wake, a.DeferredAt != nil, a.WakeSlot, a.SavingRetry()
 	}
 	return inboxreconcile.ConversationActivelyHandles(h != nil, hState, HandlingLooking, HandlingAgent, HandlingWaiting,
 		a != nil, aState, AgentQueued, AgentRunning, wake, hasDef, wakeSlot, savingRetry)
@@ -203,31 +205,31 @@ func ownerResponseCandidate(it *InboxItem) bool {
 }
 
 // judgeOwnerResponse asks the triage model what the user's response means for one item: the write when it moved
-// the item (filed, or a to-do offered) and whether closeHandling queued a stop notice, else nil.
-func (s *Service) judgeOwnerResponse(ctx context.Context, it *InboxItem) (*inboxWrite, bool) {
+// the item (filed, or a to-do offered) and whether CloseHandling queued a stop notice, else nil.
+func (s *Service) judgeOwnerResponse(ctx context.Context, it *InboxItem) (*ledger.Write, bool) {
 	ctx, cancel := context.WithTimeout(ctx, settleTimeout)
 	defer cancel()
 	b := &s.inbox
 	allowed, visibilityErr := s.inboxVisibilityModelAllowed(ctx, it)
 	if visibilityErr != nil {
 		s.logf("inbox: judging the owner's response on %s: %v; again on the next pass", it.ID, visibilityErr)
-		b.mu.Lock()
+		b.Hold()
 		b.settleAgain(it)
-		b.mu.Unlock()
+		b.Release()
 		return nil, false
 	}
 	if !allowed {
 		return nil, false
 	}
-	b.mu.Lock()
+	b.Hold()
 	if !ownerResponseCandidate(it) || b.settleSeen[it.ID] == it.OwnerResponse.Position {
-		b.mu.Unlock()
+		b.Release()
 		return nil, false
 	}
 	r := *it.OwnerResponse
 	sugVer := suggestionVersion(it)
 	title, summary, context := it.Title, it.Summary, it.Context
-	b.mu.Unlock()
+	b.Release()
 
 	line := prompts.InboxSettledLine{Mine: true, Text: r.Text, Reaction: r.Reaction, ReplyTo: r.On}
 	if r.Kind == connectorwire.OwnerResponseReaction {
@@ -241,8 +243,8 @@ func (s *Service) judgeOwnerResponse(ctx context.Context, it *InboxItem) (*inbox
 		return nil, false // a failed call is asked again once the recheck interval has passed
 	}
 
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.Hold()
+	defer b.Release()
 	if !ownerResponseCandidate(it) || *it.OwnerResponse != r || suggestionVersion(it) != sugVer {
 		// Moved (or a fresh draft replaced the card) while the model was asked: the answer is for what it held then.
 		// The next pass looks again rather than a recheck interval later, which would leave a new reply unjudged for that long.
@@ -251,7 +253,7 @@ func (s *Service) judgeOwnerResponse(ctx context.Context, it *InboxItem) (*inbox
 		return nil, false
 	}
 	now := time.Now()
-	w := beginWrite(it)
+	w := ledger.BeginWrite(it)
 	tell := false
 	switch verdict.state {
 	case SettledReplied:
@@ -267,7 +269,7 @@ func (s *Service) judgeOwnerResponse(ctx context.Context, it *InboxItem) (*inbox
 		b.settleSeen[it.ID] = r.Position
 		return nil, false
 	}
-	b.settle(w)
+	b.Settle(w)
 	return w, tell
 }
 
@@ -276,7 +278,7 @@ func (b *inboxBook) settleAgain(it *InboxItem) {
 	delete(b.settleAsked, it.ID)
 }
 
-// settleOwnerResponse files it on the user's own reply or reaction and reports whether closeHandling queued a stop
+// settleOwnerResponse files it on the user's own reply or reaction and reports whether CloseHandling queued a stop
 // notice for a processing conversation. Under b.mu.
 func (b *inboxBook) settleOwnerResponse(it *InboxItem, r connectorwire.OwnerResponse, why string, now time.Time) bool {
 	if r.Kind != connectorwire.OwnerResponseReaction {
@@ -284,10 +286,10 @@ func (b *inboxBook) settleOwnerResponse(it *InboxItem, r connectorwire.OwnerResp
 		return b.settleItem(it, SettledReplied, why, r.Position, r.Position, now)
 	}
 	closed := b.clearSupersededReplyDraft(it, "self_replied", true, now)
-	l := b.userLang()
-	b.chainAdd(it, InboxChainEntry{Kind: ChainSelfReplied, At: now.UTC(), Via: it.Source, Detail: why,
+	l := b.UserLang()
+	b.ChainAdd(it, InboxChainEntry{Kind: ChainSelfReplied, At: now.UTC(), Via: it.Source, Detail: why,
 		Text: i18n.T(l, "assistant-inbox_chain.self_reacted", i18n.Args{"source": b.sourceName(it.Source)})})
-	it.done(now, "replied")
+	it.Done(now, "replied")
 	it.SettledOf = r.Position
 	it.OwnerResponse = nil
 	return closed
@@ -300,17 +302,17 @@ func (b *inboxBook) offerFollowUpTodo(it *InboxItem, text string, now time.Time)
 	if text == "" || !settleSuggestionAllowed(it) {
 		return false
 	}
-	if legacySuggestion(it) != nil {
+	if record.LegacySuggestion(it) != nil {
 		it.SuggestSeq = max(it.SuggestSeq, 1)
 	}
-	if g := currentSuggestion(it); g != nil {
+	if g := record.CurrentSuggestion(it); g != nil {
 		it.SuggestSeq = max(it.SuggestSeq, g.Version)
 	}
 	b.clearSupersededReplyDraft(it, "", false, now)
 	it.SuggestSeq++
 	it.Suggestion = &InboxSuggestion{Version: it.SuggestSeq, Kind: SuggestTodo, Text: text, At: now.UTC()}
-	b.chainAdd(it, InboxChainEntry{Kind: ChainHandling, At: now.UTC(), Detail: text,
-		Text: i18n.T(b.userLang(), "assistant-inbox_chain.suggested_todo")})
+	b.ChainAdd(it, InboxChainEntry{Kind: ChainHandling, At: now.UTC(), Detail: text,
+		Text: i18n.T(b.UserLang(), "assistant-inbox_chain.suggested_todo")})
 	return true
 }
 
@@ -363,7 +365,7 @@ func (s *Service) prepareOwnerPromises(ctx context.Context, src assistantwire.In
 			continue
 		}
 		if cfgErr != nil || st == nil || !todosReady || t.At.IsZero() || now.Before(t.At.Add(15*time.Minute)) ||
-			now.Sub(t.At) > 2*time.Hour || inboxVisibilityMatch(inboxVisibilityThingItem(src.ID, t), cfg.Visibility) {
+			now.Sub(t.At) > 2*time.Hour || inboxVisibilityThingItem(src.ID, t).VisibilityMatches(cfg.Visibility) {
 			continue
 		}
 
@@ -374,9 +376,9 @@ func (s *Service) prepareOwnerPromises(ctx context.Context, src assistantwire.In
 			continue
 		}
 		b := &s.inbox
-		b.mu.Lock()
-		alreadyRecorded := b.has(id)
-		b.mu.Unlock()
+		b.Hold()
+		alreadyRecorded := b.Has(id)
+		b.Release()
 		if alreadyRecorded {
 			continue
 		}
@@ -466,13 +468,13 @@ func (s *Service) ownerPromiseCovered(p *connectorwire.OwnerPromise, message, it
 		// The open request can have accumulated multiple messages since the card
 		// was created. Find the exact current move as well as the first-move id.
 		b := &s.inbox
-		b.mu.Lock()
-		for _, it := range b.items {
+		b.Hold()
+		for _, it := range b.Held().Items() {
 			if it.Source == "larkcli" && it.Connector != nil && it.Connector.Thread == thread && it.Last == string(p.RequestID) {
 				requestItems[it.ID] = true
 			}
 		}
-		b.mu.Unlock()
+		b.Release()
 	}
 
 	s.todos.mu.RLock()

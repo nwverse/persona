@@ -14,7 +14,6 @@ import (
 const (
 	RouteTodoRolePipeline            = "GET /api/v1/todos/{id}/pipeline"
 	RouteTodoRolePipelineStart       = "POST /api/v1/todos/{id}/pipeline"
-	RouteTodoRolePipelineReceipt     = "POST /api/v1/todos/{id}/pipeline/receipt"
 	RouteTodoRolePipelineHotSwap     = "POST /api/v1/todos/{id}/pipeline/hot-swap"
 	RouteTodoRolePipelineDispatch    = "POST /api/v1/todos/{id}/pipeline/dispatch"
 	RouteTodoRolePipelineResume      = "POST /api/v1/todos/{id}/pipeline/resume"
@@ -31,7 +30,6 @@ func init() {
 var todoRolePipelineRoutes = []string{
 	RouteTodoRolePipeline,
 	RouteTodoRolePipelineStart,
-	RouteTodoRolePipelineReceipt,
 	RouteTodoRolePipelineHotSwap,
 	RouteTodoRolePipelineDispatch,
 	RouteTodoRolePipelineResume,
@@ -478,8 +476,11 @@ type RolePipelineRecoveryReceipt struct {
 
 type RolePipeline struct {
 	// BlockedAt identifies the current blocked occurrence independently of later writes.
-	BlockedAt       time.Time             `json:"blocked_at,omitzero"`
-	Delivery        *RoleStageDelivery    `json:"delivery,omitempty"`
+	BlockedAt time.Time          `json:"blocked_at,omitzero"`
+	Delivery  *RoleStageDelivery `json:"delivery,omitempty"`
+	// HandoffPending records that the current stage entered running or rework (from a receipt advance, rework,
+	// or current-stage role swap) and still owes its handoff claim before an Agent is bound for this round.
+	HandoffPending  bool                  `json:"handoff_pending,omitempty"`
 	PersonalTurn    *RolePersonalTurn     `json:"personal_turn,omitempty"`
 	TodoID          RolePipelineTodoID    `json:"todo_id"`
 	Title           string                `json:"title,omitempty"`
@@ -570,7 +571,7 @@ type RolePipelineStartRequest struct {
 	MaxReworkRounds *int                `json:"max_rework_rounds,omitempty"`
 }
 
-// RolePipelineReceiptRequest is POST /api/v1/todos/{id}/pipeline/receipt.
+// RolePipelineReceiptRequest is POST /api/v1/tasks/{id}/pipeline/receipt.
 type RolePipelineReceiptRequest struct {
 	Receipt RolePipelineReceipt `json:"receipt"`
 	// A parallel receipt needs either the exact revision or the seat's unique

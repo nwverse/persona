@@ -410,6 +410,11 @@ a late release response cannot overwrite a development selection or active insta
 
 Ordinary automatic/manual updates wait for the shared Hub idle check before backup and switching:
 working turns, conversations awaiting blocking user input, and active redeploys can hold the update.
+A local runtime can report `capabilities.independent_turn` on a working session when it observes a turn
+that runs independently of Persona. The session still shows as working. An update can proceed only when the runtime
+confirms that observation again during the native idle check. A missing launch record alone cannot clear a blocker.
+Assistant turns, Persona launches, queued input, outstanding approvals and separate background work still hold the update.
+The companion, node and Hub must all support this check. Older versions continue to wait.
 Non-waiting `ask_user` cards and persistent exact owner-action proposal cards alone do not hold it;
 running turns, blocked terminals and other approvals still do.
 A computer whose terminal app is not running, or not installed, has no terminals to wait for; one whose terminal app
@@ -848,7 +853,7 @@ releases retain their separate publishing workflow.
   - Version manifest: `internal/update` (manifest, `CheckNext`, no downgrade `TestNoDowngrade`), `personad release manifest|check-next`;
     publish.sh publishes `latest.json` (sha256 of each file), and before publishing checks that the build number increases and that the live version's commit is an ancestor of this one.
     Step 1 originally had ed25519 signatures; after the user changed their mind, step 2 removed them (see "Security").
-- **Step 2 (hub update and rollback) done**: `hub/selfupdate.go` (check, download and verify, wait for idle and "Update Now", replace, confirm or roll back, bad versions, update history, node updating along),
+- **Step 2 (hub update and rollback) done**: `hub/updateprogram` (check, download and verify, wait for idle and "Update Now", replace, confirm or roll back, bad versions, update history, node updating along),
   `internal/update`'s download / replace / watchdog, `personad update-watch`; APIs in section 12.
 - **Step 3 (App) done**: `apple/Shared/HubUpdate.swift` (state, history, Skills, compatibility check `HubCompat`, which banner to show `HubNotice`),
   `Views/Settings/HubUpdateViews.swift` (Settings › hub, banner, Skills page); after an automatic update is installed or rolled back, the hub sends a regular notification. Section 10 has been rewritten as the current state.
@@ -986,27 +991,20 @@ its one footer line. The upload dialog reuses existing web patterns: LookUpload'
 check's progress in its place), ProviderImport's preview card and Cancel/primary footer, and `ErrorNotice` for a refused
 package.
 
-Curated synthetic captures, actually inspected in a browser (not production assets):
+Curated synthetic captures were visually inspected in a browser (not production assets; the historical review PNGs and
+manifest were removed from the repository under the screenshots-in-PR rule, #44845):
 
-| Capture | Light | Dark |
-| --- | --- | --- |
-| Desktop, standard text | [Light](../web/screenshots/skill-zip/preview-light.png) | [Dark, keyboard focus](../web/screenshots/skill-zip/preview-dark.png) |
-| 390 px, largest supported text setting | [Light](../web/screenshots/skill-zip/narrow-light-large.png) | [Dark, keyboard focus](../web/screenshots/skill-zip/narrow-dark-large.png) |
-| 390 px, Simplified Chinese | [Light](../web/screenshots/skill-zip/zh-preview.png) | [Dark](../web/screenshots/skill-zip/zh-preview-dark.png) |
-| 390 px, Japanese | [Light](../web/screenshots/skill-zip/ja-preview.png) | [Dark](../web/screenshots/skill-zip/ja-preview-dark.png) |
-| Skills group, Simplified Chinese | [Light](../web/screenshots/skill-zip/zh-group-light.png) | [Dark](../web/screenshots/skill-zip/zh-group-dark.png) |
-| Choosing a ZIP | [Light](../web/screenshots/skill-zip/zh-choose-light.png) | [Dark, a file dragged over](../web/screenshots/skill-zip/zh-drop-dark.png) |
-| Checking the ZIP | [Light](../web/screenshots/skill-zip/zh-checking-light.png) | [Dark](../web/screenshots/skill-zip/zh-checking-dark.png) |
-| Refused package | [Light](../web/screenshots/skill-zip/zh-refused-light.png) | [Dark](../web/screenshots/skill-zip/zh-refused-dark.png) |
-| Installed | [Light](../web/screenshots/skill-zip/zh-installed-light.png) | [Dark](../web/screenshots/skill-zip/zh-installed-dark.png) |
-| Undone, recovery retained | [Light](../web/screenshots/skill-zip/zh-undone-light.png) | [Dark](../web/screenshots/skill-zip/zh-undone-dark.png) |
-| Post-install Undo row, 390 px Large | [Light](../web/screenshots/skill-zip/zh-undo-row-light.png) | [Dark](../web/screenshots/skill-zip/zh-undo-row-dark.png) |
+- Desktop, standard text (light; dark with keyboard focus)
+- 390 px, largest supported text setting (light; dark with keyboard focus)
+- 390 px, Simplified Chinese and Japanese previews (light and dark)
+- Simplified Chinese flow states: Skills group, choosing a ZIP (light; dark with file dragged over), checking the ZIP,
+  refused package, installed, undone with recovery retained, and post-install Undo row at 390 px Large (light and dark)
 
-The 2026-11-15 capture run uses `web/e2e/skill-zip-visual.py` through Browser Use against the opt-in Go fixture above
-and Vite. Its 22 captures were opened and visually inspected by Codex: text and status marks remain readable in both
-appearances, the long install and recovery paths wrap, localized buttons stay on one line, and the dark preview has a
-visible keyboard focus ring. `docs/web/screenshots/skill-zip/verification.json` records the source commit, source and
-PNG hashes, viewport checks and inspection observations. The evidence commit changes no application source.
+The 2026-11-15 capture run used `web/e2e/skill-zip-visual.py` through Browser Use against the opt-in Go fixture above
+and Vite. Its 22 captures were opened and visually inspected: text and status marks remained readable in both
+appearances, the long install and recovery paths wrapped, localized buttons stayed on one line, and the dark preview had
+a visible keyboard focus ring. Re-running the script writes fresh captures and a `verification.json` report (source
+commit, hashes, viewport checks and inspection observations) to `PERSONA_SKILL_ZIP_SHOTS` outside the repository.
 
 All Skills actions use `touch-hit`: the drawn buttons remain 32 px tall while their targets expand to at least
 44 x 44 px on coarse-pointer devices. The browser run measures the pseudo-element's target bounds and hit-tests
@@ -1195,8 +1193,8 @@ The programs (`update.ProgramNames`): `persona-hub` and `persona-manager`, the h
   `target` stays `personad`, the release's main download and what the watchdog runs as `personad.prev`. A build that predates `run` (an older edge or watchdog) reads only `target` and brings the hub back as `personad hub run`, which serves the same hub; a `pending.json` an older build wrote has no `run` and goes back to `target` as before.
   A release without `persona-hub` for this platform leaves a hub run as `persona-hub` by hand on `personad` (which the update did replace), not on a `persona-hub` it did not.
 - **Which program a service runs** is its unit's (or agent's) to say: an update replaces the files and never edits a service. On Linux `hub setup` writes the hub's unit to run `persona-hub run` and the built-in manager's to run `persona-manager assistant` when each is beside `personad` and its build, and on a Mac the launchd agents by the same rules, but an agent that ran `personad` before stays on it ([../server/server.md](../server/server.md) ("Programs")). A unit it wrote earlier runs `personad` until setup runs again (the install command with `--hub` runs it), which moves the unit to the program and restarts it; `PERSONA_SPLIT_PROGRAMS=0` in setup's environment keeps it on `personad`, and the unit keeps the variable until setup runs again without it. A self-update alone never moves a hub between `personad` and `persona-hub`.
-- **A release without `persona-hub` or `persona-manager` for this platform** (`hub.unreplaced`) leaves that file as it was. That is fine while nothing runs it, and the update goes ahead.
-  It is not installed while a service runs that program, because the service would go on starting the old build beside the new `personad` (`hub/selfupdate_services.go`). A service here is one of:
+- **A release without `persona-hub` or `persona-manager` for this platform** (`unreplaced` in `hub/updateprogram/coordinator.go`) leaves that file as it was. That is fine while nothing runs it, and the update goes ahead.
+  It is not installed while a service runs that program, because the service would go on starting the old build beside the new `personad` (`hub/updateprogram/services.go`). A service here is one of:
   - A systemd unit whose `ExecStart` runs it: the last one in `[Service]`, drop-ins read after the unit, read as systemd and `hub-systemd.sh` read it. The user's units come from `~/.config/systemd/user`, `/etc/systemd/user`, `~/.local/share/systemd/user` and `/usr/lib/systemd/user`, the machine's from `/etc/systemd/system` and `/usr/lib/systemd/system`. A unit in an earlier directory shadows one by the same name in a later one, and drop-ins come from all of them. It counts when systemd says it is enabled (or static, generated…) or active; when `systemctl` cannot answer (no user manager to ask, say), every such unit counts.
   - A launchd agent or daemon (`~/Library/LaunchAgents`, `/Library/LaunchAgents`, `/Library/LaunchDaemons`; XML, or binary through `plutil`) whose program is it: `Program`, else `ProgramArguments[0]`. One that says `Disabled` does not count.
   - The systemd service the hub itself runs in, when it runs as `persona-hub` and that unit's own `ExecStart` is this `persona-hub` or `personad` (switched to `persona-hub` inside it). In any other service (a terminal multiplexer's, `systemd-run`'s) it was started by hand.
@@ -1265,7 +1263,7 @@ A hub with an update source offers its phones the Android app of the newest stab
 - **On the phone**: the app finds the version at launch or in the foreground. Settings shows the last check, its hub and the result: update available, up to date, no APK, check failed, or an incompatible package or signing key. The system still asks before installing an update.
 - **Security**: as for the hub's own binaries ("Security"), the publisher signs no manifest; the SHA-256 guards against a broken download. The phone itself refuses an APK signed with another key than the app it has.
 
-Code: `server/internal/update/android.go`, called from `server/internal/hub/selfupdate_check.go`.
+Code: `server/internal/update/android.go`, called from `server/internal/hub/updateprogram/coordinator_check.go`.
 
 ## 8. Updating (release build; automatic and manual use the same flow)
 
@@ -1311,13 +1309,25 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
      Carry the socket passed by systemd along (`LISTEN_FDS`, `osproc.ExecKeepingListeners`; this step used to be missing, so the new process failed because the port was occupied);
      restart under the same process id, without relying on the service manager.
    - The local node is a child process of the hub and exits with it; the new hub starts it with the new binary. It runs as the `personad` beside the manager's program (or as that program when no `personad` of its build is there), and as `persona-node` only when one of the new build is beside it, which the update does not put there ([../server/server.md](../server/server.md) ("Programs")).
-7. **Confirm**: on startup the new hub sees `pending.json`; success requires all three conditions below (delete pending, write update history, broadcast "Updated to …"):
-   - HTTP is up;
-   - The database is connected;
-   - Every machine that was online before restart reconnects within 2 minutes (offline machines do not count).
+7. **Confirm an ordinary update.** Once HTTP is up, the database answers and any required built-in manager handover
+   has succeeded, the new Hub confirms immediately if all computers listed as online in `pending.json` are back.
+   Ignore removed computers. A warm start alone does not count as a reconnection.
+
+   If some are still away at **2 minutes**, the same health checks must pass and at least one computer from that
+   list must be connected for each connection type in the list. Use the manager's current report, or the configured
+   type until the first report. An empty type means SSH. A local connection proves only that local connections work.
+   A computer that was offline before the restart does not count.
+   - If every type works, the Hub logs which computers are still away and records a successful update.
+   - If a whole type is missing, even when it has just one computer, the Hub rolls back. The reason lists the
+     computers in those missing groups. The restored Hub marks the build and, for a development update, the commit
+     as bad. Database and built-in manager failures still trigger rollback independently.
+
+   The Hub claims confirmation by renaming `update/pending.json` to `update/development/adopting.json` before publishing node
+   packages or writing history. A restart before the rename repeats the checks. After the rename, the installed build resumes
+   the remaining work. If the watchdog or edge claimed the marker first, confirmation stops.
+
    After confirmation cleanup, a local slot checks every 30 seconds for idle before [refreshing the replaced edge](hub-restart.md#blue-green-switching-the-hubs-edge-internalhubedge).
-   An ordinary confirmation still deletes `pending.json` first and keeps no record of the work after it. This version already reads
-   such a record (below), so that a later one can start writing it.
+   An offline computer can delay that refresh without holding up confirmation or node updates.
    This separate handoff never uses the earlier **Update Now** override. The replacement edge advertises its own controlled cutover protocol.
 
    **Finishing record**: `update/development/adopting.json` with `install_complete: true` and either no `controlled_attempt` or one
@@ -1325,7 +1335,7 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
    its attempt is still `committed`, the same file belongs to an update that waits for *confirmation*, and only confirming may go on.
    - The build it installed takes the work up when it starts and at every update check. One goroutine does it at a time.
    - The packages can be published again without a change, and the history keeps one entry per installation (source, build, commit
-     and start time). The file goes last, and `<build>/` only after it.
+     and start time). The hub removes the record before deleting `<build>/`. A restart between those steps prunes the downloads.
    - If publishing a release's packages, saving the history or removing the file fails, the file and `<build>/` stay, and the update
      status shows the reason until a later try succeeds. A development build whose packages fail is recorded with that reason and
      finished, because the next development build brings its own.
@@ -1333,7 +1343,8 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
      finishes without them, and a newer release can be installed.
    - Until the file is gone, new updates, `hub switch`, `deploy.sh`, a Manager that follows the Hub's programs and the conversion of
      reused tools all wait, whatever the file says (`update.AdoptionUnresolved`). A file for another build is never finished or removed
-     automatically.
+     automatically. Finish on the installed build before switching back. A release predating #42718 cannot recognize an
+     ordinary finishing record, even though its presence still blocks a switch.
 8. **Rollback**, two layers:
    - **The new process itself**: if conditions are not met within 2 minutes, or startup count exceeds 3 (repeated crashes under a service manager), replace with `.prev` and `exec` it.
      If the startup count cannot be written to `pending.json` (disk full, read-only, wrong directory owner), roll back immediately too: without a stored count, repeated crashes can never reach 3 (#2613).
@@ -1349,12 +1360,17 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
      - Under systemd (with `INVOCATION_ID`) or launchd: restore `.prev`, kill the main process, and let the service manager start the old binary;
      - Without a service manager: after restoring it, start the old hub in the background with the original arguments, as the program it ran as (`run` in `pending.json`, else `target`).
      - It signals the hub only while the hub is still its parent process (SIGTERM, then SIGKILL after 10 seconds if it is still there): once the hub has exited, its pid may belong to another process.
-     - Before restoring anything it claims the marker by renaming `pending.json` to `pending.json.watch`. A confirm that removed the marker first (while the last health check was still out, or timed out) ends the watchdog with nothing undone; a confirm that finds it already claimed records nothing and leaves the update to the watchdog. If the restore fails, the marker goes back. A marker it cannot rename (an update directory that is read-only or has the wrong owner, where a confirm cannot remove it either) does not stop it: it goes back without the claim. A watchdog that dies while it holds the claim (power loss, or a stop of the hub unit: under systemd it shares the hub's cgroup) leaves `pending.json.watch`; the hub's next start renames it back to `pending.json` and handles the update as usual.
+     - Before restoring anything it claims the marker by renaming `pending.json` to `pending.json.watch`. If confirmation moved the marker while the last health check was outstanding, the watchdog exits without restoring anything. If the restore fails, the marker goes back. A read-only update directory or wrong owner can prevent both sides from renaming the marker. In that case the watchdog goes back without the claim. If the watchdog dies while holding the claim, the next hub start renames `pending.json.watch` back to `pending.json` and handles the update as usual.
    - After rollback, record this build number in the **bad-version** list: automatic updates no longer try it and wait for a newer version. The user can still install it manually; the App says, "This version failed to start last time and was rolled back."
 9. **Update nodes along with it (only with `auto_update_nodes: true`)**:
    - After the hub confirms success, run `deploy.go` for each online machine with a different version (push binary, restart the persistent node, wait for it to reconnect), one at a time;
    - Keep the failure reason for machines that fail; it does not affect the hub. If an old node does not support the update protocol, ask for one local upgrade first;
-   - SSH / tailcat keep their original deploy path; Persona Link active / passive connections and nodes forwarded by member hubs update through existing RPC, with local rollback and reconnect confirmation. Offline Link machines store their target in Postgres and resume on their next connection; old targets stop when the hub version changes. See [node-update.md](node-update.md).
+   - SSH / tailcat keep their original deploy path. Active and passive Persona Link connections and nodes forwarded by
+     member hubs use the existing RPC flow with local rollback and reconnect confirmation. The manager can queue a
+     target for an offline Link computer in Postgres. Old targets stop when the Hub version changes.
+   - When a computer returns, the manager resumes a pending update and checks for a different build even if the
+     computer missed the initial fleet check. The usual package and automatic update rules still apply.
+     See [node-update.md](node-update.md).
 10. **History**: one record per update (automatic or manual): from/to versions, start and end times, result (updated / rolled back with reason / failed with reason), automatic or manual.
     Stored in Postgres (`hub_update_history` in settings, most recent 50 records kept).
 
@@ -1480,6 +1496,16 @@ the rollback files. Use the Hub update flow for a candidate that requires a cuto
 
 ### Opt-in Hub preflight
 
+During an online database preflight, the running Hub logs a warning if filling its pools alongside the other
+open connections would leave no ordinary PostgreSQL slot for another client. For a child Manager with a named
+database on the same server, it also compares the combined pool limits with the usable slots. The two estimates
+are separate because the open connections can already include the Manager. A separate service or database URL
+contributes only through actual connections on this server.
+
+Check `max_connections`, reserved slots and pool overrides before switching. Allow room for backups and overlapping
+processes. This diagnostic uses the running build's limits. It cannot predict a candidate's new pool sizes.
+Missing statistics do not block updates, and the check never changes database settings or the upgrade verdict.
+
 Every new release declares at least `{"format": 1}` so the candidate can prove database write compatibility.
 Release contributors set the Hub protocol and client floors in `server/internal/proto/proto.go` only. The release
 command writes both floors, including zero, and `release verify` checks the manifest against the compiled contract.
@@ -1519,7 +1545,16 @@ program, missing PostgreSQL client tools, or unverified backup space or restore 
 legacy database. The installer reads the active database identities and, for a moved built-in Manager, the
 corresponding `MovedIn` and `MovedOut` records. The candidate dumps each affected database once, regardless of how many
 generations it crosses. The PostgreSQL role needs permission to create and rename the selected databases on the primary, and
-the Hub machine needs `pg_dump`, `pg_restore`, and `psql`.
+the Hub machine needs `pg_dump`, `pg_restore`, and `psql`. The controlled dump uses
+`pg_dump --compress=zstd:1`. The pre-update compatibility check runs a metadata-only dump with that
+compression against every affected database before writers stop, so a client that is missing, older
+than the server, or built without zstd is blocked before any downtime. Homebrew's `libpq` formula is
+built without zstd; on a machine where PostgreSQL runs in Docker, install a full client package such as
+`postgresql@18` instead. Take `pg_restore` from the same installation: the check covers `pg_dump` only, and the manual
+restore command has to read the zstd archive. `pg_dump` may be newer than the server but must not be older (the server
+itself is PostgreSQL 16 or newer). If a client is unusable despite the check, the dump fails with a
+compression-algorithm or server-version error before `may_commit`, no controlled migration starts, and
+the previous programs remain available for rollback.
 
 ### Stopped database backup and recovery
 

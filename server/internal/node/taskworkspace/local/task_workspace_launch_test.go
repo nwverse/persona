@@ -24,7 +24,7 @@ func (launchRefusalHost) DesktopLauncher(string) bool { return false }
 func (launchRefusalHost) Sessions(context.Context) []proto.Session {
 	return nil
 }
-func (launchRefusalHost) LaunchStopped(context.Context, string, string, bool) bool {
+func (launchRefusalHost) LaunchStopped(context.Context, string, string, bool, bool) bool {
 	return false
 }
 func (launchRefusalHost) StartFailed(err error) bool {
@@ -100,6 +100,11 @@ func TestTaskWorkspaceLaunchClearsReceiptAndPreservesRefusal(t *testing.T) {
 			name:    "bad_request launch validation refusal",
 			code:    "bad_request",
 			message: "t3_thread_launch: Provider does not offer runtime mode full-access.",
+		},
+		{
+			name:    "first message refused by Codex, and its session put away",
+			code:    "codex_refused",
+			message: "Codex did not take the first message: rejected. The unused session was put away; it is safe to start again.",
 		},
 		{
 			name:    "unsupported project or mode refusal",
@@ -275,4 +280,27 @@ func TestTaskWorkspaceLaunchUncertainAndNonPreservedRefusals(t *testing.T) {
 			t.Fatalf("receipt kept Launch after delivered:none refusal")
 		}
 	})
+}
+
+type listingHost struct {
+	testHost
+	row proto.Session
+}
+
+func (h listingHost) Sessions(context.Context) []proto.Session { return []proto.Session{h.row} }
+
+func TestObservedForReadonlyStart(t *testing.T) {
+	const root, id = "/src/app", "0e000000-0000-4000-8000-000000000101"
+	for mode, answers := range map[string]bool{"": true, proto.ModeDefault: true, proto.ModePlan: true, "readonly": true, "read-only": true,
+		proto.ModeBypass: false, "acceptEdits": false, "auto": false, "unheard of": false} {
+		h := listingHost{row: proto.Session{SessionID: id, Cwd: root, Status: proto.StatusIdle, PermissionMode: mode}}
+		e := &Executor{n: &Service{host: h}}
+		e.journal.Plan.RootPath, e.journal.Launch = root, &taskworkspace.Launch{SessionID: id}
+		if got := e.observedFor(t.Context(), true) != nil; got != answers {
+			t.Errorf("mode %q answers a read-only start: %v, want %v", mode, got, answers)
+		}
+		if e.observedFor(t.Context(), false) == nil {
+			t.Errorf("mode %q does not answer an ordinary start", mode)
+		}
+	}
 }

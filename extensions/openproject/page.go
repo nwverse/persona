@@ -105,8 +105,12 @@ func (a *app) action(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult,
 		if strings.TrimSpace(st.DraftID) == "" {
 			return nil, errors.New("missing draft ID")
 		}
+		requestID := "ui-create:" + st.DraftID
+		if err := validRequestID(requestID); err != nil {
+			return nil, errors.New("invalid draft ID")
+		}
 		raw, _ := json.Marshal(createArgs{ProjectHref: st.ProjectHref, TypeHref: st.TypeHref, Subject: st.Subject, Description: st.Description, StartDate: st.StartDate, DueDate: st.DueDate})
-		out, err := a.doAction(ctx, "ui-create:"+st.DraftID, "openproject_create_work_package", raw)
+		out, err := a.doAction(ctx, requestID, "openproject_create_work_package", raw)
 		if err != nil {
 			return nil, err
 		}
@@ -120,19 +124,21 @@ func (a *app) action(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult,
 
 func (a *app) page(ctx context.Context, r *ext.UIRequest, st pageState) (*wire.View, error) {
 	t := textsFor(r.Locale)
-	if a.client.base == "" || a.client.token == "" {
+	c, _, _ := a.snapshot()
+	if c == nil || c.base == "" || c.token == "" {
 		return &wire.View{Sections: []wire.Section{{Items: []wire.Component{{Type: wire.ComponentEmpty, Title: t.missingConfig}}}}}, nil
 	}
 	if st.Mode == "create" || st.Mode == "review-create" {
 		return a.createView(ctx, r, st)
 	}
 	if st.Mode == "projects" {
-		page, err := a.client.projects(ctx, 1)
-		a.record(err)
+		page, err := c.projects(ctx, 1)
+		a.record(c, err)
 		if err != nil {
 			return nil, err
 		}
-		types, err := a.client.types(ctx, 1)
+		types, err := c.types(ctx, 1)
+		a.record(c, err)
 		if err != nil {
 			return nil, err
 		}
@@ -160,8 +166,8 @@ func (a *app) page(ctx context.Context, r *ext.UIRequest, st pageState) (*wire.V
 		return &wire.View{Title: t.projects, State: ext.EncodeState(st), Sections: []wire.Section{section, {Items: []wire.Component{{Type: wire.ComponentButton, Title: t.back, Action: &wire.Action{ID: "back"}}}}}}, nil
 	}
 	if st.Mode == "detail" {
-		item, err := a.client.workPackage(ctx, st.WorkID)
-		a.record(err)
+		item, err := c.workPackage(ctx, st.WorkID)
+		a.record(c, err)
 		if err != nil {
 			return nil, err
 		}
@@ -170,14 +176,14 @@ func (a *app) page(ctx context.Context, r *ext.UIRequest, st pageState) (*wire.V
 	if st.Mode != "" {
 		return nil, errors.New("invalid work package view")
 	}
-	me, err := a.client.currentUser(ctx)
+	me, err := c.currentUser(ctx)
 	if err != nil {
-		a.record(err)
+		a.record(c, err)
 		return nil, err
 	}
 	st.Offset = max(1, st.Offset)
-	items, more, err := a.collectWorkPackages(ctx, me.ID, st.Offset)
-	a.record(err)
+	items, more, truncated, err := a.collectWorkPackagesWithClient(ctx, c, me.ID, st.Offset)
+	a.record(c, err)
 	if err != nil {
 		return nil, err
 	}
@@ -193,8 +199,16 @@ func (a *app) page(ctx context.Context, r *ext.UIRequest, st pageState) (*wire.V
 		}
 		section.Items = append(section.Items, wire.Component{Type: wire.ComponentRow, Key: "work-" + fmt.Sprint(item.ID), Title: clipText(item.Subject, 1800), Subtitle: clipText(item.Links.Project.Title+" · "+item.Links.Status.Title+" · "+item.DueDate, 1800), Action: &wire.Action{ID: "detail", Values: map[string]string{"id": fmt.Sprint(item.ID)}}})
 	}
-	if len(section.Items) == 0 {
+	shown := len(section.Items)
+	if shown == 0 && !truncated {
 		section.Items = append(section.Items, wire.Component{Type: wire.ComponentEmpty, Title: t.noWork})
+	}
+	if truncated {
+		if shown > 0 {
+			section.Items = append(section.Items, wire.Component{Type: wire.ComponentText, Text: fmt.Sprintf(t.listTruncated, shown), Style: wire.TextStyleSecondary})
+		} else {
+			section.Items = append(section.Items, wire.Component{Type: wire.ComponentText, Text: t.listTruncatedEmpty, Style: wire.TextStyleSecondary})
+		}
 	}
 	if more {
 		section.More = &wire.More{Title: t.more, Action: wire.Action{ID: "more"}}
@@ -208,26 +222,44 @@ func (a *app) page(ctx context.Context, r *ext.UIRequest, st pageState) (*wire.V
 // maxViewWorkPackages keeps the accumulated list within the SDK's component limit.
 const maxViewWorkPackages = 250
 
-// collectWorkPackages reads pages 1 through page so that Load more extends the list instead of replacing it,
-// and reports whether OpenProject has more work packages that the cap still leaves room to show.
-func (a *app) collectWorkPackages(ctx context.Context, userID int64, page int) ([]workPackage, bool, error) {
-	var out []workPackage
-	more := false
-	for pos := 1; pos <= page && len(out) < maxViewWorkPackages; pos++ {
-		batch, err := a.client.workPackages(ctx, userID, pos)
+// collectWorkPackages reads pages 1 through page so that Load more extends the list instead of replacing it.
+// It reports whether OpenProject has more work packages that the cap still leaves room to show (more), and
+// whether the item or page cap was reached while the server still links another page (truncated). The number
+// of fetched pages is bounded independently of the requested offset so a server that keeps linking empty pages
+// cannot drive unbounded requests from a crafted page state.
+func (a *app) collectWorkPackages(ctx context.Context, userID int64, page int) (items []workPackage, more bool, truncated bool, err error) {
+	c, _, _ := a.snapshot()
+	return a.collectWorkPackagesWithClient(ctx, c, userID, page)
+}
+
+func (a *app) collectWorkPackagesWithClient(ctx context.Context, c *client, userID int64, page int) (items []workPackage, more bool, truncated bool, err error) {
+	if c == nil {
+		return nil, false, false, errors.New("OpenProject API token is not configured")
+	}
+	maxPages := maxViewWorkPackages / workPackagePageSize
+	var next bool
+	for pos := 1; pos <= page && pos <= maxPages && len(items) < maxViewWorkPackages; pos++ {
+		batch, err := c.workPackages(ctx, userID, pos)
 		if err != nil {
-			return nil, false, err
+			return nil, false, false, err
 		}
-		out = append(out, batch.Embedded.Elements...)
-		more = batch.Links.NextByOffset.Href != ""
-		if !more {
+		items = append(items, batch.Embedded.Elements...)
+		next = batch.Links.NextByOffset.Href != ""
+		if !next {
+			break
+		}
+		if len(items) >= maxViewWorkPackages || pos >= maxPages {
+			truncated = true
 			break
 		}
 	}
-	if len(out) > maxViewWorkPackages {
-		out = out[:maxViewWorkPackages]
+	if len(items) > maxViewWorkPackages {
+		items = items[:maxViewWorkPackages]
+		// Elements were dropped from a final page that carried no next link;
+		// disclose the cap even though the server offered no further page.
+		truncated = true
 	}
-	return out, more && len(out) < maxViewWorkPackages, nil
+	return items, next && !truncated, truncated, nil
 }
 
 func (a *app) createView(ctx context.Context, r *ext.UIRequest, st pageState) (*wire.View, error) {

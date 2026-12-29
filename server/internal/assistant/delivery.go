@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -93,6 +94,32 @@ func deliveryStage(state string) string {
 	return ""
 }
 
+// displayStage projects progress for readers without advancing the task's recorded stage.
+func (t Todo) displayStage(delivery *TodoDelivery) string {
+	if t.StageKind == "general" {
+		return t.Stage
+	}
+	var prs taskview.PRProgress
+	observe := func(p *TodoPRStatus) {
+		if p != nil && p.URL != "" {
+			prs.Observe(p.State, p.Review, p.Checks, p.Draft, p.Conflicts)
+		}
+	}
+	primary := t.PRStatus
+	if t.PRURL != "" {
+		primary = prFacts(t, t.PRURL)
+	}
+	observe(primary)
+	for i := range t.OtherPRs {
+		observe(&t.OtherPRs[i])
+	}
+	floor := ""
+	if delivery != nil {
+		floor = deliveryStage(delivery.State)
+	}
+	return prs.Stage(t.Stage, floor, t.PRURL != "" && primary == nil || len(t.PRs) > len(t.OtherPRs))
+}
+
 // setTaskDelivery keeps the delivery in the stage ledger and on the to-do.
 // False leaves the previous state intact so deterministic supervision cannot consume a failed write.
 func (s *Service) setTaskDelivery(ctx context.Context, id string, d TodoDelivery) bool {
@@ -134,7 +161,7 @@ func (s *Service) writeTaskDelivery(ctx context.Context, id string, d TodoDelive
 	cur.Delivery = &d
 	next := maps.Clone(b.stages)
 	next[id] = cur
-	if err := s.putStages(ctx, next); err != nil {
+	if err := s.putStages(ctx, id, next); err != nil {
 		s.logf("task %s: delivery: %v", id, err)
 		b.mu.Unlock()
 		return false

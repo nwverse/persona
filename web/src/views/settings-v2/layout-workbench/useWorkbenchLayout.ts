@@ -12,6 +12,7 @@ import {
   usePublicUIPlacementsReadOnly,
   type PublicPlacements,
 } from "../../../lib/ui-placements-client";
+import { usePublicUIPlacementsCapabilities } from "../../../lib/ui-placements-plan";
 import type { UIPlacementEdit } from "../../../lib/ui-placements-edits";
 import { scopeLayers } from "../../../lib/ui-placements-projection";
 import type { UIPlacementRevision, UIPlacementScope } from "../../../lib/ui-placements-wire";
@@ -28,22 +29,36 @@ export interface PendingPublicPreview {
   savedOver?: PublicPlacements;
   /** Set while a single edit is being saved: the protected undo that was already available before it, if any. */
   singleEdit?: { undoBefore: UIPlacementRevision | undefined };
+  /** Still being adjusted: shown, but not sent yet, so no other edit is made on top of it. */
+  draft?: true;
+}
+
+/** `snapshot` with the edits it does not have yet, as seen from `scope`. */
+export function withPendingEdits(snapshot: PublicPlacements, previews: readonly PendingPublicPreview[], scope: UIPlacementScope) {
+  return previews.reduce(
+    (shown, { scope: editScope, operations, savedOver }) =>
+      operations.length > 0 && (!savedOver || savedOver === snapshot) && scopeLayers(scope).includes(editScope)
+        ? applyOptimisticPlacementEdits(shown, editScope, operations, scope)
+        : shown,
+    snapshot,
+  );
 }
 
 export function useWorkbenchLayout(
-  { formFactor, effectiveScope, activeRegionId, feedFilter }: WorkbenchNavigation,
+  { formFactor, effectiveScope, activeRegionId, feedFilter, advancedOptions }: WorkbenchNavigation,
   pendingPreviews: readonly PendingPublicPreview[] = [],
 ) {
   const snapshot = usePublicUIPlacements();
-  const displaySnapshot = useMemo(
-    () => snapshot && pendingPreviews.reduce(
-      (shown, { scope, operations, savedOver }) =>
-        operations.length > 0 && (!savedOver || savedOver === snapshot) && scopeLayers(effectiveScope).includes(scope)
-          ? applyOptimisticPlacementEdits(shown, scope, operations, effectiveScope)
-          : shown,
-      snapshot,
-    ),
+  const capabilities = usePublicUIPlacementsCapabilities();
+  const timelineTakenOver = capabilities.timelineV2 && Boolean(snapshot?.layout.timeline?.adopted);
+  /** What the next edit is made on: every edit that was sent, without the one still being adjusted. */
+  const editBase = useMemo(
+    () => snapshot && withPendingEdits(snapshot, pendingPreviews.filter(({ draft }) => !draft), effectiveScope),
     [effectiveScope, pendingPreviews, snapshot],
+  );
+  const displaySnapshot = useMemo(
+    () => editBase && withPendingEdits(editBase, pendingPreviews.filter(({ draft }) => draft), effectiveScope),
+    [editBase, effectiveScope, pendingPreviews],
   );
   const readOnlyReason = usePublicUIPlacementsReadOnly();
   const privateSnapshot = usePrivateUIPlacements();
@@ -93,10 +108,12 @@ export function useWorkbenchLayout(
   );
   const projected = projectScope(effectiveScope, formFactor);
   const projection = useMemo(
-    () => withNavigationPreferences(projected, overviewPrefs, sidebarNavModified, localDirectionBadge),
-    [projected, overviewPrefs, sidebarNavModified, localDirectionBadge],
+    () => withNavigationPreferences(projected, overviewPrefs, sidebarNavModified, localDirectionBadge, advancedOptions),
+    [projected, overviewPrefs, sidebarNavModified, localDirectionBadge, advancedOptions],
   );
-  const { resolvedRegions, visibleRegions, regionsById, overviewModified } = projection;
+  const {
+    resolvedRegions, regionsById, searchableRegions, visibleRegions, shownRegionsById, customizedAdvancedCount, overviewModified,
+  } = projection;
   const activeResolved = projection.activeRegion(activeRegionId);
   const activeRegion = activeResolved.region;
 
@@ -120,7 +137,7 @@ export function useWorkbenchLayout(
     [privateResolved.modified, visibleRegions],
   );
 
-  const feedDomains = useMemo(() => selectFeedDomains(resolvedRegions, feedFilter), [feedFilter, resolvedRegions]);
+  const feedDomains = useMemo(() => selectFeedDomains(visibleRegions, feedFilter), [feedFilter, visibleRegions]);
 
   const showPrivateSavedPromptsInFeed =
     feedFilter === "all" ||
@@ -129,10 +146,10 @@ export function useWorkbenchLayout(
     (feedFilter === "hidden" && privateHiddenCount > 0);
 
   return {
-    snapshot, displaySnapshot, privateSnapshot, sidebarPrefs, overviewPrefs, shownManagerId, assistantName,
+    snapshot, editBase, displaySnapshot, privateSnapshot, capabilities, timelineTakenOver, sidebarPrefs, overviewPrefs, shownManagerId, assistantName,
     formFactor, effectiveScope, explicitPatchScope, readOnlyReason, privateReadOnlyReason,
     publicWritable, privateWritable, sidebarNavModified, overviewModified,
-    resolvedRegions, visibleRegions, regionsById, activeResolved, activeRegion, privateResolved, previewPinnedSavedPrompts,
+    resolvedRegions, regionsById, searchableRegions, visibleRegions, shownRegionsById, customizedAdvancedCount, activeResolved, activeRegion, privateResolved, previewPinnedSavedPrompts,
     totalHiddenCount, modifiedRegionCount, feedDomains, showPrivateSavedPromptsInFeed, isEntryAvailable,
   };
 }

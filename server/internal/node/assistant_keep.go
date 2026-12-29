@@ -19,7 +19,7 @@ import (
 // a resident node (`node --stdio` serving the hub itself) the processes end with the connection: Serve returns only
 // after reapAssistants stops and stops them (stopAndWait), else they would run beside the next node's processes (#4259).
 
-// liveAssistants is every headless assistant this process runs, whichever Node it reports to (AssistantsBusy).
+// liveAssistants is every headless assistant, of any Node, that runs or whose runner is not done with its files yet.
 var liveAssistants sync.Map // *assistantProc -> struct{}
 
 // AssistantsBusy reports live turns, compactions and background work.
@@ -70,9 +70,9 @@ func (k *assistantKeeper) stopAll() {
 	}
 }
 
-// stopAndWait stops procs and returns those still running after SIGKILL. The caller's process ends right after (resident
-// exit/exec or a connection-ended Serve), so the SIGKILL fallback stop() leaves to a goroutine would be orphaned; it waits,
-// kills the groups of those past keeperStopGrace, and waits again.
+// stopAndWait stops procs and returns those still running after SIGKILL. The caller's process may end right after, with the
+// SIGKILL fallback stop() leaves to a goroutine, so it waits, kills the groups of those past keeperStopGrace, and waits
+// again. Within the same bounds it waits for their runners to be done with their files too (ReportExit).
 func stopAndWait(procs []*assistantProc) int {
 	var waiting []nodeassistant.W123WaitProc
 	for _, p := range procs {
@@ -87,9 +87,8 @@ func stopAndWait(procs []*assistantProc) int {
 // w123WaitProc adapts an assistant process to the extracted stop-and-wait port.
 type w123WaitProc struct{ p *assistantProc }
 
-func (w w123WaitProc) W123ExitedChan() <-chan struct{} { return w.p.exited }
-
-func (w w123WaitProc) W123Alive() bool { return w.p.alive() }
+func (w w123WaitProc) W123ExitedChan() <-chan struct{}  { return w.p.exited }
+func (w w123WaitProc) W123CleanedChan() <-chan struct{} { return w.p.cleaned }
 
 func (w w123WaitProc) W123KillGroup() {
 	if w.p.runner != nil {
@@ -138,11 +137,14 @@ func (k *assistantKeeper) registerSession(p *assistantProc) { // nil-keeper safe
 	}
 	k.sessions.StoreLocked(&k.mu, p.id, p)
 }
-func (n *Node) publishSession(p *assistantProc) {
+func (n *Node) publishSession(p *assistantProc) bool {
 	n.mu.Lock()
-	n.installAdoptedLocked(p.id, p) // keyed view+owner bind for normal starts and W6-3a direct restores (F6)
-	n.keeper().registerSession(p)
-	n.mu.Unlock()
+	defer n.mu.Unlock()
+	installed := n.installAdoptedLocked(p.id, p) // keyed view+owner bind for normal starts and W6-3a direct restores (F6)
+	if installed {                               // false: it exited while it started, and its exit has left the tables already
+		n.keeper().registerSession(p)
+	}
+	return installed
 }
 func (k *assistantKeeper) keep(owner *Node, procs map[string]*assistantProc) (stop []*assistantProc) {
 	k.mu.Lock()
@@ -368,21 +370,18 @@ func (p *assistantProc) ownerOr(n *Node) *Node {
 // resumeAssistants: the new-connection Node took kept conversations over. Their state goes to the hub (nothing told
 // was lost; this Node starts from the hub's), and in-flight text is sent again so a reconnecting app sees the answer continue.
 func (n *Node) resumeAssistants(adopted []*assistantProc) {
-	n.persistAdoptedCodexTasks(adopted)
+	n.persistAdoptedTasks(adopted)
 	for _, p := range adopted {
 		n.deltaMu.Lock()
 		p.mu.Lock()
-		tasks := append([]string(nil), p.tasks...)
 		text, busy := p.partial.String(), p.busy
 		p.mu.Unlock()
 		if busy && text != "" {
-			n.notifyDelta(p.id, text)
+			n.notifyLive(p, text)
 		}
 		n.deltaMu.Unlock()
 		if p.cx != nil {
-			p.cx.scheduleTaskSync(false)
-		} else {
-			n.rememberTasks(p.id, tasks)
+			nodeassistant.ScheduleTaskSync(w12ConnDeps(p.cx), false)
 		}
 	}
 	if len(adopted) > 0 {
@@ -391,42 +390,34 @@ func (n *Node) resumeAssistants(adopted []*assistantProc) {
 	}
 }
 
-func (n *Node) persistAdoptedCodexTasks(adopted []*assistantProc) {
+// persistAdoptedTasks writes what each process learned before n had its record: in the handover, or before n's state loaded.
+func (n *Node) persistAdoptedTasks(adopted []*assistantProc) {
 	for _, p := range adopted {
-		if p.cx != nil {
-			p.cx.updateTaskInventory(func(owner *Node, current, _ bool) bool {
-				return current && owner == n && !p.stopped.Load() && !p.taskStopPending.Load() &&
-					(p.tasksObserved || p.tasks != nil || p.turnInterrupted)
-			})
-		}
+		n.commitAssistantTasks(p, adoptedTasks{n: n})
 	}
 }
 
-func (n *Node) clearKeptStopTaskInventories() {
+// takeStoppedTasks empties the ledger of conversations stopped while no record of theirs was at hand, leaving out one
+// another process has now. Nothing is taken once n handed its conversations over: the next connection reads it.
+func (n *Node) takeStoppedTasks() (stopped []assistantLaunch) {
 	k := n.keeper()
 	if k == nil {
-		return
+		return nil
 	}
-	n.state.persistMu.Lock()
-	defer n.state.persistMu.Unlock()
 	n.mu.Lock()
+	defer n.mu.Unlock()
 	if n.assistantState.recoveryClosed {
-		n.mu.Unlock()
-		return
+		return nil
 	}
 	k.mu.Lock()
-	stopped := k.stoppedTasks
-	k.stoppedTasks = nil
-	for id, p := range stopped {
-		if n.processes.Session(id) != nil && n.processes.Session(id) != p {
-			delete(stopped, id)
+	defer k.mu.Unlock()
+	for id, p := range k.stoppedTasks {
+		if now := n.processes.Session(id); now == nil || now == p {
+			stopped = append(stopped, p.launch(id))
 		}
 	}
-	k.mu.Unlock()
-	n.mu.Unlock()
-	for id, p := range stopped {
-		n.state.updatePersistLocked(id, backgroundTaskState(p, nil))
-	}
+	k.stoppedTasks = nil
+	return stopped
 }
 
 // handOverAssistants leaves this Node's conversations to the next connection (Serve's end, before the next one

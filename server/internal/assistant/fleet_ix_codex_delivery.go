@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/codexq"
@@ -19,16 +20,7 @@ var (
 )
 
 func (s *Service) persistNativeIntent(ctx context.Context, ix proto.Interaction, intent *db.CodexQuestionIntent) error {
-	st, ok := s.store().(codexq.IntentStore)
-	if !ok {
-		return errNoTable
-	}
-	return codexq.PersistIntent(ctx, historyTimeout, st, ix, intent)
-}
-
-type nativeQuestionOutcome struct {
-	p *pending
-	codexq.Outcome
+	return codexq.PersistIntent(ctx, historyTimeout, s.store(), errNoTable, ix, intent)
 }
 
 func (p *pending) interruptAuthorized() bool {
@@ -51,14 +43,13 @@ type codexCard struct {
 
 func (s *Service) deliverCodexAnswer(ctx context.Context, p *pending, r proto.Resolution, by string) {
 	ix := p.ix
-	codexq.Deliver(ctx, ix, r, by, codexAnswerTimeout, p.answerInterrupt, p.answerRecheck, codexCard{s, p, ix, ix.MachineID})
+	codexq.Deliver(ctx, ix, r, by, codexAnswerTimeout, p.answerInterrupt, p.answerRecheck, p.answerSlot, codexCard{s, p, ix, ix.MachineID})
 }
 
-func (c codexCard) IsCurrent() bool {
-	return c.s.fleet.isCurrentCard(c.p)
-}
+func (c codexCard) IsCurrent() bool { return c.s.fleet.isCurrentCard(c.p) }
 
-func (c codexCard) Show() { c.s.showCodexAnswer(c.p) }
+func (c codexCard) Show()   { c.s.showCodexAnswer(c.p) }
+func (c codexCard) Rested() { c.s.endDepartedCodexQuestions(c.machine) } // a session that ended during the attempt
 
 func (c codexCard) CallNode(ctx context.Context, params map[string]any) error {
 	return c.s.nodeCall(ctx, c.machine, "codex.answer", params, nil)
@@ -103,41 +94,41 @@ func (s *Service) showCodexAnswer(p *pending) {
 	}
 }
 
-func (s *Service) recordCodexEndLocked(ix proto.Interaction, at time.Time) {
-	s.fleet.recordCodexEndLocked(ix, at)
-}
-
 // skipNativeCodexQuestionLocked retires the card on Persona. An async question is a message that Codex already
 // acknowledged, and its reply transports accept only actual user input. Serialize the durable write with rollout
-// reconciliation, so a scan cannot republish the same call while the owner is skipping it.
+// reconciliation, so a scan cannot republish the same call; a queued answer goes too, unless it is at the node now.
 func (s *Service) skipNativeCodexQuestionLocked(ctx context.Context, p *pending, r proto.Resolution, by string) ([]*pending, error) {
 	st := s.fleetStore()
 	if st == nil {
 		return nil, errNoTable
 	}
-	if err := codexq.PersistSkip(ctx, st, p.ix, r, by, historyTimeout); err != nil {
+	var same []*pending
+	var slots []chan struct{}
+	for _, open := range s.fleet.interactions {
+		if open.codex && open.ix.IsNativeCodexQuestion() && codexq.SameNativeCall(open.ix, p.ix) {
+			same, slots = append(same, open), append(slots, open.answerSlot)
+		}
+	}
+	if err := codexq.PersistSkip(ctx, st, p.ix, r, by, historyTimeout, slots...); err != nil {
 		return nil, err
 	}
 	now := time.Now()
-	var olderCards []*pending
-	for id, open := range s.fleet.interactions {
-		if !open.codex || !open.ix.IsNativeCodexQuestion() || !codexq.SameNativeCall(open.ix, p.ix) {
-			continue
-		}
-		s.fleet.removeCardByIDLocked(id, open)
-		s.recordCodexEndLocked(open.ix, now)
-		if open != p {
-			olderCards = append(olderCards, open)
-		}
+	for _, open := range same {
+		s.fleet.removeCardLocked(open)
+		s.fleet.recordCodexEndLocked(open.ix, now)
+		codexq.DropQueuedAnswer(&open.answerIntent, &open.answerDelivery, &open.answerWaitReason, open.answerRecheck)
 	}
-	return olderCards, nil
+	return slices.DeleteFunc(same, func(open *pending) bool { return open == p }), nil
 }
 
 func (s *Service) finishCodexAnswer(p *pending, r proto.Resolution, by, failure string) {
 	ix := p.ix
+	if codexq.RetryExpired(ix, failure, time.Now()) {
+		return // the expiry pass takes the card once this attempt releases its slot
+	}
 	if ix.IsNativeCodexQuestion() && failure == "" {
 		told := redacted(ix, r)
-		s.settleNativeQuestion(nativeQuestionOutcome{p: p, Outcome: codexq.Settled(endStatus(r), by, &told)})
+		s.settleNativeQuestion(p, codexq.Settled(endStatus(r), by, &told))
 		return
 	}
 	var status string
@@ -151,7 +142,7 @@ func (s *Service) finishCodexAnswer(p *pending, r proto.Resolution, by, failure 
 		p.answerDelivery = p.answerDelivery.AfterAttempt(failure)
 		status, kept = codexq.FinishState(failure, func() string { return endStatus(r) }, func() proto.Resolution { return redacted(ix, r) })
 		if kept != nil {
-			s.recordCodexEndLocked(ix, time.Now())
+			s.fleet.recordCodexEndLocked(ix, time.Now())
 			p.answeredBy, p.answeredReason, p.answeredWith = r.AnsweredBy, r.Reason, r.Answers
 		}
 		ok = true
@@ -165,37 +156,36 @@ func (s *Service) finishCodexAnswer(p *pending, r proto.Resolution, by, failure 
 	s.notifyCodexSettled(p, ix, status, by, kept)
 }
 
-func (s *Service) settleNativeQuestion(out nativeQuestionOutcome) {
-	p, ix := out.p, out.p.ix
-	var settled bool
-	var err error
-	s.fleet.withLock(func() {
-		if !s.fleet.isCurrentCardLocked(p) || out.TurnAborted() && p.interruptAuthorized() {
-			return
-		}
-		if err = s.recordEndOccurrenceStrictBy(ix, out.Status(), out.By(), out.Resolution()); err != nil {
-			return
-		}
-		s.fleet.removeCardLocked(p)
-		s.recordCodexEndLocked(ix, time.Now())
-		p.answerDelivery = p.answerDelivery.AfterAttempt("")
-		if res := out.Resolution(); res != nil {
-			p.answeredBy, p.answeredReason, p.answeredWith = res.AnsweredBy, res.Reason, res.Answers
-		}
-		settled = true
-	})
-	if err != nil {
-		s.logf("persist native question receipt: %v", err)
-		return
-	}
-	if !settled {
-		return
-	}
-	if out.Status() == "resolved" {
+func (s *Service) settleNativeQuestion(p *pending, out codexq.Outcome) {
+	ix := p.ix
+	switch taken := s.fleet.takeCardIf(p, func(*pending) bool { return s.endNativeLocked(p, out) }); {
+	case taken == nil:
+	case out.Status() == "resolved":
 		s.notifyCodexSettled(p, ix, out.Status(), out.By(), out.Resolution())
-		return
+	default:
+		s.finished(p)
 	}
-	s.finished(p)
+}
+
+// endNativeLocked saves the outcome under the fleet lock before the caller removes the card.
+// Session end and expiry wait for any answer already at the node.
+func (s *Service) endNativeLocked(p *pending, out codexq.Outcome) bool {
+	release, free := out.Hold(p.answerSlot)
+	defer release()
+	if !free || !s.fleet.isCurrentCardLocked(p) || out.TurnAborted() && p.interruptAuthorized() {
+		return false
+	}
+	if err := s.recordEndOccurrenceStrictBy(p.ix, out.Status(), out.By(), out.Resolution()); err != nil {
+		s.logf("persist native question receipt: %v", err)
+		return false
+	}
+	s.fleet.recordCodexEndLocked(p.ix, time.Now())
+	p.expired = out.Status() == "expired"
+	out.Close(&p.answerIntent, &p.answerDelivery, &p.answerWaitReason, p.answerRecheck)
+	if res := out.Resolution(); res != nil {
+		p.answeredBy, p.answeredReason, p.answeredWith = res.AnsweredBy, res.Reason, res.Answers
+	}
+	return true
 }
 
 func (s *Service) notifyCodexSettled(p *pending, ix proto.Interaction, status, by string, res *proto.Resolution) {

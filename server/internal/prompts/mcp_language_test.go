@@ -51,7 +51,7 @@ func TestMCPLegacyBytes(t *testing.T) {
 	newTools = append(newTools, "message_react")
 	// The assistant's meeting bookings from the chat (#34156).
 	newTools = append(newTools, meetingBookingTools...)
-	newTools = append(newTools, "remain_silent", "change_look", "avatar_expression", "task_dispatch", "agent_send_advanced", "space_local_review", "meeting_artifacts", "meeting_read_doc", "channel_reply", "workspace_fork", "outbound_doc_prepare")
+	newTools = append(newTools, "remain_silent", "change_look", "avatar_expression", "task_dispatch", "agent_send_advanced", "space_local_review", "meeting_artifacts", "meeting_read_doc", "channel_reply", "workspace_fork", "memory_remember", "outbound_doc_prepare")
 	for _, name := range newTools {
 		if _, exists := expected[name]; exists {
 			t.Fatalf("%s is not a legacy tool", name)
@@ -181,7 +181,7 @@ func TestMCPWorkspaceProgressGoldens(t *testing.T) {
 }
 
 var workspaceOKRTools = []string{
-	"workspace_okr_get", "workspace_okr_cycle_save", "workspace_okr_observation_record", "workspace_okr_artifact_ingest", "workspace_okr_controls_set",
+	"workspace_okr_get", "workspace_okr_cycle_save", "workspace_okr_key_result_update", "workspace_okr_observation_record", "workspace_okr_artifact_ingest", "workspace_okr_controls_set",
 	"workspace_okr_guidance_propose", "workspace_okr_proposal_decide", "workspace_okr_cycle_rollover",
 }
 

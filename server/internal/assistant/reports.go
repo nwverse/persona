@@ -13,8 +13,11 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	"github.com/nwverse/persona/server/internal/assistant/linkroles"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -76,17 +79,7 @@ const (
 
 var reportOrder = map[string]int{reportNeeds: 0, reportFailed: 1, reportInterrupted: 2, reportDone: 3, reportClosed: 4}
 
-// Stages of a task, in order (Todo.Stage; the apps draw the same bar).
-var taskStages = []string{"plan", "develop", "review", "merge", "deploy", "verify"}
-
-func stageIndex(s string) int {
-	for i, x := range taskStages {
-		if x == s {
-			return i
-		}
-	}
-	return -1
-}
+func stageIndex(stage string) int { return taskview.StageIndex(stage) }
 
 var (
 	deployWords = lazyre.New(`(?i)\bdeployed\b|\bis live\b|\bwent live\b|已部署|已经部署|完成部署|部署好|部署了|部署完|部署到|部署上线|上线了|已上线|发布了|已发布|发版了`)
@@ -372,6 +365,7 @@ type reportItem struct {
 }
 
 type reportBook struct {
+	stageLoading records.InventoryLoad
 	stageWriting sync.Mutex // serialize stage/delivery storage through todo publication
 	mu           sync.Mutex
 	sending      sync.Mutex             // serializes sendReports: a later timer must not take a batch while a post is still in flight
@@ -435,12 +429,12 @@ const reportStagesKey = db.TodoStagesKey
 
 // putStages keeps the tasks' stages through the gate of task supervision's writes (roundbind.Judging.Write): none
 // once stopped for good, whatever context the caller has (stopTasks).
-func (s *Service) putStages(ctx context.Context, stages map[string]todoStage) error {
+func (s *Service) putStages(ctx context.Context, id string, stages map[string]todoStage) error {
 	st := s.store()
 	if st == nil {
 		return nil
 	}
-	return s.tasks.turns.judging.Write(ctx, func(ctx context.Context) error { return st.PutSetting(ctx, reportStagesKey, stages) })
+	return s.tasks.turns.judging.Write(ctx, func(ctx context.Context) error { return records.SaveStage(ctx, st, id, stages, nil) })
 }
 
 // empty: st keeps nothing (its row can go).
@@ -516,7 +510,7 @@ func (s *Service) forgetTaskPR(ctx context.Context, id, pr, replacement string) 
 		b.mu.Unlock()
 		return nil
 	}
-	cur.Check = clearCheckEvidence(cur.Check)
+	cur.Check = deliveryverify.ClearTaskCheckEvidence(cur.Check)
 	cur.pruneDeployments()
 	if err := s.keepTodoStageLocked(ctx, id, cur); err != nil {
 		b.mu.Unlock()
@@ -765,21 +759,7 @@ func (st *todoStage) bindPR(pr string) bool {
 // other task's stage, PR and delivery.
 func (s *Service) loadStagesLocked(ctx context.Context) bool {
 	b := &s.reports
-	if b.loaded {
-		return true
-	}
-	stages := map[string]todoStage{}
-	if st := s.store(); st != nil {
-		if _, err := st.Setting(ctx, reportStagesKey, &stages); err != nil {
-			s.logf("todo stages: %v", err)
-			return false
-		}
-		if stages == nil {
-			stages = map[string]todoStage{}
-		}
-	}
-	b.stages, b.loaded = stages, true
-	return true
+	return b.loaded || records.LoadStagesLocked(ctx, &b.stageLoading, &b.mu, &b.loaded, &b.stages, s.store(), s.logf)
 }
 
 // readonlyStage reads one persisted dispatch flag. A failed load must not
@@ -807,13 +787,9 @@ func (s *Service) todoStages(ctx context.Context) map[string]todoStage {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !s.loadStagesLocked(ctx) {
-		return map[string]todoStage{}
+		return nil
 	}
-	out := make(map[string]todoStage, len(b.stages))
-	for k, v := range b.stages {
-		out[k] = v
-	}
-	return out
+	return maps.Clone(b.stages)
 }
 
 // sendReports sends the changes noted since the last card: one card, the decisions first. Nothing goes out while the
@@ -1221,9 +1197,8 @@ func (s *Service) reportItemView(l i18n.Lang, web string, stages map[string]todo
 		md.WriteString(" · " + botcard.EscapeMarkdown(it.machine))
 	}
 	if t.StageKind != "general" {
-		if t.Stage == "" {
-			t.Stage = stages[t.ID].Stage
-		}
+		t.Stage, t.Delivery = cmp.Or(t.Stage, stages[t.ID].Stage), currentDelivery(t)
+		t.Stage = t.displayStage(t.Delivery)
 		md.WriteString("\n" + stageBar(l, t.Stage, stageDone(t)))
 	}
 	if text := strings.TrimSpace(it.text); text != "" {
@@ -1247,34 +1222,7 @@ func (s *Service) reportItemView(l i18n.Lang, web string, stages map[string]todo
 	return md.String(), bs
 }
 
-// stageBar draws the stages with the one reached marked: ✅ before it, 🔵 on it, ⚪ after (none known: all ⚪). done: the
-// work ended there with nothing left to deploy (stageDone): the steps it went through, then Done, all ✅.
-func stageBar(l i18n.Lang, stage string, done bool) string {
-	at := stageIndex(stage)
-	if done && at >= 0 {
-		parts := make([]string, 0, at+2)
-		for _, st := range taskStages[:at+1] {
-			parts = append(parts, "✅"+i18n.T(l, "assistant-reports.stage_"+st))
-		}
-		return strings.Join(append(parts, "✅**"+i18n.T(l, "assistant-reports.stage_done")+"**"), " → ")
-	}
-	parts := make([]string, len(taskStages))
-	for i, st := range taskStages {
-		mark := "⚪"
-		switch {
-		case i < at:
-			mark = "✅"
-		case i == at:
-			mark = "🔵"
-		}
-		name := i18n.T(l, "assistant-reports.stage_"+st)
-		if i == at {
-			name = "**" + name + "**"
-		}
-		parts[i] = mark + name
-	}
-	return strings.Join(parts, " → ")
-}
+func stageBar(l i18n.Lang, stage string, done bool) string { return taskview.StageBar(l, stage, done) }
 
 // taskAsks notes a card of a task's agent (not a quiet one: InteractionRaised notes those) for the next report.
 func (s *Service) taskAsks(ix proto.Interaction) {

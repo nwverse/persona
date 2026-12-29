@@ -2,6 +2,7 @@ package capturelive
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"sync"
 	"testing"
@@ -221,8 +222,15 @@ type fakeDocs struct {
 	attendance map[string]string
 	pageTokens map[string]string
 	cards      map[string][2]string
-	live       map[string][]docwriter.Segment
+	live       map[string][]docwriter.LiveSegment
+	segments   []docwriter.Segment
 	cmdErr     error
+
+	problem  string
+	fallback bool
+	over     bool // the recording has no live transcription any more
+	starts   int
+	clearing func() // called between the word that the sentences are back and the clearing of what stands
 	// putHook, when set, overrides the default outcome after the request has
 	// been recorded. Tests use it for stale verdicts and channel barriers.
 	putHook func(docwriter.PutRecordingRequest) (*docwriter.WriteOutcome, error)
@@ -246,7 +254,18 @@ func (d *fakeDocs) PutRecording(_ context.Context, req docwriter.PutRecordingReq
 	if out != nil {
 		return out, nil
 	}
-	return &docwriter.WriteOutcome{Status: "stored", Revision: 1, Changed: true, Next: req.Upload.Next}, nil
+	attendance := req.Attendance
+	if req.Room != nil {
+		attendance = req.Room.Attendance
+	}
+	return &docwriter.WriteOutcome{
+		Status: "stored", Revision: 1, Changed: true, Next: req.Upload.Next,
+		Attendance: attendance, Transcription: req.Transcription, Room: req.Room != nil,
+	}, nil
+}
+
+func (d *fakeDocs) MergeTranscriptionTimeline(context.Context, string, *docwriter.MeetingTimeline) error {
+	return nil
 }
 
 func (d *fakeDocs) Stop(_ context.Context, req docwriter.StopRequest) (*docwriter.WriteOutcome, error) {
@@ -315,17 +334,84 @@ func (d *fakeDocs) UpdateCaptureCard(_ context.Context, id, messageID, chatID st
 	return nil
 }
 
-func (d *fakeDocs) SaveLiveProjection(_ context.Context, id string, segs []docwriter.Segment) error {
+func (d *fakeDocs) ReadLiveDoc(_ context.Context, id string) (docwriter.Live, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return docwriter.Live{Segments: slices.Clone(d.live[id])}, d.cmdErr
+}
+
+func (d *fakeDocs) UpdateLive(_ context.Context, id string, fn func(*docwriter.Live) (bool, error)) (docwriter.Live, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.cmdErr != nil {
-		return d.cmdErr
+		return docwriter.Live{}, d.cmdErr
+	}
+	l := docwriter.Live{Segments: slices.Clone(d.live[id])}
+	if _, err := fn(&l); err != nil {
+		return docwriter.Live{}, err
 	}
 	if d.live == nil {
-		d.live = map[string][]docwriter.Segment{}
+		d.live = map[string][]docwriter.LiveSegment{}
 	}
-	d.live[id] = append([]docwriter.Segment(nil), segs...)
+	d.live[id] = l.Segments
+	return l, nil
+}
+
+func (d *fakeDocs) AppendHubLive(ctx context.Context, id string, sg docwriter.LiveSegment, _ bool, isBack func() bool, _ ...docwriter.SpokenSpan) (docwriter.Live, int, bool, error) {
+	l, err := d.UpdateLive(ctx, id, func(l *docwriter.Live) (bool, error) {
+		l.Segments = append(l.Segments, sg)
+		return true, nil
+	})
+	d.mu.Lock()
+	stands, clearing := err == nil && (d.fallback || d.problem != ""), d.clearing
+	d.mu.Unlock()
+	back := stands && isBack()
+	if back && clearing != nil {
+		clearing()
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if back {
+		d.fallback, d.problem = false, ""
+	}
+	return l, len(l.Segments) - 1, back, err
+}
+
+func (d *fakeDocs) FallbackTo(context.Context, string) (float64, bool, error) { return 0, false, nil }
+
+func (d *fakeDocs) ReadSegments(_ context.Context, _ string) ([]docwriter.Segment, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.Clone(d.segments), nil
+}
+
+func (d *fakeDocs) RoleAt(context.Context, string, float64) (string, error) { return "listener", nil }
+
+func (d *fakeDocs) SetLiveProblem(_ context.Context, _, code string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.problem = code
 	return nil
+}
+
+func (d *fakeDocs) StartLiveFallback(context.Context, string) (bool, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.starts++
+	d.fallback = !d.over && d.cmdErr == nil
+	return d.fallback, d.cmdErr
+}
+
+func (d *fakeDocs) FillLiveFromDevice(context.Context, string) (docwriter.Live, int, error) {
+	return docwriter.Live{}, 0, nil
+}
+
+// standing is what is stored of the live transcription's state, and how often
+// the fallback was asked for.
+func (d *fakeDocs) standing() (problem string, fallback bool, starts int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.problem, d.fallback, d.starts
 }
 
 func (d *fakeDocs) AddArtifact(_ context.Context, id string, in docwriter.ArtifactInput) (*docwriter.ArtifactOutcome, error) {
@@ -363,6 +449,7 @@ func (t *fakeTranscriber) Dial(context.Context) (TranscriptionSession, error) {
 
 // scriptedSession replays queued frames and records sent audio.
 type scriptedSession struct {
+	heard     chan struct{} // when set, Read says nothing until the first audio came, as a recognizer does
 	mu        sync.Mutex
 	frames    []wire.TranscriptionFrame
 	idx       int
@@ -382,10 +469,20 @@ func (s *scriptedSession) SendAudio(_ context.Context, pcm []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sentAudio = append(s.sentAudio, append([]byte(nil), pcm...))
+	if s.heard != nil && len(s.sentAudio) == 1 {
+		close(s.heard)
+	}
 	return nil
 }
 
-func (s *scriptedSession) Read(_ context.Context) (wire.TranscriptionFrame, error) {
+func (s *scriptedSession) Read(ctx context.Context) (wire.TranscriptionFrame, error) {
+	if s.heard != nil {
+		select {
+		case <-s.heard:
+		case <-ctx.Done():
+			return wire.TranscriptionFrame{}, ctx.Err()
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.idx >= len(s.frames) {

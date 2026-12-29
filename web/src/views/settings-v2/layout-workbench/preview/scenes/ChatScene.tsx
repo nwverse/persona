@@ -11,12 +11,15 @@ import { IconButton, Menu, Pill, cx, useMenu, type MenuItem } from "../../../../
 import { Icon } from "../../../../../ui/icons";
 import { useChatSurface } from "../../../../chat/chat-surface";
 import { isMenuAction, isStatusControl, meterVariant, type ComposerEntry, type ComposerSlot } from "../../../../chat/composer-layout/resolve";
+import { COMPOSER_QUOTA_RING_ID } from "../../../interface-layout-catalog";
 import { ContextMeter } from "../../../../chat/ContextMeter";
 import {
   isHeaderPlacementID,
   normalizeConversationHeaderVariant,
   resolveConversationHeaderPlacements,
 } from "../../../../chat/conversation-header-placements";
+import { groupAssistantMenu } from "../../../../agent-menu-layout";
+import { arrangeMessageMenu } from "../../../../chat/message-menu-sections";
 import { normalizeTurnUsageVariant } from "../../../../chat/message-footer-placements";
 import { ModelPill } from "../../../../chat/ModelPill";
 import { TurnUsageDetails } from "../../../../chat/TurnUsageDetails";
@@ -96,6 +99,21 @@ const SAMPLE_SOURCES = [
 
 // Footer entries that are not shown inline on a normal short assistant reply in real ReplyBar
 // (edit/save-as-prompt are user-message-only, scroll-to-top is long-message-only, translate tucks into More until translated).
+/** The key each header action has in the chat's own menu (ChatView), which its sections go by. */
+const HEADER_MENU_KEYS: Readonly<Record<string, string>> = {
+  "core/conversation.files": "files", "core/conversation.share": "share", "core/conversation.find": "search",
+  "core/conversation.knowledge": "kb", "core/conversation.ask-on-side": "side-chat", "core/conversation.rename": "rename",
+  "core/conversation.export": "export", "core/conversation.archive": "archive", "core/conversation.terminal": "terminal",
+  "core/conversation.compact": "compact", "core/conversation.new-segment": "new-segment", "core/conversation.clear": "clear",
+  "core/conversation.new-main": "newmain", "core/conversation.pin": "pin", "core/conversation.mute": "mute",
+  "core/conversation.git": "git", "core/conversation.review-changes": "review", "core/conversation.copy-session-id": "sid",
+  "core/conversation.delete": "delete", "core/conversation.move-direction": "move-to-direction",
+  "core/conversation.background-activity": "background-activity",
+};
+
+/** The sample is a reply. Only the person's own messages offer these. */
+const USER_MESSAGE_ONLY = new Set(["core/message.edit", "core/message.save-as-prompt", "core/message.rewind-code"]);
+
 const NON_ASSISTANT_INLINE_FOOTER_IDS = new Set([
   "core/message.edit",
   "core/message.save-as-prompt",
@@ -181,11 +199,12 @@ export function ChatScene({
       ? [{ id: item.id, label: t(item.titleKey), icon: item.icon, onSelect: () => {} }]
       : []),
     chatHeaderRegion.headerPlacements,
+    formFactor,
   );
   const headerItem = (id: string) => entryOf(chatHeaderRegion, id)!;
-  const headerOverflowMenuItems: MenuItem[] = makeMenuItems(
+  const headerOverflowMenuItems: MenuItem[] = groupAssistantMenu(makeMenuItems(
     "core/conversation.header", header.overflow.map((action) => headerItem(action.key)), onSelectItem, headerMoreMenu.anchor,
-  );
+  ).map((item) => ({ ...item, key: HEADER_MENU_KEYS[item.key] ?? item.key })));
 
   const headerCompactStyle = chatHeaderRegion.variant === "compact";
   const headerStatusStyle = chatHeaderRegion.variant === "status";
@@ -220,10 +239,11 @@ export function ChatScene({
   const inlineReplies = showSideChatInline ? regularInlineReplies : [];
   const replyMoreEntries = [...new Map(
     [...replySplit.overflow, ...footerContextOverflow]
-      .filter((entry) => entry.item.id !== "core/message.turn-usage")
+      .filter((entry) => entry.item.id !== "core/message.turn-usage"
+        && (!USER_MESSAGE_ONLY.has(entry.item.id) || focusedItemId === entry.item.id))
       .map((entry) => [entry.item.id, entry]),
   ).values()];
-  const replyMoreItems = [
+  const replyMoreItems = arrangeMessageMenu([
     ...makeMenuItems(
       "core/message.footer",
       replyMoreEntries,
@@ -231,7 +251,7 @@ export function ChatScene({
       replyMoreMenu.anchor,
     ),
     ...makeMenuItems(messageMenu.region.id, replyMenuEntries, onSelectItem, replyMoreMenu.anchor),
-  ];
+  ], messageFooterRegion.items.map(({ item }) => item.id), ({ key }) => [key]);
   const sampleReplyTime = relativeTime(new Date(Date.now() - 60_000).toISOString(), Date.now()) || "1m";
 
   const selectionCandidates = selectionRegion.items.filter((e) => e.visibility !== "hidden" || showHidden);
@@ -249,8 +269,18 @@ export function ChatScene({
         : composerStatusBarRegion;
   const composerItem = (id: string) => entryOf(regionFor(id), id);
   const composerAttach = composerItem("core/composer.open-attachments");
+  // The quota ring is resolved by its own lazy chunk, not planComposerBuckets, so fold its
+  // effective placement into the preview groups explicitly.
+  const quotaRingEntry = composerItem(COMPOSER_QUOTA_RING_ID);
+  const quotaRingPreview = quotaRingEntry
+    ? ({
+        id: COMPOSER_QUOTA_RING_ID,
+        slot: "in-composer-right",
+        visibility: quotaRingEntry.visibility,
+      } as unknown as ComposerEntry)
+    : undefined;
   const hidden: readonly (Omit<ComposerEntry, "slot"> & { slot: ComposerSlot | "in-composer" })[] = showHidden ? composer.hidden : [];
-  const hasCatalogEntry = ({ id }: { id: ComposerEntry["id"] }) => Boolean(composerItem(id));
+  const hasCatalogEntry = ({ id }: { id: string }) => Boolean(composerItem(id));
   const hasExplicitLRSlots = composerRegion.items.some((e) =>
     e.entryChoices?.slots?.some((s) => s === "in-composer-left" || s === "in-composer-right"),
   );
@@ -265,8 +295,10 @@ export function ChatScene({
     ...hidden.filter(({ slot, id }) => slot === "in-composer-left" && !isMenuAction(id)),
   ].filter(hasCatalogEntry) as ComposerEntry[];
   const rightEntries = [
+    ...(quotaRingPreview && quotaRingPreview.visibility !== "hidden" ? [quotaRingPreview] : []),
     ...composer.inComposerRight,
     ...hidden.filter(({ slot, id }) => slot === "in-composer-right" && !isMenuAction(id)),
+    ...(quotaRingPreview && quotaRingPreview.visibility === "hidden" && showHidden ? [quotaRingPreview] : []),
   ].filter(hasCatalogEntry) as ComposerEntry[];
   const bottom = [...composer.bottomBar, ...hidden.filter(({ slot }) => slot === "bottom-bar")].filter(hasCatalogEntry) as ComposerEntry[];
   const menuEntries = [...composer.overflow, ...hidden.filter(({ id }) => isMenuAction(id))].filter(hasCatalogEntry) as ComposerEntry[];
@@ -442,7 +474,7 @@ export function ChatScene({
     );
     if (id === "core/composer.context-meter") return (
       <div key={id} {...attributes}>
-        <ContextMeter session={SAMPLE_SESSION} variant={meterVariant(variant)} open={false} />
+        <ContextMeter session={SAMPLE_SESSION} variant={meterVariant(variant)} inComposer={slot !== "bottom-bar"} open={false} />
       </div>
     );
     if (id === "core/composer.permission-mode") return (
@@ -472,7 +504,7 @@ export function ChatScene({
         {id === "core/composer.status-workspace" && (
           <>
             <Icon name="git" size={12} className="shrink-0" />
-            {variant !== "compact" && <span className="truncate">{variant === "branch" ? "main" : "persona · main"}</span>}
+            {variant !== "compact" && <span className={cx("truncate", slot !== "bottom-bar" && "@max-md/composer:hidden")}>{variant === "branch" ? "main" : "persona · main"}</span>}
           </>
         )}
         {id === "core/composer.status-quota" && (variant === "percent" ? "18%" : "5h 18%")}
@@ -494,6 +526,15 @@ export function ChatScene({
         </div>
       ) : null;
     }
+    if ((id as string) === COMPOSER_QUOTA_RING_ID) return (
+      <div key={id} {...attributes} data-ui-placement={id} className="touch-hit inline-flex h-7 w-16 shrink-0 items-center justify-center gap-1 rounded-full text-xs tabular-nums text-ink-2">
+        <svg viewBox="0 0 22 22" className="size-5 -rotate-90" fill="none" strokeWidth="3" aria-hidden="true">
+          <circle cx="11" cy="11" r="9" stroke="var(--line-strong)" />
+          <circle cx="11" cy="11" r="9" stroke="currentColor" strokeLinecap="round" pathLength="100" strokeDasharray="68 100" />
+        </svg>
+        <span>68%</span>
+      </div>
+    );
     return <div key={id} {...attributes} data-ui-placement={id}><IconButton icon={item.icon} label={t(item.titleKey)} onClick={() => {}} /></div>;
   };
 
@@ -511,18 +552,32 @@ export function ChatScene({
   const taskTrayExpanded = activeRegionId === "core/conversation.task-tray" || showHidden;
   const taskTrayCapsules = shown(taskTrayBarEntry)
     ? chatTaskTrayRegion.items.filter(
-        (e) => e.item.id !== "core/conversation.task-tray-bar" && shown(e),
+        (e) =>
+          e.item.id !== "core/conversation.task-tray-bar" &&
+          e.item.id !== "core/conversation.decision-reply-images" &&
+          shown(e),
       ).filter(
         (e) => taskTrayExpanded || PRIMARY_TRAY_IDS.has(e.item.id) || focusedItemId === e.item.id,
       )
     : [];
 
   const backgroundActivityEntry = entryOf(messageProcessBlocksRegion, "core/message.background-activity");
+  const turnMemoryEntry = entryOf(messageProcessBlocksRegion, "core/message.turn-memory");
   const visibleProcessBlocks = messageProcessBlocksRegion.items.filter(
     (e) => e.item.visibilityLocked || e.visibility !== "hidden" || showHidden,
   );
   const verticalProcessBlocks = visibleProcessBlocks.filter(
     (e) => e.item.id !== "core/message.background-activity",
+  );
+  const answerBodyEntry = entryOf(messageProcessBlocksRegion, "core/message.answer-body");
+  const answerBody = (
+    <div className="flex flex-col gap-1.5 text-meta leading-relaxed text-ink">
+      <p className="m-0">{t("settings-ui-layout.sample_assistant_lead")}</p>
+      <ul className="m-0 flex flex-col gap-1 pl-4">
+        <li>{t("settings-ui-layout.sample_assistant_bullet_1")}</li>
+        <li>{t("settings-ui-layout.sample_assistant_bullet_2")}</li>
+      </ul>
+    </div>
   );
 
   return (
@@ -723,7 +778,7 @@ export function ChatScene({
                   </span>
                 </button>
               )}
-              <div
+              {verticalProcessBlocks.length > 0 && <div
                 className="flex flex-col gap-2"
                 data-testid="uil-preview-process-blocks"
                 data-process-block-order={verticalProcessBlocks.map((e) => e.item.id).join(",")}
@@ -732,6 +787,25 @@ export function ChatScene({
                   const id = entry.item.id;
                   const ghost = !entry.item.visibilityLocked && showHidden && entry.visibility === "hidden";
                   const focused = focusedItemId === id;
+                  if (id === "core/message.turn-memory") {
+                    return shown(turnMemoryEntry) && (
+                      <button
+                        key={id}
+                        type="button"
+                        className="inline-flex max-w-full cursor-pointer items-center gap-1.5 self-start rounded-full border border-line bg-inset px-2.5 py-1 text-left text-label font-medium text-ink-2 transition-colors hover:border-line-strong hover:bg-hover hover:text-ink"
+                        data-turn-memory="2"
+                        data-ui-placement={entry.item.id}
+                        data-ui-focused={focused ? "true" : undefined}
+                        data-ui-ghost={ghost ? "true" : undefined}
+                        onClick={pickItem("core/message.process-blocks", entry.item.id)}
+                      >
+                        <Icon name="sparkles" size={13} className="shrink-0 text-ai" />
+                        <span className="min-w-0 truncate tabular-nums">
+                          {t("settings-ui-layout.sample_turn_memory")}
+                        </span>
+                      </button>
+                    );
+                  }
                   if (id === "core/message.thinking-block") {
                     return (
                       <button
@@ -782,13 +856,7 @@ export function ChatScene({
                         data-ui-focused={focused ? "true" : undefined}
                         onClick={pickItem("core/message.process-blocks", id)}
                       >
-                        <div className="flex flex-col gap-1.5 text-meta leading-relaxed text-ink">
-                          <p className="m-0">{t("settings-ui-layout.sample_assistant_lead")}</p>
-                          <ul className="m-0 flex flex-col gap-1 pl-4">
-                            <li>{t("settings-ui-layout.sample_assistant_bullet_1")}</li>
-                            <li>{t("settings-ui-layout.sample_assistant_bullet_2")}</li>
-                          </ul>
-                        </div>
+                        {answerBody}
                       </div>
                     );
                   }
@@ -843,11 +911,13 @@ export function ChatScene({
                   }
                   return null;
                 })}
-              </div>
+              </div>}
             </PreviewZone>
+            {/* Advanced options off: a plain reply, so the message actions below keep their context. Not a control. */}
+            {!answerBodyEntry && <div data-testid="uil-preview-plain-reply">{answerBody}</div>}
 
             {/* Approval & Action Cards (host-protected surface using real WorkGroupHeaderView + Button atoms) */}
-            <PreviewZone
+            {!interactionRegion.leftOut && <PreviewZone
               regionId="core/conversation.interactive-cards"
               activeRegionId={activeRegionId}
               focusedItemId={focusedItemId}
@@ -900,7 +970,7 @@ export function ChatScene({
                   </span>
                 </div>
               </div>
-            </PreviewZone>
+            </PreviewZone>}
 
             {/* Assistant Reply Model Label + Real ReplyBar Footer */}
             <div className="flex flex-col gap-0.5">
@@ -938,6 +1008,7 @@ export function ChatScene({
                 ))}
                 <PreviewZone
                   regionId={messageMenu.region.id}
+                  leftOut={messageMenu.leftOut}
                   activeRegionId={activeRegionId}
                   focusedItemId={focusedItemId}
                   onSelectZone={onSelectZone}
@@ -968,7 +1039,7 @@ export function ChatScene({
                         className={cx(REPLY_BAR_BUTTON, "hover:text-ink")}
                         onClick={(e) => {
                           e.stopPropagation();
-                          onSelectZone(messageMenu.region.id, null);
+                          onSelectZone(messageMenu.leftOut ? messageFooterRegion.region.id : messageMenu.region.id, null);
                           replyMoreMenu.open(e);
                         }}
                       />
@@ -1249,7 +1320,7 @@ export function ChatScene({
             )}
             <div className="flex items-center justify-between gap-2">
               <div
-                className="uil-composer-drop-slot relative flex min-w-0 flex-wrap items-center gap-1"
+                className={cx("uil-composer-drop-slot relative flex min-w-0 items-center gap-1", leftEligible && "flex-wrap")}
                 data-composer-slot="in-composer-left"
                 data-composer-drop-zone="in-composer-left"
                 data-drop-eligible={leftEligible ? "true" : undefined}
@@ -1312,7 +1383,7 @@ export function ChatScene({
 
               <div className="flex min-w-0 shrink items-center gap-1">
                 <div
-                  className="uil-composer-drop-slot flex min-w-0 shrink flex-wrap items-center gap-1"
+                  className={cx("uil-composer-drop-slot flex min-w-0 shrink items-center gap-1", rightEligible && "flex-wrap")}
                   data-composer-slot="in-composer-right"
                   data-composer-drop-zone="in-composer-right"
                   data-drop-eligible={rightEligible ? "true" : undefined}

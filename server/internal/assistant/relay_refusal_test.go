@@ -65,7 +65,7 @@ func relayRefusalEnv(t *testing.T, refusal error) (*Service, *fakeHub, *[]string
 	return s, f, relayTries(f, "side1")
 }
 
-// Not-now refusals stay queued and retry after relayRetryGap; setup refusals notify the owner once, tools not loaded later (#31628).
+// Not-now refusals stay queued and retry after relayRetryGap; the owner hears once of a setup, and the sender of all but the short ones.
 func TestQueuedNotNowRefusalWaitsForTheGap(t *testing.T) {
 	testkit.Slow(t, "drains every relay failure code through the database (about 10 s)")
 	const gap = 100 * time.Millisecond
@@ -105,9 +105,9 @@ func TestQueuedNotNowRefusalWaitsForTheGap(t *testing.T) {
 			if got := tries(); got[1].Sub(got[0]) < gap {
 				t.Fatalf("tried again after %v, sooner than the gap", got[1].Sub(got[0]))
 			}
-			wantPush := map[bool]int{true: 1}[slices.Contains(relaySetupCodes, code)]
-			waitFor(t, fmt.Sprintf("the message to wait, the owner and the sender told %d times", wantPush), func() bool {
-				return s.queuedFor("conv1") == 1 && len(f.pushList()) == wantPush && f.sentTo("conv2")+s.queuedFor("conv2") == wantPush
+			wantPush, wantTold := map[bool]int{true: 1}[slices.Contains(relaySetupCodes, code)], map[bool]int{false: 1}[slices.Contains([]string{assistantwire.CodeConversationBusy, assistantwire.CodeConversationCompacting, "adapter_busy", "handover", "node_restarting", "deadline", "steer_timeout"}, code)]
+			waitFor(t, fmt.Sprintf("the message to wait, the owner told %d times, the sender %d", wantPush, wantTold), func() bool {
+				return s.queuedFor("conv1") == 1 && len(f.pushList()) == wantPush && f.sentTo("conv2")+s.queuedFor("conv2") == wantTold
 			})
 			f.mu.Lock()
 			f.failAssistant = nil
@@ -119,7 +119,7 @@ func TestQueuedNotNowRefusalWaitsForTheGap(t *testing.T) {
 }
 
 // A role-change refusal holds the whole conversation, not only the message that happened to be picked. Otherwise two
-// queued messages take turns being b.stuck and every drain finds a different one to send before relayRetryGap (#13918).
+// queued messages take turns being passed over and every drain finds a different one to send before relayRetryGap (#13918).
 func TestQueuedRoleChangeRefusalDoesNotRotateAroundRetryGap(t *testing.T) {
 	s, f := newQuietService(t)
 	gap := relayRetryGap
@@ -207,7 +207,7 @@ func TestQueuedRoleChangeRefusalWaitsForWorkCompletion(t *testing.T) {
 			for i, text := range got {
 				got[i] = relayWords(text)
 			}
-			slices.Sort(got) // pickLocked deliberately takes the message that was not stuck first
+			slices.Sort(got) // the pick deliberately takes the message that was not stuck first
 			if !slices.Equal(got, []string{"first", "second"}) {
 				t.Fatalf("delivered texts %q, want first and second once each", got)
 			}
@@ -427,7 +427,7 @@ func TestMovedCardAnswerReleasesTheMainConversationsQuestion(t *testing.T) {
 }
 
 // The direct tries refused for good end the same way: a task's end is not queued and the owner is pushed once, a card
-// answer moves to the main conversation, an approval result is queued for its conversation, and a supervision
+// answer moves to the main conversation, an approval result stays queued for its conversation, and a supervision
 // message to a side conversation ends in the owner's push, neither queued nor moved.
 func TestDirectRefusalForGoodEndsByKind(t *testing.T) {
 	ctx := context.Background()
@@ -441,7 +441,7 @@ func TestDirectRefusalForGoodEndsByKind(t *testing.T) {
 	})
 	t.Run("card answer", func(t *testing.T) {
 		s, f, tries := relayRefusalEnv(t, refusal)
-		if err := s.relayToAsker(ctx, askTodo{TodoID: "todo_2", MachineID: "server", SessionID: "side1"}, "待办「y」", "the owner chose B", true); err != nil {
+		if err := s.tellAsker(ctx, askTodo{TodoID: "todo_2", MachineID: "server", SessionID: "side1"}, "y", "the owner chose B"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, "the answer in the main conversation", func() bool { return f.sentTo("conv1") == 1 })
@@ -455,7 +455,7 @@ func TestDirectRefusalForGoodEndsByKind(t *testing.T) {
 			Result: "Approval ix1 applied", UpdatedAt: time.Now().UTC()}); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "the queue's try", func() bool { return len(triesOf(f, tries)) == 2 && !drainingNow(s, "side1") })
+		waitFor(t, "the queue's try", func() bool { return len(triesOf(f, tries)) == 1 && !drainingNow(s, "side1") })
 		if s.queuedFor("side1") != 1 || f.sentTo("conv1") != 0 || len(f.pushList()) != 0 {
 			t.Fatal("a refused approval result was not kept for its conversation")
 		}
@@ -493,9 +493,9 @@ func TestDirectRefusalForGoodEndsByKind(t *testing.T) {
 	})
 }
 
-// Until #11393's decision 1 is answered, conversation_send returns the coded "not now" refusals and the setups the
-// owner fixes to the sender and queues nothing, as before; a computer away still queues the message, in each shape
-// its refusal comes: the node's code, the bus's, and the bare error of the manager's own computers.
+// conversation_send queues what a conversation can't take now, whatever has to pass or be put right first, and says so in its
+// answer; a computer away in each shape its refusal comes: the node's code, the bus's, and the bare error of the manager's own
+// computers.
 func TestConversationSendNotNowRefusals(t *testing.T) {
 	try := func(t *testing.T, refusal error) (string, error, int) {
 		s, f := newQuietService(t)
@@ -509,8 +509,8 @@ func TestConversationSendNotNowRefusals(t *testing.T) {
 		return out, err, s.queuedFor("conv1")
 	}
 	for _, code := range slices.Concat(relayBusyCodes, relaySetupCodes, []string{"agy_mcp_unavailable"}) {
-		if out, err, queued := try(t, &rpc.Error{Code: code, Message: "not now"}); err == nil || queued != 0 {
-			t.Errorf("%s: reported %q, %d queued", code, out, queued)
+		if out, err, queued := try(t, &rpc.Error{Code: code, Message: "not now"}); err != nil || queued != 1 || !strings.Contains(out, "could not take the message now") {
+			t.Errorf("%s: reported %q, %v, %d queued", code, out, err, queued)
 		}
 	}
 	for name, away := range map[string]error{

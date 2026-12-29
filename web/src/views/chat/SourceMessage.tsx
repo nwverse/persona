@@ -2,7 +2,7 @@ import { useRpgRoleIcons } from "../../ui/RpgRoleIcon";
 import { lazy, Suspense, useId, useMemo } from "react";
 import { replaceContextBlocks } from "../../lib/compatibility";
 import { injectedOf } from "../../lib/injected";
-import { inboxForwardFallback, isRelayContext, sourceLabel } from "../../lib/message-source";
+import { inboxForwardFallback, RELAY_BODY, sourceLabel } from "../../lib/message-source";
 import { plainMarkdown } from "../../lib/plain-markdown";
 import { parseUserText } from "../../lib/turns";
 import type { UserMessage } from "../../lib/turns";
@@ -31,6 +31,12 @@ import { LazyFileCards } from "./LazyFileCards";
 import { Thumb } from "./Steps";
 import { ContextGroup } from "./ContextGroup";
 import { hasSystemEventSummary } from "./system-event-summary";
+
+/** Only the verified relay control envelope is omitted; selected/knowledge contexts remain inspectable. */
+export function isRelayContext(context: { kind: string; title?: string; text: string }): boolean {
+  const body = RELAY_BODY.exec(context.text.trim());
+  return context.kind === "context" && /^来自对话「.*」$/u.test(context.title ?? "") && Boolean(body && body[1] === body[5]); // i18n-ignore: canonical relay title
+}
 
 export type SourceProps = {
   msg: UserMessage;
@@ -165,7 +171,7 @@ function SupervisionRoleActivity({ msg, mid, sid, activity }: SourceProps & { ac
           onClick={() => openSourceConversation(conversation)}>{t("chat-messages.open_source_conversation", { name: role.name ?? builtInName })}</button>}
         {contexts.length > 0 && <ContextGroup contexts={contexts} align="start" />}
         {msg.images.length > 0 && <div className="flex flex-wrap gap-1.5">{msg.images.map((image) => <Thumb key={image.id} item={image} mid={mid} sid={sid} />)}</div>}
-        {msg.photos && <AttachedPhotos paths={msg.photos} mid={mid} sid={sid} />}
+        {msg.photos && <AttachedPhotos paths={msg.photos} raw={msg.rawInput} mid={mid} sid={sid} />}
         {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
       </>}
     </div>
@@ -280,7 +286,7 @@ function RelayedSourceMessage({ msg, mid, sid }: SourceProps) {
       {!collapsed && <>
         {contexts.length > 0 && <ContextGroup contexts={contexts} align="start" />}
         {msg.images.length > 0 && <div className="flex flex-wrap gap-1.5">{msg.images.map((image) => <Thumb key={image.id} item={image} mid={mid} sid={sid} />)}</div>}
-        {msg.photos && <AttachedPhotos paths={msg.photos} mid={mid} sid={sid} />}
+        {msg.photos && <AttachedPhotos paths={msg.photos} raw={msg.rawInput} mid={mid} sid={sid} />}
         {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
         {full.more}
       </>}

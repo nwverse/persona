@@ -42,10 +42,10 @@ Stay within the issue. List other worthwhile work at the end of the PR and leave
      New guarded stable public contracts need production evidence from two independent domains, even for experimental work.
   3. Bundle in `server/extensions/<id>` only for a documented hard requirement an external package cannot meet. Get Core approval,
      add a `builtin_standard` allowlist entry and use the same public SDK.
-  4. Core is the last resort. Keep vertical features out of existing Core files and new `server/internal/` packages.
-     Never add a temporary Core implementation (`internal_temp`).
+     - Next, before 4: a built-in module, `server/internal/modules/<id>`, only on [three conditions](docs/architecture/core-and-modules.md#how-to-add-a-module).
+  4. Core is the last resort. Keep vertical features out of Core files and any other new `server/internal/` package. Never add `internal_temp` code.
 - **Core review.** Any non-test change in the `core` tier of `schema/core-paths.txt` requires the `core-change` label and falsifiable
-  Q1–Q3 answers under `## Why this must change the core`. Module directories are unaffected.
+  Q1–Q3 answers under `## Why this must change the core`. Module directories are unaffected, but registering a module is a Core change.
   `ma-review` / `ma-merge` enforce this (`CONTRIBUTING.md`, "Changing Persona Core").
 - Leave old tracker references (`#N` through 2026-11-07 by `git blame`) intact. Cite current issue numbers in new text
   (`docs/operations/collaboration.md`, "Rules"). For crash reports or tester feedback, scrub the issue, include a dedupe
@@ -86,7 +86,7 @@ Enforce each rule in the strongest available type or check. Baselines can only f
 Server cores hold value objects, never primitives, and have no exported fields, getters or setters. Use only parse,
 new or restore, with a staged builder beyond four inputs. Export data only via `Accept(visitor)` and adapter `Wire()`.
 Pass in clocks and IDs. Return failures as `outcome.Of` (`server/internal/CLAUDE.md`, `docs/server/architecture.md`, "Domain model").
-Declare `//persona:layer` in every new server package. Start with `python3 scripts/gen/new_domain_slice.py go <dir> --doc "…"` and run `go test ./<pkg>/...`.
+Declare `//persona:layer` in each new server package. Use `python3 scripts/gen/new_domain_slice.py go <dir> --doc "…"`. Run focused tests in `server/`.
 
 ### Server and data
 

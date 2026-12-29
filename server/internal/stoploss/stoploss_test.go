@@ -252,13 +252,17 @@ func TestFenceMonotonicityAndLegacyRelease(t *testing.T) {
 }
 
 type flakyStopLossStore struct {
-	mu        sync.Mutex
-	failSnap  bool
-	snapCalls int
-	snap      proto.StopLossSnapshot
+	mu            sync.Mutex
+	failSnap      bool
+	snapCalls     int
+	lastTTLMillis int64
+	snap          proto.StopLossSnapshot
 }
 
-func (f *flakyStopLossStore) ActivateStopLossDirective(_ context.Context, req proto.StopLossDirective, _ int64) (proto.StopLossDirective, error) {
+func (f *flakyStopLossStore) ActivateStopLossDirective(_ context.Context, req proto.StopLossDirective, ttlMillis int64) (proto.StopLossDirective, error) {
+	f.mu.Lock()
+	f.lastTTLMillis = ttlMillis
+	f.mu.Unlock()
 	return req, nil
 }
 func (f *flakyStopLossStore) ClearStopLossDirective(_ context.Context, _ proto.StopLossDirectiveID, _ string) (proto.StopLossDirective, bool, error) {
@@ -600,7 +604,8 @@ func TestControllerFallbackSnapshotReplacedBySameRevisionAuthoritativeRead(t *te
 			t.Fatalf("Clear fallback: found=%v err=%v", found, err)
 		}
 
-		// Strictly older authoritative snapshot (rev 5 < rev 6) must still be rejected.
+		// Strictly older authoritative snapshot (rev 5 < rev 6) must not regress revision or resurrect
+		// sl-drop, stays non-authoritative, and rebases newer peer directives from rev 5.
 		st.mu.Lock()
 		st.failSnap = false
 		st.rev = 5
@@ -609,11 +614,14 @@ func TestControllerFallbackSnapshotReplacedBySameRevisionAuthoritativeRead(t *te
 		if err != nil {
 			t.Fatalf("stale-rev Hydrate: %v", err)
 		}
-		if olderOut.Revision != 6 || len(olderOut.Directives) != 0 {
-			t.Fatalf("older authoritative snapshot regressed fallback: %+v", olderOut)
+		if olderOut.Revision != 6 || olderOut.FallbackSeq <= 0 || ctrl.isCacheAuthoritative() {
+			t.Fatalf("older authoritative snapshot regressed revision or marked authoritative: %+v", olderOut)
+		}
+		if hasDirectiveID(olderOut.Directives, "sl-drop") || !hasDirectiveID(olderOut.Directives, "sl-peer") {
+			t.Fatalf("older authoritative snapshot rebased directives = %+v, want [sl-peer] without sl-drop", olderOut.Directives)
 		}
 
-		// Authoritative rev 6 snapshot restores sl-peer while keeping sl-drop cleared.
+		// Authoritative rev 6 snapshot heals to authoritative (FallbackSeq == 0) with [sl-peer].
 		st.mu.Lock()
 		st.rev = 6
 		st.mu.Unlock()
@@ -621,8 +629,156 @@ func TestControllerFallbackSnapshotReplacedBySameRevisionAuthoritativeRead(t *te
 		if err != nil {
 			t.Fatalf("Hydrate after Clear fallback: %v", err)
 		}
-		if healed.Revision != 6 || len(healed.Directives) != 1 || healed.Directives[0].ID != "sl-peer" {
-			t.Fatalf("healed snapshot = %+v, want [sl-peer] at rev 6", healed)
+		if healed.Revision != 6 || healed.FallbackSeq != 0 || !ctrl.isCacheAuthoritative() || len(healed.Directives) != 1 || healed.Directives[0].ID != "sl-peer" {
+			t.Fatalf("healed snapshot = %+v, want authoritative [sl-peer] at rev 6", healed)
 		}
 	})
+}
+
+func TestTryHydrateBackwardClock(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	st := &flakyStopLossStore{
+		failSnap: true,
+		snap:     proto.StopLossSnapshot{Revision: 3},
+	}
+	ctrl := NewController(st, WithClock(func() time.Time { return now }))
+
+	// First attempt fails at t0 and records last retry time.
+	if ctrl.TryHydrate(t.Context(), 5*time.Second) {
+		t.Fatal("TryHydrate must fail while store is down")
+	}
+
+	// Wall clock jumps backward: throttle must reset and allow retry immediately.
+	now = now.Add(-10 * time.Second)
+	if ctrl.TryHydrate(t.Context(), 5*time.Second) {
+		t.Fatal("TryHydrate must still fail while store is down")
+	}
+	if st.snapCalls != 2 {
+		t.Fatalf("backward clock must not stall TryHydrate: calls=%d, want 2", st.snapCalls)
+	}
+
+	// Subsequent retry within minInterval of the reset timestamp stays throttled.
+	now = now.Add(2 * time.Second)
+	st.mu.Lock()
+	st.failSnap = false
+	st.mu.Unlock()
+	if ctrl.TryHydrate(t.Context(), 5*time.Second) {
+		t.Fatal("retry within minInterval after backward-clock reset should remain throttled")
+	}
+
+	// Another backward jump (or advancing past minInterval) lets TryHydrate succeed.
+	now = now.Add(-3 * time.Second)
+	if !ctrl.TryHydrate(t.Context(), 5*time.Second) || !ctrl.IsHydrated() {
+		t.Fatalf("TryHydrate after recovery + backward clock failed: hydrated=%v calls=%d", ctrl.IsHydrated(), st.snapCalls)
+	}
+}
+
+func TestZeroValueControllerAndFence(t *testing.T) {
+	var ctrl Controller
+	d, snap, err := ctrl.Activate(t.Context(), proto.StopLossDirective{
+		ID:     "sl-zero",
+		Scope:  proto.StopLossScopeMachine,
+		Target: "box-z",
+		Action: proto.StopLossActionDrain,
+	}, 0)
+	if err != nil || d.ID != "sl-zero" || snap.Revision != 1 {
+		t.Fatalf("zero Controller.Activate = (%+v, %+v, %v)", d, snap, err)
+	}
+	if err := ctrl.CheckNewStart(NewTarget().WithMachine("box-z")); !IsBlocked(err) {
+		t.Fatalf("zero Controller.CheckNewStart = %v, want blocked", err)
+	}
+
+	var legacy Fence
+	ch := legacy.Ready()
+	if ch == nil || legacy.IsReady() {
+		t.Fatalf("zero Fence before release: ch=%v ready=%v", ch, legacy.IsReady())
+	}
+	legacy.MarkLegacyReady()
+	if !legacy.IsReady() || !legacy.IsLegacy() {
+		t.Fatalf("zero Fence after MarkLegacyReady: ready=%v legacy=%v", legacy.IsReady(), legacy.IsLegacy())
+	}
+	select {
+	case <-ch:
+	default:
+		t.Fatal("zero Fence Ready channel did not close on MarkLegacyReady")
+	}
+
+	var synced Fence
+	ch2 := synced.Ready()
+	if ch2 == nil || synced.IsReady() {
+		t.Fatalf("zero synced Fence before ApplySnapshot: ch=%v ready=%v", ch2, synced.IsReady())
+	}
+	applied, rev := synced.ApplySnapshot(proto.StopLossSnapshot{Revision: 1})
+	if !applied || rev != 1 || !synced.IsReady() {
+		t.Fatalf("zero Fence ApplySnapshot: applied=%v rev=%d ready=%v", applied, rev, synced.IsReady())
+	}
+	select {
+	case <-ch2:
+	default:
+		t.Fatal("zero Fence Ready channel did not close on ApplySnapshot")
+	}
+}
+
+func TestFenceApplySnapshotClearsLegacyAndTrimsMachineID(t *testing.T) {
+	f := NewFence()
+	f.MarkLegacyReady()
+	if !f.IsLegacy() || !f.IsReady() {
+		t.Fatalf("expected legacy ready fence: ready=%v legacy=%v", f.IsReady(), f.IsLegacy())
+	}
+
+	applied, rev := f.ApplySnapshot(proto.StopLossSnapshot{
+		Revision:  3,
+		MachineID: wireids.MachineID("  box-trim  "),
+		Directives: []proto.StopLossDirective{
+			{
+				ID: "sl-m", Scope: proto.StopLossScopeMachine, Target: "box-trim",
+				Action: proto.StopLossActionCancel, State: proto.StopLossStateActive, Revision: 3,
+			},
+		},
+	})
+	if !applied || rev != 3 {
+		t.Fatalf("ApplySnapshot = (%v, %d), want (true, 3)", applied, rev)
+	}
+	if f.IsLegacy() {
+		t.Fatal("ApplySnapshot must clear legacy flag once an authoritative snapshot is applied")
+	}
+	if got := f.MachineID(); got != "box-trim" {
+		t.Fatalf("MachineID = %q, want %q", got, "box-trim")
+	}
+	if _, cancel := f.CancelsActive(NewTarget()); !cancel {
+		t.Fatal("trimmed MachineID must match ScopeMachine directive when target omits machine")
+	}
+	f.MarkLegacyReady()
+	if f.IsLegacy() {
+		t.Fatal("late MarkLegacyReady must not revert an already-synced fence back to legacy")
+	}
+}
+
+func TestControllerActivateSubMillisecondTTLClampsToOneMS(t *testing.T) {
+	st := &flakyStopLossStore{snap: proto.StopLossSnapshot{Revision: 1}}
+	ctrl := NewController(st)
+
+	if _, _, err := ctrl.Activate(t.Context(), proto.StopLossDirective{
+		ID:     "sl-subms",
+		Scope:  proto.StopLossScopeMachine,
+		Target: "box-1",
+		Action: proto.StopLossActionDrain,
+	}, 500*time.Microsecond); err != nil {
+		t.Fatalf("Activate sub-ms TTL: %v", err)
+	}
+	if st.lastTTLMillis != 1 {
+		t.Fatalf("sub-ms positive TTL passed ttlMillis=%d, want 1 (must not truncate to permanent 0)", st.lastTTLMillis)
+	}
+
+	if _, _, err := ctrl.Activate(t.Context(), proto.StopLossDirective{
+		ID:     "sl-zero-ttl",
+		Scope:  proto.StopLossScopeMachine,
+		Target: "box-1",
+		Action: proto.StopLossActionDrain,
+	}, 0); err != nil {
+		t.Fatalf("Activate zero TTL: %v", err)
+	}
+	if st.lastTTLMillis != 0 {
+		t.Fatalf("zero TTL passed ttlMillis=%d, want 0", st.lastTTLMillis)
+	}
 }

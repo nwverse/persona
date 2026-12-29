@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -134,10 +135,15 @@ func (s *Service) legacyBackgroundNotice(ctx context.Context, self, todoID strin
 	if granted {
 		return true
 	}
-	r := &s.relays
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return s.relayLocked(ctx) && legacyBackgroundGrant(r.st.LegacyBackground, self, todoID)
+	s.legacyBackgroundTold().Read(ctx, func(_ map[string][]relayMsg, told map[string]bool) {
+		granted = legacyBackgroundGrant(told, self, todoID)
+	})
+	return granted
+}
+
+// legacyBackgroundTold is the record of the old background notices, saved with the queue that holds them.
+func (s *Service) legacyBackgroundTold() relay.Outbox[relayMsg, bool] {
+	return relayOutbox(s, func(st *relayState) *map[string]bool { return &st.LegacyBackground })
 }
 
 // noMainOriginFallback identifies only the new delivery fallback that must not become closeout evidence. conversation
@@ -171,19 +177,12 @@ func (s *Service) rememberLegacyBackground(conversation string, list []supervise
 	if len(keys) == 0 {
 		return
 	}
-	r := &s.relays
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !s.relayLocked(context.Background()) {
-		return
-	}
-	if r.st.LegacyBackground == nil {
-		r.st.LegacyBackground = map[string]bool{}
-	}
-	for _, key := range keys {
-		r.st.LegacyBackground[key] = true
-	}
-	s.saveRelayBestEffortLocked()
+	s.legacyBackgroundTold().Settle(context.Background(), func(told map[string]bool) bool {
+		for _, key := range keys {
+			told[key] = true
+		}
+		return true
+	})
 }
 
 // followUpWords tells the caller who follows a newly handed-out task: the caller when it supervises the task itself
@@ -237,8 +236,10 @@ type backgroundLostOpts struct { // requeue writes the durable outbox before cle
 
 func mergePendingSignalNewer(pending map[string]superviseSignal, g superviseSignal) {
 	if cur, ok := pending[g.id()]; !ok || g.At.After(cur.At) {
-		pending[g.id()] = g
-	} // older/equal never wins
+		pending[g.id()] = g.over(cur)
+	} else { // older/equal never wins
+		pending[g.id()] = cur.over(g)
+	}
 }
 func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web string, opts backgroundLostOpts) []superviseSignal {
 	if old == "" || old == to {
@@ -274,28 +275,24 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 	// The refcount hold blocks new-drain selection and held-relay prune; lazy init covers a failed relay read. The drain owns the head.
 	r.mu.Lock()
 	relayReady := s.relayLocked(ctx)
-	if r.replacing == nil {
-		r.replacing = map[string]int{}
-	}
 	var deferOcc goneCardOccurrence
 	var cardIDs []string
 	if relayReady {
-		r.replacing[old]++
+		r.replacingRefs().AddLocked(old)
 		for _, m := range r.st.Queue[old] {
 			if m.Card != "" {
 				cardIDs = append(cardIDs, m.Card)
 			}
 		}
 		// Sample EVERY draining head, ordinary card=="" relays included: the same instance is deferred so the in-flight send is not double-migrated. Cards pin CreatedAt for occurrence matching.
-		if r.draining[old] && len(r.st.Queue[old]) > 0 {
+		if r.sending.Sending(old) && len(r.st.Queue[old]) > 0 {
 			head := r.st.Queue[old][0]
 			deferOcc = goneCardOccurrence{sampled: true, card: head.Card, at: head.At, routed: head.CardRouted, createdAt: head.CardCreatedAt}
 			if head.Card != "" && head.CardCreatedAt.IsZero() {
-				s.fleet.mu.Lock() // r.mu -> fleet.mu, the order drainHeldRelays already uses
-				if p := s.fleet.interactions[head.Card]; p != nil {
-					deferOcc.createdAt = p.ix.CreatedAt
+				// r.mu -> fleet.mu, the order drainHeldRelays already uses
+				if v, ok := s.fleet.cardView(head.Card); ok {
+					deferOcc.createdAt = v.Ix().CreatedAt
 				}
-				s.fleet.mu.Unlock()
 			}
 		}
 	}
@@ -311,11 +308,7 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 			}
 		}) {
 			r.mu.Lock()
-			if r.replacing[old] > 1 {
-				r.replacing[old]--
-			} else {
-				delete(r.replacing, old)
-			}
+			r.replacingRefs().ReleaseLocked(old)
 			r.mu.Unlock()
 			if len(lost) > 0 {
 				_ = s.forgetSupervision(ctx, lost, web)
@@ -362,7 +355,7 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 			deferHead := false
 			if len(r.st.Queue[old]) > 0 {
 				oldQ := r.st.Queue[old]
-				if deferOcc.sampled && r.draining[old] {
+				if deferOcc.sampled && r.sending.Sending(old) {
 					head := oldQ[0]
 					deferHead = head.Card == deferOcc.card && head.At.Equal(deferOcc.at) && head.CardRouted == deferOcc.routed
 				}
@@ -386,12 +379,7 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 					}
 					if msg.Handover != "" {
 						handovers = append(handovers, msg.Handover)
-					}
-					if to != "" {
-						msg.OnceID = ""
-						msg.TriedAt, msg.Looks, msg.LookAfter = time.Time{}, 0, time.Time{}
-						moved++
-					} else if msg.Handover == "" {
+					} else if to == "" {
 						retained = append(retained, msg)
 					}
 				}
@@ -430,6 +418,11 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 							keptOld = append(keptOld, msg)
 							continue
 						}
+						if !msg.RetryStopped && !msg.Withdrawn { // Only live sends start a new attempt at the new destination.
+							msg.OnceID = ""
+							msg.clearAttemptState()
+						}
+						moved++
 						r.st.Queue[d.to] = append(r.st.Queue[d.to], msg)
 						if d.to != to {
 							extraDrain[d.to] = d.machine
@@ -476,10 +469,10 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 				s.saveRelayBestEffortLocked()
 			}
 			// Work moved => delete the whole key (retirement+migration); source stays => drop only this ref, keeping a retirement count.
-			if keepOld && r.replacing[old] > 1 {
-				r.replacing[old]--
+			if keepOld {
+				r.replacingRefs().ReleaseLocked(old)
 			} else {
-				delete(r.replacing, old)
+				r.replacingRefs().ClearLocked(old)
 			}
 			r.mu.Unlock()
 			h.Mu.Unlock()
@@ -563,9 +556,10 @@ func (s *Service) requeueBackgroundLostSignals(lost []superviseSignal) {
 		if b.sent[g.id()] == g.Key {
 			delete(b.sent, g.id())
 		}
-		if _, newer := b.pending[g.id()]; !newer {
-			b.pending[g.id()] = g
+		if cur, newer := b.pending[g.id()]; newer {
+			g = cur.over(g)
 		}
+		b.pending[g.id()] = g
 	}
 	// The closure reads b.pending under b.mu; retryDigestLocked also mutates b.timer under this same lock. This is the
 	// exact boundary backgroundStranded used (b.mu held across the durable outbox update and timer re-arm).
@@ -632,7 +626,7 @@ func (s *Service) backgroundReviewerAvailable(ctx context.Context, cfg Settings,
 	if ownershipReviewProbeHook != nil {
 		ownershipReviewProbeHook()
 	}
-	if id == "" || id == cfg.Main || s.isArchived(id) {
+	if id == "" || id == cfg.Main || s.archive().Has(id) {
 		return false
 	}
 	if !s.backgroundOn(cfg) || slices.Contains(s.background.backgroundRetiredIDs(), id) {

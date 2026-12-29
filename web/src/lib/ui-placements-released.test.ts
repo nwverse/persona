@@ -20,7 +20,7 @@ import {
   releasedSidebarFooterSpec,
   releasedSidebarHeaderSpec,
   type MessageMoreMount,
-} from "./ui-placements-released";
+} from "../views/ui-placements-released";
 import { WEB_UI_PLACEMENTS_RELEASED, type UIPlacementReleasedRegion } from "./ui-placements-released.gen";
 import {
   resolveRegionPlacements,
@@ -68,6 +68,9 @@ import { projectCompactWindow } from "../views/chat/compact-window-placements";
 import { COMPOSER_ACTIONS_REGION } from "../views/chat/composer-actions-placements";
 import { COMPOSER_STATUS_BAR_REGION } from "../views/chat/composer-status-bar-placements";
 import { resolveComposerLayout, type ComposerScene } from "../views/chat/composer-layout/resolve";
+import {
+  releasedComposerQuotaRingSpec,
+} from "../views/chat/composer-quota-ring-placements";
 import { projectConversationChrome } from "../views/chat/conversation-chrome-placements";
 import {
   CONVERSATION_HEADER_REGION,
@@ -135,6 +138,27 @@ import { projectUsagePopover } from "../views/usage-popover-placements";
 import { projectWorkspaceBoard } from "../views/workspace-board/workspace-board-placements";
 import { projectWorkspaceNewTab } from "../views/workspace-new-tab-placements";
 import { projectWorktreeActions } from "../views/worktree-actions-placements";
+import { projectFixedPlacements, type FixedPlacementBinding } from "./ui-placements-fixed";
+import { attachmentActionsPlacementBinding, attachmentPreviewToolsPlacementBinding } from "../views/chat/attachment-tools-placements";
+import { sideChatActionsPlacementBinding } from "../views/chat/side-chat-placements";
+import { pinnedMessagePlacementBinding } from "../views/chat/pinned-message-placements";
+import { publishedPagesPlacementBinding } from "../views/artifacts/published-pages-placements";
+import { knowledgeToolbarPlacementBinding } from "../views/knowledge/knowledge-toolbar-placements";
+import { poolStudioPlacementBinding } from "../views/settings/pool-studio-placements";
+import { screenSharingPlacementBinding } from "../views/machines/screen-sharing-placements";
+import { desktopChromePlacementBinding } from "../views/shell/overlays/desktop-chrome-placements";
+
+const FIXED_BINDINGS: readonly FixedPlacementBinding[] = [
+  attachmentPreviewToolsPlacementBinding,
+  attachmentActionsPlacementBinding,
+  sideChatActionsPlacementBinding,
+  pinnedMessagePlacementBinding,
+  publishedPagesPlacementBinding,
+  knowledgeToolbarPlacementBinding,
+  poolStudioPlacementBinding,
+  screenSharingPlacementBinding,
+  desktopChromePlacementBinding,
+];
 
 const SCOPES = ["web:regular", "web:compact"] as const;
 type WebScope = (typeof SCOPES)[number];
@@ -227,7 +251,14 @@ describe("Web hand-written released specs vs ui-placements-released.gen.ts (21 s
     { name: "core/composer.attachments-menu", build: () => fixedBindingToReleasedSpec(attachmentsMenuPlacementBinding) },
     { name: "core/composer.status-bar", build: releasedComposerStatusBarSpec },
     { name: "core/composer.draft-tools", build: releasedComposerDraftToolsSpec },
-    { name: "core/composer.trailing-actions", build: releasedComposerTrailingSpec },
+    {
+      name: "core/composer.trailing-actions",
+      build: () => {
+        const voice = releasedComposerTrailingSpec();
+        const ring = releasedComposerQuotaRingSpec();
+        return { ...voice, entries: [...voice.entries, ...ring.entries] };
+      },
+    },
     { name: "core/message.footer", build: releasedMessageFooterSpec },
     { name: "core/message.selection-toolbar", build: releasedSelectionToolbarSpec },
     { name: "core/navigation.mobile-tab-bar", build: releasedMobileTabBarSpec },
@@ -350,7 +381,7 @@ describe("Web hand-written released specs vs ui-placements-released.gen.ts (21 s
   });
 });
 
-describe("Web secondary placement projectors (placements = undefined) vs ui-placements-released.gen.ts (33 regions)", () => {
+describe("Web secondary placement projectors (placements = undefined) vs ui-placements-released.gen.ts (secondary regions)", () => {
   function checkSecondary(
     regionId: string,
     verify: (params: {
@@ -444,19 +475,26 @@ describe("Web secondary placement projectors (placements = undefined) vs ui-plac
     const capsuleIds = res.capsuleOrder.map((k) => `core/conversation.task-tray-${k}`);
     assertBooleanVisibility(gen, {
       "core/conversation.task-tray-bar": res.showBar,
+      "core/conversation.decision-reply-images": res.showDecisionReplyImages,
       ...Object.fromEntries(
         gen.entries
-          .filter((e) => e.id !== "core/conversation.task-tray-bar")
+          .filter((e) => e.id !== "core/conversation.task-tray-bar" && e.id !== "core/conversation.decision-reply-images")
           .map((e) => [e.id, capsuleIds.includes(e.id)]),
       ),
     });
     expect(capsuleIds).toEqual(
-      gen.entries.filter((e) => e.id !== "core/conversation.task-tray-bar" && e.visibility !== "hidden").map((e) => e.id),
+      gen.entries
+        .filter((e) => e.id !== "core/conversation.task-tray-bar" && e.id !== "core/conversation.decision-reply-images" && e.visibility !== "hidden")
+        .map((e) => e.id),
     );
     const lim = projectConversationTaskTray(limitProbe, formFactor);
     // Catalog retains count_rule="truncate" (guarded), while Web intentionally ignores limit on this no-More region (#42371).
     expect(gen.count_rule).toBe("truncate");
-    expect(lim.capsuleOrder).toEqual(res.capsuleOrder);
+    // The probe pins every capsule and the decision-reply image button.
+    expect(lim.showDecisionReplyImages).toBe(true);
+    expect(lim.capsuleOrder.map((k) => `core/conversation.task-tray-${k}`)).toEqual(
+      gen.entries.map((e) => e.id).filter((id) => id !== "core/conversation.task-tray-bar" && id !== "core/conversation.decision-reply-images"),
+    );
   });
 
   // 7. core/files.preview-toolbar
@@ -507,6 +545,15 @@ describe("Web secondary placement projectors (placements = undefined) vs ui-plac
       "core/usage.task-outcomes.nature-filter": res.natureVisible,
       "core/usage.task-outcomes.type-filter": res.typeFilterVisible,
       "core/usage.task-outcomes.open-detail": res.openDetailVisible,
+      "core/usage.task-outcomes.project": res.projectVisible,
+      "core/usage.task-outcomes.model": res.modelVisible,
+      "core/usage.task-outcomes.sort": res.sortVisible,
+      "core/usage.task-outcomes.focus": res.focusVisible,
+      "core/usage.task-outcomes.search": res.searchVisible,
+      "core/usage.task-outcomes.rework": res.reworkVisible,
+      "core/usage.task-outcomes.order": res.orderVisible,
+      "core/usage.task-outcomes.reset": res.resetVisible,
+      "core/usage.task-outcomes.original": res.originalVisible,
     });
     const lim = projectTaskOutcomes(limitProbe, formFactor);
     assertObservedCountRule(gen.count_rule, lim.filterAllVisible && lim.openDetailVisible ? "none" : "truncate");
@@ -672,6 +719,7 @@ describe("Web secondary placement projectors (placements = undefined) vs ui-plac
     assertBooleanVisibility(gen, {
       "core/tasks.board-find": res.showBoardFind,
       "core/tasks.open-detail": res.showOpenDetail,
+      "module/task-workspace/board-mode": res.showBoardMode,
     });
     expect(res.visible).toEqual(gen.entries.filter((e) => e.visibility === "pinned").map((e) => e.id));
     const lim = projectTasksBoardToolbar(limitProbe, formFactor);
@@ -801,6 +849,15 @@ describe("Web secondary placement projectors (placements = undefined) vs ui-plac
     const lim = projectWebPreviewToolbar(limitProbe, formFactor);
     assertObservedCountRule(gen.count_rule, lim.pinned.length === 0 && lim.more.length === gen.entries.length ? "overflow" : "none");
   });
+
+  // 34-42. controls that keep their place
+  for (const binding of FIXED_BINDINGS) {
+    checkSecondary(binding.region, ({ formFactor, gen, limitProbe }) => {
+      assertBooleanVisibility(gen, projectFixedPlacements(binding, undefined, formFactor));
+      const lim = projectFixedPlacements(binding, limitProbe, formFactor);
+      assertObservedCountRule(gen.count_rule, Object.values(lim).every(Boolean) ? "none" : "truncate");
+    });
+  }
 });
 
 function buildAllReleasedRegions(scope: WebScope): UIPlacementResolvedBucket[] {
@@ -889,9 +946,11 @@ const SECONDARY_PROJECTORS: ReadonlyArray<
   ["core/media.online-meetings", projectOnlineMeetings],
   ["core/media.health-starter", projectHealthStarter],
   ["core/web-and-document-preview.toolbar", projectWebPreviewToolbar],
+  ...FIXED_BINDINGS.map((binding): [string, (p: PublicPlacements | undefined, f: UIPlacementFormFactor) => unknown] =>
+    [binding.region, (placements, formFactor) => projectFixedPlacements(binding, placements, formFactor)]),
 ];
 
-describe("All-released server resolved vs placements = undefined across all 54 regions × regular/compact", () => {
+describe("All-released server resolved vs placements = undefined across all regions × regular/compact", () => {
   const RESOLVED_COVERED_REGIONS = new Set<string>();
 
   function makeAllReleasedResolvedSnapshot(scope: WebScope): PublicPlacements {
@@ -1073,7 +1132,7 @@ describe("All-released server resolved vs placements = undefined across all 54 r
     expect(projectSidebarHoverCard(snapshot, formFactor)).toEqual(projectSidebarHoverCard(undefined, formFactor));
   });
 
-  // 33 secondary regions
+  // secondary regions
   for (const [regionId, projector] of SECONDARY_PROJECTORS) {
     checkAllReleased(regionId, ({ formFactor, snapshot }) => {
       expect(projector(snapshot, formFactor)).toEqual(projector(undefined, formFactor));
@@ -1088,14 +1147,14 @@ describe("All-released server resolved vs placements = undefined across all 54 r
   });
 });
 
-describe("Fresh-install real default response (UpgradeBaseline) with resolved vs without resolved across all 54 regions × regular/compact", () => {
+describe("Fresh-install real default response (UpgradeBaseline) with resolved vs without resolved across all regions × regular/compact", () => {
   const FRESH_COVERED_REGIONS = new Set<string>();
 
   /**
    * Mirrors `uiplacementscatalog.UpgradeBaseline()` (#42226): on a fresh install with no user edits,
    * `core/conversation.tasks` in `core/conversation.header` is adopted in `layout.baseline` (pinned on
    * regular, more on compact) and arrives with `source: "adopted"` in `resolved`, while every other
-   * entry across all 54 regions has `source: "released"`.
+   * entry across all regions has `source: "released"`.
    */
   function makeFreshInstallPair(scope: WebScope, includeEffective: boolean): {
     withResolved: PublicPlacements;
@@ -1555,7 +1614,12 @@ describe("Differential parity (fixed-seed random edits, released + recommended o
 
     const gen = generatedRegion(opts.regionId, opts.scope);
     const extraGen = opts.extraReleasedRegionId ? generatedRegion(opts.extraReleasedRegionId, opts.scope) : undefined;
-    const releasedEntries = extraGen ? [...extraGen.entries, ...gen.entries] : [...gen.entries];
+    // As the hub joins them: a status entry released at the left of the input row follows the controls there.
+    const docked = (extraGen?.entries ?? []).filter((e) => e.slot === "in-composer-left");
+    const leading = gen.entries.findIndex((e) => e.slot !== "in-composer-left");
+    const releasedEntries = extraGen
+      ? [...extraGen.entries.filter((e) => !docked.includes(e)), ...gen.entries.slice(0, leading), ...docked, ...gen.entries.slice(leading)]
+      : [...gen.entries];
     const releasedIds = releasedEntries.map((e) => e.id);
     const relById = new Map(releasedEntries.map((e) => [e.id, e]));
     const effById = new Map(effectiveEntries.map((e) => [e.id, e]));
@@ -1830,7 +1894,6 @@ describe("Differential parity (fixed-seed random edits, released + recommended o
 
       for (let i = 0; i < ITERATIONS; i++) {
         const mode = i % 5; // 0: action vis, 1: status vis, 2: order, 3: limit-only / limit+edits, 4: combined
-        const unifiedRecommended = i % 2 === 1;
         const editActions = mode !== 1;
         const editStatus = mode === 1 || mode === 4 || (mode === 2 && rng() < 0.5);
 
@@ -1861,11 +1924,10 @@ describe("Differential parity (fixed-seed random edits, released + recommended o
         }));
 
         const actionOrder = mode === 2 || mode === 4 ? shuffle(rng, pickedActions) : undefined;
-        const statusOrder = (mode === 2 || mode === 4) && pickedStatus.length > 1 ? shuffle(rng, pickedStatus) : undefined;
         const limit = mode === 3 || (mode === 4 && rng() < 0.5) ? pick(rng, [0, 1, 2, 4]) : undefined;
 
-        if (unifiedRecommended && pickedStatus.length > 0) {
-          // Recommended unified `joinComposer` shape: status + action entries merged in `core/composer.actions`.
+        if (pickedStatus.length > 0) {
+          // The hub sends one list as soon as a status entry is accepted. Unified `joinComposer` shape: status + action entries merged in `core/composer.actions`.
           const recEntries = [...statusGen.entries, ...actionsGen.entries].map((e) => ({
             id: uIPlacementID(e.id),
             binding: { hosts: ["web"] },
@@ -1942,8 +2004,6 @@ describe("Differential parity (fixed-seed random edits, released + recommended o
             regionId: COMPOSER_STATUS_BAR_REGION,
             scope,
             orderSource: "released",
-            ...(useBaseline ? { baselineEntries: editedStatus } : { overrideEntries: editedStatus }),
-            customOrder: statusOrder,
             includeEffective: true,
           });
           const localSnap: PublicPlacements = {
@@ -2272,7 +2332,7 @@ describe("Differential parity (fixed-seed random edits, released + recommended o
       }
 
       // (c) Limits 0..11 across limit-only, full recommended adoption, and partial recommended adoption:
-      // Terminal History never spills and never spends a cap slot, matching pre-change user-visible behavior (including limit=5 on regular keeping New Agent in toolbar).
+      // Terminal History never spills and never spends a cap slot, matching pre-change user-visible behavior (including limit=4 on regular keeping New Agent in toolbar).
       for (let limit = 0; limit <= 11; limit++) {
         const variants = [
           {
@@ -2320,9 +2380,9 @@ describe("Differential parity (fixed-seed random edits, released + recommended o
           expect(fromServer.showTerminalHistoryInline, `${name} limit=${limit}`).toBe(true);
           expect(fromServer.visibility[AGENTS_DIR_TERMINAL_HISTORY], `${name} limit=${limit}`).toBe("pinned");
           expect(fromServer.addMenuOrder, `${name} limit=${limit}`).toEqual(expectedDefaultAddMenu);
-          // Pre-change user-visible toolbar check: on web:regular, search/filters/grouping/sort are 1..4 and new-agent is 5th,
-          // so limit >= 5 keeps New Agent inline alongside Terminal History; on web:compact, new-agent defaults to more.
-          const wantNewAgentInline = formFactor === "regular" && limit >= 5;
+          // On web:regular, search/filters/grouping are 1..3 and new-agent is 4th (sort waits in the menu, #44011),
+          // so limit >= 4 keeps New Agent inline alongside Terminal History; on web:compact, new-agent defaults to more.
+          const wantNewAgentInline = formFactor === "regular" && limit >= 4;
           expect(fromServer.showNewAgentInline, `${name} limit=${limit}`).toBe(wantNewAgentInline);
           expect(fromServer.toolbarOrder, `${name} limit=${limit}`).toEqual(
             wantNewAgentInline ? [AGENTS_DIR_TERMINAL_HISTORY, AGENTS_DIR_NEW_AGENT] : [AGENTS_DIR_TERMINAL_HISTORY],
@@ -2332,7 +2392,7 @@ describe("Differential parity (fixed-seed random edits, released + recommended o
           expect(fromServer.showNewInGroup, `${name} limit=${limit}`).toBe(true);
           expect(fromServer.showGroupActions, `${name} limit=${limit}`).toBe(true);
           expect(fromServer.groupingVisibility, `${name} limit=${limit}`).toBe(limit >= 3 ? "pinned" : "more");
-          expect(fromServer.sortVisibility, `${name} limit=${limit}`).toBe(limit >= 4 ? "pinned" : "more");
+          expect(fromServer.sortVisibility, `${name} limit=${limit}`).toBe("more");
           expect(fromServer.styleVisibility, `${name} limit=${limit}`).toBe("more");
         }
       }

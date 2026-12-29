@@ -387,7 +387,7 @@ only the prompt and the answer travel.
 - **To-do titles on a launcher wait longer** (#13443): the title `todo.title` gives a to-do a task opens is asked for
   in the background (`docs/assistant/todos.md`, "To-do titles"), within 15 s on an API connection and 50 s on a
   launcher, inside that naming's one minute: agy runs that answered took 12 to 48 s in the issue's logs, so 15 s cut
-  off runs that would have answered. `POST /api/v1/todos/retitle`, which its caller waits for, keeps 15 s.
+  off runs that would have answered. `POST /api/v1/modules/task-workspace/retitle`, which its caller waits for, keeps 15 s.
 - **Background dispatch similarity checks on a launcher wait longer** (#34497): the overlap check (`inbox.judge`,
   operation `dispatch_reuse`) resolves once and keeps 18 s on direct API connections and on synchronous foreground
   callers (`task_plan`, `agent_start`, and plan Start) so interactive requests stay within client timeouts; background
@@ -1096,9 +1096,11 @@ model is chosen and scanned by a name for people; the name a gateway or runtime 
 
 - **One formatter**: `server/internal/modelname` (`Display`, `ContextSize`, `Same`) and its web twin
   `web/src/lib/model-display.ts`, both pinned by `spec/fixtures/model-names/names.json`. A name leaves out where the model
-  runs (a gateway's route `vendor/model`, Bedrock's region and vendor, Vertex's `@date`, a snapshot's date stamp) and its
+  runs (a gateway's route `vendor/model`, Bedrock's region and vendor, Vertex's `@date`, a snapshot's 8-digit `-YYYYMMDD`
+  or valid 6-digit `-YYMMDD` date stamp, each with optional `-N` build counter) and its
   context-window marker (`[1m]`, said as "1M context" on the picker row instead): `seed-ultrafast[1m]` is "Seed
-  Ultrafast", `claude-opus-5-5` "Opus 5.5", `gpt-6.2-sol` "GPT-6.2 Sol". A name a list gives that is not its id stays as
+  Ultrafast", `claude-opus-5-5` "Opus 5.5", `gpt-6.2-sol` "GPT-6.2 Sol". Six-digit stamps require a non-empty model
+  prefix plus valid month (`01`..`12`) and day (`01`..`31`), leaving non-date 6-digit suffixes untouched. A name a list gives that is not its id stays as
   the list wrote it. Requests always carry the raw id; a name never flows back. A model written as a name rather than
   an id (Claude Code's "Set model to `Opus 5.5` and saved as your default for new sessions", a stored "`seed Lite`") is
   read without its Markdown, quotes, terminal styling and that tail (`Clean`), and its lower-case words as a name's

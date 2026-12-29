@@ -19,6 +19,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/host"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -52,9 +54,9 @@ func TestGuestProcessFlags(t *testing.T) {
 		return flags[i+1], true
 	}
 
-	flags := n.claudeAssistantMCPAndTools("guest-1", t.TempDir(), true)
+	flags := n.claudeAssistantMCPAndTools("guest-1", t.TempDir())
 	got := servers(mcpFlag(t, flags, "--mcp-config"))
-	if len(got) != 2 || got["persona"] == nil || got[compat.MCPServer] == nil {
+	if len(got) != 1 || got["persona"] == nil || got[compat.MCPServer] != nil {
 		t.Fatalf("servers = %v, want Persona's alone", got)
 	}
 	env, _ := got["persona"]["env"].(map[string]any)
@@ -64,14 +66,14 @@ func TestGuestProcessFlags(t *testing.T) {
 	if v, ok := flagValue(flags, "--tools"); !ok || v != "" {
 		t.Fatalf("--tools = %q (%v), want the CLI's no-built-in-tools flag: %q", v, ok, flags)
 	}
-	if v, _ := flagValue(flags, "--allowedTools"); v != strings.Join(compat.MCPToolNames([]string{"lark_agent_reply"}), ",") {
+	if v, _ := flagValue(flags, "--allowedTools"); v != strings.Join(compat.MCPAllowedToolNames([]string{"lark_agent_reply"}), ",") {
 		t.Fatalf("--allowedTools = %q, want only the guest's tool", v)
 	}
 	if !slices.Contains(flags, "--strict-mcp-config") {
 		t.Fatalf("flags = %q", flags)
 	}
 
-	flags = n.claudeAssistantMCPAndTools("ordinary-1", t.TempDir(), true)
+	flags = n.claudeAssistantMCPAndTools("ordinary-1", t.TempDir())
 	mcpJSON := mcpFlag(t, flags, "--mcp-config")
 	builtin, hasBuiltin := flagValue(flags, "--tools")
 	// The external fake is a POSIX shell executable; Windows still checks the ordinary/guest tool boundaries.
@@ -125,7 +127,7 @@ func TestGuestConversationStarts(t *testing.T) {
 			line = string(raw)
 		}
 	}
-	for _, want := range []string{"[--tools] []", "[--strict-mcp-config]", "[--allowedTools] [" + strings.Join(compat.MCPToolNames([]string{"lark_agent_reply"}), ",") + "]"} {
+	for _, want := range []string{"[--tools] []", "[--strict-mcp-config]", "[--allowedTools] [" + strings.Join(compat.MCPAllowedToolNames([]string{"lark_agent_reply"}), ",") + "]"} {
 		if !strings.Contains(line, want) {
 			t.Fatalf("the guest's process has no %s: %s", want, line)
 		}
@@ -338,7 +340,7 @@ func TestMeetingRoomStartsUnderItsID(t *testing.T) {
 		t.Fatal("the node does not know the room it started")
 	}
 	line := startedArgs(t, "["+id+"]")
-	wantAllowed := append(compat.MCPToolNames(canonicalGuestTools(tools)), "WebSearch", "WebFetch")
+	wantAllowed := append(compat.MCPAllowedToolNames(canonicalGuestTools(tools)), "WebSearch", "WebFetch")
 	for _, want := range []string{"[--tools] [WebSearch,WebFetch]", "[--strict-mcp-config]", "[--setting-sources] [project]", "[--session-id] [" + room + "]",
 		"[--allowedTools] [" + strings.Join(wantAllowed, ",") + "]"} {
 		if !strings.Contains(line, want) {
@@ -360,7 +362,7 @@ func TestMeetingRoomStartsUnderItsID(t *testing.T) {
 	}
 	t.Cleanup(func() { n.stopAssistant(idNoWeb) })
 	lineNoWeb := startedArgs(t, "["+idNoWeb+"]")
-	wantSearchAllowed := append(compat.MCPToolNames(canonicalGuestTools(tools)), "WebSearch")
+	wantSearchAllowed := append(compat.MCPAllowedToolNames(canonicalGuestTools(tools)), "WebSearch")
 	if !strings.Contains(lineNoWeb, "[--tools] [WebSearch]") || !strings.Contains(lineNoWeb, "[--allowedTools] ["+strings.Join(wantSearchAllowed, ",")+"]") || strings.Contains(lineNoWeb, "WebFetch") {
 		t.Fatalf("meeting room with web_read=false expected WebSearch only (no WebFetch): %s", lineNoWeb)
 	}
@@ -378,7 +380,9 @@ func TestMeetingRoomStartsUnderItsID(t *testing.T) {
 		t.Fatalf("meeting room with omitted web_read exposed WebFetch or dropped WebSearch: %s", lineDefaultWeb)
 	}
 	// Ordinary extension guests never receive web built-ins even if web_read=true is passed.
-	if flags := n.guestMCPAndTools("ext-guest", "", tools, meetingWebReadAllowed("", &webOn), false); slices.Contains(flags, "WebSearch") || slices.Contains(flags, "WebSearch,WebFetch") {
+	flags := nodekit.GuestMCPFlags(n.bin, nodekit.AssistantMCPEnv("ext-guest", n.dir), "",
+		meetingGuestDefaultBuiltinTools, meetingGuestWebReadBuiltinTools, tools, meetingWebReadAllowed("", &webOn), false)
+	if slices.Contains(flags, "WebSearch") || slices.Contains(flags, "WebSearch,WebFetch") {
 		t.Fatalf("ordinary guest received web built-ins: %v", flags)
 	}
 	// RPC assistant.send accepts up to maxMeetingGuestTools (24) for meeting rooms, while ordinary guests stay capped at 8.
@@ -884,7 +888,7 @@ func TestMeetingRoomTwelveToolsLocalGates(t *testing.T) {
 	}
 	t.Cleanup(func() { n.stopAssistant(roomID) })
 	args := startedArgs(t, "["+roomID+"]")
-	wantAllowed := append(compat.MCPToolNames(canonicalGuestTools(twelveTools)), "WebSearch")
+	wantAllowed := append(compat.MCPAllowedToolNames(canonicalGuestTools(twelveTools)), "WebSearch")
 	if !strings.Contains(args, "[--tools] [WebSearch]") || strings.Contains(args, "WebFetch") ||
 		!strings.Contains(args, "[--allowedTools] ["+strings.Join(wantAllowed, ",")+"]") {
 		t.Fatalf("12-tool room args unexpected: %s", args)
@@ -1015,16 +1019,16 @@ func TestVisitorUnisolatedStartPathsMarkNewSession(t *testing.T) {
 		checkMarked(t, n, id, nil)
 		// A command of its is told by the terminal it runs in, as another terminal's is not.
 		f.reply("pane.process_info", map[string]any{"process_info": map[string]any{"foreground_processes": []any{map[string]any{"pid": 990002, "name": "codex"}}}})
-		if got, unsure := n.visitorIn([]int{990003, 990002, 990001}, 0, 0); got != id || len(unsure) > 0 {
+		if got, unsure := nodeassistant.W122GuestVisitorIn(w122GuestDeps{n: n}, []int{990003, 990002, 990001}, 0, 0); got != id || len(unsure) > 0 {
 			t.Errorf("a command in the visitor's terminal is %q's (%q), want %q", got, unsure, id)
 		}
 		n.mu.Lock()
-		n.agents, n.lastPanes = map[string]host.Agent{}, nil // as right after the node started again
+		n.panes.ClearRows() // as right after the node started again
 		n.mu.Unlock()
-		if got, _ := n.visitorIn([]int{990003, 990002, 990001}, 0, 0); got != id {
+		if got, _ := nodeassistant.W122GuestVisitorIn(w122GuestDeps{n: n}, []int{990003, 990002, 990001}, 0, 0); got != id {
 			t.Errorf("before the terminals were listed, a command in the visitor's is %q's, want %q", got, id)
 		}
-		if got, unsure := n.visitorIn([]int{990005, 990004, 990001}, 0, 0); got != "" || len(unsure) > 0 {
+		if got, unsure := nodeassistant.W122GuestVisitorIn(w122GuestDeps{n: n}, []int{990005, 990004, 990001}, 0, 0); got != "" || len(unsure) > 0 {
 			t.Errorf("a command in another terminal is %q's (%q)", got, unsure)
 		}
 	})
@@ -1058,8 +1062,8 @@ func TestVisitorUnisolatedStartPathsMarkNewSession(t *testing.T) {
 		n.mu.Lock()
 		w := n.watchManualCodexLocked(host.Agent{Agent: "codex", PaneID: "w1:p9", Cwd: home, AgentStatus: proto.StatusIdle})
 		n.mu.Unlock()
-		if b := n.sessionsBefore(true); !b[w.id] || refusalCode(n.noteUnisolatedVisitorStart(b, true, &proto.Session{SessionID: w.id, Agent: "codex", Cwd: home}, nil, "codex")) != "visitor_session_mismatch" {
-			t.Fatalf("manual waiting Codex row %s was not guarded by sessionsBefore", w.id)
+		if b := n.sessionsBefore(true); !b[w.ID()] || refusalCode(n.noteUnisolatedVisitorStart(b, true, &proto.Session{SessionID: w.ID(), Agent: "codex", Cwd: home}, nil, "codex")) != "visitor_session_mismatch" {
+			t.Fatalf("manual waiting Codex row %s was not guarded by sessionsBefore", w.ID())
 		}
 	})
 }

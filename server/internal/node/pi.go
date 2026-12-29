@@ -56,7 +56,7 @@ func (n *Node) piSession(a host.Agent) string {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.panes[a.PaneID]
+	return n.panes.Session(a.PaneID)
 }
 
 func (n *Node) mergePiRow(s *proto.Session) {
@@ -133,7 +133,7 @@ func (n *Node) resumeInTerminal(ctx context.Context, cwd string, argv []string, 
 		n.closeNewTab(ctx, launch, created, ws)
 		return nil, fmt.Errorf("run %s: %w", argv[0], err)
 	}
-	n.bindPane(pane, id) // the pane is this session's before herdr or the extension says so
+	n.bindPaneSeen(pane, id, func() time.Time { return time.Time{} }) // the pane is this session's before herdr or the extension says so
 	owner, err := light.WaitForExtension(ctx, piResumeWait, func() (*runtimeConn, bool) {
 		r, owner, ok := n.runtimes.rowOf(id)
 		return owner, ok && isNewOwner(owner) && r.Status != proto.StatusOffline

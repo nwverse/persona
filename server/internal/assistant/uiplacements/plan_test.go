@@ -1,6 +1,7 @@
 package uiplacements_test
 
 import (
+	"reflect"
 	"slices"
 	"testing"
 
@@ -1358,7 +1359,7 @@ func TestPlanReleasedNoLimitAndMultiMountMessageMoreSingleChange(t *testing.T) {
 	recMore := domaintest.Ok(t, uiplacements.RestoreBucket(
 		uiplacements.NewLocation(globalScope, moreRegion),
 		[]uiplacements.Entry{
-			uiplacements.NewEntry(sendToParentID, opt.Some(uiplacements.NewBinding(uiplacements.ParseLabel("g1"), hosts)), uiplacements.NewEntryPresentation(opt.Some(uiplacements.ParseVisibility("hidden")), opt.None[uiplacements.Slot](), opt.None[uiplacements.EntryVariant]())),
+			uiplacements.NewEntry(sendToParentID, opt.Some(uiplacements.NewBinding(uiplacements.ParseLabel("g1"), hosts)), uiplacements.NewEntryPresentation(opt.Some(uiplacements.ParseVisibility("more")), opt.None[uiplacements.Slot](), opt.None[uiplacements.EntryVariant]())),
 			uiplacements.NewEntry(pickForwardID, opt.Some(uiplacements.NewBinding(uiplacements.ParseLabel("g1"), hosts)), uiplacements.NewEntryPresentation(opt.Some(uiplacements.ParseVisibility("more")), opt.None[uiplacements.Slot](), opt.None[uiplacements.EntryVariant]())),
 		},
 		nil,
@@ -1417,8 +1418,8 @@ func TestPlanReleasedNoLimitAndMultiMountMessageMoreSingleChange(t *testing.T) {
 		}
 		if change.entry == opt.Some(sendToParentID) {
 			sendCount++
-			if change.current.vis != opt.Some(uiplacements.ParseVisibility("pinned")) || change.target.vis != opt.Some(uiplacements.ParseVisibility("hidden")) {
-				t.Fatalf("send-to-parent change current=%+v target=%+v, want desktop pinned -> hidden", change.current.vis, change.target.vis)
+			if change.current.vis != opt.Some(uiplacements.ParseVisibility("pinned")) || change.target.vis != opt.Some(uiplacements.ParseVisibility("more")) {
+				t.Fatalf("send-to-parent change current=%+v target=%+v, want desktop pinned -> more", change.current.vis, change.target.vis)
 			}
 		}
 		if change.entry == opt.Some(pickForwardID) {
@@ -1431,6 +1432,110 @@ func TestPlanReleasedNoLimitAndMultiMountMessageMoreSingleChange(t *testing.T) {
 	if sendCount != 1 || pickCount != 1 {
 		t.Fatalf("multi-mount core/message.more must emit 1 change per entry (not per mount), got sendCount=%d pickCount=%d", sendCount, pickCount)
 	}
+}
+
+// TestPlanUnadoptedVisibleReleasedHiddenRecommendationSkipped covers the "new registration" protection:
+// an entry whose released default is still visible (pinned/more, including real mount buckets) and whose
+// recommendation asks for hidden must not produce an adopt change while it is unadopted. Once adopted, the
+// same entry follows the normal update/override/dormant semantics.
+func TestPlanUnadoptedVisibleReleasedHiddenRecommendationSkipped(t *testing.T) {
+	owner := domaintest.Ok(t, uiplacements.ParseOwner("hub_public", "hub", "mgr"))
+	rev := domaintest.Ok(t, uiplacements.ParseRevision("rev-1"))
+	recDigest := domaintest.Ok(t, uiplacements.ParseDigest("rec-1"))
+	globalScope := uiplacements.ParseScope("global")
+	webRegular := uiplacements.ParseScope("web:regular")
+	moreRegion := domaintest.Ok(t, uiplacements.ParseKey("core/message.more"))
+	sendToParentID := domaintest.Ok(t, uiplacements.ParseKey("core/message.send-to-parent"))
+	hosts := []uiplacements.Label{uiplacements.ParseLabel("web")}
+	var emptyStyle uiplacements.Style
+	var emptyChoices uiplacements.Choices
+	var emptySheet uiplacements.Sheet
+
+	recMore := domaintest.Ok(t, uiplacements.RestoreBucket(
+		uiplacements.NewLocation(globalScope, moreRegion),
+		[]uiplacements.Entry{
+			uiplacements.NewEntry(sendToParentID, opt.Some(uiplacements.NewBinding(uiplacements.ParseLabel("g1"), hosts)), uiplacements.NewEntryPresentation(opt.Some(uiplacements.ParseVisibility("hidden")), opt.None[uiplacements.Slot](), opt.None[uiplacements.EntryVariant]())),
+		},
+		nil,
+		emptyStyle,
+	))
+	rec := uiplacements.NewRecommendation(recDigest, mustSheet(t, recMore), emptyChoices)
+
+	releasedWith := func(vis string) uiplacements.ReleasedCatalog {
+		mount := domaintest.Ok(t, uiplacements.RestoreReleasedRegion(
+			domaintest.Ok(t, uiplacements.NewReleasedTarget(
+				uiplacements.NewLocation(webRegular, moreRegion),
+				opt.Some(uiplacements.ParseLabel("desktop")),
+				domaintest.Ok(t, uiplacements.ParseCountRule("none")),
+			)),
+			emptyStyle,
+			[]uiplacements.ReleasedEntry{mustReleasedEntry(t, "core/message.send-to-parent", vis)},
+		))
+		return domaintest.Ok(t, uiplacements.RestoreReleasedCatalog([]uiplacements.ReleasedRegion{mount}))
+	}
+
+	input := uiplacements.NewPlanInput(webRegular, uiplacements.NewRecommendationSource(), uiplacements.NewPlanView().WithEntryPresentation(), opt.None[uiplacements.TimelinePosition]())
+
+	for _, currentVis := range []string{"pinned", "more"} {
+		t.Run("unadopted_"+currentVis, func(t *testing.T) {
+			layout := uiplacements.NewLayout(owner, rev, emptySheet, emptySheet)
+			plan := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(layout, rec, releasedWith(currentVis), input)))
+			if change, found := plan.find(t, "core/message.more:core/message.send-to-parent:binding"); found {
+				t.Fatalf("unadopted released-%s entry must not emit a binding change: %+v", currentVis, change)
+			}
+			if len(plan.changes) != 0 {
+				t.Fatalf("expected no plan changes, got %d: %+v", len(plan.changes), plan.changes)
+			}
+		})
+	}
+
+	t.Run("adopted_still_emits_update", func(t *testing.T) {
+		base := mustSheet(t, mustBucket(t, "global", "core/message.more", []uiplacements.Entry{
+			boundEntry(t, "core/message.send-to-parent", "pinned", "g1", "web"),
+		}, nil, emptyStyle))
+		layout := uiplacements.NewLayout(owner, rev, base, emptySheet)
+		plan := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(layout, rec, releasedWith("pinned"), input)))
+		change, ok := plan.find(t, "core/message.more:core/message.send-to-parent:visibility")
+		if !ok {
+			t.Fatalf("adopted entry must still emit a visibility change")
+		}
+		if change.state != uiplacements.PlanStateUpdate() || change.target.vis != opt.Some(uiplacements.ParseVisibility("hidden")) {
+			t.Fatalf("adopted change state=%+v target=%+v, want update -> hidden", change.state, change.target.vis)
+		}
+	})
+
+	t.Run("manual_override_still_emits_overrides_change", func(t *testing.T) {
+		base := mustSheet(t, mustBucket(t, "global", "core/message.more", []uiplacements.Entry{
+			boundEntry(t, "core/message.send-to-parent", "pinned", "g1", "web"),
+		}, nil, emptyStyle))
+		over := mustSheet(t, mustBucket(t, "web:regular", "core/message.more", []uiplacements.Entry{
+			unboundEntry(t, "core/message.send-to-parent", "more"),
+		}, nil, emptyStyle))
+		layout := uiplacements.NewLayout(owner, rev, base, over)
+		plan := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(layout, rec, releasedWith("pinned"), input)))
+		change, ok := plan.find(t, "core/message.more:core/message.send-to-parent:visibility")
+		if !ok {
+			t.Fatalf("manually overridden entry must still emit a visibility change")
+		}
+		if change.state != uiplacements.PlanStateOverrides() || change.target.vis != opt.Some(uiplacements.ParseVisibility("hidden")) {
+			t.Fatalf("override change state=%+v target=%+v, want overrides -> hidden", change.state, change.target.vis)
+		}
+	})
+
+	t.Run("dormant_unbound_override_still_emits_dormant_change", func(t *testing.T) {
+		over := mustSheet(t, mustBucket(t, "web:regular", "core/message.more", []uiplacements.Entry{
+			unboundEntry(t, "core/message.send-to-parent", "hidden"),
+		}, nil, emptyStyle))
+		layout := uiplacements.NewLayout(owner, rev, emptySheet, over)
+		plan := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(layout, rec, releasedWith("pinned"), input)))
+		change, ok := plan.find(t, "core/message.more:core/message.send-to-parent:binding")
+		if !ok {
+			t.Fatalf("dormant override must still emit a binding change")
+		}
+		if change.state != uiplacements.PlanStateDormant() {
+			t.Fatalf("dormant change state=%+v, want dormant", change.state)
+		}
+	})
 }
 
 func TestPlanRegionOrderUsesReleasedOrderGroupsAndFixesUngroupedEntries(t *testing.T) {
@@ -1517,4 +1622,304 @@ func TestPlanRegionOrderUsesReleasedOrderGroupsAndFixesUngroupedEntries(t *testi
 	if !slices.Equal(gotAfter, wantTarget) {
 		t.Fatalf("post-apply resolved order = %v, want %v", gotAfter, wantTarget)
 	}
+}
+
+// TestDecidePlanAdoptedLegacyFoldExecutesBeforeTimelineChanges pins rule 2 in the domain layer:
+// when an adopted apply_plan selects BOTH the legacy fold entry in changes AND explicit per-class
+// timeline_changes, the legacy fold executes first and per-class timeline_changes execute second so
+// per-class choices take precedence while narrow overrides stay intact.
+func TestDecidePlanAdoptedLegacyFoldExecutesBeforeTimelineChanges(t *testing.T) {
+	owner := domaintest.Ok(t, uiplacements.ParseOwner("hub_public", "hub-1", "mgr-1"))
+	rev := domaintest.Ok(t, uiplacements.ParseRevision("rev-1"))
+	fresh := domaintest.Ok(t, uiplacements.ParseRevision("rev-2"))
+	recDigest := domaintest.Ok(t, uiplacements.ParseDigest("rec-mix"))
+	globalScope := uiplacements.ParseScope("global")
+	webRegular := uiplacements.ParseScope("web:regular")
+	iosCompact := uiplacements.ParseScope("ios:compact")
+	processRegion := domaintest.Ok(t, uiplacements.ParseKey("core/message.process-blocks"))
+	bgID := domaintest.Ok(t, uiplacements.ParseKey("core/message.background-activity"))
+	hosts := []uiplacements.Label{uiplacements.ParseLabel("web"), uiplacements.ParseLabel("ios")}
+	inside := domaintest.Ok(t, uiplacements.ParseTimelinePosition("inside"))
+	outside := domaintest.Ok(t, uiplacements.ParseTimelinePosition("outside"))
+	var emptyIndent uiplacements.Indent
+	var emptyChoices uiplacements.Choices
+	var emptyScene uiplacements.TimelineScene
+
+	classSupervision := domaintest.Ok(t, uiplacements.ParseTimelineClass("supervision"))
+	classRelay := domaintest.Ok(t, uiplacements.ParseTimelineClass("conversation_relay"))
+	classPatrol := domaintest.Ok(t, uiplacements.ParseTimelineClass("patrol_followup"))
+	classScheduled := domaintest.Ok(t, uiplacements.ParseTimelineClass("scheduled_task"))
+	classApproval := domaintest.Ok(t, uiplacements.ParseTimelineClass("settled_approval"))
+	classExtInfo := domaintest.Ok(t, uiplacements.ParseTimelineClass("extension_info"))
+	classDone := domaintest.Ok(t, uiplacements.ParseTimelineClass("task_done_notice"))
+	classModeChange := domaintest.Ok(t, uiplacements.ParseTimelineClass("mode_change"))
+	legacySeven := []uiplacements.TimelineClass{
+		classSupervision, classRelay, classPatrol, classScheduled, classApproval, classExtInfo, classDone,
+	}
+
+	released := mustReleasedRegions(t, []string{"web:regular"}, "core/message.process-blocks")
+	catalog := domaintest.Ok(t, domaintest.Ok(t, uiplacements.NewPlanCatalog(nil, nil)).
+		WithLegacyFoldTarget(uiplacements.NewTarget(uiplacements.NewLocation(globalScope, processRegion), opt.Some(bgID))))
+
+	t.Run("fold_to_folded_then_per_class_supervision_outside_and_mode_change_inside", func(t *testing.T) {
+		recProcess := domaintest.Ok(t, uiplacements.RestoreBucket(
+			uiplacements.NewLocation(globalScope, processRegion),
+			[]uiplacements.Entry{uiplacements.NewEntry(bgID, opt.Some(uiplacements.NewBinding(uiplacements.ParseLabel("g1"), hosts)), uiplacements.NewEntryPresentation(opt.Some(uiplacements.ParseVisibility("hidden")), opt.None[uiplacements.Slot](), opt.None[uiplacements.EntryVariant]()))},
+			nil,
+			uiplacements.NewStyle(opt.None[uiplacements.Limit](), opt.None[uiplacements.Label](), emptyIndent),
+		))
+		recSheet := domaintest.Ok(t, uiplacements.RestoreSheet([]uiplacements.Bucket{recProcess}))
+		tlDefaults := []uiplacements.TimelineEntry{
+			uiplacements.NewTimelineEntry(classSupervision, opt.Some(outside)),
+			uiplacements.NewTimelineEntry(classRelay, opt.Some(inside)),
+			uiplacements.NewTimelineEntry(classPatrol, opt.Some(inside)),
+			uiplacements.NewTimelineEntry(classScheduled, opt.Some(inside)),
+			uiplacements.NewTimelineEntry(classApproval, opt.Some(inside)),
+			uiplacements.NewTimelineEntry(classExtInfo, opt.Some(inside)),
+			uiplacements.NewTimelineEntry(classDone, opt.Some(inside)),
+			uiplacements.NewTimelineEntry(classModeChange, opt.Some(inside)),
+		}
+		rec := uiplacements.NewRecommendation(recDigest, recSheet, emptyChoices).
+			WithTimeline(uiplacements.NewTimelineRecommendation(nil, tlDefaults))
+
+		ovSheet := domaintest.Ok(t, uiplacements.RestoreSheet([]uiplacements.Bucket{
+			domaintest.Ok(t, uiplacements.RestoreBucket(
+				uiplacements.NewLocation(globalScope, processRegion),
+				[]uiplacements.Entry{uiplacements.NewEntry(bgID, opt.None[uiplacements.Binding](), uiplacements.NewEntryPresentation(opt.Some(uiplacements.ParseVisibility("pinned")), opt.None[uiplacements.Slot](), opt.None[uiplacements.EntryVariant]()))},
+				nil,
+				uiplacements.NewStyle(opt.None[uiplacements.Limit](), opt.None[uiplacements.Label](), emptyIndent),
+			)),
+		}))
+		globalEntries := make([]uiplacements.TimelineEntry, 0, len(legacySeven)+1)
+		for _, cl := range legacySeven {
+			globalEntries = append(globalEntries, uiplacements.NewTimelineEntry(cl, opt.Some(outside)))
+		}
+		globalEntries = append(globalEntries, uiplacements.NewTimelineEntry(classModeChange, opt.Some(outside)))
+		adoptedTL := domaintest.Ok(t, uiplacements.RestoreTimeline(
+			uiplacements.ParseTimelineAdoption("adopted"),
+			[]uiplacements.TimelineBucket{uiplacements.NewTimelineBucket(globalScope, globalEntries, emptyScene)},
+			[]uiplacements.TimelineBucket{
+				uiplacements.NewTimelineBucket(webRegular, []uiplacements.TimelineEntry{uiplacements.NewTimelineEntry(classSupervision, opt.Some(inside))}, emptyScene),
+				uiplacements.NewTimelineBucket(iosCompact, []uiplacements.TimelineEntry{uiplacements.NewTimelineEntry(classPatrol, opt.Some(outside))}, emptyScene),
+			},
+		))
+		layout := uiplacements.NewLayout(owner, rev, recSheet, ovSheet).WithTimeline(adoptedTL)
+		input := uiplacements.NewPlanInput(webRegular, uiplacements.NewRecommendationSource(), uiplacements.NewPlanView().WithTimeline(), opt.None[uiplacements.TimelinePosition]()).WithCatalog(catalog)
+		plan := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(layout, rec, released, input)))
+
+		bgKey := domaintest.Ok(t, uiplacements.ParsePlanKey("core/message.process-blocks:core/message.background-activity:visibility"))
+		supKey := domaintest.Ok(t, uiplacements.ParsePlanKey("timeline:supervision:position"))
+		modeKey := domaintest.Ok(t, uiplacements.ParsePlanKey("timeline:mode_change:position"))
+		if _, ok := plan.find(t, "core/message.process-blocks:core/message.background-activity:visibility"); !ok {
+			t.Fatalf("expected legacy fold leaf in recommendation plan changes")
+		}
+		if _, ok := plan.findTimeline(t, "timeline:supervision:position"); !ok {
+			t.Fatalf("expected supervision in timeline_changes")
+		}
+		if _, ok := plan.findTimeline(t, "timeline:mode_change:position"); !ok {
+			t.Fatalf("expected mode_change in timeline_changes")
+		}
+
+		sel := domaintest.Ok(t, uiplacements.NewPlanSelection([]uiplacements.PlanKey{bgKey, supKey, modeKey}))
+		applied := domaintest.Ok(t, uiplacements.DecidePlan(layout, rec, released,
+			uiplacements.NewApplyPlanRequest(owner, rev, plan.digest, input).WithSelected(sel).WithFreshRevision(fresh)))
+		res := readApplied(applied)
+
+		webTL := timelineCollector{positions: map[uiplacements.TimelineClass]uiplacements.TimelinePosition{}}
+		domaintest.Ok(t, uiplacements.ProjectLayoutTimeline(res.layout, rec, webRegular)).Accept(&webTL)
+		if webTL.positions[classSupervision] != outside {
+			t.Fatalf("web:regular supervision = %+v, want outside (per-class wins over fold)", webTL.positions[classSupervision])
+		}
+		if webTL.positions[classModeChange] != inside {
+			t.Fatalf("web:regular mode_change = %+v, want inside", webTL.positions[classModeChange])
+		}
+		for _, cl := range legacySeven[1:] {
+			if webTL.positions[cl] != inside {
+				t.Fatalf("web:regular %+v = %+v, want inside (moved by fold)", cl, webTL.positions[cl])
+			}
+		}
+		iosTL := timelineCollector{positions: map[uiplacements.TimelineClass]uiplacements.TimelinePosition{}}
+		domaintest.Ok(t, uiplacements.ProjectLayoutTimeline(res.layout, rec, iosCompact)).Accept(&iosTL)
+		if iosTL.positions[classPatrol] != outside {
+			t.Fatalf("ios:compact patrol_followup = %+v, want outside", iosTL.positions[classPatrol])
+		}
+	})
+
+	t.Run("fold_to_expanded_then_per_class_supervision_inside_yields_derived_folded", func(t *testing.T) {
+		recProcess := domaintest.Ok(t, uiplacements.RestoreBucket(
+			uiplacements.NewLocation(globalScope, processRegion),
+			[]uiplacements.Entry{uiplacements.NewEntry(bgID, opt.Some(uiplacements.NewBinding(uiplacements.ParseLabel("g1"), hosts)), uiplacements.NewEntryPresentation(opt.Some(uiplacements.ParseVisibility("pinned")), opt.None[uiplacements.Slot](), opt.None[uiplacements.EntryVariant]()))},
+			nil,
+			uiplacements.NewStyle(opt.None[uiplacements.Limit](), opt.None[uiplacements.Label](), emptyIndent),
+		))
+		recSheet := domaintest.Ok(t, uiplacements.RestoreSheet([]uiplacements.Bucket{recProcess}))
+		tlDefaults := []uiplacements.TimelineEntry{
+			uiplacements.NewTimelineEntry(classSupervision, opt.Some(inside)),
+			uiplacements.NewTimelineEntry(classRelay, opt.Some(inside)),
+			uiplacements.NewTimelineEntry(classPatrol, opt.Some(inside)),
+			uiplacements.NewTimelineEntry(classScheduled, opt.Some(inside)),
+			uiplacements.NewTimelineEntry(classApproval, opt.Some(inside)),
+			uiplacements.NewTimelineEntry(classExtInfo, opt.Some(inside)),
+			uiplacements.NewTimelineEntry(classDone, opt.Some(inside)),
+			uiplacements.NewTimelineEntry(classModeChange, opt.Some(outside)),
+		}
+		rec := uiplacements.NewRecommendation(recDigest, recSheet, emptyChoices).
+			WithTimeline(uiplacements.NewTimelineRecommendation(nil, tlDefaults))
+
+		ovSheet := domaintest.Ok(t, uiplacements.RestoreSheet([]uiplacements.Bucket{
+			domaintest.Ok(t, uiplacements.RestoreBucket(
+				uiplacements.NewLocation(globalScope, processRegion),
+				[]uiplacements.Entry{uiplacements.NewEntry(bgID, opt.None[uiplacements.Binding](), uiplacements.NewEntryPresentation(opt.Some(uiplacements.ParseVisibility("hidden")), opt.None[uiplacements.Slot](), opt.None[uiplacements.EntryVariant]()))},
+				nil,
+				uiplacements.NewStyle(opt.None[uiplacements.Limit](), opt.None[uiplacements.Label](), emptyIndent),
+			)),
+		}))
+		globalEntries := make([]uiplacements.TimelineEntry, 0, len(legacySeven)+1)
+		for _, cl := range legacySeven {
+			pos := inside
+			if cl == classSupervision {
+				pos = outside
+			}
+			globalEntries = append(globalEntries, uiplacements.NewTimelineEntry(cl, opt.Some(pos)))
+		}
+		globalEntries = append(globalEntries, uiplacements.NewTimelineEntry(classModeChange, opt.Some(outside)))
+		adoptedTL := domaintest.Ok(t, uiplacements.RestoreTimeline(
+			uiplacements.ParseTimelineAdoption("adopted"),
+			[]uiplacements.TimelineBucket{uiplacements.NewTimelineBucket(globalScope, globalEntries, emptyScene)},
+			nil,
+		))
+		layout := uiplacements.NewLayout(owner, rev, recSheet, ovSheet).WithTimeline(adoptedTL)
+		input := uiplacements.NewPlanInput(webRegular, uiplacements.NewRecommendationSource(), uiplacements.NewPlanView().WithTimeline(), opt.None[uiplacements.TimelinePosition]()).WithCatalog(catalog)
+		plan := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(layout, rec, released, input)))
+
+		bgKey := domaintest.Ok(t, uiplacements.ParsePlanKey("core/message.process-blocks:core/message.background-activity:visibility"))
+		supKey := domaintest.Ok(t, uiplacements.ParsePlanKey("timeline:supervision:position"))
+		sel := domaintest.Ok(t, uiplacements.NewPlanSelection([]uiplacements.PlanKey{bgKey, supKey}))
+		applied := domaintest.Ok(t, uiplacements.DecidePlan(layout, rec, released,
+			uiplacements.NewApplyPlanRequest(owner, rev, plan.digest, input).WithSelected(sel).WithFreshRevision(fresh)))
+		res := readApplied(applied)
+
+		webTL := timelineCollector{positions: map[uiplacements.TimelineClass]uiplacements.TimelinePosition{}}
+		domaintest.Ok(t, uiplacements.ProjectLayoutTimeline(res.layout, rec, webRegular)).Accept(&webTL)
+		if webTL.positions[classSupervision] != inside {
+			t.Fatalf("web:regular supervision = %+v, want inside (per-class wins over expanded fold)", webTL.positions[classSupervision])
+		}
+		for _, cl := range legacySeven[1:] {
+			if webTL.positions[cl] != outside {
+				t.Fatalf("web:regular %+v = %+v, want outside (moved by expanded fold)", cl, webTL.positions[cl])
+			}
+		}
+	})
+}
+
+// TestBindingAloneKeepsTheReleasedPlace covers every combination the rule reads: what the clients released, what the
+// recommendation says and what is already stored.
+func TestBindingAloneKeepsTheReleasedPlace(t *testing.T) {
+	const region, id = "core/message.more", "core/message.send-to-parent"
+	owner := domaintest.Ok(t, uiplacements.ParseOwner("hub_public", "hub", "mgr"))
+	rev, fresh := domaintest.Ok(t, uiplacements.ParseRevision("rev-1")), domaintest.Ok(t, uiplacements.ParseRevision("rev-2"))
+	digest := domaintest.Ok(t, uiplacements.ParseDigest("rec-1"))
+	web := domaintest.Ok(t, uiplacements.ParseHost("web"))
+	var style uiplacements.Style
+	var noChoices uiplacements.Choices
+	var empty uiplacements.Sheet
+	visibility := func(raw string) opt.Option[uiplacements.Visibility] {
+		if raw == "" {
+			return opt.None[uiplacements.Visibility]()
+		}
+		return opt.Some(uiplacements.ParseVisibility(raw))
+	}
+	recommend := func(vis string) uiplacements.Recommendation {
+		return uiplacements.NewRecommendation(digest, mustSheet(t, mustBucket(t, "global", region, []uiplacements.Entry{boundEntry(t, id, vis, "g1", "web")}, nil, style)), noChoices)
+	}
+	release := func(scope, vis string) uiplacements.ReleasedCatalog {
+		target := domaintest.Ok(t, uiplacements.NewReleasedTarget(uiplacements.NewLocation(uiplacements.ParseScope(scope), mustKey(t, region)),
+			opt.None[uiplacements.Label](), domaintest.Ok(t, uiplacements.ParseCountRule("none"))))
+		return domaintest.Ok(t, uiplacements.RestoreReleasedCatalog([]uiplacements.ReleasedRegion{
+			domaintest.Ok(t, uiplacements.RestoreReleasedRegion(target, style, []uiplacements.ReleasedEntry{mustReleasedEntry(t, id, vis)})),
+		}))
+	}
+	for _, tc := range []struct {
+		name, scope                              string
+		releasedAt, released, recommended, saved string
+		stored, resolved                         string
+	}{
+		{"shipped visible", "web:regular", "web:regular", "pinned", "hidden", "", "", "pinned"},
+		{"shipped in More", "web:regular", "web:regular", "more", "hidden", "", "", "more"},
+		{"shared scope", "global", "web:regular", "pinned", "hidden", "", "", "pinned"},
+		{"shipped hidden", "web:regular", "web:regular", "hidden", "hidden", "", "hidden", "hidden"},
+		{"recommended visible", "web:regular", "web:regular", "pinned", "more", "", "more", "more"},
+		{"another width ships it", "web:regular", "web:compact", "pinned", "hidden", "", "hidden", ""},
+		{"a client outside the binding ships it", "global", "android:regular", "pinned", "hidden", "", "hidden", ""},
+		{"already stored", "web:regular", "web:regular", "pinned", "hidden", "more", "more", "more"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := empty
+			if tc.saved != "" {
+				base = mustSheet(t, mustBucket(t, tc.scope, region, []uiplacements.Entry{unboundEntry(t, id, tc.saved)}, nil, style))
+			}
+			released := release(tc.releasedAt, tc.released)
+			rec := recommend(tc.recommended).WithReleased(released)
+			target := uiplacements.NewTarget(uiplacements.NewLocation(uiplacements.ParseScope(tc.scope), mustKey(t, region)), opt.Some(mustKey(t, id)))
+			adopt := uiplacements.NewAdoption(rev, digest, []uiplacements.Confirmation{uiplacements.NewConfirmation(target, uiplacements.ParseLeaf("binding"))})
+			next := domaintest.Ok(t, uiplacements.Decide(uiplacements.NewLayout(owner, rev, base, empty), rec, uiplacements.NewBatch(owner, rev, []uiplacements.Command{adopt}), fresh))
+
+			var got layoutSnapshot
+			next.Accept(&got)
+			want := layoutSnapshot{}
+			uiplacements.NewLayout(owner, fresh, mustSheet(t, mustBucket(t, tc.scope, region, []uiplacements.Entry{boundEntry(t, id, tc.stored, "g1", "web")}, nil, style)), empty).Accept(&want)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("stored %+v, want %+v", got, want)
+			}
+			if tc.resolved == "" {
+				return
+			}
+			var shown captureResolvedVisibility
+			domaintest.Ok(t, uiplacements.Resolve(next, rec, released, web)).Accept(&shown)
+			if shown.visibility != visibility(tc.resolved) {
+				t.Fatalf("resolves to %v, want %q", shown.visibility, tc.resolved)
+			}
+		})
+	}
+
+	// The plan leaves a control at its released place alone, and speaks up once the recommendation is about something else
+	// or the person had confirmed the visibility themselves.
+	input := uiplacements.NewPlanInput(uiplacements.ParseScope("web:regular"), uiplacements.NewRecommendationSource(), uiplacements.NewPlanView().WithEntryPresentation(), opt.None[uiplacements.TimelinePosition]())
+	for _, tc := range []struct{ name, stored, recommended, offered string }{
+		{"bound only, still recommended hidden", "", "hidden", ""},
+		{"bound only, now recommended in More", "", "more", "more"},
+		{"confirmed visible, now recommended hidden", "pinned", "hidden", "hidden"},
+		{"confirmed hidden, now recommended visible", "hidden", "pinned", "pinned"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			layout := uiplacements.NewLayout(owner, rev, mustSheet(t, mustBucket(t, "web:regular", region, []uiplacements.Entry{boundEntry(t, id, tc.stored, "g1", "web")}, nil, style)), empty)
+			plan := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(layout, recommend(tc.recommended), release("web:regular", "pinned"), input)))
+			change, found := plan.find(t, region+":"+id+":visibility")
+			if found != (tc.offered != "") || found && (change.target.vis != visibility(tc.offered) || change.state != uiplacements.PlanStateUpdate()) {
+				t.Fatalf("offered %+v (%v), want %q", change, found, tc.offered)
+			}
+		})
+	}
+}
+
+type captureResolvedVisibility struct {
+	visibility opt.Option[uiplacements.Visibility]
+}
+
+func (c *captureResolvedVisibility) VisitResolvedBucket(bucket uiplacements.ResolvedBucket) {
+	bucket.Accept(c)
+}
+func (c *captureResolvedVisibility) VisitResolvedTarget(uiplacements.Scope, uiplacements.Key, opt.Option[uiplacements.Label], uiplacements.CountRule) {
+}
+func (c *captureResolvedVisibility) VisitResolvedStyle(opt.Option[uiplacements.Limit], opt.Option[uiplacements.Label]) {
+}
+func (c *captureResolvedVisibility) VisitResolvedIndent(opt.Option[uiplacements.HeadingUnits], opt.Option[uiplacements.RowUnits], uiplacements.IndentAnchor) {
+}
+func (c *captureResolvedVisibility) VisitResolvedEntryItem(entry uiplacements.ResolvedEntry) {
+	entry.Accept(c)
+}
+func (c *captureResolvedVisibility) VisitResolvedEntry(uiplacements.Key, uiplacements.ResolvedSource) {
+}
+func (c *captureResolvedVisibility) VisitResolvedPresentation(visibility opt.Option[uiplacements.Visibility], _ opt.Option[uiplacements.Slot], _ opt.Option[uiplacements.EntryVariant]) {
+	c.visibility = visibility
 }

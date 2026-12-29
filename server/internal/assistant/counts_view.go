@@ -115,7 +115,7 @@ func (s *Service) tellTrays(agents, quiet []fleetlive.Input, ixs []proto.Interac
 		if st := s.store(); st != nil { // a plan is decoded again only once its row changed (#34657)
 			return traytell.PlanMap(ctx, &s.fleet.live.trays, ids, st.TaskPlansByID)
 		}
-		raw, _ := s.taskPlanMap(ctx, ids)
+		raw, _ := s.planReads().byID(ctx, ids)
 		return traytell.PlansFrom(raw, trayPlanFrom)
 	}
 	for _, ev := range s.fleet.live.trays.Round(gen, rows, plans, in, traytell.Sessions(agents, quiet), zoneOf(cfg.Timezone)) {
@@ -239,6 +239,7 @@ func (s *Service) countTodosLight(ctx context.Context) error {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return err
 	}
+	defer s.todos.window.Pin()()
 	cfg, _ := s.settingsLastGood(ctx)
 	now, loc := s.todoViewNow(), zoneOf(cfg.Timezone)
 	lister, _ := s.store().(traytell.CanonicalLifecycleLister)
@@ -258,6 +259,7 @@ func (s *Service) countTodosLight(ctx context.Context) error {
 		return err
 	}
 	s.todos.mu.RLock()
+	countMissing := s.todos.window.ColdCountLocked()
 	liveIDs, coldDone := traytell.SelectLiveIDs(len(s.todos.todos), now, func(yield func(string, bool, *time.Time, string, bool, string, []string)) {
 		for _, t := range s.todos.todos {
 			if t != nil {
@@ -272,6 +274,10 @@ func (s *Service) countTodosLight(ctx context.Context) error {
 		}
 	}
 	s.todos.mu.RUnlock()
+	absent, err := countMissing(ctx)
+	if err != nil {
+		return err
+	}
 	list, err = s.hydrateTodoReadRows(ctx, list, false, true, true, liveIDs, loc)
 	if err != nil {
 		return err
@@ -292,7 +298,7 @@ func (s *Service) countTodosLight(ctx context.Context) error {
 	if p.taskListErr == nil && writes == s.trevision.writes.Load() && gen == s.todoViewGen() {
 		counts := p.counts()
 		// Every excluded cold row is closed-for-good beyond LiveWindow with no live parent/dep/agent link, so it belongs strictly to Sections.Done.
-		counts.Sections.Done += coldDone
+		counts.Sections.Done += coldDone + absent
 		s.todosCountedWith(gen, writes, counts, p, list, now)
 	}
 	return nil

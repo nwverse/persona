@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -165,6 +166,7 @@ func TestHerdrSendEvictsPaneAfterCodexFallbackPaste(t *testing.T) {
 				t.Fatalf("initial Codex placement = %+v, %v", a, ok)
 			}
 
+			token := bindReadonlyReport(t, n, cxPane, cxID)
 			const prompt = "continue"
 			missing := herdrFail{Code: "pane_not_found"}
 			f.setScreen(cxPane, cxEmpty)
@@ -187,10 +189,7 @@ func TestHerdrSendEvictsPaneAfterCodexFallbackPaste(t *testing.T) {
 				want = append(want, call("pane.send_keys", map[string]any{"pane_id": cxPane, "keys": []string{"enter"}}))
 			}
 			assertTrace(t, f.trace("agent.prompt", "pane.send_text", "pane.send_keys"), want)
-			n.mu.Lock()
-			bound := n.panes[cxPane]
-			n.mu.Unlock()
-			if _, ok := n.agent(cxID); ok || n.hasPane(cxPane) || bound != "" {
+			if _, ok := n.agent(cxID); ok || n.hasPane(cxPane) || boundTo(n, cxPane) != "" || n.readonlyRegistry().Has(token) {
 				t.Fatal("send left the missing Codex pane visible or bound")
 			}
 		})
@@ -258,17 +257,17 @@ func TestHerdrPaneEvictionPreservesMigratedBinding(t *testing.T) {
 	build := &herdrSession{Layout: previous}
 	named := &herdrSessions{Sessions: map[string]*herdrSession{"build": build}}
 	n.hosts = host.NewRegistry(newTestHerdrHostNamed(nil, named))
-	n.agents[sidA] = moved
-	n.agentsGen = 1
-	n.panes = map[string]string{old.PaneID: sidA, moved.PaneID: sidA}
-	n.hostAgents = map[string][]host.Agent{host.Herdr: previous.Agents}
-	n.layouts = map[string]layout{host.Herdr: {panes: previous.Panes, paneIndex: previous.PaneIndex}}
+	n.panes = boundPanes(map[string]string{old.PaneID: sidA, moved.PaneID: sidA})
+	seedLiveAgentLocked(n, sidA, moved)
+	n.hostBook.BeginMerge()
+	n.hostBook.AcceptAnswer(host.Herdr, 1, previous.Agents, nil)
+	n.hostBook.AcceptLayout(host.Herdr, 0, panes.NewLayout(nil, nil, previous.Panes, previous.PaneIndex, time.Time{}))
 
 	n.refreshFinishedHerdrPane(old.PaneID)
-	if a, ok := n.agent(sidA); !ok || a.PaneID != moved.PaneID || n.panes[moved.PaneID] != sidA {
+	if a, ok := n.agent(sidA); !ok || a.PaneID != moved.PaneID || n.panes.Session(moved.PaneID) != sidA {
 		t.Fatalf("eviction lost the migrated binding: %+v", a)
 	}
-	if n.hasPane(old.PaneID) || !n.hasPane(moved.PaneID) || n.panes[old.PaneID] != "" {
+	if n.hasPane(old.PaneID) || !n.hasPane(moved.PaneID) || n.panes.Session(old.PaneID) != "" {
 		t.Fatal("eviction did not remove just the old pane")
 	}
 	cached, ok := build.LastLayout()
@@ -290,8 +289,8 @@ func TestHerdrSendConfirmsPromptEchoWhenPaneDisappears(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, f, home := herdrNode(t)
-			withSubmitGrace(t, 0)
-			withSubmitWindow(t, time.Second, 20*time.Millisecond)
+			n.claudeTiming.Grace = 0
+			n.claudeTiming.Window, n.claudeTiming.Poll = time.Second, 20*time.Millisecond
 			writeHerdrRestoreTranscript(t, home)
 			seedAgents(t, n, f, claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", home, ""))
 			const text = "continue"

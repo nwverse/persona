@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -23,26 +24,26 @@ func TestInboxReplyPolicyCheckedMirrorHonorsExpectedMailTargetLegacySchema(t *te
 			h, _, it := handledHub(t)
 			mail := &fakeMail{}
 			h.in.mail = mail
-			h.Service.inbox.mu.Lock()
+			h.Service.inbox.Hold()
 			it.Source, it.Account, it.Lark = "mail", "synthetic-account", nil
 			it.Mail = &InboxMail{AccountID: "synthetic-account", Mailbox: "INBOX", UIDs: []uint32{1}, Thread: "synthetic-thread"}
 			it.Agent.ToneCard.ID, it.Agent.ToneCard.Version = "tc_00000000000000f6", 2 // the card the twin's first message carried
-			h.Service.inbox.mu.Unlock()
+			h.Service.inbox.Release()
 			h.setConfig(func(c *assistantwire.InboxConfig) {
 				c.ReplyPolicy = legacyReplyPolicyTestConfig()
 				c.ReplyPolicy.Sources = []string{"mail"}
 			})
 			it.ReplyCategory, it.ReplyMode = "ordinary_coordination", "owner_draft"
-			it.ReplyClassifiedOf, it.ReplyPolicyRev = replyPolicyContentVersion(it), "test-v1"
+			it.ReplyClassifiedOf, it.ReplyPolicyRev = record.ReplyPolicyContentVersion(it), "test-v1"
 			const text = "Same synthetic reply on a replacement card"
 			if _, err := suggestTool(t, h, `{"kind":"reply","text":"`+text+`"}`); err != nil {
 				t.Fatal(err)
 			}
 			oldTarget := *mailTarget(*it)
-			h.Service.inbox.mu.Lock()
+			h.Service.inbox.Hold()
 			it.Mail.UIDs = []uint32{2}
-			it.ReplyClassifiedOf = replyPolicyContentVersion(it)
-			h.Service.inbox.mu.Unlock()
+			it.ReplyClassifiedOf = record.ReplyPolicyContentVersion(it)
+			h.Service.inbox.Release()
 			if _, err := suggestTool(t, h, `{"kind":"reply","text":"`+text+`"}`); err != nil {
 				t.Fatal(err)
 			}
@@ -90,11 +91,11 @@ func TestInboxReplyPolicyLegacyDirectCannotRepeatUncertainAttemptLegacySchema(t 
 			h.in.mu.Unlock()
 			h.setConfig(func(cfg *assistantwire.InboxConfig) { cfg.ReplyPolicy = legacyReplyPolicyTestConfig() })
 			it.ReplyCategory, it.ReplyMode = "ordinary_coordination", "owner_draft"
-			it.ReplyClassifiedOf, it.ReplyPolicyRev = replyPolicyContentVersion(it), "test-v1"
+			it.ReplyClassifiedOf, it.ReplyPolicyRev = record.ReplyPolicyContentVersion(it), "test-v1"
 			if _, err := suggestTool(t, h, `{"kind":"reply","text":"Uncertain synthetic legacy reply"}`); err != nil {
 				t.Fatal(err)
 			}
-			text := currentSuggestion(it).Text
+			text := record.CurrentSuggestion(it).Text
 			if _, err := h.Service.replyInboxChecked(t.Context(), it.ID, text, recoveryFirstID, false, nil, nil); !replyInDoubt(err) {
 				t.Fatalf("first mirrored send error = %v, want an uncertain outcome", err)
 			}
@@ -106,10 +107,10 @@ func TestInboxReplyPolicyLegacyDirectCannotRepeatUncertainAttemptLegacySchema(t 
 			case "policy disabled":
 				h.setConfig(func(cfg *assistantwire.InboxConfig) { cfg.ReplyPolicy = nil })
 			case "mirror removed":
-				h.Service.inbox.mu.Lock()
+				h.Service.inbox.Hold()
 				it.Suggestion = nil
 				it.Agent.State, it.Agent.Draft, it.Agent.Note = AgentSkipped, "", ""
-				h.Service.inbox.mu.Unlock()
+				h.Service.inbox.Release()
 			}
 			_, secondErr := h.Service.replyInboxChecked(t.Context(), it.ID, text, recoveryFreshID, false, nil, nil)
 			if !replyInDoubt(secondErr) {
@@ -127,7 +128,7 @@ func TestInboxReplyPolicyInstructionSurvivesReportedStepLegacySchema(t *testing.
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = legacyReplyPolicyTestConfig() })
 	it.Context = "Synthetic original conversation before an intervening reported step"
 	it.ReplyCategory, it.ReplyMode = "ordinary_coordination", "owner_draft"
-	it.ReplyClassifiedOf, it.ReplyPolicyRev = replyPolicyContentVersion(it), "test-v1"
+	it.ReplyClassifiedOf, it.ReplyPolicyRev = record.ReplyPolicyContentVersion(it), "test-v1"
 	if _, err := suggestTool(t, h, `{"kind":"reply","text":"Original ordinary draft"}`); err != nil {
 		t.Fatal(err)
 	}
@@ -156,8 +157,8 @@ func TestInboxReplyPolicyInstructionSurvivesReportedStepLegacySchema(t *testing.
 			t.Fatalf("classifier after reported step lacks %q: %+v", marker, got[0])
 		}
 	}
-	if currentSuggestion(it) != nil || len(lark.got) != 0 {
-		t.Fatalf("restricted instructed replacement escaped after a reported step: suggestion=%+v sends=%+v", currentSuggestion(it), lark.got)
+	if record.CurrentSuggestion(it) != nil || len(lark.got) != 0 {
+		t.Fatalf("restricted instructed replacement escaped after a reported step: suggestion=%+v sends=%+v", record.CurrentSuggestion(it), lark.got)
 	}
 }
 
@@ -167,10 +168,10 @@ func TestInboxReplyPolicyDisabledDraftIgnoresUnrelatedItemUpdate(t *testing.T) {
 	const generated = "Legacy transient draft despite an unrelated triage update"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if changed.CompareAndSwap(false, true) {
-			h.Service.inbox.mu.Lock()
+			h.Service.inbox.Hold()
 			it.Title = "Synthetic unrelated triage title update"
-			h.Service.inbox.touched(it.ID)
-			h.Service.inbox.mu.Unlock()
+			h.Service.inbox.Touched(it.ID)
+			h.Service.inbox.Release()
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"content": []any{map[string]any{"type": "text", "text": generated}}})
 	}))
@@ -183,8 +184,8 @@ func TestInboxReplyPolicyDisabledDraftIgnoresUnrelatedItemUpdate(t *testing.T) {
 	if !changed.Load() {
 		t.Fatal("test model did not apply the unrelated item update")
 	}
-	if currentSuggestion(it) != nil || mirroredLegacyReply(it) != nil {
-		t.Fatalf("policy-disabled transient draft became a persisted suggestion: %+v", currentSuggestion(it))
+	if record.CurrentSuggestion(it) != nil || mirroredLegacyReply(it) != nil {
+		t.Fatalf("policy-disabled transient draft became a persisted suggestion: %+v", record.CurrentSuggestion(it))
 	}
 }
 
@@ -200,11 +201,11 @@ func TestInboxReplyPolicyWorkbenchVersionedMirrorSendLegacySchema(t *testing.T) 
 			h, lark, it := handledHub(t)
 			h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = legacyReplyPolicyTestConfig() })
 			it.ReplyCategory, it.ReplyMode = "ordinary_coordination", "owner_draft"
-			it.ReplyClassifiedOf, it.ReplyPolicyRev = replyPolicyContentVersion(it), "test-v1"
+			it.ReplyClassifiedOf, it.ReplyPolicyRev = record.ReplyPolicyContentVersion(it), "test-v1"
 			if _, err := suggestTool(t, h, `{"kind":"reply","text":"Versioned synthetic Workbench mirror"}`); err != nil {
 				t.Fatal(err)
 			}
-			text := currentSuggestion(it).Text
+			text := record.CurrentSuggestion(it).Text
 			_, err := h.Service.replyInboxFromVersion(t.Context(), it.ID, text, "feishu-workbench-synthetic-"+tc.name, true, tc.expectedVersion)
 			if tc.expectedVersion == 1 {
 				if err != nil || len(lark.got) != 1 {
@@ -226,17 +227,17 @@ func TestInboxReplyPolicyFollowMergedTruncationInvalidatesDraftLegacySchema(t *t
 	h, lark, it := handledHub(t)
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = legacyReplyPolicyTestConfig() })
 	it.ReplyCategory, it.ReplyMode = "ordinary_coordination", "owner_draft"
-	it.ReplyClassifiedOf, it.ReplyPolicyRev = replyPolicyContentVersion(it), "test-v1"
+	it.ReplyClassifiedOf, it.ReplyPolicyRev = record.ReplyPolicyContentVersion(it), "test-v1"
 	if _, err := suggestTool(t, h, `{"kind":"reply","text":"Draft before a truncated merged-member update"}`); err != nil {
 		t.Fatal(err)
 	}
 	member := &InboxItem{ID: "lark:synthetic-truncated-member", Source: "lark", MergedInto: it.ID,
 		UpdatedAt: it.UpdatedAt.Add(time.Second), Context: strings.Repeat("R", mergeCtxMax)}
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	it.MergedFrom = append(it.MergedFrom, InboxMergeRef{ID: member.ID, Source: member.Source})
-	h.Service.inbox.items[member.ID] = member
-	h.Service.inbox.followMerged([]*InboxItem{member}, time.Now())
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.look().Items()[member.ID] = member
+	h.Service.inbox.FollowMerged([]*InboxItem{member}, time.Now())
+	h.Service.inbox.Release()
 	if !it.ReplyContextTruncated {
 		t.Fatal("followMerged discarded the member update's truncation boundary")
 	}
@@ -256,9 +257,9 @@ func TestInboxReplyPolicyFollowMergedTruncationInvalidatesDraftLegacySchema(t *t
 	if err := restarted.inboxReady(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	restarted.inbox.mu.Lock()
-	loaded := restarted.inbox.items[it.ID]
-	restarted.inbox.mu.Unlock()
+	restarted.inbox.Hold()
+	loaded := restarted.inbox.look().Items()[it.ID]
+	restarted.inbox.Release()
 	if loaded == nil || loaded.ReplyCategory != "unknown" || loaded.ReplyMode != "owner_only" || !loaded.ReplyContextTruncated {
 		t.Fatalf("fail-closed followMerged classification was not persisted: %+v", loaded)
 	}
@@ -276,11 +277,11 @@ func TestInboxReplyPolicyCheckedMirrorHonorsExpectedMailTarget(t *testing.T) {
 			h, _, it := handledHub(t)
 			mail := &fakeMail{}
 			h.in.mail = mail
-			h.Service.inbox.mu.Lock()
+			h.Service.inbox.Hold()
 			it.Source, it.Account, it.Lark = "mail", "synthetic-account", nil
 			it.Mail = &InboxMail{AccountID: "synthetic-account", Mailbox: "INBOX", UIDs: []uint32{1}, Thread: "synthetic-thread"}
 			it.BodyOf = it.Last
-			h.Service.inbox.mu.Unlock()
+			h.Service.inbox.Release()
 			h.setConfig(func(c *assistantwire.InboxConfig) {
 				c.ReplyPolicy = replyPolicyTestConfig()
 				c.ReplyPolicy.Sources = []string{"mail"}
@@ -291,12 +292,12 @@ func TestInboxReplyPolicyCheckedMirrorHonorsExpectedMailTarget(t *testing.T) {
 				t.Fatal(err)
 			}
 			oldTarget := *mailTarget(*it)
-			h.Service.inbox.mu.Lock()
+			h.Service.inbox.Hold()
 			it.Mail.UIDs = []uint32{2}
 			{
-				replyPolicyTestSetContentVersion(it, replyPolicyContentVersion(it))
+				replyPolicyTestSetContentVersion(it, record.ReplyPolicyContentVersion(it))
 			}
-			h.Service.inbox.mu.Unlock()
+			h.Service.inbox.Release()
 			if _, err := suggestOrdinaryReplyForFixture(t, h, `{"kind":"reply","text":"`+text+`"}`); err != nil {
 				t.Fatal(err)
 			}
@@ -346,7 +347,7 @@ func TestInboxReplyPolicyLegacyDirectCannotRepeatUncertainAttempt(t *testing.T) 
 				t.Fatal(err)
 			}
 			h.in.setModel(fakeModel(t, `{"category":"ordinary_coordination"}`))
-			text := currentSuggestion(it).Text
+			text := record.CurrentSuggestion(it).Text
 			if _, err := h.Service.replyInboxChecked(t.Context(), it.ID, text, recoveryFirstID, false, nil, nil); !replyInDoubt(err) {
 				t.Fatalf("first mirrored send error = %v, want an uncertain outcome", err)
 			}
@@ -358,10 +359,10 @@ func TestInboxReplyPolicyLegacyDirectCannotRepeatUncertainAttempt(t *testing.T) 
 			case "policy disabled":
 				h.setConfig(func(cfg *assistantwire.InboxConfig) { cfg.ReplyPolicy = &assistantwire.InboxReplyPolicyConfig{} })
 			case "mirror removed":
-				h.Service.inbox.mu.Lock()
+				h.Service.inbox.Hold()
 				it.Suggestion = nil
 				it.Agent.State, it.Agent.Draft, it.Agent.Note = AgentSkipped, "", ""
-				h.Service.inbox.mu.Unlock()
+				h.Service.inbox.Release()
 			}
 			_, secondErr := h.Service.replyInboxChecked(t.Context(), it.ID, text, recoveryFreshID, false, nil, nil)
 			if !replyInDoubt(secondErr) {
@@ -407,8 +408,8 @@ func TestInboxReplyPolicyInstructionSurvivesReportedStep(t *testing.T) {
 			t.Fatalf("classifier after reported step lacks %q: %+v", marker, got[0])
 		}
 	}
-	if currentSuggestion(it) != nil || len(lark.got) != 0 {
-		t.Fatalf("restricted instructed replacement escaped after a reported step: suggestion=%+v sends=%+v", currentSuggestion(it), lark.got)
+	if record.CurrentSuggestion(it) != nil || len(lark.got) != 0 {
+		t.Fatalf("restricted instructed replacement escaped after a reported step: suggestion=%+v sends=%+v", record.CurrentSuggestion(it), lark.got)
 	}
 }
 
@@ -428,7 +429,7 @@ func TestInboxReplyPolicyWorkbenchVersionedMirrorSend(t *testing.T) {
 			if _, err := suggestOrdinaryReplyForFixture(t, h, `{"kind":"reply","text":"Versioned synthetic Workbench mirror"}`); err != nil {
 				t.Fatal(err)
 			}
-			text := currentSuggestion(it).Text
+			text := record.CurrentSuggestion(it).Text
 			h.in.setModel(fakeModel(t, `{"category":"ordinary_coordination"}`))
 			_, err := h.Service.replyInboxFromVersion(t.Context(), it.ID, text, "feishu-workbench-synthetic-"+tc.name, true, tc.expectedVersion)
 			if tc.expectedVersion == 1 {
@@ -456,11 +457,11 @@ func TestInboxReplyPolicyFollowMergedTruncationInvalidatesDraft(t *testing.T) {
 	}
 	member := &InboxItem{ID: "lark:synthetic-truncated-member", Source: "lark", MergedInto: it.ID,
 		UpdatedAt: it.UpdatedAt.Add(time.Second), Context: strings.Repeat("R", mergeCtxMax)}
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	it.MergedFrom = append(it.MergedFrom, InboxMergeRef{ID: member.ID, Source: member.Source})
-	h.Service.inbox.items[member.ID] = member
-	h.Service.inbox.followMerged([]*InboxItem{member}, time.Now())
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.look().Items()[member.ID] = member
+	h.Service.inbox.FollowMerged([]*InboxItem{member}, time.Now())
+	h.Service.inbox.Release()
 	if !it.ReplyContextTruncated {
 		t.Fatal("followMerged discarded the member update's truncation boundary")
 	}
@@ -473,16 +474,16 @@ func TestInboxReplyPolicyFollowMergedTruncationInvalidatesDraft(t *testing.T) {
 	if got := len(calls()); got != 0 {
 		t.Fatalf("truncated followMerged context made %d model calls, want fail-closed classification without one", got)
 	}
-	if replyPolicyTestCategory(it) != "unknown" || replyPolicyTestRoute(it) != "owner_only" || replyPolicyTestContentVersion(it) != replyPolicyContentVersion(it) {
+	if replyPolicyTestCategory(it) != "unknown" || replyPolicyTestRoute(it) != "owner_only" || replyPolicyTestContentVersion(it) != record.ReplyPolicyContentVersion(it) {
 		t.Fatalf("truncated followMerged context was not classified owner-only: %+v", it)
 	}
 	restarted := New(Options{Hub: h.f, Store: func() Store { return h.st }, Logf: testLogf(t)})
 	if err := restarted.inboxReady(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	restarted.inbox.mu.Lock()
-	loaded := restarted.inbox.items[it.ID]
-	restarted.inbox.mu.Unlock()
+	restarted.inbox.Hold()
+	loaded := restarted.inbox.look().Items()[it.ID]
+	restarted.inbox.Release()
 	if loaded == nil || replyPolicyTestCategory(loaded) != "unknown" || replyPolicyTestRoute(loaded) != "owner_only" || !loaded.ReplyContextTruncated {
 		t.Fatalf("fail-closed followMerged classification was not persisted: %+v", loaded)
 	}

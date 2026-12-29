@@ -45,6 +45,7 @@ func attributeChat(c *Chat, src Source) error {
 
 // Engine runs the pipeline: archive, compress, evolve, tag, prune (docs/assistant/knowledge.md).
 type Engine struct {
+	ArchiveFence func() []ArchiveExclusion
 	// Changed is installed on Store by ObserveChanges before the pipeline starts.
 	Changed func(Change)
 	// MineObserved reports only owner identity metadata, never message contents.
@@ -134,6 +135,8 @@ type Engine struct {
 	// read now, under which nothing is pruned). A nil func means no selection at all: everything is kept for
 	// TextDays, as before it.
 	Selection func() *Selection
+	// ConsentSelection bypasses the daily outage cache for history operations.
+	ConsentSelection func() *Selection
 
 	// failed: attachment downloads that failed this run (logged once per chat); atomic, as a history import
 	// (WriteHistory) may download while the archive runs.
@@ -441,7 +444,7 @@ func (e *Engine) saveArchived(c *Chat, cursor string, n int, listed time.Time) e
 	if cur.LastAt.IsZero() {
 		cur.LastAt = listed
 	}
-	if err := e.Store.PutChat(cur); err != nil {
+	if err := e.Store.putArchivedChat(cur); err != nil {
 		e.Store.chatMu.Unlock()
 		return err
 	}

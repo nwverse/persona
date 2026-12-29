@@ -223,7 +223,7 @@ func Body(status int, code string, err error) map[string]any {
 		body["retryable"], body["delivered"] = false, "none"
 	case "conversation_deleted", "conversation_protected", "conversation_busy":
 		body["retryable"], body["delivered"] = false, "none"
-	case "invalid_token", "forbidden", "bad_request", "not_found", "method_not_allowed", "gone":
+	case "invalid_token", "forbidden", "bad_request", "not_found", "method_not_allowed", "gone", proto.CodeMachineFileBoundary:
 		body["retryable"] = false
 	case "approval_stale", "approval_not_applied", "approval_cancelled", "terminal_unreadable":
 		body["retryable"], body["delivered"] = false, "none"
@@ -294,6 +294,9 @@ func NodeCode(err error) string {
 		errors.As(err, &ne):
 		return "node_unreachable"
 	case errors.As(err, &re):
+		if re.Code == "deadline" || re.Code == "timeout" || re.Code == "node_rpc_timeout" {
+			return "timeout"
+		}
 		// RPC loses the Go error type; recognize canonical transport messages from older hops.
 		switch re.Message {
 		case context.DeadlineExceeded.Error():
@@ -327,6 +330,8 @@ func callStatus(err error) int {
 				status = http.StatusGone
 			case proto.CodeNotFound: // no such session or file there: the client asked for something that is not (#9551)
 				status = http.StatusNotFound
+			case proto.CodeMachineFileBoundary:
+				status = http.StatusForbidden
 			case "conversation_protected", proto.CodeDirectoryMissing, proto.CodeDirectoryUnavailable:
 				status = http.StatusBadRequest
 			case "internal", "node_unreachable", "node_closed", "timeout", "delivery_unknown":
@@ -411,10 +416,19 @@ func NodeSendError(w http.ResponseWriter, err error) (int, map[string]any) {
 		delete(body, "user_message")
 		attachCallUserMessage(l, machineOfWriter(w), status, code, src, body)
 	}
+	isReconnecting := errors.Is(err, ErrReconnecting) || errors.Is(err, rpc.ErrSuspended) ||
+		hasRPC && re.Code == "node_reconnecting" ||
+		hasRPC && re.Code == "" && (re.Message == ErrReconnecting.Error() || re.Message == rpc.ErrSuspended.Error())
+	isOffline := errors.Is(err, ErrOffline) || hasRPC && (re.Code == "machine_offline" || re.Code == "no_device") ||
+		hasRPC && re.Code == "" && re.Message == ErrOffline.Error() ||
+		(errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten)) && NodeCode(err) == "node_unreachable"
 	switch {
-	case errors.Is(err, ErrReconnecting), errors.Is(err, rpc.ErrSuspended),
-		hasRPC && re.Code == "node_reconnecting",
-		hasRPC && re.Code == "" && (re.Message == ErrReconnecting.Error() || re.Message == rpc.ErrSuspended.Error()):
+	case (isReconnecting || isOffline) && HasInDoubtEvidence(err):
+		status := callStatus(err)
+		body := CallStatusBody(w, status, err)
+		body["delivered"], body["retryable"] = "unknown", false
+		return status, body
+	case isReconnecting:
 		status := http.StatusServiceUnavailable
 		body := CallStatusBody(w, status, err)
 		body["code"], body["delivered"], body["retryable"] = "node_reconnecting", "none", true
@@ -422,9 +436,7 @@ func NodeSendError(w http.ResponseWriter, err error) (int, map[string]any) {
 		refreshUserMessage(status, "node_reconnecting", ErrReconnecting, body)
 		return status, body
 
-	case errors.Is(err, ErrOffline), hasRPC && (re.Code == "machine_offline" || re.Code == "no_device"),
-		hasRPC && re.Code == "" && re.Message == ErrOffline.Error(),
-		(errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten)) && NodeCode(err) == "node_unreachable":
+	case isOffline:
 		status := http.StatusServiceUnavailable
 		body := CallStatusBody(w, status, err)
 		body["code"], body["delivered"], body["retryable"] = "node_unreachable", "none", true
@@ -435,13 +447,13 @@ func NodeSendError(w http.ResponseWriter, err error) (int, map[string]any) {
 	case hasRPC && IsNodeBusyRefusal(re.Code):
 		status := http.StatusConflict
 		body := CallStatusBody(w, status, err)
-		if body["delivered"] != "unknown" {
-			body["delivered"] = "none"
-		}
-		if r, ok := data["retryable"].(bool); ok {
-			body["retryable"] = r
+		if HasInDoubtEvidence(err) {
+			body["delivered"], body["retryable"] = "unknown", false
 		} else {
-			body["retryable"] = body["delivered"] != "unknown"
+			body["delivered"], body["retryable"] = "none", true
+			if r, ok := data["retryable"].(bool); ok {
+				body["retryable"] = r
+			}
 		}
 		if reason, _ := body["reason"].(string); bridgeReasonKeys[reason] != "" {
 			detail, _ := body["detail"].(string)
@@ -499,6 +511,20 @@ func NodeSendError(w http.ResponseWriter, err error) (int, map[string]any) {
 	default:
 		return http.StatusBadGateway, CodeBody(w, http.StatusBadGateway, "", err)
 	}
+}
+
+// WriteStartUnavailable handles a reconnect or a timeout proven to precede dispatch.
+// An unanswered in-flight start must keep its own delivery outcome.
+func WriteStartUnavailable(w http.ResponseWriter, err error) bool {
+	if !errors.Is(err, ErrReconnecting) && !(errors.Is(err, rpc.ErrNotSent) && NodeCode(err) == "timeout") {
+		return false
+	}
+	if HasInDoubtEvidence(err) {
+		return false
+	}
+	status, body := NodeSendError(w, err)
+	WriteBody(w, status, body)
+	return true
 }
 
 // CallStatus writes err, a node call's error, as Call does but with status: for a route whose clients already read
@@ -879,10 +905,11 @@ var rpcFailureKeys = map[string]string{
 	"assistant_in_doubt":           "rpc-errors.in_doubt",
 	"delivery_unknown":             "rpc-errors.in_doubt",
 	// queued messages sent now (#6088)
-	"nothing_queued":        "rpc-errors.nothing_queued",
-	"send_now_unsupported":  "rpc-errors.send_now_unsupported",
-	"send_now_unrecognized": "rpc-errors.send_now_unrecognized", // #2467
-	"send_now_in_doubt":     "rpc-errors.in_doubt",
+	"nothing_queued":             "rpc-errors.nothing_queued",
+	"send_now_unsupported":       "rpc-errors.send_now_unsupported",
+	"send_now_input_unsupported": "rpc-errors.send_now_input_unsupported", // #44285: a queued item has input steer cannot forward
+	"send_now_unrecognized":      "rpc-errors.send_now_unrecognized",      // #2467
+	"send_now_in_doubt":          "rpc-errors.in_doubt",
 	// a T3 Code thread's held queue sent now (node/t3codebridge_queue.go, #30129)
 	"t3code_send_now_unmovable": "rpc-errors.t3code_send_now_unmovable",
 	"t3code_send_now_unchecked": "rpc-errors.t3code_send_now_unchecked",

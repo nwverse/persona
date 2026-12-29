@@ -818,6 +818,8 @@ func DecidePlan(current Layout, recommendation Recommendation, released Released
 	}
 
 	// Apply non-order changes first in deterministic plan order, then region order permutations, then timeline changes.
+	// When the timeline is adopted and a selected change targets the legacy fold leaf, apply the legacy fold rule
+	// before per-class timeline_changes so explicit per-class selections take precedence.
 	var selectedOrder []PlanChange
 	for _, change := range recomputed.planChanges {
 		if !selectedSet[change.changeKey] {
@@ -831,6 +833,23 @@ func DecidePlan(current Layout, recommendation Recommendation, released Released
 		applySingleChange(&next, recommendation, released, host, change)
 		if !sheetsEqual(before.baseline, next.baseline) || !sheetsEqual(before.overrides, next.overrides) || change.changeForceWriteScope.on() {
 			addScope(change.changeWriteScope)
+		}
+		if next.timeline.adoption.IsAdopted() && !change.changeEntry.IsNone() &&
+			req.reqInput.planCatalog.isLegacyFoldEntry(change.changeRegion, keyOf(change.changeEntry)) &&
+			(change.changeLeaf.leaf == "visibility" || change.changeLeaf.leaf == "binding") {
+			if foldState, ok := visibilityToLegacyFold(change.changeTarget.planVisibility); ok {
+				beforeTL := next.timeline
+				updatedTL, foldFail := outcome.Unpack(applyLegacyFoldTimeline(next.timeline, recommendation.timeline, foldState))
+				if foldFail != nil {
+					return out.Err(foldFail)
+				}
+				next.timeline = updatedTL
+				if !timelinesEqual(beforeTL, next.timeline) {
+					addScope(Scope{scope: "global"})
+					addScope(Scope{scope: "compact"})
+					addScope(Scope{scope: "regular"})
+				}
+			}
 		}
 	}
 	for _, change := range selectedOrder {
@@ -1031,6 +1050,10 @@ func planRecommendation(current Layout, recommendation Recommendation, released 
 			}
 
 			resEntry, inResolved := resolvedEntryFor(resolved, id)
+			// An entry shown at its released place because nobody chose or confirmed a visibility is not offered hidden.
+			hidden := opt.Some(ParseVisibility("hidden"))
+			keepsShipped := inResolved && recVis == hidden && resEntry.presentation.visibility != hidden &&
+				(resEntry.resolvedSource == resolvedSourceReleased() || effBucket.entry(id).presentation.visibility.IsNone())
 
 			if !scope.accepted(id, effBucket, recBucket) {
 				// Unadopted entry: binding and its required initial presentation are one indivisible option.
@@ -1097,6 +1120,9 @@ func planRecommendation(current Layout, recommendation Recommendation, released 
 					if !differs {
 						continue
 					}
+					if keepsShipped {
+						continue
+					}
 				}
 
 				changes = append(changes, PlanChange{
@@ -1120,7 +1146,7 @@ func planRecommendation(current Layout, recommendation Recommendation, released 
 			if transientVis, hasTransient := input.transientVisibilityOf(loc, id); hasTransient && curVis == opt.Some(transientVis) {
 				skipTransientVis = true
 			}
-			if !recVis.IsNone() && curVis != recVis && !skipTransientVis {
+			if !recVis.IsNone() && curVis != recVis && !skipTransientVis && !keepsShipped {
 				state := PlanStateUpdate()
 				if hasEntryVisibilityOverride(exactOverride, ancOverrides, id) {
 					state = PlanStateOverrides()

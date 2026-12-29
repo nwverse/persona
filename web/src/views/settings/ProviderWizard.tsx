@@ -47,12 +47,14 @@ import {
 } from "../../lib/launcher-presets";
 import {
   AUTH_AUTO_FEATURE,
+  applyTestedReportedModel,
   asksAuth,
   authLabel,
   AUTO_CHECK,
   autoCheckable,
   chosenAuth,
   EFFORT_LEVELS,
+  LAUNCHER_REMOTE_BASE_URLS_FEATURE,
   fallbackTitle,
   fillFromCatalog,
   formFromView,
@@ -60,15 +62,18 @@ import {
   connectProblems,
   firstConnectProblem,
   formProblems,
+  hasConfiguredRemoteBaseUrls,
   headerRuntimeHint,
   headersProblem,
   hostOf,
+  isLoopbackBaseUrl,
   mergeDiscovered,
   legacyChatClears,
   newForm,
   probeBody,
   providerBody,
   referencePending,
+  supportsRemoteBaseUrls,
   testModel,
   testText,
   withoutAutoAuth,
@@ -98,6 +103,7 @@ import { AUTO_TEST_MS, BusyLine, CheckMark, Disclosure, FIELD, INPUT, KeyField, 
 import { localBody, localFormFromLauncher, localFormFromView, localProblem, newLocalForm, type LocalForm, type RegisterFrom } from "../../lib/local-launcher";
 import { ProviderLocal } from "./ProviderLocal";
 import { ProviderPaste } from "./ProviderPaste";
+import { ProviderRemoteUrls } from "./ProviderRemoteUrls";
 import { ProviderScope } from "./ProviderScope";
 import { t } from "../../i18n";
 
@@ -311,12 +317,17 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
   const machines = useStore((s) => s.machines);
   // A provider's key may be a secret provider's reference (docs/extensions/secret-providers.md "Launcher keys").
   const keyRefs = useStore((s) => hubHas(s.features, "launcher_secret_references"));
+  // Cross-computer Base URLs (remote_base_url / machine_base_urls): only a hub that advertises the capability accepts
+  // them, so an older hub keeps the section hidden and never receives the fields (same hello-feature gate as above).
+  const remoteUrlsOn = useStore((s) => hubHas(s.features, LAUNCHER_REMOTE_BASE_URLS_FEATURE));
   // a hub that finds a gateway's sign-in method (#5329): a new gateway starts on Automatic, the choice waits under "More
   // options" and a line names the method; an older one keeps Bearer / x-api-key on the step, Bearer for a new gateway
   const autoAuth = useStore((s) => hubHas(s.features, AUTH_AUTO_FEATURE));
   const fitAuth = (x: ProviderForm) => (autoAuth ? x : withoutAutoAuth(x));
   const [scope, setScope] = useState<ScopeForm>(() => newScope());
   const [devicesOpen, setDevicesOpen] = useState(false);
+  const [remoteUrlsOpen, setRemoteUrlsOpen] = useState(false);
+  const wasLoopback = useRef(false);
   const [local, setLocal] = useState<LocalForm>(newLocalForm);
 
   // Settings keeps this component mounted when closed. A request belongs to one opening and connection,
@@ -357,7 +368,11 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
     setProbeModel("");
     setUrlTyping(false);
     // a stored provider opened from a paste: with the models it lacks, at "Choose models", or the pasted key at "Connect"
-    setF(old ? (draft ? withEditDraft(formFromView(old), draft) : formFromView(old)) : fitAuth(newForm()));
+    const openedForm = old ? (draft ? withEditDraft(formFromView(old), draft) : formFromView(old)) : fitAuth(newForm());
+    setF(openedForm);
+    const initialLoopback = supportsRemoteBaseUrls(openedForm) && isLoopbackBaseUrl(openedForm.base_url);
+    wasLoopback.current = initialLoopback;
+    setRemoteUrlsOpen(initialLoopback || hasConfiguredRemoteBaseUrls(openedForm));
     setScope(scopeFromView(old) ?? newScope());
     const from = isNew ? register : null;
     setLocal(old?.local ? localFormFromView(old) : from ? localFormFromLauncher(from) : newLocalForm());
@@ -410,8 +425,9 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
   };
 
   const set = <K extends keyof ProviderForm>(k: K) => (v: ProviderForm[K]) => setF((x) => ({ ...x, [k]: v }));
-  const problems = formProblems(f, isNew, !!old?.has_key, autoName, !!old?.has_headers);
-  const fieldProblems = connectProblems(f, isNew, !!old?.has_key, autoName);
+  const savedMachineUrlIds = useMemo(() => new Set(Object.keys(old?.machine_base_urls ?? {})), [old]);
+  const problems = formProblems(f, isNew, !!old?.has_key, autoName, !!old?.has_headers, savedMachineUrlIds, remoteUrlsOn);
+  const fieldProblems = connectProblems(f, isNew, !!old?.has_key, autoName, savedMachineUrlIds, remoteUrlsOn);
   // what a field says under it once Next was pressed (the display name's and a typed startup ID's say it as typed)
   const shownProblem = (k: ConnectField) => (tried ? fieldProblems[k] || undefined : undefined);
   // models were found for this connection: choosing them is what comes next
@@ -469,9 +485,20 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
       lastTest.current = { model, state: result.ok ? "ok" : "failed" };
       setTest(result);
       // a test sent with "Automatic" says which method worked: later probes and the save send it (a model list may
-      // answer without checking the key, so only the test's counts)
+      // answer without checking the key, so only the test's counts); a passing test that echoes a different upstream
+      // model ID records it on the tested model row unless the user already set or edited one (#43195).
       const method = result.ok ? result.auth : undefined;
-      if (method) setF((x) => (x.auth === "auto" && current() ? { ...x, auth_found: method } : x));
+      const reported = result.ok ? result.reported_model?.trim() : undefined;
+      const testedId = result.model?.trim() || model;
+      if (method || (reported && testedId)) {
+        setF((x) => {
+          if (!current()) return x;
+          const nextAuth = method && x.auth === "auto" ? method : x.auth_found;
+          const nextModels = reported && testedId ? applyTestedReportedModel(x.models, testedId, reported) : x.models;
+          if (nextAuth === x.auth_found && nextModels === x.models) return x;
+          return { ...x, auth_found: nextAuth, models: nextModels };
+        });
+      }
     };
     setTesting(true);
     setTest(null);
@@ -556,6 +583,12 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
     follow();
     return () => cancelAnimationFrame(frame);
   }, [more]);
+  // Auto-open the cross-computer address section when the main URL turns into a loopback address.
+  useEffect(() => {
+    const nowLoopback = supportsRemoteBaseUrls(f) && isLoopbackBaseUrl(f.base_url);
+    if (nowLoopback && !wasLoopback.current) setRemoteUrlsOpen(true);
+    wasLoopback.current = nowLoopback;
+  }, [f.kind, f.api, f.base_url, f.remote_base_url, f.machine_base_urls]);
   // Leaving the step is leaving the URL field (a field removed while focused never blurs).
   useEffect(() => {
     if (step !== "connect") setUrlTyping(false);
@@ -566,7 +599,7 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
     if (!flagged) return;
     const box = formRef.current?.querySelector<HTMLElement>(`[data-provider-field="${flagged.field}"]`);
     flagging.current = true;
-    box?.querySelector<HTMLElement>("input, textarea")?.focus({ preventScroll: true });
+    box?.querySelector<HTMLElement>("input, select, textarea")?.focus({ preventScroll: true });
     flagging.current = false;
     const until = performance.now() + REVEAL_MS;
     let frame = 0;
@@ -602,7 +635,7 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
         setStep("done");
         void readinessChanged();
       } else {
-        const body: Record<string, unknown> = step === "local" ? localBody(local, old) : { ...providerBody(f, old, clearLegacyChat), ...(scopeOn ? scopeBody(scope, old, machines) : {}) };
+        const body: Record<string, unknown> = step === "local" ? localBody(local, old) : { ...providerBody(f, old, clearLegacyChat, remoteUrlsOn), ...(scopeOn ? scopeBody(scope, old, machines) : {}) };
         // both answer {launcher}: a new one's startup ID and display name may be the hub's (#5029)
         const r = await api<AddResult>(isNew ? "/launchers" : `/launchers/${enc(String(body.name))}`, { method: isNew ? "POST" : "PUT", json: body });
         const name = providerTitle(r?.launcher ?? { name: String(body.name), display_name: String(body.display_name) });
@@ -638,8 +671,9 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
   const next = () => {
     const field = step === "connect" ? firstConnectProblem(fieldProblems) : null;
     if (field) {
-      // said by the field it is about, which takes the focus; a startup ID under "More options" opens it
+      // said by the field it is about, which takes the focus; folded sections open to reveal it
       if (field === "name") setMore(true);
+      if (field === "remote_base_url" || field === "machine_base_urls") setRemoteUrlsOpen(true);
       setError("");
       setTried(true);
       return setFlagged({ field });
@@ -826,6 +860,17 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
               // left for another field or the page; the window losing focus keeps the field focused, and the URL unfinished
               onBlur={(e) => !flagging.current && document.activeElement !== e.currentTarget && setUrlTyping(false)}
               hint={urlHint(f)} />
+            {remoteUrlsOn && supportsRemoteBaseUrls(f) && (
+              <ProviderRemoteUrls
+                f={f}
+                setF={setF}
+                machines={machines}
+                savedMachineUrlIds={savedMachineUrlIds}
+                open={remoteUrlsOpen}
+                onToggle={() => setRemoteUrlsOpen((o) => !o)}
+                tried={tried}
+              />
+            )}
             {asksAuth(f) && !autoAuth && authField}
             <KeyField field="api_key" error={shownProblem("api_key")} label={isNew || !old?.has_key ? "API Key" : t("settings-providerwizard.key_keep")} value={f.api_key} onChange={set("api_key")} placeholder={old?.has_key ? t("settings-providerwizard.key_set") : "sk-…"} hint={f.key_by_reference ? undefined : t("settings-providerwizard.key_hint")}
               byReference={f.key_by_reference} stored={old?.key_reference}
@@ -1404,6 +1449,28 @@ function ModelRow({ m, showEffort, isDefault, onChange, onDefault }: { m: FormMo
               ))}
             </select>
           </label></>}
+          <label className="flex min-w-0 max-w-full items-center gap-1.5 text-submeta text-ink-3">
+            <span className="whitespace-nowrap">{t("settings-providerwizard.reported_model")}</span>
+            <input
+              value={m.reported_model}
+              onChange={(e) => onChange({ reported_model: e.target.value, reported_model_manual: true })}
+              placeholder={t("settings-providerwizard.reported_model_placeholder")}
+              aria-label={t("settings-providerwizard.reported_model_aria", { id: m.id })}
+              autoComplete="off"
+              spellCheck={false}
+              className={cx(SMALL, "min-w-0 w-44 max-w-full font-mono")}
+            />
+            {m.reported_model && (
+              <button
+                type="button"
+                onClick={() => onChange({ reported_model: "", reported_model_manual: true })}
+                aria-label={t("settings-providerwizard.reported_model_clear", { id: m.id })}
+                className="touch-hit shrink-0 whitespace-nowrap rounded-chip px-1.5 py-0.5 text-submeta text-ink-3 hover:bg-hover hover:text-ink"
+              >
+                {t("settings-providerwizard.clear")}
+              </button>
+            )}
+          </label>
         </div>
       )}
     </li>

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -69,6 +70,9 @@ func (s *Service) taskRerouteWorkspace(ctx context.Context, task PlanTask, from,
 	p := placementOf(ctx)
 	if key, args, err := s.machineMatchesPlacementConstraints(ctx, task, alt); err != nil {
 		p.hit(alt.ID, key, args)
+		return false
+	}
+	if s.checkRolePipelineMachine(ctx, task, alt.ID, true, false) != nil {
 		return false
 	}
 	if task.spaceWorkspace() {
@@ -248,6 +252,8 @@ func (s *Service) taskDirectoryStatus(ctx context.Context, machine, dir string) 
 }
 
 type deferredTaskStart struct {
+	carried        assembled
+	linkedAt       time.Time // identity of the provisional link while the first prompt is in flight
 	text           string
 	images         []proto.Image
 	clientMsgID    string
@@ -278,6 +284,10 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			replayLauncher = t.verifiableAttemptLauncher()
 		}
 		defer func() { t.MachinePolicy = policy }()
+	}
+	// An earlier attempt's route: this one may not be Codex. Only a keyed start is replayed as it was.
+	if why := taskapp.DropCodexRouteNote(t.Why); t.startAttempt == nil && why != t.Why {
+		s.saveTaskWhy(ctx, t, why)
 	}
 	p := newPlacement(t.Machine, "enforce")
 	if prev := t.Placement; prev != nil && prev.isPending() && (prev.TaskID == "" && t.Reroute != nil || prev.ReasonKey == placementReasonExtension || prev.ReasonKey == placementReasonFallback) {
@@ -770,12 +780,13 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 	}
 	// Carry approved memory only after the owner confirmed this plan.
-	if memory, carried := s.handOffMemoryContext(ctx, *t, m.ID); memory != "" {
+	carried := s.handOffMemory(ctx, *t, m.ID)
+	if memory := carried.dispatch.Slot(); memory != "" {
 		background = strings.TrimSpace(background + "\n\n" + memory)
 		noteCtx, todoID := context.WithoutCancel(ctx), t.TodoID
 		defer func() {
-			if err == nil && sid != "" {
-				s.noteHandOffMemory(noteCtx, todoID, carried)
+			if err == nil && sid != "" && t.deferredStart == nil {
+				s.noteHandOffMemory(noteCtx, t.Supervisor, todoID, carried)
 			}
 		}()
 	}
@@ -868,10 +879,10 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		params["in_pane"] = t.inPane
 	}
 	var res struct {
-		Session  proto.Session            `json:"session"`
-		Terminal *devicewire.TaskTerminal `json:"task_terminal,omitempty"`
-		// What an engine that runs only its own launchers ran in place of what was asked (#8140).
-		Instead *proto.StartInstead `json:"instead"`
+		Session                       proto.Session            `json:"session"`
+		Terminal                      *devicewire.TaskTerminal `json:"task_terminal,omitempty"`
+		Instead                       *proto.StartInstead      `json:"instead"`
+		ReadonlyReportChannelVerified *bool                    `json:"readonly_report_channel_verified,omitempty"`
 	}
 	picked, _ := params["launcher"].(string)
 	target := dc.ResolveStartTarget(ctx, s.store(), params, t.run != nil || t.HandoffID != "", t.StartOpID)
@@ -938,6 +949,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if assistantwire.TaskEnforcesReadonly(t.Readonly, t.Resolved) {
 		params["enforce_readonly"] = true
 	}
+	if len(t.ToolEnv) > 0 {
+		params["tool_env"] = maps.Clone(t.ToolEnv)
+	}
 	if t.BoundaryConstraints.Active() {
 		if err := s.requireNodeBoundary(m, t.BoundaryConstraints); err != nil {
 			return "", "", err
@@ -962,7 +976,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		if params["enforce_readonly"] == true {
 			permMode = proto.ModeDefault
 		}
-		t.deferredStart = &deferredTaskStart{text: deferredText, images: append([]proto.Image(nil), deferredImages...), clientMsgID: clientMsgID, permissionMode: permMode}
+		t.deferredStart = &deferredTaskStart{carried: carried, text: deferredText, images: append([]proto.Image(nil), deferredImages...), clientMsgID: clientMsgID, permissionMode: permMode}
 	}
 	budgetReserved, budgetCtx := false, ctx
 	callNode := func() error {
@@ -1005,9 +1019,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		if spawn, ok := ctx.Value(taskSpawnLaunchKey{}).(assistantwire.LaunchCallerInput); ok {
 			taskSrcMachine, taskSrcSessions = s.canonical(spawn.ParentMachine), append([]string{spawn.ParentSession}, taskSrcSessions...)
 		}
-		s.autonomyEngine().PropagateAndAttachTaskTaint(ctx, taskSrcMachine, taskSrcSessions, todo.InboxItem, facts.Origin, builtPrompt, params, time.Now())
+		s.autonomyEngine().PropagateAndAttachTaskTaint(ctx, taskSrcMachine, taskSrcSessions, todo.InboxItem, facts.Origin, carried.dispatch.Inspect(builtPrompt), params, time.Now())
 		deferredText = agentprompt.DeferredTaskPrompt(prompt, params)
-		bindCtx := context.WithValue(budgetCtx, placementBindKey{}, p)
+		bindCtx := context.WithValue(carried.dispatch.Bind(budgetCtx), placementBindKey{}, p)
 		if req, ok := sharedelegation.ConsumeTaskDelegation(&shareDel, &s.humanSent.planGrants, t.planID, t.planIndex, t.TodoID, retry, t.reconnectReplay, s.supportsTodoCreationID(m)); ok {
 			bindCtx = devicewire.WithShareDelegation(bindCtx, req)
 		}
@@ -1023,7 +1037,11 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if t.spawnedSubagent || ctx.Value(taskSpawnLaunchKey{}) != nil {
 		noticeTodoID = ""
 	}
-	start := func() error { return s.startWithCodexRouteNotice(ctx, noticeTodoID, fit.Agent, params, callNode) }
+	start := func() error {
+		return s.startWithCodexRoute(noticeTodoID, fit.Agent, params, callNode, func() {
+			s.saveTaskWhy(ctx, t, placementrank.AppendWhyNote(t.Why, i18n.T(s.lang(ctx), taskapp.CodexRouteNoticeKey)))
+		})
+	}
 	sentAt := time.Now()
 	err = start()
 	// Extras the agent it landed on cannot have (ultracode #3596, a start goal: start_defaults.go) are each dropped
@@ -1228,16 +1246,13 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	// asked for (#8140): the task names what runs, and its why says so.
 	if note := s.models().StartInsteadNote(ctx, m, res.Instead, res.Session); note != "" {
 		if res.Instead.Launcher != "" && ran != picked {
-			t.Launcher, t.Tier = ran, ""
-			t.startNamed.Launcher = true
+			t.Launcher, t.Tier, t.startNamed.Launcher = ran, "", true
 		}
 		if res.Instead.Model != "" {
-			t.Model = ""
-			t.startNamed.NoModel = true
+			t.Model, t.startNamed.NoModel = "", true
 		}
 		if res.Instead.Effort != "" {
-			t.Effort = res.Session.Effort
-			t.startNamed.Effort = true
+			t.Effort, t.startNamed.Effort = res.Session.Effort, true
 		}
 		t.noteWhy(note)
 	}
@@ -1248,6 +1263,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			t.callerPick.Ultracode = models.CopyBool(t.Ultracode) // nor a policy's later rule: off is the task's own now
 		}
 		t.noteWhy(i18n.T(s.lang(ctx), "assistant-tasks.ultracode_skipped", i18n.Args{"reason": skipped}))
+	}
+	if res.ReadonlyReportChannelVerified != nil {
+		t.verifiedReportChannel = *res.ReadonlyReportChannelVerified
 	}
 	t.dispatchTarget = target
 	return finish(m.ID, res.Session, false)
@@ -1301,60 +1319,45 @@ func (s *Service) updatePlanTask(ctx context.Context, planID string, i int, t Pl
 	}
 }
 
-// A typed pre-launch refusal is safe to retry once the task's conversations have
-// the fallback notice. Never replay an uncertain start.
-// Under bypassPermissions approvals never go to the terminal, so announce the
-// fallback up front without writing a chat notice. Worker-spawned subagents pass
-// an empty todoID so they never emit duplicate parent-task notices.
-func (s *Service) startWithCodexRouteNotice(ctx context.Context, todoID, agent string, params map[string]any, start func() error) error {
+// startWithCodexRoute runs start, calling asksInTerminal once when Codex falls back to a terminal its approvals and
+// questions wait in: a note for the task, never a conversation row. plan and bypassPermissions starts never ask
+// (enforce_readonly under another mode can); worker-spawned subagents (an empty todoID) are their parent's business.
+// A typed pre-launch refusal is safe to retry; never replay an uncertain start.
+func (s *Service) startWithCodexRoute(todoID, agent string, params map[string]any, start func() error, asksInTerminal func()) error {
 	effort, _ := params["effort"].(string)
 	if agent != "codex" || effort == "" || params["codex_effort_fallback"] == proto.CodexFallbackAnnounced {
 		return start()
 	}
-	if mode, _ := params["permission_mode"].(string); strings.TrimSpace(mode) == "bypassPermissions" {
+	mode, _ := params["permission_mode"].(string)
+	mode = strings.TrimSpace(mode)
+	if mode == proto.ModeBypass {
 		params["codex_effort_fallback"] = proto.CodexFallbackAnnounced
 		return start()
 	}
-	if todoID == "" {
+	// Without the parameter the node picks the same route and falls back in one call.
+	if todoID == "" || mode == proto.ModePlan {
 		return start()
 	}
 	params["codex_effort_fallback"] = proto.CodexFallbackNotify
 	err := start()
-	if !refusedWith(err, proto.CodeCodexEffortTerminal) {
+	if task, ok := s.todoNow(todoID); !refusedWith(err, proto.CodeCodexEffortTerminal) || !ok || task.DoneAt != nil {
 		return err
-	}
-	task, ok := s.todoNow(todoID)
-	if !ok || task.DoneAt != nil {
-		return err
-	}
-	notice := noticeBody{Text: i18n.T(s.lang(ctx), codexRouteNoticeKey)}
-	if _, err := s.appendFeedOnce(ctx, codexRouteNoticeFeedID(task.Origin, todoID), task.Origin, feedNotice, todoID, notice); err != nil {
-		return err
-	}
-	if v := task.Supervision; v != nil && v.Supervisor != "" && v.Supervisor != task.Origin {
-		if _, err := s.appendFeedOnce(ctx, codexRouteNoticeFeedID(v.Supervisor, todoID), v.Supervisor, feedNotice, todoID, notice); err != nil {
-			return err
-		}
 	}
 	params["codex_effort_fallback"] = proto.CodexFallbackAnnounced
+	asksInTerminal()
 	return start()
 }
 
-const codexRouteNoticeKey = taskapp.CodexRouteNoticeKey
-
-func codexRouteNoticeFeedID(conversation, todoID string) string {
-	return taskapp.CodexRouteNoticeFeedID(conversation, todoID)
+// saveTaskWhy sets t's reason line, on its stored card too: a settlement may never come, or see no change to save.
+func (s *Service) saveTaskWhy(ctx context.Context, t *PlanTask, why string) {
+	t.Why = why
+	if t.planID != "" {
+		patchSettlementTask(s, ctx, t.planID, t.planIndex, *t, "save the reason line", func(pt *PlanTask) { pt.Why = why })
+	}
 }
 
 func isCodexRouteProgress(p *TaskProgress) bool {
 	return p != nil && taskapp.IsCodexRouteProgress(p.Kind, p.Text)
-}
-
-func readTaskNotice(item FeedItem) FeedItem {
-	if taskapp.IsLegacyCodexReportFeed(item.Kind, item.Ref, item.Body) {
-		item.Kind = feedNotice
-	}
-	return item
 }
 
 // taskKeep is what a start of t keeps of its previous Agent: the dispatch its plan recorded (a retry, a queued or
@@ -1464,7 +1467,7 @@ func (s *Service) resolvePlanTask(ctx context.Context, t *PlanTask, draftFn func
 	if t.ExecutionDecisionID != "" && permconfirm.CheckSelection(t.Runtime, t.Channel, resolved) != nil {
 		return assistantwire.ResolvedLaunchWire{}, pick, models.StartAgent{}, nil, permconfirm.ErrExecutionPermissionChanged
 	}
-	if t.Resolved != nil && !t.Resolved.SameExplicitChoices(resolved) {
+	if t.Resolved != nil && !t.Resolved.SameExplicitChoicesForModel(resolved, t.Model) {
 		return assistantwire.ResolvedLaunchWire{}, pick, models.StartAgent{}, nil, errors.New("resolved launch drifted from explicit preflight choices")
 	}
 	cp, params := resolved.WithReadonlyMode(readonlyModeOf(s.settings(ctx))), map[string]any{}

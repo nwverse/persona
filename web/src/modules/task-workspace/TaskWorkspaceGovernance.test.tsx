@@ -10,6 +10,11 @@ import { reset } from "../../lib/store";
 import { buildCausalTraceView, clearWorkspaceCache, type WorkspaceTaskTrace } from "./api";
 import { TaskWorkspaceBoard } from "./TaskWorkspaceBoard";
 import { TaskWorkspaceDetailContext } from "./TaskWorkspaceDetailContext";
+import {
+  WorkspaceDecisionsPanel,
+  WorkspaceMaintenancePanel,
+  WorkspaceMergeTrainPanel,
+} from "./TaskWorkspaceGovernance";
 import { useTaskTitleHydration } from "./useTaskTitleHydration";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -1061,5 +1066,449 @@ describe("useTaskTitleHydration batched cold reads", () => {
     expect(host.querySelector('[data-testid="title-todo_5"]')?.textContent).toBe("Title todo_5");
     expect(host.querySelector('[data-testid="title-todo_6"]')?.textContent).toBe("Title todo_6");
     expect(requested).toHaveLength(6);
+  });
+
+  it("keeps in-flight reads alive across unrelated knownTasks churn and additive taskIds updates, and drains newly queued IDs", async () => {
+    const requested: string[] = [];
+    const signals = new Map<string, AbortSignal[]>();
+    const resolvers = new Map<string, (res: Response) => void>();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = new URL(input, "http://hub.example.com");
+        const id = url.pathname.split("/").pop() ?? "";
+        requested.push(id);
+        const list = signals.get(id) ?? [];
+        if (init?.signal) list.push(init.signal);
+        signals.set(id, list);
+        return new Promise<Response>((resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("aborted", "AbortError"));
+          });
+          resolvers.set(id, resolve);
+        });
+      }),
+    );
+
+    const makeSummary = (id: string, title: string): TaskSummary => ({
+      id: taskID(id),
+      manager: taskManagerID("team-mgr"),
+      title: title as never,
+      phase: "working",
+      updated_at: "2026-12-01T11:00:00Z",
+    });
+
+    function Harness({
+      ids,
+      knownTasks,
+      manager = "team-mgr",
+    }: {
+      ids: string[];
+      knownTasks?: ReadonlyMap<string, TaskSummary>;
+      manager?: string;
+    }) {
+      const { resolveTaskTitle } = useTaskTitleHydration({
+        taskIds: ids,
+        manager,
+        owner: credentialOwner(),
+        knownTasks,
+        maxBatch: 2,
+      });
+      return (
+        <div>
+          {ids.map((id) => (
+            <span key={id} data-testid={`live-${id}`}>
+              {resolveTaskTitle(id)}
+            </span>
+          ))}
+        </div>
+      );
+    }
+
+    const knownA = new Map([["todo_other", makeSummary("todo_other", "Other A")]]);
+    act(() => root.render(<Harness ids={["todo_a1", "todo_a2"]} knownTasks={knownA} />));
+    await flush();
+    expect(requested).toEqual(["todo_a1", "todo_a2"]);
+    expect(signals.get("todo_a1")?.[0]?.aborted).toBe(false);
+    expect(signals.get("todo_a2")?.[0]?.aborted).toBe(false);
+
+    // Unrelated knownTasks map rebuild must NOT abort in-flight cold reads or duplicate fetches.
+    const knownB = new Map([["todo_other", makeSummary("todo_other", "Other B")]]);
+    act(() => root.render(<Harness ids={["todo_a1", "todo_a2"]} knownTasks={knownB} />));
+    await flush();
+    expect(signals.get("todo_a1")?.[0]?.aborted).toBe(false);
+    expect(signals.get("todo_a2")?.[0]?.aborted).toBe(false);
+    expect(requested).toEqual(["todo_a1", "todo_a2"]);
+
+    // Appending a new ID while batch 1 is full must NOT abort todo_a1/todo_a2, and must queue todo_a3 for follow-up.
+    act(() => root.render(<Harness ids={["todo_a1", "todo_a2", "todo_a3"]} knownTasks={knownB} />));
+    await flush();
+    expect(signals.get("todo_a1")?.[0]?.aborted).toBe(false);
+    expect(signals.get("todo_a2")?.[0]?.aborted).toBe(false);
+    expect(requested).toEqual(["todo_a1", "todo_a2"]);
+
+    // Resolving batch 1 automatically starts todo_a3 without re-requesting todo_a1/todo_a2.
+    for (const id of ["todo_a1", "todo_a2"]) {
+      resolvers.get(id)?.(
+        new Response(
+          JSON.stringify({
+            task: { ...BASE_DETAIL.task, id, title: `Title ${id}` },
+            criteria: [],
+            rounds: [],
+            decisions: [],
+            links: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    }
+    await flush();
+    expect(requested).toEqual(["todo_a1", "todo_a2", "todo_a3"]);
+
+    // Removing an in-flight ID aborts only that removed ID.
+    act(() => root.render(<Harness ids={["todo_a1", "todo_a2"]} knownTasks={knownB} />));
+    await flush();
+    expect(signals.get("todo_a3")?.[0]?.aborted).toBe(true);
+    expect(host.querySelector('[data-testid="live-todo_a1"]')?.textContent).toBe("Title todo_a1");
+    expect(host.querySelector('[data-testid="live-todo_a2"]')?.textContent).toBe("Title todo_a2");
+
+    // Switching manager scope aborts in-flight reads for the previous scope.
+    act(() => root.render(<Harness ids={["todo_a1", "todo_a2", "todo_a4"]} knownTasks={knownB} manager="team-mgr" />));
+    await flush();
+    expect(signals.get("todo_a4")?.[0]?.aborted).toBe(false);
+    act(() => root.render(<Harness ids={["todo_a1", "todo_a2", "todo_a4"]} knownTasks={knownB} manager="other-mgr" />));
+    await flush();
+    expect(signals.get("todo_a4")?.[0]?.aborted).toBe(true);
+  });
+
+  it("clamps non-finite maxBatch to the default cap instead of issuing unbounded reads", async () => {
+    const requested: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = new URL(input, "http://hub.example.com");
+        requested.push(url.pathname.split("/").pop() ?? "");
+        return new Promise<Response>(() => {});
+      }),
+    );
+
+    const ids = Array.from({ length: 20 }, (_, i) => `todo_cap_${i + 1}`);
+    function Harness() {
+      useTaskTitleHydration({
+        taskIds: ids,
+        manager: "cap-mgr",
+        owner: credentialOwner(),
+        maxBatch: Number.NaN,
+      });
+      return <div />;
+    }
+
+    act(() => root.render(<Harness />));
+    await flush();
+    expect(requested).toHaveLength(16);
+  });
+});
+
+describe("TaskWorkspaceGovernance manager-switch isolation", () => {
+  it("clears previous manager decisions immediately on switch and ignores late batch receipts", async () => {
+    let resolveGroupsB!: (res: Response) => void;
+    let resolveBatchA!: (res: Response) => void;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = new URL(input, "http://hub.example.com");
+        const headers = new Headers(init?.headers);
+        const mgr = headers.get(MANAGER_HEADER);
+        if (url.pathname === "/api/v1/modules/task-workspace/decisions/groups") {
+          if (mgr === "mgr-a") {
+            return json({
+              total_pending: 1,
+              groups: [
+                {
+                  key: "singleton:todo_mgr_a",
+                  cause_kind: "singleton",
+                  label: "Mgr A ask",
+                  count: 1,
+                  items: [
+                    {
+                      task_id: "todo_mgr_a",
+                      ask_id: "ask-a",
+                      asked_at: "2026-12-01T10:00:00Z",
+                      ask: {
+                        verdict: "needs_user",
+                        question: "Ship Mgr A?",
+                        options: [{ label: "Ship" }],
+                      },
+                    },
+                  ],
+                },
+              ],
+            });
+          }
+          return new Promise<Response>((resolve) => {
+            resolveGroupsB = resolve;
+          });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/decisions/batch" && init?.method === "POST") {
+          return new Promise<Response>((resolve) => {
+            resolveBatchA = resolve;
+          });
+        }
+        return json({});
+      }),
+    );
+
+    const owner = credentialOwner();
+    act(() =>
+      root.render(
+        <WorkspaceDecisionsPanel
+          manager="mgr-a"
+          owner={owner}
+          canWrite
+          refreshTick={0}
+          resolveTitle={(id) => id}
+          onSelectTask={vi.fn()}
+          onMutated={vi.fn()}
+        />,
+      ),
+    );
+    await flush();
+    expect(host.querySelector('[data-testid="tw-decision-item"][data-task-id="todo_mgr_a"]')).not.toBeNull();
+
+    // Start quick-option batch submit on mgr-a (stays in flight).
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-decision-quick-todo_mgr_a-Ship"]')!.click());
+    await flush();
+
+    // Switch to mgr-b while mgr-b's decision groups and mgr-a's batch submit are both in flight.
+    act(() =>
+      root.render(
+        <WorkspaceDecisionsPanel
+          manager="mgr-b"
+          owner={owner}
+          canWrite
+          refreshTick={0}
+          resolveTitle={(id) => id}
+          onSelectTask={vi.fn()}
+          onMutated={vi.fn()}
+        />,
+      ),
+    );
+    expect(host.querySelector('[data-testid="tw-decision-item"]')).toBeNull();
+    expect(host.querySelector('[data-testid="tw-decisions-empty"]')).toBeNull();
+
+    // Resolve mgr-b groups first: quick option must be enabled, not blocked by mgr-a's pending batch.
+    resolveGroupsB(
+      new Response(
+        JSON.stringify({
+          total_pending: 1,
+          groups: [
+            {
+              key: "singleton:todo_mgr_b",
+              cause_kind: "singleton",
+              label: "Mgr B ask",
+              count: 1,
+              items: [
+                {
+                  task_id: "todo_mgr_b",
+                  ask_id: "ask-b",
+                  asked_at: "2026-12-01T11:00:00Z",
+                  ask: {
+                    verdict: "needs_user",
+                    question: "Ship Mgr B?",
+                    options: [{ label: "Wait" }],
+                  },
+                },
+              ],
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    await flush();
+    const btnB = host.querySelector<HTMLButtonElement>('[data-testid="tw-decision-quick-todo_mgr_b-Wait"]')!;
+    expect(btnB).not.toBeNull();
+    expect(btnB.disabled).toBe(false);
+
+    // Late batch receipt from mgr-a must not appear under mgr-b.
+    resolveBatchA(
+      new Response(
+        JSON.stringify({ succeeded: 1, failed: 0, results: [{ task_id: "todo_mgr_a", ok: true }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    await flush();
+    expect(host.querySelector('[data-testid="tw-decisions-receipt"]')).toBeNull();
+  });
+
+  it("deduplicates synchronous maintenance clicks and ignores stale manager retitle previews", async () => {
+    let retitleCalls = 0;
+    let resolveRetitleA!: (res: Response) => void;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = new URL(input, "http://hub.example.com");
+        if (url.pathname === "/api/v1/modules/task-workspace/retitle" && init?.method === "POST") {
+          retitleCalls++;
+          return new Promise<Response>((resolve) => {
+            resolveRetitleA = resolve;
+          });
+        }
+        return json({});
+      }),
+    );
+
+    const owner = credentialOwner();
+    act(() =>
+      root.render(
+        <WorkspaceMaintenancePanel
+          manager="mgr-a"
+          owner={owner}
+          canWrite
+          taskOptions={[]}
+          directionOptions={[]}
+          onSelectTask={vi.fn()}
+          onMutated={vi.fn()}
+        />,
+      ),
+    );
+    await flush();
+
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-maint-tab-retitle"]')!.click());
+    const previewBtn = host.querySelector<HTMLButtonElement>('[data-testid="tw-retitle-preview-btn"]')!;
+    act(() => {
+      previewBtn.click();
+      previewBtn.click();
+    });
+    await flush();
+    expect(retitleCalls).toBe(1);
+
+    // Switch to mgr-b while mgr-a's preview is still in flight.
+    act(() =>
+      root.render(
+        <WorkspaceMaintenancePanel
+          manager="mgr-b"
+          owner={owner}
+          canWrite
+          taskOptions={[]}
+          directionOptions={[]}
+          onSelectTask={vi.fn()}
+          onMutated={vi.fn()}
+        />,
+      ),
+    );
+    await flush();
+    expect(host.querySelector<HTMLButtonElement>('[data-testid="tw-retitle-preview-btn"]')!.disabled).toBe(false);
+
+    // Late preview from mgr-a must not populate mgr-b's panel.
+    resolveRetitleA(
+      new Response(
+        JSON.stringify({
+          dry_run: true,
+          todos: [{ id: "todo_mgr_a", old_title: "Old A", new_title: "New A" }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    await flush();
+    expect(host.querySelector('[data-testid="tw-retitle-preview-list"]')).toBeNull();
+  });
+
+  it("clears previous manager merge train snapshot immediately when switching managers", async () => {
+    let resolveTrainB!: (res: Response) => void;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = new URL(input, "http://hub.example.com");
+        const headers = new Headers(init?.headers);
+        const mgr = headers.get(MANAGER_HEADER);
+        if (url.pathname === "/api/v1/modules/task-workspace/mergetrain") {
+          if (mgr === "mgr-a") {
+            return json({
+              repos: [
+                {
+                  repo_key: "example/alpha",
+                  head: {
+                    todo_id: "todo_a",
+                    pr_number: 11,
+                    state: "active",
+                    policy: "auto_merge",
+                    approved: true,
+                    position: 1,
+                    conflicts: false,
+                  },
+                  queue: [],
+                },
+              ],
+              by_todo: {},
+            });
+          }
+          return new Promise<Response>((resolve) => {
+            resolveTrainB = resolve;
+          });
+        }
+        return json({});
+      }),
+    );
+
+    const owner = credentialOwner();
+    act(() =>
+      root.render(
+        <WorkspaceMergeTrainPanel
+          manager="mgr-a"
+          owner={owner}
+          refreshTick={0}
+          resolveTitle={(id) => id}
+          onSelectTask={vi.fn()}
+        />,
+      ),
+    );
+    await flush();
+    expect(host.querySelector('[data-testid="tw-mergetrain-repo"]')?.textContent).toContain("example/alpha");
+
+    // Cold switch to mgr-b: must not display mgr-a's merge train or flash empty while loading.
+    act(() =>
+      root.render(
+        <WorkspaceMergeTrainPanel
+          manager="mgr-b"
+          owner={owner}
+          refreshTick={0}
+          resolveTitle={(id) => id}
+          onSelectTask={vi.fn()}
+        />,
+      ),
+    );
+    expect(host.querySelector('[data-testid="tw-mergetrain-repo"]')).toBeNull();
+    expect(host.querySelector('[data-testid="tw-mergetrain-empty"]')).toBeNull();
+
+    resolveTrainB(
+      new Response(
+        JSON.stringify({
+          repos: [
+            {
+              repo_key: "example/beta",
+              head: {
+                todo_id: "todo_b",
+                pr_number: 22,
+                state: "active",
+                policy: "auto_merge",
+                approved: true,
+                position: 1,
+                conflicts: false,
+              },
+              queue: [],
+            },
+          ],
+          by_todo: {},
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    await flush();
+    expect(host.querySelector('[data-testid="tw-mergetrain-repo"]')?.textContent).toContain("example/beta");
   });
 });

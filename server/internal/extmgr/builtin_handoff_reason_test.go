@@ -3,13 +3,16 @@ package extmgr
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/autohandoff"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
@@ -53,35 +56,13 @@ func TestMarketHandoffStates(t *testing.T) {
 	})
 	t.Run("saved, on and granted, but the market has no such package", func(t *testing.T) {
 		h, phone, _, _ := autoHandoffHub(t, true)
-		if page, list := handoffShown(t, h, phone, standardID); page != handoffNotOffered || list != handoffNotOffered {
+		if page, list := handoffShown(t, h, phone, standardID); page != autohandoff.NotOffered || list != autohandoff.NotOffered {
 			t.Fatalf("handoff = %q, %q", page, list)
 		}
 	})
 	t.Run("the market package asks for more", func(t *testing.T) {
 		h, phone, reg, _ := autoHandoffHub(t, true)
-		dir := fixtureMarketDir(t, "9.9.9")
-		path := filepath.Join(dir, extension.ManifestFile)
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var m map[string]any
-		if err := json.Unmarshal(raw, &m); err != nil {
-			t.Fatal(err)
-		}
-		permissions, _ := m["permissions"].(map[string]any)
-		if permissions == nil {
-			permissions = map[string]any{}
-		}
-		permissions["network"] = []string{"more.example.com"}
-		m["permissions"] = permissions
-		if raw, err = json.Marshal(m); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, raw, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		publishFixtureMarket(t, h, phone, dir)
+		publishFixtureMarket(t, h, phone, moreNetworkDir(t))
 		h.extensionUpgrades().upgrade(t.Context())
 		if got := reg.SnapshotExact(standardID).Record.Source; got != extension.SourceBuiltin {
 			t.Fatalf("source = %q: more permissions went in unasked", got)
@@ -96,25 +77,26 @@ func TestMarketHandoffStates(t *testing.T) {
 			t.Fatal(err)
 		}
 		publishFixtureMarket(t, h, phone, fixtureMarketDir(t, "9.9.9"))
-		if page, list := handoffShown(t, h, phone, standardID); page != handoffDisabled || list != handoffDisabled {
+		if page, list := handoffShown(t, h, phone, standardID); page != autohandoff.Disabled || list != autohandoff.Disabled {
 			t.Fatalf("handoff = %q, %q", page, list)
 		}
 	})
-	t.Run("on by default and never saved", func(t *testing.T) {
-		h, phone, reg, store := autoHandoffHub(t, true, false)
+	t.Run("on by default and never saved: goes in by itself", func(t *testing.T) {
+		h, phone, store := unsavedBuiltinHub(t, true)
 		publishFixtureMarket(t, h, phone, fixtureMarketDir(t, "9.9.9"))
-		if p := reg.SnapshotExact(standardID); !p.Record.Enabled || !p.Record.MemoryOnlyBuiltin() {
-			t.Fatalf("not a running, never saved built-in: %+v", p.Record)
-		}
-		h.extensionUpgrades().upgrade(t.Context())
-		if page, list := handoffShown(t, h, phone, standardID); page != handoffNotSaved || list != handoffNotSaved {
+		if page, list := handoffShown(t, h, phone, standardID); page != upgradeAvailable || list != upgradeAvailable {
 			t.Fatalf("handoff = %q, %q", page, list)
 		}
-		store.mu.Lock()
-		defer store.mu.Unlock()
-		if row, saved := store.rows[standardID]; saved {
-			t.Fatalf("a look installed it: %+v", row)
+		requireNoRow(t, store) // saved only when the package goes in
+	})
+	t.Run("never saved, with settings an uninstall left", func(t *testing.T) {
+		h, phone, store := unsavedBuiltinHub(t, true, true)
+		publishFixtureMarket(t, h, phone, fixtureMarketDir(t, "9.9.9"))
+		h.extensionUpgrades().upgrade(t.Context())
+		if page, list := handoffShown(t, h, phone, standardID); page != autohandoff.NotSaved || list != autohandoff.NotSaved {
+			t.Fatalf("handoff = %q, %q", page, list)
 		}
+		requireNoRow(t, store)
 	})
 	t.Run("off by default and never saved", func(t *testing.T) {
 		h, phone, store := unsavedBuiltinHub(t, false)
@@ -122,7 +104,7 @@ func TestMarketHandoffStates(t *testing.T) {
 		if p := h.extensions.reg.SnapshotExact(standardID); p.Record.Enabled || !p.Record.MemoryOnlyBuiltin() {
 			t.Fatalf("not a switched-off, never saved built-in: %+v", p.Record)
 		}
-		if page, list := handoffShown(t, h, phone, standardID); page != handoffDisabled || list != handoffDisabled {
+		if page, list := handoffShown(t, h, phone, standardID); page != autohandoff.Disabled || list != autohandoff.Disabled {
 			t.Fatalf("handoff = %q, %q", page, list)
 		}
 		if review := reviewShown(t, h, phone, ""); len(review.HandoffReview) != 0 {
@@ -139,35 +121,35 @@ func TestMarketHandoffStates(t *testing.T) {
 		h.SyncModules(moduleswitch.Off(id))
 		h.store = &marketTestStore{extensionStore: newExtensionStore()}
 		startTestExtensions(t, h)
-		if page, list := handoffShown(t, h, deviceToken("dev_phone", roleFull), id); page != "" || list != handoffModuleOff {
+		if page, list := handoffShown(t, h, deviceToken("dev_phone", roleFull), id); page != "" || list != autohandoff.ModuleOff {
 			t.Fatalf("handoff = %q, %q", page, list)
 		}
 	})
 	t.Run("module switched off while running", func(t *testing.T) {
 		h, phone, reg, _ := autoHandoffHub(t, true)
 		reg.HoldModule(standardID, true)
-		if _, list := handoffShown(t, h, phone, standardID); list != handoffModuleOff {
+		if _, list := handoffShown(t, h, phone, standardID); list != autohandoff.ModuleOff {
 			t.Fatalf("handoff = %q", list)
 		}
 		reg.HoldModule(standardID, false)
-		if page, list := handoffShown(t, h, phone, standardID); page != handoffNotOffered || list != handoffNotOffered {
+		if page, list := handoffShown(t, h, phone, standardID); page != autohandoff.NotOffered || list != autohandoff.NotOffered {
 			t.Fatalf("switched on again: %q, %q", page, list)
 		}
 	})
 	t.Run("voice written in hub.json", func(t *testing.T) {
 		h := voiceHub(t, newExtensionStore(), voiceEntry("talk"))
 		phone := deviceToken("dev_phone", roleFull)
-		if page, list := handoffShown(t, h, phone, "talk"); page != handoffHubJSON || list != handoffHubJSON {
+		if page, list := handoffShown(t, h, phone, "talk"); page != autohandoff.HubJSON || list != autohandoff.HubJSON {
 			t.Fatalf("handoff = %q, %q", page, list)
 		}
 	})
 	t.Run("voice from its form, and a built-in with no package", func(t *testing.T) {
 		h := voiceHub(t, newExtensionStore())
 		phone := deviceToken("dev_phone", roleFull)
-		if page, list := handoffShown(t, h, phone, voiceExtensionID); page != handoffManual || list != handoffManual {
+		if page, list := handoffShown(t, h, phone, voiceExtensionID); page != autohandoff.Manual || list != autohandoff.Manual {
 			t.Fatalf("voice = %q, %q", page, list)
 		}
-		if page, list := handoffShown(t, h, phone, "cua"); page != handoffBuiltinOnly || list != handoffBuiltinOnly {
+		if page, list := handoffShown(t, h, phone, "cua"); page != autohandoff.BuiltinOnly || list != autohandoff.BuiltinOnly {
 			t.Fatalf("cua = %q, %q", page, list)
 		}
 	})
@@ -176,17 +158,13 @@ func TestMarketHandoffStates(t *testing.T) {
 // A build that adds a permission to a built-in under the same version keeps the program running on what the owner
 // approved, leaves its row alone and holds the handoff. It used to say nothing about it: second-opinion and
 // weekly-review stayed built in after their manifests gained models.catalog.read (#37341). Approving the permission
-// is all the handoff waits for.
+// releases the handoff to a package with the same capabilities.
 func TestMarketHandoffWaitsForAPermissionTheBuiltinGained(t *testing.T) {
 	const gained = "models.catalog.read"
 	for _, id := range []string{"second-opinion", "weekly-review"} {
 		t.Run(id, func(t *testing.T) {
 			ctx := t.Context()
 			h, current, market, rec := realAutoHandoffHub(t, id, true)
-			// The helper's owner switch started the program, which reads the registry this test replaces.
-			if hp := h.extensions.get(id); hp != nil && hp.proc != nil {
-				hp.proc.Stop()
-			}
 			store := h.store.(*marketTestStore)
 			raw, err := os.ReadFile(filepath.Join("../../extensions", id, "manifest.json"))
 			if err != nil {
@@ -197,12 +175,7 @@ func TestMarketHandoffWaitsForAPermissionTheBuiltinGained(t *testing.T) {
 				t.Fatal(err)
 			}
 			permissions := older["permissions"].(map[string]any)
-			var hub []any
-			for _, scope := range permissions["hub"].([]any) {
-				if scope != gained {
-					hub = append(hub, scope)
-				}
-			}
+			hub := slices.DeleteFunc(slices.Clone(permissions["hub"].([]any)), func(scope any) bool { return scope == gained })
 			if len(hub) == len(permissions["hub"].([]any)) {
 				t.Fatalf("the manifest no longer asks for %s", gained)
 			}
@@ -212,18 +185,7 @@ func TestMarketHandoffWaitsForAPermissionTheBuiltinGained(t *testing.T) {
 				t.Fatal(err)
 			}
 			start := func(manifest []byte) *extension.Registry {
-				reg := extension.NewRegistry(h.extensions.root, store, nil, h.build.Number)
-				desc := builtinext.StandardExtension{Module: id, Subcommand: id, Manifest: manifest, AutoHandoff: true}
-				if err := h.addStandardBuiltin(reg, desc); err != nil {
-					t.Fatal(err)
-				}
-				if err := reg.Load(ctx); err != nil {
-					t.Fatal(err)
-				}
-				h.extensions.mu.Lock()
-				h.extensions.reg = reg
-				h.extensions.mu.Unlock()
-				return reg
+				return restartWithBuiltin(t, h, id, builtinext.StandardExtension{Module: id, Subcommand: id, Manifest: manifest, AutoHandoff: true})
 			}
 			store.mu.Lock()
 			delete(store.rows, id)
@@ -248,10 +210,24 @@ func TestMarketHandoffWaitsForAPermissionTheBuiltinGained(t *testing.T) {
 				t.Fatalf("handoff %q, pending %+v (%q)", d.MarketHandoff, d.PendingPermissions, d.PendingDigest)
 			}
 
+			if !h.builtinMarketUpgrade(rec, &extension.MarketEntry{Parsed: market}) {
+				t.Fatal("the owner cannot confirm its package while the permission waits")
+			}
 			if err := reg.ApproveBuiltinUpgrade(ctx, id, d.PendingDigest, "test"); err != nil {
 				t.Fatal(err)
 			}
 			p = reg.SnapshotExact(id)
+			if id == "weekly-review" {
+				// Approving the built-in scope does not grant the market's new tools.
+				if len(market.MCPTools()) == 0 || !extension.AutoUpgradeNeedsConsent(p, market) {
+					t.Fatal("the published weekly review tools still need consent")
+				}
+				// Isolate the original scope change with an otherwise identical package.
+				withoutTools := *market
+				withoutTools.Contributes = maps.Clone(market.Contributes)
+				delete(withoutTools.Contributes, mcpToolsPoint)
+				market = &withoutTools
+			}
 			if !h.autoHandoffEligible(p) || !h.builtinAutoMarketUpgrade(rec, &extension.MarketEntry{Parsed: market}) ||
 				extension.AutoUpgradeNeedsConsent(p, market) {
 				t.Fatalf("once approved, the market package still waits: %+v", p.Record)
@@ -263,8 +239,8 @@ func TestMarketHandoffWaitsForAPermissionTheBuiltinGained(t *testing.T) {
 // The command names every reason in words, once: a built-in with a newer version is in the list above already.
 func TestPrintHandoffs(t *testing.T) {
 	handoffs := map[string]string{"github": upgradeNeedsConsent}
-	for _, reason := range []string{upgradeNeedsConsent, upgradeIncompatible, handoffDisabled, handoffNotSaved, handoffModuleOff,
-		handoffHubJSON, handoffManual, handoffBuiltinOnly, handoffNotOffered, handoffBlocked} {
+	for _, reason := range []string{upgradeNeedsConsent, upgradeIncompatible, autohandoff.Disabled, autohandoff.NotSaved, autohandoff.ModuleOff,
+		autohandoff.HubJSON, autohandoff.Manual, autohandoff.BuiltinOnly, autohandoff.NotOffered, autohandoff.Blocked} {
 		handoffs["x-"+strings.ReplaceAll(reason, "_", "-")] = reason
 	}
 	for _, l := range i18n.Langs {

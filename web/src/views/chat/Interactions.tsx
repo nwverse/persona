@@ -23,7 +23,7 @@ import { cardLinkWords } from "./card-links";
 import { optionPreviewText } from "../../lib/option-preview";
 import { BUSY_MOTION, spinStyle } from "../../lib/busy-motion";
 import { isSessionReview } from "../../lib/types";
-import type { Interaction } from "../../lib/types";
+import type { Interaction, ScreenDialog } from "../../lib/types";
 import type { TurnAsk } from "../../lib/turn-asks";
 import { answerLines } from "../../lib/answered";
 import { answerBlock, cardToRead, handsBackOnly, isNativeAsyncQuestion } from "../../lib/answer-target";
@@ -1151,9 +1151,11 @@ const SecretRunCard = lazyPage(() => import("./SecretCards").then((m) => m.Secre
 const SecretHandoffCard = lazyPage(() => import("./SecretCards").then((m) => m.SecretHandoffCard));
 const ElicitationCard = lazyPage(() => import("./ElicitationCard").then((m) => m.ElicitationCard));
 const MultiScreenCard = lazyPage(() => import("./MultiScreenCard").then((m) => m.MultiScreenCard));
+// The generic card reuses the command card's warning and live countdown (#23311); its chunk stays lazy.
+const ScreenDeadlineNotice = lazyPage(() => import("./CommandScreenCard").then((m) => m.ScreenDeadlineNotice));
 const ArtifactDraftCard = lazyPage(() => import("../artifacts/ArtifactDraftCard").then((m) => m.ArtifactDraftCard));
 /** Their chunks loaded, so a card draws at once (tests). */
-export const preloadInteractionCards = () => Promise.all([SecretRunCard.preload(), SecretHandoffCard.preload(), ElicitationCard.preload(), MultiScreenCard.preload()]);
+export const preloadInteractionCards = () => Promise.all([SecretRunCard.preload(), SecretHandoffCard.preload(), ElicitationCard.preload(), MultiScreenCard.preload(), ScreenDeadlineNotice.preload()]);
 
 /** An MCP server's form or link while its card loads: its own kicker and title, as ElicitationCard draws them. */
 function ElicitationLoading({ ix }: { ix: Interaction }) {
@@ -1448,7 +1450,7 @@ function SupervisorHeldCard({ ix }: { ix: Interaction }) {
         </p>
       )}
     >
-      {toRead ? (
+      {toRead || ix.kind === "permission" ? (
         <Suspense fallback={<Loading />}><CardToReadBody ix={ix} fallback={detail && detail !== title ? detail : undefined} /></Suspense>
       ) : (
         detail && detail !== title && <p className="text-meta leading-snug break-words whitespace-pre-wrap text-ink-2">{detail}</p>
@@ -1465,6 +1467,14 @@ function ScreenCard({ ix, closeBelow, answersOff }: { ix: Interaction; closeBelo
   const plain = <PlainScreenCard ix={ix} closeBelow={closeBelow} answersOff={answersOff} />;
   if (ix.dialog?.held) return <Suspense fallback={<fieldset disabled className="contents">{plain}</fieldset>}><HeldMessageCard ix={ix} /></Suspense>;
   return isCommandPrompt(ix.dialog) ? <Suspense fallback={<fieldset disabled className="contents">{plain}</fieldset>}><CommandScreenCard ix={ix} onCloseBlockedAgent={closeBelow ? null : undefined} /></Suspense> : plain;
+}
+
+/** The same "is there anything to show" test as screenNotice (lib/command-ask.ts), kept local so importing that reader
+ *  does not pull its command wording onto every first screen (#43954 review): a trimmed warning or a parseable deadline. */
+function screenCardHasNotice(d: ScreenDialog | undefined): boolean {
+  if (d?.warning?.trim()) return true;
+  const deadlineAt = d?.deadline_at;
+  return deadlineAt ? Number.isFinite(Date.parse(deadlineAt)) : false;
 }
 
 function PlainScreenCard({ ix, closeBelow, answersOff }: { ix: Interaction; closeBelow: boolean; answersOff: boolean }) {
@@ -1542,6 +1552,14 @@ function PlainScreenCard({ ix, closeBelow, answersOff }: { ix: Interaction; clos
       {/* long words (a command the hub did not read as one, #6638) fold to their first lines, so the choices under them
           are in view; Details shows them whole beside the chat (#24195) */}
       {d?.detail && <CardText id={`${ix.id}:detail`} title={d?.question || t("chat-interactions.screen_title")} text={d.detail} look="mono" className="mb-2" data-screen-detail="" />}
+      {/* the same risk warning and running countdown a command card shows, for a dialog not read as a command (#23311).
+          Gate the lazy chunk on real content: mounting ScreenDeadlineNotice fetches the whole CommandScreenCard chunk,
+          so a plain card with neither warning nor deadline must never mount it (#43954 review). */}
+      {screenCardHasNotice(d) && (
+        <Suspense fallback={null}>
+          <ScreenDeadlineNotice dialog={d} />
+        </Suspense>
+      )}
       {d?.options?.length ? (
         <div className="flex flex-col gap-0.5">
           {d.options.map((o, i) =>
@@ -1818,7 +1836,8 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
   const from = ix.folded_under && (ix.kind !== "permission" || isSecretRun(ix) || isSecretHandoff(ix) || isCommandInput(ix)) ? permissionFrom(ix) : "";
   // what it asks in one line, as the folded cards' line says it (the command of a tool approval, a question)
   const about = cardLine(ix);
-  const disabled = pending || (!canApprove && !managerWork && !toRead && !handBackOnly);
+  // a held or read-only card has no answers to lock, and its Expand and Details must work where the session cannot be answered
+  const disabled = pending || (!canApprove && !managerWork && !held && !handBackOnly);
   // drawn by a module (the last branch above): no Card, so no header or ⋯ to carry the pager's controls
   const moduleDrawn = Boolean(renderer) && !held && !isSessionReview(ix) && !["question", "plan", "permission", "elicitation"].includes(ix.kind) && !isSecretRun(ix) && !isSecretHandoff(ix);
   // To decide's controls go over the card when it has no header for them, or when it cannot be answered here (its
@@ -1848,7 +1867,7 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
               </div>
             )}
             <DecisionCardContext.Provider value={separateNavigation ? { ...decision, navigation: undefined, viewSource: undefined, position: undefined, onCollapse: undefined } : decision}>
-              <fieldset disabled={disabled} className={canApprove || toRead ? "contents" : undefined}>{card}</fieldset>
+              <fieldset disabled={disabled} className={canApprove || held ? "contents" : undefined}>{card}</fieldset>
             </DecisionCardContext.Provider>
             {!held && ix.kind !== "question" && <DelegateContext lines={delegateLines(ix.delegate)} className="mx-1" />}
             {!held && Boolean(ix.delegate?.links?.length) && <div data-delegate-links className="flex min-w-0 flex-col gap-1 px-1"><EvidenceLinks ask={{ links: ix.delegate?.links }} todoId="" /></div>}

@@ -24,43 +24,61 @@ func ReadResolved(current Record, recommendation assistantwire.UIPlacementRecomm
 	if released == nil {
 		return assistantwire.UIPlacementState{}, errors.New("UI placements: released catalog unavailable")
 	}
-	parsedHost, failure := outcome.Unpack(uiplacements.ParseHost(string(host)))
-	if failure != nil {
+	if _, failure := outcome.Unpack(uiplacements.ParseHost(string(host))); failure != nil {
 		return assistantwire.UIPlacementState{}, failureError("host", failure)
 	}
 	state, row, layout, rec, err := readDecoded(current, recommendation)
 	if err != nil {
 		return assistantwire.UIPlacementState{}, err
 	}
-	releasedRows := released.ReleasedForHost(host)
-	var mergedComposerScopes map[assistantwire.UIPlacementScope]bool
-	var composerStatusSet map[assistantwire.UIPlacementID]bool
-	if current.EntryPresentation {
-		releasedRows, mergedComposerScopes, composerStatusSet = normalizeResolvedComposerReleased(row.Value(), layout, rec, host, releasedRows)
-	}
-	catalog, err := decodeReleasedCatalog(releasedRows, released.OrderGroups())
+	resolved, err := resolveHost(row.Value(), layout, rec, current.EntryPresentation, host, released)
 	if err != nil {
 		return assistantwire.UIPlacementState{}, err
 	}
-	view, failure := outcome.Unpack(uiplacements.Resolve(layout, rec, catalog, parsedHost))
-	if failure != nil {
-		return assistantwire.UIPlacementState{}, failureError("resolve", failure)
-	}
-	resolved := resolvedViewToWire(view)
-	if len(mergedComposerScopes) != 0 {
-		row.Value().arrangeResolvedComposer(resolved, mergedComposerScopes, composerStatusSet)
-	}
+	state.Resolved = resolved.buckets
 	if current.EntryPresentation && !current.ComposerSlots {
-		resolved = legacyResolvedComposerSlots(resolved)
+		state.Resolved = legacyResolvedComposerSlots(state.Resolved)
 	}
-	state.Resolved = resolved
 	return state, nil
+}
+
+type resolvedHost struct {
+	catalog        uiplacements.ReleasedCatalog
+	buckets        []assistantwire.UIPlacementResolvedBucket
+	mergedComposer map[assistantwire.UIPlacementScope]bool
+}
+
+// resolveHost evaluates every form factor of host. Resolved reads, diff plans and the Web templates share it, so they
+// cannot disagree about what a client shows.
+func resolveHost(row storedLayout, layout uiplacements.Layout, rec uiplacements.Recommendation, unified bool, host assistantwire.UIPlacementHost, released ReleasedSource) (out resolvedHost, err error) {
+	parsedHost, failure := outcome.Unpack(uiplacements.ParseHost(string(host)))
+	if failure != nil {
+		return out, failureError("host", failure)
+	}
+	rows := released.ReleasedForHost(host)
+	var status map[assistantwire.UIPlacementID]bool
+	if unified {
+		rows, out.mergedComposer, status = normalizeResolvedComposerReleased(row, layout, rec, host, rows)
+	}
+	out.catalog, err = decodeReleasedCatalog(rows, released.OrderGroups())
+	if err != nil {
+		return out, err
+	}
+	view, failure := outcome.Unpack(uiplacements.Resolve(layout, rec, out.catalog, parsedHost))
+	if failure != nil {
+		return out, failureError("resolve", failure)
+	}
+	out.buckets = resolvedViewToWire(view)
+	if len(out.mergedComposer) != 0 {
+		row.arrangeResolvedComposer(out.buckets, out.mergedComposer, status)
+	}
+	return out, nil
 }
 
 // normalizeResolvedComposerReleased aligns the released composer regions with joinComposer per concrete host scope.
 // When a scope has no active status-bar entry for host, core/composer.actions and core/composer.status-bar stay
 // separate so zero-edit and dormant-only layouts match ReleasedForHost byte-for-byte. When at least one status-bar
-// entry is active for host in that scope, released status-bar entries prepend released actions entries under
+// entry is active for host in that scope, released status-bar entries join released actions entries under
 // core/composer.actions (keeping actions count_rule/limit/variant/indent) and the separate status-bar bucket is omitted.
 func normalizeResolvedComposerReleased(
 	row storedLayout,
@@ -125,7 +143,7 @@ func normalizeResolvedComposerReleased(
 			case composerActions:
 				if bar, ok := statusByScope[bucket.Scope]; ok {
 					delete(statusByScope, bucket.Scope)
-					bucket.Entries = concatUniqueResolvedEntries(bar.Entries, bucket.Entries)
+					bucket.Entries = weaveReleasedComposer(bar.Entries, bucket.Entries)
 				}
 			}
 		}
@@ -143,24 +161,22 @@ func normalizeResolvedComposerReleased(
 	return normalized, mergedScopes, statusSet
 }
 
-func concatUniqueResolvedEntries(first, second []assistantwire.UIPlacementResolvedEntry) []assistantwire.UIPlacementResolvedEntry {
-	out := make([]assistantwire.UIPlacementResolvedEntry, 0, len(first)+len(second))
-	seen := make(map[assistantwire.UIPlacementID]bool, len(first)+len(second))
-	for _, entry := range first {
-		if seen[entry.ID] {
-			continue
-		}
-		seen[entry.ID] = true
-		out = append(out, entry)
+// weaveReleasedComposer lines up the released status bar and input row as one region. A status entry released on the left
+// of the input row follows the controls there. The others come first, as the bar always did.
+func weaveReleasedComposer(bar, actions []assistantwire.UIPlacementResolvedEntry) []assistantwire.UIPlacementResolvedEntry {
+	onLeft := func(entry assistantwire.UIPlacementResolvedEntry) bool { return entry.Slot == composerLeftSlot }
+	docked := slices.DeleteFunc(slices.Clone(bar), func(entry assistantwire.UIPlacementResolvedEntry) bool { return !onLeft(entry) })
+	leading := slices.IndexFunc(actions, func(entry assistantwire.UIPlacementResolvedEntry) bool { return !onLeft(entry) })
+	if leading < 0 {
+		leading = len(actions)
 	}
-	for _, entry := range second {
-		if seen[entry.ID] {
-			continue
-		}
+	woven := slices.Concat(slices.DeleteFunc(slices.Clone(bar), onLeft), actions[:leading], docked, actions[leading:])
+	seen := make(map[assistantwire.UIPlacementID]bool, len(woven))
+	return slices.DeleteFunc(woven, func(entry assistantwire.UIPlacementResolvedEntry) bool {
+		repeated := seen[entry.ID]
 		seen[entry.ID] = true
-		out = append(out, entry)
-	}
-	return out
+		return repeated
+	})
 }
 
 // arrangeResolvedComposer mirrors effectiveComposer/arrangeComposer on active entries in merged composer.actions
@@ -204,6 +220,34 @@ func (row storedLayout) arrangeResolvedComposer(
 			bucket.Entries[idx] = activeEntries[k]
 		}
 	}
+}
+
+// recommendation decodes the offered layout together with what every client released, in the regions this view edits.
+func (current Record) recommendation(offered assistantwire.UIPlacementRecommendation) (uiplacements.Recommendation, error) {
+	rec, err := readRecommendation(offered)
+	if err != nil || current.Templates == nil {
+		return rec, err
+	}
+	var rows []assistantwire.UIPlacementResolvedBucket
+	for _, host := range assistantwire.UIPlacementHosts {
+		rows = append(rows, current.Templates.ReleasedForHost(host)...)
+	}
+	if current.EntryPresentation {
+		for _, scope := range releasedScopes(rows) {
+			rows = attachUnmergedComposerStatusForPlan(rows, scope)
+		}
+	}
+	released, err := decodeReleasedCatalog(rows, current.Templates.OrderGroups())
+	return rec.WithReleased(released), err
+}
+
+func releasedScopes(rows []assistantwire.UIPlacementResolvedBucket) (scopes []assistantwire.UIPlacementScope) {
+	for _, row := range rows {
+		if !slices.Contains(scopes, row.Scope) {
+			scopes = append(scopes, row.Scope)
+		}
+	}
+	return scopes
 }
 
 func decodeReleasedCatalog(
@@ -318,11 +362,15 @@ func Read(current Record, recommendation assistantwire.UIPlacementRecommendation
 }
 
 func readDecoded(current Record, recommendation assistantwire.UIPlacementRecommendation) (state assistantwire.UIPlacementState, row settingshape.Preserving[storedLayout], layout uiplacements.Layout, rec uiplacements.Recommendation, err error) {
+	current, err = shown(current, recommendation)
+	if err != nil {
+		return state, row, layout, rec, err
+	}
 	row, layout, err = decodeRow(current)
 	if err != nil {
 		return state, row, layout, rec, err
 	}
-	rec, err = readRecommendation(recommendation)
+	rec, err = current.recommendation(recommendation)
 	if err != nil {
 		return state, row, layout, rec, err
 	}

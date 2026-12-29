@@ -5,7 +5,6 @@ import (
 	"context"
 	"slices"
 	"sync"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -57,6 +56,21 @@ func SupportsEnforcedReadonly(runtimeID, helloAgent, launcherAgent, daemon strin
 	return true
 }
 
+// SupportsNegotiatedEnforcedReadonly adds handshake truthfulness on top of SupportsEnforcedReadonly: once a
+// connection completed runtime.hello, it may claim or accept enforced read-only only when that handshake actually
+// negotiated the enforce_readonly feature (and delivered an OS sandbox for Antigravity).
+func SupportsNegotiatedEnforcedReadonly(runtimeID, helloAgent, launcherAgent, daemon string, remoteAgent, capEnforceReadonly, isEngine, agySandboxSupported, checkNegotiated, enforceReadonlySent, agySandboxSent bool) bool {
+	if checkNegotiated {
+		if !enforceReadonlySent {
+			return false
+		}
+		if cmp.Or(launcherAgent, helloAgent, runtimeID) == agyAgentID && !agySandboxSent {
+			return false
+		}
+	}
+	return SupportsEnforcedReadonly(runtimeID, helloAgent, launcherAgent, daemon, remoteAgent, capEnforceReadonly, isEngine, agySandboxSupported)
+}
+
 func compatibleLauncherAgent(connAgent, launcherAgent string) bool {
 	if connAgent == agyAgentID {
 		return launcherAgent == agyAgentID
@@ -106,11 +120,6 @@ func EnforceReadonlyRequested(explicit, resumeBound, resumeDispatch bool) bool {
 	return explicit || resumeBound || resumeDispatch
 }
 
-// ReadonlyStartDispatch reports whether a start records dispatch-readonly state.
-func ReadonlyStartDispatch(enforce, dispatch, requested bool) bool {
-	return enforce || dispatch || requested
-}
-
 // ReadonlyRuntimeBinding returns the runtime ID that owns an enforced-readonly start.
 func ReadonlyRuntimeBinding(enforce bool, runtimeID string) string {
 	if enforce {
@@ -152,24 +161,6 @@ func EnforceRuntimeDispatchReadonly(enforcedRuntime string, dispatchReadonly, fa
 func MergeBinding(dst *string, incoming string) {
 	if dst != nil && *dst == "" {
 		*dst = incoming
-	}
-}
-
-// MergeReadonlyBinding merges a sticky runtime ID and its durable OS-sandbox evidence. The first binding owns the
-// identity; sandbox evidence is an intersection so any copy reporting false can only keep the boundary closed.
-func MergeReadonlyBinding(runtimeID *string, sandbox *bool, incomingID string, incomingSandbox bool) {
-	if runtimeID == nil || incomingID == "" {
-		return
-	}
-	if *runtimeID == "" {
-		*runtimeID = incomingID
-		if sandbox != nil {
-			*sandbox = incomingSandbox
-		}
-		return
-	}
-	if *runtimeID == incomingID && sandbox != nil && !incomingSandbox {
-		*sandbox = false
 	}
 }
 
@@ -385,27 +376,6 @@ func BoundaryDecision(ctx context.Context, constraints *proto.BoundaryConstraint
 	return nodekit.RuntimeBoundaryResolution(decision.Denied(), decision.Reason())
 }
 
-func PreserveReadonlyBinding(dstDispatch *bool, dstRuntime *string, dstSandbox *bool,
-	oldDispatch bool, oldRuntime string, oldSandbox bool,
-) {
-	if dstDispatch != nil && oldDispatch {
-		*dstDispatch = true
-	}
-	if oldRuntime == "" || dstRuntime == nil {
-		return
-	}
-	if *dstRuntime != oldRuntime {
-		*dstRuntime = oldRuntime
-		if dstSandbox != nil {
-			*dstSandbox = oldSandbox
-		}
-		return
-	}
-	if dstSandbox != nil {
-		*dstSandbox = oldSandbox && *dstSandbox
-	}
-}
-
 func ReadonlyLauncherRejected(wantEnforce, stickyBound, isEngine, daemon, launcherNonEmpty, launcherKnown, launcherSupported bool,
 	permissionMode string, capsReadonly bool,
 	connAgent, launcherAgent, requestedLauncher, boundLauncher string,
@@ -458,38 +428,6 @@ func AssistantROLauncherDecision(isAgy bool, helloMain, requested string, suppor
 		return "", supportsAny()
 	}
 	return effective, supportsLauncher(effective)
-}
-
-// ApplyROAssistantAccept merges the assistant-start metadata persisted atomically when the registry accepts a
-// read-only start, preserving any pre-existing binding and metadata.
-func ApplyROAssistantAccept(dispatch *bool, runtimeID *string, sandbox *bool,
-	runtimeAssistant, isMain *bool, launcher, cwd *string,
-	origin *string, originKnown *bool, startedAt *time.Time,
-	incomingRuntimeID string, incomingSandbox bool,
-	main bool, launcherValue, cwdValue, originValue string, originKnownValue bool, now time.Time,
-) bool {
-	changed := ApplyReadonlyStartState(dispatch, runtimeID, sandbox, launcher, cwd,
-		incomingRuntimeID, incomingSandbox, launcherValue, cwdValue, true, true)
-	if runtimeAssistant != nil && !*runtimeAssistant {
-		*runtimeAssistant = true
-		changed = true
-	}
-	if isMain != nil && *isMain != main {
-		*isMain = main
-		changed = true
-	}
-	if originKnown != nil && originKnownValue && !*originKnown {
-		if origin != nil {
-			*origin = originValue
-		}
-		*originKnown = true
-		changed = true
-	}
-	if startedAt != nil && startedAt.IsZero() {
-		*startedAt = now
-		changed = true
-	}
-	return changed
 }
 
 // ReadonlyWriteMode filters the mode a read-only-bound session may persist: default/plan are allowed (plan then

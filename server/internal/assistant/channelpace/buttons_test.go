@@ -3,7 +3,6 @@ package channelpace
 import (
 	"encoding/json"
 	"reflect"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -67,17 +66,18 @@ func TestButtonsOfEachKind(t *testing.T) {
 		ix   proto.Interaction
 		want string
 	}{
-		"question":        {question(proto.Question{Question: "Which?", Options: options(2)}), "o0 o1 dismiss"},
-		"five options":    {question(proto.Question{Question: "Which?", Options: options(5)}), "o0 o1 o2 o3 o4 dismiss"},
-		"six options":     {question(proto.Question{Question: "Which?", Options: options(6)}), ""},
-		"several choices": {question(proto.Question{Question: "Which?", Options: options(2), MultiSelect: true}), ""},
-		"free answer":     {question(proto.Question{Question: "Why?"}), ""},
-		"several at once": {question(proto.Question{Question: "A?", Options: options(2)}, proto.Question{Question: "B?", Options: options(2)}), ""},
-		"permission":      {buttonCard(proto.IxPermission, func(ix *proto.Interaction) { ix.AlwaysHonored = &notKept }), "allow deny"},
-		"kept permission": {buttonCard(proto.IxPermission, func(ix *proto.Interaction) { ix.AlwaysHonored = &kept }), "allow deny always?"},
-		"claude session":  {buttonCard(proto.IxPermission, func(ix *proto.Interaction) { ix.SessionID = "s1" }), "allow deny always?"},
-		"another agent":   {buttonCard(proto.IxPermission, func(ix *proto.Interaction) { ix.SessionID, ix.Agent = "s1", "codex" }), "allow deny"},
-		"plan":            {buttonCard(proto.IxPlan, func(ix *proto.Interaction) { ix.Plan = "1. Read it" }), "edits run? back"},
+		"question":          {question(proto.Question{Question: "Which?", Options: options(2)}), "o0 o1 dismiss"},
+		"five options":      {question(proto.Question{Question: "Which?", Options: options(5)}), "o0 o1 o2 o3 o4 dismiss"},
+		"six options":       {question(proto.Question{Question: "Which?", Options: options(6)}), ""},
+		"several choices":   {question(proto.Question{Question: "Which?", Options: options(2), MultiSelect: true}), ""},
+		"free answer":       {question(proto.Question{Question: "Why?"}), ""},
+		"several at once":   {question(proto.Question{Question: "A?", Options: options(2)}, proto.Question{Question: "B?", Options: options(2)}), "o0 o1 dismiss"},
+		"the first is free": {question(proto.Question{Question: "A?"}, proto.Question{Question: "B?", Options: options(2)}), ""},
+		"permission":        {buttonCard(proto.IxPermission, func(ix *proto.Interaction) { ix.AlwaysHonored = &notKept }), "allow deny"},
+		"kept permission":   {buttonCard(proto.IxPermission, func(ix *proto.Interaction) { ix.AlwaysHonored = &kept }), "allow deny always?"},
+		"claude session":    {buttonCard(proto.IxPermission, func(ix *proto.Interaction) { ix.SessionID = "s1" }), "allow deny always?"},
+		"another agent":     {buttonCard(proto.IxPermission, func(ix *proto.Interaction) { ix.SessionID, ix.Agent = "s1", "codex" }), "allow deny"},
+		"plan":              {buttonCard(proto.IxPlan, func(ix *proto.Interaction) { ix.Plan = "1. Read it" }), "edits run? back"},
 		"terminal dialog": {buttonCard(proto.IxScreen, func(ix *proto.Interaction) {
 			ix.Dialog = &dialogwire.Dialog{Question: "Go on?", Options: []dialogwire.Option{{Key: "1", Label: "Yes"},
 				{Key: "2", Label: "Say something", Kind: dialogwire.KindTypeSomething}, {Key: "3", Label: "No"}}}
@@ -92,8 +92,15 @@ func TestButtonsOfEachKind(t *testing.T) {
 		if !answerable || ids(got) != tc.want {
 			t.Errorf("%s: answerable %v, buttons %q, want %q", name, answerable, ids(got), tc.want)
 		}
-		if plain, _ := channel.AskText(i18n.En, tc.ix, channel.NewAsk("examplechat", tc.ix, buttonsAt)); text != plain {
-			t.Errorf("%s: text %q, a text channel gets %q", name, text, plain)
+		plain, _ := channel.AskText(i18n.En, tc.ix, channel.NewAsk("examplechat", tc.ix, buttonsAt))
+		if short := strings.TrimSuffix(plain, "\n\n"+plain[strings.LastIndex(plain, "\n\n")+2:]); tc.ix.Kind != proto.IxQuestion && got != nil {
+			plain = short // the buttons say how to answer
+			if name == "senders" {
+				plain += "\n\nSend as:\n1. Bot\n2. Me"
+			}
+		}
+		if text != plain {
+			t.Errorf("%s: text %q, want %q", name, text, plain)
 		}
 		if got == nil {
 			continue
@@ -154,7 +161,7 @@ func TestNoButtonApprovesWhatNeedsTheApp(t *testing.T) {
 			}
 		}
 		for _, id := range []string{"allow", "always", "o0"} {
-			if r, refused := ButtonPress(i18n.En, "examplechat", ix, false, uiTool, AskToken("examplechat", ix.ID, ix.CreatedAt), id, true); refused == "" {
+			if r, _, ok := ButtonPress(i18n.En, "examplechat", ix, 0, false, uiTool, channel.AskToken("examplechat", ix.ID, ix.CreatedAt), id, true); ok {
 				t.Errorf("%s: %s counted: %+v", name, id, r)
 			}
 		}
@@ -181,8 +188,9 @@ func TestButtonPress(t *testing.T) {
 	screen := buttonCard(proto.IxScreen, func(ix *proto.Interaction) {
 		ix.Dialog = &dialogwire.Dialog{Question: "Go on?", Options: []dialogwire.Option{{Key: "k1", Label: "Yes"}}}
 	})
-	token := AskToken("examplechat", "ix_1", buttonsAt)
-	const gone, unconfirmed = "This button no longer works. Check the app.", "Not confirmed, so nothing changed."
+	token := channel.AskToken("examplechat", "ix_1", buttonsAt)
+	const gone = "(gone)"
+	unconfirmed, unsure := i18n.T(i18n.En, "channel-asks.confirm_always"), i18n.T(i18n.En, "channel-asks.confirm_run")
 	for name, tc := range map[string]struct {
 		ix            proto.Interaction
 		token, action string
@@ -197,18 +205,21 @@ func TestButtonPress(t *testing.T) {
 		"sender":            {senders, token, "s1", false, proto.Resolution{Allow: &yes, SelectedSender: "me"}, ""},
 		"plan edits":        {plan, token, "edits", false, proto.Resolution{Approve: &yes, Mode: "acceptEdits"}, ""},
 		"plan run":          {plan, token, "run", true, proto.Resolution{Approve: &yes, Mode: "bypassPermissions"}, ""},
-		"plan run, unsure":  {plan, token, "run", false, proto.Resolution{}, unconfirmed},
+		"plan run, unsure":  {plan, token, "run", false, proto.Resolution{}, unsure},
 		"plan back":         {plan, token, "back", false, proto.Resolution{Approve: &no}, ""},
 		"option":            {question, token, "o1", false, proto.Resolution{Answers: map[string]string{"Which?": long}}, ""},
 		"dismiss":           {question, token, "dismiss", false, proto.Resolution{Dismiss: true}, ""},
 		"dialog":            {screen, token, "o0", false, proto.Resolution{Option: "k1"}, ""},
 		"never offered":     {senders, token, "always", true, proto.Resolution{}, gone},
-		"another card":      {kept, AskToken("examplechat", "ix_2", buttonsAt), "allow", false, proto.Resolution{}, gone},
-		"another channel":   {kept, AskToken("otherchat", "ix_1", buttonsAt), "allow", false, proto.Resolution{}, gone},
-		"asked before":      {kept, AskToken("examplechat", "ix_1", buttonsAt.Add(-time.Second)), "allow", false, proto.Resolution{}, gone},
+		"another card":      {kept, channel.AskToken("examplechat", "ix_2", buttonsAt), "allow", false, proto.Resolution{}, gone},
+		"another channel":   {kept, channel.AskToken("otherchat", "ix_1", buttonsAt), "allow", false, proto.Resolution{}, gone},
+		"asked before":      {kept, channel.AskToken("examplechat", "ix_1", buttonsAt.Add(-time.Second)), "allow", false, proto.Resolution{}, gone},
 		"no token":          {kept, "", "allow", false, proto.Resolution{}, gone},
 	} {
-		r, refused := ButtonPress(i18n.En, "examplechat", tc.ix, false, uiTool, tc.token, tc.action, tc.confirmed)
+		r, refused, ok := ButtonPress(i18n.En, "examplechat", tc.ix, 0, false, uiTool, tc.token, tc.action, tc.confirmed)
+		if !ok {
+			refused = gone
+		}
 		if refused != tc.refused || !reflect.DeepEqual(r, tc.want) {
 			t.Errorf("%s: %+v refused %q, want %+v %q", name, r, refused, tc.want, tc.refused)
 		}
@@ -216,16 +227,6 @@ func TestButtonPress(t *testing.T) {
 	text, _, got := ask(i18n.En, question)
 	if title := got.Actions[1].Title; utf8.RuneCountInString(title) > maxActionTitle || !strings.HasSuffix(title, "…") || !strings.Contains(text, long) {
 		t.Errorf("title %q, text %q: want a short title and the option in full", title, text)
-	}
-}
-
-func TestAskToken(t *testing.T) {
-	token := AskToken("examplechat", "ix_1", buttonsAt)
-	if !regexp.MustCompile(`^[A-Za-z0-9_-]{24}$`).MatchString(token) || token != AskToken("examplechat", "ix_1", buttonsAt.In(time.FixedZone("x", 3600))) {
-		t.Fatalf("token %q is not 24 characters, or not the same again", token)
-	}
-	if len(token)+len("dismiss") > 64 {
-		t.Fatal("token and action are over 64 bytes")
 	}
 }
 

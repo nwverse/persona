@@ -508,6 +508,11 @@ data class SessionCapabilities(
     @SerialName("queue_edit") val queueEdit: Boolean? = null,
     /** Queued messages can be sent immediately through `POST …/queue/send-now`; null from an older node. */
     @SerialName("queue_send_now") val queueSendNow: Boolean? = null,
+    /**
+     * A model picked while the Agent works waits for the turn to end instead of being refused (`model_queue`,
+     * docs/protocol/protocol.md "Queuing a model change"); null from an older node: the app keeps its busy rule.
+     */
+    @SerialName("model_queue") val modelQueue: Boolean? = null,
     @SerialName("stop_cause") val stopCause: String? = null,
 )
 
@@ -735,6 +740,11 @@ data class Session(
      * Distinct from [model], which is what the latest reply reported answering with.
      */
     @SerialName("requested_model") val requestedModel: String? = null,
+    /**
+     * Configured provider pick -> expected upstream echoed model ID mappings for this session's launcher (#43195).
+     * Null when no alias expectation is configured or on older hubs.
+     */
+    @SerialName("reported_models") val reportedModels: Map<String, String>? = null,
     @SerialName("permission_mode") val permissionMode: String? = null,
     /**
      * Queued permission mode change waiting for a safe boundary (docs/protocol/protocol.md "Session mode changes"):
@@ -979,6 +989,11 @@ data class Session(
      * waits. [launcher] stays the one it runs on until then. Summary rows leave it out.
      */
     @SerialName("pending_switch") val pendingSwitch: PendingSwitch? = null,
+    /**
+     * A model picked while this Agent works, waiting for the turn to end (`model_queue`, docs/protocol/protocol.md
+     * "Queuing a model change"); null: none waits. Summary rows leave it out; `keepingDetails` keeps the held row's pick.
+     */
+    @SerialName("pending_model") val pendingModel: QueuedModel? = null,
     /** Active conversation switch and pending input reported by the hub for rewind/edit (#22457). */
     val switching: Boolean = false,
     @SerialName("pending_input") val pendingInput: Boolean = false,
@@ -1562,6 +1577,22 @@ data class PendingSwitch(
 
 object PendingSwitchSerializer : WireSerializer<PendingSwitch>(PendingSwitch.generatedSerializer())
 
+/**
+ * A model picked while the Agent works, waiting for the turn to end (server proto.QueuedModel): the target [model],
+ * the [effort] it runs with (null: the model's own), when it was picked, and [error] when the node dropped it after a
+ * failed switch (a failed pick is shown, never applied).
+ */
+@KeepGeneratedSerializer
+@Serializable(with = QueuedModelSerializer::class)
+data class QueuedModel(
+    val model: String = "",
+    val effort: String? = null,
+    @WireTime val at: String? = null,
+    val error: String? = null,
+)
+
+object QueuedModelSerializer : WireSerializer<QueuedModel>(QueuedModel.generatedSerializer())
+
 /** The session and cutoff of one earlier stretch of an Agent conversation. */
 @KeepGeneratedSerializer
 @Serializable(with = EngineLegSerializer::class)
@@ -1880,6 +1911,12 @@ data class Interaction(
     @SerialName("outward_write") val outwardWrite: Boolean? = null,
     /** Server-stamped classification for built-in approvals; absent on older hubs and ordinary tool cards. */
     @SerialName("decision_class") val decisionClass: String? = null,
+    /**
+     * The manager requires the owner to open the complete card before Allow is offered (#28614), e.g. an
+     * `ix_tone_proposal_` tone proposal. Absent or false keeps the existing quick-Allow behavior; the same flag is
+     * mirrored on the generated `PendingCard` shape (`card.requires_review`).
+     */
+    @SerialName("requires_review") val requiresReview: Boolean = false,
 ) {
     /** True when this card is an independent review card (`persona_session_review`). */
     val isSessionReview: Boolean get() = kind == "question" && toolName == SESSION_REVIEW_TOOL
@@ -2144,11 +2181,23 @@ object SessionBotSerializer : WireSerializer<SessionBot>(SessionBot.generatedSer
 object SessionSerializer : WireSerializer<Session>(Session.generatedSerializer()) {
     override fun deserialize(decoder: kotlinx.serialization.encoding.Decoder): Session {
         val session = super.deserialize(decoder)
-        val raw = session.bot ?: return session
-        val id = raw.id.trim()
-        val name = raw.name.trim()
-        val normalized = if (id.isEmpty() && name.isEmpty()) null else SessionBot(id = id, name = name, home = raw.home)
-        return if (normalized == raw) session else session.copy(bot = normalized)
+        var result = session
+        val raw = result.bot
+        if (raw != null) {
+            val id = raw.id.trim()
+            val name = raw.name.trim()
+            val normalized = if (id.isEmpty() && name.isEmpty()) null else SessionBot(id = id, name = name, home = raw.home)
+            if (normalized != raw) result = result.copy(bot = normalized)
+        }
+        val pending = result.pendingModel
+        if (pending != null) {
+            val model = pending.model.trim()
+            val effort = pending.effort?.trim()?.takeIf(String::isNotEmpty)
+            val error = pending.error?.trim()?.takeIf(String::isNotEmpty)
+            val normalized = if (model.isEmpty()) null else QueuedModel(model = model, effort = effort, at = pending.at, error = error)
+            if (normalized != pending) result = result.copy(pendingModel = normalized)
+        }
+        return result
     }
 }
 object WorkStateSerializer : WireSerializer<WorkState>(WorkState.generatedSerializer())

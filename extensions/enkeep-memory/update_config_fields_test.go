@@ -1,10 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -55,9 +57,10 @@ func TestUpdateConfigFields(t *testing.T) {
 
 	// These settings affect work scheduling, future writes, diagnostics,
 	// isolated stance/history pipelines or model calls, not cached projections.
-	hot := `DailyAt WeeklyAt PauseBackground SettleV2 ApplicabilityMergeCoercedFromConfig
+	hot := `ReviewArchiveDays ReviewArchiveThrough DailyAt WeeklyAt CurationConcurrency PauseBackground SettleV2 ApplicabilityMergeCoercedFromConfig
 		StanceV2Mode StanceV2 HistoryLane ModelRoute ModelPrimary ModelLong ModelShort
-		ModelFallback ModelLongAbove ModelTimeout ModelEffort`
+		ModelFallback ModelLongAbove ModelTimeout ModelEffort
+		Sources FastIncludeAgents IncludeMachines ExcludeMachines`
 	// Keep the existing startup-only contract for proposal policy, extraction
 	// and triage, graph schema, replay planning, weekly aging and fast cadence.
 	restart := `Mode ShadowDays AutoApplyMinPrecision ProposalExpiryDays
@@ -85,8 +88,9 @@ func TestUpdateConfigFields(t *testing.T) {
 		names = append(names, name)
 	}
 	check(reflect.TypeOf(curate.Config{}), names)
-	// All fields in these two blocks are hot, outside the memory.entries path.
+	// All fields in these blocks are hot, outside the memory.entries path.
 	check(reflect.TypeOf(curate.StanceV2Config{}), []string{"Mode"})
+	check(reflect.TypeOf(curate.SourcesConfig{}), []string{"Agents"})
 	check(reflect.TypeOf(curate.HistoryLaneConfig{}), strings.Fields(`Enabled Mode Shadow
 		Sources HistoryHorizon Windows Model Effort MaxTokens MaxConcurrency MaxRPM MemoryYieldMiB
 		MaxCallsPerNight MaxBytesPerNight MaxDaysPerNight PilotMonths PilotChats`))
@@ -158,6 +162,61 @@ func TestUpdateConfigLedgerDefaultsAndSnapshots(t *testing.T) {
 		off.PrivateKeywords[0] != "first" || reset.AllowS6CorroboratedFourFacets != nil ||
 		!reset.LedgerPolicy().AllowS6CorroboratedFourFacets || reset.ResidentBytes != 4096 || a.memCacheGeneration() != 2 {
 		t.Fatal("incorrect snapshot, default restoration or combined invalidation")
+	}
+}
+
+// The agent session settings apply to the next pass; leaving them out again restores the defaults.
+func TestUpdateConfigAgentSources(t *testing.T) {
+	a := &app{c: &curate.Curator{Cfg: curate.Defaults()}}
+	if err := a.UpdateConfig([]byte(`{"sources":{"agents":false},"fast_include_agents":false,"include_machines":["m1"],"exclude_machines":["m2"]}`)); err != nil {
+		t.Fatal(err)
+	}
+	f := a.cfg().AgentFilter()
+	if !f.Off || !reflect.DeepEqual(f.Include, []string{"m1"}) || !reflect.DeepEqual(f.Exclude, []string{"m2"}) || a.cfg().FastAgentsOn() {
+		t.Fatalf("not applied: %+v, fast %t", f, a.cfg().FastAgentsOn())
+	}
+	if err := a.UpdateConfig([]byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	if !a.cfg().AgentFilter().Allows("m2") || !a.cfg().FastAgentsOn() {
+		t.Fatalf("defaults not restored: %+v", a.cfg().AgentFilter())
+	}
+}
+
+// TestManifestMachinePickerSchema locks include_machines and exclude_machines in persona-extension.json
+// to array-of-string items with format "machine" so clients render host-driven per-machine toggles.
+func TestManifestMachinePickerSchema(t *testing.T) {
+	var m struct {
+		Configuration struct {
+			Properties map[string]struct {
+				Type        string `json:"type"`
+				Description string `json:"description"`
+				Default     any    `json:"default"`
+				Items       struct {
+					Type   string `json:"type"`
+					Format string `json:"format"`
+				} `json:"items"`
+			} `json:"properties"`
+		} `json:"configuration"`
+	}
+	if err := json.Unmarshal(manifest, &m); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"include_machines", "exclude_machines"} {
+		prop, ok := m.Configuration.Properties[field]
+		if !ok {
+			t.Fatalf("manifest missing configuration.properties.%s", field)
+		}
+		if prop.Type != "array" || prop.Items.Type != "string" || prop.Items.Format != "machine" {
+			t.Fatalf("%s schema = %+v, want array of string with items.format=machine", field, prop)
+		}
+		if !reflect.DeepEqual(prop.Default, []any{}) {
+			t.Fatalf("%s default = %#v, want []", field, prop.Default)
+		}
+	}
+	defs := curate.Defaults()
+	if len(defs.IncludeMachines) != 0 || len(defs.ExcludeMachines) != 0 {
+		t.Fatalf("Defaults machine filters = %v / %v, want empty", defs.IncludeMachines, defs.ExcludeMachines)
 	}
 }
 
@@ -333,4 +392,245 @@ func TestUpdateConfigRetainsAndRebuildsPortrait(t *testing.T) {
 		t.Fatalf("policy publish refresh did not reload/rebuild the portrait: seq %d -> %d", seqAfterPolicy, got)
 	}
 	assertOverview("after policy rebuild", a.portraitLoadedSnapshot().BioOverview)
+}
+
+type configPublishProbe struct {
+	mu          sync.Mutex
+	states      []*store.State
+	warmReached int
+}
+
+func (p *configPublishProbe) record(st *store.State) {
+	p.mu.Lock()
+	p.states = append(p.states, st)
+	p.mu.Unlock()
+}
+
+func (p *configPublishProbe) markWarmClaims() {
+	p.mu.Lock()
+	p.warmReached++
+	p.mu.Unlock()
+}
+
+func (p *configPublishProbe) from(start int) ([]*store.State, int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]*store.State(nil), p.states[start:]...), p.warmReached
+}
+
+func (p *configPublishProbe) len() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.states)
+}
+
+func newConfigPublishRaceApp(t *testing.T) (*app, *configPublishProbe) {
+	t.Helper()
+	t.Setenv(curate.OverviewStandingEnv, "")
+	a := populateSyntheticScaleApp(t, 24, 2)
+	// Keep the coalesced queue pending until each test drains it explicitly.
+	a.pubDebounce = time.Hour
+
+	// Settle the unchanged overview/portrait once so later refreshes reach the
+	// dedup-key update path and expose the exact state used for each sidecar.
+	st := a.c.Live.Snapshot().State
+	a.overviewRefreshCore(st, false)
+	a.portraitRefreshLightCore(st, false)
+	a.portraitRefreshLightCore(st, false)
+
+	probe := &configPublishProbe{}
+	a.onPublishRefreshHook = probe.record
+	a.onAfterClaimsSnapshot = probe.markWarmClaims
+	return a, probe
+}
+
+func assertNewestConfigPublishRefresh(t *testing.T, a *app, probe *configPublishProbe, start int, want *store.State) {
+	t.Helper()
+	a.waitRecallIndexBuild()
+	states, warmReached := probe.from(start)
+	if len(states) == 0 {
+		t.Fatal("publish worker did not run")
+	}
+	if got := states[len(states)-1]; got != want {
+		t.Fatalf("last publish refresh used stale state %p, want newest Live state %p (all=%d)",
+			got, want, len(states))
+	}
+	if warmReached == 0 {
+		t.Fatal("memory-pool warming returned before its snapshot checks; newest state was not warmed")
+	}
+
+	a.ovRefreshMu.Lock()
+	ovValid, ovState := a.ovRefreshValid, a.ovRefreshKey.st
+	a.ovRefreshMu.Unlock()
+	if !ovValid || ovState != want {
+		t.Fatalf("overview refresh dedup state valid=%v st=%p, want valid=true st=%p", ovValid, ovState, want)
+	}
+
+	a.portraitMu.RLock()
+	ptOK, ptState := a.portraitRefOK, a.portraitRefKey.st
+	a.portraitMu.RUnlock()
+	if !ptOK || ptState != want {
+		t.Fatalf("portrait refresh dedup state ok=%v st=%p, want ok=true st=%p", ptOK, ptState, want)
+	}
+
+	a.pubMu.Lock()
+	dirty, latest := a.pubDirty, a.pubLatest
+	a.pubMu.Unlock()
+	if dirty || latest != nil {
+		t.Fatalf("publish queue not drained: dirty=%v latest=%p", dirty, latest)
+	}
+}
+
+func TestUpdateConfigPublishRefreshReadsSnapshotUnderPubMu(t *testing.T) {
+	a, probe := newConfigPublishRaceApp(t)
+	oldState := a.c.Live.Snapshot().State
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+	a.onCfgPublishSnap = func() {
+		close(entered)
+		<-release
+	}
+
+	updateDone := make(chan struct{})
+	updateErr := make(chan error, 1)
+	go func() {
+		defer close(updateDone)
+		if err := a.UpdateConfig([]byte(`{"overview_standing":"single"}`)); err != nil {
+			updateErr <- err
+		}
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		unblock()
+		t.Fatal("UpdateConfig did not reach the config publish snapshot gate")
+	}
+
+	// The gate runs immediately before Live.Snapshot with pubMu held.
+	if a.pubMu.TryLock() {
+		a.pubMu.Unlock()
+		unblock()
+		t.Fatal("config publish refresh read Live.Snapshot without holding pubMu")
+	}
+
+	publishCallback := make(chan *store.State, 1)
+	a.c.OnPublish = func(st *store.State) {
+		publishCallback <- st
+		a.onPublish(st)
+	}
+	publishDone := make(chan struct{})
+	go func() {
+		defer close(publishDone)
+		a.c.St.Lock()
+		a.c.Publish()
+		a.c.St.Unlock()
+	}()
+
+	var published *store.State
+	select {
+	case published = <-publishCallback:
+	case <-time.After(10 * time.Second):
+		unblock()
+		t.Fatal("concurrent Publish did not reach its OnPublish callback")
+	}
+	if published == oldState {
+		unblock()
+		t.Fatal("test fixture did not produce a newer state pointer")
+	}
+	if live := a.c.Live.Snapshot(); live == nil || live.State != published {
+		unblock()
+		t.Fatal("Publish callback observed before Live swap completed")
+	}
+
+	// Let the config refresh continue. It must read the already-published new
+	// snapshot while still holding pubMu; Publish's callback queues the same state.
+	unblock()
+	for name, done := range map[string]<-chan struct{}{"UpdateConfig": updateDone, "Publish": publishDone} {
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s did not finish after releasing the snapshot gate", name)
+		}
+	}
+	select {
+	case err := <-updateErr:
+		t.Fatalf("UpdateConfig: %v", err)
+	default:
+	}
+	a.onCfgPublishSnap = nil
+
+	a.DrainPublish()
+	newest := a.c.Live.Snapshot().State
+	if newest != published {
+		t.Fatalf("Live state changed unexpectedly: got %p, want %p", newest, published)
+	}
+	assertNewestConfigPublishRefresh(t, a, probe, 0, newest)
+}
+
+func TestOnPublishLateStaleStateDoesNotRollBackNewest(t *testing.T) {
+	a, probe := newConfigPublishRaceApp(t)
+	oldState := a.c.Live.Snapshot().State
+
+	a.c.St.Lock()
+	a.c.Publish()
+	a.c.St.Unlock()
+	newest := a.c.Live.Snapshot().State
+	if newest == oldState {
+		t.Fatal("test fixture did not produce a newer state pointer")
+	}
+
+	// Model the post-merge race: UpdateConfig captured oldState before Publish
+	// and delivers it to onPublish after the new callback already queued newest.
+	a.onPublish(oldState)
+	a.DrainPublish()
+
+	assertNewestConfigPublishRefresh(t, a, probe, 0, newest)
+}
+
+func TestUpdateConfigPublishRaceConcurrentNewestState(t *testing.T) {
+	a, probe := newConfigPublishRaceApp(t)
+	const rounds = 6
+	for round := 0; round < rounds; round++ {
+		target := curate.OverviewStandingSingle
+		if a.overviewStandingMode() == curate.OverviewStandingSingle {
+			target = curate.OverviewStandingShadow
+		}
+		raw := []byte(`{"overview_standing":"` + target + `"}`)
+		start := probe.len()
+		begin := make(chan struct{})
+		errCh := make(chan error, 1)
+		var wg sync.WaitGroup
+		wg.Add(2)
+
+		go func() {
+			defer wg.Done()
+			<-begin
+			if err := a.UpdateConfig(raw); err != nil {
+				errCh <- err
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-begin
+			a.c.St.Lock()
+			a.c.Publish()
+			a.c.St.Unlock()
+		}()
+
+		close(begin)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("round %d: %v", round, err)
+		}
+
+		a.DrainPublish()
+		newest := a.c.Live.Snapshot().State
+		assertNewestConfigPublishRefresh(t, a, probe, start, newest)
+	}
 }

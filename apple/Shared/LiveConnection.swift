@@ -21,6 +21,8 @@ nonisolated enum ServerEvent: Sendable {
     /// features: what the hub supports beyond the first protocol (proto.Features); which hub it is and its group
     /// (docs/archive/operations/plan-hub-mesh.md 2.6); its build and protocol (docs/operations/hub-update.md).
     case hello(HubHello)
+    /// The features and public layout owner a hello to this connection would carry now, replacing the ones it had.
+    case featuresChanged([String], uiPlacementsOwner: UIPlacementOwnerRef?)
     case counts(CountsViewMessage)
     case machines([Machine])
     case sessions(machineID: String, [Session])
@@ -60,6 +62,8 @@ nonisolated enum ServerEvent: Sendable {
     /// Personal agent sessions (the gateway's agent-bridge, hub/agents.go) that changed: `<source>:<sessionKey>` ids, empty
     /// for "something changed, re-pull the list".
     case agents(sessionIDs: [String])
+    /// Personal agent list preferences changed (`PUT /api/v1/agents/prefs`, hide/unhide): clients re-read `GET /api/v1/agents/prefs`.
+    case agentsPrefs
     /// The unified inbox changed (hub/inbox.go): pull it.
     case inbox
     /// The Fleet Live Activity's content changed (hub/liveactivity.go).
@@ -122,12 +126,12 @@ nonisolated enum ServerEvent: Sendable {
     /// turned. No payload: the places (`GET /api/v1/extensions/-/ui`) are read again. A page's content comes as
     /// `extension_ui` with extension `-pages`.
     case assistantPages
-    case assistantFeed(FeedItem)
+    case assistantFeed(FeedItem, manager: String?)
     case assistantView(ExtensionAssistantView)
     case assistantViewAction(conversation: String, action: ExtensionViewAction)
     case assistantViewBlock(conversation: String, key: String)
     case assistantSurfaceStream(ExtensionSurfaceStreamEnvelope, rawFrame: Data?)
-    case taskPlan(TaskPlan)
+    case taskPlan(TaskPlan, manager: String?)
     case terminal(SessionKey, TerminalEvent)
     /// Folders a Files / Git pane watches (`fs_watch`) changed on the computer, or the Git status of `cwd` did (#2439,
     /// docs/protocol/protocol.md「File auto-refresh」).
@@ -350,6 +354,9 @@ nonisolated enum ServerEvent: Sendable {
                                              readOnly: (try? JSON.decoder.decode(HelloReadOnly.self, from: data))?.readOnly == true,
                                              uiPlacementsOwner: (try? JSON.decoder.decode(UIPlacementHello.self, from: data))?.owner,
                                              fp: e.fp, fpNext: e.fpNext))
+        case UIPlacementHello.featuresChangedType:
+            return .featuresChanged(e.features ?? [],
+                                    uiPlacementsOwner: (try? JSON.decoder.decode(UIPlacementHello.self, from: data))?.owner)
         case UIPlacementHello.invalidationType:
             return (try? JSON.decoder.decode(UIPlacementInvalidation.self, from: data)).map { .uiPlacementsChanged($0) }
         case CountsViewMessage.messageType: return (try? JSON.decoder.decode(CountsViewMessage.self, from: data)).map { .counts($0) }
@@ -412,8 +419,7 @@ nonisolated enum ServerEvent: Sendable {
             return .messaging(source: source, conversations: e.conversations ?? [], settingsChanged: e.settingsChanged ?? false,
                               account: e.account?.string ?? e.account?.int.map(String.init))
         case "agents": return .agents(sessionIDs: e.sessionIDs ?? [])
-        // the list prefs changed on another device: a non-session id wakes only the lists, which re-pull the prefs
-        case "agents.prefs": return .agents(sessionIDs: ["agents.prefs"])
+        case "agents.prefs": return .agentsPrefs
         case "inbox": return .inbox
         case "todos": return .todos
         case "assistant_saved_prompts": return .savedPrompts(manager: e.manager?.string)
@@ -449,7 +455,7 @@ nonisolated enum ServerEvent: Sendable {
         case "health_intake": return .healthIntake
         case "navigation": return .navigation(data)
         case "assistant_pages": return .assistantPages
-        case "assistant_feed": return e.item.map { .assistantFeed($0) }
+        case "assistant_feed": return e.item.map { .assistantFeed($0, manager: e.manager?.string) }
         case "assistant_view":
             guard let view = (try? JSON.decoder.decode(AssistantViewFrame.self, from: data))?.view, !view.id.isEmpty, view.version > 0,
                   !view.conversation.isEmpty, view.conversation == e.conversation else { return nil }
@@ -473,7 +479,7 @@ nonisolated enum ServerEvent: Sendable {
                 rawFrame = try? JSON.encoder.encode(frameVal)
             }
             return .assistantSurfaceStream(envelope, rawFrame: rawFrame)
-        case "task_plan": return e.plan.map { .taskPlan($0) }
+        case "task_plan": return e.plan.map { .taskPlan($0, manager: e.manager?.string) }
         case "fleet": return e.fleet.map { .fleet($0) }
         case "desktops": return .desktops(e.desktops ?? [])
         case "terminal":
@@ -536,7 +542,7 @@ nonisolated extension ServerEvent {
         case .sessionsDelta(let machine, let upsert, let remove):
             return .sessionsDelta(machineID: machine, upsert: upsert.map { var s = $0; s.group = group; return s }, remove: remove)
         case .sendReceipt(let receipt): var receipt = receipt; receipt.key.group = group; return .sendReceipt(receipt)
-        case .sessionsList, .hello, .counts, .interactionResolved, .interactionResolvedOccurrence, .interactionReanswered, .toolCall, .revs, .lark, .messaging, .agents, .inbox, .fleet, .hubUpdate, .desktops, .todos,
+        case .sessionsList, .hello, .featuresChanged, .counts, .interactionResolved, .interactionResolvedOccurrence, .interactionReanswered, .toolCall, .revs, .lark, .messaging, .agents, .agentsPrefs, .inbox, .fleet, .hubUpdate, .desktops, .todos,
              .personas, .look, .managers, .directions, .healthIntake, .healthItems, .healthStrength, .assistantPages, .assistantFeed, .assistantView, .assistantViewAction, .assistantViewBlock, .assistantSurfaceStream, .taskPlan, .pluginBadge,
              .webBundleRevoked, .extensionInvalidate, .fsChanged, .extensionOperation, .extensionAuth, .meetingLive, .urgentCall, .savedPrompts, .starredMessages, .assistantNotifications, .assistantWatches, .pushGrading, .assistantSettings, .assistantSidebar, .modelProfile,
              .conversationTopics, .textLookupChanged, .navigation, .uiPlacementsChanged, .readSettings: return self
@@ -612,6 +618,7 @@ final class LiveConnection {
             extensionStreamFeatures = Set(hello.features)
             notifyExtensionStreams(.hello(Set(hello.features)))
         }
+        if case .featuresChanged(let features, _) = event { extensionStreamFeatures = Set(features) } // open pages keep their stream
         if case .interaction(let interaction) = event, interaction.toolName == "extension.ui" {
             notifyExtensionStreams(.hostInteraction(interaction))
         }
@@ -672,8 +679,6 @@ final class LiveConnection {
     /// This connection's hello resumed the hub's broadcast stream (`resumed: true`): it replays what this app missed,
     /// so nothing needs fetching again (AppModel.didConnect). Set before `onConnected`.
     @ObservationIgnored private(set) var resumed = false
-    /// Only this connection's authenticated hello may enable canonical outbound contracts.
-    private(set) var personaContracts = false
     /// The send receipts this connection's authenticated hello vouches for (docs/protocol/protocol.md "Message feedback
     /// (#5258)"): none until it comes, and none again as soon as the socket drops, another opens or the credential
     /// changes. A receipt of a kind it does not vouch for is dropped here, before `onEvent`. Observed, so what offers
@@ -772,7 +777,6 @@ final class LiveConnection {
     }
 
     func disconnect() {
-        personaContracts = false
         trust(.untrusted)
         generation += 1
         cancelRoute()
@@ -832,7 +836,6 @@ final class LiveConnection {
         task = nil
         local?.close()
         local = nil
-        personaContracts = false
         trust(.untrusted)
         endDrop()
         stalled = false
@@ -917,7 +920,6 @@ final class LiveConnection {
     private func open(replacing reason: LinkSwitch.Reason = .config) {
         guard let config, !suspended else { return }
         if state == .connected, drop == nil, switching == nil { switching = LinkSwitch(at: .now, reason: reason) }
-        personaContracts = false
         trust(.untrusted)
         generation += 1
         cancelRoute()
@@ -1082,7 +1084,7 @@ final class LiveConnection {
         if sessionList { features += ["sessions_list", SessionListChanges.feature] }
         if todoReceipts { features.append(SendReceipt.todoFeature) }
         if countsView { features.append(CountsViewMessage.feature) }
-        if uiPlacements { features.append(UIPlacementHello.feature) }
+        if uiPlacements { features += [UIPlacementHello.feature, UIPlacementHello.featuresChangedType] }
         if helloFeatures(RequestClientMetadata.current).contains(approvalMirrorsFeature) { features.append(approvalMirrorsFeature) }
         return [URLQueryItem(name: "features", value: features.joined(separator: ","))] + cursor.queryItems
     }
@@ -1231,7 +1233,6 @@ final class LiveConnection {
         guard gen == generation else { return }
         if config?.isDemo != true { DevProbe.socket(.dropped) }
         let attempt = state != .connected // not a drop: this attempt never connected
-        personaContracts = false
         trust(.untrusted)
         if closeCode == .policyViolation, let compat = HubCompat(errorCode: closeReason?.trimmingCharacters(in: .whitespacesAndNewlines)) {
             recordIncompatibility(compat, message: incompatibleMessage)
@@ -1299,9 +1300,8 @@ final class LiveConnection {
         })
     }
 
-    /// This socket's authenticated hello: what it may send under the canonical contracts, and which receipts to trust.
+    /// This socket's authenticated hello: which receipts to trust.
     private func heard(_ hello: HubHello) {
-        personaContracts = hello.features.contains(HubNaming.feature)
         trust(hello.sendReceipts)
     }
 
@@ -1401,7 +1401,7 @@ final class LiveConnection {
         let client = RequestClientMetadata.current
         var features = Self.helloFeatures(client)
         if usesCountsView { features.append(CountsViewMessage.feature) }
-        if usesUIPlacements { features.append(UIPlacementHello.feature) }
+        if usesUIPlacements { features += [UIPlacementHello.feature, UIPlacementHello.featuresChangedType] }
         if followsMessaging { features.append(Self.larkViaMessagingFeature) }
         send(["type": "client_hello", "locale": LanguageStore.shared.launched,
               "features": features,

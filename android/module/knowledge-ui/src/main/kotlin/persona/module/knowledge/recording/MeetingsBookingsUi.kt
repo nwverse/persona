@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,6 +65,15 @@ internal fun MeetingsBookingsSection(
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
+        // A failed refresh keeps the stale list but says so above it and locks every row action until Retry succeeds.
+        if (state.bookingsFailed) {
+            JNotice(
+                text = stringResource(R.string.knowledge_ui_meetings_bookings_failed),
+                status = Status.NeedsYou,
+                actionLabel = stringResource(R.string.knowledge_ui_meetings_retry),
+                onAction = callbacks.onRefresh,
+            )
+        }
         state.bookings.forEach { booking ->
             MeetingsBookingCard(booking, state, callbacks)
         }
@@ -80,6 +90,14 @@ private fun MeetingsBookingCard(
     val locale = currentLocale
     var confirmCancel by remember(booking.id.raw) { mutableStateOf(false) }
     val series = booking.repeat == MeetingBookingRepeat.Series
+    // The hub only cancels the scope the owner was shown; an unknown repeat can name none, so cancel is unavailable.
+    val cancelScoped = series || booking.repeat == MeetingBookingRepeat.Once
+    val stale = state.bookingsFailed
+    // A refresh failure locks the stale list: close a confirmation that captured the row before the failure, so its
+    // confirm action can never cancel against the old list (#33038).
+    LaunchedEffect(state.bookingsFailed) {
+        if (state.bookingsFailed) confirmCancel = false
+    }
     val sourceLabel = bookingSourceLabel(booking.source)
     val next = booking.next
 
@@ -122,11 +140,13 @@ private fun MeetingsBookingCard(
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
-                JTag(
-                    stringResource(
-                        if (series) R.string.knowledge_ui_meetings_every else R.string.knowledge_ui_meetings_once,
-                    ),
-                )
+                if (cancelScoped) {
+                    JTag(
+                        stringResource(
+                            if (series) R.string.knowledge_ui_meetings_every else R.string.knowledge_ui_meetings_once,
+                        ),
+                    )
+                }
                 if (!booking.overlaps.isNullOrEmpty()) {
                     JTag(stringResource(R.string.knowledge_ui_meetings_overlaps_booked))
                 }
@@ -151,7 +171,7 @@ private fun MeetingsBookingCard(
                         modifier = Modifier.weight(1f).testTag("meetings-skip-${booking.id.raw}"),
                         kind = JButtonKind.Secondary,
                         size = JButtonSize.Small,
-                        enabled = !state.isBusy(skipKey) && !state.isBusy(cancelKey),
+                        enabled = !stale && !state.isBusy(skipKey) && !state.isBusy(cancelKey),
                     )
                 }
                 JButton(
@@ -163,7 +183,7 @@ private fun MeetingsBookingCard(
                     modifier = Modifier.weight(1f).testTag("meetings-cancel-booking-${booking.id.raw}"),
                     kind = JButtonKind.Destructive,
                     size = JButtonSize.Small,
-                    enabled = !state.isBusy(cancelKey),
+                    enabled = !stale && cancelScoped && !state.isBusy(cancelKey),
                 )
             }
         }
@@ -182,10 +202,14 @@ private fun MeetingsBookingCard(
             ),
             confirm = stringResource(R.string.knowledge_ui_meetings_cancel_booking) to {
                 confirmCancel = false
-                callbacks.onCancelBooking(booking, booking.repeat)
+                // Second guard for the stale-lock window: the dialog must not send the captured row once locked.
+                if (!state.bookingsFailed) {
+                    callbacks.onCancelBooking(booking, booking.repeat)
+                }
             },
             dismiss = stringResource(R.string.knowledge_ui_meetings_keep) to { confirmCancel = false },
             destructive = true,
+            confirmEnabled = !stale,
         )
     }
 }

@@ -6,7 +6,7 @@
 // Forward, a link to a page and the sidebar's Persona row are left alone. A page that is not there (its extension
 // removed or turned off, Messages or the workflow board switched off) opens the main chat instead; the choice stays,
 // and Settings says so.
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect } from "react";
 import { api, ApiError } from "./api";
 import { stripBase } from "./base";
 import { hasSlots, useExtensionPlacesLoaded } from "./extension-slots";
@@ -14,8 +14,8 @@ import { feedCacheScope } from "./feed-cache";
 import { useChosenManager } from "./manager-choice";
 import { NAV_PAGES } from "./persona-nav";
 import { adoptOverview, getOverviewPrefs, isSection, keepSections, noteOverviewKept, noteSectionsLocal, onOverviewSaved, overviewChosen, overviewElsewhere, overviewKept, readOverview, sectionsLocal, type CardEntry, type SectionEntry } from "./overview-cards";
-import { adoptSidebarOmitted, adoptSidebarPrefs, chosen, getSidebarOmitted, getSidebarPrefs, onSidebarPrefsSaved, pageKey, readPrefs, readSidebarOmitted, type SidebarEdit } from "./sidebar-pages";
-import { getHiddenNavPages, hasSidebarVisibility, isProtectedNavPage, setNavPageHidden } from "./sidebar-display";
+import { adoptSidebarEnabled, adoptSidebarOmitted, adoptSidebarPrefs, chosen, getSidebarEnabled, getSidebarOmitted, getSidebarPrefs, onSidebarPrefsSaved, pageKey, readPrefs, readSidebarOmitted, type SidebarEdit } from "./sidebar-pages";
+import { getHiddenNavPages, hasSidebarVisibility, hasSidebarVisibilityV2, isProtectedNavPage, setLocalEnabledNavPage, setNavPageHidden } from "./sidebar-display";
 import { isResumed } from "./reconnect";
 import { navigate, parse, type Route } from "./router";
 import { enabledNavItems } from "../core/module-host";
@@ -61,16 +61,8 @@ export function noteStartPageSynced(e?: unknown) {
   if (synced !== was) changed();
 }
 
-const LEGACY_HEALTH_START_KEY = "health";
-const HEALTH_EXTENSION_START_KEY = "p:health/home";
-
-/** Resolve a saved start-page key against the currently listed sidebar keys: legacy built-in "health" maps onto
- *  standalone "p:health/home" once installed, without mutating the stored preference. */
-export function resolveStartPageKey(key: string, hasKey: (k: string) => boolean): string {
-  return key === LEGACY_HEALTH_START_KEY && !hasKey(LEGACY_HEALTH_START_KEY) && hasKey(HEALTH_EXTENSION_START_KEY)
-    ? HEALTH_EXTENSION_START_KEY
-    : key;
-}
+export const LEGACY_HEALTH_START_KEY = "health";
+export const HEALTH_EXTENSION_START_KEY = "p:health/home";
 
 /** The route a page's key opens; null for the main chat and for a key this version does not know. */
 export function startRoute(key: string): Route | null {
@@ -109,12 +101,10 @@ export function startPageGone(key: string, listed: boolean, known: { extensions:
   return (key.startsWith("p:") || key === LEGACY_HEALTH_START_KEY ? known.extensions : key !== "workspace-board" || known.board) ? true : undefined;
 }
 
-const subscribe = (l: () => void) => {
+export const subscribe = (l: () => void) => {
   listeners.add(l);
   return () => void listeners.delete(l);
 };
-export const useStartPage = () => useSyncExternalStore(subscribe, startPage);
-export const useStartPageSynced = () => useSyncExternalStore(subscribe, startPageSynced);
 
 /** Whether the hub has answered extension places for `manager` (defaulting to the currently shown assistant). */
 export function useExtensionPagesKnown(manager?: string): boolean {
@@ -137,28 +127,10 @@ export function useStartPageCheck(listed: (key: string) => boolean, boardKnown: 
   });
 }
 
-/** Saves `key` ("" for the main chat) locally, then to the hub. A hub without the route keeps it here; any other
- *  refusal restores the previous choice and is returned for the caller to report. Kept with the navigation state,
- *  not with the Settings page's larger UI graph or its error strings. */
-export async function saveStartPage(key: string): Promise<unknown | undefined> {
-  const was = startPage();
-  keepStartPage(key);
-  if (startPageSynced() === false) return; // this browser only
-  try {
-    const r = await api<{ start?: string }>("/navigation", { method: "PUT", json: { start: key } });
-    noteStartPageSynced();
-    if (startPage() === key) keepStartPage(r.start ?? key);
-  } catch (e) {
-    noteStartPageSynced(e);
-    if (startPageSynced() === false) return;
-    if (startPage() === key) keepStartPage(was);
-    return e;
-  }
-}
-
-export { hasSidebarVisibility };
+export { hasSidebarVisibility, hasSidebarVisibilityV2 };
 
 let omissionVersion = 0;
+let enabledVersion = 0;
 
 export async function patchSidebarVisibility(op: "omit_page" | "restore_page", key: string): Promise<"unsupported" | "saved"> {
   const scope = feedCacheScope();
@@ -183,6 +155,46 @@ export async function patchSidebarVisibility(op: "omit_page" | "restore_page", k
       }
     }
     if (version === omissionVersion) adoptSidebarOmitted(latestOmitted);
+  }
+  return "saved";
+}
+
+export async function patchSidebarEnabled(op: "enable_page" | "disable_page", key: string): Promise<"unsupported" | "saved"> {
+  const scope = feedCacheScope();
+  if (helloScope !== scope || !hasSidebarVisibilityV2(getState().features)) return "unsupported";
+  const page = pageKey(key);
+  if (!page) throw new RangeError("Invalid sidebar page");
+  const version = ++enabledVersion;
+  const hello = helloOverview;
+  const result = await api<{ sidebar_enabled?: unknown }>("/navigation", { method: "PATCH", json: { op, page } });
+  if (!Array.isArray(result.sidebar_enabled)) throw new Error("Missing sidebar_enabled");
+  if (hello === helloOverview && scope === feedCacheScope()) {
+    setLocalEnabledNavPage(page, false);
+    if (version === enabledVersion) adoptSidebarEnabled(result.sidebar_enabled);
+  }
+  return "saved";
+}
+
+export async function putSidebarVisibility(change: { sidebar_omitted?: readonly string[]; sidebar_enabled?: readonly string[] }): Promise<"unsupported" | "saved"> {
+  const scope = feedCacheScope();
+  const features = getState().features;
+  if (helloScope !== scope) return "unsupported";
+  if (change.sidebar_omitted !== undefined && !hasSidebarVisibility(features)) return "unsupported";
+  if (change.sidebar_enabled !== undefined && !hasSidebarVisibilityV2(features)) return "unsupported";
+  const body: Record<string, string[]> = {};
+  if (change.sidebar_omitted !== undefined) body.sidebar_omitted = [...new Set(change.sidebar_omitted.map(pageKey).filter(Boolean))];
+  if (change.sidebar_enabled !== undefined) body.sidebar_enabled = [...new Set(change.sidebar_enabled.map(pageKey).filter(Boolean))];
+  const oVer = change.sidebar_omitted !== undefined ? ++omissionVersion : omissionVersion;
+  const eVer = change.sidebar_enabled !== undefined ? ++enabledVersion : enabledVersion;
+  const hello = helloOverview;
+  const result = await api<{ sidebar_omitted?: unknown; sidebar_enabled?: unknown }>("/navigation", { method: "PUT", json: body });
+  if (hello === helloOverview && scope === feedCacheScope()) {
+    if (change.sidebar_omitted !== undefined && Array.isArray(result.sidebar_omitted) && oVer === omissionVersion) {
+      adoptSidebarOmitted(result.sidebar_omitted);
+    }
+    if (change.sidebar_enabled !== undefined && Array.isArray(result.sidebar_enabled) && eVer === enabledVersion) {
+      adoptSidebarEnabled(result.sidebar_enabled);
+    }
   }
   return "saved";
 }
@@ -453,12 +465,14 @@ onHubEvent("hello", (msg) => {
   const sidebarSending = sending;
   const sidebarVersion = pushedSidebar;
   const omissions = getSidebarOmitted();
+  const enabledPages = getSidebarEnabled();
   readingSidebar = [...pendingSidebar]; // keep replay intent even if an earlier PUT is acknowledged during this read
-  api<{ start?: string; pages?: unknown; sidebar_omitted?: unknown; overview?: unknown }>("/navigation", { dedupe: false }).then(
+  api<{ start?: string; pages?: unknown; sidebar_omitted?: unknown; sidebar_enabled?: unknown; overview?: unknown }>("/navigation", { dedupe: false }).then(
     (r) => {
       if (overtaken()) return;
       noteStartPageSynced();
       if (omissions === getSidebarOmitted()) adoptSidebarOmitted(r.sidebar_omitted);
+      if (enabledPages === getSidebarEnabled()) adoptSidebarEnabled(r.sidebar_enabled);
       const handover: Record<string, unknown> = {};
       if (typeof r.start === "string") keepStartPage(r.start);
       else if (current) handover.start = current;
@@ -485,6 +499,7 @@ onHubEvent("hello", (msg) => {
       if (overtaken()) return;
       noteStartPageSynced(e);
       if (synced === false && omissions === getSidebarOmitted()) adoptSidebarOmitted([]);
+      if (synced === false && enabledPages === getSidebarEnabled()) adoptSidebarEnabled([]);
       readingSidebar = null;
       if (unsent) sendSidebar();
     },
@@ -496,6 +511,10 @@ onHubEvent("navigation", (msg) => {
   if (Array.isArray(msg.sidebar_omitted) && helloScope === feedCacheScope()) {
     omissionVersion++;
     adoptSidebarOmitted(msg.sidebar_omitted);
+  }
+  if (Array.isArray(msg.sidebar_enabled) && helloScope === feedCacheScope()) {
+    enabledVersion++;
+    adoptSidebarEnabled(msg.sidebar_enabled);
   }
   if (msg.pages && helloScope === feedCacheScope()) {
     pushedSidebar++;

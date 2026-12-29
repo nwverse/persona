@@ -35,6 +35,17 @@ SYSTEMS = ("darwin", "linux", "windows")
 # Mirrors the Hub's plain object-list bounds (nwverse/persona server/internal/extension/kv_migration.go).
 OBJECT_LIST_MOST = 64
 OBJECT_LIST_FIELDS_MOST = 16
+# Mirrors the Hub's entry lists, an object list whose entries each own one secret (nwverse/persona
+# server/internal/extension/schema_entries.go validateEntryList). x-from-kv is not mirrored: no extension uses it.
+ENTRY_LIST_KEYS = ("x-secret", "x-from")
+ENTRY_LIST_MOST = 32
+ENTRY_FIELDS_MOST = 8
+ENTRY_SECRET_KEYS = {"name": str, "title": str, "description": str, "required": bool, "section": str, "hint": str}
+SECRET_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")
+# Mirrors server/internal/proto/session.go EffortWords ("auto" + EffortWords) and modelid.go ValidModelID.
+EFFORT_VALUES = ("auto", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+MODEL_ID_MAX_LEN = 256
+MODEL_ID_RE = re.compile(r"(?:[A-Za-z0-9]|~[A-Za-z0-9])[A-Za-z0-9._/:@\[\]-]*")
 FIELD_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}")
 HOSTNAME = re.compile(r"(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
 EMAIL = re.compile(r"[^@\s<>()\[\],;:\"]+@[^@\s<>()\[\],;:\"]+")
@@ -64,7 +75,9 @@ def parse(schema, allow_section=True):
             raise Refused("configuration: %r is not in the subset the forms draw" % k)
     if schema.get("type") != "object":
         raise Refused('configuration: the root is {"type": "object", "properties": {…}}')
-    return _properties(schema, "", 0, allow_section=allow_section)
+    fields = _properties(schema, "", 0, allow_section=allow_section)
+    _check_entry_migration_sources(schema["properties"])
+    return fields
 
 
 def _properties(obj, at, depth, allow_section=True):
@@ -133,6 +146,10 @@ def _json_equal(a, b):
     return a == b
 
 
+def _valid_model_id(v):
+    return isinstance(v, str) and 0 < len(v) <= MODEL_ID_MAX_LEN and MODEL_ID_RE.fullmatch(v) is not None
+
+
 def _valid_uri(v):
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in v):
         return False
@@ -167,8 +184,69 @@ def _check_object_list_bounds(list_raw, item, item_raw, at):
     if not 1 <= len(fields) <= OBJECT_LIST_FIELDS_MOST:
         raise _fail(at + "items.", "properties: from 1 to %d fields" % OBJECT_LIST_FIELDS_MOST)
     for sub in fields:
+        if sub["name"] == "_id":
+            raise _fail(at + "items.properties.", "_id: reserved")
         if sub["type"] in ("object", "array"):
             raise _fail(at + "items.", "properties: scalar fields only")
+
+
+def _check_entry_list(name, list_raw, item, item_raw, at):
+    """The Hub's validateEntryList rules for a top-level array of flat text objects with one secret each."""
+    secret = list_raw["x-secret"]
+    if not isinstance(secret, dict):
+        raise _fail(at, "x-secret: an object")
+    for k, v in secret.items():
+        if k not in ENTRY_SECRET_KEYS or not isinstance(v, ENTRY_SECRET_KEYS[k]):
+            raise _fail(at, "x-secret.%s: not a secret field of the right type" % k)
+    if not SECRET_NAME.fullmatch(secret.get("name", "")):
+        raise _fail(at, "x-secret.name: a-z0-9_, a letter first, at most 32")
+    if not secret.get("title"):
+        raise _fail(at, "x-secret.title: required")
+    if secret.get("hint", "") not in SECRET_HINTS:
+        raise _fail(at, 'x-secret.hint: %r (only "last4")' % secret["hint"])
+    if secret.get("section") and secret["section"] not in SECTIONS:
+        raise _fail(at, "x-secret.section %r: connection, channel, inbox or advanced" % secret["section"])
+    max_items, min_items = _count(list_raw, "maxItems", at), _count(list_raw, "minItems", at)
+    if max_items is None or not 1 <= max_items <= ENTRY_LIST_MOST:
+        raise _fail(at, "maxItems: required, from 1 to %d" % ENTRY_LIST_MOST)
+    if min_items is not None and min_items > max_items:
+        raise _fail(at, "minItems: no more than maxItems")
+    if list_raw.get("uniqueItems"):
+        raise _fail(at, "uniqueItems: entry identity, not whole-object uniqueness")
+    if "default" in list_raw or "default" in item_raw:
+        raise _fail(at, "default: entry lists and their entries have no defaults")
+    fields = item.get("fields") or []
+    if not 1 <= len(fields) <= ENTRY_FIELDS_MOST:
+        raise _fail(at + "items.", "properties: from 1 to %d text fields" % ENTRY_FIELDS_MOST)
+    for sub in fields:
+        if sub["name"] == "_id":
+            raise _fail(at + "items.properties.", "_id: reserved for the host")
+        if sub["type"] != "string":
+            raise _fail(at + "items.", "properties: text fields only")
+        if "default" in sub:
+            raise _fail(at + "items.properties.%s." % sub["name"], "default: entry fields have no defaults")
+    moved = list_raw.get("x-from", {})
+    if not isinstance(moved, dict) or not all(isinstance(v, str) for v in moved.values()):
+        raise _fail(at, "x-from: an object of entry field to old field names")
+    names = {sub["name"] for sub in fields}
+    for entry_field, old in moved.items():
+        if entry_field not in names:
+            raise _fail(at, "x-from.%s: not an entry text field" % entry_field)
+        if not FIELD_NAME.fullmatch(old) or old in (name, "_id"):
+            raise _fail(at, "x-from.%s: not a fixed top-level field" % entry_field)
+    if len(set(moved.values())) != len(moved):
+        raise _fail(at, "x-from: an old field is mapped twice")
+
+
+def _check_entry_migration_sources(raw_fields):
+    """The Hub's validateEntryMigrationSources: a moved field is gone from the new form and has one new list."""
+    owners = {}
+    for name, raw in raw_fields.items():
+        for entry_field, old in raw.get("x-from", {}).items():
+            if old in raw_fields:
+                raise Refused("configuration.%s.x-from.%s: %r remains a fixed field in the new schema" % (name, entry_field, old))
+            if owners.setdefault(old, name) != name:
+                raise Refused("configuration.%s.x-from.%s: %r is already mapped by %s" % (name, entry_field, old, owners[old]))
 
 
 def _field(name, raw, at, depth, allow_section=True, entry_item=False):
@@ -180,7 +258,10 @@ def _field(name, raw, at, depth, allow_section=True, entry_item=False):
     if t not in KEYS_FOR:
         raise _fail(at, "type %r: string, integer, number, boolean, array or object" % (t if isinstance(t, str) else ""))
     describing = DESCRIBING if allow_section else LEGACY_DESCRIBING
+    entry_list_ok = allow_section and depth == 0 and t == "array"
     for k in raw:
+        if k in ENTRY_LIST_KEYS and entry_list_ok:
+            continue
         if k != "type" and k not in describing and k not in KEYS_FOR[t]:
             raise _fail(at, "%r is not in the subset the forms draw for a %s" % (k, t))
     f = {"name": name, "type": t}
@@ -245,6 +326,8 @@ def _field(name, raw, at, depth, allow_section=True, entry_item=False):
             if not isinstance(c, dict) or "const" not in c or len(c) > 2 or (len(c) == 2 and not isinstance(c.get("title"), str)):
                 raise _fail(at, 'oneOf: only [{"const": …, "title": "…"}] (an enum with labels)')
             f["enum"].append(c["const"])
+    if f["format"] in ("model", "effort") and f["enum"]:
+        raise _fail(at, "format %r cannot be combined with enum or oneOf" % f["format"])
     if t == "array":
         if "items" not in raw:
             raise _fail(at, "items: required")
@@ -257,7 +340,14 @@ def _field(name, raw, at, depth, allow_section=True, entry_item=False):
                       allow_section=allow_section, entry_item=object_list_ok)
         if item["type"] != "string" and not (item["type"] == "object" and object_list_ok):
             raise _fail(at, "items: only strings, or one flat object in a top-level list")
-        if item["type"] == "object" and object_list_ok:
+        if "x-secret" in raw or "x-from" in raw:
+            if item["type"] != "object":
+                raise _fail(at, "x-secret: only on a top-level array of flat entry objects")
+            if "x-secret" not in raw:
+                raise _fail(at, "x-from: only with an entry list's x-secret")
+            _check_entry_list(name, raw, item, raw["items"], at)
+            f["entry_list"] = True
+        elif item["type"] == "object" and object_list_ok:
             _check_object_list_bounds(raw, item, raw["items"], at)
         f["items"] = item
     elif t == "object":
@@ -352,21 +442,53 @@ def value_error(f, v):
             return "not a host name"
         elif fmt in ("machine", "launcher") and (not v or v.strip() != v):
             return "not a %s name" % fmt
+        elif fmt == "model" and (v.strip() != v or not _valid_model_id(v)):
+            return "not a model name"
+        elif fmt == "effort" and (v.strip() != v or v not in EFFORT_VALUES):
+            return "not an effort level"
     if f.get("enum") is not None and not any(_json_equal(v, choice) for choice in f["enum"]):
         return "not one of its choices"
     return ""
 
 
+def _check_entry_network(entry, field, by_name):
+    """A "config:<list>[].<field>" entry: an address each entry of an entry list has."""
+    list_name, found, sub_name = field.partition("[].")
+    if not found or not list_name or not sub_name or re.search(r"[\[\]:.]", list_name + sub_name):
+        raise Refused("permissions.network: %r: config:<list>[].<field> or config:<list>[].<field>:http" % entry)
+    owner = by_name.get(list_name)
+    if owner is None or not owner.get("entry_list"):
+        raise Refused("permissions.network: configuration has no entry list %r" % list_name)
+    f = next((sub for sub in owner["items"]["fields"] if sub["name"] == sub_name), None)
+    if f is None:
+        raise Refused("permissions.network: configuration.%s[] has no field %r" % (list_name, sub_name))
+    if f["type"] != "string" or f["format"] != "uri":
+        raise Refused("permissions.network: configuration.%s[].%s: the address it reaches is a string of format uri" % (list_name, sub_name))
+
+
 def check_configured(manifest, fields):
     """The hub's checkConfigured: a "config:<field>" network entry names a top-level string field of format uri with no
     default (only the user writes the address it reaches); a secret's hint is one the hub knows."""
-    network = ((manifest.get("permissions") or {}).get("network")) or []
+    permissions = manifest.get("permissions")
+    if permissions is None:
+        network = []
+    elif not isinstance(permissions, dict):
+        raise Refused("permissions: an object")
+    else:
+        network = permissions.get("network")
+        if network is None:
+            network = []
+        elif not isinstance(network, list):
+            raise Refused("permissions.network: a list of host or config entries")
     by_name = {f["name"]: f for f in fields}
     for entry in network:
         if not isinstance(entry, str) or not entry.startswith(CONFIG_NETWORK):
             continue
         rest = entry[len(CONFIG_NETWORK):]
         field = rest[:-len(":http")] if rest.endswith(":http") else rest
+        if "[" in field or "]" in field:
+            _check_entry_network(entry, field, by_name)
+            continue
         f = by_name.get(field)
         if not field or ":" in field:
             raise Refused("permissions.network: %r: config:<field> or config:<field>:http" % entry)
@@ -376,7 +498,16 @@ def check_configured(manifest, fields):
             raise Refused("permissions.network: configuration.%s: the address it reaches is a string of format uri" % field)
         if "default" in f:
             raise Refused("permissions.network: configuration.%s: the address it reaches has a default, but only the user writes it" % field)
-    for s in manifest.get("secrets") or []:
-        hint = s.get("hint", "") if isinstance(s, dict) else ""
-        if hint not in SECRET_HINTS:
+    secrets = manifest.get("secrets")
+    if secrets is None:
+        return
+    if not isinstance(secrets, list):
+        raise Refused("secrets: a list of secret declarations")
+    for s in secrets:
+        if not isinstance(s, dict):
+            raise Refused("secrets: each entry must be an object")
+        hint = s.get("hint", "")
+        if hint is None:
+            hint = ""
+        if not isinstance(hint, str) or hint not in SECRET_HINTS:
             raise Refused("secrets.%s.hint: %r (only %r)" % (s.get("name"), hint, "last4"))

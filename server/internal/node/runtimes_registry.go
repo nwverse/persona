@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/remotedriver"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/resident"
@@ -64,7 +65,7 @@ type runtimeRegistry struct {
 	// away: runtime id -> the rows of its last list whose conversation is a Claude transcript here, listed as not
 	// running for a while after it left (runtimeaway.go).
 	away map[string]runtimereg.Away
-	// forkLines caches each Claude transcript's fork lineage by path (runtimealiases.go).
+	// forkLines caches each Claude transcript's fork lineage by path (runtimeunlisted.go).
 	forkLines *runtimereg.ForkLineCache
 	// rejoins: when the runtime socket opened and when each built-in companion the node relaunches last left, to tell
 	// a runtime that is coming back from one that is away (runtimeextras.Rejoins). Set when made, then only read.
@@ -396,6 +397,7 @@ func (b *runtimeRegistry) registerHello(h *runtimeConn, hello runtimeHello, rese
 	b.drainConnWorkersLocked(h)
 	h.mu.Lock()
 	h.hello, h.ready, h.proc = hello, true, proc
+	h.driverHello = remotedriver.NewNodeHello(h.peer, hello.Runtime, hello.Agent, hello.Name, hello.Caps.Start, hello.Caps.Send, hello.Caps.Interrupt, hello.Caps.Close, hello.Caps.DriverSPI, hello.Driver, h.serial)
 	h.capGen++
 	h.mu.Unlock()
 	if isAgyDesktopRuntimeHello(hello) {
@@ -2471,6 +2473,9 @@ func (b *runtimeRegistry) takeSessionList(h *runtimeConn, list []proto.Session, 
 	if b.conns[h.serial] != h || h.superseded {
 		return nil, nil
 	}
+	for i := range list {
+		list[i].SetRestartGone(false) // runtimes never attest node restart-interrupted absence
+	}
 	b.recordProcessesLocked(h, list)
 	pendingCount := b.pendingROStarts[h]
 	h.mu.Lock()
@@ -2814,6 +2819,7 @@ func (b *runtimeRegistry) appendSessionsWithState(dst []proto.Session) ([]proto.
 		for i := range h.sessions {
 			if b.owner[h.sessions[i].SessionID] == h {
 				row := h.sessions[i]
+				row.SetRestartGone(false) // runtimes never attest node restart-interrupted absence
 				if compact := b.compactions[row.SessionID]; compact != nil {
 					// The settlement notification can arrive before the list replaces its working row.
 					// Keep the companion's classification of that row until it reports the next one.

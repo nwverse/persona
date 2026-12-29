@@ -99,6 +99,9 @@ type Connector struct {
 	status    connector.Status
 	accountID int64
 	poke      chan struct{}
+	// scopeChanged, when set by the serve layer, tells the hub to refresh actions
+	// after the OAuth scopes (and thus write capability) changed.
+	scopeChanged func()
 	// authGen increments when the sign-in changes so in-flight polls/fetches from a previous account
 	// cannot resurrect tokens or repopulate caches.
 	authGen uint64
@@ -275,7 +278,8 @@ func New(cfg Config, machine string, fetch TokenSource) *Connector {
 		waiting, source = notSignedIn, SourceDevice
 	}
 	return &Connector{cfg: cfg, machine: machine, machineID: cfg.Auth.FromMachine, fetch: fetch, source: source, api: api,
-		authGen: 1, web: "https://" + cfg.host(), client: httpClient(cfg), opts: cfg.Inbox, now: time.Now,
+		authGen: 1, etags: etagCache{gen: 1}, lists: listCache{gen: 1},
+		web: "https://" + cfg.host(), client: httpClient(cfg), opts: cfg.Inbox, now: time.Now,
 		status: connector.Status{State: connector.StateNotSignedIn, Error: waiting}, poke: make(chan struct{}, 1)}
 }
 
@@ -367,6 +371,11 @@ func WithAuthEpoch(ctx context.Context, epoch uint64) context.Context {
 	return context.WithValue(ctx, authEpochContextKey{}, epoch)
 }
 
+func authEpochMismatch(ctx context.Context, gen uint64) bool {
+	expected, ok := ctx.Value(authEpochContextKey{}).(uint64)
+	return ok && expected != gen
+}
+
 func (c *Connector) authGeneration() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -389,15 +398,39 @@ func (c *Connector) invalidateAccountLocked() {
 	c.accountID = 0
 }
 
+// syncListsGenLocked discards cached lists and in-flight readers from any older auth generation.
+// Must be called with c.lists.mu held.
+func (c *Connector) syncListsGenLocked() uint64 {
+	cur := c.authGeneration()
+	if c.lists.gen != cur {
+		c.lists.tabs = nil
+		c.lists.reading = nil
+		c.lists.gen = cur
+	}
+	return cur
+}
+
+// syncETagsGenLocked discards cached responses, job logs, readers, and avatars from any older auth generation.
+// Must be called with c.etags.mu held.
+func (c *Connector) syncETagsGenLocked() uint64 {
+	cur := c.authGeneration()
+	if c.etags.gen != cur {
+		c.etags.m = nil
+		c.etags.logs = nil
+		c.etags.reading = nil
+		c.etags.avatars = nil
+		c.etags.gen = cur
+	}
+	return cur
+}
+
 func (c *Connector) clearAccountCaches() {
 	c.etags.mu.Lock()
-	c.etags.m = nil
-	c.etags.logs = nil
-	c.etags.avatars = nil
+	c.syncETagsGenLocked()
 	c.etags.mu.Unlock()
 
 	c.lists.mu.Lock()
-	c.lists.tabs = nil
+	c.syncListsGenLocked()
 	c.lists.mu.Unlock()
 
 	c.inbox.mu.Lock()
@@ -432,7 +465,10 @@ func (c *Connector) check(ctx context.Context) {
 		Login string `json:"login"`
 		ID    int64  `json:"id"`
 	}
-	h, err := c.Get(ctx, "/user", &user)
+	_, h, reqGen, err := c.requestWithGen(ctx, http.MethodGet, "/user", nil, nil, &user, nil)
+	if err == nil && reqGen != 0 {
+		gen = reqGen
+	}
 	if err == nil && c.dataDir != "" {
 		c.saving.Lock()
 		defer c.saving.Unlock()
@@ -445,18 +481,25 @@ func (c *Connector) check(ctx context.Context) {
 	}
 	accountChanged := false
 	if err == nil {
-		if c.dataDir != "" && c.status.Account != "" &&
+		if c.status.Account != "" &&
 			(!strings.EqualFold(c.status.Account, user.Login) ||
 				c.accountScope(c.status.Account, c.accountID) != c.accountScope(user.Login, user.ID)) {
 			c.authGen++
+			c.clearRateStateLocked()
 			accountChanged = true
 		}
+		wasWrite := CanWrite(c.scopes, c.scopesKnown)
 		c.scopes, c.scopesKnown = scopesOf(h)
+		writeChanged := wasWrite != CanWrite(c.scopes, c.scopesKnown)
+		hook := c.scopeChanged
 		c.status = connector.Status{State: connector.StateOK, Account: user.Login, LastSync: time.Now().UTC(), LastEvent: c.status.LastEvent}
 		c.accountID = user.ID
 		c.mu.Unlock()
 		if accountChanged {
 			c.clearAccountCaches()
+		}
+		if writeChanged && hook != nil {
+			hook()
 		}
 		return
 	}
@@ -509,49 +552,61 @@ var errWritePermission = errors.New("the GitHub token's known scopes do not allo
 // currentToken is the token in memory, fetching one only when there is none or (refresh) GitHub refused it: a machine
 // that went offline leaves the one in memory in use.
 func (c *Connector) currentToken(ctx context.Context, refresh bool) (string, error) {
+	tok, _, err := c.currentTokenWithGen(ctx, refresh)
+	return tok, err
+}
+
+// currentTokenWithGen returns the active token together with the auth generation it belongs to, atomically under c.mu.
+func (c *Connector) currentTokenWithGen(ctx context.Context, refresh bool) (string, uint64, error) {
 	c.mu.Lock()
-	tok := c.token
-	c.mu.Unlock()
+	tok, gen := c.token, c.authGen
 	if tok != "" && !refresh {
-		return tok, nil
+		c.mu.Unlock()
+		return tok, gen, nil
 	}
-	c.mu.Lock()
-	source, fetch, gen := c.source, c.fetch, c.authGen
+	source, fetch := c.source, c.fetch
 	c.mu.Unlock()
 	if source == SourceDevice {
 		d := c.deviceState(ctx)
-		if d.Token == "" {
-			return "", errNoDeviceLogin
-		}
 		c.mu.Lock()
+		if c.authGen != gen || c.source != SourceDevice {
+			c.mu.Unlock()
+			return "", 0, ErrAccountChanged
+		}
+		if d.Token == "" {
+			c.mu.Unlock()
+			return "", 0, errNoDeviceLogin
+		}
 		c.token = d.Token
 		c.mu.Unlock()
-		return d.Token, nil
+		return d.Token, gen, nil
 	}
 	if fetch == nil {
-		return "", ErrNoMachine
+		return "", 0, ErrNoMachine
 	}
 	fresh, err := fetch(ctx, c.cfg.host())
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	c.mu.Lock()
-	if c.authGen != gen {
+	if c.authGen != gen || c.source != SourceMachine {
 		c.mu.Unlock()
-		return "", ErrNotSignedIn
+		return "", 0, ErrAccountChanged
 	}
-	changed := refresh && c.token != fresh && c.status.Account != ""
+	changed := refresh && c.token != fresh && (c.token != "" || c.status.Account != "")
 	c.token = fresh
 	if changed {
+		c.scopes, c.scopesKnown = nil, false
 		c.invalidateAccountLocked()
 		c.status = statusWaiting("Rechecking GitHub sign-in.")
 	}
+	newGen := c.authGen
 	c.mu.Unlock()
 	if changed {
 		c.clearAccountCaches()
 		c.kickCheck()
 	}
-	return fresh, nil
+	return fresh, newGen, nil
 }
 
 // Get reads path of the REST API into out (JSON; a *[]byte takes the body as it is; nil drops it), refetching the
@@ -581,23 +636,27 @@ func (c *Connector) request(ctx context.Context, method, path string, hdr http.H
 type readSession struct{ token string }
 
 func (c *Connector) requestInSession(ctx context.Context, method, path string, hdr http.Header, body []byte, out any, session *readSession) (int, http.Header, error) {
-	tok, err := c.currentToken(ctx, false)
+	code, h, _, err := c.requestWithGen(ctx, method, path, hdr, body, out, session)
+	return code, h, err
+}
+
+func (c *Connector) requestWithGen(ctx context.Context, method, path string, hdr http.Header, body []byte, out any, session *readSession) (int, http.Header, uint64, error) {
+	tok, gen, err := c.currentTokenWithGen(ctx, false)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, 0, err
 	}
-	gen := c.authGeneration()
 	read := method == http.MethodGet || method == http.MethodHead ||
 		(method == http.MethodPost && path == "/graphql" && readOnlyGraphQL(body))
 	for attempt := 0; ; attempt++ {
 		if expected, ok := ctx.Value(authEpochContextKey{}).(uint64); ok && expected != gen {
-			return 0, nil, ErrAccountChanged
+			return 0, nil, gen, ErrAccountChanged
 		}
 		if session != nil {
 			if session.token == "" {
 				session.token = tok
 			}
 			if !read || tok == "" || tok != session.token {
-				return 0, nil, ErrAccountChanged
+				return 0, nil, gen, ErrAccountChanged
 			}
 		}
 		if !read {
@@ -605,30 +664,29 @@ func (c *Connector) requestInSession(ctx context.Context, method, path string, h
 			allowed := CanWrite(c.scopes, c.scopesKnown)
 			c.mu.Unlock()
 			if !allowed {
-				return 0, nil, errWritePermission
+				return 0, nil, gen, errWritePermission
 			}
 		}
 		resp, err := c.send(ctx, method, path, hdr, body, tok)
 		if err != nil && c.authGeneration() != gen {
-			return 0, nil, ErrAccountChanged
+			return 0, nil, gen, ErrAccountChanged
 		}
 		if errors.Is(err, errBadProxy) {
-			return 0, nil, err // names the setting, not the token: nothing to scrub, and explain must see it
+			return 0, nil, gen, err // names the setting, not the token: nothing to scrub, and explain must see it
 		}
 		if err != nil {
-			return 0, nil, errors.New(Scrub(err.Error()))
+			return 0, nil, gen, errors.New(Scrub(err.Error()))
 		}
 		if c.authGeneration() != gen {
 			resp.Body.Close()
-			return resp.StatusCode, resp.Header, ErrAccountChanged
+			return resp.StatusCode, resp.Header, gen, ErrAccountChanged
 		}
 		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 && read {
 			resp.Body.Close()
 			// The machine may have signed in again since: ask it once more.
-			if tok, err = c.currentToken(ctx, true); err != nil {
-				return 0, nil, err
+			if tok, gen, err = c.currentTokenWithGen(ctx, true); err != nil {
+				return 0, nil, 0, err
 			}
-			gen = c.authGeneration()
 			continue
 		}
 		defer resp.Body.Close()
@@ -639,14 +697,14 @@ func (c *Connector) requestInSession(ctx context.Context, method, path string, h
 		}
 		raw, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 		if err != nil {
-			return 0, resp.Header, errors.New(Scrub(err.Error()))
+			return 0, resp.Header, gen, errors.New(Scrub(err.Error()))
 		}
 		code := resp.StatusCode
 		switch {
 		case code == http.StatusUnauthorized:
-			return code, resp.Header, errUnauthorized
+			return code, resp.Header, gen, errUnauthorized
 		case code == http.StatusNotModified:
-			return code, resp.Header, nil
+			return code, resp.Header, gen, nil
 		case code >= 300:
 			var e struct {
 				Message string `json:"message"`
@@ -656,16 +714,16 @@ func (c *Connector) requestInSession(ctx context.Context, method, path string, h
 			if code == http.StatusTooManyRequests || code == http.StatusForbidden {
 				c.notePauseFor(gen, resp.Header, reqErr)
 			}
-			return code, resp.Header, reqErr
+			return code, resp.Header, gen, reqErr
 		}
 		if text, ok := out.(*[]byte); ok {
 			*text = raw
 		} else if out != nil {
 			if err := json.Unmarshal(raw, out); err != nil {
-				return code, resp.Header, fmt.Errorf("GitHub %s %s: %v", method, path, err)
+				return code, resp.Header, gen, fmt.Errorf("GitHub %s %s: %v", method, path, err)
 			}
 		}
-		return code, resp.Header, nil
+		return code, resp.Header, gen, nil
 	}
 }
 

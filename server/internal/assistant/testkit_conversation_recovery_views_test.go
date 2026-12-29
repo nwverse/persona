@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
@@ -489,7 +491,7 @@ type ownerBuiltinPrepareResult struct {
 	err  error
 }
 
-func prepareOwnerBuiltins(t *testing.T, s *Service, book *ownerActionBook, items []map[string]any, allow bool) (ownerActionBatch, string, []proto.Interaction) {
+func prepareOwnerBuiltins(t *testing.T, s *Service, book *ownerActionBook, items []map[string]any, allow bool, reason ...string) (ownerActionBatch, string, []proto.Interaction) {
 	t.Helper()
 	args := managedJSON(t, map[string]any{"items": items})
 	done := make(chan ownerBuiltinPrepareResult, 1)
@@ -525,7 +527,7 @@ func prepareOwnerBuiltins(t *testing.T, s *Service, book *ownerActionBook, items
 	if batchCard.ID == "" {
 		t.Fatalf("no built-in batch card: %+v", cards)
 	}
-	if err := s.resolveApproved(context.Background(), batchCard.ID, proto.Resolution{Allow: &allow}, nil); err != nil {
+	if err := s.resolveApproved(context.Background(), batchCard.ID, proto.Resolution{Allow: &allow, Message: strings.Join(reason, "")}, nil); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -721,7 +723,6 @@ func newOwnerStyleHub(t *testing.T) (*inboxHub, *kb.Engine, *ownerStyleMemLedger
 	in.svc = s
 	setModel(t, s, models.PurposeTranslate, ModelBinding{Provider: "legacy.kb"})
 	h := &inboxHub{Service: s, f: f, in: in, st: mem}
-	h.Service.inbox.init()
 	e := kbEng(t, s)
 	return h, e, ledger
 }
@@ -905,13 +906,23 @@ func (s *Service) deliverRelay(ctx context.Context, machine, to string, msg rela
 func drainingNow(s *Service, id string) bool {
 	s.relays.mu.Lock()
 	defer s.relays.mu.Unlock()
-	return s.relays.draining[id]
+	return s.relays.sending.Sending(id)
+}
+
+// markSending has the first message of id's queue on its way; the caller holds the lock.
+func markSending(b *relayBook, id string) {
+	relay.Begin(&b.sending, id, append(slices.Clone(b.st.Queue[id]), relayMsg{}), 0)
+}
+
+// relayFacts is what the relay remembers of its tries; the caller holds the lock.
+func relayFacts(s *Service) db.DeliveryTries {
+	return s.relays.tries.Snapshot(time.Time{}, math.MaxInt, math.MaxInt)
 }
 
 func drainFinished(s *Service, id string) bool {
 	s.relays.mu.Lock()
 	defer s.relays.mu.Unlock()
-	return !s.relays.draining[id] && s.relays.drainActive[id] == 0
+	return !s.relays.sending.Sending(id) && s.relays.inflightCount.Load() == 0
 }
 
 func drainRelayTest(t *testing.T, s *Service, c proto.Session) {
@@ -1000,7 +1011,7 @@ func ownerTurnTimes(t *testing.T, startWait, max time.Duration) {
 
 func stopHolds(t *testing.T, s *Service) {
 	t.Helper()
-	t.Cleanup(func() { stopRelayCallbacks(&s.relays) })
+	quiesceRelaysBeforeRestore(t, s)
 }
 
 func stopRelayCallbacks(b *relayBook) {
@@ -1011,21 +1022,7 @@ func quiesceRelaysBeforeRestore(t testing.TB, s *Service) {
 	t.Helper()
 	t.Cleanup(func() {
 		stopRelayCallbacks(&s.relays)
-		waitFor(t, "relay drains to finish", func() bool {
-			s.relays.mu.Lock()
-			defer s.relays.mu.Unlock()
-			for _, active := range s.relays.draining {
-				if active {
-					return false
-				}
-			}
-			for _, count := range s.relays.drainActive {
-				if count > 0 {
-					return false
-				}
-			}
-			return true
-		})
+		waitFor(t, "relay drains to finish", func() bool { return s.relays.inflightCount.Load() == 0 })
 	})
 }
 

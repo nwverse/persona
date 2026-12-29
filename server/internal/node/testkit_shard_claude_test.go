@@ -467,7 +467,7 @@ func fakeClaudeHomeBash(t *testing.T, script string) {
 // installing: a kept launcher probe is reused only then, and each check starts a login shell otherwise (#42516).
 func replaceFakeClaude(t *testing.T, script string) {
 	t.Helper()
-	settleFile(t, fakeexe.WriteMode(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+script, 0o700))
+	settleFile(t, fakeexe.WriteMode(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+fakeexe.ClaudeToolsReady(script), 0o700))
 }
 
 func fakeClaudeHomeFiles(t *testing.T, script string) {
@@ -495,7 +495,7 @@ func fakeClaudeHomeFiles(t *testing.T, script string) {
 		settleFile(t, filepath.Join(home, name))
 	}
 	// The fake claude is meant to work, so mark its first-run setup finished: the launcher check's onboarding gate
-	// (claudeonboarding.go) otherwise stops before it ever runs.
+	// (claude_start_signin.go) otherwise stops before it ever runs.
 	writeFile(t, filepath.Join(home, ".claude.json"), `{"hasCompletedOnboarding":true}`)
 	t.Setenv("ZDOTDIR", home)
 	path := bin + string(os.PathListSeparator) + "/usr/bin" + string(os.PathListSeparator) + "/bin"

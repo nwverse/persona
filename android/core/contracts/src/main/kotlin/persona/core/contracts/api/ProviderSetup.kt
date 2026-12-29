@@ -22,6 +22,9 @@ const val LauncherImportParseFeature = "launcher_import_parse"
 /** Explicit references for a provider's main key and its per-computer keys. */
 const val LauncherSecretReferencesFeature = "launcher_secret_references"
 
+/** Tiered cross-computer Base URLs (`remote_base_url` and `machine_base_urls`); an older hub ignores both fields. */
+const val LauncherRemoteBaseUrlsFeature = "launcher_remote_base_urls"
+
 /** The categories a provider added from the wizard takes over while they are still at their default (docs/assistant/onboarding.md 5.4). */
 val AssignPurposes = listOf("assistant", "agent.new")
 
@@ -53,6 +56,9 @@ interface ProviderSetup {
 
     /** Whether the selected hub reads pasted configurations and imports one alias ([LauncherImportParseFeature]). */
     val launcherImportParse: Flow<Boolean> get() = flowOf(false)
+
+    /** Whether the selected hub accepts tiered cross-computer Base URLs ([LauncherRemoteBaseUrlsFeature]); false from older hubs. */
+    val launcherRemoteBaseUrls: Flow<Boolean> get() = flowOf(false)
 
     /** Hub wire support plus an enabled secret provider; the reference switch appears only while both hold. */
     val secretReferencesAvailable: Flow<Boolean> get() = flowOf(false)
@@ -177,6 +183,10 @@ data class HubLauncher(
     @SerialName("channel") val channel: String? = null,
     /** Default permission mode applied when starting a new Cursor session without an explicit mode. */
     @SerialName("default_permission_mode") val defaultPermissionMode: String? = null,
+    /** Base URL computers other than the Persona server's own receive. */
+    @SerialName("remote_base_url") val remoteBaseUrl: String? = null,
+    /** Per-computer Base URL overrides keyed by machine ID. */
+    @SerialName("machine_base_urls") val machineBaseUrls: Map<String, String> = emptyMap(),
 ) {
     val managed: Boolean get() = ProtocolCompatibility.managedProvider(source)
     val isChannelAlias: Boolean get() = !channel.isNullOrBlank()
@@ -188,6 +198,9 @@ data class HubLauncher(
 
     /** A managed one on a hub that knows device scopes. */
     val hasScope: Boolean get() = managed && !share.isNullOrBlank()
+
+    /** Whether any cross-computer Base URL override is configured on this provider. */
+    val hasRemoteBaseUrls: Boolean get() = !remoteBaseUrl.isNullOrBlank() || machineBaseUrls.values.any { it.isNotBlank() }
 
     /** What it is called in lists. */
     val title: String get() = launcherTitle(name, harness, displayName?.takeIf(String::isNotBlank), baseUrl, source)
@@ -429,6 +442,10 @@ data class NewProvider(
     /** Explicit reference alternatives to [apiKey] and [machineKeys]; never inferred from their text. */
     @SerialName("api_key_reference") val apiKeyReference: String? = null,
     @SerialName("machine_key_references") val machineKeyReferences: Map<String, String>? = null,
+    /** Base URL computers other than the Persona server's own receive. */
+    @SerialName("remote_base_url") val remoteBaseUrl: String? = null,
+    /** Per-computer Base URL overrides keyed by machine ID. */
+    @SerialName("machine_base_urls") val machineBaseUrls: Map<String, String>? = null,
 )
 
 /**
@@ -480,6 +497,10 @@ data class ProviderUpdate(
     /** Explicit reference alternatives to [apiKey] and [machineKeys]; null preserves stored state on update. */
     @SerialName("api_key_reference") val apiKeyReference: String? = null,
     @SerialName("machine_key_references") val machineKeyReferences: Map<String, String>? = null,
+    /** Base URL computers other than the Persona server's own receive; "" clears a stored value, null keeps it. */
+    @SerialName("remote_base_url") val remoteBaseUrl: String? = null,
+    /** Per-computer Base URL overrides patch by machine ID; "" removes that computer's override, null keeps stored values. */
+    @SerialName("machine_base_urls") val machineBaseUrls: Map<String, String>? = null,
 )
 
 /** `POST /api/v1/launchers`' answer: [assigned] / [kept] only when `assign` was sent (an older hub leaves them out). */

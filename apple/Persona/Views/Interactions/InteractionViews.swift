@@ -291,26 +291,41 @@ struct InteractionPreviewCard: View {
         }
     }
 
+    enum QuickPermissionPresentation: Equatable, Sendable {
+        case openToFillIn
+        case openToReview
+        case quickAllowDeny
+    }
+
+    nonisolated static func permissionPresentation(for interaction: Interaction) -> QuickPermissionPresentation {
+        guard interaction.requiresInput else { return .quickAllowDeny }
+        return interaction.requiresFieldInput ? .openToFillIn : .openToReview
+    }
+
+    @ViewBuilder private func openButton(_ title: String) -> some View {
+        Button { open() } label: {
+            Text(title).lineLimit(1)
+        }
+        .themedButton(prominent: true)
+    }
+
     @ViewBuilder private var quickAnswers: some View {
         switch interaction.kind {
         case .question:
-            if interaction.isWebPublish || interaction.hasQuestionBody {
-                Button { open() } label: {
-                    Text("Open to Review").lineLimit(1)
-                }
-                .themedButton(prominent: true)
+            if interaction.isWebPublish || interaction.hasQuestionBody || interaction.requiresFullCardReview {
+                openButton(String(localized: "Open to Review"))
             } else if !interaction.isSessionReview, let qs = interaction.questions, qs.count == 1, let q = qs.first, !q.multiSelect, q.options.count <= 4 {
                 FlowButtons(labels: q.options.map(\.label)) { label in
                     Task { await model.resolve(interaction, Resolution(answers: [q.question: label])) }
                 }
             }
         case .permission:
-            if interaction.requiresInput {
-                Button { open() } label: {
-                    Text(interaction.requiresFieldInput ? String(localized: "Open to Fill In") : String(localized: "Open to Review")).lineLimit(1)
-                }
-                .themedButton(prominent: true)
-            } else {
+            switch Self.permissionPresentation(for: interaction) {
+            case .openToFillIn:
+                openButton(String(localized: "Open to Fill In"))
+            case .openToReview:
+                openButton(String(localized: "Open to Review"))
+            case .quickAllowDeny:
                 HStack {
                     Button(interaction.agentName == nil ? String(localized: "Allow [Notification Actions ce7ef2]") : String(localized: "Approve [Interaction Views 905819]")) { Task { await model.resolve(interaction, Resolution(allow: true)) } }
                         .themedButton(prominent: true)
@@ -320,8 +335,10 @@ struct InteractionPreviewCard: View {
                 .controlSize(.small)
             }
         case .screen:
-            // Only when the hub read the dialog too (it checks the screen before pressing the key).
-            if let held = interaction.heldMessage {
+            if interaction.requiresFullCardReview {
+                openButton(String(localized: "Open to Review"))
+            } else if let held = interaction.heldMessage {
+                // Only when the hub read the dialog too (it checks the screen before pressing the key).
                 // A held message (#25971): only its own Deliver and Don't Deliver, and neither when a key is unknown.
                 if held.pressable, let deliver = held.held.deliver, let deny = held.held.deny {
                     HStack {
@@ -483,6 +500,9 @@ struct InteractionPanel: View {
     /// reading controls (full plan, full command, diffs, Details, question paging, text selection) stay usable.
     var locked = false
     @Environment(\.cardLocalOnly) private var localOnly
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
     @State private var collapsed = false
     @State private var formHeight: CGFloat = 0
     /// What the page has (PendingCards measures it): the form's cap. Not `containerRelativeFrame`: inside the cards'
@@ -568,8 +588,16 @@ struct InteractionPanel: View {
     private var areaCap: CGFloat { cap(for: area) }
 
     /// A little over half of what the page has; a lone question growing past half the page (`takesArea`) has only the
-    /// area's cap, or this would stop it short again.
-    private var formCap: CGFloat { min(room > 0 && !takesArea ? room * 0.55 : .infinity, fitsCap, areaCap) }
+    /// area's cap, or this would stop it short again. At regular width on iOS, give question cards slightly more room
+    /// (bounded by `fitsCap` and `areaCap`) so multi-option previews don't clip the bottom option's rounded border.
+    private var formCap: CGFloat {
+        #if os(iOS)
+        let ratio: CGFloat = (horizontalSizeClass == .regular && interaction.kind == .question) ? 0.72 : 0.55
+        #else
+        let ratio: CGFloat = 0.55
+        #endif
+        return min(room > 0 && !takesArea ? room * ratio : .infinity, fitsCap, areaCap)
+    }
 
     /// The forms that keep their answers out of their own one scroll area, which the panel caps (`cardFormCap`): questions
     /// (#4839), permissions, plans, the default style's terminal dialogs (#6605) and a held message's card in either style
@@ -973,6 +1001,9 @@ struct QuestionForm: View {
     @Environment(\.cardFormCap) private var formCap
     @Environment(\.cardLocalOnly) private var localOnly
     @Environment(\.cardLocked) private var cardLocked
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
     var interaction: Interaction
     @State private var contentHeight: CGFloat = 0
     @State private var footerHeight: CGFloat = 0
@@ -1026,12 +1057,32 @@ struct QuestionForm: View {
 
     /// The options (or the review) scroll; Previous / Next / Submit are outside that scroll and stay in the panel.
     private var plainLayout: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.m) {
+        #if os(iOS)
+        let regularWide = horizontalSizeClass == .regular
+        #else
+        let regularWide = false
+        #endif
+        let overflowsVertically = regularWide && contentCap.map { contentHeight > $0 + 1 } == true
+        return VStack(alignment: .leading, spacing: Theme.Space.m) {
             ScrollView {
-                plain.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
+                plain
+                    .padding(.bottom, regularWide ? Theme.Space.xs : Theme.Space.s)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
             }
+            .scrollIndicators(.visible)
             .scrollBounceBehavior(.basedOnSize)
             .frame(height: contentCap)
+            .mask {
+                if overflowsVertically {
+                    LinearGradient(stops: [
+                        .init(color: .black, location: 0),
+                        .init(color: .black, location: 0.96),
+                        .init(color: .clear, location: 1)
+                    ], startPoint: .top, endPoint: .bottom)
+                } else {
+                    Rectangle()
+                }
+            }
             if let failure, !isSending {
                 AnswerFailureRow(message: failure) { retry() }
                     .disabled(cardLocked)
@@ -1160,6 +1211,9 @@ struct QuestionForm: View {
                     if let d = opt.description, !d.isEmpty {
                         Text(d).font(Theme.Font.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
+                    if let preview = QuestionOption.previewText(opt.preview) {
+                        QuestionOptionPreviewBox(text: preview)
+                    }
                 }
                 Spacer(minLength: 0)
                 // The picked row says it is on its way (one question, one choice: the tap was the answer).
@@ -1183,6 +1237,44 @@ struct QuestionForm: View {
         let picks = Delegated.recommendedLabels(questions, interaction.delegate?.recommend)
         guard let i = questions.firstIndex(where: { $0.question == q.question }), picks.indices.contains(i) else { return [] }
         return picks[i]
+    }
+
+    /// Bounded monospace preview well for `QuestionOption.preview` (aligned with Web `Interactions.tsx` option preview).
+    private struct QuestionOptionPreviewBox: View {
+        let text: String
+        @State private var expanded = false
+
+        private static let collapsedLineLimit = 3
+        private var lines: [String] { text.components(separatedBy: .newlines) }
+        private var truncates: Bool { lines.count > Self.collapsedLineLimit || text.count > 360 }
+
+        var body: some View {
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    Text(expanded ? text : lines.prefix(Self.collapsedLineLimit).joined(separator: "\n"))
+                        .font(Theme.Font.code)
+                        .foregroundStyle(Color.primary)
+                        .fixedSize(horizontal: true, vertical: true)
+                        .padding(.vertical, Theme.Space.xxs)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                if truncates {
+                    Button(expanded ? String(localized: "Show less") : String(localized: "Show full preview"), action: toggleExpanded)
+                        .font(Theme.Font.labelStrong)
+                        .foregroundStyle(Theme.accent)
+                        .buttonStyle(.plain)
+                }
+            }
+            .padding(Theme.Space.s)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Theme.pageBackground.opacity(0.7), in: .rect(cornerRadius: Theme.Radius.control, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous).strokeBorder(Theme.cardStroke, lineWidth: Theme.Size.hairline))
+            .accessibilityIdentifier("question-option-preview")
+        }
+
+        private func toggleExpanded() {
+            withAnimation(Theme.Motion.standard) { expanded.toggle() }
+        }
     }
 
     /// "Other": a quiet row; tapping it turns it into a field with its own send arrow.
@@ -2161,6 +2253,9 @@ struct ScreenForm: View {
                 if let detail = d.detail {
                     CardCode(text: detail, title: d.question.isEmpty ? panelTitle : d.question, box: .well, secondary: true,
                              id: "screen-detail")
+                }
+                if let notice = d.notice {
+                    ScreenNoticeBody(notice: notice)
                 }
             }
             if d.review && d.incomplete {
@@ -3253,10 +3348,15 @@ struct BUIScreenForm: View {
                 }
                 if let ask = d.commandAsk {
                     ScreenCommandAskBody(ask: ask, agent: model.session(interaction.sessionKey)?.agentLabel ?? "Claude", compact: true)
-                } else if let detail = d.detail {
-                    // A long one folded, as the command is (#6605): Send stays in the panel's view.
-                    CardCode(text: detail, title: d.question.isEmpty ? (d.header ?? "") : d.question,
-                             lines: CommandAsk.compactFoldedLines, secondary: true, id: "screen-detail")
+                } else {
+                    if let detail = d.detail {
+                        // A long one folded, as the command is (#6605): Send stays in the panel's view.
+                        CardCode(text: detail, title: d.question.isEmpty ? (d.header ?? "") : d.question,
+                                 lines: CommandAsk.compactFoldedLines, secondary: true, id: "screen-detail")
+                    }
+                    if let notice = d.notice {
+                        ScreenNoticeBody(notice: notice, compact: true)
+                    }
                 }
             }
     }

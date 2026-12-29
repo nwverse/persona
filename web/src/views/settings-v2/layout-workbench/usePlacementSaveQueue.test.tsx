@@ -45,8 +45,8 @@ afterEach(() => {
 describe("placement save queue", () => {
   it("builds on the last saved revision until the layout has been reread", async () => {
     const send = vi.fn().mockResolvedValueOnce(saved("r2")).mockResolvedValueOnce(saved("r3"));
-    await act(async () => { await queue.enqueue(shown, [adopt("a")], send); });
-    await act(async () => { await queue.enqueue(shown, [adopt("b")], send); });
+    await act(async () => { await queue.enqueue(shown, scope, [adopt("a")], send); });
+    await act(async () => { await queue.enqueue(shown, scope, [adopt("b")], send); });
     expect(send.mock.calls.map(([base]) => base.layout.revision)).toEqual(["r1", "r2"]);
     expect(send.mock.calls[1][1]).toMatchObject([{ op: "adopt_recommendation", revision: "r2" }]);
   });
@@ -56,9 +56,9 @@ describe("placement save queue", () => {
       .mockResolvedValueOnce(saved("r2"))
       .mockResolvedValueOnce({ status: "conflict", reason: "revision_conflict", latest: layout("r2") })
       .mockResolvedValueOnce(saved("r3"));
-    await act(async () => { await queue.enqueue(shown, [adopt("a")], send); });
+    await act(async () => { await queue.enqueue(shown, scope, [adopt("a")], send); });
     let result: PublicPlacementPatchResult | null = null;
-    await act(async () => { result = await queue.enqueue(shown, [adopt("b")], send); });
+    await act(async () => { result = await queue.enqueue(shown, scope, [adopt("b")], send); });
     expect(result).toEqual(saved("r3"));
     expect(send).toHaveBeenCalledTimes(3);
   });
@@ -66,18 +66,63 @@ describe("placement save queue", () => {
   it("reports a real conflict without sending again", async () => {
     const conflict = { status: "conflict", reason: "revision_conflict", latest: layout("r9") } as const;
     const send = vi.fn().mockResolvedValueOnce(saved("r2")).mockResolvedValueOnce(conflict);
-    await act(async () => { await queue.enqueue(shown, [adopt("a")], send); });
+    await act(async () => { await queue.enqueue(shown, scope, [adopt("a")], send); });
     let result: PublicPlacementPatchResult | null = null;
-    await act(async () => { result = await queue.enqueue(shown, [adopt("b")], send); });
+    await act(async () => { result = await queue.enqueue(shown, scope, [adopt("b")], send); });
     expect(result).toEqual(conflict);
     expect(send).toHaveBeenCalledTimes(2);
   });
 
   it("never moves an undo to a later revision", async () => {
     const send = vi.fn().mockResolvedValueOnce(saved("r2")).mockResolvedValueOnce(saved("r3"));
-    await act(async () => { await queue.enqueue(shown, [adopt("a")], send); });
-    await act(async () => { await queue.enqueue(shown, [{ op: "undo_grouped_adoption", revision: uIPlacementRevision("r1") }], send); });
+    await act(async () => { await queue.enqueue(shown, scope, [adopt("a")], send); });
+    await act(async () => { await queue.enqueue(shown, scope, [{ op: "undo_grouped_adoption", revision: uIPlacementRevision("r1") }], send); });
     expect(send.mock.calls[1][1]).toEqual([{ op: "undo_grouped_adoption", revision: "r1" }]);
+  });
+
+  it("keeps a swap on its original revision and never retries it after another save", async () => {
+    const swap = { op: "swap_custom", revision: uIPlacementRevision("r1") } as const;
+    const conflict = { status: "conflict", reason: "revision_conflict", latest: layout("r2") } as const;
+    const send = vi.fn().mockResolvedValueOnce(saved("r2")).mockResolvedValueOnce(conflict);
+    await act(async () => { await queue.enqueue(shown, scope, [adopt("a")], send); });
+    await act(async () => { expect(await queue.enqueue(shown, scope, [swap], send)).toEqual(conflict); });
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1][1]).toEqual([swap]);
+  });
+
+  it("never rebases or auto-retries apply_plan or take_over_timeline onto a later queued revision", async () => {
+    const applyPlanOp: UIPlacementEdit = {
+      op: "apply_plan",
+      revision: uIPlacementRevision("r1"),
+      plan_digest: "digest-r1",
+      scope,
+      source: { kind: "recommendation" },
+      selected: ["k1"],
+    };
+    const conflict = { status: "conflict", reason: "revision_conflict", latest: layout("r2") } as const;
+    const send = vi.fn().mockResolvedValueOnce(saved("r2")).mockResolvedValueOnce(conflict);
+    await act(async () => { await queue.enqueue(shown, scope, [adopt("a")], send); });
+    let result: PublicPlacementPatchResult | null = null;
+    await act(async () => { result = await queue.enqueue(shown, scope, [applyPlanOp], send); });
+    expect(result).toEqual(conflict);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1][1]).toEqual([applyPlanOp]);
+  });
+
+  it("advances queue revision after apply_plan succeeds so follow-up single edits build on it", async () => {
+    const applyPlanOp: UIPlacementEdit = {
+      op: "apply_plan",
+      revision: uIPlacementRevision("r1"),
+      plan_digest: "digest-r1",
+      scope,
+      source: { kind: "recommendation" },
+      selected: ["k1"],
+    };
+    const send = vi.fn().mockResolvedValueOnce(saved("r2")).mockResolvedValueOnce(saved("r3"));
+    await act(async () => { await queue.enqueue(shown, scope, [applyPlanOp], send); });
+    await act(async () => { await queue.enqueue(shown, scope, [adopt("b")], send); });
+    expect(send.mock.calls.map(([base]) => base.layout.revision)).toEqual(["r1", "r2"]);
+    expect(send.mock.calls[1][1]).toMatchObject([{ op: "adopt_recommendation", revision: "r2" }]);
   });
 });
 

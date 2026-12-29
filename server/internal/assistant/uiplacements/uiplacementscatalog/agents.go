@@ -84,6 +84,7 @@ func agentRegionDecls() []regionDecl {
 					recAtBoth("ios", more).
 					recAt("harmony:regular", more),
 				hostedEntry("core/agents.directory-sort", pinned, "web", "android", "ios").
+					webBoth(more).
 					recAtBoth("android", more).
 					recAtBoth("ios", more),
 				hostedEntry("core/agents.directory-style", more, "web", "android", "ios").
@@ -122,6 +123,7 @@ func agentRegionDecls() []regionDecl {
 				webEntry("core/agents.row-select", hidden),
 				hostedEntry("core/agents.row-rename", more, "web", "android", "harmony", "ios").hostPreAdoption("ios", pinned),
 				hostedEntry("core/agents.row-mute", more, "web", "android", "harmony", "ios"),
+				webEntry("core/agents.row-snooze", hidden),
 				hostedEntry("core/agents.row-hand-off", more, "web", "android", "ios"),
 				hostedEntry("core/agents.row-link-todo", more, "web", "android", "ios"),
 				hostedEntry("core/agents.row-unlink-todo", more, "web", "android", "ios"),
@@ -152,6 +154,7 @@ func agentRegionDecls() []regionDecl {
 				hostedEntry("core/agents.worktree-open", more, "web", "harmony", "ios"),
 				hostedEntry("core/agents.worktree-new-agent", more, "web", "harmony", "ios"),
 				hostedEntry("core/agents.worktree-new-child", more, "web", "android", "harmony", "ios"),
+				hostedEntry("core/agents.worktree-project-groups", hidden, "web", "android"),
 				hostedEntry("core/agents.worktree-rename", more, "web", "android", "harmony", "ios"),
 				hostedEntry("core/agents.worktree-copy-name", more, "web", "android", "harmony", "ios"),
 				hostedEntry("core/agents.worktree-copy-path", more, "web", "android", "harmony", "ios"),

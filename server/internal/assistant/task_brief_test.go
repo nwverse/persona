@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -259,12 +260,10 @@ func TestPlanCardCarriesTheBrief(t *testing.T) {
 	if got, isErr := tool(t, s, "task_plan", args); isErr || !strings.Contains(got, "nothing has started") {
 		t.Fatalf("task_plan: %s", got)
 	}
-	s.tasks.mu.Lock()
 	var plan *TaskPlan
-	for _, p := range s.tasks.plans {
+	for _, p := range s.queueCandidatePlans(t.Context()) {
 		plan = p
 	}
-	s.tasks.mu.Unlock()
 	if plan == nil || plan.State != planOpen || plan.Tasks[0].Brief == nil {
 		t.Fatalf("plan = %+v", plan)
 	}
@@ -984,7 +983,7 @@ func TestReceiptListsTheBriefsCriteria(t *testing.T) {
 	// A decision's card is about what to choose: it names no result.
 	if a := askOf(s, todo.ID); a != nil {
 		decide := *a
-		decide.Outcome = outcomeDecide
+		decide.Outcome = acceptance.OutcomeDecide
 		if raw, _ := json.Marshal(s.conclusionCard(ctx, todoNow(s, todo.ID), decide)); strings.Contains(string(raw), "PR 合并到 master") {
 			t.Errorf("a decision's card lists the result:\n%s", raw)
 		}
