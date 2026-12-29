@@ -53,35 +53,23 @@ jobs:
             exit 0
           fi
           # Keep this list mirrored in scripts/ci/test_ci.py and test_ci.py's synthetic-merge selection test.
-          # Directory paths match everything beneath them; the Sidebar*.tsx glob uses Git's glob pathspec magic.
+          # The smoke boots the whole app shell and visits home/overview, persona chat, the scoped Tasks page and the
+          # Tasks detail page, so any file under web/src (including every lazy route component and shared ui/core
+          # module) can change a surface it asserts. Naming only the directories of one layout had already missed
+          # views/tasks and TodosLinkPages after #45605; the spec itself, Playwright harness, build inputs and the mock
+          # hub are the remaining non-src inputs. (Any web/src change therefore runs this one-spec smoke.)
           git diff --no-renames --name-only -z HEAD^1 HEAD -- \
             .github/workflows/web-ui-e2e.yml \
             scripts/ci/web-ui-e2e.sh \
             scripts/mock \
             web/e2e/ui/core-tasks-needs-you.spec.ts \
-            web/src/i18n/locales \
             web/playwright.config.ts \
             web/e2e/ui/fonts-check.ts \
-            web/src/main.tsx \
-            web/src/styles.css \
-            web/src/App.tsx \
             web/index.html \
             web/vite.config.ts \
             web/package.json \
             web/package-lock.json \
-            web/src/lib \
-            web/src/features/tasks \
-            web/src/features/external-sources \
-            web/src/views/assistant \
-            web/src/views/chat \
-            web/src/views/overview \
-            web/src/views/shell \
-            web/src/views/Home.tsx \
-            web/src/views/OverviewNeedsYouDecisions.tsx \
-            web/src/views/TodosSplitGate.tsx \
-            web/src/views/DirectionMarks.tsx \
-            ':(glob)web/src/views/Sidebar*.tsx' \
-            web/src/views/use-conversation-subtask-status.ts \
+            web/src \
             > "$RUNNER_TEMP/web-ui-e2e-paths"
           if [[ -s "$RUNNER_TEMP/web-ui-e2e-paths" ]]; then
             echo 'core_tasks=true' >> "$GITHUB_OUTPUT"

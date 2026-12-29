@@ -420,19 +420,26 @@ class PullRequestBaseTests(unittest.TestCase):
         self.assertEqual(selected(), ["core_tasks=false"])
         self.assertEqual(selected("workflow_dispatch"), ["core_tasks=true"])
         for path, expected in (
+            # Every route component the smoke mounts lives under web/src, including the lazy Tasks pages.
             ("web/src/lib/store.ts", "true"),
             ("web/src/views/SidebarDirectionContents.tsx", "true"),
             ("web/src/views/chat/ChatView.tsx", "true"),
+            ("web/src/views/TodosLinkPages.tsx", "true"),
+            ("web/src/views/tasks/TaskDetailView.tsx", "true"),
+            ("web/src/views/tasks/TasksBasicPage.tsx", "true"),
             ("web/src/features/external-sources/DirectionDetail.tsx", "true"),
+            ("web/src/pages/direction-summary/DirectionSummary.tsx", "true"),
             ("web/src/views/use-conversation-subtask-status.ts", "true"),
+            ("web/src/i18n/locales/en/sidebar.json", "true"),
             ("scripts/mock/core_tasks_mock.py", "true"),
             ("scripts/ci/web-ui-e2e.sh", "true"),
             ("web/e2e/ui/core-tasks-needs-you.spec.ts", "true"),
             (".github/workflows/web-ui-e2e.yml", "true"),
             ("web/package.json", "true"),
+            # Nothing outside the web app, mock and harness inputs starts the smoke.
             ("docs/operations/testing.md", "false"),
             ("android/feature.kt", "false"),
-            ("web/src/views/SomeOtherPage.tsx", "false"),
+            ("server/internal/foo.go", "false"),
         ):
             with self.subTest(path=path):
                 self.git("checkout", "-q", "--detach", self.tip)
@@ -731,29 +738,13 @@ class ManualWorkflowTests(unittest.TestCase):
             "scripts/ci/web-ui-e2e.sh",
             "scripts/mock",
             "web/e2e/ui/core-tasks-needs-you.spec.ts",
-            "web/src/i18n/locales",
             "web/playwright.config.ts",
             "web/e2e/ui/fonts-check.ts",
-            "web/src/main.tsx",
-            "web/src/styles.css",
-            "web/src/App.tsx",
             "web/index.html",
             "web/vite.config.ts",
             "web/package.json",
             "web/package-lock.json",
-            "web/src/lib",
-            "web/src/features/tasks",
-            "web/src/features/external-sources",
-            "web/src/views/assistant",
-            "web/src/views/chat",
-            "web/src/views/overview",
-            "web/src/views/shell",
-            "web/src/views/Home.tsx",
-            "web/src/views/OverviewNeedsYouDecisions.tsx",
-            "web/src/views/TodosSplitGate.tsx",
-            "web/src/views/DirectionMarks.tsx",
-            ":(glob)web/src/views/Sidebar*.tsx",
-            "web/src/views/use-conversation-subtask-status.ts",
+            "web/src",
         })
         # The required check keeps its stable display name and skips only on an explicit "false".
         self.assertEqual(suite['name'], 'Web P0 UI stability suite')
