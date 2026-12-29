@@ -114,6 +114,7 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 	if space == "main" {
 		space = ""
 	}
+	checks := projectChecks{}
 	var chatSources map[kbwire.SourceID]string
 	var out []assistantwire.KBSemanticMatch
 	for _, entry := range merged.Entries() {
@@ -131,7 +132,14 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 					return false
 				}
 			}
-			return searchSourceMatches(src, kind, space, messages) && visibleRecallEntry(readCtx, e, src, picked.Text, &chatSources)
+			if sourceKind, _, ok := kb.SummarySourceEntity(src); ok && sourceKind == kb.KindCardAnswer && !includeAssistantOnly {
+				return false
+			}
+			if !searchSourceMatches(src, kind, space, messages) || !visibleRecallEntry(readCtx, e, src, picked.Text, &chatSources) {
+				return false
+			}
+			_, valid := checks.verify(e, src, picked.Text)
+			return valid
 		}) {
 			continue
 		}

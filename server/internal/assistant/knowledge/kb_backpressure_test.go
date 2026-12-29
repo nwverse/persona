@@ -157,6 +157,7 @@ func TestKBLaneSetMarksHeavyLanes(t *testing.T) {
 	}
 	check()
 	c.BindExtensions(&retainTestProvider{configured: true})
+	want["card-answers"] = false
 	want["source-events"], want["memory-retain"], want["memory-receipts"] = false, false, false
 	check()
 }

@@ -1704,3 +1704,48 @@ func TestKBSearchStructuredMemoryInCodeExec(t *testing.T) {
 	}
 	t.Run("hidden", func(t *testing.T) { check(t, tool, false) })
 }
+
+func TestCardAnswersSearchCurrentAndPrivate(t *testing.T) {
+	h := newHost(t)
+	e := h.e
+	e.Store.RecordSourceEvents = func() bool { return true }
+	if _, err := e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{Update: kb.Update{Log: "Plant trees"}}); err != nil {
+		t.Fatal(err)
+	}
+	row := kb.ProjectMemoryRecord{ID: "tree", TodoID: "plant", Type: kb.ProjectMemoryDecision, Question: "Plant which tree?", Decision: "Apple", Verification: kb.ProjectMemoryAccepted, Origin: kb.OriginHuman, RecordedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+	if err := e.PublishCardDecision("orchard", row); err != nil {
+		t.Fatal(err)
+	}
+	row.ID, row.Decision = "private", "Pear"
+	if err := e.Store.RefreshPrivateAnswers([]kb.ProjectMemoryRecord{row}); err != nil {
+		t.Fatal(err)
+	}
+	if workerSource(e, "answer:private", "orchard") {
+		t.Fatal("private answer reached worker")
+	}
+	reader := semanticReadFunc(func(_ wire.MemoryEntriesParams, _ bool) []wire.MemoryEntriesResult {
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
+			{ID: "stale", Text: "Apple", SourceRef: "project:orchard", Status: "active"},
+			{ID: "private", Text: "Pear", SourceRef: "answer:private", Status: "active"},
+		}}}
+	})
+	c := NewWithSync(h, reader)
+	owner := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
+	check := func(ctx context.Context, want int) {
+		t.Helper()
+		if got := c.searchRecall(ctx, e, "trees", "", true); len(got) != want {
+			t.Fatalf("want %d, got %+v", want, got)
+		}
+	}
+	check(owner, 2)
+	check(t.Context(), 1)
+	if _, err := e.RetireProjectMemory("orchard", "tree", "withdrawn", kb.ProjectMemoryOwner, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	check(owner, 1)
+	check(t.Context(), 0)
+	if err := e.Store.RefreshPrivateAnswers(nil); err != nil {
+		t.Fatal(err)
+	}
+	check(owner, 0)
+}
