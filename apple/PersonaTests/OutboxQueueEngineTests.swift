@@ -308,4 +308,96 @@ struct OutboxQueueEngineTests {
         #expect(policy.isExpired(createdAt: t0, recordedAt: t0.addingTimeInterval(1), at: t0.addingTimeInterval(16.1)))
         #expect(policy.isExpired(createdAt: t0, recordedAt: nil, at: t0.addingTimeInterval(601)))
     }
+
+    // MARK: - Migration regressions
+
+    @Test func larkOutboxStoreUsesUnifiedCrashRecoveryForAttemptedAndUnattemptedRows() async throws {
+        let root = URL.temporaryDirectory.appending(path: "lark-engine-recovery-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = LarkOutboxStore(identity: LarkOutboxIdentity(group: "g", account: "acct"), feed: "f1", base: root)
+        let unattempted = LarkOutgoing(text: "queued locally", state: .sending, attempted: false)
+        let attempted = LarkOutgoing(text: "in flight", state: .sending, attempted: true)
+        _ = try await store.save(LarkOutboxSnapshot(items: [unattempted, attempted]))
+
+        let restored = try #require(try await store.load())
+        #expect(restored.items.count == 2)
+        if case .failed = restored.items[0].state {
+            #expect(restored.items[0].canRetry)
+        } else {
+            Issue.record("Expected unattempted row to recover as retryable failure, got \(restored.items[0].state)")
+        }
+        #expect(restored.items[1].state == .unconfirmed)
+    }
+
+    @Test func larkChatOutboxSerializesDeliveriesAndKeepsDraftFlushIsolatedOnError() async throws {
+        let root = URL.temporaryDirectory.appending(path: "lark-engine-serial-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = LarkOutboxStore(identity: LarkOutboxIdentity(group: "g", account: "acct"), feed: "f1", base: root)
+        let outbox = LarkChatOutbox(store: store)
+        try await outbox.prepare()
+
+        let first = LarkOutgoing(text: "first")
+        let second = LarkOutgoing(text: "second")
+        try await outbox.enqueue([first, second])
+
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/lark/raw/accounts", json: #"{"activeId":"1","accounts":[{"id":"1","userId":"acct","signedIn":true}]}"#)
+        var deliveredTexts: [String] = []
+        hub.on("POST", "/api/v1/lark/conversations/f1/messages") { req in
+            let body = try JSONSerialization.jsonObject(with: req.body ?? Data()) as? [String: Any]
+            let text = body?["text"] as? String ?? ""
+            deliveredTexts.append(text)
+            if text == "first" {
+                throw APIError(status: 400, message: "rejected", fields: [:])
+            }
+            return Data(#"{"message_id":"m2"}"#.utf8)
+        }
+
+        outbox.deliver(first.id, using: hub.client, feed: "f1") {}
+        outbox.deliver(second.id, using: hub.client, feed: "f1") {}
+        for _ in 0..<200 where outbox.items.contains(where: { $0.state == .sending }) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(deliveredTexts == ["first", "second"])
+        #expect(outbox.items[0].state == .failed("rejected"))
+        #expect(outbox.items[1].state == .sent && outbox.items[1].messageID == "m2")
+    }
+
+    @Test func toolResultOutboxAndSeenOutboxPreserveEngineQueueAndReceiptContracts() throws {
+        @MainActor final class FakeLink: ToolResultLink {
+            var canSend = false
+            var sentIDs: [String] = []
+            func send(_ object: [String: Any]) {
+                if let id = object["call_id"] as? String { sentIDs.append(id) }
+            }
+        }
+        let toolOutbox = ToolResultOutbox()
+        let link = FakeLink()
+        toolOutbox.send(["call_id": "expired"], callID: "expired", group: "g1", on: link, now: t0)
+        toolOutbox.send(["call_id": "dup"], callID: "dup", group: "g1", on: link, now: t0.addingTimeInterval(ToolResultOutbox.hubWait - 30))
+        toolOutbox.send(["call_id": "dup"], callID: "dup", group: "g1", on: link, now: t0.addingTimeInterval(ToolResultOutbox.hubWait - 10))
+        #expect(toolOutbox.count("g1") == 2)
+        link.canSend = true
+        toolOutbox.flush(group: "g1", on: link, now: t0.addingTimeInterval(ToolResultOutbox.hubWait + 1))
+        #expect(link.sentIDs == ["dup"] && toolOutbox.count("g1") == 0)
+
+        var seen = SeenOutbox()
+        let key = SessionKey(machineID: "m", sessionID: "s1")
+        let session = try JSON.decoder.decode(
+            Session.self,
+            from: Data(#"{"machine_id":"m","session_id":"s1","status":"done","state":"unread","seen_at":"1970-01-01T00:00:00Z","updated_at":"1970-01-01T00:01:40Z"}"#.utf8)
+        )
+        seen.mark(key, session, at: t0)
+        let firstSent = seen.sent(key, .socket, at: t0)
+        let firstToken = try #require(firstSent)
+        seen.forget()
+        seen.mark(key, session, at: t0)
+        let secondSent = seen.sent(key, .socket, at: t0)
+        let secondToken = try #require(secondSent)
+        #expect(secondToken > firstToken)
+        seen.answered(key, markID: firstToken)
+        #expect(seen.due(at: t0.addingTimeInterval(SeenOutbox.confirmWithin)) == [key])
+        seen.answered(key, markID: secondToken)
+        #expect(seen.due(at: t0.addingTimeInterval(SeenOutbox.confirmWithin)).isEmpty)
+    }
 }
