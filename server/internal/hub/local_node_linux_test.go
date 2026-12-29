@@ -116,7 +116,7 @@ func TestConfirmedUpdateRequestsOneManagedResidentHandover(t *testing.T) {
 			if got := activeMainPID(t.Context(), true, unit); got != cmd.Process.Pid {
 				t.Fatalf("fixture MainPID = %d, want %d", got, cmd.Process.Pid)
 			}
-			if err := syncLocalNode(t.Context(), root, service, &update.Manifest{Version: "v1", Build: build - 1}); err != nil {
+			if err := syncLocalNode(t.Context(), root, service, update.Build{Version: "v1", Number: build - 1, Channel: update.Release}); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := os.Stat(filepath.Join(root, "node.hup")); !os.IsNotExist(err) {
@@ -125,7 +125,7 @@ func TestConfirmedUpdateRequestsOneManagedResidentHandover(t *testing.T) {
 
 			h := newTestHub(t)
 			h.version = "v2"
-			h.build = update.Build{Version: h.version, Number: build}
+			h.build = update.Build{Version: h.version, Number: build, Channel: update.Release}
 			h.cfg.AutoUpdateNodes = true
 			h.upd.Services = service
 			p := update.Pending{FromVersion: "v1", ToVersion: "v2", ToBuild: build, Target: target, Started: time.Now(), InstallComplete: true}
@@ -149,7 +149,7 @@ func TestConfirmedUpdateRequestsOneManagedResidentHandover(t *testing.T) {
 				data, _ := os.ReadFile(filepath.Join(root, "node.hup"))
 				return string(data) == "HUP\n"
 			})
-			if err := SyncLocalNode(t.Context(), p.ToVersion, p.ToBuild); err != nil {
+			if err := SyncLocalNode(t.Context(), h.build); err != nil {
 				t.Fatal(err)
 			}
 			if b, _ := os.ReadFile(filepath.Join(root, "node.hup")); string(b) != "HUP\n" {
@@ -164,5 +164,38 @@ func TestConfirmedUpdateRequestsOneManagedResidentHandover(t *testing.T) {
 				t.Fatal("the resident's child stopped")
 			}
 		})
+	}
+}
+
+func TestResidentBinaryMatchesHubBuild(t *testing.T) {
+	const number = 202612010900
+	dev := updatetest.VersionedProgram(t, "personad", "", "", "v2\nchannel dev, build 202612010900")
+	release := updatetest.VersionedProgram(t, "personad", "", "", "v2\nchannel release, build 202612010900")
+	for _, tc := range []struct {
+		name, path, version, channel string
+		build                        int64
+		accept                       bool
+	}{
+		{"matching dev", dev, "v2", update.Dev, number, true},
+		{"wrong version", dev, "v1", update.Dev, number, false},
+		{"wrong build", dev, "v2", update.Dev, number - 1, false},
+		{"release on dev", release, "v2", update.Dev, number, false},
+		{"dev on release", dev, "v2", update.Release, number, false},
+		{"matching release", release, "v2", update.Release, number, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hub := update.Build{Version: tc.version, Channel: tc.channel, Number: tc.build}
+			err := verifyResident(t.Context(), tc.path, "personad", hub)
+			if (err == nil) != tc.accept {
+				t.Fatalf("verifyResident returned %v, want acceptance %t", err, tc.accept)
+			}
+		})
+	}
+	m := &update.Manifest{Version: "v2", Build: number}
+	if err := update.CheckBinary(t.Context(), dev, m); err == nil {
+		t.Fatal("release verification accepted a dev binary")
+	}
+	if err := update.CheckBinary(t.Context(), release, m); err != nil {
+		t.Fatal(err)
 	}
 }
