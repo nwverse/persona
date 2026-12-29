@@ -25,10 +25,12 @@ export interface AutoScrollState {
 export function useAutoScroll({
   contentKey,
   resetKey,
+  active = true,
   threshold = AUTO_SCROLL_BOTTOM_THRESHOLD_PX,
 }: {
   contentKey: string;
   resetKey: string;
+  active?: boolean;
   threshold?: number;
 }): AutoScrollState {
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -40,6 +42,14 @@ export function useAutoScroll({
   const [hasNew, setHasNew] = useState(false);
 
   useLayoutEffect(() => {
+    if (!active) {
+      prevResetKeyRef.current = resetKey;
+      prevContentKeyRef.current = contentKey;
+      followingRef.current = true;
+      setPaused(false);
+      setHasNew(false);
+      return;
+    }
     const el = scrollRef.current;
     if (prevResetKeyRef.current !== resetKey) {
       prevResetKeyRef.current = resetKey;
@@ -59,9 +69,10 @@ export function useAutoScroll({
     } else if (changed) {
       setHasNew(true);
     }
-  }, [contentKey, resetKey]);
+  }, [contentKey, resetKey, active]);
 
   useEffect(() => {
+    if (!active) return;
     const content = contentRef.current;
     if (!content || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(() => {
@@ -72,7 +83,7 @@ export function useAutoScroll({
     });
     ro.observe(content);
     return () => ro.disconnect();
-  }, [resetKey]);
+  }, [resetKey, active]);
 
   const onScroll = useCallback(() => {
     const el = scrollRef.current;

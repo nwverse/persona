@@ -341,9 +341,10 @@ export function LiveExplainer({
   const mountedRef = useRef(true);
   const savingRef = useRef(false);
   const editEpochRef = useRef(0);
+  const visible = explainerSupported || explanations.length > 0;
   const lastExplanation = explanations.at(-1);
   const scrollKey = `${explanations.length}:${lastExplanation?.id ?? ""}:${lastExplanation?.explanation.length ?? 0}`;
-  const scroll = useAutoScroll({ contentKey: scrollKey, resetKey: companion.recordingId ?? "" });
+  const scroll = useAutoScroll({ contentKey: scrollKey, resetKey: companion.recordingId ?? "", active: visible });
 
   useEffect(() => {
     mountedRef.current = true;
@@ -365,7 +366,7 @@ export function LiveExplainer({
     }
   }, [explainerSupported, editingContext]);
 
-  if (!explainerSupported && explanations.length === 0) return null;
+  if (!visible) return null;
 
   const toggleEditContext = () => {
     editEpochRef.current += 1;

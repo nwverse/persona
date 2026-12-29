@@ -4,7 +4,7 @@
 //   without queuing behind the main chat.
 // - Explicit ("main_chat") mode: keeps reading answers back from the main chat as they are written.
 // - Shows ALL private Q&As of the session (no 3-item truncation), hidden entirely when disabled in Settings.
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../../i18n";
 import { api, credentialOwner, sessionPath, subscribeCredentialOwner } from "../../../lib/api";
 import { navigate, routePath } from "../../../lib/router";
@@ -51,6 +51,28 @@ export function useJustMeOn(): boolean {
   return useStore((s) => s.features.includes(MEETING_CONVERSATION_FEATURE));
 }
 
+const EMPTY_MAIN_CHAT_SIGNATURES: Record<string, string> = {};
+
+/** Compact deterministic signature so content changes of identical length still register. */
+function answerTextSignature(text: string | null | undefined): string {
+  if (!text) return "";
+  let hash = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${text.length}:${hash >>> 0}`;
+}
+
+/** Attempt-scoped key matching `useAnswer` for asks whose answers come from main chat. */
+function mainChatAnswerKey(ask: JustMeAsk): string {
+  if (ask.mode === "direct" || ask.state === "failed") return "";
+  const mid = ask.conversation?.machine_id ?? "";
+  const sid = ask.conversation?.session_id ?? "";
+  const cmid = ask.clientMsgId ?? "";
+  return mid && sid && cmid ? `${ask.id}\0${mid}\0${sid}\0${cmid}` : "";
+}
+
 export function LiveAsk({
   rec,
   enabled = true,
@@ -72,6 +94,10 @@ export function LiveAsk({
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const recScope = `${owner}\0${rec.id}`;
   const [textState, setTextState] = useState<{ scope: string; value: string }>({ scope: recScope, value: "" });
+  const [mainChatAnswers, setMainChatAnswers] = useState<{ scope: string; byKey: Record<string, string> }>(() => ({
+    scope: recScope,
+    byKey: {},
+  }));
   const text = textState.scope === recScope ? textState.value : "";
   const inputRef = useRef<HTMLInputElement>(null);
   const mountedRef = useRef(true);
@@ -89,12 +115,41 @@ export function LiveAsk({
 
   useEffect(() => {
     setTextState((prev) => (prev.scope === recScope ? prev : { scope: recScope, value: "" }));
+    setMainChatAnswers((prev) => (prev.scope === recScope ? prev : { scope: recScope, byKey: {} }));
   }, [recScope]);
+
+  const reportMainChatAnswer = useCallback((scope: string, key: string, sig: string) => {
+    if (!key || scope !== recScopeRef.current) return;
+    setMainChatAnswers((prev) => {
+      const base = prev.scope === scope ? prev.byKey : {};
+      const current = base[key] ?? "";
+      if (current === sig) return prev;
+      if (!sig) {
+        if (!(key in base)) return prev;
+        const next = { ...base };
+        delete next[key];
+        return { scope, byKey: next };
+      }
+      return { scope, byKey: { ...base, [key]: sig } };
+    });
+  }, []);
 
   noteAskOwners(owner);
   const mine = justMeRecording() === rec.id ? asks.filter((ask) => askOwners.get(ask.id) === owner) : [];
-  const scrollKey = `${mine.length}:${mine.map((a) => `${a.id}:${a.state}:${a.answer?.length ?? 0}:${a.error ?? ""}`).join("|")}`;
-  const scroll = useAutoScroll({ contentKey: scrollKey, resetKey: recScope });
+  const activeMainChatAnswers = mainChatAnswers.scope === recScope ? mainChatAnswers.byKey : EMPTY_MAIN_CHAT_SIGNATURES;
+  const scrollKey = `${mine.length}:${mine
+    .map((a) => {
+      const mcKey = mainChatAnswerKey(a);
+      const answerSig =
+        a.mode === "direct"
+          ? answerTextSignature(a.answer)
+          : mcKey
+            ? (activeMainChatAnswers[mcKey] ?? "")
+            : "";
+      return `${a.id}:${a.state}:${a.clientMsgId ?? ""}:${answerSig}:${a.error ?? ""}`;
+    })
+    .join("|")}`;
+  const scroll = useAutoScroll({ contentKey: scrollKey, resetKey: recScope, active: enabled });
 
   useEffect(() => {
     if (followUp && enabled) {
@@ -136,7 +191,9 @@ export function LiveAsk({
             {mine.length === 0 ? (
               <p className="py-1 text-meta leading-relaxed text-ink-3">{t("recording.meet_ask_empty")}</p>
             ) : (
-              mine.map((a) => <AskRow key={a.id} ask={a} />)
+              mine.map((a) => (
+                <AskRow key={a.id} ask={a} recScope={recScope} onMainChatAnswer={reportMainChatAnswer} />
+              ))
             )}
           </div>
         </div>
@@ -289,8 +346,23 @@ export function keptAnswer(was: { text: string | null } | null, read: { text: st
   return read;
 }
 
-function AskRow({ ask }: { ask: JustMeAsk }) {
+function AskRow({
+  ask,
+  recScope,
+  onMainChatAnswer,
+}: {
+  ask: JustMeAsk;
+  recScope: string;
+  onMainChatAnswer: (scope: string, key: string, sig: string) => void;
+}) {
   const mainChatAnswer = useAnswer(ask);
+  const mcKey = mainChatAnswerKey(ask);
+  const mcSig = mcKey ? answerTextSignature(mainChatAnswer?.text) : "";
+
+  useLayoutEffect(() => {
+    if (mcKey) onMainChatAnswer(recScope, mcKey, mcSig);
+  }, [onMainChatAnswer, recScope, mcKey, mcSig]);
+
   const answerText = ask.mode === "direct" ? (ask.answer ?? null) : (mainChatAnswer?.text ?? null);
   const conv = ask.mode === "direct" ? undefined : ask.conversation;
   const resolvedState =
