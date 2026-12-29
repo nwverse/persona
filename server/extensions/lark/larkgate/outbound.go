@@ -197,7 +197,7 @@ func cliMailEmit(lowerPath string) bool {
 		return false
 	}
 	// Shortcut forms: `+send`, `+reply-all`, `+draft-send`, `+send-receipt`, `+forward`.
-	if strings.Contains(lowerPath, "/+") {
+	if strings.Contains(cliCleanRoute(lowerPath), "/+") {
 		for _, t := range tokens {
 			if t == "send" || t == "reply" || t == "forward" {
 				return true

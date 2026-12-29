@@ -48,7 +48,9 @@ func TestIsOutboundEmitResourceReadTokensAndVersionedMailVerbs(t *testing.T) {
 		// Mail status reads, settings, and delete actions stay outside the emit boundary.
 		"/mail/user_mailbox.messages/send_status",
 		"/mail/user_mailbox.messages/send_status_v2",
+		"/mail/user_mailbox.messages/send_status?q=/+foo",
 		"/mail/user_mailbox.settings/send_as",
+		"/mail/user_mailbox.settings/reply_as",
 		"/mail/user_mailbox.messages/reply_list",
 		"/mail/user_mailbox.drafts/send_delete",
 	}
