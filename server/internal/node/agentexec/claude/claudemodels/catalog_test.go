@@ -80,8 +80,10 @@ func TestManagedListAsksTheGatewayMeanwhile(t *testing.T) {
 
 type missingClaudeNode struct{ managedNode }
 
-func (missingClaudeNode) Managed(string) (proto.ManagedLauncher, bool) { return proto.ManagedLauncher{}, false }
-func (missingClaudeNode) Direct(string) bool                           { return false }
+func (missingClaudeNode) Managed(string) (proto.ManagedLauncher, bool) {
+	return proto.ManagedLauncher{}, false
+}
+func (missingClaudeNode) Direct(string) bool { return false }
 func (missingClaudeNode) Command(ctx context.Context, c agentexec.CatalogCommand) (*exec.Cmd, error) {
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", `echo "zsh:1: command not found: claude" >&2; exit 127`)
 	cmd.Dir = c.Dir
