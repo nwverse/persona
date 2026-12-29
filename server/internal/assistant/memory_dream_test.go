@@ -67,16 +67,12 @@ func TestMemoryDreamProcessesIdleMainOnce(t *testing.T) {
 	setSettings(t, s, func(v *Settings) {
 		v.Main, v.MainMachineID, v.MachineID = "main", "server", "server"
 	})
-	f.mu.Lock()
-	f.hello.Assistant.MemoryDreamingOff = true
-	f.mu.Unlock()
+	f.setHello(func(h *Hello) { h.Assistant.MemoryDreamingOff = true })
 	s.memoryDreams().DreamPreferencesNow(ctx)
 	if f.judged != 0 {
 		t.Fatal("disabled dreaming called the model")
 	}
-	f.mu.Lock()
-	f.hello.Assistant.MemoryDreamingOff = false
-	f.mu.Unlock()
+	f.setHello(func(h *Hello) { h.Assistant.MemoryDreamingOff = false })
 	s.memoryDreams().DreamPreferencesNow(ctx)
 	if f.judged != 0 || len(h.writes) != 0 {
 		t.Fatal("a transcript with only injected text triggered memory dreaming")
@@ -209,7 +205,6 @@ func TestMemoryDreamSettingHTTP(t *testing.T) {
 		t.Fatal("default memory_dreaming = false, want true")
 	}
 
-	// manager.json fallback applies while Settings.MemoryDreaming is nil.
 	f.setHello(func(h *Hello) { h.Assistant.MemoryDreamingOff = true })
 	if get().MemoryDreaming {
 		t.Fatal("manager.json false fallback did not surface in GET")

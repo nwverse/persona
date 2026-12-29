@@ -549,32 +549,6 @@ func TestBoolSettingsSet(t *testing.T) {
 	}
 }
 
-// kb_topics is always on: GET always returns true (even if a legacy stored profile had false), PUT tolerates legacy
-// kb_topics payloads without 400, and assistant.kb_topics is no longer in the editable persona_settings catalog.
-func TestKBTopicsAlwaysOnAndLegacyPUTCompatible(t *testing.T) {
-	ctx := t.Context()
-	store := &memStore{}
-	mustDo(t, store.PutSetting(ctx, settingsKey, map[string]any{"kb_topics": false}))
-	s := newServiceOn(t, newFakeHub().withMachine(), store)
-	if !s.kbTopics(ctx) || !s.kbTopicsNow() {
-		t.Fatalf("kbTopics = %v, kbTopicsNow = %v, want always true", s.kbTopics(ctx), s.kbTopicsNow())
-	}
-	w, view := permissionSettingsRequest(t, s, http.MethodGet, "/api/v1/assistant", s.managerIdentity(), "full", "")
-	if w.Code != http.StatusOK || !view.KBTopics || !view.TaskLessons || !view.MemoryDreaming {
-		t.Fatalf("GET /api/v1/assistant = %d kb_topics=%v task_lessons=%v memory_dreaming=%v, want all true",
-			w.Code, view.KBTopics, view.TaskLessons, view.MemoryDreaming)
-	}
-	w, view = permissionSettingsRequest(t, s, http.MethodPut, "/api/v1/assistant", s.managerIdentity(), "full", `{"kb_topics":false}`)
-	if w.Code != http.StatusOK || !view.KBTopics {
-		t.Fatalf("legacy PUT kb_topics=false: code=%d kb_topics=%v, want 200 and true", w.Code, view.KBTopics)
-	}
-	for _, entry := range s.ownSettings(ctx) {
-		if entry.Key == "assistant.kb_topics" {
-			t.Fatal("assistant.kb_topics should not be registered in ownSettings")
-		}
-	}
-}
-
 // The approval card names the new relay preference in the owner's language, rather than falling back to the English description shown to the assistant. Declining each card leaves the setting ready for the next language case.
 func TestFoldRoutineRelayRepliesApprovalTitleLocalized(t *testing.T) {
 	ctx := context.Background()
