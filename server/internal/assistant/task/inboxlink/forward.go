@@ -48,8 +48,9 @@ func (l *Linker) Stands(f Forward, waited bool) (ok bool) {
 	return ok
 }
 
-// Reached records the supervisor cursor after the device already received a forward whose record could not be
-// saved: the supervisor route must not send the same message again, while the forward record itself is retried.
+// Reached records the supervisor cursor after a forward was already delivered (to the bound Agent, or already to the
+// supervisor fallback) but its record could not be saved: the supervisor route must not send the same message again,
+// while the forward record itself is retried.
 func (l *Linker) Reached(f Forward, todoID string) {
 	l.book.Step(func(b *ledger.Step) {
 		it := f.it

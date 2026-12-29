@@ -886,6 +886,9 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, f inboxlink.For
 			// Device delivery succeeded but the record failed: advance the supervisor cursor so its second route
 			// does not resend, and the next pass retries the record with the same message id.
 			s.inboxLinks().Reached(f, curTodo.ID)
+			if res.status != TodoForwardFallback {
+				s.emitForwardNeedsUserInfo(ctx, curTodo, snap, m.canonicalURL, prs)
+			}
 			return
 		}
 	} else {
@@ -925,11 +928,20 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, f inboxlink.For
 	}
 	// If the task is in reviewNeedsUser and auto-forward delivered to the bound Agent (not already to the supervisor),
 	// also emit a non-destructive external-info wake so supervision can evaluate superseding the pending ask (#13112).
-	if res.commitLedger && res.status != TodoForwardFallback && needsUserWakeEligible(curTodo) {
-		if foreign, err := s.inboxForeignPRChecked(ctx, curTodo, snap.ID, prs); !foreign || err != nil { // unread: its recheck reads them
-			s.emitNeedsUserInboxInfo(ctx, curTodo, prompts.SuperviseInbox{Item: snap.ID, Title: clip(oneLine(snap.Title), 80), Sender: clip(oneLine(snap.Sender), 40),
-				Preview: clip(oneLine(snap.Preview), 140), Count: max(snap.Count, 1), URL: m.canonicalURL, PRs: prs}, "inbox_forward:"+snap.ID+"@"+snap.Last)
-		}
+	if res.commitLedger && res.status != TodoForwardFallback {
+		s.emitForwardNeedsUserInfo(ctx, curTodo, snap, m.canonicalURL, prs)
+	}
+}
+
+// emitForwardNeedsUserInfo wakes the supervisor with the forwarded item when the task waits for the owner's decision.
+// The wake key is stable, so a later successful record write that re-runs this is deduplicated.
+func (s *Service) emitForwardNeedsUserInfo(ctx context.Context, curTodo Todo, snap record.InboxItem, canonicalURL string, prs []string) {
+	if !needsUserWakeEligible(curTodo) {
+		return
+	}
+	if foreign, err := s.inboxForeignPRChecked(ctx, curTodo, snap.ID, prs); !foreign || err != nil { // unread: its recheck reads them
+		s.emitNeedsUserInboxInfo(ctx, curTodo, prompts.SuperviseInbox{Item: snap.ID, Title: clip(oneLine(snap.Title), 80), Sender: clip(oneLine(snap.Sender), 40),
+			Preview: clip(oneLine(snap.Preview), 140), Count: max(snap.Count, 1), URL: canonicalURL, PRs: prs}, "inbox_forward:"+snap.ID+"@"+snap.Last)
 	}
 }
 

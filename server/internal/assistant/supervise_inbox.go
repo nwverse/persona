@@ -145,10 +145,12 @@ func (s *Service) superviseInbox(ctx context.Context, items []*record.InboxItem,
 	for _, g := range out {
 		allowed, err := s.inboxSignalAllowed(ctx, g.Inbox.Item)
 		if err != nil {
-			// Configuration unreadable: count it again next pass, as the unread PR roles do below.
-			s.inboxLinks().Untell(g.Inbox.Item, g.Key, g.Inbox.Count)
+			// Keep it in the supervisor queue: the digest rechecks visibility before sending, so an unreadable config
+			// neither drops it nor renders hidden content. Do not undo the count: a confirmed forward may have raced.
+			s.signal(g)
+			continue
 		}
-		if err != nil || !allowed {
+		if !allowed {
 			continue
 		}
 		if g.Inbox.AfterAcceptance || !inboxlink.Discussion(g.Inbox.URL) || !s.taskHasAgent(g.Todo) {
@@ -170,12 +172,16 @@ func (s *Service) inboxToAgent(ctx context.Context, g superviseSignal) {
 	if g.Inbox == nil {
 		return
 	}
-	allowed, err := s.inboxSignalAllowed(ctx, g.Inbox.Item)
-	if err != nil {
-		s.inboxLinks().Untell(g.Inbox.Item, g.Key, g.Inbox.Count)
+	if !taskapp.InboxLinkAllowsAutomation(ctx, s.store(), g.Todo, g.Inbox.Item, "") {
 		return
 	}
-	if !allowed || !taskapp.InboxLinkAllowsAutomation(ctx, s.store(), g.Todo, g.Inbox.Item, "") {
+	allowed, err := s.inboxSignalAllowed(ctx, g.Inbox.Item)
+	if err != nil {
+		// Queue it for the supervisor; the digest rechecks visibility before it is rendered.
+		s.signal(g)
+		return
+	}
+	if !allowed {
 		return
 	}
 	in := *g.Inbox
@@ -242,8 +248,13 @@ func (s *Service) acceptedFeedbackHolds(t Todo, in *prompts.SuperviseInbox) bool
 	return taskapp.InboxLinkAllowsAutomation(context.Background(), s.store(), t.ID, in.Item, "")
 }
 
-// continuesHops bounds how far a closed task's link follows the tasks that continue it.
-const continuesHops = 8
+// currentTaskOf is the task todo id stands for now; the continuation walk lives with the briefs it reads (#43445).
+func (s *Service) currentTaskOf(id string) (string, bool) {
+	return s.tbriefs.Current(id, func(todoID string) (known, open bool) {
+		t, ok := s.todoNow(todoID)
+		return ok, ok && taskOpen(t)
+	})
+}
 
 func (s *Service) followContinuations(ctx context.Context, items []*record.InboxItem) {
 	var moves []inboxlink.Carried
@@ -280,39 +291,6 @@ func (s *Service) followContinuations(ctx context.Context, items []*record.Inbox
 		s.logf("inbox: %s: its task %s was closed and %s carries it on: linked there", c.Item(), c.Task(), c.Now())
 	}
 	s.inboxLinks().Save(ctx, writes, "its link to the task that carries on its closed one")
-}
-
-// currentTaskOf is the task todo id stands for now: itself while it is open; once it is closed (done or cancelled),
-// the one open task that continues it, down any line of tasks that continued each other (task_brief_todos.continues).
-// "" when there is no such task, or more than one.
-func (s *Service) currentTaskOf(id string) (string, bool) {
-	if t, ok := s.todoNow(id); !ok {
-		return "", false
-	} else if taskOpen(t) {
-		return id, true
-	}
-	next := s.tbriefs.ContinuationMap()
-	seen := map[string]bool{id: true}
-	var open []string
-	for hop, line := 0, next[id]; hop < continuesHops && len(line) > 0; hop++ {
-		var deeper []string
-		for _, c := range line {
-			if seen[c] {
-				continue
-			}
-			seen[c] = true
-			if t, ok := s.todoNow(c); ok && taskOpen(t) {
-				open = append(open, c) // the one doing the work: what continues it is not looked at
-			} else if ok {
-				deeper = append(deeper, next[c]...)
-			}
-		}
-		line = deeper
-	}
-	if len(open) != 1 {
-		return "", false
-	}
-	return open[0], true
 }
 
 // taskOpen: t is neither done nor cancelled.

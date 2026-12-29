@@ -1238,3 +1238,139 @@ func TestInboxTodoForwardMultiHostMRAndSelfAuthorSemantics(t *testing.T) {
 		t.Fatalf("expected supervisor fallback for MR without active Agent, got %+v", fbItem.TodoForward)
 	}
 }
+
+// After a confirmed forward the supervisor loop must not undo the count on a later config error: the next pass must
+// not tell the executor a second time (#43790 review C).
+func TestInboxSignalAfterConfirmedForwardDoesNotRetell(t *testing.T) {
+	ctx := context.Background()
+	ledger := &flakyLedger{failPut: true}
+	f := newFakeHub().withMachine()
+	s := newServiceOn(t, f, ledger.store())
+	if _, err := s.updateSettings(ctx, func(v *Settings) error { v.Main = "conv1"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	in := newFakeInbox()
+	f.inbox, in.svc = in, s
+	if err := s.inboxReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	turnInboxTodoForwardOn(t, s)
+	turnInboxSignalsOn(t, s)
+	todo := agentTask(t, s, f)
+	setTodoPRURL(s, linkedPRURL, todo)
+	it := linkedPRItem(s, todo.ID, "c1", "Please merge current main into this branch.")
+	s.inbox.Hold()
+	s.inbox.look().Items()[it.ID] = it
+	s.inbox.Release()
+
+	blocked, release := make(chan struct{}), make(chan struct{})
+	reads := 0
+	in.configHook = func() {
+		in.mu.Lock()
+		reads++
+		n := reads
+		if n == 1 {
+			in.configErr = errors.New("synthetic config outage") // the loop's signalAllowed read (#2) fails
+		}
+		if n == 2 {
+			close(blocked)
+			in.configErr = nil // the forward's own visibility read (#3) must succeed
+		}
+		in.mu.Unlock()
+		if n == 2 {
+			<-release
+		}
+	}
+	done := make(chan struct{})
+	go func() {
+		s.superviseInbox(ctx, []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
+		close(done)
+	}()
+	<-blocked
+	s.forwardInboxToTodos(ctx) // device send succeeds; ledger write fails and Reached advances the cursor
+	close(release)
+	<-done
+
+	if _, ok := pendingInbox(s, todo.ID); !ok {
+		t.Fatal("the failed config read should leave the signal queued for the supervisor")
+	}
+	before := len(sentToAgent(f))
+	s.superviseInbox(ctx, []*record.InboxItem{it}, nil)
+	if got := len(sentToAgent(f)) - before; got != 0 {
+		t.Fatalf("the executor was told a second time: %d sends", got)
+	}
+}
+
+// When the task waits for the owner and the forward record write fails, the supervisor still gets the non-destructive
+// external-info wake once; a later successful record write is deduplicated by the same key (#43790 review D).
+func TestInboxTodoForwardLedgerFailureWakesNeedsUserSupervisor(t *testing.T) {
+	ctx := context.Background()
+	ledger := &flakyLedger{failPut: true}
+	f := newFakeHub().withMachine()
+	s := newServiceOn(t, f, ledger.store())
+	if _, err := s.updateSettings(ctx, func(v *Settings) error { v.Main = "conv1"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	forwardInbox(t, s, f, nil)
+	turnInboxSignalsOn(t, s)
+	todo := agentTask(t, s, f)
+	setTodoPRURL(s, linkedPRURL, todo)
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+		v.State = reviewNeedsUser
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	it := linkedPRItem(s, todo.ID, "c1", "Please merge current main into this branch.")
+	s.inbox.Hold()
+	s.inbox.look().Items()[it.ID] = it
+	s.inbox.Release()
+
+	pendingForwardWakes := func() int {
+		s.supervise.mu.Lock()
+		defer s.supervise.mu.Unlock()
+		n := 0
+		for _, p := range s.supervise.pending {
+			if p.Kind == sigNeedsUserExternalInfo && p.Inbox != nil && p.Inbox.Item == it.ID &&
+				strings.HasPrefix(p.Key, "inbox_forward:"+it.ID+"@") {
+				n++
+			}
+		}
+		return n
+	}
+	distinctClientIDs := func() int {
+		seen := map[string]bool{}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for _, call := range f.calls {
+			if call.Method == DeviceSessionSend {
+				var p map[string]any
+				if json.Unmarshal(call.Params, &p) == nil {
+					if cid, _ := p["client_msg_id"].(string); cid != "" && !strings.HasPrefix(cid, "asend_") {
+						seen[cid] = true
+					}
+				}
+			}
+		}
+		return len(seen)
+	}
+
+	s.forwardInboxToTodos(ctx)
+	if n := pendingForwardWakes(); n != 1 {
+		t.Fatalf("first pass: %d supervisor wakes, want 1", n)
+	}
+	if got := distinctClientIDs(); got != 1 {
+		t.Fatalf("first pass: %d distinct executor messages, want 1", got)
+	}
+
+	ledger.mu.Lock()
+	ledger.failPut = false
+	ledger.mu.Unlock()
+	s.forwardInboxToTodos(ctx)
+	if n := pendingForwardWakes(); n != 1 {
+		t.Fatalf("second pass: %d supervisor wakes, want the same single deduplicated one", n)
+	}
+	if got := distinctClientIDs(); got != 1 {
+		t.Fatalf("second pass: %d distinct executor messages, want 1", got)
+	}
+}

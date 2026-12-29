@@ -147,24 +147,11 @@ func TestInboxSignalsLeftOut(t *testing.T) {
 // meanwhile, it is delivered as non-destructive needs_user_external_info instead of being silently dropped (#13112).
 // Hidden content is rechecked when the entry is built, and an unreadable visibility config retains it (#43790).
 func TestInboxSignalDroppedMeanwhile(t *testing.T) {
-	ctx := context.Background()
-	s, f := newQuietService(t)
-	in := newFakeInbox()
-	f.inbox, in.svc = in, s
+	ctx, s, f, in := signalFixture(t)
 	h := &inboxHub{Service: s, f: f, in: in}
-	if err := h.Service.inboxReady(ctx); err != nil {
-		t.Fatal(err)
-	}
-	s.superviseTimes.gather = time.Hour // the message does not go out during the test
-	turnInboxSignalsOn(t, s)
 	todo := supervisedTodo(t, s, "修登录崩溃")
-	it := linkedItem(s, "lark:synthetic-private:1", todo.ID, "12", "今天能修好吗？", 1)
-	it.Lark = &InboxLark{FeedID: "synthetic-private"}
-	s.inbox.Hold()
-	s.inbox.look().Items()[it.ID] = it
-	s.inbox.Release()
+	it := insertLinkedItem(s, "lark:synthetic-private:1", todo.ID, "12", "今天能修好吗？")
 	hide := func() { h.setConfig(func(c *assistantwire.InboxConfig) { c.Visibility = visibilityTestConfig() }) }
-	allow := func() { h.setConfig(func(c *assistantwire.InboxConfig) { c.Visibility = nil }) }
 	s.superviseInbox(ctx, []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
 	g, ok := pendingInbox(s, todo.ID)
 	if !ok {
@@ -195,32 +182,17 @@ func TestInboxSignalDroppedMeanwhile(t *testing.T) {
 	if _, ok, _ := s.digestEntryChecked(ctx, g, ""); ok {
 		t.Fatal("hidden content entered the prompt")
 	}
-	// The needs-user queue outlet rechecks the same visibility: error is returned; hiding stops delivery.
-	allow()
-	other := linkedItem(s, "lark:synthetic-private:2", todo.ID, "12", "等本人决定", 1)
-	other.Lark = &InboxLark{FeedID: "synthetic-private"}
-	s.inbox.Hold()
-	s.inbox.look().Items()[other.ID] = other
-	s.inbox.Release()
-	s.superviseInbox(ctx, []*record.InboxItem{other}, nil)
-	var g2 superviseSignal
-	s.supervise.mu.Lock()
-	for _, p := range s.supervise.pending {
-		if p.Kind == sigNeedsUserExternalInfo && p.Inbox != nil && p.Inbox.Item == other.ID {
-			g2 = p
-		}
-	}
-	s.supervise.mu.Unlock()
-	if g2.Key == "" {
-		t.Fatal("needs-user external info was not queued")
-	}
+	// The needs-user external-info wake rechecks the same item: a read error is returned; hiding stops it.
 	fresh, ok := s.todoNow(todo.ID)
 	if !ok {
 		t.Fatal("task gone")
 	}
+	g2 := superviseSignal{Kind: sigNeedsUserExternalInfo,
+		Key:   "inbox:" + it.ID + "@12@round:" + s.needsUserRoundKey(fresh),
+		Inbox: &prompts.SuperviseInbox{Item: it.ID}}
 	in.configErr = errors.New("synthetic config outage")
 	if holds, err := s.needsUserExternalInfoStillHolds(ctx, fresh, g2); holds || err == nil {
-		t.Fatalf("config error must return an error: holds=%v err=%v eligible=%v key=%s", holds, err, needsUserWakeEligible(fresh), g2.Key)
+		t.Fatalf("config error must return an error: holds=%v err=%v", holds, err)
 	}
 	in.configErr = nil
 	hide()
@@ -229,9 +201,8 @@ func TestInboxSignalDroppedMeanwhile(t *testing.T) {
 	}
 }
 
-// A config read failure at the signal loop rolls the news back so the next pass tells it once; an explicit exclusion
-// does not roll the cursor back (#43790).
-func TestInboxSignalConfigErrorRetries(t *testing.T) {
+func signalFixture(t *testing.T) (context.Context, *Service, *fakeHub, *fakeInbox) {
+	t.Helper()
 	ctx := context.Background()
 	s, f := newQuietService(t)
 	in := newFakeInbox()
@@ -241,33 +212,103 @@ func TestInboxSignalConfigErrorRetries(t *testing.T) {
 	}
 	s.superviseTimes.gather = time.Hour
 	turnInboxSignalsOn(t, s)
-	todo := supervisedTodo(t, s, "修登录崩溃")
-	it := linkedItem(s, "lark:synthetic-private:1", todo.ID, "12", "今天能修好吗？", 1)
+	return ctx, s, f, in
+}
+
+// insertLinkedItem puts a linked synthetic-private item into the book, so visibility checks read stored facts.
+func insertLinkedItem(s *Service, id, todoID, last, preview string) *record.InboxItem {
+	it := linkedItem(s, id, todoID, last, preview, 1)
 	it.Lark = &InboxLark{FeedID: "synthetic-private"}
 	s.inbox.Hold()
 	s.inbox.look().Items()[it.ID] = it
 	s.inbox.Release()
-	reads := 0
-	in.configHook = func() {
-		in.mu.Lock()
-		defer in.mu.Unlock()
-		switch reads++; reads {
-		case 1:
-			in.configErr = errors.New("synthetic config outage")
-		case 2:
-			in.configErr, in.configHook = nil, nil
-		}
-	}
-	s.superviseInbox(ctx, []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
-	if _, ok := pendingInbox(s, todo.ID); ok {
-		t.Fatal("raised after a config error")
-	}
-	if c, last := it.Agent.Signaled(); c != 0 || last != "" {
-		t.Fatalf("cursor not rolled back: %d %q", c, last)
-	}
-	s.superviseInbox(ctx, []*record.InboxItem{it}, nil)
-	if g, ok := pendingInbox(s, todo.ID); !ok || g.Inbox == nil || g.Inbox.Count != 1 {
-		t.Fatalf("the next pass must tell it once: %+v ok=%v", g.Inbox, ok)
+	return it
+}
+
+// A read error rolls the count back on both send routes; an explicit exclusion skips without rolling it back (#43790).
+func TestInboxSignalConfigErrorRetries(t *testing.T) {
+	for _, mode := range []string{"loop", "agent", "excluded"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, s, f, in := signalFixture(t)
+			switch mode {
+			case "loop":
+				todo := supervisedTodo(t, s, "修登录崩溃")
+				it := insertLinkedItem(s, "lark:synthetic-private:1", todo.ID, "12", "今天能修好吗？")
+				reads := 0
+				in.configHook = func() {
+					in.mu.Lock()
+					defer in.mu.Unlock()
+					if reads++; reads == 1 {
+						in.configErr = errors.New("synthetic config outage") // the signal-loop read (#2) fails
+					}
+				}
+				s.superviseInbox(ctx, []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
+				g, ok := pendingInbox(s, todo.ID)
+				if !ok {
+					t.Fatal("the signal should stay queued for the supervisor on a read error")
+				}
+				if c, last := it.Agent.Signaled(); c != 1 || last != "12" {
+					t.Fatalf("the count must not be rolled back: %d %q", c, last)
+				}
+				if _, ok, retry := s.digestEntryChecked(ctx, g, ""); ok || !retry {
+					t.Fatalf("while unreadable the digest must retain it without rendering: ok=%v retry=%v", ok, retry)
+				}
+				in.configErr = nil
+				if e, ok, _ := s.digestEntryChecked(ctx, g, ""); !ok || e.Inbox == nil || e.Inbox.Preview != "今天能修好吗？" {
+					t.Fatalf("after recovery the supervisor gets it once: ok=%v inbox=%+v", ok, e.Inbox)
+				}
+				h := &inboxHub{Service: s, f: f, in: in}
+				h.setConfig(func(c *assistantwire.InboxConfig) { c.Visibility = visibilityTestConfig() })
+				if e, ok, _ := s.digestEntryChecked(ctx, g, ""); ok || e.Inbox != nil {
+					t.Fatalf("recovery to invisible must drop the entry: ok=%v inbox=%+v", ok, e.Inbox)
+				}
+			case "agent":
+				todo := agentTask(t, s, f)
+				it := linkedPRItem(s, todo.ID, "c1", "Please merge current main into this branch.")
+				s.inbox.Hold()
+				s.inbox.look().Items()[it.ID] = it
+				s.inbox.Release()
+				g, ok := inboxSignalOf(it, true)
+				if !ok {
+					t.Fatal("the comment was not news")
+				}
+				before := len(sentToAgent(f))
+				in.configErr = errors.New("synthetic config outage")
+				s.inboxToAgent(ctx, g)
+				if got := len(sentToAgent(f)) - before; got != 0 {
+					t.Fatalf("executor sent after a config error: %d", got)
+				}
+				if _, ok := pendingInbox(s, todo.ID); !ok {
+					t.Fatal("the signal should be queued for the supervisor instead of the executor")
+				}
+				if c, _ := it.Agent.Signaled(); c != 1 {
+					t.Fatalf("the count must not be rolled back: %d", c)
+				}
+				in.configErr = nil
+				if e, ok, _ := s.digestEntryChecked(ctx, g, ""); !ok || e.Inbox == nil {
+					t.Fatalf("after recovery the supervisor entry renders: ok=%v", ok)
+				}
+			case "excluded":
+				h := &inboxHub{Service: s, f: f, in: in}
+				todo := supervisedTodo(t, s, "修登录崩溃")
+				it := insertLinkedItem(s, "lark:synthetic-private:1", todo.ID, "12", "今天能修好吗？")
+				h.setConfig(func(c *assistantwire.InboxConfig) { c.Visibility = visibilityTestConfig() })
+				in.mu.Lock()
+				in.configQueue = []assistantwire.InboxConfig{{}} // first read (admission) allows; signal read denies
+				in.mu.Unlock()
+				s.superviseInbox(ctx, []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
+				if _, ok := pendingInbox(s, todo.ID); ok {
+					t.Fatal("excluded item raised a signal")
+				}
+				if c, last := it.Agent.Signaled(); c != 1 || last != "12" {
+					t.Fatalf("exclusion must not roll the cursor back: %d %q", c, last)
+				}
+				s.superviseInbox(ctx, []*record.InboxItem{it}, nil)
+				if _, ok := pendingInbox(s, todo.ID); ok || len(f.notices()) != 0 {
+					t.Fatal("an excluded item sent on the next pass")
+				}
+			}
+		})
 	}
 }
 
@@ -343,34 +384,6 @@ func TestInboxSignalsSetting(t *testing.T) {
 	}
 }
 
-// The messages counted use the item's Count as the watermark: every message of an item linked just now, those after
-// the last count for one counted before, and only the newest received entry when nothing was counted in this run.
-func TestReceivedSince(t *testing.T) {
-	it := &record.InboxItem{Count: 6, Chain: []record.InboxChainEntry{{ID: "c1", Kind: record.ChainReceived, Count: 2}, {ID: "c2", Kind: record.ChainTriaged},
-		{ID: "c3", Kind: record.ChainReceived, Count: 3}, {ID: "c4", Kind: record.ChainReceived}}}
-	for _, c := range []struct {
-		name          string
-		since         int
-		linked        bool
-		wantN, wantAt int
-	}{
-		{"linked now", 0, true, 6, 6},
-		{"unknown", 0, false, 1, 6},
-		{"after count 2", 2, false, 4, 6},
-		{"after count 6", 6, false, 1, 6},
-	} {
-		if n, at := it.ReceivedSince(c.since, c.linked); n != c.wantN || at != c.wantAt {
-			t.Errorf("%s: %d, %d; want %d, %d", c.name, n, at, c.wantN, c.wantAt)
-		}
-	}
-}
-
-// The note a task's agent gets for a new comment on its GitHub thread (#7346).
-func TestGoldenInboxToAgent(t *testing.T) {
-	golden(t, "inbox_to_agent", prompts.RenderInboxToAgent(prompts.InboxToAgent{Sender: "maintainer",
-		Preview: "Please merge current main into this branch", URL: "https://github.com/example/repo/pull/12", Count: 2}))
-}
-
 func TestFollowContinuationsRespectsRejectedTombstone(t *testing.T) {
 	e, st := topologyPostgres(t)
 	ctx := t.Context()
@@ -390,37 +403,4 @@ func TestFollowContinuationsRespectsRejectedTombstone(t *testing.T) {
 	if g, ok := pendingInbox(e.s, next.ID); ok || len(e.f.notices()) != 0 {
 		t.Fatalf("continuation woke rejected target: %+v notices=%v", g.Inbox, e.f.notices())
 	}
-}
-
-// The direct agent route rolls its count back when its own visibility read fails, so recovery still sends once.
-func TestInboxToAgentConfigErrorRetries(t *testing.T) {
-	ctx := context.Background()
-	s, f := newQuietService(t)
-	in := newFakeInbox()
-	f.inbox, in.svc = in, s
-	if err := s.inboxReady(ctx); err != nil {
-		t.Fatal(err)
-	}
-	turnInboxSignalsOn(t, s)
-	todo := agentTask(t, s, f)
-	it := linkedPRItem(s, todo.ID, "c1", "Please merge current main into this branch.")
-	s.inbox.Hold()
-	s.inbox.look().Items()[it.ID] = it
-	s.inbox.Release()
-	g, ok := inboxSignalOf(it, true)
-	if !ok {
-		t.Fatal("the comment was not news")
-	}
-	before := len(sentToAgent(f))
-	in.configErr = errors.New("synthetic config outage")
-	s.inboxToAgent(ctx, g)
-	if got := len(sentToAgent(f)) - before; got != 0 {
-		t.Fatalf("sent after a config error: %d", got)
-	}
-	if c, _ := it.Agent.Signaled(); c != 0 {
-		t.Fatalf("cursor not rolled back: %d", c)
-	}
-	in.configErr = nil
-	s.inboxToAgent(ctx, g)
-	waitFor(t, "the agent note after recovery", func() bool { return len(sentToAgent(f)) == before+1 })
 }

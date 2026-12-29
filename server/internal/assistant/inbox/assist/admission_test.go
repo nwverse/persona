@@ -22,7 +22,7 @@ func (admitCore) Logf(string, ...any)   {}
 type admitHost struct{}
 
 func (admitHost) OwnerActive(string, time.Time, time.Time) {}
-func (admitHost) Claim(string) string                     { return "" }
+func (admitHost) Claim(string) string                      { return "" }
 
 func admitSorter(t *testing.T) (*Sorter, *ledger.Book) {
 	t.Helper()
@@ -72,5 +72,30 @@ func TestAdmitSkipsAnItemTheUserFiledInANewerRound(t *testing.T) {
 	other := admitItem("mail:2", "c")
 	if a := admit(s, b, other); len(a.Writes()) != 1 {
 		t.Fatalf("an id absent from the inbox was not admitted: %d writes", len(a.Writes()))
+	}
+}
+
+// Sort settles an item read elsewhere only while it is still open: an item the user filed while the model thought
+// stays filed by the user instead of being marked read (#43790).
+func TestSortDoesNotOverwriteAUserFiledItem(t *testing.T) {
+	v := NewVerdict(record.TierFYI, "fyi", "r", false, "")
+	s, b := admitSorter(t)
+	filed := admitItem("mail:1", "a")
+	filed.Read, filed.Tier = true, record.TierFYI
+	b.Publish(filed.ID, filed)
+	if _, err := b.StageDone(filed.ID, true, false, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	s.Sort(filed, "a", v, time.Now())
+	if filed.DoneBy != "user" {
+		t.Fatalf("user filing overwritten by sort: DoneBy=%q", filed.DoneBy)
+	}
+
+	read := admitItem("mail:2", "a")
+	read.Read, read.Tier = true, record.TierFYI
+	b.Publish(read.ID, read)
+	s.Sort(read, "a", v, time.Now())
+	if read.DoneBy != "read" {
+		t.Fatalf("an open read item should be settled as read, DoneBy=%q", read.DoneBy)
 	}
 }
