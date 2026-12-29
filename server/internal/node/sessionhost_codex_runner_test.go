@@ -140,26 +140,12 @@ func codexRunnerAcrossNodes(t *testing.T, extra int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var entry sessionhost.Hosted
-	for _, e := range listed {
-		if string(e.Conv) == key {
-			entry = e
-		}
-	}
-	if entry.Conv == "" || entry.Runtime != runnerRuntimeCodex {
-		t.Fatalf("runner of %s not listed as a Codex one: %+v", key, listed)
-	}
+	entry := handovertest.Listed(t, listed, key, runnerRuntimeCodex)
 	entry.AdapterBlob, entry.OutSeq, entry.InSeq = blob, cursor, runnerInputs.Written(entry.Conv)
 	if extra > 0 {
 		entry = replayResident.Codex(t, dir, entry, extra)
 	} else if extra < 0 {
-		entry = replayResident.CodexRecord(t, dir, p.id, entry, func(session string) {
-			rec := h.Proc
-			rec.Conv, rec.AppServer = session, blob
-			if err := writeRunnerRecord(dir, rec, func() bool { return true }); err != nil {
-				t.Fatal(err)
-			}
-		})
+		entry = replayResident.CodexRecord(t, dir, p.id, entry)
 	}
 	if got := runnerEntrySession(entry); got != codexHandoverTestThread {
 		t.Fatalf("runnerEntrySession = %q, want the session %q", got, codexHandoverTestThread)

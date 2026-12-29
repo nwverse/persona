@@ -614,7 +614,7 @@ func adoptOrReclaimRunnersIn(ctx context.Context, dataDir, version string, logf 
 	} else {
 		closeRunnerHandover(store, logf)
 	}
-	keep, sessions := map[string]bool{}, map[string]bool{} // by runner, and by the conversation it serves
+	keep, sessions := map[string]bool{}, map[string]bool{} // by runner; by the conversation it serves, which names its record
 	if pending != nil {
 		for _, e := range append(slices.Clone(pending.snap.Entries), pending.snap.Companions...) {
 			keep[string(e.Conv)], sessions[runnerEntrySession(e)] = true, true
@@ -639,7 +639,6 @@ func adoptOrReclaimRunnersIn(ctx context.Context, dataDir, version string, logf 
 	}
 }
 
-// reclaimUnkeptRunners: a conversation's record is filed under its session, everything else under its runner.
 func reclaimUnkeptRunners(ctx context.Context, dataDir string, keep, sessions map[string]bool, records map[string]legacyRunnerRecord, companions map[string]companionRecord, logf func(string, ...any)) {
 	for conv := range records {
 		if !sessions[conv] {
