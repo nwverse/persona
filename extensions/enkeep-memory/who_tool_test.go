@@ -101,6 +101,53 @@ func TestMergeRequiresMatchingWhoLimits(t *testing.T) {
 	}
 }
 
+func TestMergeResolvesAliasesForWhoComparisonAndDedup(t *testing.T) {
+	keep, middle, external := dispRule("rule-keep", ledger.StatusActive), dispRule("rule-middle", ledger.StatusActive), dispRule("rule-external", ledger.StatusActive)
+	a, _ := newDispositionApp(t, nil, keep, middle, external)
+	h := a.ledgerHolder()
+	if err := h.Update(func(ls *ledger.State) (bool, error) {
+		if err := ls.MergeRules(middle.ID, []string{keep.ID}, "", "", "", nil, "2026-12-30"); err != nil {
+			return false, err
+		}
+		ls.Rules[keep.ID].Executors = []string{"main"}
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	err := h.Update(func(ls *ledger.State) (bool, error) {
+		err := ls.MergeRules(external.ID, []string{keep.ID, keep.ID}, "", "", "", nil, "2026-12-30")
+		return err == nil, err
+	})
+	if err == nil || !strings.Contains(err.Error(), "different who limits") {
+		t.Fatalf("alias merge who error=%v", err)
+	}
+}
+
+func TestWhoRejectsEmptyAndOversizedListsAndUndoConflict(t *testing.T) {
+	r := dispRule("rule-who", ledger.StatusActive)
+	a, _ := newDispositionApp(t, nil, r)
+	for _, executors := range [][]string{{}, {"main", "leader", "worker", "background", "main"}} {
+		_, err := callDecide(a, dispositionDecision{Action: "who", RuleID: r.ID, Executors: executors, ExpectedRevision: dispRev(0)})
+		if err == nil {
+			t.Fatalf("executors=%v accepted", executors)
+		}
+	}
+	out, err := callDecide(a, dispositionDecision{Action: "who", RuleID: r.ID, Executors: []string{"main"}, ExpectedRevision: dispRev(0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.ledgerSnapshot().Rules[r.ID].Executors = []string{"worker"}
+	if err := a.ledgerHolder().Update(func(ls *ledger.State) (bool, error) {
+		ls.Rules[r.ID].Executors = []string{"worker"}
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := callUndo(a, out["op_id"].(string)); err == nil || !strings.Contains(err.Error(), "executors") {
+		t.Fatalf("out-of-band who edit undo error=%v", err)
+	}
+}
+
 func TestWhoRefusesUserEditedRule(t *testing.T) {
 	r := dispRule("rule-who", ledger.StatusActive)
 	r.UserEdited = true

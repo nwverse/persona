@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 )
 
@@ -33,6 +34,30 @@ func TestRuleExecutorAllowlistIntersectsOnce(t *testing.T) {
 	got, keep = applyRuleExecutorAllowlist(plain)
 	if !keep || got.Who != nil {
 		t.Fatalf("unrestricted rule changed: who=%+v keep=%v", got.Who, keep)
+	}
+}
+
+func TestWirePoolFoldedWhoAlsoIntersectsRuleExecutors(t *testing.T) {
+	ent := Entry{ID: "lr-synth", ruleExecutors: []string{"main", "leader"}}
+	ws := &wirePoolState{
+		standingIdx: map[string]uint32{ent.ID: 1},
+		palette: []wirePoolAttached{{who: &settle.WireWho{
+			Mode: settle.WireModeLimited, Executors: []string{"main", "worker"},
+		}}},
+	}
+	got, keep := applyWirePoolStateAt(ent, ws, -1, true)
+	if !keep || !reflect.DeepEqual(got.Who.Executors, []string{"main"}) {
+		t.Fatalf("folded who=%+v keep=%v", got.Who, keep)
+	}
+}
+
+func TestLedgerFingerprintIncludesExecutors(t *testing.T) {
+	item := entry.ResidentLedgerItem{ID: "lr-synth", Text: "Synthetic rule"}
+	before := ledgerFingerprint([]entry.ResidentLedgerItem{item})
+	item.Executors = []string{"main", "leader"}
+	after := ledgerFingerprint([]entry.ResidentLedgerItem{item})
+	if before == after {
+		t.Fatal("executor change did not alter ledger pool fingerprint")
 	}
 }
 
