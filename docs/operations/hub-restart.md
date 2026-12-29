@@ -261,11 +261,16 @@ minute even while busy, allowing three default edge release intervals for activa
 without a compatible offer gets the previous stop behavior. Remote nodes, external adapters and other headless
 conversations retain their existing lifecycles.
 
-If the standby fails after release, a rollback build without transfer support can skip a detached companion
-while its original launcher PID is still visible. It may start a second companion until the detached runner
-expires (60 seconds, up to one second to check, then up to five seconds before kill). A compatible owner
-checks receipts and occupied endpoints even without runner metadata. It keeps ambiguous process records,
-retries after one, two and four seconds, then checks for exit every ten seconds before resuming startup.
+A rollback can own the local sockets without a slot ancestor. Once generation recovery settles, the bridge
+checks receipts, runner metadata and occupied endpoints before launching a replacement. A live launcher
+does not invalidate a completed transfer. Withdrawal, a standby crash or another offer after detach does
+not erase the receipt. Both runner and child identities must match for adoption. If a live process named
+by the receipt is missing from the inventory, the bridge waits. It retries after one, two and four seconds,
+then checks for exit every ten seconds.
+
+A rollback binary predating these checks can still skip the receipt while the launcher PID is visible and
+start a second companion until the detached runner expires (60 seconds, up to one second to check, then
+up to five seconds before kill).
 
 ### Clients tolerate short disconnects
 

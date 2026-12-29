@@ -349,7 +349,8 @@ func TestCompanionRecordsWithoutTheirRunnerAreDropped(t *testing.T) {
 
 func TestLocalAgySlotSwitch(t *testing.T) {
 	for _, mode := range []string{"twice", "disable", "stop", "corrupt", "upgrade", "binary", "crash", "oldFormat", "missing", "rollback",
-		"disableThenRelease", "queued", "lostPackage", "lostBinary", "unknownChild", "missingMetadata", "legacyRollback"} {
+		"disableThenRelease", "queued", "lostPackage", "lostBinary", "unknownChild", "missingMetadata", "legacyRollback",
+		"rollbackNoRelease", "rollbackMissingMetadata", "rollbackUnknownChild", "rollbackLostReceipt", "rollbackExpired", "rollbackWrongChild", "rollbackLostPID"} {
 		t.Run(mode, func(t *testing.T) {
 			resetRunnerHandover(t)
 			dir := t.TempDir()
@@ -389,8 +390,25 @@ func TestLocalAgySlotSwitch(t *testing.T) {
 			case "legacyRollback":
 				agytest.CheckDetachedTimeout(t, co.data, co.conv, co.childPID)
 				return
-			case "unknownChild", "missingMetadata":
-				finish = (agytest.Detached{Dir: co.data, Record: path, Conv: co.conv, PID: co.childPID}).Break(t, mode == "missingMetadata")
+			case "unknownChild", "missingMetadata", "rollbackMissingMetadata", "rollbackUnknownChild", "rollbackLostPID":
+				finish = (agytest.Detached{Dir: co.data, Record: path, Conv: co.conv, PID: co.childPID}).Break(t, mode == "missingMetadata" || mode == "rollbackMissingMetadata")
+				if mode == "rollbackLostPID" {
+					// The runner died and its metadata no longer names the
+					// still-live child. The receipt is the remaining evidence.
+					metaPath := filepath.Join(co.data, "run", "runners", co.conv+".json")
+					meta, err := noderunner.ReadMetadata(metaPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					meta.ChildPID = 0
+					data, err := json.Marshal(meta)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := resident.WritePrivateFile(metaPath, data); err != nil {
+						t.Fatal(err)
+					}
+				}
 			case "lostBinary":
 				probe = agytest.Probe(t, &findAgyExecutable, 2)
 				fallthrough
@@ -401,13 +419,17 @@ func TestLocalAgySlotSwitch(t *testing.T) {
 				fallthrough
 			case "upgrade":
 				writeAgy(t, pkg, `{"type":"module","version":"0.2.0"}`)
-			case "missing":
+			case "missing", "rollbackLostReceipt":
 				if err := os.Remove(path); err != nil {
 					t.Fatal(err)
 				}
-			case "oldFormat", "corrupt":
+			case "oldFormat", "corrupt", "rollbackExpired", "rollbackWrongChild":
 				rec := readCompanionRecords(co.data, t.Logf)[co.conv]
-				if mode == "oldFormat" {
+				if mode == "rollbackExpired" {
+					rec.Slot.At = time.Now().Add(-time.Minute)
+				} else if mode == "rollbackWrongChild" {
+					rec.ChildPID = 0
+				} else if mode == "oldFormat" {
 					rec.Slot.Version++
 				} else {
 					rec.State = json.RawMessage(`{"schema":"unknown"}`)
@@ -429,13 +451,17 @@ func TestLocalAgySlotSwitch(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				next.ctx, next.slotRelease, next.autoCompanions = ctx, release, true
+				// A rollback may own the sockets without a live slot ancestor.
+				if strings.HasPrefix(mode, "rollback") && mode != "rollback" {
+					next.slotRelease = nil
+				}
 				if mode == "queued" && i == 0 {
 					next.logger.SetOutput(agytest.OnTakeover(cancel))
 				}
 				next.setAgyBridge(true)
 				defer next.setAgyBridge(false)
 				switch mode {
-				case "unknownChild", "missingMetadata":
+				case "unknownChild", "missingMetadata", "rollbackMissingMetadata", "rollbackUnknownChild", "rollbackLostPID":
 					time.Sleep(300 * time.Millisecond) // sleep-ok: allow startup retries while the old child is alive
 					if next.builtinAgyPID() != 0 || len(starts(co.marks)) != 1 {
 						t.Fatalf("parallel launch: %v", starts(co.marks))
@@ -464,7 +490,7 @@ func TestLocalAgySlotSwitch(t *testing.T) {
 						waitFor(t, "final stop", stopped)
 					}
 					continue
-				case "rollback":
+				case "rollback", "rollbackNoRelease":
 					co.takenOverBy(t, next)
 					next.setAgyBridge(false)
 					waitFor(t, "rollback companion stopped", stopped)
@@ -496,6 +522,12 @@ func TestLocalAgySlotSwitch(t *testing.T) {
 					builtin.mu.Unlock()
 					waitFor(t, "upgrade after idle", stopped)
 					_ = client.Close()
+				}
+				if strings.HasPrefix(mode, "rollback") {
+					waitFor(t, "rollback launch", func() bool { return next.builtinAgyPID() > 1 })
+					if marks := starts(co.marks); len(marks) < 2 || marks[1] != "stopped" {
+						t.Fatalf("rollback skipped reclaim: %v", marks)
+					}
 				}
 				waitFor(t, "old exits before new starts", func() bool { return slices.Equal(starts(co.marks), []string{"start", "stopped", "start"}) })
 				return

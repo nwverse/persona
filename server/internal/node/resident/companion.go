@@ -173,13 +173,22 @@ type pendingExit struct {
 	exited func() bool
 }
 
+// Exited checks both identities from the last durable companion record.
+func (r companionRecord) Exited() bool {
+	return gone(r.RunnerPID, r.RunnerStart) && gone(r.ChildPID, r.ChildStart)
+}
+
 func (t companionTransfer) cleanup(ctx context.Context, e sessionhost.Hosted, rec CompanionRecord) error {
-	if e.Runtime == "" {
-		exited := func() bool { return gone(rec.RunnerPID, rec.RunnerStart) && gone(rec.ChildPID, rec.ChildStart) }
-		if !exited() {
-			return &pendingExit{errors.New("missing metadata with a potentially live companion"), exited}
-		}
-	} else {
+	// A partial inventory can omit a live child even when the runner
+	// metadata file still exists. Never discard the only evidence of it.
+	unaccounted := func() bool {
+		return (rec.RunnerPID != e.HostPID || rec.RunnerStart != e.HostStart) && !gone(rec.RunnerPID, rec.RunnerStart) ||
+			(rec.ChildPID != e.ChildPID || rec.ChildStart != e.ChildStart) && !gone(rec.ChildPID, rec.ChildStart)
+	}
+	if unaccounted() {
+		return &pendingExit{errors.New("incomplete metadata with a potentially live companion"), func() bool { return !unaccounted() }}
+	}
+	if e.Runtime != "" {
 		// Reclaim removes metadata even when it cannot identify a child.
 		// Do not call it until any unidentifiable PID has actually exited.
 		for _, process := range []struct {
@@ -208,7 +217,8 @@ func (t companionTransfer) cleanup(ctx context.Context, e sessionhost.Hosted, re
 func (t companionTransfer) adopt(ctx context.Context, e sessionhost.Hosted, rec companionRecord, attach AttachCompanion) error {
 	slot := rec.Slot
 	if slot == nil || slot.Version != 1 || time.Since(slot.At) < 0 || time.Since(slot.At) >= time.Minute ||
-		rec.Runtime != e.Runtime || rec.RunnerPID != e.HostPID || rec.RunnerStart != e.HostStart || e.ChildPID <= 1 || !(osproc.ProcIdentity{Start: e.ChildStart}).StillIs(e.ChildPID) {
+		rec.Runtime != e.Runtime || rec.RunnerPID != e.HostPID || rec.RunnerStart != e.HostStart ||
+		rec.ChildPID != e.ChildPID || rec.ChildStart != e.ChildStart || e.ChildPID <= 1 || !(osproc.ProcIdentity{Start: e.ChildStart}).StillIs(e.ChildPID) {
 		return errors.New("missing, stale or incompatible transfer")
 	}
 	client, meta, err := noderunner.Adopt(ctx, t.DataDir, rec.Conv, rec.RunnerPID, rec.RunnerStart, rec.LastSeq)
