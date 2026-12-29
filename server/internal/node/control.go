@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	codexcli "github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
@@ -270,7 +271,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		}
 	}
 	if backend := localws.LaunchFrom(ctx); backend != nil && codex && !execution.EnforceReadonly {
-		argv = codexcli.WorktreeArgs(argv, mode, backend.Repositories(), codexValueFlags)
+		argv = codexcli.WorktreeArgs(argv, mode, backend.Repositories(), codexstart.ValueFlags)
 	}
 	if codex && execution.SecretTicket != "" { // Codex would start without the values (secretenv.go)
 		return nil, refusal(secretEnvAgentCode, secretEnvAgentText, nil)
@@ -626,11 +627,7 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 			return nil, speedRefusal("agent_speed_unsupported", "Claude Code fast mode settings could not be prepared without replacing the launcher's settings; nothing started")
 		}
 	}
-	// Refresh the shared mcp.json from the same hub-capability snapshot the --allowedTools line below reads
-	// (agentAllowedToolsWith): the file this command passes with --mcp-config then registers exactly the
-	// namespace set the permission list names — one persona namespace after persona_contracts_v1 is announced,
-	// both persona and compat.MCPServer for an old or not-yet-negotiated hub. Only mcp.json is rewritten here; the reusable
-	// settings/hooks/plugin files stay owned by node startup and doctor.
+	// Refresh the shared MCP file before launching with its matching tool grants.
 	if err := n.writeAgentMCPConfig(); err != nil {
 		return nil, err
 	}

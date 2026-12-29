@@ -1,8 +1,14 @@
 # larkx changelog
 
-## 0.13.3 - 2026-12-29
+## 0.13.4 - 2026-12-29
 
 - Report the original topic root for guest requests inside a private chat topic when the root is stored in that chat. This lets the owner continue the same conversation after a visitor follows up. Main-stream quotes keep their own request IDs.
+
+## 0.13.3 - 2026-12-29
+
+- Treat the `"0"` root sentinel as no root when routing live topic-group messages, so topic-group roots still query `is_thread_chat` and keep their topic scope; clean `rootId`, `parentId` and `threadId` sentinels in decoded messages.
+- Recognize JSON control frames by `Frame.payloadType` (`"json"`) as well as `payloadEncoding`, skipping them without an ACK or a bad-frame warning.
+- Propagate heartbeat failures and `AuthExpired` from the WebSocket heartbeat task, cancel both receive and heartbeat tasks on every exit path, and add a deterministic seeded state-machine model test for the long-connection lifecycle.
 
 ## 0.13.2 - 2026-12-28
 

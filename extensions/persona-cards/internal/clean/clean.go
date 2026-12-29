@@ -40,6 +40,7 @@ const MaxOwnerRunes = 500
 var (
 	fenceRe      = regexp.MustCompile("(?s)```.*?(```|$)")
 	urlRe        = regexp.MustCompile(`(?i)\b(?:https?://|file://|www\.)[^\s<>"'）)】]+`)
+	httpURLRe    = regexp.MustCompile(`(?i)\b(?:https?://|www\.)[^\s<>"'）)】]+`)
 	emailRe      = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
 	dateRe       = regexp.MustCompile(`[0-9０-９]{4}[-/.年][0-9０-９]{1,2}[-/.月][0-9０-９]{1,2}日?`)
 	phoneRe      = regexp.MustCompile(`\+?[0-9０-９][0-9０-９ \-]{6,}[0-9０-９]`)
@@ -354,8 +355,8 @@ func (s *Scrubber) scrub(in string, numbers *regexp.Regexp) string {
 		return ""
 	}
 	segs := []scrubSegment{{text: in}}
+	segs = replaceHTTPURLSegments(segs, s.ph.Link)
 	segs = replaceFileURLSegments(segs, s.ph.Link)
-	segs = replaceRegexpSegments(segs, urlRe, s.ph.Link)
 	segs = replaceHostPathSegments(segs, s.ph.Path)
 	segs = replaceRegexpSegments(segs, emailRe, s.ph.Email)
 	segs = replaceRegexpSegments(segs, mentionRe, "@"+s.ph.Person)
@@ -601,6 +602,49 @@ func consumeDevicePath(s string, j int) (int, bool) {
 	return j, false
 }
 
+// replaceHTTPURLSegments replaces HTTP and www links in unprotected segments with a placeholder. A link whose match
+// embeds a file:// URL consumes the same spaced path continuation as a standalone file URL, so a nested file path with
+// spaces is scrubbed as one link and never leaks its tail.
+func replaceHTTPURLSegments(segs []scrubSegment, with string) []scrubSegment {
+	var out []scrubSegment
+	for _, seg := range segs {
+		if seg.protected || seg.text == "" {
+			out = append(out, seg)
+			continue
+		}
+		s := seg.text
+		copied := 0
+		for _, m := range httpURLRe.FindAllStringIndex(s, -1) {
+			start, end := m[0], m[1]
+			if start < copied {
+				continue
+			}
+			if containsFileURL(s[start:end]) {
+				end = consumeFileURL(s, end)
+			}
+			if start > copied {
+				out = append(out, scrubSegment{text: s[copied:start]})
+			}
+			out = append(out, scrubSegment{text: with, protected: true})
+			copied = end
+		}
+		if copied < len(s) {
+			out = append(out, scrubSegment{text: s[copied:]})
+		}
+	}
+	return out
+}
+
+// containsFileURL says whether token embeds a file:// URL on a word boundary.
+func containsFileURL(token string) bool {
+	for i := 0; i < len(token); i++ {
+		if matchFileURLAt(token, i) {
+			return true
+		}
+	}
+	return false
+}
+
 // replaceFileURLSegments replaces file:// URLs with a placeholder, allowing the same safe horizontal-space path
 // continuation as host paths so a URL with spaces in a directory name is scrubbed whole without crossing lines or
 // swallowing following ordinary words.
@@ -692,9 +736,16 @@ func consumeHostPath(s string, j int) int {
 	return end
 }
 
+// slashPhrases are ordinary English slash phrases and connectors that are not path continuations.
+var slashPhrases = map[string]bool{
+	"and/or": true, "or/and": true, "yes/no": true, "true/false": true, "on/off": true, "in/out": true,
+	"up/down": true, "he/she": true, "his/her": true, "her/his": true, "him/her": true, "she/he": true,
+	"s/he": true, "w/o": true, "n/a": true, "i/o": true, "either/or": true, "neither/nor": true,
+}
+
 // continuesHostPath says whether the token after horizontal whitespace is still part of a path with spaces: it
-// contains a path separator, or is a final file name with a plain extension. Ordinary words after a path
-// ("Please", "Next Monday") and any newline end the path.
+// contains a path separator and is not a common English slash phrase, or is a final file name with a plain extension.
+// Ordinary words after a path ("Please", "Next Monday") and any newline end the path.
 func continuesHostPath(rest string) bool {
 	end := 0
 	sep := false
@@ -711,10 +762,23 @@ func continuesHostPath(rest string) bool {
 	if end == 0 {
 		return false
 	}
-	if sep {
+	token := rest[:end]
+	if token[0] == '/' || token[0] == '\\' {
+		return false
+	}
+	// A real path continuation never contains a URL scheme separator, so a separate URL after a space ends the path.
+	if strings.Contains(token, "://") {
+		return false
+	}
+	if sep && !slashPhrases[strings.ToLower(token)] {
 		return true
 	}
-	token := rest[:end]
+	return hasPlainExtension(token)
+}
+
+// hasPlainExtension says whether token ends with a plain lowercase or numeric file extension (for example .txt or
+// .7z), not sentence punctuation such as "Please.".
+func hasPlainExtension(token string) bool {
 	dot := strings.LastIndexByte(token, '.')
 	if dot <= 0 || dot == len(token)-1 || len(token)-dot-1 > 8 {
 		return false
