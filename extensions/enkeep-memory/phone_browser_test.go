@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/people"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/profile"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -437,6 +438,33 @@ func TestPhoneDetailBackRestoresListQueryAndPosition(t *testing.T) {
 	_, back := act(t, a, detail, "back", nil, "en")
 	if back.Query != "synthetic" || back.Pos["facet"] != 40 {
 		t.Fatalf("back lost list state: %+v", back)
+	}
+}
+
+func TestPhoneFocusAndStandardPagersIndependent(t *testing.T) {
+	a := v4App(t)
+	a.c.St.Lock()
+	for i := 0; i < 90; i++ {
+		who := fmt.Sprintf("person:synth-%02d", i)
+		c := &entry.Contact{Person: who, Name: fmt.Sprintf("Synthetic Person %02d", i), Score: i + 1, Last: "2026-12-22", Ties: map[string]int{"dm": 1}}
+		if i < 45 {
+			c.Manual = people.Added
+		}
+		a.c.St.S.Contacts[who] = c
+	}
+	a.c.St.Unlock()
+	tr := tr{en: true}
+	st, done := a.read()
+	defer done()
+	secs, _ := a.peopleTab(tr, st, page{Tab: tabPeople, Pos: map[string]int{"people-focus": 40}})
+	raw, _ := json.Marshal(secs)
+	if !strings.Contains(string(raw), "41–45 of 45") || !strings.Contains(string(raw), "1–40 of 45") {
+		t.Fatalf("focus offset changed the first standard page: %s", raw)
+	}
+	secs, _ = a.peopleTab(tr, st, page{Tab: tabPeople, Pos: map[string]int{"people": 40}})
+	raw, _ = json.Marshal(secs)
+	if !strings.Contains(string(raw), "41–45 of 45") || !strings.Contains(string(raw), "1–40 of 45") {
+		t.Fatalf("standard offset did not reach its later page independently: %s", raw)
 	}
 }
 
