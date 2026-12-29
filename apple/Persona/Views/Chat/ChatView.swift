@@ -5513,7 +5513,16 @@ struct ChatView: View {
             if !scratch.presentationActive { transaction.disablesAnimations = true }
             // The flipped list already has an exact edge to follow. Keeping a replaced row by its estimated
             // height lets SwiftUI offset that edge when a live reply becomes several measured transcript rows.
-            if follow.follows, position.edge == .top, !pin.holding, !jumpRun.running {
+            // A short user glance near the newest end has no `.top` edge, but needs the same protection while
+            // work rows and their background-built replacements update.
+            if ChatListRebuildRestore.disablesContentOffsetAdjustment(
+                follows: follow.follows,
+                nearNewest: follow.near,
+                edgeIsNewest: position.edge == .top,
+                userPositioned: position.isPositionedByUser,
+                holding: pin.holding,
+                jumping: jumpRun.running
+            ) {
                 transaction.scrollContentOffsetAdjustmentBehavior = .disabled
             }
         }
@@ -10874,8 +10883,17 @@ struct Composer: View, Equatable {
     private var limits: ImageLimits { model.imageLimits(key) }
 
     private func add(_ img: UIImage) {
-        MessagePhotos.add(img, to: &images, model: model, limits: limits,
-                          spill: MessagePhotos.spill(into: files, machine: key.machineRef, model: model, dest: uploadDest))
+        let currentLimits = limits
+        let targetHeld = held
+        let targetFiles = files
+        let machineRef = key.machineRef
+        let currentDest = uploadDest
+        let appModel = model
+        Task { @MainActor in
+            guard let encoded = await MessagePhotos.encodeAsync(img, maxSide: CGFloat(currentLimits.maxSide)) else { return }
+            MessagePhotos.addPreencoded(encoded, original: img, to: &targetHeld.images, model: appModel, limits: currentLimits,
+                                        spill: MessagePhotos.spill(into: targetFiles, machine: machineRef, model: appModel, dest: currentDest))
+        }
     }
 
     /// A scan's pages: the next message's photos while they fit, else one PDF uploaded as a picked file is (#3720).

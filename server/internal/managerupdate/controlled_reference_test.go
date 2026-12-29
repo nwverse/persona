@@ -28,10 +28,13 @@ import (
 	"github.com/nwverse/persona/server/internal/update"
 	"github.com/nwverse/persona/server/internal/upgrade"
 	"github.com/nwverse/persona/server/internal/upgrade/cutovertrace"
+	"pgregory.net/rapid"
 )
 
 const managerDrill = "PERSONA_TEST_MANAGER_CUTOVER"
 const candidateStamp = "standalone-manager-reference-candidate"
+
+var referenceProcessStart = time.Now()
 
 // The deadlines of the releases before the launcher's wait grew to ten minutes.
 const (
@@ -45,18 +48,41 @@ func TestLauncherOutlastsTheCandidate(t *testing.T) {
 	if controlledStartupWait != hubedge.ControlledActivateWait {
 		t.Errorf("the launcher waits %s, the Hub %s", controlledStartupWait, hubedge.ControlledActivateWait)
 	}
+	const fullLimit = 9*time.Minute + 30*time.Second
 	for _, pair := range []struct {
-		name                string
-		launcher, candidate time.Duration
+		name                      string
+		launcher, candidate, want time.Duration
 	}{
-		{"released launcher, this candidate", releasedLauncherWait, controlledCutoverLimit},
-		{"this launcher, released candidate", controlledStartupWait, releasedCandidateLimit},
-		{"this launcher, this candidate", controlledStartupWait, controlledCutoverLimit},
+		{"old launcher, old candidate", releasedLauncherWait, releasedCandidateLimit, releasedCandidateLimit},
+		{"old launcher, new candidate", releasedLauncherWait, packageCutoverLimit(""), releasedCandidateLimit},
+		{"silent ten-minute launcher", 10 * time.Minute, packageCutoverLimit(""), releasedCandidateLimit},
+		{"new launcher, old candidate", controlledStartupWait, releasedCandidateLimit, releasedCandidateLimit},
+		{"new launcher, new candidate", controlledStartupWait, packageCutoverLimit(controlledStartupWait.String()), fullLimit},
+		{"malformed wait", releasedLauncherWait, packageCutoverLimit("oops"), releasedCandidateLimit},
+		{"zero wait", releasedLauncherWait, packageCutoverLimit("0s"), releasedCandidateLimit},
+		{"negative wait", releasedLauncherWait, packageCutoverLimit("-1m"), releasedCandidateLimit},
+		{"five-minute wait", releasedLauncherWait, packageCutoverLimit("5m"), releasedCandidateLimit},
+		{"shorter wait", 7 * time.Minute, packageCutoverLimit("7m"), 6*time.Minute + 30*time.Second},
+		{"longer wait", 12 * time.Minute, packageCutoverLimit("12m"), fullLimit},
 	} {
+		if pair.candidate != pair.want {
+			t.Errorf("%s: candidate limit %s, want %s", pair.name, pair.candidate, pair.want)
+		}
 		if spare := pair.launcher - pair.candidate; spare < upgrade.CutoverStartupReserve {
 			t.Errorf("%s: %s to spare, want at least %s", pair.name, spare, upgrade.CutoverStartupReserve)
 		}
 	}
+	rapid.Check(t, func(t *rapid.T) {
+		wait := time.Duration(rapid.Int64Range(1, int64(2*controlledStartupWait)).Draw(t, "wait"))
+		announced := wait.String()
+		if rapid.Bool().Draw(t, "malformed") {
+			announced = "?" + rapid.String().Draw(t, "suffix")
+			wait = releasedLauncherWait
+		}
+		if limit := packageCutoverLimit(announced); min(wait, controlledStartupWait)-limit < 30*time.Second {
+			t.Fatalf("announcement %q: wait %s, candidate limit %s", announced, wait, limit)
+		}
+	})
 }
 
 func referenceManagerTarget(candidate bool) devicewire.DevelopmentTarget {
@@ -128,8 +154,15 @@ func referenceManagerRegistry(scenario string) upgrade.Registry {
 	unit := db.ControlledMigration{
 		Track: db.ManagerMigrationTrack(), ID: "reference_manager_split", FromGeneration: 1,
 		Transform: func(ctx context.Context, tx db.MigrationSQL) error {
-			if at, ok := ctx.Deadline(); !ok || time.Until(at) > releasedCandidateLimit {
-				return fmt.Errorf("the candidate's deadline %v outlasts the launchers released before it", at)
+			// Real workers and the launchd candidate set their deadline between process start and this migration.
+			at, ok := ctx.Deadline()
+			drill := os.Getenv(managerDrill)
+			limit := releasedCandidateLimit
+			if drill != "" && drill != "chain" {
+				limit = controlledStartupWait - upgrade.CutoverStartupReserve
+			}
+			if !ok || time.Until(at) > limit || drill != "" && at.Before(referenceProcessStart.Add(limit)) {
+				return fmt.Errorf("candidate deadline %v, expected a %s cutover limit", at, limit)
 			}
 			_, err := tx.Exec(ctx, `CREATE TABLE reference_details (id int PRIMARY KEY REFERENCES reference_entries(id), label text NOT NULL);
 				INSERT INTO reference_details SELECT id, label FROM reference_entries;
@@ -211,6 +244,15 @@ func referenceManagerCompatibility(track db.MigrationTrack) db.CompatibilityPoli
 }
 
 func runReferenceManager(ctx context.Context, dir, scenario string, candidate bool) error {
+	if candidate && os.Getenv(launcherWaitEnv) != controlledStartupWait.String() {
+		return fmt.Errorf("candidate did not receive the launcher's %s wait", controlledStartupWait)
+	}
+	// The chain drill models an earlier launcher that passed its identity but did not announce a wait.
+	if candidate && scenario == "chain" {
+		if err := os.Unsetenv(launcherWaitEnv); err != nil {
+			return err
+		}
+	}
 	target := referenceManagerTarget(candidate)
 	build := developmentBuild(&DevelopmentImage{Target: target})
 	configureReferenceManager(scenario, candidate)
@@ -291,6 +333,72 @@ func runReferenceManager(ctx context.Context, dir, scenario string, candidate bo
 	})
 }
 
+func TestDevelopmentRetryBackoff(t *testing.T) {
+	now := time.Unix(0, 0).UTC()
+	var retry developmentRetry
+	delays := []time.Duration{20 * time.Second, 2 * time.Minute, 12 * time.Minute, 72 * time.Minute, 6 * time.Hour, 6 * time.Hour}
+	for n, want := range delays {
+		retry = retry.next("a", retryAfterStop, now)
+		if got := retry.Until.Sub(now); got != want {
+			t.Fatalf("stop %d: delay %v, want %v", n+1, got, want)
+		}
+	}
+	rapid.Check(t, func(t *rapid.T) {
+		n := rapid.IntRange(0, 10000).Draw(t, "previous failures")
+		r := developmentRetry{SHA256: "a", PostStopFailures: n}
+		first := r.next("a", retryAfterStop, now)
+		second := first.next("a", retryAfterStop, now)
+		if second.Until.Before(first.Until) || second.Until.Sub(now) > 6*time.Hour || second.PostStopFailures != n+2 {
+			t.Fatalf("backoff after %d failures: %+v then %+v", n, first, second)
+		}
+		other := second.next("b", retryAfterStop, now)
+		if other.SHA256 != "b" || other.PostStopFailures != 1 || other.Until.Sub(now) != 20*time.Second {
+			t.Fatalf("new digest inherited backoff: %+v", other)
+		}
+	})
+}
+
+func TestDevelopmentRetryCompatibility(t *testing.T) {
+	type oldRetry struct {
+		SHA256 string    `json:"sha256"`
+		Until  time.Time `json:"until"`
+	}
+	old := oldRetry{SHA256: strings.Repeat("a", 64), Until: time.Unix(100, 0).UTC()}
+	current := developmentRetry{SHA256: old.SHA256, Until: old.Until, PostStopFailures: 3}
+	t.Run("old reads new", func(t *testing.T) {
+		path := developmentRetryPath(t.TempDir())
+		if err := update.Save(path, current); err != nil {
+			t.Fatal(err)
+		}
+		var got oldRetry
+		if ok, err := update.Load(path, &got); !ok || err != nil || got != old {
+			t.Fatalf("old reader got %+v, %v", got, err)
+		}
+	})
+	t.Run("new reads old", func(t *testing.T) {
+		path := developmentRetryPath(t.TempDir())
+		if err := update.Save(path, old); err != nil {
+			t.Fatal(err)
+		}
+		var got developmentRetry
+		want := developmentRetry{SHA256: old.SHA256, Until: old.Until}
+		if ok, err := update.Load(path, &got); !ok || err != nil || got != want {
+			t.Fatalf("new reader got %+v, %v", got, err)
+		}
+	})
+}
+
+func requireDevelopmentRetry(t *testing.T, dir, digest string, failures int, start time.Time, delay time.Duration) developmentRetry {
+	t.Helper()
+	var retry developmentRetry
+	if ok, err := update.Load(developmentRetryPath(dir), &retry); !ok || err != nil ||
+		retry.SHA256 != digest || retry.PostStopFailures != failures || !time.Now().Before(retry.Until) ||
+		retry.Until.Before(start.Add(delay)) || retry.Until.After(time.Now().Add(delay)) {
+		t.Fatalf("retry after %d stops, want delay %v, got %+v, %v", failures, delay, retry, err)
+	}
+	return retry
+}
+
 func TestReferenceStandaloneManagerSplitTableRecovery(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("the reference process fixture stamps ELF executables")
@@ -300,6 +408,7 @@ func TestReferenceStandaloneManagerSplitTableRecovery(t *testing.T) {
 		t.Skip("requires a disposable PostgreSQL cluster")
 	}
 	requireManagerDrillClients(t, base)
+	t.Setenv(launcherWaitEnv, "5m") // The launcher must replace an inherited value.
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -402,6 +511,7 @@ func TestReferenceStandaloneManagerSplitTableRecovery(t *testing.T) {
 					t.Fatalf("damaged compatible worker restored an incompatible program: %v", err)
 				}
 			case "precommit_backup_failure", "external_writer", "candidate_window_refused":
+				start := time.Now()
 				if err := run(t.Context()); err != nil {
 					t.Fatal(err)
 				}
@@ -418,10 +528,25 @@ func TestReferenceStandaloneManagerSplitTableRecovery(t *testing.T) {
 				if name == "candidate_window_refused" {
 					break // the previous Manager is serving on the original database
 				}
-				var retry developmentRetry
-				if found, err := update.Load(developmentRetryPath(dir), &retry); err != nil || !found ||
-					retry.SHA256 != candidate.SHA256 || !time.Now().Before(retry.Until) {
-					t.Fatalf("post-stop failure did not defer this digest: %+v, %v", retry, err)
+				retry := requireDevelopmentRetry(t, dir, candidate.SHA256, 1, start, 20*time.Second)
+				offer := filepath.Join(dir, "fixture-offer.json")
+				if name == "precommit_backup_failure" {
+					// Restart the supervisor with the same offer and the backup still broken.
+					retry.Until = time.Now().Add(-time.Second)
+					if err := update.Save(developmentRetryPath(dir), retry); err != nil {
+						t.Fatal(err)
+					}
+					if err := update.Save(offer, candidate); err != nil {
+						t.Fatal(err)
+					}
+					start = time.Now()
+					if err := run(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					retry = requireDevelopmentRetry(t, dir, candidate.SHA256, 2, start, 2*time.Minute)
+					if tried, err := DevelopmentTried(dir, candidate.Target); tried || err != nil {
+						t.Fatalf("repeated failure blacklisted the candidate: tried=%t err=%v", tried, err)
+					}
 				}
 				t.Setenv("PATH", workingPath)
 				if writer != nil {
@@ -429,7 +554,6 @@ func TestReferenceStandaloneManagerSplitTableRecovery(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				offer := filepath.Join(dir, "fixture-offer.json")
 				if err := update.Save(offer, candidate); err != nil {
 					t.Fatal(err)
 				}

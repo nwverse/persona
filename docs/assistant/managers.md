@@ -479,19 +479,25 @@ The release's `manager_from_generation` declaration opts matching standalone dat
 Use the Manager migration registry and write range described in [Hub updates](../operations/hub-update.md#stopped-database-backup-and-recovery).
 Package follow uses the verified private image even when the installed launcher belongs to the Hub. The Hub
 confirms its own update before independent Managers follow the package. While the Manager is still serving,
-it checks the PostgreSQL tools, restore permissions, backup space, and logical subscriptions. A failed online
-check or a failure after stopping writers and before commit keeps the package eligible and defers another
-attempt for the same executable's SHA-256 for 20 seconds.
+it checks the PostgreSQL tools, restore permissions, backup space, and logical subscriptions. If a check fails
+while the Manager is serving, it waits 20 seconds before retrying and keeps the count of failures after shutdown.
+If the update fails after writers stop but before commit, the previous program resumes. For the same executable
+SHA-256, the wait grows from 20 seconds to 2 minutes, 12 minutes, 72 minutes, then 6 hours for each further
+failure. The count survives restarts and starts over for a different digest. The log gives the next retry time.
+Both kinds of failure leave the package eligible for a later attempt.
 The external Manager's supervisor waits for its previous worker to exit and records that its database writers
 stopped. The formal Darwin guardian also checks the prerequisites before it
 unloads the original launchd job and waits for that same durable acknowledgement before installing the candidate.
 An older launcher that cannot acknowledge a stop needs an ordinary update first.
 
-The launcher (the supervisor or the guardian) waits up to 10 minutes for a controlled candidate to become ready, as the
-Hub does. The candidate gives its own backup and migration 4 minutes 30 seconds. The candidate's limit is shorter because the
-launcher that times it can come from an earlier release that waits only 5 minutes. A longer limit could let that launcher
-give up on a candidate that has already passed its commit boundary. Raise the limit only in a release that no 5-minute
-launcher can start.
+The standalone launcher tells each worker how long it will wait for a controlled candidate to become ready
+through `PERSONA_MANAGER_LAUNCHER_WAIT`. The candidate caps that wait at 10 minutes and reserves 30 seconds
+for startup, leaving up to 9 minutes 30 seconds for backup and migration. Older candidates still use
+4 minutes 30 seconds. A new candidate uses the same limit if the wait is missing or invalid.
+This keeps a launcher that waits only 5 minutes from giving up after the candidate crosses the commit boundary.
+
+On macOS the launchd guardian installs a copy of its own executable and waits up to 10 minutes for that copy
+to become ready. The candidate therefore allows 9 minutes 30 seconds without needing the environment variable.
 
 The candidate takes a stopped backup and runs the declared migration in one transaction with its generation
 receipt. Before `may_commit`, the local supervisor can claim rollback and restore the previous program. At or
