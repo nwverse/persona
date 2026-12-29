@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/overview"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
@@ -135,6 +136,98 @@ func TestEvidenceBackupPathMustStayOutsideState(t *testing.T) {
 	}
 	if err := ensureOutsideState(state, state+".backup"); err != nil {
 		t.Fatalf("sibling backup rejected: %v", err)
+	}
+}
+
+func TestEvidenceBackfillReadOnlyVerifyKeepsColdKeepAndFiles(t *testing.T) {
+	f := newStagedBackfillFixture(t)
+	const keepID = "e-cold-keep-synthetic"
+	st, err := store.OpenWithOptions(f.stateDir, store.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.PutNewEntry(&entry.Entry{
+		ID: keepID, Facet: entry.Interaction, Grain: entry.Action,
+		Text: "synthetic old candidate kept hot by sidecar references", Status: entry.Candidate,
+		Origin: entry.Behavior, Domain: entry.Work, Count: 1,
+		First: "2026-08-01", Last: "2026-08-01", ActiveDays: []string{"2026-08-01"},
+		Kinds: []string{entry.SrcChat},
+		Evidence: []entry.Evidence{{
+			Source: entry.SrcChat, Ref: "chats/synthetic-cold-keep", Day: "2026-08-01", N: 1,
+			Who: entry.WhoSelf, Role: "user", Quote: "synthetic cold-keep quote",
+		}},
+	})
+	if err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ls := ledger.NewState()
+	ls.Rules["lr-synthetic-cold-keep"] = &ledger.LedgerRule{
+		ID: "lr-synthetic-cold-keep", Kind: ledger.KindRule, Status: ledger.StatusProposed,
+		Origin: ledger.OriginExtracted, Text: "synthetic ledger reference to the cold-keep entry",
+		EvidenceIDs: []string{keepID}, FirstSeen: "2026-08-01", LastEvidenceAt: "2026-08-01",
+	}
+	if err := ledger.SaveState(f.stateDir, ls); err != nil {
+		t.Fatal(err)
+	}
+	ov := &overview.State{Version: 1, Patterns: map[string]*overview.Pattern{
+		"ov-synthetic-cold-keep": {
+			ID: "ov-synthetic-cold-keep", Lifecycle: "active",
+			Text: "synthetic overview reference to the cold-keep entry", EvidenceIDs: []string{keepID},
+		},
+	}}
+	rawOverview, err := json.Marshal(ov)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.stateDir, overview.File), rawOverview, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	beforeManifest, err := readEvidenceBackfillColdManifest(f.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	oldHook := beforeEvidenceBackfillPreservationCheck
+	var beforeVerifyFiles map[string]string
+	beforeEvidenceBackfillPreservationCheck = func(dir string) error {
+		beforeVerifyFiles = snapshotStateTree(t, dir)
+		return nil
+	}
+	t.Cleanup(func() { beforeEvidenceBackfillPreservationCheck = oldHook })
+	if _, err := RunEvidenceBackfillCLI(EvidenceBackfillCLIOptions{
+		StateDir: f.stateDir, InputPath: f.inputPath, BackupRoot: f.backupRoot,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	afterManifest, err := readEvidenceBackfillColdManifest(f.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterManifest.Generation != beforeManifest.Generation+1 {
+		t.Fatalf("cold generation %d -> %d, want exactly one retier", beforeManifest.Generation, afterManifest.Generation)
+	}
+	reopened, err := store.OpenWithOptions(f.stateDir, store.OpenOptions{LazyLedgers: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened.S.Entries[keepID] == nil {
+		_ = reopened.Close()
+		t.Fatal("sidecar-referenced candidate moved out of the hot tier")
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
+	afterVerifyFiles := snapshotStateTree(t, filepath.Join(f.backupRoot, "state"))
+	if len(beforeVerifyFiles) != len(afterVerifyFiles) {
+		t.Fatalf("read-only verification changed file count %d -> %d", len(beforeVerifyFiles), len(afterVerifyFiles))
+	}
+	for rel, sum := range beforeVerifyFiles {
+		if afterVerifyFiles[rel] != sum {
+			t.Fatalf("read-only verification changed %s", rel)
+		}
 	}
 }
 
@@ -593,7 +686,7 @@ func TestEvidenceBackfillStagedColdApplyAndExactRestore(t *testing.T) {
 
 	applied := snapshotStateTree(t, f.stateDir)
 	rep, err := RunEvidenceBackfillCLI(EvidenceBackfillCLIOptions{
-		StateDir: f.stateDir, InputPath: f.inputPath, BackupRoot: f.backupRoot,
+		StateDir: f.stateDir, InputPath: f.inputPath, BackupRoot: f.backupRoot + "-already-target",
 	})
 	if err != nil {
 		t.Fatalf("already-target rerun: %v", err)
@@ -602,6 +695,9 @@ func TestEvidenceBackfillStagedColdApplyAndExactRestore(t *testing.T) {
 		t.Fatalf("already-target rerun report: %+v", rep)
 	}
 	assertStateTreeUnchanged(t, f.stateDir, applied)
+	if _, err := os.Stat(f.backupRoot + "-already-target"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("already-target backup root was not removed: %v", err)
+	}
 
 	if err := restoreEvidenceBackup(f.stateDir, f.backupRoot, false); err != nil {
 		t.Fatal(err)

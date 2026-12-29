@@ -2298,7 +2298,18 @@ func decodeStateForRead(path string, lazyEvidence, lazyLedgers bool) (*State, er
 // back (hot wins) so the reader sees every entry and digest body. It writes nothing and replays no events: the state
 // is the directory's.
 func Load(path string) (*State, error) {
-	st, err := decodeStateForRead(path, false, false)
+	return loadStateForOfflineRead(path, false)
+}
+
+// LoadForEvidenceBackfill is Load without eagerly decoding large ledger
+// domains. Evidence and cold entries are still read in full, and nothing is
+// written; the backfill validator compares digest bodies from their segments.
+func LoadForEvidenceBackfill(path string) (*State, error) {
+	return loadStateForOfflineRead(path, true)
+}
+
+func loadStateForOfflineRead(path string, lazyLedgers bool) (*State, error) {
+	st, err := decodeStateForRead(path, false, lazyLedgers)
 	if err != nil {
 		return nil, err
 	}

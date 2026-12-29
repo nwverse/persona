@@ -2,6 +2,24 @@ package entry
 
 import "testing"
 
+func TestRefreshClaimOwnerProofsUsesCoordinateTRefWithoutUnits(t *testing.T) {
+	ref := "agents/host-a/session-synthetic"
+	c := &Claims{V: ClaimsVersion, G: []ClaimGroup{{
+		P: []ClaimCoord{{RK: "agents", T: ref, Ow: -1}},
+	}}}
+	evs := []Evidence{{
+		Ref: ref, Source: SrcAgent, Day: "2026-12-20", N: 1,
+		Who: WhoSelf, Role: "user", Authority: AuthDirectSelfStatement,
+		SessionClass: SessionDirectHuman,
+	}}
+	if !RefreshClaimOwnerProofs(c, evs) {
+		t.Fatal("refresh reported no change")
+	}
+	if got := c.G[0].P[0].Ow; got != 1 {
+		t.Fatalf("legacy p.T-only coordinate Ow=%d, want 1", got)
+	}
+}
+
 func TestRefreshClaimOwnerProofsMergesDuplicatesAndRemapsUnitDays(t *testing.T) {
 	ref := "agents/host-a/session-synthetic"
 	g := ClaimGroup{

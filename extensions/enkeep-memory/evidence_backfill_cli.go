@@ -237,8 +237,14 @@ func runEvidenceBackfillStaged(opts EvidenceBackfillCLIOptions, raw []byte, rows
 		if err := stStore.Close(); err != nil {
 			return rep, fmt.Errorf("close staged state: %w", err)
 		}
+		if err := os.RemoveAll(staging); err != nil {
+			return rep, fmt.Errorf("remove completed staging copy: %w", err)
+		}
+		keepStaging = true
 		if !backupRootExisted {
-			_ = os.Remove(backupRoot)
+			if err := os.Remove(backupRoot); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return rep, fmt.Errorf("remove empty backup root: %w", err)
+			}
 		}
 		timing.TotalMS = time.Since(started).Milliseconds()
 		if opts.JSON {
@@ -296,26 +302,13 @@ func runEvidenceBackfillStaged(opts EvidenceBackfillCLIOptions, raw []byte, rows
 		return rep, err
 	}
 	reopenStarted := time.Now()
-	reopened, err := store.OpenWithOptions(staging, store.OpenOptions{LazyLedgers: true})
+	reopenedS, err := store.LoadForEvidenceBackfill(filepath.Join(staging, "state.json"))
 	if err != nil {
-		return rep, fmt.Errorf("reopen staged state: %w", err)
-	}
-	releasedReopenedCold, err := reopened.AcquireCold()
-	if err != nil {
-		_ = reopened.Close()
-		return rep, fmt.Errorf("acquire reopened cold tier: %w", err)
+		return rep, fmt.Errorf("read staged state for verification: %w", err)
 	}
 	afterCaptureStarted := time.Now()
-	afterPreservation := captureStorePreservation(reopened.S)
+	afterPreservation := captureStorePreservation(reopenedS)
 	timing.PreserveAfterCaptureMS = time.Since(afterCaptureStarted).Milliseconds()
-	releasedReopenedCold()
-	if cerr := reopened.ColdErr(); cerr != nil {
-		_ = reopened.Close()
-		return rep, fmt.Errorf("release reopened cold tier: %w", cerr)
-	}
-	if err := reopened.Close(); err != nil {
-		return rep, fmt.Errorf("close reopened state: %w", err)
-	}
 	if ls != nil {
 		if _, err := ledger.LoadState(staging); err != nil {
 			return rep, fmt.Errorf("reopen staged ledger: %w", err)
@@ -490,6 +483,7 @@ func copyDirectory(src, dst string) error {
 }
 
 type evidenceBackfillColdManifest struct {
+	Generation uint64 `json:"generation"`
 	Segments []struct {
 		Kind string `json:"kind"`
 		File string `json:"file"`
