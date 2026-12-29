@@ -452,6 +452,41 @@ struct RecordingDayOutboxTests {
         #expect(next == files.dropFirst(count).prefix(count).map { .cancel($0.key) })
     }
 
+    /// Worst case for scheduling: the entire day is still held on reconnect. Only a replacement
+    /// succeeds, and the phone acknowledges it immediately. No other event wakes the planner.
+    @Test func syntheticDayOfMinuteFilesDrainsOnlyViaTimedRetries() throws {
+        var outbox = Outbox()
+        var files = (0..<1_440).map { minute($0, endsAt: Double($0 - 1440) * 60) }
+        var system = Set(files.map(\.key))
+        var received = Set<Outbox.Key>()
+        var now = anchor
+        let sent = outbox.send(files, at: now, reachable: false)
+        #expect(sent.count == 1440)
+        outbox.reachabilityChanged(true)
+        for _ in 0..<1100 {
+            let actions = outbox.send(files, at: now, system: system)
+            #expect(actions.count <= 3)
+            for action in actions {
+                switch action {
+                case .cancel(let key):
+                    #expect(system.remove(key) != nil)
+                case .file(let key):
+                    #expect(!system.contains(key))
+                    #expect(received.insert(key).inserted)
+                    outbox.acked([key])
+                default: Issue.record("minute file routed over live message")
+                }
+            }
+            files.removeAll { received.contains($0.key) }
+            if files.isEmpty { break }
+            let future = try #require(outbox.nextWake(after: now))
+            #expect(future > now)
+            now = future
+        }
+        #expect(received.count == 1440 && system.isEmpty)
+        #expect(now.timeIntervalSince(anchor) < 9 * 3600)
+    }
+
     @Test func aFileGoesAgainOnlyAfterAFailureOrAMinuteWithoutAnAcknowledgement() {
         var outbox = Outbox()
         let item = minute(0, endsAt: 0)

@@ -20,8 +20,8 @@ reads it, and the user gets one push.
 Decided for the first version (#4741); each changes only with a new decision there.
 
 1. **Transcription stays on the phone**, offline (`SpeechAnalyzer` / `SpeechTranscriber`, as recordings do today).
-   The phone sends only text to the hub. Optional staging requires a separate uploader.
-2. **Raw audio lives only on the user's devices**: on the phone it is deleted 3 days after the day's final recap; on
+   The phone sends text to the hub. A separate opt-in uploader handles temporary audio staging.
+2. **Raw audio stays on the user's devices by default**. Phone retention normally ends 3 days after the final recap. On
    every device it is gone at most 7 days after the day (or `recording_audio_days`, when shorter). The watch keeps only
    audio the phone has not acknowledged yet ("Retention and privacy").
 3. **The transcript follows `recording_text_days`** on the hub (forever by default, #16412) and the phone's audio window (`recording_audio_days`, formerly `recording_days`, 14 days by default) on the phone; **the recap follows `minutes_days`** (forever by
