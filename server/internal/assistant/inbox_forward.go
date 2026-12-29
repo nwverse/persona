@@ -941,6 +941,28 @@ type todoForwardDelivery struct {
 	coalesced bool
 }
 
+// A shared PR can have newer observations on another task.
+func (s *Service) stalePRWake(ctx context.Context, it *InboxItem) bool {
+	if it.Connector == nil || it.Kind != "review_conflict" && it.Kind != inboxcontext.DeploymentSkipKind {
+		return false
+	}
+	var latest TodoPRStatus
+	url := normalizePRKey(it.Connector.URL)
+	s.todos.mu.RLock()
+	for _, t := range s.todos.todos {
+		if p := t.PRStatus; p != nil && p.CheckedAt.After(latest.CheckedAt) && normalizePRKey(p.URL) == url {
+			latest = *p
+		}
+		for _, p := range t.OtherPRs {
+			if p.CheckedAt.After(latest.CheckedAt) && normalizePRKey(p.URL) == url {
+				latest = p
+			}
+		}
+	}
+	s.todos.mu.RUnlock()
+	return inboxcontext.StalePRWake(ctx, s.store(), it.Kind, it.Connector.URL, string(it.Connector.HeadOID), it.UpdatedAt, latest.State, latest.HeadOID, latest.Mergeable && !latest.Conflicts, latest.CheckedAt)
+}
+
 func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, it *InboxItem, snap InboxItem, m todoForwardMatch) {
 	b := &s.inbox
 	b.Hold()
@@ -965,7 +987,7 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, it *InboxItem, 
 
 	// Re-check that the to-do is still open right before delivery.
 	curTodo, ok := s.todoNow(m.todo.ID)
-	if !ok || !taskOpen(curTodo) {
+	if !ok || !taskOpen(curTodo) || s.stalePRWake(ctx, &snap) {
 		_ = s.finishTodoForward(ctx, inboxTodoForwardRecord{InboxItemID: snap.ID, TodoID: m.todo.ID}, false)
 		return
 	}
@@ -1118,7 +1140,7 @@ func (s *Service) inboxForwardWakeEntry(ctx context.Context, g superviseSignal, 
 	s.inbox.Hold()
 	it := s.inbox.Held().Items()[g.Inbox.Item]
 	s.inbox.Release()
-	if prs := taskapp.PRKeys(s.inboxItemLinksNow(g.Inbox.Item, g.Inbox.URL, g.Inbox.PRs...)); it == nil {
+	if prs := taskapp.PRKeys(s.inboxItemLinksNow(g.Inbox.Item, g.Inbox.URL, g.Inbox.PRs...)); it == nil || s.stalePRWake(ctx, it) {
 		return prompts.SuperviseEntry{}, false, false
 	} else if foreign, err := s.inboxForeignPRChecked(ctx, t, g.Inbox.Item, prs); foreign || err != nil { // another task's PR: only one this task waits on now holds
 		excluded, xerr := s.stagePRExclusions(ctx, t.ID)

@@ -36,6 +36,7 @@ type TodoPRStatus struct {
 	MergedAt           *time.Time `json:"merged_at,omitempty"` // see datedMerge; absent on merges observed before it was kept
 	Checks             string     `json:"checks"`
 	Conflicts          bool       `json:"conflicts"`
+	Mergeable          bool       `json:"mergeable,omitempty"`
 	CheckedAt          time.Time  `json:"checked_at"`
 	FailureEpisodeAt   time.Time  `json:"failure_episode_at,omitempty"` // failure episode start for stable CI event identity; zero before arming
 
@@ -63,7 +64,7 @@ func (p TodoPRStatus) datedMerge(previous *TodoPRStatus) TodoPRStatus {
 
 func (p TodoPRStatus) sameRuntimeFacts(o TodoPRStatus) bool {
 	return p.State == o.State && p.HeadOID == o.HeadOID && p.Draft == o.Draft &&
-		p.Checks == o.Checks && p.Review == o.Review && p.Conflicts == o.Conflicts
+		p.Checks == o.Checks && p.Review == o.Review && p.Conflicts == o.Conflicts && p.Mergeable == o.Mergeable
 }
 
 // sameListedFacts reports whether p shows what o shows in the to-do list, whenever each was checked.
@@ -190,7 +191,7 @@ func (g githubForge) readPRStatus(ctx context.Context, repo string, number int, 
 	sr, ar, fc := got.SubmittedReview(), got.ActionableReview(), got.FailingCheck()
 	out := TodoPRStatus{
 		Title: got.Title(), HeadOID: got.HeadOID(), BaseOID: got.BaseOID(),
-		State: got.State(), Draft: got.Draft(), Own: got.Own(),
+		Mergeable: got.Mergeable(), State: got.State(), Draft: got.Draft(), Own: got.Own(),
 		Review: got.Review(), ChangesRequestedAt: got.ChangesRequestedAt(), MergedAt: got.MergedAt(),
 		Checks: got.Checks(), Conflicts: got.Conflicts(),
 		terminalAt: got.TerminalAt(), mergeProof: got.MergeProof(), currentHeadReviewed: got.CurrentHeadReviewed(),
@@ -796,7 +797,7 @@ func (s *Service) applyPRStatusClaim(ctx context.Context, claim prStatusClaim) e
 	// status claim retries ingestion failures instead of losing the event.
 	parkedRoute := parkedPREvent(todoParking(t), status) && parkedPREvent(held, status) &&
 		todoParking(t).At.Equal(held.At)
-	if !parkedRoute && !claim.ExternalOnly {
+	if !claim.ExternalOnly && (!parkedRoute || status.Mergeable) {
 		if err := s.publishReviewConflict(ctx, t.ID, status); err != nil {
 			return err
 		}
@@ -1048,7 +1049,7 @@ func otherPRStatus(ctx context.Context, h codeHost, url string) (TodoPRStatus, e
 		return TodoPRStatus{}, fmt.Errorf("%s: %w", h.Name(), err)
 	}
 	return TodoPRStatus{
-		State: st.State, Title: st.Title, HeadOID: st.HeadSHA, Draft: st.Draft,
+		Mergeable: strings.EqualFold(st.Mergeable, "mergeable"), State: st.State, Title: st.Title, HeadOID: st.HeadSHA, Draft: st.Draft,
 		Own: st.ViewerIsAuthor != nil && *st.ViewerIsAuthor, Conflicts: strings.EqualFold(st.Mergeable, "conflicting"),
 		Review: cmp.Or(string(st.ReviewState), "pending"), Checks: cmp.Or(string(st.CIState), "none"), terminalAt: st.TerminalAt, mergeProof: st.MergeProof,
 	}, nil

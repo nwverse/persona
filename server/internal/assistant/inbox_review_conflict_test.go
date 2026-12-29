@@ -25,9 +25,8 @@ func TestReviewConflictRestartBeforeForwardResumesStoredItem(t *testing.T) {
 	f := newExternalRoutingFixture(t)
 	target := f.todo(t, "todo_restart_conflict", "restart_agent")
 	const url = "https://github.com/example/repo/pull/304"
-	if _, _, err := f.store.ImportTodoRepositoryLinkDetails(ctx, string(target.ID), []repository.LinkInput{{URL: url, Role: "delivery"}}, "explicit"); err != nil {
-		t.Fatal(err)
-	}
+	_, _, err := f.store.ImportTodoRepositoryLinkDetails(ctx, string(target.ID), []repository.LinkInput{{URL: url, Role: "delivery"}}, "explicit")
+	mustDo(t, err)
 	f.Service.followStagePRs(ctx, string(target.ID), []string{url})
 	turnInboxTodoForwardOn(t, f.Service)
 	// At the crash boundary only the row and head receipt survive. Source collection must not
@@ -39,74 +38,37 @@ func TestReviewConflictRestartBeforeForwardResumesStoredItem(t *testing.T) {
 	defer oldInbox.forwarding.Unlock()
 	f.collect(t, w.InboxSource{ID: "github", Extension: true})
 	status := TodoPRStatus{URL: url, State: "open", Own: true, Conflicts: true, HeadOID: "restart-head", BaseOID: "base", CheckedAt: time.Now()}
-	if err := f.Service.publishReviewConflict(ctx, string(target.ID), status); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, f.Service.publishReviewConflict(ctx, string(target.ID), status))
 	if got := f.sent(); len(got) != 0 {
 		t.Fatalf("sent before simulated restart: %v", got)
 	}
-	stored := 0
-	if err := f.store.InboxItems(ctx, time.Time{}, func(raw []byte) error {
-		var it InboxItem
-		if err := json.Unmarshal(raw, &it); err != nil {
-			return err
-		}
-		if it.Kind == "review_conflict" && it.Last == status.HeadOID {
-			stored++
-			if it.TodoForward != nil {
-				t.Error("undelivered row already has a forwarding receipt")
-			}
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if stored != 1 {
-		t.Fatalf("stored work before restart = %d, want 1", stored)
+	if storedConflict(t, f, status.HeadOID).TodoForward != nil {
+		t.Fatal("undelivered row already has a forwarding receipt")
 	}
 	restart := func() {
 		f.Service = New(Options{Hub: f.hub, Store: func() Store { return f.store }, Logf: testLogf(t)})
 		f.hub.inbox.svc = f.Service
-		if err := f.Service.ensureTodosLoaded(ctx); err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, f.Service.ensureTodosLoaded(ctx))
 	}
 	restart()
 	// Only the existing PR observer runs: no new Inbox collection or direct
 	// manual forwarding call is allowed to conceal a lost wake.
 	status.CheckedAt = time.Now().Add(deployRecheck)
-	if err := f.Service.publishReviewConflict(ctx, string(target.ID), status); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, f.Service.publishReviewConflict(ctx, string(target.ID), status))
 	waitFor(t, "persisted conflict delivery after restart", func() bool { return len(f.sent()) > 0 })
 	f.Service.inbox.forwarding.Lock()
 	f.Service.inbox.forwarding.Unlock()
 	if got := f.sent(); len(got) != 1 || got[0] != "restart_agent" {
 		t.Fatalf("recovered sends: %v", got)
 	}
-	queued := false
-	if err := f.store.InboxItems(ctx, time.Time{}, func(raw []byte) error {
-		var it InboxItem
-		if err := json.Unmarshal(raw, &it); err != nil {
-			return err
-		}
-		if it.Last == status.HeadOID && it.TodoForward != nil {
-			queued = it.TodoForward.Status == TodoForwardQueued && it.TodoForward.SessionID == "restart_agent"
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if !queued {
+	if got := storedConflict(t, f, status.HeadOID).TodoForward; got == nil || got.Status != TodoForwardQueued || got.SessionID != "restart_agent" {
 		t.Fatal("working Agent's accepted queue receipt was not persisted")
 	}
 	// A second process restart must load the completed/queued ledger instead
 	// of duplicating the accepted input while the bound Agent is working.
 	restart()
 	for range 3 {
-		if err := f.Service.publishReviewConflict(ctx, string(target.ID), status); err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, f.Service.publishReviewConflict(ctx, string(target.ID), status))
 	}
 	f.Service.inbox.forwarding.Lock()
 	f.Service.inbox.forwarding.Unlock()
@@ -116,21 +78,18 @@ func TestReviewConflictRestartBeforeForwardResumesStoredItem(t *testing.T) {
 }
 
 func TestReviewConflictExternalCaptureAdmission(t *testing.T) {
-	for _, tc := range []struct{ scoped, collected, extension bool }{
-		{false, true, false}, {true, true, false}, {true, false, false},
-		{false, true, true}, {true, true, true},
+	for _, tc := range []struct{ scoped, collected, extension, stale bool }{
+		{false, true, false, false}, {true, true, false, false}, {true, false, false, false},
+		{false, true, true, false}, {true, true, true, false}, {true, true, true, true},
 	} {
-		t.Run(fmt.Sprintf("scoped=%t/collected=%t/extension=%t", tc.scoped, tc.collected, tc.extension), func(t *testing.T) {
+		t.Run(fmt.Sprintf("scoped=%t/collected=%t/extension=%t/stale=%t", tc.scoped, tc.collected, tc.extension, tc.stale), func(t *testing.T) {
 			ctx := t.Context()
 			f := newExternalRoutingFixture(t)
 			target := f.todo(t, "todo_conflict", "conflict_agent")
 			const url = "https://github.com/example/repo/pull/303"
-			if _, _, err := f.store.ImportTodoRepositoryLinkDetails(ctx, string(target.ID), []repository.LinkInput{{URL: url, Role: "delivery"}}, "explicit"); err != nil {
-				t.Fatal(err)
-			}
-			f.Service.todos.mu.Lock()
-			f.Service.todos.todos[string(target.ID)].PRURL = url
-			f.Service.todos.mu.Unlock()
+			_, _, err := f.store.ImportTodoRepositoryLinkDetails(ctx, string(target.ID), []repository.LinkInput{{URL: url, Role: "delivery"}}, "explicit")
+			mustDo(t, err)
+			setTodoPRURL(f.Service, url, Todo{ID: string(target.ID)})
 			turnInboxTodoForwardOn(t, f.Service)
 			// An ordinary collection enables production external-source capture.
 			if tc.collected {
@@ -138,15 +97,16 @@ func TestReviewConflictExternalCaptureAdmission(t *testing.T) {
 			}
 			if tc.scoped {
 				path, err := externalbindingadapt.Path(githubExternalRef(connector.InboxThing{URL: url}))
-				if err != nil {
-					t.Fatal(err)
-				}
+				mustDo(t, err)
 				f.bind(t, path[0], target, externalRealtime())
 			}
 			status := TodoPRStatus{URL: url, State: "open", Own: true, Conflicts: true, HeadOID: "conflict-head", BaseOID: "base-one", CheckedAt: time.Now()}
-			if err := f.Service.publishReviewConflict(ctx, string(target.ID), status); err != nil {
-				t.Fatal(err)
+			if tc.stale {
+				f.Service.todos.mu.Lock()
+				f.Service.todos.todos[string(target.ID)].PRStatus = &TodoPRStatus{URL: url, State: "open", HeadOID: "new", CheckedAt: status.CheckedAt.Add(time.Second)}
+				f.Service.todos.mu.Unlock()
 			}
+			mustDo(t, f.Service.publishReviewConflict(ctx, string(target.ID), status))
 			f.Service.inbox.forwarding.Lock()
 			f.Service.inbox.forwarding.Unlock()
 			f.Service.inbox.Hold()
@@ -170,33 +130,23 @@ func TestReviewConflictExternalCaptureAdmission(t *testing.T) {
 			}
 			f.Service.forwardInboxToTodos(ctx)
 			f.sweep(t, time.Now())
+			if tc.stale {
+				storedConflict(t, f, status.HeadOID)
+				if len(f.sent()) != 0 {
+					t.Fatal("stale scoped conflict reached Agent")
+				}
+				return
+			}
 			// A collection-triggered pass may already own the durable delivery
 			// claim; observe its completion rather than race that background pass.
 			waitFor(t, "conflict delivery", func() bool { return len(f.sent()) > 0 })
 			if got := f.sent(); len(got) != 1 || got[0] != "conflict_agent" {
 				t.Fatalf("want one linked Agent delivery, got %v", got)
 			}
-			persisted := 0
-			if err := f.store.InboxItems(ctx, time.Time{}, func(raw []byte) error {
-				var it InboxItem
-				if err := json.Unmarshal(raw, &it); err != nil {
-					return err
-				}
-				if it.Kind == "review_conflict" && it.Last == status.HeadOID {
-					persisted++
-				}
-				return nil
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if persisted != 1 {
-				t.Fatalf("persisted conflicts = %d, want 1", persisted)
-			}
+			storedConflict(t, f, status.HeadOID)
 			for range 3 {
 				status.BaseOID = "base-two"
-				if err := f.Service.publishReviewConflict(ctx, string(target.ID), status); err != nil {
-					t.Fatal(err)
-				}
+				mustDo(t, f.Service.publishReviewConflict(ctx, string(target.ID), status))
 				f.Service.forwardInboxToTodos(ctx)
 				f.sweep(t, time.Now().Add(time.Minute))
 			}
@@ -218,9 +168,7 @@ func TestReviewConflictInboxDedupAndForward(t *testing.T) {
 	status := TodoPRStatus{URL: url, Title: "Review conflict", State: "open", Own: true, Conflicts: true, HeadOID: "head-one", BaseOID: "base-one", CheckedAt: time.Now()}
 	before := len(sentToAgent(f))
 	// Ingestion works with forwarding off; it must never opt the owner in.
-	if err := s.publishReviewConflict(ctx, task.ID, status); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.publishReviewConflict(ctx, task.ID, status))
 	if len(openItems(h)) != 1 {
 		t.Fatalf("want one durable conflict item, got %d", len(openItems(h)))
 	}
@@ -241,9 +189,7 @@ func TestReviewConflictInboxDedupAndForward(t *testing.T) {
 	// Repeated polls, a changed base tip and recovery to this same head cannot repeat.
 	for range 3 {
 		status.BaseOID = "base-two"
-		if err := s.publishReviewConflict(ctx, task.ID, status); err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, s.publishReviewConflict(ctx, task.ID, status))
 	}
 	s.forwardInboxToTodos(ctx)
 	if len(openItems(h)) != 1 || len(sentToAgent(f))-before != 1 {
@@ -253,22 +199,16 @@ func TestReviewConflictInboxDedupAndForward(t *testing.T) {
 	s.inbox.Hold()
 	s.inbox.Drop(item.ID)
 	s.inbox.Release()
-	if err := s.publishReviewConflict(ctx, task.ID, status); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.publishReviewConflict(ctx, task.ID, status))
 	if len(openItems(h)) != 0 {
 		t.Fatal("forgotten activity was synthesized again")
 	}
 	// A new head after resolving conflicts can raise its own notification.
 	status.Conflicts = false
-	if err := s.publishReviewConflict(ctx, task.ID, status); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.publishReviewConflict(ctx, task.ID, status))
 	status.Conflicts = true
 	status.HeadOID = "head-two"
-	if err := s.publishReviewConflict(ctx, task.ID, status); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.publishReviewConflict(ctx, task.ID, status))
 	if len(openItems(h)) != 1 {
 		t.Fatal("new head did not generate an event")
 	}
@@ -280,9 +220,7 @@ func TestReviewConflictInboxScope(t *testing.T) {
 			h := newInboxHub(t)
 			task := agentTask(t, h.Service, h.f)
 			const url = "https://github.com/example/repo/pull/304"
-			h.Service.todos.mu.Lock()
-			h.Service.todos.todos[task.ID].PRURL = url
-			h.Service.todos.mu.Unlock()
+			setTodoPRURL(h.Service, url, task)
 			st := TodoPRStatus{URL: url, State: "open", Own: true, Conflicts: true, HeadOID: "head", BaseOID: "base", CheckedAt: time.Now()}
 			switch tc {
 			case "not-owned":
@@ -303,9 +241,7 @@ func TestReviewConflictInboxScope(t *testing.T) {
 				h.Service.todos.todos[task.ID].DoneAt = &now
 				h.Service.todos.mu.Unlock()
 			}
-			if err := h.Service.publishReviewConflict(context.Background(), task.ID, st); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, h.Service.publishReviewConflict(context.Background(), task.ID, st))
 			if len(openItems(h)) != 0 {
 				t.Fatal("out-of-scope notification")
 			}
@@ -334,9 +270,7 @@ func TestGitHubConflictObservationIncludesOwnerAndBase(t *testing.T) {
 	}))
 	defer srv.Close()
 	st, err := (githubForge{base: srv.URL, client: srv.Client()}).PRStatus(context.Background(), "example/repo", 304)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	if !st.Own || !st.Conflicts || st.BaseOID != "base" || st.HeadOID != "head" {
 		t.Fatalf("incomplete conflict observation: %+v", st)
 	}
@@ -352,9 +286,7 @@ func TestReviewConflictStatusClaimUsesInboxWithoutSecondWake(t *testing.T) {
 	turnPREventsRouteOn(t, s)
 	before := len(sentToAgent(f))
 	status := TodoPRStatus{URL: task.PRURL, State: "open", Own: true, Conflicts: true, HeadOID: "head-one", BaseOID: "base-one", CheckedAt: time.Now()}
-	if err := s.applyPRStatus(context.Background(), task, status); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.applyPRStatus(context.Background(), task, status))
 	s.inbox.forwarding.Lock()
 	s.inbox.forwarding.Unlock()
 	s.forwardInboxToTodos(context.Background())
@@ -370,12 +302,20 @@ func TestReviewConflictStatusClaimUsesInboxWithoutSecondWake(t *testing.T) {
 	if _, ok := pendingPRConflict(s, task.ID); ok {
 		t.Fatal("legacy conflict wake duplicates Inbox routing")
 	}
-	if err := s.applyPRStatus(context.Background(), task, status); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.applyPRStatus(context.Background(), task, status))
 	s.forwardInboxToTodos(context.Background())
 	if got := len(sentToAgent(f)) - before; got != 1 {
 		t.Fatalf("replayed observation generated %d wakes", got)
+	}
+	for i, clean := range []bool{true, false, false} {
+		status.CheckedAt = status.CheckedAt.Add(time.Second)
+		status.Conflicts, status.Mergeable = !clean, clean
+		status.BaseOID = fmt.Sprintf("base-%d", i)
+		mustDo(t, s.applyPRStatus(t.Context(), todoNow(s, task.ID), status))
+		s.forwardInboxToTodos(t.Context())
+	}
+	if got := len(sentToAgent(f)) - before; got != 2 {
+		t.Fatalf("same head after verified resolution: got %d wakes, want 2", got)
 	}
 }
 
@@ -383,13 +323,9 @@ func TestReviewConflictInboxRetriesFailedPersistence(t *testing.T) {
 	h := newInboxHub(t)
 	task := agentTask(t, h.Service, h.f)
 	const url = "https://github.com/example/repo/pull/306"
-	h.Service.todos.mu.Lock()
-	h.Service.todos.todos[task.ID].PRURL = url
-	h.Service.todos.mu.Unlock()
+	setTodoPRURL(h.Service, url, task)
 	status := TodoPRStatus{URL: url, State: "open", Own: true, Conflicts: true, HeadOID: "head", BaseOID: "base", CheckedAt: time.Now()}
-	if err := h.Service.inboxReady(context.Background()); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, h.Service.inboxReady(context.Background()))
 	h.st.imu.Lock()
 	h.st.down = fmt.Errorf("database unavailable")
 	h.st.imu.Unlock()
@@ -402,9 +338,7 @@ func TestReviewConflictInboxRetriesFailedPersistence(t *testing.T) {
 	h.st.imu.Lock()
 	h.st.down = nil
 	h.st.imu.Unlock()
-	if err := h.Service.publishReviewConflict(context.Background(), task.ID, status); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, h.Service.publishReviewConflict(context.Background(), task.ID, status))
 	if len(openItems(h)) != 1 {
 		t.Fatal("failed write could not be retried")
 	}
@@ -425,4 +359,68 @@ func TestReviewConflictProviderFactsSeam(t *testing.T) {
 	if err != nil || got != want {
 		t.Fatalf("provider facts lost: %+v %v", got, err)
 	}
+}
+
+func TestParkedTaskSkipsResolvedReviewConflict(t *testing.T) {
+	ctx := t.Context()
+	s, f, task := newBoundPRTask(t, newInboxMemStore(), proto.Session{MachineID: "box", SessionID: "worker", Status: proto.StatusIdle, State: proto.StateIdle, Agent: "claude", Cwd: "/code/app"})
+	forwardInbox(t, s, f, nil)
+	f.setSessions("box", proto.Session{MachineID: "box", SessionID: "conv1", Assistant: true, Status: proto.StatusIdle, State: proto.StateIdle})
+	s.inbox.forwarding.Lock()
+	defer s.inbox.forwarding.Unlock()
+	at := time.Now().UTC().Add(-time.Minute)
+	st := TodoPRStatus{URL: task.PRURL, State: "open", Own: true, Conflicts: true, HeadOID: "old-head", BaseOID: "base", CheckedAt: at}
+	mustDo(t, s.applyPRStatus(ctx, task, st))
+	id := connectorInboxItemID("github", "review-conflict:"+task.PRURL+"@"+st.HeadOID, st.HeadOID)
+	if it, ok := s.inbox.Live(id); !ok || !it.Open() || it.TodoForward != nil {
+		t.Fatal("expected an unsent conflict")
+	}
+	st.HeadOID, st.Conflicts, st.CheckedAt = "new-head", false, at.Add(time.Second)
+	mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), st))
+	s.todos.mu.Lock()
+	s.todos.todos[task.ID].Supervision = &Supervision{Supervisor: "conv1", State: reviewParked, Reviews: []TaskReview{{At: at.Add(2 * time.Second), Verdict: reviewParked, WaitingOn: parkExternalEvent}}}
+	s.todos.mu.Unlock()
+	s.forwardInboxToTodos(ctx)
+	if hasFallbackDelivery(s, f, "conv1", id) {
+		t.Fatal("resolved conflict reached parked supervisor")
+	}
+}
+
+func TestDeploymentSkipOlderThanRecordedHead(t *testing.T) {
+	s, f, _, task := prForwardHub(t, nil)
+	const url = "https://github.com/example/repo/pull/777"
+	at := time.Now().UTC()
+	s.todos.mu.Lock()
+	s.todos.todos[task.ID].PRStatus = &TodoPRStatus{URL: url, State: "open", Own: true, HeadOID: strings.Repeat("b", 40), CheckedAt: at}
+	s.todos.mu.Unlock()
+	r := w.DeploymentFailure{Batch: "batch-one", Log: "example.log", Skip: &w.DeploymentSkip{CanonicalURL: url, Head: strings.Repeat("a", 40), Reason: w.DeploymentMainConflict, ObservedAt: at.Add(-time.Minute).Format(time.RFC3339Nano)}}
+	s.inbox.forwarding.Lock()
+	defer s.inbox.forwarding.Unlock()
+	before := len(sentToAgent(f))
+	if state, err := s.publishDeploymentSkip(t.Context(), r, at); err != nil || state != "inbox_recorded" {
+		t.Fatalf("publish: %q %v", state, err)
+	}
+	s.forwardInboxToTodos(t.Context())
+	if n := len(sentToAgent(f)) - before; n != 0 {
+		t.Fatalf("late deployment skip for head A woke worker %d time(s) after head B", n)
+	}
+}
+
+func storedConflict(t *testing.T, f externalRoutingFixture, head string) InboxItem {
+	t.Helper()
+	var matches []InboxItem
+	mustDo(t, f.store.InboxItems(t.Context(), time.Time{}, func(raw []byte) error {
+		var it InboxItem
+		if err := json.Unmarshal(raw, &it); err != nil {
+			return err
+		}
+		if it.Kind == "review_conflict" && it.Last == head {
+			matches = append(matches, it)
+		}
+		return nil
+	}))
+	if len(matches) != 1 {
+		t.Fatalf("stored conflict count = %d, want 1", len(matches))
+	}
+	return matches[0]
 }

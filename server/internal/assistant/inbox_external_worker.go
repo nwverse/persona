@@ -114,7 +114,7 @@ func (s *Service) externalTargetBriefs(ctx context.Context, config w.ExternalRou
 	return out, nil
 }
 
-func (h externalDispatch) Gate(ctx context.Context, work w.ExternalInboxWork, cfg *w.InboxVisibilityConfig) (string, error) {
+func (h externalDispatch) Gate(ctx context.Context, work w.ExternalInboxWork, cfg *w.InboxVisibilityConfig) (tier string, err error) {
 	s, store := h.Service, h.store
 	b := &s.inbox
 	id := string(work.InboxID)
@@ -138,6 +138,15 @@ func (h externalDispatch) Gate(ctx context.Context, work w.ExternalInboxWork, cf
 			b.Publish(id, &row)
 			it = &row
 		}
+	}
+	if work.ManualTask == "" && it.Last == work.Cursor && it.Connector != nil && (it.Kind == "review_conflict" || it.Kind == inboxcontext.DeploymentSkipKind) {
+		snap := *it
+		// Query task facts and receipts only after releasing the Inbox lock.
+		defer func() {
+			if tier != TierNoise && s.stalePRWake(ctx, &snap) {
+				tier = TierNoise
+			}
+		}()
 	}
 	defer b.Release()
 	if it.VisibilityExcluded ||
