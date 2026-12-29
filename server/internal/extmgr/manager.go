@@ -43,6 +43,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 	"github.com/nwverse/persona/server/internal/extmgr/jobrunner"
 	"github.com/nwverse/persona/server/internal/extmgr/sourcesubs"
+	"github.com/nwverse/persona/server/internal/extmgr/xcall"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lcuconfirm"
@@ -187,6 +188,8 @@ type Options struct {
 	AssistantMachine func() string
 	// AssistantTools are the assistant's tools now (a connector's tool may not shadow one).
 	AssistantTools func() []proto.Tool
+	// AnswerableCalls supplies live call context for the app's voice handshake.
+	AnswerableCalls func(context.Context) string
 	// LauncherReferences are the model providers' keys that hold references, for their providers' details (nil: none).
 	LauncherReferences func(ctx context.Context) []LauncherReference
 	// Lang and Timezone are the user's language and zone ("" when not known).
@@ -268,6 +271,7 @@ type Manager struct {
 	logger        *log.Logger
 	store         Store
 	kbHealth      kbHealthCache
+	voiceModels   xcall.VoiceModelCache
 	sourceSyncNow func() time.Time // test clock for source observations
 	secret        *secretkey.Box
 

@@ -1,3 +1,4 @@
+import { regionActionVisibility } from '../core/ConversationPlacements';
 import { secondaryAction, secondaryActionKey, secondaryActions, secondaryPlacementLayout } from '../core/SecondaryPlacements';
 import type { SecondaryAction } from '../core/SecondaryPlacements';
 import type { NativePlacementActions, UIPlacementFormFactor } from '../core/UIPlacementProjection';
@@ -5,6 +6,7 @@ import { SecondaryMore } from './SecondaryPlacementActions';
 import { IconActions } from '../design/IconActions';
 import { Symbols } from '../design/Symbols';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+import { ScrollPerfSession } from '../platform/ScrollPerfSession';
 import { common } from '@kit.AbilityKit';
 import { preferences, unifiedDataChannel } from '@kit.ArkData';
 import { KeyCode } from '@kit.InputKit';
@@ -510,7 +512,10 @@ export struct InboxWorkspacePage {
     else this.environment.leaveTextInput();
   }
 
+  private readonly scrollPerf: ScrollPerfSession = new ScrollPerfSession('inbox');
+
   aboutToDisappear(): void {
+    this.scrollPerf.dispose();
     this.setInboxSearchFocused(false);
     this.setSuggestionInputFocused(false);
     this.shiftHeld = false;
@@ -1192,11 +1197,20 @@ export struct InboxWorkspacePage {
   }
 
   @Computed get inboxListPlacement(): NativePlacementActions {
-    return secondaryPlacementLayout(this.model.publicPlacementRead, this.placementFormFactor, 'inboxList');
+    return secondaryPlacementLayout(this.model.publicPlacementRead, this.placementFormFactor, 'inboxList',
+      (id: string): string => {
+        if (id === 'core/inbox.history') return 'toolbar';
+        if (this.activeTab !== 'inbox' || id === 'core/inbox.history-refresh') return '';
+        return id === 'core/inbox.folders' && !this.foldersAvailable() ? '' : 'toolbar';
+      });
   }
 
   @Computed get inboxDetailPlacement(): NativePlacementActions {
-    return secondaryPlacementLayout(this.model.publicPlacementRead, this.placementFormFactor, 'inboxDetail');
+    return secondaryPlacementLayout(this.model.publicPlacementRead, this.placementFormFactor, 'inboxDetail',
+      (id: string): string => {
+        if (id === 'core/inbox.reply-quote') return 'message';
+        return id === 'core/inbox.create-todo' && this.workspace.selected.kind !== 'inbox' ? '' : 'toolbar';
+      });
   }
 
   @Monitor('inboxListPlacement')
@@ -2089,45 +2103,47 @@ export struct InboxWorkspacePage {
     }
   }
   @Builder choiceBar() {
-    Scroll(this.choiceScroller) {
-      Row({space:4}) {
-        ForEach(this.choices,(choice:InboxQuickFilter) => {
-          Button({type:ButtonType.Capsule}) {
-            Row({space:5}) {
-              Text(tr(inboxTierLabel(choice.key))).fontSize(Tokens.typeSize('secondary', this.listCompact())).maxFontScale(Tokens.navigationTextMaxScale).minFontScale(Tokens.typeMinScale('secondary')).maxLines(1)
-                .fontWeight(!Colors.systemControls && this.workspace.statusFilter === choice.key ? 600 : FontWeight.Medium)
-                .fontColor(this.workspace.statusFilter === choice.key ? Colors.selectedFilterInk : Colors.ink).id('inbox.choice.label.' + choice.key)
-              if (choice.count && ['action','working','fyi','noise'].includes(choice.key)) Text(choice.count > 99 ? '99+' : String(choice.count))
-                .fontSize(Tokens.typeSize('label', this.listCompact())).minFontScale(Tokens.typeMinScale('label'))
-                .maxFontScale(Tokens.navigationTextMaxScale).fontFeature(Tokens.tabularNumerals).maxLines(1).fontWeight(600)
-                .fontColor(this.countInk(choice.key))
-                .textAlign(TextAlign.Center).padding({left:6,right:6})
-                .constraintSize({minWidth:PhoneStyle.formSize(20.3,23,this.environment.fontScale),minHeight:PhoneStyle.formSize(17.7,25.7,this.environment.fontScale)})
-                .backgroundColor(this.countFill(choice.key)).borderRadius(Tokens.radiusCapsule)
-            }.padding({left:8,right:8}).constraintSize({minHeight:PhoneStyle.formSize(26.3,33.7,this.environment.fontScale)}).borderRadius(Tokens.radiusCapsule)
-              .backgroundColor(this.workspace.statusFilter === choice.key ? Colors.selectedFilterFill : Color.Transparent)
-              .animation(Motion.state(this.environment.reduceMotion))
-          }.height(PhoneStyle.sidebarMetric(44,this.environment.fontScale))
-            .constraintSize({minWidth:44}).padding(0).backgroundColor(Color.Transparent)
-            .accessibilityText([tr(inboxTierLabel(choice.key)),choice.count ? String(choice.count) : ''].filter((v:string) => !!v).join(' · '))
-            .accessibilitySelected(this.workspace.statusFilter === choice.key).onClick(() => this.pickChoice(choice.key)).id('inbox.choice.'+choice.key)
-        },(choice:InboxQuickFilter) => choice.key + '/' + String(choice.count) + '/' +
-          String(this.workspace.statusFilter === choice.key) + '/' + tr(inboxTierLabel(choice.key)))
-      }.padding({left:4,right:4})
+    Stack({ alignContent: Alignment.Center }) {
+      Scroll(this.choiceScroller) {
+        Row({space:4}) {
+          ForEach(this.choices,(choice:InboxQuickFilter) => {
+            Button({type:ButtonType.Capsule}) {
+              Row({space:5}) {
+                Text(tr(inboxTierLabel(choice.key))).fontSize(Tokens.typeSize('secondary', this.listCompact())).maxFontScale(Tokens.navigationTextMaxScale).minFontScale(Tokens.typeMinScale('secondary')).maxLines(1)
+                  .fontWeight(!Colors.systemControls && this.workspace.statusFilter === choice.key ? 600 : FontWeight.Medium)
+                  .fontColor(this.workspace.statusFilter === choice.key ? Colors.selectedFilterInk : Colors.ink).id('inbox.choice.label.' + choice.key)
+                if (choice.count && ['action','working','fyi','noise'].includes(choice.key)) Text(choice.count > 99 ? '99+' : String(choice.count))
+                  .fontSize(Tokens.typeSize('label', this.listCompact())).minFontScale(Tokens.typeMinScale('label'))
+                  .maxFontScale(Tokens.navigationTextMaxScale).fontFeature(Tokens.tabularNumerals).maxLines(1).fontWeight(600)
+                  .fontColor(this.countInk(choice.key))
+                  .textAlign(TextAlign.Center).padding({left:6,right:6})
+                  .constraintSize({minWidth:PhoneStyle.formSize(20.3,23,this.environment.fontScale),minHeight:PhoneStyle.formSize(17.7,25.7,this.environment.fontScale)})
+                  .backgroundColor(this.countFill(choice.key)).borderRadius(Tokens.radiusCapsule)
+              }.padding({left:8,right:8}).constraintSize({minHeight:PhoneStyle.formSize(26.3,33.7,this.environment.fontScale)}).borderRadius(Tokens.radiusCapsule)
+                .backgroundColor(this.workspace.statusFilter === choice.key ? Colors.selectedFilterFill : Color.Transparent)
+                .animation(Motion.state(this.environment.reduceMotion))
+            }.height(PhoneStyle.sidebarMetric(44,this.environment.fontScale))
+              .constraintSize({minWidth:44}).padding(0).backgroundColor(Color.Transparent)
+              .accessibilityText([tr(inboxTierLabel(choice.key)),choice.count ? String(choice.count) : ''].filter((v:string) => !!v).join(' · '))
+              .accessibilitySelected(this.workspace.statusFilter === choice.key).onClick(() => this.pickChoice(choice.key)).id('inbox.choice.'+choice.key)
+          },(choice:InboxQuickFilter) => choice.key + '/' + String(choice.count) + '/' +
+            String(this.workspace.statusFilter === choice.key) + '/' + tr(inboxTierLabel(choice.key)))
+        }.padding({left:4,right:4})
+          .onAreaChange((_old: Area, area: Area) => {
+            const w = Number(area.width);
+            if (Number.isFinite(w) && w > 0 && Math.abs(w - this.choiceContentW) > 0.5) { this.choiceContentW = w; this.syncChoiceScroll(); }
+          })
+      }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).align(Alignment.Start).width('100%').id('inbox.status')
         .onAreaChange((_old: Area, area: Area) => {
           const w = Number(area.width);
-          if (Number.isFinite(w) && w > 0 && Math.abs(w - this.choiceContentW) > 0.5) { this.choiceContentW = w; this.syncChoiceScroll(); }
+          const h = Number(area.height);
+          if (Number.isFinite(w) && w > 0 && Math.abs(w - this.choiceViewportW) > 0.5) { this.choiceViewportW = w; this.syncChoiceScroll(); }
+          if (Number.isFinite(h) && h > 0 && Math.abs(h - this.choiceViewportH) > 0.5) { this.choiceViewportH = h; }
         })
-    }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).align(Alignment.Start).width('100%').id('inbox.status')
-      .onAreaChange((_old: Area, area: Area) => {
-        const w = Number(area.width);
-        const h = Number(area.height);
-        if (Number.isFinite(w) && w > 0 && Math.abs(w - this.choiceViewportW) > 0.5) { this.choiceViewportW = w; this.syncChoiceScroll(); }
-        if (Number.isFinite(h) && h > 0 && Math.abs(h - this.choiceViewportH) > 0.5) { this.choiceViewportH = h; }
-      })
-      .onDidScroll(() => { this.syncChoiceScroll(); })
-      .onScrollStop(() => { this.syncChoiceScroll(); })
-      .overlay(this.choiceEdgeOverlay(), { align: Alignment.Center })
+        .onDidScroll(() => { this.syncChoiceScroll(); })
+        .onScrollStop(() => { this.syncChoiceScroll(); })
+      this.choiceEdgeOverlay()
+    }.layoutWeight(1).height(PhoneStyle.sidebarMetric(44, this.environment.fontScale))
   }
   private chipTouchRegion(): Rectangle {
     const height = PhoneStyle.sidebarMetric(44, this.environment.fontScale);
@@ -2397,7 +2413,11 @@ export struct InboxWorkspacePage {
       if (shouldShowInboxSearchAndActions(this.activeTab)) {
       Column() {
         Row({ space: 0 }) {
-          Column() { if (this.inboxListControlShown('core/inbox.filters')) this.choiceBar() }.layoutWeight(1)
+          if (this.inboxListControlShown('core/inbox.filters')) {
+            this.choiceBar()
+          } else {
+            Blank().layoutWeight(1)
+          }
           if (this.inboxListControlShown('core/inbox.filters')) {
             Divider().vertical(true).strokeWidth(0.75).height(22).color(Colors.divider)
           }
@@ -2452,7 +2472,8 @@ export struct InboxWorkspacePage {
           PersonaSkeleton({ variant: 'list_row', rows: 4, identity: 'inbox.skeleton' })
         }.width('100%').padding({ left: this.inboxSidePadding(), right: this.inboxSidePadding() })
       }
-      Refresh({ refreshing: $$this.refreshing }) {
+      Stack({ alignContent: Alignment.Bottom }) {
+        Refresh({ refreshing: $$this.refreshing }) {
       List({ space: Colors.styleID === 'beautiful' ? 10 : 0 }) {
         ForEach(this.sections,(section:BoundInboxSection) => {
           if (!section.sourceGroup || this.groupOpen(section.tier)) ListItemGroup({header:() => this.sectionHeading(section), space: Colors.styleID === 'beautiful' ? 8 : 0}) {
@@ -2609,12 +2630,17 @@ export struct InboxWorkspacePage {
         }
       }.cachedCount(5).lanes(this.inboxColumns(), workspaceGridGutter(this.inboxColumns()))
         .scrollBar(BarState.Off)
+        .onScrollStart(() => { this.scrollPerf.onScrollStart(); })
+        .onScrollIndex(() => { this.scrollPerf.onScrollActivity(); })
+        .onScrollStop(() => { this.scrollPerf.onScrollStop(); })
         .contentEndOffset(this.workspace.selecting ? 132 : 28)
         .width('100%').height('100%').padding({left:Colors.styleID === 'beautiful' ? this.inboxSidePadding() : 0,right:Colors.styleID === 'beautiful' ? this.inboxSidePadding() : 0,bottom:0})
-      }.layoutWeight(1).width('100%').margin({top:4}).onRefreshing(() => {
-        this.refreshing = true;
-        this.refreshList().finally(() => { this.refreshing = false; });
-      }).overlay(this.inboxBottomScrim(), { align: Alignment.Bottom })
+        }.width('100%').height('100%').onRefreshing(() => {
+          this.refreshing = true;
+          this.refreshList().finally(() => { this.refreshing = false; });
+        })
+        this.inboxBottomScrim()
+      }.layoutWeight(1).width('100%').margin({top:4})
       if (this.inboxListControlShown('core/inbox.search')) Row() { this.inboxSearch(true) }
         .width('100%').padding({left:this.inboxSidePadding(),right:this.inboxSidePadding(),top:3,bottom:8})
       } else {
@@ -3143,7 +3169,7 @@ export struct InboxWorkspacePage {
           Text(Wire.text(reaction, 'key') + ' · ' + String(Wire.number(reaction, 'count')))
             .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontFeature(Tokens.tabularNumerals)
-        }.constraintSize({ minHeight: Tokens.touch }).onClick(() => this.workspace.react(message, Wire.text(reaction, 'key')))
+        }.constraintSize({ minHeight: Tokens.touch }).onClick(() => this.workspace.react(message, Wire.text(reaction, 'key'))).visibility(regionActionVisibility(this.model.publicPlacementRead, this.placementFormFactor, 'core/message.footer', 'core/message.react') !== 'hidden' ? Visibility.Visible : Visibility.None)
         else Text(Wire.text(reaction, 'key') + ' · ' + String(Wire.number(reaction, 'count')))
           .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontFeature(Tokens.tabularNumerals)
@@ -3175,7 +3201,7 @@ export struct InboxWorkspacePage {
           ForEach(this.workspace.quickReactions, (key: string) => {
             Button(key, { buttonStyle: ButtonStyleMode.TEXTUAL })
               .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
-              .constraintSize({ minHeight: Tokens.touch }).onClick(() => this.workspace.react(message, key))
+              .constraintSize({ minHeight: Tokens.touch }).onClick(() => this.workspace.react(message, key)).visibility(regionActionVisibility(this.model.publicPlacementRead, this.placementFormFactor, 'core/message.footer', 'core/message.react') !== 'hidden' ? Visibility.Visible : Visibility.None)
           }, (key: string) => key)
         }.width('100%')
       }
@@ -3420,7 +3446,7 @@ export struct InboxWorkspacePage {
               .backgroundColor(Colors.surface).borderRadius(20)
               .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: 20 })
               .enabled(this.workspace.draftReady && !this.workspace.draftLoading && !['sending', 'pending', 'unknown'].includes(this.workspace.writeState))
-              .onChange((value: string) => this.workspace.setReplyDraft(value)).id('inbox.reply')
+              .onChange((value: string) => this.workspace.setReplyDraft(value)).id('inbox.reply.generic')
             Button({ type: ButtonType.Circle }) { if (IconActions.busy(this.conversationSendKey())) LoadingProgress().width(Tokens.symbol).height(Tokens.symbol).color(Colors.onAction); else SymbolGlyph(IconActions.symbol(this.conversationSendKey())).fontSize(Tokens.symbolFont).fontColor([IconActions.color(this.conversationSendKey(), true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr(this.conversationSendKey())).bindTips(tr(this.conversationSendKey()))
               .enabled(this.replyNeedsReview() ? this.model.connected && !this.workspace.choosingReplyDraft :
                 this.workspace.replyDraft.trim().length > 0 && this.workspace.canSendGeneric() && this.workspace.outboundSenderState().canSend && !['sending', 'pending', 'unknown'].includes(this.workspace.writeState))

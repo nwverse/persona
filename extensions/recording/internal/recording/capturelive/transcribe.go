@@ -105,8 +105,13 @@ type LiveTranscriber struct {
 	ackedTo  int64     // what it acknowledged, in samples
 	ackAt    time.Time // when it last did
 	behindAt time.Time // since when its audio is skipped, zero while it keeps up
-	settled  float64   // the second up to which it said all its sentences are out
-	flushing bool      // it was told to finish its sentences and did not say so yet
+	// contentAt is the audio position (samples sent) at which the job last
+	// received a sentence or caption; initialized at the position it had
+	// sent when it answered ready. It is the only stall criterion the phone's
+	// new text is measured against.
+	contentAt int64
+	settled   float64 // the second up to which it said all its sentences are out
+	flushing  bool    // it was told to finish its sentences and did not say so yet
 
 	billed float64 // the seconds it was billed so far; the read pump's own
 
@@ -323,6 +328,83 @@ func (s *Service) checkFallback(ctx context.Context, id string, now time.Time, a
 	s.fillLive(ctx, docs, id)
 }
 
+// uploadedSegmentsReader reads the phone's whole-state transcript. The
+// production document writer satisfies it; tests inject the same narrow seam.
+type uploadedSegmentsReader interface {
+	ReadSegments(ctx context.Context, id string) ([]docwriter.Segment, error)
+}
+
+// checkSilentJob gives up a job whose connection stays up and whose audio is
+// acknowledged but which produces no sentences or captions: the phone's
+// uploaded text is the evidence. contentAt is the audio position the job had
+// sent when it last received service content, so the age gate compares
+// recording positions, not the service's possibly stale caption times. Once
+// a full window of audio has passed without content, only phone segments that
+// start after contentAt count, and their durations are summed (a long pause or
+// one short utterance cannot fill the window). The failure path is hung()'s,
+// except the phone text fills the live log at once, without a second wait.
+// It applies while an audio source is attached and the job keeps
+// acknowledging it; a service that stops taking audio is owned by hung()'s
+// own stall rule, and a disconnected uplink by its down/idle path. A problem
+// or fallback already standing, a run no longer chosen, or a recording that
+// is gone is left to its own path.
+func (s *Service) checkSilentJob(ctx context.Context, id string, now time.Time, attached bool) {
+	if !attached {
+		return
+	}
+	m := s.liveMarkOf(id)
+	if m.problem != "" || m.fallback || m.gone != nil {
+		return
+	}
+	s.liveMu.Lock()
+	lt := s.liveRuns[id]
+	s.liveMu.Unlock()
+	if lt == nil {
+		return
+	}
+	lt.mu.Lock()
+	active := !lt.closed && !lt.degraded && !lt.ending && !lt.replaced && lt.ready && lt.session != nil
+	ackFresh := !lt.ackAt.IsZero() && now.Sub(lt.ackAt) < liveStall && lt.behindAt.IsZero()
+	sentTo, contentAt := lt.sentTo, lt.contentAt
+	openedAt := lt.openedAt
+	lt.mu.Unlock()
+	if !active || !ackFresh {
+		return
+	}
+	// Read the uploads only once the sent audio itself has run a full window
+	// past the last content event.
+	if sentTo-contentAt < int64(liveFallbackAfter.Seconds()*audioRate) {
+		return
+	}
+	reader, ok := s.docs.(uploadedSegmentsReader)
+	if !ok {
+		return
+	}
+	segs, err := reader.ReadSegments(ctx, id)
+	if err != nil {
+		return
+	}
+	pos := float64(contentAt) / audioRate
+	var newSpeech float64
+	for _, sg := range segs {
+		if sg.Text == "" || sg.Echo || sg.Start <= pos || sg.End <= sg.Start {
+			continue // a segment crossing the content position is not new speech
+		}
+		newSpeech += sg.End - sg.Start
+	}
+	if newSpeech < liveFallbackAfter.Seconds() {
+		return
+	}
+	redialAt := openedAt.Add(liveRedialWait)
+	// Recheck under the same lock that marks the run degraded: a sentence,
+	// caption or seek that moved contentAt while the segments were read means
+	// the service is producing again. Leave the connection alone.
+	if lt.markDegradedAt(problemFailed, redialAt, contentAt) {
+		s.setLiveProblem(id, problemFailed, true)
+		_ = lt.Close()
+	}
+}
+
 // DeviceUploaded is told that an upload of recording id, which the hub
 // transcribes, was stored. The phone's text in it fills the live log during the
 // fallback; and a phone that uploads but brings no audio is waited for from now.
@@ -463,24 +545,28 @@ func (s *Service) closeLiveRun(ctx context.Context, id string) error {
 	s.liveMu.Lock()
 	lt := s.liveRuns[id]
 	s.liveMu.Unlock()
-	if lt == nil {
+	return s.closeLiveRunRef(ctx, liveRunRef{id: id, lt: lt})
+}
+
+func (s *Service) closeLiveRunRef(ctx context.Context, run liveRunRef) error {
+	if run.lt == nil {
 		return nil
 	}
-	lt.end(ctx, s.liveEndWait)
+	run.lt.end(ctx, s.liveEndWait)
 
 	var errs []error
-	if err := lt.closeAll(); err != nil {
-		errs = append(errs, fmt.Errorf("close transcription %s: %w", id, err))
+	if err := run.lt.closeAll(); err != nil {
+		errs = append(errs, fmt.Errorf("close transcription %s: %w", run.id, err))
 	}
 	ctx, cancel := context.WithTimeout(ctx, liveCloseWait)
 	defer cancel()
-	if err := lt.waitAllDone(ctx); err != nil {
-		errs = append(errs, fmt.Errorf("wait for transcription %s: %w", id, err))
+	if err := run.lt.waitAllDone(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("wait for transcription %s: %w", run.id, err))
 	}
-	if lt.allDoneClosed() {
+	if run.lt.allDoneClosed() {
 		s.liveMu.Lock()
-		if s.liveRuns[id] == lt {
-			delete(s.liveRuns, id)
+		if s.liveRuns[run.id] == run.lt {
+			delete(s.liveRuns, run.id)
 		}
 		s.liveMu.Unlock()
 	}
@@ -692,6 +778,9 @@ func (lt *LiveTranscriber) WriteAudio(ctx context.Context, from int64, pcm []byt
 			return err
 		}
 		lt.ackedTo += from - lt.sentTo // what the seek passes over is not waited for
+		// The skipped audio was never sent: do not count it as silence, and do
+		// not let its phone segments count as new speech for this job.
+		lt.contentAt = from
 	}
 	lt.sentTo = from + int64(len(pcm)/2)
 	return lt.session.SendAudio(ctx, pcm)
@@ -727,7 +816,7 @@ func (s *Service) SweepIdleLiveTranscriptions(ctx context.Context, now time.Time
 	isAttached := func(id string) bool { return s.hasActiveFeed(id) || (hasAttached != nil && hasAttached(id)) }
 	var wg sync.WaitGroup // side by side: one slow service holds up no other recording
 	s.liveMu.Lock()
-	var expired []string
+	var expired []liveRunRef
 	for id, lt := range s.liveRuns {
 		if lt == nil {
 			continue
@@ -737,7 +826,7 @@ func (s *Service) SweepIdleLiveTranscriptions(ctx context.Context, now time.Time
 		closed := lt.closed
 		lt.mu.Unlock()
 		if closed {
-			expired = append(expired, id)
+			expired = append(expired, liveRunRef{id: id, lt: lt})
 			continue
 		}
 		limit := awayIdleLimit
@@ -745,7 +834,7 @@ func (s *Service) SweepIdleLiveTranscriptions(ctx context.Context, now time.Time
 			limit = idleLimit
 		}
 		if !last.IsZero() && now.Sub(last) >= limit {
-			expired = append(expired, id)
+			expired = append(expired, liveRunRef{id: id, lt: lt})
 			continue
 		}
 		if code, redialAt := lt.hung(now); code != "" {
@@ -758,8 +847,11 @@ func (s *Service) SweepIdleLiveTranscriptions(ctx context.Context, now time.Time
 		}
 	}
 	s.liveMu.Unlock()
-	for _, id := range expired {
-		wg.Go(func() { _ = s.closeLiveRun(ctx, id) })
+	if s.beforeIdleSweepClose != nil {
+		s.beforeIdleSweepClose()
+	}
+	for _, run := range expired {
+		wg.Go(func() { _ = s.closeLiveRunRef(ctx, run) })
 	}
 	wg.Wait()
 	s.checkSpeaking(now)
@@ -768,6 +860,9 @@ func (s *Service) SweepIdleLiveTranscriptions(ctx context.Context, now time.Time
 	ids := slices.Collect(maps.Keys(s.liveMarks))
 	s.markMu.Unlock()
 	for _, id := range ids {
+		// The phone's text can show a connected job has stopped producing
+		// content before either the ack stall or the standing problem does.
+		s.checkSilentJob(ctx, id, now, isAttached(id))
 		s.checkFallback(ctx, id, now, isAttached(id))
 	}
 	return len(expired)
@@ -851,6 +946,7 @@ func (lt *LiveTranscriber) handleFrame(frame wire.TranscriptionFrame) {
 	case wire.TFReady:
 		lt.mu.Lock()
 		lt.ready, lt.ackAt = true, lt.s.now()
+		lt.contentAt = lt.sentTo
 		lt.exact = slices.Contains(frame.Features, wire.TranscriptionExactTimes)
 		lt.mu.Unlock()
 	case wire.TFAck:
@@ -868,6 +964,9 @@ func (lt *LiveTranscriber) handleFrame(frame wire.TranscriptionFrame) {
 		if frame.Start == nil || frame.Text == nil {
 			return
 		}
+		lt.mu.Lock()
+		lt.contentAt = lt.sentTo
+		lt.mu.Unlock()
 		lt.s.takeCaption(lt.id, *frame.Start, *frame.Text)
 	case wire.TFSentence:
 		sg := liveSegmentFromFrame(frame)
@@ -876,6 +975,7 @@ func (lt *LiveTranscriber) handleFrame(frame wire.TranscriptionFrame) {
 		}
 		lt.mu.Lock()
 		exact := lt.exact
+		lt.contentAt = lt.sentTo
 		lt.mu.Unlock()
 		lt.s.takeSentence(lt.id, heldSentence{sg, exact, lt})
 	case wire.TFUsage:
@@ -923,15 +1023,22 @@ func (lt *LiveTranscriber) drop() {
 // longer chosen ends says nothing of the one chosen now. The audio ranges already
 // persisted through AudioStore remain the source for the final pass.
 func (lt *LiveTranscriber) markDegraded(code string, redialAt time.Time) bool {
+	return lt.markDegradedAt(code, redialAt, -1)
+}
+
+// markDegradedAt is markDegraded's locked body with one extra condition: when
+// expectContentAt is non-negative, the content position must still equal it, so
+// content that arrived while segments were read cancels the degradation.
+func (lt *LiveTranscriber) markDegradedAt(code string, redialAt time.Time, expectContentAt int64) bool {
 	lt.mu.Lock()
-	if lt.closed || lt.degraded || lt.replaced {
-		lt.mu.Unlock()
+	defer lt.mu.Unlock()
+	if lt.closed || lt.degraded || lt.replaced ||
+		(expectContentAt >= 0 && lt.contentAt != expectContentAt) {
 		return false
 	}
 	lt.s.holdRedial(lt.id, redialAt) // before the run reads as broken: the next frame may come now
 	lt.degraded = true
 	lt.problem = code
-	lt.mu.Unlock()
 	return true
 }
 

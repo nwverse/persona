@@ -115,6 +115,9 @@ func preflightManagerCutover(ctx context.Context, dir string, from int64, active
 	if err := backup.CheckControlledClients(); err != nil {
 		return plan, err
 	}
+	if err := backup.CheckControlledDump(ctx, target); err != nil {
+		return plan, err
+	}
 	budget, err := backup.ControlledRestoreBudget(ctx, target)
 	if err != nil {
 		return plan, err
@@ -173,7 +176,7 @@ func (i *DevelopmentImage) PreflightStandalone(ctx context.Context, dir string, 
 	}
 	err := i.preflightStandalone(ctx, dir, active)
 	if err != nil && ctx.Err() == nil {
-		err = errors.Join(err, i.deferRetry(dir))
+		err = i.deferRetry(dir, retryBeforeStop, err)
 	}
 	return err == nil, err
 }
