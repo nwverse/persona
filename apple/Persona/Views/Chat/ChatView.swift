@@ -2147,7 +2147,7 @@ struct ChatView: View {
     /// Where a work line's header is, by its top: the open header is taller than the folded one, and held by its
     /// middle it pushed what is above it 10 pt up. The content is upside down: the top on screen is its far edge there.
     nonisolated fileprivate static func headSpot(_ g: GeometryProxy) -> ChatPin.Spot {
-        ChatPin.Spot(y: g.frame(in: .global).minY, content: g.frame(in: .named(ChatPin.space)).maxY)
+        ChatPin.Spot(y: g.frame(in: .named(MessageMenu.area)).minY.rounded(), content: g.frame(in: .named(ChatPin.space)).maxY)
     }
 
     /// Whether the conversation on screen is a Persona Assistant conversation, whichever page opened it. The page's
@@ -3954,12 +3954,23 @@ struct ChatView: View {
         return layout
     }
 
+    /// Resolves the list's live window frame on demand (only when an edge-scrub touch begins/moves) from the attached
+    /// `UIScrollView`, avoiding per-frame `.frame(in: .global)` geometry updates during horizontal shell/drawer slides.
+    private func listWindowFrame() -> CGRect {
+        if let list = pin.list, list.window != nil {
+            var f = list.convert(list.bounds, to: nil)
+            if scratch.listFrame.height > 0 { f.size.height = min(f.height, scratch.listFrame.height) }
+            return f
+        }
+        return scratch.listFrame
+    }
+
     /// Where a finger held still opens the right-edge navigator (window coordinates): the band along the list's right
     /// edge, below the top bar floating over it.
     private var scrubBand: () -> CGRect {
         let room = headerRoom
-        return { [scratch] in
-            let f = scratch.listFrame
+        return {
+            let f = listWindowFrame()
             return CGRect(x: f.maxX - Theme.Size.edgeBand, y: f.minY + room, width: Theme.Size.edgeBand, height: max(0, f.height - room))
         }
     }
@@ -3968,7 +3979,8 @@ struct ChatView: View {
     /// The right-edge navigator's finger (`EdgeScrubGesture`): opens on the messages the user typed, picks as it moves,
     /// goes to the picked one as it lets go, if it moved to one (#2615).
     private func scrubbed(_ p: CGPoint, _ phase: UIGestureRecognizer.State) {
-        let y = p.y - scratch.listFrame.minY
+        let windowFrame = listWindowFrame()
+        let y = p.y - windowFrame.minY
         switch phase {
         case .began:
             let opened = withAnimation(Theme.Motion.state) {
@@ -5532,20 +5544,25 @@ struct ChatView: View {
             }
         }
         // The part over the footer: what the page shows of the list, as the follow, the landings and the navigator take it.
+        // Measured in `MessageMenu.area` (local to this chat page) and quantized to whole points so horizontal shell/drawer
+        // slides never fire `onGeometryChange` (#48751).
         .onGeometryChange(for: ListFrame.self, of: { g in
             #if DEBUG || PERF_SIGNPOST
             ChatBaseline.count("transcriptMeasurement")
             #endif
-            let whole = g.frame(in: .global)
-            var f = whole
-            f.size.height = max(0, f.height - under)
-            return ListFrame(shown: f, edge: whole.maxY)
+            let raw = g.frame(in: .named(MessageMenu.area))
+            let minY = raw.minY.rounded()
+            let edge = raw.maxY.rounded()
+            let shownHeight = max(0, (edge - minY) - under).rounded()
+            let f = CGRect(x: raw.minX.rounded(), y: minY, width: raw.width.rounded(), height: shownHeight)
+            return ListFrame(shown: f, edge: edge)
         }) { frame in
             let rect = frame.shown
             let old = scratch.listFrame, oldEdge = scratch.listEdge
             // SwiftUI may deliver this frame before the scene becomes active and keep it on activation.
             scratch.listFrame = rect
             scratch.listEdge = frame.edge
+            pin.listFrame = CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: max(0, frame.edge - rect.minY))
             guard scratch.presentationActive else { return }
             pin.riseTop = riseTop
             // Drawn upside down from its bottom edge, the list moves everything on it when that edge moves: what sits
@@ -13425,12 +13442,12 @@ final class ChatScratch {
 }
 
 extension View {
-    /// DEBUG, with -showFoldProbe or -probes: records the line's top on screen (fold probe, `probe.chat-rows`).
+    /// DEBUG, with -showFoldProbe or -probes: records the line's top in `MessageMenu.area` (fold probe, `probe.chat-rows`).
     /// Otherwise nothing.
     @ViewBuilder func debugLineY(_ id: String, _ scratch: ChatScratch) -> some View {
         #if DEBUG
         if ChatView.foldProbe || ScreenProbe.enabled {
-            onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).minY }) { scratch.lineY[id] = $0 }
+            onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .named(MessageMenu.area)).minY.rounded() }) { scratch.lineY[id] = $0 }
         } else {
             self
         }
@@ -13441,13 +13458,13 @@ extension View {
 }
 
 extension View {
-    /// Reports where this line is on screen while the chat lands on it (`ChatView.landEntry`). On every line, to say nothing on
+    /// Reports where this line is in `MessageMenu.area` while the chat lands on it (`ChatView.landEntry`). On every line, to say nothing on
     /// the others: put on and taken off, it would make the line anew.
     func landingFrame(_ on: Bool, _ scratch: ChatScratch) -> some View {
         onGeometryChange(for: ClosedRange<CGFloat>?.self, of: { geometry in
             guard on else { return nil }
-            let frame = geometry.frame(in: .global)
-            return frame.minY...frame.maxY
+            let frame = geometry.frame(in: .named(MessageMenu.area))
+            return frame.minY.rounded()...frame.maxY.rounded()
         }) { if let span = $0 { scratch.landingSpan = span } }
     }
 }
