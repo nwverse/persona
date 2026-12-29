@@ -104,10 +104,6 @@ func extractInboxTaskURLs(it *record.InboxItem) (prs, issues, fallbackRepoNums [
 	return inboxlink.SubjectOf(it).TaskURLs(false)
 }
 
-func extractInboxGitHubURLs(it *record.InboxItem) (prs, issues, fallbackRepoNums []string) {
-	return inboxlink.SubjectOf(it).TaskURLs(true)
-}
-
 // inboxForwardTodoIndex holds canonical PR and Issue URL bindings for open task to-dos.
 type inboxForwardTodoIndex struct {
 	open           map[string]Todo
@@ -679,15 +675,9 @@ func sameForwardOwner(now, t Todo) bool {
 	})
 }
 
-// Budgeting and persistence can outlast a connection or a session.
+// Check ownership on both sides of the session lookup because either read can block.
 func (s *Service) forwardTargetCurrent(ctx context.Context, t Todo, want proto.Session, check func() bool) bool {
-	// A session can disappear during the repository read, and the item or
-	// its repository-only link can change while listing sessions.
-	if !check() {
-		return false
-	}
 	current := s.resolveLatestBoundAgent(ctx, t)
-	// Listing sessions can itself race a local unlink or release.
 	now, ok := s.todoNow(t.ID)
 	if !ok || now.PRURL != t.PRURL || !slices.Equal(now.PRs, t.PRs) || !sameForwardOwner(now, t) {
 		return false
@@ -1050,7 +1040,7 @@ func (s *Service) deliverInboxForwardToTodo(ctx context.Context, it *record.Inbo
 		InboxItemID: wireids.InboxItemID(it.ID), TodoID: wireids.TodoID(t.ID), Last: it.Last, CanonicalURL: canonicalURL,
 		Status: todoForwardUncertain, MachineID: wireids.MachineID(c.MachineID), SessionID: wireids.SessionID(c.SessionID), ClientMsgID: wireids.ClientMsgID(clientMsgID), ForwardedAt: time.Now().UTC(),
 	}
-	if !s.beginForward(ctx, intent, func() bool { return s.forwardTargetCurrent(ctx, t, c, check) }) {
+	if !s.beginForward(ctx, intent, func() bool { return check() && s.forwardTargetCurrent(ctx, t, c, check) }) {
 		return todoForwardDelivery{}
 	}
 	if err := s.call(sctx, c.MachineID, DeviceSessionSend, params, nil); err != nil {
@@ -1164,7 +1154,7 @@ func (s *Service) retryUncertainInboxForward(ctx context.Context, it *record.Inb
 			"text":          envelope,
 			"client_msg_id": clientMsgID,
 		}
-		if !s.forwardTargetCurrent(ctx, t, matched, check) {
+		if !check() || !s.forwardTargetCurrent(ctx, t, matched, check) {
 			return stayUncertain("task changed before resume")
 		}
 		if _, err := s.resumeAndSend(ctx, supervisorSelf, am, matched, params, resumeWhy, envelope, "", nil); err != nil {
@@ -1187,7 +1177,7 @@ func (s *Service) retryUncertainInboxForward(ctx context.Context, it *record.Inb
 		"text":          envelope,
 		"client_msg_id": clientMsgID,
 	}
-	if !s.forwardTargetCurrent(ctx, t, matched, check) {
+	if !check() || !s.forwardTargetCurrent(ctx, t, matched, check) {
 		return stayUncertain("task changed before retry")
 	}
 	if err := s.call(sctx, matched.MachineID, DeviceSessionSend, params, nil); err != nil {
