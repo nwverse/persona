@@ -83,6 +83,8 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
     /// The visible new-assistant starter takes this control request before entering the mic's own start path below.
     var dictationRequest: DictationRequest? = nil
     var takeDictation: ((DictationRequest) -> Bool)? = nil
+    /// Reports whether the inline dictation bar or hold-to-dictate overlay is currently active.
+    var onDictationActiveChange: ((Bool) -> Void)? = nil
     /// Attaches an image pasted from the inline clipboard placeholder prompt.
     var pasteImage: ((UIImage) -> Void)? = nil
     var send: () -> Void
@@ -282,10 +284,7 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
         #endif
     }
 
-    var body: some View {
-        #if DEBUG || PERF_SIGNPOST
-        let _ = PerfTrace.body("ShellComposerBar")
-        #endif
+    private var composerInput: some View {
         // One layout for both shapes (`ComposerBoxLayout`, #7278): the field, then the box's leading and trailing corners.
         #if os(iOS)
         // Under the bar the one-line composer stays in place, so the capsule keeps its size and the field its text. Out
@@ -301,7 +300,10 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
                          cancel: { dictationBar.cancel(dictation, reduceMotion: reduceMotion) },
                          stop: { dictationBar.end(.stop, dictation, text: $text, reduceMotion: reduceMotion, send: { false }) },
                          send: { dictationBar.end(.send, dictation, text: $text, reduceMotion: reduceMotion, send: sendDictated) })
-                .onChange(of: barOn) { _, on in if !on { barClosedAt = .now } }
+                .onChange(of: barOn) { _, on in
+                    if !on { barClosedAt = .now }
+                    onDictationActiveChange?(on)
+                }
                 .task(id: DictationBarOrder(micEndsRow: micEndsRow, barOn: barOn)) { await followMicPlace() }
         }
         let erased = AnyView(layered)
@@ -309,7 +311,7 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
         let erased = composerBox()
         #endif
         // Erased (#6735): generic, so every intermediate of the chain below took a run-time-sized stack slot holding the box.
-        let input = erased
+        return erased
             .padding(.horizontal, expanded ? 0 : Theme.Space.xs)
             .padding(.vertical, presentation == .line ? Theme.Space.xxs : 0)
             .background {
@@ -325,7 +327,11 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
                         if !barOn { focused.wrappedValue = true }
                     }
             }
-        VStack(alignment: .leading, spacing: 0) {
+    }
+
+    private var composerCard: some View {
+        let input = composerInput
+        return VStack(alignment: .leading, spacing: 0) {
             top()
                 .clipShape(
                     UnevenRoundedRectangle(
@@ -349,6 +355,10 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
         #endif
         .composerGlow(glows)
         .shellScaled()
+    }
+
+    private var composerViewport: some View {
+        composerCard
         // The chat's own outer inset stays constant, including for the accessory rows above the card.
         .padding(.horizontal, (docked || page) ? Theme.PhoneChats.editorInset - Theme.PhoneChats.inset : Theme.Space.flush)
         .padding(.bottom, docked ? Theme.Space.xs : Theme.Space.flush)
@@ -367,6 +377,12 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
             }
         }
         .accessibilityAddTraits(page ? .isModal : [])
+        #endif
+    }
+
+    private var composerWithPageEditor: some View {
+        composerViewport
+        #if os(iOS)
         .onChange(of: tabIsActive) { _, active in if !active && page { showPhonePage(false) } }
         .onChange(of: phone ? shell?.phoneEditorOpen : nil) { _, open in
             if writingPage && open == false { writingPage = false }
@@ -405,6 +421,13 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
                 .presentationSizing(.page) // the iPad's too: a page's height, not the small form
         }
         #endif
+    }
+
+    var body: some View {
+        #if DEBUG || PERF_SIGNPOST
+        let _ = PerfTrace.body("ShellComposerBar")
+        #endif
+        composerWithPageEditor
         .onDisappear {
             #if os(iOS)
             #if DEBUG

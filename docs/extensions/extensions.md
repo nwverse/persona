@@ -378,7 +378,6 @@ Lives at the root of the extension package. Example (a connector for a fictional
 | `permissions` | No | See "Permissions" |
 | `tools` | No | Command-line programs it needs (#4507); the hub installs them in the extension's own directory and puts them on its `PATH`, see "Command-line programs (tools)"; requires `runtime` |
 | `auth` | No | `{title, description?, page?}`: the extension needs a sign-in (#4507); the program implements `auth.*`, see "Sign-in (auth)"; requires a `runtime` that speaks the protocol |
-| `host_integrations` | No | `[{id, version}]`: a configured host CLI integration, by its closed ID and a semantic-version range. At most one; requires an RPC runtime. The program calls `cli.call`, see "Host CLI integrations". This grants no shell, arbitrary command, write or credential access |
 | `upgrade` | No | `{backup?, prepare?, health_check?, writer_drain?}`: what the extension asks of the hub around an automatic upgrade (#15238). `backup`: `auto` (default) / `required`; `prepare`: the hub calls the installed program's `upgrade.prepare` before backing up its data; `health_check`: the hub calls the new program's `upgrade.health` once it is up; `writer_drain`: the program persists writes, cursors or a computer lease and must finish draining before its package is replaced. `prepare` and `health_check` require a runtime that speaks the protocol. `prepare`, storage, connector inbox/event/archive/action, channel, memory-source and node declarations, write/mixed MCP tools and mutating API routes imply `writer_drain`; see "Replacing a stateful writer". Every marketplace extension is backed up before an automatic upgrade whether or not it has this; see "Backup before an upgrade". Hubs from before this field read manifests strictly, so extensions using it ask for a newer hub in `engines` |
 
 Manifests are at most 256 KB and are read strictly: an unknown field at any level means it can't be installed (a misspelled `permission` is not silently ignored).
@@ -1954,9 +1953,10 @@ A malformed `where`/`who`/`when` block, an unknown `mode`/place kind/executor/ev
   say its own setting for how much it keeps resident. The hub keeps this budget apart from its own memory ledger's
   (neither spends the other's), takes the largest any page or source states, and caps it at 8192, or at the owner's
   choice when that is larger (`assistant.memory_extension_standing_bytes`: 4096 by default, 8192, 16384 or 32768); left out or
-  0 means that choice, 4096 by default. A negative value, or one that is not an integer, fails the page like the other page fields. Past the budget the
+  0 means that choice, 4096 by default. A negative value, or one that is not an integer, fails the page like the other page fields. In the bounded assembly paths, past the budget the
   usual rule holds: the most important entries first, one that does not fit is left out and a smaller one after it may
-  still go (`docs/assistant/health.md` "Memory by scene", "Budgets").
+  still go (`docs/assistant/health.md` "Memory by scene", "Budgets"). The main standing channel and the opt-in dispatch
+  rule channel send every entry that passes their scene, sensitivity and applicability filters without applying this ceiling.
 - **Not filtered by scene**: answer every entry the extension would otherwise put in its text outlets. Grading by scene
   is the hub's; an extension that pre-filters only hides entries the user's rules would have let through.
 - **Bounds**: 5 seconds per call and at most 1 MB per answer. The hub follows the existing cursors to the end, with
@@ -2966,29 +2966,6 @@ The extension guest-conversation probe still answers at the catalog path for sco
 access. The schemas for the full-access catalog and detail are in
 [`schema/wire/capabilities-catalog.schema.json`](../../schema/wire/capabilities-catalog.schema.json).
 
-### Host CLI integrations
-
-`tools` installs a program for an extension. `host_integrations` instead names a command-line integration that the owner has already configured on the manager. It is not an alternative way to write an executable or a shell command: the closed integration ID is resolved by the manager, and the extension gets no binary path, profile, configuration or credential.
-
-```json
-"host_integrations": [{"id": "lark-cli", "version": ">=1.0.72 <2.0.0"}]
-```
-
-The supported integration is `lark-cli`, configured by the manager's `lark.cli` section. The owner must additionally set `lark.cli.extensions: true`; without it every request is refused. A configured binary and the manager's effective profile stay in the manager. Installing or upgrading an extension with a newly declared integration requires consent. The integration is optional: a connector can continue serving its own transport when the CLI is unavailable, but must not pretend its auxiliary reads succeeded.
-
-An RPC-speaking program calls the hub with `cli.call`. It must name exactly one declared integration in its manifest; a missing declaration, disabled integration or incompatible installed version fails closed. Input is an object with one `operation` and the bounded fields below. The answer is `{integration, result}`.
-
-| Operation | Input | Result |
-| --- | --- | --- |
-| `auth_status` | None | `{logged_in, expired, user_name?}`; no app binding, tokens or profile configuration |
-| `chats` | `limit?` (0–50; 0 uses the adapter default) | The adapter's bounded chat list |
-| `messages` | `chat_id` or `thread`, `before?`, `limit?` (0–50) | A page of messages |
-| `search` | `query`, `kind`: `messages` / `chats` / `docs` / `people`, `limit?` | `{data}`: the adapter's read-only normalized result; at most 1 MiB |
-
-`query`, chat and thread identifiers and cursors have input bounds. Unknown operations, unsupported search kinds and extra input beyond these contracts are refused. Every invocation has the adapter's bounded timeout. Errors carry only a generic code and category (`permission_denied`, `unsupported`, `rate_limited`, `timeout`, `unavailable` or `invalid_params`): raw command lines, stderr, paths and configuration never enter logs or replies.
-
-This RPC is **read-only**. Message sends and other writes remain connector actions or gated assistant commands, with their existing confirmations. Go SDK programs can call `hub.Call(ctx, "cli.call", params, &result)`.
-
 ### Sign-in (auth)
 
 When an extension needs the user to sign in to some service (scan a QR code, device code, enter a token), the manifest has `auth` and the program implements three methods; the hub turns this into the extension's sign-in state, and every client signs in with the same UI (#4507).
@@ -3959,6 +3936,7 @@ When a request goes to the extension's own HTTP (the last row of the table above
 | `X-Persona-Device` | The id of the caller's credential: a device id; for a pairing token, `pair_<hash>`; for another extension, `extension:<extension id>`; empty for the master token |
 | `X-Persona-Role` | `full` (full-access devices, including pairing tokens and the master token), `extension` (another extension, which must have `extensions.call:<id>`). Read-only devices (`answer`) get a 403 before forwarding and never reach the extension |
 | `X-Persona-Lang` | The language the hub uses to answer this request (`zh-Hans` / `en` / `ja`): the request's `Accept-Language`, or the user's language if absent |
+| `X-Persona-Answerable-Calls` | Only on the selected voice provider's application WebSocket, when the assistant has an eligible call. See [Answering an assistant call](#answering-an-assistant-call). |
 
 - Extensions decide what to open to the caller based on these headers (the voice extension restricts by `X-Persona-Role`). Requests forwarded by older versions lack these headers; the extension decides how to treat them.
 - The master token (the hub's own command line, or clients still using the master token) is `full` as before, with an empty `X-Persona-Device`; to tell it apart, check whether that header is empty.
@@ -4002,8 +3980,8 @@ The [source handler contract](source-api-handlers.md) defines the separate typed
 
 - `skills`: skill directories in the package (each with a `SKILL.md`). The hub brings them in `assistant.prepare` to the computer that runs the assistant (each skill's files only once per computer, after that only a digest;
   those the node reports as "missing" are brought again next time). The assistant's check of its directories every minute compares the skills' digests as well as the CLAUDE.md, so a skill that an upgrade changes reaches that computer within a minute even when the CLAUDE.md stays the same (#4256); other computers with an open conversation in the assistant's directory are checked the same way. The node puts them in `~/.persona/plugin-skills/<name>` and copies them into the assistant directory like built-in skills; the user's own skill with the same name takes precedence; they are removed from the assistant directory when the extension is disabled or uninstalled.
-  A skill named like a built-in that does not give way to extensions (`persona-office`) is not sent, with one exception: the
-  official office package's skill, which the hub sends with `granted` and which then takes the place of the built-in and of a
+  A skill named like a built-in that does not give way to extensions or a host-reserved name (`persona-office`) is not sent, with one exception: the
+  official office package's skill, which the hub sends with `granted` and which claims `persona-office` over any
   user's skill of that name (`docs/assistant/office.md` "From the office extension").
   In the skill list their source is `plugin`. One extension's skills total at most 8 MB.
   **Write a skill's approval wording tier-neutral**: a `SKILL.md` describes how to use its tools, what each write does and
@@ -4253,12 +4231,12 @@ skills; nothing else changes for them.
 - **Which Agents**: only Claude Code 2.1 and later started by Persona in herdr or Orca, the same as the built-in plugin.
   Codex, pi, opencode and Paseo Agents get none, nor do sessions the user opens themselves. The skills are not in the
   session skill catalog (`session.skills`), which reads only the Agent's own skill directories.
-- **Names**: a skill named like a built-in skill that does not give way to extensions (for example `persona-office`)
-  is left out, so the built-in keeps its name and its no-ask rule. Between extensions, the first in the registry's
+- **Names**: a skill named like a built-in skill that does not give way to extensions or a host-reserved name (for example `persona-office`)
+  is left out, so ungranted extensions cannot claim the name or inherit no-ask rules. Between extensions, the first in the registry's
   order keeps a name and the others' skill of that name is left out (logged). An extension's skill never gets a no-ask
-  rule: its commands ask like any other. The one exception is a built-in's place the host's own table grants
+  rule: its commands ask like any other. The one exception is a reserved name the host's own table grants
   (`assistantskills` `builtinRules`, not the manifest): the official office package's `persona-office`, with its
-  program `office`, takes the built-in's place (sent with `granted`), and that program runs without a card at the path
+  program `office`, is delivered with `granted`, and that program runs without a card at the path
   the node wrote it to; every other skill of the name is left out
   (`docs/assistant/office.md` "From the office extension").
 - **Delivery**: the manager sends each computer the whole set with `agent.skills.apply`
@@ -6567,7 +6545,7 @@ Extensions add avatars to Persona: name, avatar image (multisize PNG, optional S
 
 | Field | Rules |
 | --- | --- |
-| `id` | Avatar-package id rules (clients use it as a cache-directory name); globally unique among `looks`. `persona` and all five retired bundled IDs remain reserved (see [persona.md](../apple/persona.md)); `nwverse` belongs to the compiled hub pack and the hub's version wins. A valid disk pack with the same nonreserved id takes precedence over an extension |
+| `id` | Avatar-package id rules (clients use it as a cache-directory name); globally unique among `looks`. `persona` and all five retired bundled IDs remain reserved (see [persona.md](../apple/persona.md)). A valid disk pack (or any compiled-in hub pack) with the same nonreserved id takes precedence over an extension |
 | `name` / `names` | Source language 1–20 characters; `names` only allows `zh-Hans` / `en` / `ja`, each 1–40. Clients resolve `names[UI language]` → `names.en` → `name` |
 | `subtitle` / `subtitles` | Second line on the Settings card, ≤40 characters |
 | `avatar.sizes` | Side length (16–1024) → square PNG in the package, actual side length matching the key; at least one (bitmaps for watch, Lock Screen and places without SVG rendering) |
@@ -6586,6 +6564,7 @@ Extensions add avatars to Persona: name, avatar image (multisize PNG, optional S
   remove other elements (`script`, `foreignObject`, `style`, `image`, `a`, `animate`…) with their content; remove `on*` attributes, external `href`s, `url()` other than `url(#…)`, `javascript:`, comments and DOCTYPE; reject entities; root must be `<svg>` with `viewBox` or width/height.
   Responses also carry `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox`; web renders through `<img>`.
 - **Cache**: as with avatar packages, clients cache by `rev` (including synthesized persona.json and sanitized SVG); file URLs with the current `?rev=` return `Cache-Control: private, max-age=31536000, immutable`.
+- **On-demand manager transport**: when the hub advertises `assistantwire.Hello.look_bundles`, `extensions.report` carries only lightweight `LookRef` descriptors (metadata, content digest, and tiered marker) without inline file bytes; the hub pulls each look's validated files on demand over `HubLookBundle` (`look.bundle`) and caches the opened package in memory by digest, while stripping any legacy inline `looks[].files` before persisting `hub.extensions_report`. Older hubs without `look_bundles` continue receiving inline `Report.looks` (see [rolling-upgrade-compatibility.md](../protocol/rolling-upgrade-compatibility.md#extension-look-bundles-49279)).
 - Installing, uninstalling, upgrading or disabling an extension with avatars broadcasts `personas`.
 
 **The selected avatar is stored on the hub** (setting `look`); one hub belongs to one person, and clients follow it: `PUT /api/v1/looks/current {"id"}`, broadcasting `look` on change.
@@ -6947,7 +6926,7 @@ and the node follows (`node/plugins.go`). Reconciliation runs on computer connec
   each request opens a stream (`plugin.node.dial`, same `internal/streams` as port forwarding) to the program's socket on that computer, forwarding `/{path…}` without `Authorization` or `token`,
   with caller identity ("The hub's API", "The caller on forwarded requests");
   full-access devices only, only on extension-enabled machines; missing extension or not enabled there 404, offline machine 409, program not running / not responding 502.
-- **Calls and events**: the hub-side program calls `nodes.call {machine, method, params}`, forwarded to that computer program's extension-protocol method (enabled computers only);
+- **Calls and events**: the hub-side program calls `nodes.call {machine, method, params}` (defined in `schema/extension/machines.schema.json` with `NodesCallParams` and `NodesErrorCode`), forwarded to that computer program's extension-protocol method (enabled computers only). Go extensions call `Hub.NodesCall(ctx, wire.HubMachineID(machine), method, params, out)` and check offline refusals with `ext.IsNodeOffline(err)` (for example `onepassword` and `persona-adb`). In `exttest`, `nodes.call` is refused with `permission_denied` when the manifest declares no packaged `node` program, returns `unsupported` when `machine` or `method` is missing, and defaults to `offline` unless answered via `Host.Answer`;
   computer-program events are passed to the hub program as `node.event {machine_id, event, params}`.
 - **Programs on computers calling the hub** (`plugin.node.hub_call`): a program on a computer has no `hub_api` and no token, but it may call the hub's knowledge-base methods `kb.list`, `kb.recent`,
   `kb.get`, `kb.day`, `kb.search`, `kb.owner`, `kb.update`, `kb.put_recording`, `kb.put_doc`, `kb.put_speaker_turns`,
@@ -7070,8 +7049,8 @@ and public extension programs use `ext` directly; the conformance kit and the hu
 | Package | Contents |
 | --- | --- |
 | `wire` | Generated types: manifest, protocol frames/error codes, `initialize`, `UIParams`, View/components, `ActionResult`… (do not edit manually) |
-| `ext` | Runtime: `ext.Main(ext.Program{…})` speaks the protocol over stdin/stdout (`initialize`, `ping`, `manifest`, `not_initialized` / `wrong_protocol` / `unknown_method` / `no_contribution`), dispatches calls by namespace to `Namespaces`; `UI` routes `ui.render` / `ui.action` by contribution id (empty action result redraws); `HTTP` serves on the hub-supplied socket (`/health` answered by SDK; when the hub closes stdin or sends SIGTERM, `Main` stops accepting connections and waits up to 5 seconds for the requests in flight before it returns); `Hub.Call` / `Notify` / `Badge` / `Invalidate` / `Busy` (`host.busy`); `Hub.HostPressure(ctx)` reads `host.pressure` as a `Pressure` (thin wrapper over `Hub.Call` + `ReadPressure`, fail-open `L0` on an older hub or an unknown tier); `ReadPressure` with `MethodHostPressure` for callers that already hold a raw call outcome; `Env()` accepts three sets of env names; `Init.Info()` accepts `extension` and legacy `plugin`; errors use `*ext.Error{Code, Message}`; system placements ("System-level placements"): widgets are `Page`s with `placement: widget`, identified by `UIRequest.Widget()` / `Family()`; `Shortcuts` routes `shortcut.run` by contribution id (`ShortcutRequest` has `Values`, returns `wire.ShortcutResult{Text, View}`); `Schedules` routes `schedule.run` by job contribution id (`ScheduleRunner func(context.Context, *Hub, wire.ScheduleRunParams) (wire.ScheduleRunResult, error)`, #13402, see "Scheduled jobs (#13402)"); `(*Init).On(point, id) bool` reports whether a contribution is active in `initialize.active` (true when an older host sent no active map), used to skip a switched-off `notification_categories` id before sending |
-| `exttest` | Conformance checks in the extension's own `go test`: `exttest.Check(t, manifest, exttest.Serve(t, program))` (or `exttest.Program(t, path)` for a built program): handshake, error codes, snake_case, every `ui` contribution rendered in its slot (widgets once per `families` entry) with View checks (`schema/extension`, plus https, item/character counts and card limits), every shortcut called once through `shortcut.run` (empty values; may reject with text, not `unknown_method` / `no_contribution`), exit after stdin closes. `personad extension test` uses the hub's stricter checks (same as install/render validation) |
+| `ext` | Runtime: `ext.Main(ext.Program{…})` speaks the protocol over stdin/stdout (`initialize`, `ping`, `manifest`, `not_initialized` / `wrong_protocol` / `unknown_method` / `no_contribution`), dispatches calls by namespace to `Namespaces`; `UI` routes `ui.render` / `ui.action` by contribution id (empty action result redraws); `HTTP` serves on the hub-supplied socket (`/health` answered by SDK; when the hub closes stdin or sends SIGTERM, `Main` stops accepting connections and waits up to 5 seconds for the requests in flight before it returns); `Hub.Call` / `Notify` / `Badge` / `Invalidate` / `Busy` (`host.busy`); `Hub.NodesCall(ctx, wire.HubMachineID(machine), method, params, out)` calls `nodes.call` with typed `wire.NodesCallParams` (the machine is `wire.HubMachineID`) and `IsNodeOffline(err)` checks `wire.NodesErrorCodeOffline`; `Hub.HostPressure(ctx)` reads `host.pressure` as a `Pressure` (thin wrapper over `Hub.Call` + `ReadPressure`, fail-open `L0` on an older hub or an unknown tier); `ReadPressure` with `MethodHostPressure` for callers that already hold a raw call outcome; `Env()` accepts three sets of env names; `Init.Info()` accepts `extension` and legacy `plugin`; errors use `*ext.Error{Code, Message}`; system placements ("System-level placements"): widgets are `Page`s with `placement: widget`, identified by `UIRequest.Widget()` / `Family()`; `Shortcuts` routes `shortcut.run` by contribution id (`ShortcutRequest` has `Values`, returns `wire.ShortcutResult{Text, View}`); `Schedules` routes `schedule.run` by job contribution id (`ScheduleRunner func(context.Context, *Hub, wire.ScheduleRunParams) (wire.ScheduleRunResult, error)`, #13402, see "Scheduled jobs (#13402)"); `(*Init).On(point, id) bool` reports whether a contribution is active in `initialize.active` (true when an older host sent no active map), used to skip a switched-off `notification_categories` id before sending |
+| `exttest` | Conformance checks in the extension's own `go test`: `exttest.Check(t, manifest, exttest.Serve(t, program))` (or `exttest.Program(t, path)` for a built program): handshake, error codes, snake_case, every `ui` contribution rendered in its slot (widgets once per `families` entry) with View checks (`schema/extension`, plus https, item/character counts and card limits), every shortcut called once through `shortcut.run` (empty values; may reject with text, not `unknown_method` / `no_contribution`), exit after stdin closes; `exttest.Start` / `Host` also simulates `nodes.call` permissions (requires a packaged `node` manifest section), validates `machine`/`method` (`unsupported`), and defaults to `offline` unless `Host.Answer("nodes.call", …)` is registered. `personad extension test` uses the hub's stricter checks (same as install/render validation) |
 
 ```go
 func main() {
@@ -7377,6 +7356,38 @@ Full duplex: the phone continuously sends microphone audio (including silence); 
 This section is protocol 1. Voice-mode protocol 2 (spoken by the built-in voice extension from #3502; `start` includes `protocol: 2` and `target` binding the current chat, adding `run` / `link` frames, `resend` and target in `ready`; #3504 adds `ask`; from #3503 the extension also sends `clear` when the user interrupts; from #3505 it pauses the upstream while the bound conversation works, and `link` frames gain `paused` / `waking`; from #9290, feature `hold`, the app's `hold` frame pauses it at once while a system call is on hold, and `start` may say `surface: "call"`, which only the call's log uses) is in `docs/assistant/voice.md` section 3. Frames remain unchanged for clients not opting in; iOS only shows entry points for voice extensions whose `GET /info` reports `protocol` ≥2.
 The protocol 2 exception is feature `dictation` (#2083): `start{protocol: 2, mode: "dictation"}` has no `target`, opens one unbound text-only session per dictation, forwards only interim/final user transcripts, and discards generated replies. Its negotiation, refusal fallback and no-reconnect contract are in `docs/assistant/voice.md` ("Dictation").
 Both protocols may include `error.code`: `upstream_forbidden` (service rejected the key), `upstream_unavailable`, `upstream_failed` (disconnected, reconnect failed); the app treats unknown codes as absent.
+
+### Answering an assistant call
+
+The manager serving the upgrade discards incoming `X-Persona-*` headers. For a full-access app opening
+`GET /api/v1/extensions/{id}/ws` on the active voice contribution, it asks its own assistant for the calls the
+owner can answer. The same rule applies to every provider ID. Only calls still ringing or answered qualify.
+An answer more than five minutes old has expired. With no eligible calls the manager omits the header.
+Read-only devices, pairing tokens, other extensions, transcription, meeting audio and avatar sockets receive no call context.
+After forwarding or local fallback, the manager that actually serves the socket makes this decision from its own records.
+
+A provider running with the hub's own credential can see all eligible calls. For an extension credential,
+including one issued by a relayed manager, the assistant checks the provider's current read grant against
+each conversation's space. A call without a conversation belongs to the main space. Tags accumulated by
+a conversation do not change its space. The assistant omits calls from unresolved or unregistered spaces
+and treats an unreadable grant as no grant. If nothing remains, it omits the header. A category grant can
+allow a call here while the session list still hides its target. Binding the target still requires access
+through that list.
+
+`X-Persona-Answerable-Calls` contains a UTF-8 JSON array encoded as unpadded URL-safe base64.
+The encoded value is at most 8192 bytes. Each element carries `call_id` and `conversation_id`, an optional
+RFC 3339 `answered_at`, and only the available speech fields `purpose`, `title`, `opening_line`, `reason`, `body`
+and `severity`. Several calls can overlap because the app supplies the ID only after the upgrade.
+The manager shortens text at Unicode character boundaries before encoding. It preserves every ID, conversation
+and answer time. If those alone cannot fit, it omits the header. Treat this information as private to the handshake.
+
+For a first `start` with protocol 2 and `mode: "call"`, match `call_id` against the header and require any
+nonempty `conversation_id` to match `target.session_id`. Check the answer age again at that frame.
+Use only the matching entry for speech, ignoring any `context_packet` supplied by the app.
+Reject a missing or invalid match with fatal `call_invalid`. Other modes ignore this header.
+A ringing call can be answered between upgrade and start. State is a snapshot at upgrade, so later state
+changes are not pushed to that socket. Each new call and each reconnect opens a new socket and gets a fresh snapshot.
+The provider has no lookup by call ID and needs no extra scope.
 
 ### `GET /models`
 

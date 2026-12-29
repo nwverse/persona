@@ -17,10 +17,10 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyplan"
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -115,9 +115,10 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		_ = n.refreshHosts(ctx)
 	}
 	n.mu.Lock()
-	agents := make(map[string]host.Agent, n.panes.AgentCount())
+	v := n.panes.View()
+	agents := make(map[string]host.Agent, v.AgentCount())
 	curTraexLive := map[string]bool{}
-	for id, agent := range n.panes.Agents() {
+	for id, agent := range v.Agents() {
 		agents[id] = agent
 		if agent.Agent == traexAgent {
 			curTraexLive[id] = true
@@ -130,7 +131,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		}
 	}
 	n.traexLive = curTraexLive
-	onList := n.panes.OnAgentsListSnapshot() // replaced whole on every scan commit, never changed in place
+	onList := v.OnAgentsListSnapshot() // replaced whole on every scan commit, never changed in place
 	n.mu.Unlock()
 	n.missingTranscripts.keepOnly(func(id string) bool { _, live := agents[id]; return live })
 
@@ -213,7 +214,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		if a.Agent == "codex" && isCodexWaitID(id) { // opened with no first message: no thread, no transcript yet (codex_waiting.go)
 			n.placeIn(&s, a)
 			codexWaitRow(&s, a)
-			if w := n.codexWaitByID(id); w != nil {
+			if w := n.panes.View().WaitByID(id); w != nil {
 				s.UpdatedAt = w.Began().UTC()
 				if w.Manual() && s.HerdrTabName() != "" {
 					s.Title = s.HerdrTabName()
@@ -319,6 +320,12 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		}
 		if !onList[id] { // the list's prompt is no suggestion of its
 			s.Suggestion = n.noteStatus(id, a.Agent, a.PaneID, s.Status) // suggestion.go
+			if nodeassistant.CodexAppServerSuggestionEligible(s.Suggestion, a.Agent, s.CodexRoute, codexRouteAppServer, s.Status) {
+				s.Suggestion = n.suggests.Text(id)
+				if s.Suggestion == "" && n.suggests.Pending(id) {
+					s.SetNativeSuggestionPending(true)
+				}
+			}
 			if a.Agent == "claude" {
 				n.atRest(id, s.Status)
 			}
@@ -750,9 +757,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			}
 		}
 	}
-	port := bgw9bPort{n: n, pass: pass}
-	flow, procs := claude.NewBgFlow(port), port.LiveClaudes()
-	for _, s := range flow.SessionsIn(procs, out, seen, livePanes, outsidePaneGrace, paneClaudeForget) { // claudes outside Persona's panes (claudebg.go)
+	for _, s := range n.claudeSessions(n.liveClaudesIn(pass), out, seen, livePanes, pass) { // claudes outside Persona's panes (claudebg.go)
 		out = append(out, s)
 		seen[s.SessionID] = true
 	}
@@ -1096,38 +1101,6 @@ func (n *Node) applySubagentState(s *proto.Session, parentSID, parentMID, origin
 		s.A2ATaskID(),
 		cmp.Or(s.SubagentOrigin(), origin),
 	)
-}
-
-func (n *Node) recordStartSubagent(s *proto.Session, parentSID, parentMID, origin string) {
-	if s == nil || s.SessionID == "" {
-		return
-	}
-	if n.state != nil {
-		found := false
-		n.state.update(s.SessionID, func(st *sessionState) bool {
-			found = true
-			if st.IsSubagent && st.ParentSessionID == parentSID && st.ParentMachineID == parentMID && st.SubagentOrigin == origin {
-				return false
-			}
-			st.IsSubagent = true
-			st.ParentSessionID = parentSID
-			st.ParentMachineID = parentMID
-			st.SubagentOrigin = origin
-			return true
-		})
-		if !found {
-			n.state.put(s.SessionID, sessionState{
-				Launcher:        s.Launcher,
-				Cwd:             s.Cwd,
-				StartedAt:       time.Now().UTC(),
-				IsSubagent:      true,
-				ParentSessionID: parentSID,
-				ParentMachineID: parentMID,
-				SubagentOrigin:  origin,
-			})
-		}
-	}
-	n.applySubagentState(s, parentSID, parentMID, origin)
 }
 
 func snippet(s string) string {

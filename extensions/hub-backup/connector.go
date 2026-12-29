@@ -19,6 +19,8 @@ const (
 func (s *service) connectorHandler() ext.Handler {
 	return ext.Methods{
 		"status":        ext.Method(s.connStatus),
+		"tools.list":    ext.Method(s.connToolsList),
+		"tools.call":    ext.Method(s.connToolsCall),
 		"inbox.collect": ext.Method(s.connInboxCollect),
 		"inbox.settle":  ext.Method(s.connInboxSettle),
 	}.For(ConnectorID)
@@ -52,7 +54,7 @@ func (s *service) connStatus(ctx context.Context, _ wire.ConnectorParams) (wire.
 		// backup failure, staleness, and degradation alerts (extmgr/inbox_read.go skips
 		// connectors whose state is "error").
 		st.State = wire.ConnectorStateOk
-		if summary := summarizeProblems(report.Problems); summary != "" {
+		if summary := summarizeProblems(report.Problems, cfg); summary != "" {
 			st.Account = truncateRunes(fmt.Sprintf("%s · %s", healthLabel(words, report.Health), summary), 160)
 		}
 		if report.SandboxHint {
@@ -76,7 +78,7 @@ func (s *service) connInboxCollect(ctx context.Context, _ wire.ConnectorParams) 
 
 	words := wordsFor(s.currentLocale())
 	title := alertTitle(words, report.Health)
-	preview := summarizeProblems(report.Problems)
+	preview := summarizeProblems(report.Problems, cfg)
 	if preview == "" {
 		preview = healthLabel(words, report.Health)
 	}
@@ -148,7 +150,7 @@ func alertTitle(words copyTable, h HealthState) string {
 	}
 }
 
-func summarizeProblems(problems []Problem) string {
+func summarizeProblems(problems []Problem, cfg Config) string {
 	if len(problems) == 0 {
 		return ""
 	}
@@ -157,10 +159,12 @@ func summarizeProblems(problems []Problem) string {
 		if i >= 3 {
 			break
 		}
+		detail := redactToolDetail(p.Detail, cfg)
 		if p.Command != "" {
-			parts = append(parts, fmt.Sprintf("%s: %s", p.Command, p.Detail))
+			cmd := truncateRunes(RedactToolTextForConfig(p.Command, cfg), 64)
+			parts = append(parts, fmt.Sprintf("%s: %s", cmd, detail))
 		} else {
-			parts = append(parts, p.Detail)
+			parts = append(parts, detail)
 		}
 	}
 	return truncateRunes(strings.Join(parts, "; "), 240)
@@ -171,16 +175,18 @@ func formatAlertContext(words copyTable, report BackupReport, cfg Config) string
 	fmt.Fprintf(&b, "%s: %s\n", words.text("status_label"), healthLabel(words, report.Health))
 	fmt.Fprintf(&b, "%s: %s (%s)\n", words.text("last_success"), formatTimestamp(report.LastSuccess), formatAge(words, report.LastSuccess, report.EvaluatedAt))
 	if report.SnapshotID != "" {
-		fmt.Fprintf(&b, "%s: %s\n", words.text("snapshot"), report.SnapshotID)
+		fmt.Fprintf(&b, "%s: %s\n", words.text("snapshot"), truncateRunes(RedactToolTextForConfig(report.SnapshotID, cfg), 80))
 	}
 	if len(report.Problems) > 0 {
 		b.WriteString(words.text("sec_problems"))
 		b.WriteString(":\n")
 		for _, p := range report.Problems {
+			detail := redactToolDetail(p.Detail, cfg)
 			if p.Command != "" {
-				fmt.Fprintf(&b, "- [%s] %s: %s\n", p.Code, p.Command, p.Detail)
+				cmd := truncateRunes(RedactToolTextForConfig(p.Command, cfg), 64)
+				fmt.Fprintf(&b, "- [%s] %s: %s\n", p.Code, cmd, detail)
 			} else {
-				fmt.Fprintf(&b, "- [%s] %s\n", p.Code, p.Detail)
+				fmt.Fprintf(&b, "- [%s] %s\n", p.Code, detail)
 			}
 		}
 	}

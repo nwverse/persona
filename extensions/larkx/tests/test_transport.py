@@ -62,6 +62,147 @@ class TransportTest(unittest.TestCase):
         self.backend.outbound_chat.return_value = {"scope": "group"}
         self.assertEqual(self.c.outbound_prepare(self.p)["options"][0]["chat_scope"], "group")
 
+    def inbox_reply(self):
+        self.c.store.touch_chat("6001", "group", time.time())
+        self.backend.is_thread_chat = mock.Mock(return_value=False)
+        self.backend.chat_infos = mock.Mock(return_value={"6001": {"open_chat_id": "oc_example", "kind": "group"}})
+        group = {"scope": "group", "name": "Example", "open_chat_id": "oc_example"}
+        self.backend.outbound_chat.side_effect = lambda chat: group if chat in ("6001", "6002") else {"scope": "unknown"}
+        return dict(self.p, channel="lark", target="oc_example", reply_to="om_example")
+
+    def test_inbox_reply_prepares_a_plain_message_and_sends_once(self):
+        p = self.inbox_reply()
+        changes = self.c.store._db.total_changes
+        opt = self.c.outbound_prepare(p)["options"][0]
+        self.assertFalse(opt.get("disabled"), opt)
+        self.assertEqual((opt["identity"], opt["chat_scope"], opt["resolved_target"]), ("user", "group", "6001"))
+        self.assertIn("without quoting", opt["hint"])
+        self.backend.hook_locale = lambda: ("feishu", "zh-Hans")
+        self.assertIn("不会引用", self.c.outbound_prepare(p)["options"][0]["hint"])
+        probe = dict(p)
+        del probe["text"]
+        for discovery in (probe, dict(p, text="")):
+            self.assertEqual(self.c.outbound_prepare(discovery)["options"][0]["option_key"], opt["option_key"])
+        self.assertEqual(self.c.store._db.total_changes, changes)
+        self.assertEqual(self.backend.sent, [])
+        req = dict(p, option_key=opt["option_key"], resolved_target="6001", request_key="inbox-reply")
+        self.assertEqual(self.c.outbound_send(req)["outcome"], "refused")
+        self.assertEqual(self.c.outbound_send(dict(req, reply_in_thread=True))["outcome"], "refused")
+        del req["reply_to"]  # The hub drops the foreign reference before dispatch.
+        self.assertEqual(self.c.outbound_send(dict(req, text=""))["outcome"], "refused")
+        self.assertEqual(self.c.outbound_send(req)["outcome"], "sent")
+        self.assertEqual(self.c.outbound_send(req)["outcome"], "already_delivered")
+        self.assertEqual(self.backend.sent, [("6001", p["text"], None)])
+        self.backend.outbound_user_dm.assert_not_called()
+
+    def test_inbox_reply_requires_one_exact_match(self):
+        p = self.inbox_reply()
+        self.c.store.touch_chat("6002", "group", time.time())
+        match = {"open_chat_id": "oc_example", "kind": "group"}
+        for infos in ({}, {"6001": dict(match, open_chat_id="oc_other")}, {"6001": match, "6002": match}):
+            with self.subTest(infos=infos):
+                self.backend.chat_infos.return_value = infos
+                self.assertTrue(self.c.outbound_prepare(p)["options"][0]["disabled"])
+        self.backend.search.assert_not_called()
+        self.backend.create_chat.assert_not_called()
+
+    def test_inbox_reply_rechecks_binding_and_visibility_at_dispatch(self):
+        p = self.inbox_reply()
+        opt = self.c.outbound_prepare(p)["options"][0]
+        self.assertFalse(opt.get("disabled"), opt)
+        req = dict(p, option_key=opt["option_key"], resolved_target="6001", request_key="inbox-changed")
+        del req["reply_to"]
+        self.assertEqual(self.c.outbound_send(dict(req, resolved_target="6002"))["outcome"], "refused")
+        with mock.patch.object(self.c, "_account_id", "another_owner"):
+            self.assertEqual(self.c.outbound_send(req)["outcome"], "refused")
+        with mock.patch.object(self.c, "inbox_exclude_chats", frozenset({"6001"})):
+            self.assertTrue(self.c.outbound_prepare(p)["options"][0]["disabled"])
+            self.assertEqual(self.c.outbound_send(req)["outcome"], "refused")
+        self.backend.outbound_chat.side_effect = None
+        for scope, open_id in (("unknown", "oc_example"), ("group", "oc_other"), ("group", "")):
+            with self.subTest(scope=scope, open_id=open_id):
+                self.backend.outbound_chat.return_value = {"scope": scope, "open_chat_id": open_id}
+                self.assertTrue(self.c.outbound_prepare(p)["options"][0]["disabled"])
+                self.assertEqual(self.c.outbound_send(req)["outcome"], "refused")
+        self.assertEqual(self.backend.sent, [])
+
+    def test_inbox_reply_does_not_enable_threads_or_native_quotes(self):
+        p = self.inbox_reply()
+        for request in (dict(p, reply_in_thread=True), dict(self.p, reply_to="7001"),
+                        dict(p, channel="larkx"), dict(p, reply_to="invalid"),
+                        dict(p, text="@Example", mentions=[{"ref": "ou_example", "name": "Example"}])):
+            self.assertTrue(self.c.outbound_prepare(request)["options"][0]["disabled"])
+        self.backend.chat_infos.assert_not_called()
+        self.backend.is_thread_chat.return_value = True
+        self.assertTrue(self.c.outbound_prepare(p)["options"][0]["disabled"])
+
+    def test_verified_source_chat_is_not_a_user_or_a_native_quote(self):
+        # No recent chat and no openChatId on the returned metadata.
+        self.backend.outbound_chat.return_value = {"scope": "group", "name": "Example", "plain_chat": True}
+        self.backend.is_thread_chat = mock.Mock(return_value=False)
+        request = dict(self.p, channel="lark", reply_to="source-chat-reply")
+        opt = self.c.outbound_prepare(request)["options"][0]
+        self.assertFalse(opt.get("disabled"), opt)
+        self.assertEqual((opt["identity"], opt["resolved_target"], opt["chat_scope"]), ("user", "6001", "group"))
+        self.assertIn("without quoting", opt["hint"])
+        self.assertEqual(self.c.outbound_prepare(dict(request, text=""))["options"][0]["option_key"], opt["option_key"])
+        self.assertEqual(self.backend.sent, [])
+        send = dict(request, option_key=opt["option_key"], resolved_target="6001", request_key="source-chat")
+        self.assertEqual(self.c.outbound_send(send)["outcome"], "refused")
+        del send["reply_to"]
+        with mock.patch.object(self.c, "inbox_exclude_chats", frozenset({"6001"})):
+            self.assertEqual(self.c.outbound_send(send)["outcome"], "refused")
+        with mock.patch.object(self.c, "_account_id", "other"):
+            self.assertEqual(self.c.outbound_send(send)["outcome"], "refused")
+        self.assertEqual(self.c.outbound_send(send)["outcome"], "sent")
+        self.assertEqual(self.c.outbound_send(send)["outcome"], "already_delivered")
+        self.assertEqual(self.backend.sent, [("6001", request["text"], None)])
+        self.backend.outbound_user_dm.assert_not_called()
+
+    def test_source_probe_checks_the_numeric_chat_even_without_an_open_id(self):
+        backend = RealBackend("", "", "test")
+        client = backend._client = mock.Mock()
+        self.c.backend = backend
+        client.is_thread_chat.return_value = False
+        client.send_msg.return_value = "remote_fixture_message"
+        p = dict(self.p, channel="lark", reply_to="source-chat-reply")
+        chat = {"id": "6001", "type": "GROUP", "name": "Example"}
+        client.get_chat_info.return_value = chat
+        prepared = self.c.outbound_prepare(p)
+        self.assertNotIn("canonical_target", prepared)
+        opt = prepared["options"][0]
+        self.assertEqual(opt["resolved_target"], "6001")
+        req = dict(self.p, channel="lark", option_key=opt["option_key"], resolved_target="6001", request_key="mapped")
+        for change in ({"id": "6002"}, {"type": "P2P"}, {"chatMode": "THREAD_V2"}, {"type": 3}):
+            with self.subTest(change=change):
+                client.get_chat_info.return_value = dict(chat, **change)
+                self.assertEqual(self.c.outbound_send(req)["outcome"], "refused")
+        client.send_msg.assert_not_called()
+        client.api.assert_not_called()
+        client.get_chat_info.return_value = chat
+        self.assertEqual(self.c.outbound_send(req)["outcome"], "sent")
+        client.send_msg.assert_called_once_with(p["text"], "6001", root_id=None)
+
+    def test_verified_source_chat_refuses_unverified_or_threaded_targets(self):
+        p = dict(self.p, channel="lark", reply_to="source-chat-reply")
+        self.backend.outbound_chat.return_value = {"scope": "owner_dm", "plain_chat": True}
+        self.backend.is_thread_chat = mock.Mock(return_value=False)
+        opt = self.c.outbound_prepare(p)["options"][0]
+        self.assertFalse(opt.get("disabled"), opt)
+        for change in ({"reply_in_thread": True}, {"reply_to": "cross-channel-reply"}, {"target": "01"},
+                       {"channel": "larkx"}, {"reply_to": "om_other"}, {"source_account": "another"}):
+            self.assertTrue(self.c.outbound_prepare(dict(p, **change))["options"][0]["disabled"])
+        with mock.patch.object(self.c, "inbox_exclude_direct_chats", True):
+            self.assertTrue(self.c.outbound_prepare(p)["options"][0]["disabled"])
+        send = dict(p, option_key=opt["option_key"], resolved_target="6001", request_key="dm-check")
+        del send["reply_to"]
+        for metadata in ({"scope": "unknown"}, {"scope": "group", "plain_chat": False}):
+            self.backend.outbound_chat.return_value = metadata
+            self.assertTrue(self.c.outbound_prepare(p)["options"][0]["disabled"])
+            self.assertEqual(self.c.outbound_send(send)["outcome"], "refused")
+        self.backend.outbound_user_dm.assert_not_called()
+        self.assertEqual(self.backend.sent, [])
+
     def test_unknown_destination_disabled_and_refused(self):
         req = self.request()
         for scope in ("unknown", "", "bot_dm", None):
@@ -221,6 +362,39 @@ class TransportTest(unittest.TestCase):
         self.assertEqual(sum(r["outcome"] == "sent" for r in results), 1)
         self.assertTrue(all(r["outcome"] in ("sent", "unknown", "already_delivered") for r in results))
         self.assertEqual(len(self.backend.sent), 1)
+
+    def test_inbox_open_id_requires_live_metadata_from_the_same_chat(self):
+        backend = RealBackend("", "", "test")
+        client = backend._client = mock.Mock()
+        self.c.backend = backend
+        self.c.store.touch_chat("6001", "dm", time.time())
+        p = dict(self.p, channel="lark", target="oc_example", reply_to="om_message")
+        chat = {"id": "6001", "type": "P2P", "openChatId": "oc_example", "name": "Example"}
+        client.api.return_value = {"chats": {"6001": chat}}
+        client.get_chat_info.return_value = chat
+        client.is_thread_chat.return_value = False
+        client.send_msg.return_value = "remote_fixture_message"
+        prep = self.c.outbound_prepare(p)
+        opt = prep["options"][0]
+        self.assertNotIn("canonical_target", prep)
+        self.assertEqual(opt["chat_scope"], "owner_dm")
+        client.api.assert_called_once_with("chats.PullChatsByIdsRequest", {"chatIds": ["6001"]})
+        client.get_chat_info.assert_called_once_with("6001")
+        req = dict(p, option_key=opt["option_key"], resolved_target="6001", request_key="dm-reply")
+        del req["reply_to"]
+        for change in ({"id": "6002"}, {"openChatId": "oc_other"}, {"type": 3}, {"type": "TOPIC_GROUP"},
+                       {"type": 2, "chatMode": "THREAD_V2"}, {"type": 2, "chatMode": 3},
+                       {"type": 2, "chatMode": "THREAD"}, {"isP2pAi": True}):
+            with self.subTest(change=change):
+                client.get_chat_info.return_value = dict(chat, **change)
+                self.assertTrue(self.c.outbound_prepare(p)["options"][0]["disabled"])
+                self.assertEqual(self.c.outbound_send(req)["outcome"], "refused")
+        client.get_chat_info.return_value = chat
+        with mock.patch.object(self.c, "inbox_exclude_direct_chats", True):
+            self.assertEqual(self.c.outbound_send(req)["outcome"], "refused")
+        client.send_msg.assert_not_called()
+        self.assertEqual(self.c.outbound_send(req)["outcome"], "sent")
+        client.send_msg.assert_called_once_with(p["text"], "6001", root_id=None)
 
     def test_real_backend_protocol_path_uses_read_only_metadata_then_one_send(self):
         backend = RealBackend("", "", "test")

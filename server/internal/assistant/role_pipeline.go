@@ -73,7 +73,7 @@ func (s *Service) hydrateTodoRolePipelines(ctx context.Context, list []listedTod
 	if !s.rolePipelineOn(ctx) {
 		return nil
 	}
-	_, err := s.todoFactsOf(ctx, list, s.location(ctx), s.todoViewNow())
+	_, err := s.todoFactsOf(ctx, list, s.location(ctx), s.viewBook.Now())
 	return err
 }
 
@@ -375,6 +375,9 @@ func (s *Service) resolveRoleWorker(ctx context.Context, t Todo, d assistantwire
 	if err != nil {
 		return resolved, nil, err
 	}
+	if d.ReadonlyWork { // its message says so; a role that is only limited to plan is not told, so nothing loosens it
+		resolved = resolved.WithReadonlyMode(s.followupReadonlyMode(ctx, t))
+	}
 	if !d.ReadonlyWork && d.LegacyPermissionMode != "" && (resolved.EffectiveLegacyMode() != d.LegacyPermissionMode || !fit.SupportsPermissionMode(d.LegacyPermissionMode) || resolved.Capability == "readonly") {
 		return resolved, nil, permconfirm.ErrExecutionPermissionChanged
 	}
@@ -403,14 +406,9 @@ func (s *Service) resolveRoleWorker(ctx context.Context, t Todo, d assistantwire
 	return resolved, pick, nil
 }
 func (s *Service) startRoleWorker(ctx context.Context, t Todo, resolved assistantwire.ResolvedLaunchWire, pick *models.TierPick, confirmed *PlanTask, prompt, title string, key proto.StartIdempotencyKey) (proto.Session, error) {
-	params := map[string]any{"prompt": s.withRoleInstruction(ctx, resolved.Runtime, prompt, pick), "tab_name": localTabName(title), "cwd": resolved.Workdir}
+	params := rolepipeline.WorkerParams(resolved, pick != nil && pick.Tier.Readonly, func() dispatchcap.TaskLauncher { return s.models().StartAgentForResolved(ctx, resolved) }, key)
+	params["prompt"], params["tab_name"] = s.withRoleInstruction(ctx, resolved.Runtime, prompt, pick), localTabName(title)
 	agentnaming.SetExplicitStartTitle(params, title)
-	if key != "" {
-		params["idempotency_key"] = key
-	}
-	if resolved.Capability == "readonly" {
-		params["readonly"] = true
-	}
 	if bc := proto.MergeBoundaryConstraints(resolved.BoundaryConstraints, s.todoBoundaryConstraints(t.ID, confirmed)); bc.Active() {
 		resolved.BoundaryConstraints, params[proto.ParamBoundaryConstraints] = bc, bc
 	}
@@ -538,7 +536,7 @@ func (s *Service) readRolePipelineTask(ctx context.Context, id string, doc *assi
 	ids, _ := s.todoDetailNeighborhood(id, false)
 	unavailable := rolepipeline.TaskFacts{ReadFailed: true}
 	// The list tolerates an unavailable decision ledger by omitting asks. An action cannot.
-	if _, readable, _ := s.askCopyReadable(id); !ok || ids == nil || !readable {
+	if _, readable, _ := s.accept.Read(id); !ok || ids == nil || !readable {
 		return unavailable, nil
 	}
 	legacy := !rolepipeline.TaskRoute(ctx)
@@ -927,7 +925,7 @@ func (h personalHost) CheckRecovered(ctx context.Context, ss assistantwire.RoleP
 	if err != nil || confirmed == nil {
 		return err
 	}
-	if ss.Cwd != taskRunDir(*confirmed) || string(ss.MachineID) != confirmed.Machine {
+	if !rolepipeline.SameStagePath(ss.Cwd, taskRunDir(*confirmed)) || string(ss.MachineID) != confirmed.Machine {
 		return permconfirm.ErrExecutionPermissionChanged
 	}
 	sess, _ := h.s.nodeSession(string(ss.MachineID), string(ss.SessionID))

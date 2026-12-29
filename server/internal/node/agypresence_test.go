@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -61,7 +62,7 @@ func TestHerdrCoreAgyTerminal(t *testing.T) {
 	byStatus := herdrcore.Terminal{Address: "t51", Cwd: "/w", Status: &herdrcore.Status{App: "antigravity", State: "done"},
 		Foreground: &herdrcore.Foreground{Pid: 42, Name: "agy", Argv: []string{"agy"}}}
 	a := fromTerminal(byStatus)
-	if a.Agent != agyAgent || a.AgentStatus != proto.StatusDone || reportedAgyConversation(a) != agyTestID {
+	if a.Agent != agyAgent || a.AgentStatus != proto.StatusDone || panebind.ReportedConversation(a) != agyTestID {
 		t.Fatalf("status antigravity: %+v session %+v", a, a.AgentSession)
 	}
 	byProgram := herdrcore.Terminal{Address: "t52", Cwd: "/w", Foreground: &herdrcore.Foreground{Pid: 7, Argv: []string{"/usr/local/bin/agy"}}}
@@ -76,10 +77,8 @@ func TestHerdrCoreAgyTerminal(t *testing.T) {
 
 	n, _, _ := herdrNode(t)
 	id := otherSession(a)
-	n.mu.Lock()
-	seedLiveAgentLocked(n, id, a)
-	n.hostBook.AcceptAnswer(host.HerdrCore, 1, []host.Agent{a}, nil)
-	n.mu.Unlock()
+	seedLiveAgent(n, id, a)
+	seedHostAnswer(n, host.HerdrCore, 1, []host.Agent{a}, nil)
 	if got := n.agyConversation(id, a.PaneID); got != agyTestID {
 		t.Fatalf("herdr-core pane conversation %q, want %q", got, agyTestID)
 	}
@@ -507,7 +506,7 @@ func TestOrcaAgyPanePresenceMergesCompanionRow(t *testing.T) {
 			args += fmt.Sprintf("%d S+ 01:00 agy\n", pid)
 			env += fmt.Sprintf("%d agy ORCA_PANE_KEY=%s\n", pid, pane)
 		}
-		procs.set(pane, parseOrcaPSEnv(env, parseOrcaPSArgs(args, time.Now()), nil)[pane]...)
+		procs.set(pane, orca.ParsePSEnv(env, orca.ParsePSArgs(args, time.Now()), nil)[pane]...)
 	}
 	setProcesses(4242)
 	paneRow := otherSession(host.Agent{Agent: agyAgent, PaneID: paneID})

@@ -114,12 +114,20 @@ internal fun rememberChatPageRequests(key: SessionKey, chrome: ChatChromeBinding
     }
     // Agent chats keep their stack. The Assistant's pager combines its own cards and its tasks' entries (#12858).
     val assistantChat = renderStyle == ChatRenderStyle.Assistant
-    val decisions = remember(assistantChat, requests, taps, allRequests, key, taskKeys, taskTodos, sessionList) {
+    // The main conversation also answers the cards passed up to the owner from the other Persona conversations: a
+    // direction may be known before its row is read.
+    val main by (tasks?.mainConversation ?: remember { kotlinx.coroutines.flow.MutableStateFlow<String?>(null) }).collectAsStateWithLifecycle()
+    val isMain = key.sessionId == (main ?: chrome.mainConversation)
+    val passedUpFrom = remember(isMain, sessionList, session?.manager, chrome.leaderConversations, key) {
+        if (!isMain) emptySet() else persona.core.domain.tasks.otherConversations(sessionList, key.sessionId, session?.manager, null) +
+            (chrome.leaderConversations - key.sessionId)
+    }
+    val decisions = remember(assistantChat, requests, taps, allRequests, key, taskKeys, taskTodos, sessionList, passedUpFrom) {
         if (!assistantChat) emptyList() else toDecideCards(
             // Own cards come from the unfiltered home list: side-folded or task-homed requests must still surface in
             // To Decide instead of being dropped by the page/task filter applied to `requests` (review P1).
             taps.shown(allRequests).filter { it.homeKey == key },
-            taps.shown(allRequests), taskKeys,
+            taps.shown(allRequests).filter { GroupKeys.namespaceOf(it.machineId) == GroupKeys.namespaceOf(key.machineId) }, taskKeys, passedUpFrom,
         ) { card ->
             val raw = GroupKeys.rawKey(card.sessionKey)
             taskTodos.firstOrNull { todo -> todo.activeAgents.any { it.key == raw } }?.title?.takeIf(String::isNotBlank)
@@ -138,7 +146,7 @@ internal fun rememberChatPageRequests(key: SessionKey, chrome: ChatChromeBinding
         kotlinx.coroutines.flow.MutableStateFlow(emptyMap<String, ComposerDelivery>())
     }).collectAsStateWithLifecycle()
     return ChatPageRequests(machine, tapsState, interactionFeedbackState, answeredHereState, offerNextState, tasks,
-        taskTodosState, taskKeys, taskAgentSessionsState, requests, assistantChat, decisions, messages,
+        taskTodosState, taskKeys, taskAgentSessionsState, requests, assistantChat, decisions, passedUpFrom, messages,
         composerDeliveriesState)
 }
 
@@ -156,6 +164,8 @@ internal class ChatPageRequests(
     val requests: List<Interaction>,
     val assistantChat: Boolean,
     val decisions: List<ToDecideCard>,
+    /** The Persona conversations whose passed-up cards the main conversation shows too; empty in any other. */
+    val passedUpFrom: Set<String>,
     val messages: List<OutboxMessage>,
     val composerDeliveries: State<Map<String, ComposerDelivery>>,
 )
@@ -330,6 +340,7 @@ internal fun rememberChatPageTrays(key: SessionKey, chrome: ChatChromeBindings, 
     val traySendingState = remember(key) { mutableStateOf(false) }
     val trayPlanState = remember(key) { mutableStateOf<persona.core.contracts.TaskPlan?>(null) }
     val traySendIds = remember(chrome.inboxScope, chrome.inboxTrays) { mutableMapOf<AssistantInboxDraft, String>() }
+    val pendingTraySendState = remember(key) { mutableStateOf<persona.core.domain.tasks.TrayDraft?>(null) }
     val trayDraftSource = remember(chrome.inboxTrays, chrome.inboxScope) {
         chrome.inboxScope?.let { chrome.inboxTrays?.drafts(it) } ?: kotlinx.coroutines.flow.flowOf(emptyList())
     }
@@ -413,7 +424,8 @@ internal fun rememberChatPageTrays(key: SessionKey, chrome: ChatChromeBindings, 
         }
     }
     return ChatPageTrays(assistantTrays, trayApprovingState, traySendingState, trayPlanState, traySendIds,
-        inboxDraftsState, foldsBackground, supervisingConversation, backgroundFoldRequest, timelinePolicy)
+        inboxDraftsState, foldsBackground, supervisingConversation, backgroundFoldRequest, timelinePolicy,
+        pendingTraySendState)
 }
 
 /** What [rememberChatPageTrays] hands back to ChatPage: plain values, and the state objects ChatPage reads and writes. */
@@ -429,6 +441,8 @@ internal class ChatPageTrays(
     val backgroundFoldRequest: persona.core.contracts.api.BackgroundFoldRequest =
         persona.core.contracts.api.BackgroundFoldRequest.Legacy(foldsBackground),
     val timelinePolicy: persona.core.domain.tasks.TimelineReadPolicy? = null,
+    /** Draft awaiting the full-body SendAsYouDialog before any tray send leaves the device (U1-V2). */
+    val pendingTraySend: MutableState<persona.core.domain.tasks.TrayDraft?> = mutableStateOf(null),
 )
 
 /** ChatPage's lines: the projection as presented, with task cards, subagents and model changes (moved as is). */

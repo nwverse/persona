@@ -46,6 +46,7 @@ import type {
   UIPlacementPlanChange,
   UIPlacementRegionID,
   UIPlacementScope,
+  UIPlacementTimelineClassID,
   UIPlacementTimelinePlanChange,
   UIPlacementTimelinePosition,
 } from '../models/UIPlacementsWire';
@@ -67,15 +68,17 @@ import { ComposerModelLabel } from './ComposerModelLabel';
 import { SidebarLayoutSettings } from './SidebarLayoutSettings';
 import { LayoutMoveButtons } from './LayoutMoveButtons';
 
-const secondaryGroups: SecondaryPlacementGroup[] = ['inbox', 'tasks', 'agents', 'terminal', 'files', 'headerMenu'];
+const secondaryGroups: SecondaryPlacementGroup[] = ['inbox', 'tasks', 'agents', 'terminal', 'files', 'headerMenu', 'shell', 'devices'];
 function groupLabel(group: SecondaryPlacementGroup): string {
   if (group === 'tasks') return 'conversation_layout_tasks';
   if (group === 'headerMenu') return 'conversation_layout_header';
+  if (group === 'shell') return 'conversation_layout_shell';
+  if (group === 'devices') return 'phone_machines';
   return group;
 }
 
 interface PendingTimelineEdit {
-  readonly classId: HarmonyTimelineClassRow['classId'];
+  readonly classId: UIPlacementTimelineClassID;
   readonly position: UIPlacementTimelinePosition;
   readonly summary: string;
 }
@@ -90,6 +93,7 @@ export struct ConversationLayoutSettings {
   @Local private expandedGroup: SecondaryPlacementGroup | undefined = undefined;
   @Local private styleOpen: boolean = false;
   @Local private pendingStyle: ComposerModelVariant | undefined = undefined;
+  @Local private backgroundFoldOwner: string = '';
   @Local private styleInset: number = 0;
   @Local private overallInset: number = 0;
   @Local private overallOpen: boolean = false;
@@ -502,9 +506,19 @@ export struct ConversationLayoutSettings {
     }
   }
 
+  private canEditBackgroundFold(): boolean {
+    const status = this.model.publicPlacementEditorStatus;
+    return this.active && this.model.connected && this.model.viewerRole === 'full' &&
+      this.backgroundFoldOwner !== this.editorKey() &&
+      (this.model.demo || status === 'legacy' || placementEditorWritable(status));
+  }
+
   private async editBackgroundFold(folded: boolean): Promise<void> {
-    if (!this.active || !this.model.connected || this.model.viewerRole !== 'full') return;
-    await this.model.setBackgroundFolded(folded, this.formFactor);
+    if (!this.canEditBackgroundFold()) return;
+    const owner = this.editorKey();
+    this.backgroundFoldOwner = owner;
+    try { await this.model.setBackgroundFolded(folded, this.formFactor); }
+    finally { if (this.backgroundFoldOwner === owner) this.backgroundFoldOwner = ''; }
   }
 
   private edit(row: UIPlacementRow, index: number, key: string, section: LayoutSection): void {
@@ -729,7 +743,7 @@ export struct ConversationLayoutSettings {
         .attributeModifier(SelectStyles.inline)
         .selected(this.model.backgroundFoldEnabled() ? 0 : 1)
         .value(this.backgroundFoldLabel(this.model.backgroundFoldEnabled()))
-        .enabled(this.active && this.model.connected && this.model.viewerRole === 'full')
+        .enabled(this.canEditBackgroundFold())
         .accessibilityText(tr('background_activity') + ' · ' +
           this.backgroundFoldLabel(this.model.backgroundFoldEnabled()))
         .accessibilityDescription(tr('conversation_layout_background_activity_hint'))
@@ -910,7 +924,7 @@ export struct ConversationLayoutSettings {
         if (this.timelineEditor && this.timelineEditor.inactiveChoices.length > 0) {
           this.sectionHeading('timeline_takeover_inactive_heading')
           Column() {
-            ForEach(this.timelineEditor.inactiveChoices, (choice: HarmonyTimelineInactiveChoice, index: number) => {
+            ForEach(Array.from(this.timelineEditor.inactiveChoices), (choice: HarmonyTimelineInactiveChoice, index: number) => {
               if (index > 0) Divider().strokeWidth(Tokens.divider).color(Colors.divider)
               Text(this.timelineInactiveChoiceLabel(choice))
                 .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
@@ -947,7 +961,7 @@ export struct ConversationLayoutSettings {
       if (this.timelineEditor) {
         if (this.timelineEditor.needsTakeover) this.detail('timeline_takeover_all_assistants_notice')
         Column() {
-          ForEach(this.timelineEditor.rows, (row: HarmonyTimelineClassRow, index: number) => {
+          ForEach(Array.from(this.timelineEditor.rows), (row: HarmonyTimelineClassRow, index: number) => {
             if (index > 0) Divider().strokeWidth(Tokens.divider).color(Colors.divider)
             this.timelineClassRow(row, this.editorKey())
           }, (row: HarmonyTimelineClassRow) => this.editorKey() + ':' + row.classId + ':' +
@@ -1160,7 +1174,7 @@ export struct ConversationLayoutSettings {
     Column({ space: Tokens.fine }) {
       this.sectionHeading(this.overallRegionTitle(group.regionId))
       Column() {
-        ForEach(group.changes, (change: UIPlacementPlanChange, index: number) => {
+        ForEach(Array.from(group.changes), (change: UIPlacementPlanChange, index: number) => {
           if (index > 0) Divider().strokeWidth(Tokens.divider).color(Colors.divider)
           this.overallChangeRow(change)
         }, (change: UIPlacementPlanChange) => change.key + ':' +
@@ -1200,7 +1214,7 @@ export struct ConversationLayoutSettings {
     Column({ space: Tokens.fine }) {
       this.sectionHeading('background_activity')
       Column() {
-        ForEach(changes, (change: UIPlacementTimelinePlanChange, index: number) => {
+        ForEach(Array.from(changes), (change: UIPlacementTimelinePlanChange, index: number) => {
           if (index > 0) Divider().strokeWidth(Tokens.divider).color(Colors.divider)
           this.overallTimelineChangeRow(change)
         }, (change: UIPlacementTimelinePlanChange) => change.key + ':' +

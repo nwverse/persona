@@ -759,8 +759,19 @@ func stageDeliveryOutcome(p *assistantwire.RolePipeline, op assistantwire.RolePi
 	return nil
 }
 
+// recoveryOpSettledBySender reports whether the personal Agent's asynchronous
+// sendTurn already completed this exact operation. The operation must carry a
+// recorded delivery session and a completion time without a stale marker.
+func recoveryOpSettledBySender(op assistantwire.RolePipelineRecoveryOp) bool {
+	if op.Pending || op.Stale || op.CompletedAt.IsZero() || op.DeliveredAt.IsZero() || op.DeliveredSession == "" {
+		return false
+	}
+	return op.Action == assistantwire.RolePipelineRecoveryActionRetryStage ||
+		op.Action == assistantwire.RolePipelineRecoveryActionUnblock
+}
+
 func completeRecoveryOp(ctx context.Context, host RecoverHost, todoID string, expected assistantwire.RolePipelineRecoveryOp, now time.Time) (*assistantwire.RolePipeline, error) {
-	return updateRecoveryOp(ctx, host, todoID, expected, now, func(p *assistantwire.RolePipeline, op *assistantwire.RolePipelineRecoveryOp) error {
+	saved, err := updateRecoveryOp(ctx, host, todoID, expected, now, func(p *assistantwire.RolePipeline, op *assistantwire.RolePipelineRecoveryOp) error {
 		if err := stageDeliveryOutcome(p, *op, host.Lang(ctx)); err != nil {
 			return err
 		}
@@ -776,6 +787,18 @@ func completeRecoveryOp(ctx context.Context, host RecoverHost, todoID string, ex
 		}
 		return nil
 	})
+	if errors.Is(err, ErrConflict) {
+		// A personal Agent's async sendTurn may settle the same operation after
+		// the synchronous dispatch succeeded. Only that exact completed
+		// operation reports success; stale, replaced or unconfirmed operations
+		// keep their conflict.
+		if cur, loadErr := host.Load(ctx, todoID); loadErr == nil && cur != nil {
+			if idx := recoveryOpIndex(cur, expected); idx >= 0 && recoveryOpSettledBySender(cur.RecoveryOps[idx]) {
+				return cur, nil
+			}
+		}
+	}
+	return saved, err
 }
 
 // waitRecoveryOp waits briefly for the current claimant of the same key to finish. It returns done=true when the op
@@ -1144,14 +1167,22 @@ func ReconcileRecovery(ctx context.Context, host RecoverHost, todoID string, now
 		}
 		if awaitingStageReceipt(p, op) {
 			if p.Delivery != nil && string(p.Delivery.Key) == op.EffectKey && (p.Delivery.SendPending) {
+				if !claimReady(op, now) {
+					continue
+				}
 				reset, rerr := resetUnsubmittedRecoveryDelivery(ctx, host, todoID, op, now)
 				if rerr != nil {
 					errs = append(errs, rerr)
 					continue
 				}
-				if reset != nil {
-					p = reset
+				if reset == nil || awaitingStageReceipt(reset, op) {
+					continue // the original goroutine committed SendPending=false or reclaimed concurrently
 				}
+				if idx := recoveryOpIndex(reset, op); idx < 0 || !reset.RecoveryOps[idx].Pending || reset.RecoveryOps[idx].Stale {
+					p = reset
+					continue
+				}
+				p = reset
 			} else if p.PersonalTurn != nil && p.PersonalTurn.SendPending && p.PersonalTurn.RecoveryKey == op.EffectKey && p.PersonalTurn.SessionKey == "" {
 				if !claimReady(op, now) {
 					continue
@@ -1227,8 +1258,12 @@ func resetUnsubmittedRecoveryDelivery(ctx context.Context, host RecoverHost, tod
 			!cur.Delivery.SendPending {
 			return cur, nil
 		}
+		idx := recoveryOpIndex(cur, expected)
+		if idx >= 0 && (!cur.RecoveryOps[idx].Pending || cur.RecoveryOps[idx].Stale || !claimReady(cur.RecoveryOps[idx], now)) {
+			return cur, nil
+		}
 		next := Clone(cur)
-		if idx := recoveryOpIndex(next, expected); idx >= 0 {
+		if idx >= 0 {
 			next.RecoveryOps[idx].DeliveryTarget = nil
 		}
 		next.Delivery = nil

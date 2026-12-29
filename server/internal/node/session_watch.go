@@ -292,6 +292,7 @@ func (n *Node) unwatch(id string) {
 	if pw != nil {
 		pw.cancel()
 	}
+	n.suggests.DropNative(id)
 	n.liveUnwatched(id)
 }
 

@@ -17,6 +17,11 @@ struct UIPlacementsReleasedParityTests {
         "core/composer.actions": .overflow,
         "core/files.preview-toolbar": .overflow,
         "core/navigation.sidebar-conversations": .content,
+        "core/navigation.sidebar-conversation-menu": .overflow,
+        "core/conversation.header-actions": .none,
+        "core/conversation.header-overflow": .none,
+        "core/conversation.chrome": .none,
+        "core/navigation.sidebar-footer": .none,
         "core/navigation.mobile-tab-bar": .protectedTotal,
         "core/inbox.list-toolbar": .truncate,
         "core/agents.directory-actions": .overflow,
@@ -28,8 +33,10 @@ struct UIPlacementsReleasedParityTests {
         "core/terminal.history-and-pane-actions": .overflow,
         "core/inbox.detail-toolbar": .overflow,
         "core/tasks.board-toolbar": .truncate,
+        "core/tasks.list-toolbar": .overflow,
         "core/tasks.detail-toolbar": .overflow,
         "core/web-and-document-preview.toolbar": .overflow,
+        "core/settings.assistant-migration": .none,
     ]
 
     /// Real SwiftUI view-layer native visibility where the view differs from the registry's `defaultVisibility`
@@ -260,6 +267,38 @@ struct UIPlacementsReleasedParityTests {
                     #expect(modelEntry.variant == ComposerModelVariant(in: nil).rawValue)
                 case PhoneTabPlacement.region.id.rawValue:
                     expectedVis = [PhoneTabPlacement.messages.rawValue: .hidden]
+                case ConversationMenuPlacement.region.id.rawValue:
+                    expectedVis = Dictionary(uniqueKeysWithValues: ConversationMenuPlacement.allCases.map {
+                        ($0.id.rawValue, $0.nativeVisibility)
+                    })
+                case HeaderActionPlacement.region.id.rawValue:
+                    expectedVis = Dictionary(uniqueKeysWithValues: HeaderActionPlacement.allCases.map {
+                        ($0.id.rawValue, $0.nativeVisibility)
+                    })
+                case HeaderOverflowPlacement.region.id.rawValue:
+                    expectedVis = Dictionary(uniqueKeysWithValues: HeaderOverflowPlacement.allCases.map {
+                        ($0.id.rawValue, $0.nativeVisibility)
+                    })
+                case ConversationChromePlacement.region.id.rawValue:
+                    expectedVis = Dictionary(uniqueKeysWithValues: ConversationChromePlacement.allCases.map {
+                        ($0.id.rawValue, $0.nativeVisibility)
+                    })
+                case SidebarFooterPlacement.region.id.rawValue:
+                    expectedVis = Dictionary(uniqueKeysWithValues: SidebarFooterPlacement.allCases.map {
+                        ($0.id.rawValue, $0.nativeVisibility)
+                    })
+                case TaskBoardPlacement.region.id.rawValue:
+                    expectedVis = Dictionary(uniqueKeysWithValues: TaskBoardPlacement.allCases.map {
+                        ($0.id.rawValue, $0.nativeVisibility)
+                    })
+                case TaskListPlacement.region.id.rawValue:
+                    expectedVis = Dictionary(uniqueKeysWithValues: TaskListPlacement.allCases.map {
+                        ($0.id.rawValue, $0.nativeVisibility)
+                    })
+                case TaskDetailPlacement.region.id.rawValue:
+                    expectedVis = Dictionary(uniqueKeysWithValues: TaskDetailPlacement.allCases.map {
+                        ($0.id.rawValue, $0.nativeVisibility)
+                    })
                 default:
                     let secondary = try #require(secondaryByID[regionID], "unhandled Apple region \(regionID)")
                     expectedVis = Dictionary(uniqueKeysWithValues: secondary.actions(on: scope).map {
@@ -294,6 +333,6 @@ struct UIPlacementsReleasedParityTests {
         }
 
         #expect(checkedRegions.union(Self.skippedRegions.keys) == Set(UIPlacementsReleasedGen.regions.keys))
-        #expect(checkedRegions.count == 20)
+        #expect(checkedRegions.count == 27)
     }
 }

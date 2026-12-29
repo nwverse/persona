@@ -6,16 +6,16 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/recordinghost"
 )
 
 // raceRuntime mints a fresh bridge grant on the first revocation, modelling a
 // run that starts after applyRuntime read the old process generation but
-// before it revoked credentials. It delegates every call to the real service.
+// before it revoked credentials. Every other call goes to the real service.
 type raceRuntime struct {
-	t     *testing.T
-	inner *recordinghost.Service
+	*recordinghost.Service
 
 	mu     sync.Mutex
 	armed  bool
@@ -35,11 +35,11 @@ func (r *raceRuntime) RevokeRun(id string, generation uint64) {
 	r.mu.Lock()
 	if r.armed && r.minted == "" {
 		var spec host.Spec
-		r.inner.BindRun(id, &spec)
+		r.Service.BindRun(id, &spec)
 		r.minted = tokenFromEnv(spec.StartEnv(), wireTranscribeEnvToken)
 	}
 	r.mu.Unlock()
-	r.inner.RevokeRun(id, generation)
+	r.Service.RevokeRun(id, generation)
 }
 
 func (r *raceRuntime) token() string {
@@ -47,22 +47,6 @@ func (r *raceRuntime) token() string {
 	defer r.mu.Unlock()
 	return r.minted
 }
-
-func (r *raceRuntime) Start() func() (func(), bool) { return r.inner.Start() }
-func (r *raceRuntime) Close()                       { r.inner.Close() }
-func (r *raceRuntime) BindRun(id string, spec *host.Spec) {
-	r.inner.BindRun(id, spec)
-}
-func (r *raceRuntime) SandboxSockets(id string) []string {
-	return r.inner.SandboxSockets(id)
-}
-func (r *raceRuntime) RunCredential(id string, generation uint64) (string, string, bool) {
-	return r.inner.RunCredential(id, generation)
-}
-func (r *raceRuntime) RunBinding(id string) (string, string) {
-	return r.inner.RunBinding(id)
-}
-func (r *raceRuntime) ChoiceChanged() { r.inner.ChoiceChanged() }
 
 // TestDisableRevokesCredentialMintedAfterGenerationRead locks the disable race
 // in applyRuntime: an oldGen read that precedes a restart must not let the
@@ -76,11 +60,11 @@ func TestDisableRevokesCredentialMintedAfterGenerationRead(t *testing.T) {
 	res := &c2cResolver{}
 	svc := recordinghost.New(id, h.cfg.dir,
 		recordinghost.WithRelay(h),
-		recordinghost.WithInstances(testRuntimeInstances{h: h}),
+		recordinghost.WithInstances(h), recordinghost.WithWriter(meetingbook.NewRecordingRuntime(true, meetingbook.WriterCandidate, nil)),
 		recordinghost.WithProvider(func() recordinghost.HostPorts {
 			return c2cHostPorts{target: res.resolve}
 		}))
-	rt := &raceRuntime{t: t, inner: svc}
+	rt := &raceRuntime{Service: svc}
 	h.opts.Runtime = rt
 	if admission := svc.Start(); admission != nil {
 		h.opts.AudioStreamAdmission = admission
@@ -98,7 +82,7 @@ func TestDisableRevokesCredentialMintedAfterGenerationRead(t *testing.T) {
 	if err := hp.proc.Wait(ctx); err != nil {
 		t.Fatalf("RPC extension not ready: %v", err)
 	}
-	gen := h.InstanceGeneration(id)
+	gen := h.Instance(id).Program().Generation()
 	t.Logf("precondition generation=%d", gen)
 	if gen == 0 {
 		t.Fatal("RPC extension never got a process generation")

@@ -19,11 +19,15 @@ type SnapshotStore interface {
 var ErrConflict = errors.New("vault version changed")
 
 type Service struct {
-	store     SnapshotStore
-	now       func() time.Time
-	draftMu   sync.Mutex
-	drafts    map[string]pendingDraft
-	uncertain map[string]bool
+	store             SnapshotStore
+	now               func() time.Time
+	draftMu           sync.Mutex
+	drafts            map[string]pendingDraft
+	uncertain         map[string]bool
+	uncertainOrder    []string
+	plaintextReqs     map[string]struct{}
+	plaintextOrder    []string
+	plaintextInFlight map[string]chan struct{}
 }
 
 func NewService(store SnapshotStore) *Service {
@@ -97,6 +101,7 @@ func (service *Service) load() (*snapshot, uint64, error) {
 	if err != nil {
 		return nil, 0, err
 	}
+	defer clear(payload)
 	if !exists {
 		return &snapshot{Schema: 1, Subjects: map[string]Subject{}, Records: map[string]Record{}, Profiles: map[string]Profile{}}, version, nil
 	}
@@ -167,6 +172,9 @@ func (state *snapshot) putRecord(actor Actor, record Record, now time.Time) erro
 		record.Title = record.derivedTitle(state.CustomTypes, false)
 		record.AutoTitle = true
 	}
+	if record.TemplateID == "custom" && record.hasCredential(customCredential) {
+		return ErrForbidden
+	}
 	state.Records[record.ID] = record
 	return nil
 }
@@ -181,6 +189,7 @@ func (service *Service) commit(state *snapshot, expectedVersion uint64, actor Ac
 	if err != nil {
 		return 0, ErrInvalid
 	}
+	defer clear(payload)
 	return service.store.Save(expectedVersion, payload)
 }
 
@@ -312,4 +321,160 @@ func (service *Service) Project(selection Selection, view View) (Projection, err
 	}
 	result.RecordID, result.ProfileID = selection.RecordID, selection.ProfileID
 	return result, nil
+}
+
+// OneTimeRevealInfo pairs a chat one-time reveal projection with the masked
+// record metadata resolved from the exact same vault snapshot.
+type OneTimeRevealInfo struct {
+	Projection  Projection
+	Record      RecordInfo
+	CustomTypes []CustomType
+}
+
+// DescribeOneTimeReveal validates a single-record chat one-time reveal and
+// projects both the reveal result and masked record metadata from one snapshot.
+func (service *Service) DescribeOneTimeReveal(selection Selection) (OneTimeRevealInfo, error) {
+	if selection.RecordID == "" || selection.ProfileID != "" {
+		return OneTimeRevealInfo{}, ErrInvalid
+	}
+	state, _, err := service.load()
+	if err != nil {
+		return OneTimeRevealInfo{}, err
+	}
+	fields, err := selection.resolve(state)
+	if err != nil {
+		return OneTimeRevealInfo{}, err
+	}
+	proj, err := project(fields, View{Channel: ChannelChat, OneTimeReveal: true})
+	if err != nil {
+		return OneTimeRevealInfo{}, err
+	}
+	proj.RecordID = selection.RecordID
+	record, ok := state.Records[selection.RecordID]
+	if !ok {
+		return OneTimeRevealInfo{}, ErrInvalid
+	}
+	recInfo, err := buildRecordInfo(record, state.CustomTypes, state.Subjects[record.SubjectID].Title, false)
+	if err != nil {
+		return OneTimeRevealInfo{}, err
+	}
+	customTypes := slices.SortedFunc(maps.Values(state.CustomTypes), func(a, b CustomType) int {
+		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.ID, b.ID))
+	})
+	return OneTimeRevealInfo{
+		Projection:  proj,
+		Record:      recInfo,
+		CustomTypes: customTypes,
+	}, nil
+}
+
+const maxPlaintextRequests = 1024
+
+// OneTimeReveal holds an uncommitted one-time chat reveal bound to requestID.
+// Callers must invoke Commit after final session/delivery checks succeed, or
+// Abort to release the in-flight reservation without consuming requestID.
+type OneTimeReveal struct {
+	Projection Projection
+	service    *Service
+	requestID  string
+	done       chan struct{}
+	finished   bool
+}
+
+// BeginOneTimeReveal resolves a single-record chat one-time reveal and reserves
+// requestID in flight so concurrent callers with the same ID serialize on the
+// final outcome. Rejected requests do not consume requestID.
+func (service *Service) BeginOneTimeReveal(selection Selection, requestID string) (*OneTimeReveal, error) {
+	if strings.TrimSpace(requestID) == "" || selection.RecordID == "" || selection.ProfileID != "" {
+		return nil, ErrInvalid
+	}
+	for {
+		service.draftMu.Lock()
+		if _, used := service.plaintextReqs[requestID]; used {
+			service.draftMu.Unlock()
+			return nil, ErrReplay
+		}
+		if wait, pending := service.plaintextInFlight[requestID]; pending {
+			service.draftMu.Unlock()
+			<-wait
+			continue
+		}
+		proj, err := service.Project(selection, View{Channel: ChannelChat, OneTimeReveal: true})
+		if err != nil {
+			service.draftMu.Unlock()
+			return nil, err
+		}
+		done := make(chan struct{})
+		if service.plaintextInFlight == nil {
+			service.plaintextInFlight = make(map[string]chan struct{})
+		}
+		service.plaintextInFlight[requestID] = done
+		service.draftMu.Unlock()
+		return &OneTimeReveal{
+			Projection: proj,
+			service:    service,
+			requestID:  requestID,
+			done:       done,
+		}, nil
+	}
+}
+
+// Commit marks the reserved requestID as consumed so subsequent replays fail
+// with ErrReplay. Calling Commit or Abort more than once is a no-op.
+func (reveal *OneTimeReveal) Commit() {
+	if reveal == nil || reveal.service == nil {
+		return
+	}
+	service := reveal.service
+	service.draftMu.Lock()
+	defer service.draftMu.Unlock()
+	if reveal.finished {
+		return
+	}
+	reveal.finished = true
+	delete(service.plaintextInFlight, reveal.requestID)
+	if service.plaintextReqs == nil {
+		service.plaintextReqs = make(map[string]struct{})
+	}
+	if _, exists := service.plaintextReqs[reveal.requestID]; !exists {
+		if len(service.plaintextOrder) >= maxPlaintextRequests {
+			evict := service.plaintextOrder[0]
+			delete(service.plaintextReqs, evict)
+			copy(service.plaintextOrder, service.plaintextOrder[1:])
+			service.plaintextOrder[len(service.plaintextOrder)-1] = reveal.requestID
+		} else {
+			service.plaintextOrder = append(service.plaintextOrder, reveal.requestID)
+		}
+		service.plaintextReqs[reveal.requestID] = struct{}{}
+	}
+	close(reveal.done)
+}
+
+// Abort releases the in-flight reservation without consuming requestID so a
+// caller whose final session validation failed does not burn the approval.
+func (reveal *OneTimeReveal) Abort() {
+	if reveal == nil || reveal.service == nil {
+		return
+	}
+	service := reveal.service
+	service.draftMu.Lock()
+	defer service.draftMu.Unlock()
+	if reveal.finished {
+		return
+	}
+	reveal.finished = true
+	delete(service.plaintextInFlight, reveal.requestID)
+	close(reveal.done)
+}
+
+// ProjectOneTime executes an owner-approved one-time chat reveal and binds
+// requestID so the same approval cannot be replayed concurrently or later.
+// Rejected requests do not consume requestID.
+func (service *Service) ProjectOneTime(selection Selection, requestID string) (Projection, error) {
+	reveal, err := service.BeginOneTimeReveal(selection, requestID)
+	if err != nil {
+		return Projection{}, err
+	}
+	reveal.Commit()
+	return reveal.Projection, nil
 }

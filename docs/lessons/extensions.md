@@ -1,5 +1,12 @@
 # Lessons: extension settings lifecycle
 
+- A frozen manifest also affects market-only uninstall receipts (#38391).
+  Exercise removal with the program compiled and with it absent. For a
+  retired importer, compare the entire transaction on an empty database.
+  A missing plugin row alone can hide a committed claim or module switch.
+  Exercise rollback after retaining an independent package's data too.
+  A stop-shell receipt can suppress a still-pending import in older builds.
+
 - A Monday overnight interval still includes Tuesday's early hours when
   Tuesday is a day off (#45078). Assign the shift by its start weekday
   and the message count by its actual date. Test the first morning of a
@@ -307,6 +314,19 @@
   Put an unrelated cell inside an XML extension between a real error and the next implicit address.
   Verify that both error locations survive and that a text lookalike adds no warning.
 
+- A rolling seven-day leader can have no usage since Monday's budget reset
+  (#49235). Share the start of the week with the budget and check the total
+  against its recorded usage. Test both sides of Monday midnight after a
+  daylight saving change.
+
+- A model with unchanged usage can still lead yesterday's ranking (#48705).
+  Select the previous local date before counting. Check a query just after
+  a 23-hour day and one late on a 25-hour day.
+
+- A day with a request and zero tokens can tie a gap in the daily chart
+  (#48963). Keep the presence of matching records when summing each day.
+  Test the ranking with a missing date and a date excluded by a filter.
+
 - Subtracting one month from March 31 can land in March again (#45147). Find the last
   date of the previous month using day zero in the reporting time zone. Test both sides
   of local midnight and count a date with records from two computers only once.
@@ -421,6 +441,10 @@
   (#45417). Select matching records before truncating and use the same
   filter for the preceding period. An explicit empty launcher selects
   terminal sessions, while an absent one includes every launcher.
+
+- A model can lead in requests yet fall outside a short list by tokens
+  (#48706). Sort the complete matching breakdown before limiting the list.
+  Use equal request counts with different token totals to test the name tie-break.
 
 - Rank changes over the union of model names in both periods (#45095). A model missing
   from the recent records can explain the largest decline. Keep both signs even when they cancel.

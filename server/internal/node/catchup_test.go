@@ -129,7 +129,7 @@ func writeNodeClaudeSettings(t testing.TB, dir, bin string) {
 	if runtime.GOOS != "windows" {
 		return
 	}
-	files, err := generatedFiles(bin, dir, true)
+	files, err := generatedFiles(bin, dir)
 	for _, f := range files {
 		if err == nil && strings.HasSuffix(f.Group, "-settings.json") {
 			err = errors.Join(os.MkdirAll(dir, 0o700), os.WriteFile(filepath.Join(dir, f.Rel), f.Content, 0o600))
@@ -146,13 +146,13 @@ func testNodeBeforePrepareHome(t testing.TB) (*Node, string) {
 	// Register directory removal before cleanup so it runs after the conversations stop.
 	_ = t.TempDir()
 	home := shortTempDir(t)
-	n := &Node{home: home, allowTempCodexHomes: true, dir: filepath.Join(home, ".persona"), paths: map[string]string{}, files: map[string]*transcript.File{},
-		panes: panes.PaneBookWithRows(map[string]host.Agent{}, nil), watches: map[string]*watch{}, state: &stateFile{Sessions: map[string]sessionState{}},
+	n := (&Node{home: home, allowTempCodexHomes: true, dir: filepath.Join(home, ".persona"), paths: map[string]string{}, files: map[string]*transcript.File{},
+		panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil), watches: map[string]*watch{}, state: &stateFile{Sessions: map[string]sessionState{}},
 		// The scripted shell is ready as soon as the fake creates it. Tests of shell readiness opt back into
 		// observation with watchShell (shellsettle_test.go).
 		shellSettled: true, readyPoll: 20 * time.Millisecond,
 		// Work a turn leaves behind can log after its test ended (checkTurnUsage, once home is gone).
-		logger: log.New(io.Discard, "", 0)}
+		logger: log.New(io.Discard, "", 0)}).bindUpdateService()
 	// A send looks at the box once after typing and confirms nothing: most fakes never write what was typed into the
 	// transcript, and would wait out the window (#6428). sendconfirm_test.go sets one.
 	n.claudeTiming = claude.DefaultPaneTiming()
@@ -358,9 +358,7 @@ func TestParsedTranscriptsAreEvicted(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer n.unwatch(id(0))
-	n.mu.Lock()
-	seedLiveAgentLocked(n, id(1), host.Agent{})
-	n.mu.Unlock()
+	seedLiveAgent(n, id(1), host.Agent{})
 	for i := 1; i < total; i++ {
 		if _, err := n.file(id(i)); err != nil {
 			t.Fatal(err)

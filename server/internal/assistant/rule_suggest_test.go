@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -256,8 +258,8 @@ func ruleMergeAnswers(s *Service, ev *fakeRuleEvidence, n int) {
 	}
 }
 
-func ruleDecision(why string) *acceptAsk {
-	return &acceptAsk{Conclusion: true, Outcome: outcomeDecide, Reason: "The PR is green. What next?", WhyOwner: why,
+func ruleDecision(why string) *acceptance.Ask {
+	return &acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDecide, Reason: "The PR is green. What next?", WhyOwner: why,
 		Options: []DecisionOption{{Label: "Merge"}, {Label: "Wait for the review"}}}
 }
 
@@ -507,19 +509,16 @@ func TestRuleSuggestionIsTakenOffPendingCards(t *testing.T) {
 			Source: db.DecisionCard, SourceMessage: card, CreatedAt: at.Add(time.Minute)})
 	}
 	pendingOf := func(id string) proto.Interaction {
-		s.fleet.mu.Lock()
-		defer s.fleet.mu.Unlock()
-		return s.fleet.interactions[id].ix
-	}
-	s.fleet.mu.Lock()
-	if s.fleet.interactions == nil {
-		s.fleet.interactions = map[string]*pending{}
+		v, ok := s.fleet.cards.View(id)
+		if !ok {
+			t.Fatalf("no card is pending under %s", id)
+		}
+		return v.Ix()
 	}
 	for _, id := range []string{"ix1", "ix2"} {
-		s.fleet.interactions[id] = &pending{told: true, ix: proto.Interaction{ID: id, Kind: proto.IxQuestion, MachineID: "box", SessionID: "s1",
-			CreatedAt: time.Now(), Questions: []proto.Question{{Question: "Which cache?", Options: []proto.QuestionOption{{Label: "Redis"}, {Label: "Memory"}}}}}}
+		pendCard(s, cardbooktest.Card{Told: true, Ix: proto.Interaction{ID: id, Kind: proto.IxQuestion, MachineID: "box", SessionID: "s1",
+			CreatedAt: time.Now(), Questions: []proto.Question{{Question: "Which cache?", Options: []proto.QuestionOption{{Label: "Redis"}, {Label: "Memory"}}}}}})
 	}
-	s.fleet.mu.Unlock()
 	var id string
 	for _, card := range []string{"ix1", "ix2"} {
 		ix := s.suggestOnCard(pendingOf(card))
@@ -569,11 +568,9 @@ func TestRuleSuggestionsSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.trustKinds(ctx, []PlanTask{{Machine: "box", Cwd: "/code/kept"}})
-	s.fleet.mu.Lock()
-	s.fleet.interactions = map[string]*pending{"ix": {told: true, ix: proto.Interaction{ID: "ix", Kind: proto.IxQuestion, MachineID: "box",
+	pendCard(s, cardbooktest.Card{Told: true, Ix: proto.Interaction{ID: "ix", Kind: proto.IxQuestion, MachineID: "box",
 		SessionID: "s1", CreatedAt: time.Now(), Suggestion: &proto.RuleSuggestion{ID: "rs_shown", Kind: ruleKindDelegate},
-		Questions: []proto.Question{{Question: "Which cache?", Options: []proto.QuestionOption{{Label: "Redis"}}}}}}}
-	s.fleet.mu.Unlock()
+		Questions: []proto.Question{{Question: "Which cache?", Options: []proto.QuestionOption{{Label: "Redis"}}}}}})
 	suggested := func() [2]bool {
 		return [2]bool{s.planWithSuggestion(ctx, open, i18n.En).Suggestion != nil, s.askSuggestion(ctx, "todo1", ruleDecision(""), i18n.En) != nil}
 	}
@@ -591,10 +588,8 @@ func TestRuleSuggestionsSwitch(t *testing.T) {
 	if got := suggested(); got != [2]bool{} {
 		t.Fatalf("suggested while off: %v", got)
 	}
-	s.fleet.mu.Lock()
-	left := s.fleet.interactions["ix"].ix.Suggestion
-	s.fleet.mu.Unlock()
-	if left != nil {
+	shown, ok := s.fleet.cards.View("ix")
+	if left := shown.Ix().Suggestion; !ok || left != nil {
 		t.Fatalf("a pending card kept its suggestion: %+v", left)
 	}
 	if list, err := s.standingAuthorizations(ctx); err != nil || !ruleCovered(list, "box", "/code/other", "merge") {
@@ -688,8 +683,8 @@ func TestOwnerDecidedIsKeptWithTheDecision(t *testing.T) {
 		}
 		return ruleOwnerDecisions(filtered)
 	}
-	a := acceptAsk{Conclusion: true, Outcome: outcomeDecide, Reason: "The PR is green. What next?", Recommend: "Merge", WhyOwner: whyPriority}
-	if _, err := s.takeRecommendation(ctx, todo.ID, a); err != nil {
+	a := acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDecide, Reason: "The PR is green. What next?", Recommend: "Merge", WhyOwner: whyPriority}
+	if _, _, err := s.takeRecommendation(ctx, todo.ID, a); err != nil {
 		t.Fatal(err)
 	}
 	list, err := database.ListTodoDecisions(ctx, todo.ID, true)
@@ -701,7 +696,7 @@ func TestOwnerDecidedIsKeptWithTheDecision(t *testing.T) {
 		t.Fatalf("owner_decided = %v, want %s for %s", got, whyPriority, decisionID)
 	}
 	a.ByDefault, a.Deadline = true, time.Now()
-	if _, err := s.takeRecommendation(ctx, todo.ID, a); err != nil {
+	if _, _, err := s.takeRecommendation(ctx, todo.ID, a); err != nil {
 		t.Fatal(err)
 	}
 	list, err = database.ListTodoDecisions(ctx, todo.ID, true)

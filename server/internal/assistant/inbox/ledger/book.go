@@ -34,17 +34,20 @@ const (
 // Its locks, outermost first: rounds, saves, the store's transaction, the items (mu). The rules' locks are outside
 // saves, and loadMu is outside the rules' and the items'. Under mu nothing waits, reads or writes a store.
 type Book struct {
-	core   Core
-	flows  Flows
-	after  After
-	stops  *inboxautoagent.HardBrakeQueue // conversations a filing stops; its own lock is inside mu
-	titles Titles                         // under mu
+	core     Core
+	flows    Flows
+	after    After
+	machines Machines // optional device identity for session ownership reads
+	namer    SourceNamer
+	targets  ThreadTargets                  // optional outbound thread grammar for reply matching
+	stops    *inboxautoagent.HardBrakeQueue // conversations a filing stops; its own lock is inside mu
+	titles   Titles                         // under mu
 
 	loadMu sync.Mutex  // one load at a time
 	loaded atomic.Bool // what the store keeps was read: until then nothing is taken or written
 	saving sync.Mutex  // snapshots and writes in the same order
 
-	mu         itemLock
+	mu         sync.Mutex
 	items      map[string]*record.InboxItem
 	mark       map[string]uint64  // bumped on each change of an id: a rollback's identity check
 	filing     map[string]*Filing // pending filing ownership, independent of an unrelated change
@@ -65,40 +68,43 @@ type Book struct {
 	policies   []InboxPolicy
 	extRuleVis inboxcontext.RuleVisSnapshot
 
+	pathMu  sync.Mutex // one read-change-save of the user's path settings at a time; outside mu
+	pathCfg PathConfig // under mu, so a reader never waits for the settings' write
+
 	snapshots inboxview.Snapshots // the lists answered with a cursor; it has its own lock
 
 	countMu  sync.Mutex
 	counting counting
 }
 
-// itemLock is the items' lock. It knows when it is held, so that Held hands out the items only then.
-type itemLock struct {
-	sync.Mutex
-	held bool
-}
-
-func (l *itemLock) Lock() {
-	l.Mutex.Lock()
-	l.held = true
-}
-
-func (l *itemLock) TryLock() bool {
-	if !l.Mutex.TryLock() {
-		return false
-	}
-	l.held = true
-	return true
-}
-
-func (l *itemLock) Unlock() {
-	l.held = false
-	l.Mutex.Unlock()
-}
-
 // New is an empty book. Nothing is read until ready.
-func New(core Core, flows Flows, after After, stops *inboxautoagent.HardBrakeQueue, titles Titles) *Book {
-	return &Book{core: core, flows: flows, after: after, stops: stops, titles: titles, items: map[string]*record.InboxItem{},
+func New(core Core, flows Flows, after After, stops *inboxautoagent.HardBrakeQueue, titles Titles, machines Machines, namer SourceNamer) *Book {
+	return &Book{core: core, flows: flows, after: after, stops: stops, titles: titles, machines: machines, namer: namer, items: map[string]*record.InboxItem{},
 		mark: map[string]uint64{}, filing: map[string]*Filing{}, acting: map[string]bool{}}
+}
+
+// SetThreadTargets installs the outbound thread grammar the reply-preview query normalizes connector threads with.
+// It is optional: without it generic connector threads match only their raw form.
+func (b *Book) SetThreadTargets(targets ThreadTargets) { b.targets = targets }
+
+// SourceName resolves a source's display name through the root registry, falling back to the neutral cleaner.
+func (b *Book) SourceName(source string) string {
+	if b.namer != nil {
+		return b.namer.SourceName(source)
+	}
+	return inboxcontext.CleanSourceName(b.UserLang(), source, "")
+}
+
+// sameMachine is the session-read predicate: an empty queried machine or item machine matches (the route asks about a
+// session without a machine), otherwise the device port decides. With no port installed it falls back to equality.
+func (b *Book) sameMachine(want, got string) bool {
+	if want == "" || got == "" {
+		return true
+	}
+	if b.machines != nil {
+		return b.machines.SameMachine(got, want)
+	}
+	return got == want
 }
 
 // UserLang is the user's language for what the Inbox writes for people.
@@ -114,8 +120,8 @@ func (b *Book) Publish(id string, it *record.InboxItem) {
 	b.Relist(id)
 }
 
-// Unpublish removes a newly staged item whose initial persistence failed, under b.mu.
-func (b *Book) Unpublish(id string) {
+// unpublish removes a newly staged item whose initial persistence failed, under b.mu.
+func (b *Book) unpublish(id string) {
 	delete(b.items, id)
 	b.Relist(id)
 }
@@ -124,7 +130,7 @@ func (b *Book) Unpublish(id string) {
 // hub. A flow holding or waiting for a lock of the item finds it gone and stops.
 func (b *Book) Drop(id string) {
 	b.closing.Finish(b.items[id], false, nil)
-	b.Unpublish(id)
+	b.unpublish(id)
 	delete(b.filing, id)
 	delete(b.acting, id)
 	b.flows.Forgotten(id)
@@ -151,7 +157,7 @@ func (b *Book) cardFilingInfoLocked(saved map[string]*record.InboxItem, failed m
 	}
 }
 
-func (b *Book) ObserveCardFiling(it *record.InboxItem) {
+func (b *Book) observeCardFiling(it *record.InboxItem) {
 	b.cardFiling.ObserveItem(it.ID, b.cardFilingInfoLocked(nil, nil))
 }
 
@@ -163,6 +169,14 @@ func (b *Book) commitCardFilingLocked(ids []string, saved map[string]*record.Inb
 	return b.cardFiling.CommitBatch(ids, failed, b.cardFilingInfoLocked(saved, failed))
 }
 
+// touchIfCurrent stamps a new generation when it is still live, under b.mu.
+func (b *Book) touchIfCurrent(it *record.InboxItem) (uint64, bool) {
+	if !b.isCurrent(it) {
+		return 0, false
+	}
+	return b.Touched(it.ID), true
+}
+
 // touched stamps a new per-id mutation generation under b.mu: a rollback checks its stamp to tell its own write
 // apart from a concurrent same-valued one (two reopens, two unlinks), which value equality cannot. The item changed,
 // so the list encodes it again.
@@ -172,28 +186,20 @@ func (b *Book) Touched(id string) uint64 {
 	return b.mark[id]
 }
 
-// IsCurrent reports whether it is still the live item pointer stored under its id, under b.mu.
-func (b *Book) IsCurrent(it *record.InboxItem) bool { return it != nil && b.items[it.ID] == it }
+// isCurrent reports whether it is still the live item pointer stored under its id, under b.mu.
+func (b *Book) isCurrent(it *record.InboxItem) bool { return it != nil && b.items[it.ID] == it }
 
-// MarkOf returns the current mutation generation of id, under b.mu.
-func (b *Book) MarkOf(id string) uint64 { return b.mark[id] }
+// markOf returns the current mutation generation of id, under b.mu.
+func (b *Book) markOf(id string) uint64 { return b.mark[id] }
 
-// SameMark reports whether it is still live and no mutation generation superseded gen, under b.mu.
-func (b *Book) SameMark(it *record.InboxItem, gen uint64) bool {
-	return b.IsCurrent(it) && b.mark[it.ID] == gen
+// sameMark reports whether it is still live and no mutation generation superseded gen, under b.mu.
+func (b *Book) sameMark(it *record.InboxItem, gen uint64) bool {
+	return b.isCurrent(it) && b.mark[it.ID] == gen
 }
 
-// TouchIfCurrent stamps a new generation when it is still live, under b.mu.
-func (b *Book) TouchIfCurrent(it *record.InboxItem) (uint64, bool) {
-	if !b.IsCurrent(it) {
-		return 0, false
-	}
-	return b.Touched(it.ID), true
-}
-
-// HoldsState reports whether it still matches the exact pointer, generation and serialized state left by a write.
-func (b *Book) HoldsState(it *record.InboxItem, gen uint64, applied []byte) bool {
-	return b.SameMark(it, gen) && bytes.Equal(record.StateOf(it), applied)
+// holdsState reports whether it still matches the exact pointer, generation and serialized state left by a write.
+func (b *Book) holdsState(it *record.InboxItem, gen uint64, applied []byte) bool {
+	return b.sameMark(it, gen) && bytes.Equal(record.StateOf(it), applied)
 }
 
 // Mutate applies mutate to item id under b.mu and settles an Write for conditional rollback on store failure.
@@ -346,7 +352,10 @@ func (b *Book) SnapshotListedOf(it *record.InboxItem) record.InboxItem {
 	return it.Listed()
 }
 
-func (b *Book) SnapshotListedLocked(id string, now time.Time) (record.InboxItem, bool) {
+// SnapshotListed is the item as the list shows it at now; false for one the list no longer shows.
+func (b *Book) SnapshotListed(id string, now time.Time) (record.InboxItem, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	it, ok := b.items[id]
 	if !ok || it.DoneAt != nil && it.DoneAt.Before(now.Add(-KeepDone)) {
 		return record.InboxItem{}, false
@@ -354,7 +363,7 @@ func (b *Book) SnapshotListedLocked(id string, now time.Time) (record.InboxItem,
 	return it.Listed(), true
 }
 
-func (b *Book) SnapshotShownLocked(id string) (record.InboxItem, bool) {
+func (b *Book) snapshotShownLocked(id string) (record.InboxItem, bool) {
 	it, ok := b.items[id]
 	if !ok {
 		return record.InboxItem{}, false
@@ -414,9 +423,9 @@ func (b *Book) File(it *record.InboxItem, at time.Time, by string) {
 	}
 }
 
-// NormalizeHandoff gives an item's hand-off the title its conversation has now; under b.mu. It says whether that
+// normalizeHandoff gives an item's hand-off the title its conversation has now; under b.mu. It says whether that
 // changed anything.
-func (b *Book) NormalizeHandoff(it *record.InboxItem) bool {
+func (b *Book) normalizeHandoff(it *record.InboxItem) bool {
 	return it != nil && it.Suggestion != nil && b.titles.NormalizeTitle(it.Suggestion.Kind, it.Suggestion.MachineID, it.Suggestion.SessionID, &it.Suggestion.TargetTitle)
 }
 
@@ -427,7 +436,7 @@ func (b *Book) RetitleHandoffs(roots [][2]string, logical []db.LogicalConversati
 	defer b.mu.Unlock()
 	if b.titles.Update(roots, logical, logicalOK, lang, sameMachine) {
 		for _, it := range b.items {
-			if b.NormalizeHandoff(it) {
+			if b.normalizeHandoff(it) {
 				b.Relist(it.ID)
 			}
 		}

@@ -89,7 +89,7 @@ func TestPublicRecommendationProjectsWebSecondaryPages(t *testing.T) {
 			core/inbox.filters=pinned core/inbox.search=pinned core/inbox.folders=pinned core/inbox.source-scopes=pinned
 			core/inbox.history=pinned core/inbox.history-refresh=pinned core/inbox.selection-actions=pinned`, ""},
 		{"core/overview.header", "core/overview.follow-all=pinned", ""},
-		{"core/tasks.board-toolbar", "core/tasks.board-find=pinned core/tasks.open-detail=pinned", ""},
+		{"core/tasks.board-toolbar", "core/tasks.board-find=pinned core/tasks.open-detail=pinned module/task-workspace/board-mode=hidden", ""},
 		{"core/tasks.direction-okr", "module/task-workspace/direction-okr=pinned module/task-workspace/direction-okr-collection=hidden", ""},
 		{"core/tasks.detail-toolbar", `
 			core/tasks.split=hidden core/tasks.merge=hidden core/tasks.parent=hidden
@@ -130,7 +130,29 @@ func TestPublicRecommendationProjectsWebSecondaryPages(t *testing.T) {
 			core/messages.settings=pinned core/messages.collaboration-mentions=pinned
 			core/messages.collaboration-quarantine=pinned core/messages.collaboration-next-round=hidden
 			core/messages.collaboration-chair-advice=hidden core/messages.collaboration-result-links=hidden`},
-		{"core/web-and-document-preview.toolbar", "core/web-and-document-preview.copy-link=more core/web-and-document-preview.open-tab=pinned", ""},
+		{"core/web-and-document-preview.toolbar", `
+			core/web-and-document-preview.copy-link=more core/web-and-document-preview.open-tab=pinned
+			core/web-and-document-preview.reload=hidden core/web-and-document-preview.outline=hidden
+			core/web-and-document-preview.comments=hidden`, ""},
+		{"core/composer.attachment-preview-tools", `
+			core/composer.attachment-annotate-box=hidden core/composer.attachment-annotate-pen=hidden
+			core/composer.attachment-crop=hidden`, ""},
+		{"core/message.attachment-actions", `
+			core/message.attachment-edit=hidden core/message.attachment-download=hidden
+			core/message.attachment-comment=hidden core/message.attachment-open-in-files=hidden`, ""},
+		{"core/conversation.side-chat-actions", `
+			core/conversation.side-chat-new=hidden core/conversation.side-chat-history=hidden
+			core/conversation.derived-chat-search=hidden core/conversation.derived-chat-filter=hidden`, ""},
+		{"core/conversation.search-topics-and-pins", "core/conversation.pins-share=hidden", ""},
+		{"core/extensions.published-pages-toolbar", `
+			core/extensions.published-refresh=hidden core/extensions.published-filter=hidden
+			core/extensions.published-sign-out=hidden core/extensions.published-delete=hidden`, ""},
+		{"core/knowledge.toolbar", "core/knowledge.search=hidden core/knowledge.filter-kind=hidden", ""},
+		{"core/execution.pool-studio-actions", `
+			core/execution.pool-usage=hidden core/execution.pool-definitions=hidden
+			core/execution.topology-zones=hidden`, ""},
+		{"core/devices.screen-sharing-toolbar", "core/devices.screen-share-mode=hidden", ""},
+		{"core/shell.desktop-and-spatial-chrome", "core/shell.desktop-search=hidden core/shell.split-stage-presets=hidden", ""},
 	} {
 		t.Run(tc.region.String(), func(t *testing.T) {
 			// A shared bucket serves Web regular. Only Web compact can inherit the phone menu defaults.
@@ -172,7 +194,7 @@ func TestPublicRecommendationProjectsNativeSecondaryPages(t *testing.T) {
 			android: "filters=pinned search=pinned source-scopes=pinned selection-actions=pinned collaboration-groups=hidden",
 			harmony: `
 				filters=pinned search=pinned folders=pinned source-scopes=pinned history=pinned
-				history-refresh=pinned selection-actions=pinned`,
+				history-refresh=pinned selection-actions=pinned sources=hidden compose=hidden`,
 			ios: `
 				filters=pinned search=pinned folders=pinned source-scopes=pinned history=pinned
 				selection-actions=pinned`,
@@ -188,13 +210,19 @@ func TestPublicRecommendationProjectsNativeSecondaryPages(t *testing.T) {
 			region:  "core/tasks.board-toolbar",
 			android: "board-find=pinned open-detail=pinned open-workspace=hidden",
 			harmony: "board-find=pinned open-detail=pinned create=hidden board-refresh=hidden",
-			ios:     "board-find=pinned open-detail=pinned",
+			ios:     "board-find=pinned open-detail=pinned create=hidden",
+		},
+		{
+			region: "core/tasks.list-toolbar",
+			ios:    "list-complete=hidden list-delete=hidden list-open=hidden",
 		},
 		{
 			region:  "core/tasks.detail-toolbar",
 			android: "done-check=pinned quiet=more delete=more",
 			harmony: "add-gate=hidden external-run=hidden done-check=pinned quiet=pinned delete=pinned open-deliverables=pinned handoff=pinned mark-seen=hidden",
-			ios:     "quiet=more delete=more handoff=pinned",
+			ios: `
+				add-gate=hidden quiet=more delete=more handoff=pinned edit=hidden rename=hidden
+				link-agent=hidden mark-seen=hidden`,
 		},
 		{
 			region: "core/agents.directory-actions",
@@ -299,7 +327,21 @@ func TestPublicRecommendationProjectsNativeSecondaryPages(t *testing.T) {
 
 		{region: "core/overview.header"},
 		{region: "core/schedules.automation-toolbar"},
-		{region: "core/devices.actions"},
+		{region: "core/devices.actions", harmony: "remove-machine=hidden"},
+		{
+			region: "core/navigation.drawer-actions",
+			harmony: "drawer-spaces=hidden drawer-directions=hidden drawer-full-search=hidden " +
+				"drawer-standing-auth=hidden drawer-published-pages=hidden drawer-starred=hidden",
+		},
+		{
+			region:  "core/shell.peer-menu",
+			harmony: "peer-notifications=hidden new-chat-machine=hidden search-sessions=hidden",
+		},
+		{
+			region:  "core/spaces.assistant-menu",
+			harmony: "new-assistant=hidden manage-assistants=hidden",
+		},
+		{region: "core/knowledge.toolbar", harmony: "map=hidden"},
 		{region: "core/projects.spaces-actions", android: "space-edit-readme=hidden space-archive=hidden"},
 		{region: "core/messages.workspace-toolbar", android: "new-collaboration=hidden collaboration-mentions=hidden"},
 		{region: "core/todos.calendar-options", android: "device-events=hidden"},
@@ -308,6 +350,7 @@ func TestPublicRecommendationProjectsNativeSecondaryPages(t *testing.T) {
 		{region: "core/conversation.header-overflow", android: `
 			todo-detail=hidden attach-live=hidden side-sessions=hidden resume-terminal=hidden take-over=hidden
 			continue-takeover=hidden review-session=hidden review-session-with=hidden peers=hidden fork-session=hidden`,
+			ios:     "panel-remove-task=hidden botmux-display-mode=hidden",
 			harmony: "review-session=hidden review-session-with=hidden"},
 	} {
 		t.Run(tc.region.String(), func(t *testing.T) {

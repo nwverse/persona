@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -102,8 +103,15 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 		tasks: make([]taskReadProjection, len(list))}
 	checklist := s.moduleKernel(ctx).Loaded(modapi.PersonalTodosModule) // without a checklist Tasks also lists personal items
 	observeTodoListInput(ctx, checklist, func(ctx context.Context) bool { return s.moduleKernel(ctx).Loaded(modapi.PersonalTodosModule) })
-	b := &s.tbriefs
-	b.mu.Lock()
+	briefIDs := make([]string, len(facts))
+	coldBriefs := map[string]briefs.ColdLink{}
+	for i := range facts {
+		briefIDs[i] = facts[i].ID
+		if h := list[i].historical; h != nil {
+			coldBriefs[facts[i].ID] = briefs.NewColdLink(facts[i].ID, h.brief, briefs.LinkFromRow(h.link), h.head)
+		}
+	}
+	briefFacts := s.tbriefs.ProjectionFacts(briefIDs, coldBriefs)
 	for i := range facts {
 		f := &facts[i]
 		if p.taskListErr == nil && f.BlockerReadFailed {
@@ -112,6 +120,7 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 		applyTodoProjectionSettings(f, cfg)
 		if canonical, ok := states[f.ID]; ok {
 			f.Canonical = &canonical
+			f.StateRevision = max(f.StateRevision, canonical.StateRevision)
 			if target, ok := targets[projection.WaitTodoTarget(canonical)]; ok {
 				f.CanonicalWaitTodo = &target
 			}
@@ -127,26 +136,17 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 		}
 		row := &list[i]
 		p.tasks[i].summary.RolePipeline = row.RolePipeline
+		bf := briefFacts[f.ID]
+		p.tasks[i].historical = bf.Historical()
 		var mode assistantwire.CompletionMode
-		id := b.links[f.ID].Brief
-		brief := b.briefs[id]
-		head, known := b.history.Header(id)
-		if h := row.historical; h != nil && id == "" {
-			brief, head, known, p.tasks[i].historical = h.brief, h.head, h.link.BriefID != "", true
+		if bf.HasEntry() || bf.Known() {
+			f.WorkModeNow, mode = bf.WorkMode(), bf.CompletionMode()
 		}
-		if brief != nil {
-			contract := brief.contract()
-			f.WorkModeNow, mode = contract.WorkMode, contract.CompletionMode
-			head.HasCriteria = len(brief.rec.DoneWhen) > 0
-		} else if known {
-			f.WorkModeNow, mode = assistantwire.WorkMode(head.WorkMode), assistantwire.CompletionMode(head.CompletionMode)
-		}
-		work := row.classifyTask(head.HasCriteria || len(reposByTodo[row.ID]) > 0)
+		work := row.classifyTask(bf.HasCriteria() || len(reposByTodo[row.ID]) > 0)
 		p.tasks[i].listed = assistantwire.ListedTaskRow(row.hasChildren, work, checklist, row.isConcern(), isAskTodo(row.ID), assistantwire.OwnerRowsEnabled(ctx))
 		p.tasks[i].own = row.isConcern() || isAskTodo(row.ID)
 		f.RequiresDeployment = taskapp.EffectiveDeliveryGate(deliveryGateOf(cfg), mode) == deliveryGateLive
 	}
-	b.mu.Unlock()
 	manager, lang := s.taskManagerID(), string(i18n.From(ctx).Or(s.lang(ctx)))
 	visitTask := func(i int, view assistantwire.TodoSummary, wait *assistantwire.TodoWait, _ string, blocker assistantwire.TodoBlockerID) {
 		task := taskview.SummaryAt(manager, &facts[i], view, wait, blocker != "", now)
@@ -729,11 +729,15 @@ func (s *Service) todoFactsWithRuns(ctx context.Context, list []listedTodo, loc 
 	facts := make([]projection.Facts, len(list))
 	guardCtx, received := s.closeGuardInputs(ctx, list)
 	inFlight := todolist.ObserveInFlight(ctx, list, func(r listedTodo) (string, bool) { return r.ID, r.DoneAt == nil && !r.Cancelled() }, s.taskStartInFlight)
+	dismissed := todolist.LookupDismissedAgents(list, func(r listedTodo) string { return r.ID }, func(r listedTodo) bool { return r.hasDismissedAgents }, func(r listedTodo) bool { return r.DoneAt == nil && len(r.Agents) == 0 }, func(id string) bool {
+		t, ok := s.todos.resident(id)
+		return ok && slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.DismissedAt != nil })
+	})
 	for i := range list {
 		t := &list[i]
 		linked := hasParkInteractionLink(t.Supervision)
 		facts[i] = projectionFacts(*t, runs.sessions, loc)
-		facts[i].StartInFlight = inFlight[t.ID]
+		facts[i].StartInFlight, facts[i].HasDismissedAgents = inFlight[t.ID], dismissed[i]
 		s.markCloseBlockers(guardCtx, &facts[i], t.Todo, received)
 		if t.DoneAt != nil && t.StartError == "" {
 			continue
@@ -931,13 +935,13 @@ func projectionFacts(t listedTodo, sessions map[[2]string]proto.Session, loc *ti
 	linked := hasParkInteractionLink(t.Supervision)
 	f := projection.Facts{ID: t.ID, Title: t.Title, DoneAt: t.DoneAt, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt,
 		Origin: t.Origin, DirectionID: t.DirectionID, EffectiveDirectionID: t.EffectiveDirectionID, EffectiveDirectionName: t.EffectiveDirectionName, PlanID: t.PlanID, StartError: t.StartError, DoneBy: t.DoneBy, ReopenedAt: t.ReopenedAt,
-		CancelledAt: t.CancelledAt, CancelledReason: t.CancelledReason, DirectCancel: t.directCancel, Quiet: t.Quiet, PRURL: t.PRURL, WaitingKind: t.WaitingKind,
+		CancelledAt: t.CancelledAt, CancelledReason: t.CancelledReason, DirectCancel: t.directCancel, HasDismissedAgents: t.hasDismissedAgents, Quiet: t.Quiet, PRURL: t.PRURL, WaitingKind: t.WaitingKind,
 		Phase: t.Phase, WaitState: t.WaitState, RuntimeAt: t.runtimeAt, ObservedDeploymentWait: t.observedDeploymentWait(),
 		DueAt: t.DueAt, DueDate: t.DueDate, Priority: t.Priority, OwnerRequested: t.OwnerRequested, OwnerPriorityOverride: t.OwnerPriorityOverride, Project: t.Project, Kind: t.Kind, SeenAt: t.SeenAt,
 		PartOf: t.PartOf, After: slices.Clone(t.After), InboxItem: t.InboxItem, SplitFrom: t.SplitFrom, MergedInto: t.MergedInto, ExternalRun: cloneExternalRun(t.ExternalRun), StateRevision: t.StateRevision, Loc: loc, WaitingOn: t.WaitingOn, LifecycleState: t.LifecycleState, Freshness: t.Freshness, ExpiresAt: t.ExpiresAt, AskTodo: isAskTodo(t.ID)}
 	f.RepoGate = repoGateProjection(t.RepoGate)
 	if o := t.Orphaned; o != nil {
-		f.OrphanReason, f.OrphanSince = o.Reason, o.Since
+		f.OrphanReason, f.OrphanSince = o.Reason(), o.Since()
 	}
 	if t.StartWaiting {
 		f.StartWait = t.startWait
@@ -1020,9 +1024,7 @@ func projectionFacts(t listedTodo, sessions map[[2]string]proto.Session, loc *ti
 			f.Ask.Options = append(f.Ask.Options, assistantwire.OwnerAskOption{Label: o.Label, LeadsTo: o.LeadsTo, ExecutionPermission: o.ExecutionPermission})
 		}
 	}
-	if r := t.DecisionReview; r != nil {
-		f.DecisionReview = &projection.DecisionReview{ReviewAt: r.ReviewAt, DismissalID: r.DismissalID}
-	}
+	f.DecisionReview = t.DecisionReview
 	if later := t.DecisionLater; later != nil {
 		f.DecisionLaterUntil = later.LaterUntil
 	}

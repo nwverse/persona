@@ -4,12 +4,15 @@ import PersonaWire
 import SwiftUI
 
 enum SecondaryLayoutPage: String, CaseIterable, Identifiable {
-    case inbox, tasks, agents, terminal, files, webPreview
+    case conversation, conversationHeader, navigation, inbox, tasks, agents, terminal, files, webPreview
 
     var id: Self { self }
 
     var title: LocalizedStringResource {
         switch self {
+        case .conversation: "Conversation Menu"
+        case .conversationHeader: "Conversation Header"
+        case .navigation: "Sidebar"
         case .inbox: "Inbox"
         case .tasks: "Tasks"
         case .agents: "Agents"
@@ -21,8 +24,11 @@ enum SecondaryLayoutPage: String, CaseIterable, Identifiable {
 
     var regions: [SecondaryPlacementRegion] {
         switch self {
+        case .conversation: [.conversationMenu]
+        case .conversationHeader: [.headerActions, .headerOverflow, .conversationChrome]
+        case .navigation: [.sidebarFooter]
         case .inbox: [.inboxList, .inboxDetail]
-        case .tasks: [.taskBoard, .taskDetail]
+        case .tasks: [.taskList, .taskBoard, .taskDetail]
         case .agents: [.agentDirectory, .agentRow, .agentWorktree, .agentHistory]
         case .terminal: [.terminal]
         case .files: [.fileBrowser, .fileWorkspace, .filePreview]
@@ -72,7 +78,15 @@ enum DirectionBadgeSettingsState {
 }
 
 struct SecondaryLayoutRegionView: View {
+    /// Actions whose native surface is regular width only; omitted from iPhone settings.
+    private static let regularOnlyRowIDs: Set<String> = [
+        "core/tasks.list-complete", "core/tasks.list-delete", "core/tasks.list-open",
+        "core/tasks.rename", "core/tasks.link-agent",
+    ]
+
     @Environment(AppModel.self) private var model
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.duoRegularWindow) private var duoRegularWindow
     let region: SecondaryPlacementRegion
 
     var body: some View {
@@ -83,15 +97,25 @@ struct SecondaryLayoutRegionView: View {
         SettingsForm {
             Section("Visibility [Interface Layout]") {
                 LayoutPlacementStatus(editor: editor, id: "interface-layout-status")
-                ForEach(region.rows, id: \.id) { row in
+                ForEach(region.rows.filter { row in
+                    ApplePlacementWindowGate.shows(
+                        id: row.id.rawValue,
+                        regularOnlyIDs: Self.regularOnlyRowIDs,
+                        localHorizontalSizeClassRegular: horizontalSizeClass == .regular,
+                        duoRegularWindow: duoRegularWindow)
+                }, id: \.id) { row in
                     let isDirectionBadge = row.id == SidebarConversationPlacement.directionBadge.id
                     let prerequisiteReason = isDirectionBadge
                         ? DirectionBadgeSettingsState.unavailableReason(orthogonalPinsAvailable: orthogonalPinsAvailable)
                         : nil
+                    let nativeVisibility = row.nativeVisibility
+                    let nativePosition: UIPlacementVisibility? =
+                        nativeVisibility == row.defaultVisibility(on: scope) ? nil : nativeVisibility
                     LayoutPlacementRow(title: String(localized: row.title), id: row.id, reader: reader,
                                        defaultVisibility: row.defaultVisibility(on: scope), region: region.id,
                                        showsDeviceChoice: region == .sidebarConversations, fixedPosition: region == .sidebarConversations,
                                        showsNativeDefault: region != .sidebarConversations,
+                                       nativePosition: nativePosition,
                                        unavailableReason: prerequisiteReason,
                                        isCurrent: { model.hub?.uiPlacementEditor === reader })
                     if isDirectionBadge {
@@ -118,9 +142,15 @@ extension SecondaryPlacementRegion {
     var title: LocalizedStringResource {
         switch self {
         case .sidebarConversations: "Conversation Rows"
+        case .conversationMenu: "Conversation Menu"
+        case .headerActions: "Header Actions"
+        case .headerOverflow: "Conversation Overflow Menu"
+        case .conversationChrome: "Conversation Status Bars"
+        case .sidebarFooter: "Sidebar Footer"
         case .inboxList: "List Controls"
         case .inboxDetail: "Item Actions"
         case .taskBoard: "Board Controls"
+        case .taskList: "List Controls"
         case .taskDetail: "Task Actions"
         case .agentDirectory: "Agent Directory"
         case .agentRow: "Agent Row Menu"
@@ -131,15 +161,23 @@ extension SecondaryPlacementRegion {
         case .fileWorkspace: "Workspace Tabs"
         case .filePreview: "File Preview"
         case .webPreview: "Preview Controls"
+        case .assistantMigration: "Assistant"
         }
     }
 
     var rows: [LayoutAction] {
         switch self {
-        case .sidebarConversations: [LayoutAction(action: SidebarConversationPlacement.directionBadge, title: "Direction Badge")]
+        // The badge region has no settings page after #44883; keep its declaration for parity but no rows.
+        case .sidebarConversations: []
+        case .conversationMenu: ConversationMenuPlacement.allCases.map { LayoutAction(action: $0, title: $0.title) }
+        case .headerActions: HeaderActionPlacement.allCases.map { LayoutAction(action: $0, title: $0.title) }
+        case .headerOverflow: HeaderOverflowPlacement.allCases.map { LayoutAction(action: $0, title: $0.title) }
+        case .conversationChrome: ConversationChromePlacement.allCases.map { LayoutAction(action: $0, title: $0.title) }
+        case .sidebarFooter: SidebarFooterPlacement.allCases.map { LayoutAction(action: $0, title: $0.title) }
         case .inboxList: InboxListPlacement.allCases.map { LayoutAction(action: $0, title: $0.title) }
         case .inboxDetail: InboxDetailPlacement.allCases.map { LayoutAction(action: $0, title: $0.title) }
         case .taskBoard: TaskBoardPlacement.allCases.map { LayoutAction(action: $0, title: $0.title) }
+        case .taskList: TaskListPlacement.allCases.map { LayoutAction(action: $0, title: $0.title) }
         case .taskDetail: TaskDetailPlacement.allCases.map { LayoutAction(action: $0, title: $0.title) }
         case .agentDirectory: AgentDirectoryPlacement.allCases.map { LayoutAction(action: $0, title: $0.title) }
         case .agentRow: AgentRowPlacement.allCases.filter { $0 != .moveDirection }.map { LayoutAction(action: $0, title: $0.title) }
@@ -150,6 +188,7 @@ extension SecondaryPlacementRegion {
         case .fileWorkspace: FileWorkspacePlacement.allCases.map { LayoutAction(action: $0, title: $0.title) }
         case .filePreview: FilePreviewPlacement.allCases.map { LayoutAction(action: $0, title: $0.title) }
         case .webPreview: WebPreviewPlacement.allCases.map { LayoutAction(action: $0, title: $0.title) }
+        case .assistantMigration: [LayoutAction(action: AssistantMigrationPlacement.move, title: "Move to another computer")]
         }
     }
 }
@@ -160,6 +199,7 @@ struct LayoutAction {
 
     var id: UIPlacementID { action.id }
     func defaultVisibility(on scope: AppleUIPlacementScope) -> UIPlacementVisibility { action.defaultVisibility(on: scope) }
+    var nativeVisibility: UIPlacementVisibility { action.nativeVisibility }
 }
 
 private extension InboxListPlacement {
@@ -192,6 +232,7 @@ private extension TaskBoardPlacement {
         switch self {
         case .find: "Find Tasks"
         case .openDetail: "Open Task Details"
+        case .create: "New Task [Tasks Kernel]"
         }
     }
 }
@@ -202,6 +243,21 @@ private extension TaskDetailPlacement {
         case .quiet: "Mute Notifications [Tasks Kernel]"
         case .delete: "Delete Task [Tasks Kernel]"
         case .handoff: "Hand to Agent [To-do Page Button]"
+        case .edit: "Edit [Tasks Kernel]"
+        case .rename: "Rename Title…"
+        case .linkAgent: "Link Existing Agent…"
+        case .markSeen: "Mark Seen [Tasks Kernel]"
+        case .addGate: "Add Blocker [Task Blockers]"
+        }
+    }
+}
+
+private extension TaskListPlacement {
+    var title: LocalizedStringResource {
+        switch self {
+        case .complete: "Complete"
+        case .delete: "Delete"
+        case .open: "Open Task [Tasks Kernel]"
         }
     }
 }
@@ -218,6 +274,53 @@ private extension AgentDirectoryPlacement {
         case .shell: "Open Shell"
         case .newInGroup: "New Agent in Group"
         case .groupActions: "Group Actions"
+        }
+    }
+}
+
+private extension ConversationMenuPlacement {
+    var title: LocalizedStringResource {
+        switch self {
+        case .markRead: "Mark as Read"
+        case .rename: "Rename…"
+        case .compact: "Compact context"
+        case .clear: "Clear context"
+        case .newMain: "New Main Chat…"
+        case .archive: "Archive"
+        case .delete: "Delete"
+        }
+    }
+}
+
+private extension HeaderActionPlacement {
+    var title: LocalizedStringResource {
+        switch self {
+        case .screen: "Remote Screen"
+        }
+    }
+}
+
+private extension HeaderOverflowPlacement {
+    var title: LocalizedStringResource {
+        switch self {
+        case .panelRemoveTask: "Remove Task"
+        case .botmuxDisplayMode: "BotMux Display Mode"
+        }
+    }
+}
+
+private extension ConversationChromePlacement {
+    var title: LocalizedStringResource {
+        switch self {
+        case .goalBar: "Goal Bar"
+        }
+    }
+}
+
+private extension SidebarFooterPlacement {
+    var title: LocalizedStringResource {
+        switch self {
+        case .newSpace: "New space"
         }
     }
 }

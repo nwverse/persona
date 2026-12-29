@@ -44,6 +44,7 @@ import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironm
 @ComponentV2
 export struct OverviewPage {
   @Require @Param model: ClientModel;
+  @Param overviewModel?: OverviewModel = undefined;
   @Param active: boolean = true;
   @Event onNavigate: (kind: string, primary: string, secondary: string) => void = () => {};
   @Event onOpenResources: (section: ResourcesSection) => void = () => {};
@@ -84,9 +85,10 @@ export struct OverviewPage {
   }
 
   @Local private env: NativeEnvironment = nativeEnvironment;
-  @Local private overview: OverviewModel = new OverviewModel();
+  @Local private ownedOverview: OverviewModel = new OverviewModel();
   @Local private paneWidth: number = 0;
 
+  private get overview(): OverviewModel { return this.overviewModel ?? this.ownedOverview; }
   @Computed get isCompact(): boolean { return this.env.isCompactSlab || Tokens.isCompactWidth(this.paneWidth); }
 
   private refreshOverview(force: boolean = false): void {
@@ -96,17 +98,19 @@ export struct OverviewPage {
 
   aboutToAppear(): void {
     this.overview.quotaExpiry.setActive(this.active);
-    this.refreshOverview(false);
+    if (this.active && !this.overview.isWarmFor(this.model)) {
+      this.refreshOverview(false);
+    }
   }
 
   aboutToDisappear(): void {
     this.overview.quotaExpiry.setActive(false);
   }
 
-  @Monitor('model.connected', 'model.profile', 'model.demo', 'active')
+  @Monitor('model.connected', 'model.profile', 'model.demo', 'active', 'overviewModel')
   onScopeChanged(): void {
     this.overview.quotaExpiry.setActive(this.active);
-    if (this.active) {
+    if (this.active && !this.overview.isWarmFor(this.model)) {
       this.refreshOverview(false);
     }
   }
@@ -203,6 +207,20 @@ export struct OverviewPage {
   private hasFleetReading(): boolean {
     const fleet = this.overview.computers.fleet;
     return fleet.cpuPercent !== null || fleet.memoryPercent !== null;
+  }
+
+  private hasMeaningfulCpuTrend(): boolean {
+    const trend = this.overview.computers.cpuTrend;
+    let validCount = 0;
+    let hasPositive = false;
+    for (let i = 0; i < trend.length; i++) {
+      const value = trend[i];
+      if (value !== null && Number.isFinite(value)) {
+        validCount++;
+        if (value > 0) hasPositive = true;
+      }
+    }
+    return validCount >= 2 && hasPositive;
   }
 
   private todayTokensText(): string {
@@ -324,7 +342,7 @@ export struct OverviewPage {
           .fontFeature(Tokens.tabularNumerals)
           .maxLines(1)
 
-        if (this.overview.computers.cpuTrend.length > 0) {
+        if (this.hasMeaningfulCpuTrend()) {
           Row({ space: 1 }) {
             ForEach(this.overview.computers.cpuTrend, (frac: number | null, _idx: number) => {
               Column() {
@@ -358,7 +376,7 @@ export struct OverviewPage {
           Column({ space: 2 }) {
             ForEach(this.overview.computers.previewExceptions, (item: ResourcesFleetException) => {
               if (this.overview.computers.previewExceptions.length === 1 &&
-                !this.hasFleetReading() && this.overview.computers.cpuTrend.length === 0) {
+                !this.hasFleetReading() && !this.hasMeaningfulCpuTrend()) {
                 Column({ space: 2 }) {
                   Row({ space: 4 }) {
                     Circle().width(6).height(6).fill(this.exceptionColor(item)).flexShrink(0)
@@ -655,7 +673,7 @@ export struct OverviewPage {
             .maxFontScale(Tokens.typeMaxScale('cardTitle'))
             .fontWeight(FontWeight.Bold)
             .fontColor(Colors.ink)
-            .maxLines(1)
+            .maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
 
           Text(
@@ -781,7 +799,7 @@ export struct OverviewPage {
                     .layoutWeight(1)
                   SymbolGlyph(Symbols.expand)
                     .fontSize('12vp')
-                    .fontColor([Colors.tertiary])
+                    .fontColor([Colors.secondarySymbol(this.env.dark)])
                 }.width('100%')
 
                 if (item.summary && item.summary.trim().toLowerCase() !== 'ungrouped') {
@@ -972,7 +990,7 @@ export struct OverviewPage {
                   }
                   .layoutWeight(1)
                   .alignItems(HorizontalAlign.Start)
-                  SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary])
+                  SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.secondarySymbol(this.env.dark)])
                 }
                 .width('100%')
                 .alignItems(VerticalAlign.Center)
@@ -1215,7 +1233,7 @@ export struct OverviewPage {
           Row({ space: Tokens.spaceS }) {
             SymbolGlyph($r('sys.symbol.exclamationmark_circle'))
               .fontSize('15vp')
-              .fontColor([Colors.secondary])
+              .fontColor([Colors.secondarySymbol(this.env.dark)])
               .accessibilityLevel('no')
             Text(this.overviewStatusErrorText())
               .fontSize(Tokens.typeSize('secondary', this.isCompact))

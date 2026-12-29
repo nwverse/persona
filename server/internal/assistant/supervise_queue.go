@@ -58,7 +58,7 @@ func (s *Service) recoverOutsideDirectionDigests(ctx context.Context) {
 	}
 	moved := false
 	for _, from := range s.queuedConversations(ctx) {
-		d, _, _ := s.directionSnapshot(ctx, from)
+		d, _, _ := s.directions().Snapshot(ctx, from)
 		if d.Outside != nil && from != here.Main && s.moveOutsideDirectionDigests(ctx, from, here.Main) {
 			moved = true
 		}
@@ -107,8 +107,8 @@ func superviseSignalMeta(g superviseSignal) supervisequeue.SignalMeta {
 func relayMsgQueueMeta(m relayMsg) supervisequeue.QueueItemMeta {
 	return supervisequeue.DescribeQueueItem(m.QueuedAt, m.At, m.Depth, m.Urgent, m.DecisionAt)
 }
-func eligibleBacklogSupervision(to string, m relayMsg, doubted map[string]time.Time) ([]superviseSignal, bool) {
-	if m.Tool != superviseTool || m.Withdrawn || m.DecisionImageRefs != "" || !m.TriedAt.IsZero() || !m.DoubtedAt.IsZero() || m.Looks != 0 || !m.LookAfter.IsZero() || m.DeliveryQueued || m.TodoDeliveryID != "" || !m.Due.IsZero() || !doubted[relayMsgID(to, m)].IsZero() {
+func eligibleBacklogSupervision(m relayMsg, inDoubt bool) ([]superviseSignal, bool) {
+	if m.Tool != superviseTool || m.Withdrawn || m.DecisionImageRefs != "" || !m.TriedAt.IsZero() || !m.DoubtedAt.IsZero() || m.Looks != 0 || !m.LookAfter.IsZero() || m.DeliveryQueued || m.TodoDeliveryID != "" || !m.Due.IsZero() || inDoubt {
 		return nil, false
 	}
 	signals, structured := decodeDigestSignals(m.Signals)
@@ -120,31 +120,21 @@ func eligibleBacklogSupervision(to string, m relayMsg, doubted map[string]time.T
 
 // recheckDigestTo honors explicit moves through the same policy as immediate dispatch. Otherwise it preserves
 func (s *Service) recheckDigestTo(ctx context.Context, cfg Settings, g superviseSignal) string {
+	t, ok := s.todoNow(g.Todo)
 	if g.TaskResultID != "" {
 		return g.To
 	}
-	if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil && t.Supervision.assigned() {
+	if g.To != "" || t.Supervision.assigned() || s.independentFollowup(cfg, g) {
 		return s.digestTo(ctx, cfg, g)
 	}
-	if g.To != "" {
-		return s.digestTo(ctx, cfg, g)
+	if !ok || t.Supervision == nil || t.Supervision.Supervisor == "" || t.Supervision.Supervisor == cfg.Main || t.Supervision.state(t) == reviewNeedsUser && g.Kind != sigAllStopped {
+		return cfg.Main
 	}
 	switch g.Kind {
 	case sigEscalated, sigFailed, sigStarted, sigLeaderStuck, sigLeaderDown, sigStuckEscalated, sigDirectionIdle:
 		return cfg.Main
 	}
-	t, ok := s.todoNow(g.Todo)
-	if !ok || t.Supervision == nil {
-		return cfg.Main
-	}
-	lead := t.Supervision.Supervisor
-	if lead == "" || lead == cfg.Main {
-		return cfg.Main
-	}
-	if t.Supervision.state(t) == reviewNeedsUser && g.Kind != sigAllStopped {
-		return cfg.Main
-	}
-	return lead
+	return t.Supervision.Supervisor
 }
 
 // recheckDigestTarget resolves the delivery conversation for the supervisor preserved by recheckDigestTo.
@@ -219,8 +209,11 @@ type digestRevision struct {
 
 func (r *digestRevision) Find(queue []relayMsg) (rest []relayMsg, at int, ok bool) {
 	rest, at, ok = supervisequeue.Locate(queue, r.msg, r.absorbed, r.anywhere, sameRelayValue)
+	if ok && len(r.deferred) > 0 && r.s.relays.tries.InDoubt(relayMsgID(r.to, r.msg)) {
+		return rest, at, false
+	}
 	if ok && r.untouched {
-		_, ok = eligibleBacklogSupervision(r.to, r.msg, r.s.relays.doubted)
+		_, ok = eligibleBacklogSupervision(r.msg, r.s.relays.tries.InDoubt(relayMsgID(r.to, r.msg)))
 	}
 	r.frozen = ok && r.rewords // a tried send keeps its identity while signals still belong to to
 	return rest, at, ok && !r.frozen
@@ -339,7 +332,9 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 	if merged != nil && !tried {
 		s.superviseOutbox().Read(ctx, func(queues map[string][]relayMsg, _ map[string]superviseSignal) {
 			if q := queues[to]; len(q) > 0 && sameRelayValue(q[0], msg) {
-				if compacted, abs, meta, stats := supervisequeue.CollectBacklog(q, func(m relayMsg) ([]superviseSignal, bool) { return eligibleBacklogSupervision(to, m, s.relays.doubted) }, relayMsgQueueMeta, superviseSignalMeta, mergeTwoSignals); len(compacted) > 0 {
+				if compacted, abs, meta, stats := supervisequeue.CollectBacklog(q, func(m relayMsg) ([]superviseSignal, bool) {
+					return eligibleBacklogSupervision(m, s.relays.tries.InDoubt(relayMsgID(to, m)))
+				}, relayMsgQueueMeta, superviseSignalMeta, mergeTwoSignals); len(compacted) > 0 {
 					signals, absorbed, backlogMeta, compactStats = compacted, abs, meta, stats
 					*merged = len(absorbed) > 0
 				}
@@ -435,7 +430,7 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 				}
 			}
 			e, ok, retry = s.digestEntryRecheck(ctx, g, web, tried) // retry: an Inbox item or wake whose task's PR roles are unread now
-			retry = retry || !ok && g.Kind == sigAsk && s.hasInFlightWakeAsk(g.Todo, g.To)
+			retry = retry || !ok && g.Kind == sigAsk && s.fleet.cards.WakeInFlight(g.Todo, g.To)
 		}
 		if retry {
 			return msg, false, true, false
@@ -456,6 +451,11 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 						continue
 					}
 				}
+			}
+			// Unsent legacy Main notices need the same cold start and grant as a fresh digest.
+			if !tried && !msg.DeliveryQueued && to == here.Main && s.independentFollowup(here, g) {
+				deferred = append(deferred, g)
+				continue
 			}
 			target := s.queuedDigestTarget(ctx, here, to, msg, g)
 			if target == "" {
@@ -542,7 +542,8 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 		for i, g := range list {
 			gm := g
 			gm.To = target
-			if gm.Kind == sigReview && gm.Recipient != "" && gm.Recipient != target {
+			if gm.Recipient != "" && gm.Recipient != target && (gm.Kind == sigReview ||
+				gm.Kind == sigFailed && target == here.BackgroundSupervisor && s.independentFollowup(here, g)) {
 				gm.Recipient = target
 			}
 			if _, already := deliveredSnap[supervisequeue.SignalKey(gm.id(), gm.Key)]; already ||
@@ -662,7 +663,18 @@ func (s *Service) queuedDigestSignals(to string) []superviseSignal {
 // noteToldSignals keeps what supervision message msg told, for raiseRewound: without the words, which may be what the model refused.
 func (s *Service) noteToldSignals(ctx context.Context, to string, msg relayMsg, signals []superviseSignal) {
 	told := map[string]json.RawMessage{}
+	relayID := relayMsgID(to, msg)
 	for _, g := range signals {
+		if g.Kind == sigFailed && !g.Remedying && s.isBackground(ctx, to) && s.independentFollowup(s.settings(ctx), g) {
+			if t, ok := s.todoNow(g.Todo); ok && t.failedStart() && !t.DoneAt.After(g.failedGeneration()) {
+				if g.To == to {
+					s.rememberLegacyBackground(to, []superviseSignal{g})
+				}
+				s.supervise.mu.Lock()
+				s.supervise.retryReceipts.Record(to, relayID, g.Todo, *t.DoneAt)
+				s.supervise.mu.Unlock()
+			}
+		}
 		g.Detail, g.Ask, g.DriftCheck, g.ExternalSource, g.BreakerNote, g.TaskResultID = "", "", "", "", "", ""
 		g.Evidence, g.Cards, g.Decision, g.Breaker, g.Deliveries, g.Rewound, g.Untold = nil, nil, nil, nil, nil, time.Time{}, false
 		if in := g.Inbox; in != nil {
@@ -670,7 +682,7 @@ func (s *Service) noteToldSignals(ctx context.Context, to string, msg relayMsg, 
 		}
 		told[g.own()], _ = json.Marshal(g) // one Agent's does not take the place of another's
 	}
-	s.logicalHistory().NoteTold(ctx, to, relayMsgID(to, msg), cmp.Or(msg.TriedAt, msg.At), told)
+	s.logicalHistory().NoteTold(ctx, to, relayID, cmp.Or(msg.TriedAt, msg.At), told)
 }
 
 // raiseRewound raises signal raw again: a rewind took out the message that told it. While one of its task and kind waits anywhere, it

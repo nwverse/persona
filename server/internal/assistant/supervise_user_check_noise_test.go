@@ -89,9 +89,8 @@ func TestLeaderReportsUserCheckIsNotStuckForAnyRole(t *testing.T) {
 		}
 	}
 	for _, id := range []string{ordinary, leaderRole} {
-		e.s.lreports.mu.Lock()
-		_, told := e.s.lreports.told.Stuck[id]
-		e.s.lreports.mu.Unlock()
+		stuck, _ := e.s.directions().Reported(t.Context())
+		_, told := stuck[id]
 		if told {
 			t.Fatalf("user_check to-do %s recorded a stuck tell, which also raises sigLeaderStuck", id)
 		}
@@ -150,7 +149,7 @@ func TestBriefClockSkipsOverdueInOwnerUserCheck(t *testing.T) {
 			if g, ok := pendingSuperviseSignal(s, todo.ID, sigOverdue); ok {
 				t.Fatalf("overdue raised while the owner's check stands: %+v", g)
 			}
-			if b, ok := s.briefOfTodo(todo.ID); ok && b.Overdue != nil {
+			if b, ok := s.tbriefs.OfTodo(s, todo.ID); ok && b.Overdue != nil {
 				t.Fatalf("a durable overdue mark was written during the owner's check: %+v", b.Overdue)
 			}
 		})

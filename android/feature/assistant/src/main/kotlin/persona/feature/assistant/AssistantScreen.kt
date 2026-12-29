@@ -1088,6 +1088,7 @@ private fun AssistantScreenContent(inputs: AssistantScreenInputs) {
     SideEffect {
         sharedSidebar?.personaState = faceState
         sharedSidebar?.active = ctx.active
+        sharedSidebar?.starterInFront = ctx.active == null && !view.viewingMainQueue.value && !ctx.healthPage && !ctx.spacePage && !inputs.demo
         sharedSidebar?.healthInFront = ctx.onHealthChat || ctx.healthPage
         sharedSidebar?.spaceInFront = if (view.newSpaceOpen.value) SpacesModel.NEW else ctx.frontSpace
     }
@@ -1231,10 +1232,27 @@ private fun AssistantNavigationEffects(ctx: AssistantPageContext) {
     val snapshot = ctx.snapshot
     val pageManagement = ctx.pageManagement
     val sharedSidebar = ctx.sharedSidebar
+    val phoneChatsHost = LocalPhoneChatsResumeHost.current
+    val currentPhoneChatsHost = rememberUpdatedState(phoneChatsHost)
+    val defaultAssistantId = LocalManagerRoster.current?.defaultId ?: persona.core.contracts.api.ManagerRoster.ASSISTANT_MANAGER
     LaunchedEffect(inputs.requestedSession) {
-        inputs.requestedSession?.let {
+        inputs.requestedSession?.let { requested ->
             view.openedMain.value = true; view.proactiveOpen.value = false; view.settingsOpen.value = false
-            ctx.openConversation(it)
+            ctx.openConversation(requested)
+            // An explicit direct open (deep link, notification, or sidebar pick) supersedes any pending restoration,
+            // even when it targets the same conversation key.
+            currentPhoneChatsHost.value?.let { host ->
+                if (!inputs.demo) {
+                    host.controller.noteExplicitSelection(
+                        target = requested,
+                        expectedScope = host.scope,
+                        mainSession = snapshot.mainSession,
+                        conversations = snapshot.conversations,
+                        defaultAssistant = defaultAssistantId,
+                        backgroundSupervisor = snapshot.backgroundSupervisor,
+                    )
+                }
+            }
         }
     }
     LaunchedEffect(sharedSidebar?.action, ctx.healthEntry.mode) {
@@ -1269,8 +1287,74 @@ private fun AssistantNavigationEffects(ctx: AssistantPageContext) {
             ctx.openMain()
         }
     }
-    LaunchedEffect(snapshot.mainSession, snapshot.conversations, managerChoice) {
-        if (!inputs.demo && !view.openedMain.value && inputs.requestedSession == null && ctx.mainMessages.isEmpty()) {
+    // Restore the saved Chats-first choice (conversation, starter, or main) whenever the trial scope binds or changes.
+    LaunchedEffect(phoneChatsHost?.scope, inputs.demo) {
+        val host = phoneChatsHost ?: return@LaunchedEffect
+        if (inputs.demo || inputs.requestedSession != null) return@LaunchedEffect
+        val target = host.controller.resume(
+            next = host.scope,
+            mainSession = snapshot.mainSession,
+            conversations = snapshot.conversations,
+            deletedKeys = ctx.history.deleted,
+            defaultAssistant = defaultAssistantId,
+            backgroundSupervisor = snapshot.backgroundSupervisor,
+        )
+        host.controller.markProgrammaticApply(target)
+        host.controller.runApplying {
+            when (target) {
+                persona.core.domain.navigation.PhoneChatChoice.Main -> {
+                    snapshot.mainSession?.let(ctx::openConversation)
+                }
+                persona.core.domain.navigation.PhoneChatChoice.Starter -> {
+                    ctx.startNewConversation()
+                }
+                is persona.core.domain.navigation.PhoneChatChoice.Conversation -> {
+                    ctx.openConversation(target.key)
+                }
+            }
+        }
+    }
+    // Persist explicit conversation / starter changes under the active Chats-first scope without clearing pending
+    // restoration while a restored conversation is waiting to reconcile against a partial/offline list.
+    LaunchedEffect(ctx.active, view.newChat.value, phoneChatsHost?.scope) {
+        val host = currentPhoneChatsHost.value ?: return@LaunchedEffect
+        if (inputs.demo || ctx.healthPage || ctx.spacePage) return@LaunchedEffect
+        val activeNow = ctx.active
+        val target = when {
+            activeNow != null -> activeNow
+            view.newChat.value != null -> null
+            else -> return@LaunchedEffect
+        }
+        host.controller.observeActiveSelection(
+            target = target,
+            expectedScope = host.scope,
+            mainSession = snapshot.mainSession,
+            conversations = snapshot.conversations,
+            defaultAssistant = defaultAssistantId,
+            backgroundSupervisor = snapshot.backgroundSupervisor,
+        )
+    }
+    // Reconcile pending restoration / direct open once live rows or deletions arrive; partial lists never trigger fallback.
+    LaunchedEffect(ctx.active, snapshot.conversations, snapshot.mainSession, ctx.history.deleted, phoneChatsHost?.scope) {
+        val host = currentPhoneChatsHost.value ?: return@LaunchedEffect
+        if (inputs.demo) return@LaunchedEffect
+        val shouldFallback = host.controller.reconcile(
+            current = ctx.active,
+            mainSession = snapshot.mainSession,
+            conversations = snapshot.conversations,
+            deletedKeys = ctx.history.deleted,
+            defaultAssistant = defaultAssistantId,
+            backgroundSupervisor = snapshot.backgroundSupervisor,
+        )
+        if (shouldFallback) {
+            host.controller.markProgrammaticApply(persona.core.domain.navigation.PhoneChatChoice.Main)
+            host.controller.runApplying { ctx.openMain() }
+        }
+    }
+    LaunchedEffect(snapshot.mainSession, snapshot.conversations, managerChoice, phoneChatsHost?.scope) {
+        val stayOnStarter = phoneChatsHost != null &&
+            phoneChatsHost.controller.choice == persona.core.domain.navigation.PhoneChatChoice.Starter
+        if (!stayOnStarter && !inputs.demo && !view.openedMain.value && inputs.requestedSession == null && ctx.mainMessages.isEmpty()) {
             snapshot.mainSession?.let(ctx::openConversation)
         }
     }
@@ -1523,6 +1607,15 @@ private fun AssistantTopBar(ctx: AssistantPageContext, headerActions: AssistantH
                 if (LocalHomeChrome.current == null) JIconButton(PhIcons.UserCircle, stringResource(R.string.assistant_profile), {
                     if (ctx.pageManagement != null) view.settingsOpen.value = true else view.info.value = AssistantInfo.Settings
                 })
+                if (LocalPhoneChatsEnabled.current) {
+                    PhoneChatsCircleTrigger(
+                        contentDescription = stringResource(R.string.assistant_conversation_actions),
+                        onClick = { flags.menu.value = true },
+                        icon = PersonaIcons.more,
+                        raised = false,
+                        modifier = Modifier.testTag("assistant-chat-more"),
+                    )
+                }
             },
         )
     }
@@ -1540,11 +1633,12 @@ private class AssistantHeaderActions(
 
 @Composable
 private fun assistantHeaderActions(ctx: AssistantPageContext): AssistantHeaderActions {
+    val phoneChatsHeader = LocalPhoneChatsEnabled.current
     val placement = rememberConversationShell().header
     val topics = (ctx.topicsController?.state?.collectAsStateWithLifecycle()?.value ?: ConversationTopicsUiState.Hidden).toBadge()
     val health = ctx.onHealthChat || ctx.healthPage
     val inSpace = ctx.frontSpace.takeUnless { health }
-    val showNew = health || inSpace != null || LocalHomeChrome.current?.showSwitch != false
+    val showNew = health || inSpace != null || LocalHomeChrome.current?.showSwitch != false || phoneChatsHeader
     val views = persona.core.moduleapi.LocalModulePlaces.current
     val actions = buildMap {
         if (showNew) {
@@ -1582,7 +1676,7 @@ private fun assistantHeaderActions(ctx: AssistantPageContext): AssistantHeaderAc
     }
     val swarmPresent = (ctx.swarmProbe as? persona.feature.chat.SwarmProbeState.Present)
         ?.takeIf { !ctx.inputs.demo && ctx.inputs.swarmBoard != null } != null
-    val compactRoom = (2 - if (swarmPresent) 1 else 0).coerceAtLeast(1)
+    val compactRoom = if (phoneChatsHeader) 0 else (2 - if (swarmPresent) 1 else 0).coerceAtLeast(1)
     val room = if (LocalWindowLayout.current.regular) actions.size else compactRoom
     return AssistantHeaderActions(placement, topics, actions, room)
 }
@@ -1926,9 +2020,6 @@ private fun AssistantMainBodyContent(
             historyApi = ctx.healthEntry.historyApi,
             unsupportedHistoryScopes = ctx.healthEntry.unsupportedHistoryScopes,
             contentPadding = padding,
-            onOpenExtensionHome = if (ctx.healthEntry.mode == persona.feature.assistant.health.HealthEntryRouteMode.ExtensionHome) ({
-                ctx.openHealthExtensionHome()
-            }) else null,
             chatRow = { index, total, session ->
                 ConversationRow(
                     session,
@@ -2035,6 +2126,25 @@ private fun AssistantOverlaysAndDialogs(ctx: AssistantPageContext, headerActions
         } else {
             null
         }
+        val phoneRowActions = if (LocalPhoneChatsEnabled.current && shown != null && !ctx.onMain && !inputs.demo && ctx.pageManagement != null) {
+            val builtIn = shown.sessionId == preview.backgroundSupervisor
+            val isPinned = shown.sessionId in ctx.conversationPreparation.groups.pinnedIds
+            val canManageRow = !builtIn && !shown.unlisted && !shown.archived && !shown.deleted &&
+                !ctx.mutations.isPinPending(shown.sessionId) && ctx.groupController?.busy != true
+            if (canManageRow) {
+                conversationActions(
+                    resources = ctx.resources,
+                    leader = shown.sessionId in ctx.conversationPreparation.groups.leaderIds,
+                    live = false,
+                    onCopy = {},
+                    onEnd = null,
+                    onArchive = if (!isPinned) ({ ctx.requestArchive(shown) }) else null,
+                    onRename = { ctx.history.renaming = shown },
+                    pinned = isPinned,
+                    onPin = if (preview.conversationPinsSupported) ({ ctx.togglePin(shown) }) else null,
+                ).filterNot { it.label == ctx.resources.getString(R.string.assistant_copy_session_id) }
+            } else emptyList()
+        } else emptyList()
         AssistantTitleMenu(
             ctx.assistantName, inputs.hubGroup, ctx.active, ctx.onMain, ctx.snapshot,
             view.assistantMachine.value, inputs.machines, view.menuConfig.value,
@@ -2059,7 +2169,7 @@ private fun AssistantOverlaysAndDialogs(ctx: AssistantPageContext, headerActions
             onShare = onShare,
             shareEnabled = shareEnabled,
             onDeveloper = { flags.developerMenu.value = true },
-            extraActions = listOf(HeaderAction.NewChat, HeaderAction.Topics).filter(headerActions::inMore).map(headerActions.actions::getValue),
+            extraActions = phoneRowActions + listOf(HeaderAction.NewChat, HeaderAction.Topics).filter(headerActions::inMore).map(headerActions.actions::getValue),
         )
     }
     if (flags.developerMenu.value) {
@@ -2217,6 +2327,26 @@ private fun AssistantOverlaysAndDialogs(ctx: AssistantPageContext, headerActions
             dismiss = stringResource(R.string.assistant_spaces_cancel) to {
                 if (!flags.spaceArchiveBusy.value) view.spaceArchiving.value = null
             },
+        )
+    }
+    if (ctx.sharedSidebar != null && LocalPhoneChatsEnabled.current) {
+        val openKeys = AssistantOpenKeys(ctx.snapshot.conversations, ctx.history.deleted)
+        ConversationHistoryDialogs(
+            ctx.history,
+            ctx.conversationPreparation.previewedSnapshot.conversations,
+            ctx.scope,
+            customizedTagFilters = ctx.conversationPreparation.previewedSnapshot.conversationTagFilters.customized,
+            mainSession = ctx.conversationPreparation.previewedSnapshot.mainSession,
+            builtInSupervisor = ctx.conversationPreparation.previewedSnapshot.backgroundSupervisor,
+            pinnedIds = ctx.conversationPreparation.groups.pinnedIds,
+            leaderIds = ctx.conversationPreparation.groups.leaderIds,
+            groupedIds = ctx.conversationPreparation.groups.groupedIds,
+            deleteSupported = deleteSupported,
+            onDeleted = { key -> if (ctx.active == key) ctx.openMain() },
+            showDeleteDialog = false,
+            onOpen = { ctx.openFromList(it) },
+            notice = { message -> assistantHistoryNotice(message, ctx.feedback, ctx.toast) },
+            failure = { ctx.historyFailed(it) },
         )
     }
     ConversationDeleteDialogHost(
@@ -2736,7 +2866,7 @@ internal fun AssistantDrawer(
         val pinnedHasDisclosure = groups.pinned.any { groups.sidebarTreeNode(it).hasSidebarChildren(hiddenFiledKeys = pinnedKeys) }
         val recentHasDisclosure = groups.recent.any { groups.sidebarTreeNode(it).hasSidebarChildren(hiddenFiledKeys = pinnedKeys) }
         val othersHaveDisclosure = allChats.any { groups.sidebarTreeNode(it).hasSidebarChildren(hiddenFiledKeys = pinnedKeys) }
-        val ordinaryRow: @Composable (Session, GroupPosition, Boolean, Boolean) -> Unit = { session, groupPosition, reserveSlot, isPinned ->
+        val ordinaryRow: @Composable (Session, GroupPosition, Boolean, Boolean, String?) -> Unit = { session, groupPosition, reserveSlot, isPinned, displayedGroupTag ->
             val external = groups.externalDirections[session.sessionId]
             val target = external?.target
             val isLeader = !session.archived && session.sessionId in groups.leaderIds
@@ -2765,7 +2895,7 @@ internal fun AssistantDrawer(
                     else -> shadeConversations && target == active
                 }
                 ConversationRow(session, selected = isSelected,
-                    position = position,
+                    position = position, displayedGroupTag = displayedGroupTag,
                     onOpen = open, onEnd = onEnd?.takeIf { !builtIn && external == null }?.let { action -> { action(session) } },
                     onCopy = { onCopy(session) }, onArchive = onArchive?.takeIf { !builtIn && external == null }?.let { action -> { action(session) } },
                     onDelete = onDelete?.takeIf { !builtIn && external == null && canDelete(session) }?.let { action -> { action(session) } },
@@ -2803,7 +2933,7 @@ internal fun AssistantDrawer(
             onOverview = onOverview, overviewCount = overviewCount, overviewDot = overviewDot,
             tasksSplit = tasksSplit, onHomeTerminal = onHomeTerminal,
         )
-        val hasVisiblePages = hasVisibleSidebarPages(sidebarPageEntries, navigation)
+        val display = visibleSidebarDisplay(sidebarPageEntries, navigation)
         val chatRows: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
             // Regular window: the field lives in full-window search; any stale query typed before unfolding remains clearable.
             if (!narrowDrawer && !arranging && merged == null && query.isNotBlank()) {
@@ -2857,7 +2987,7 @@ internal fun AssistantDrawer(
                 arrangePinnedSidebarSection(
                     groups = groups, narrowDrawer = narrowDrawer, groupedArrange = groupedArrange,
                     draggablePinned = draggablePinned, drag = drag, onPin = onPin,
-                    ordinaryRow = { session, pos -> ordinaryRow(session, pos, pinnedHasDisclosure, true) },
+                    ordinaryRow = { session, pos -> ordinaryRow(session, pos, pinnedHasDisclosure, true, null) },
                 )
                 val arranged = arrangedForDrag
                 if (groupedArrange && partitionedArrange != null) {
@@ -3053,7 +3183,7 @@ internal fun AssistantDrawer(
                 groups = groups, narrowDrawer = narrowDrawer, keyPrefix = "pinned-",
                 headerKey = "pinned-header", headingTestTag = "sidebar-pinned-heading",
                 sectionOpen = sectionFolds.pinned.open, onToggleSection = sectionFolds.pinned.toggle,
-                row = { session, pos -> ordinaryRow(session, pos, pinnedHasDisclosure, true) },
+                row = { session, pos -> ordinaryRow(session, pos, pinnedHasDisclosure, true, null) },
             )
             if (groups.sidebarGroups.isNotEmpty()) {
                 sidebarTagGroupsSection(
@@ -3068,7 +3198,7 @@ internal fun AssistantDrawer(
                     conversationHome = groups::conversationHome,
                     onEditGroup = { group -> groupEditor = ConversationGroupEditorTarget.Edit(group.tag) },
                     onGroupMenu = { group -> groupMenu = group },
-                    row = { session, pos, reserveSlot, _ -> ordinaryRow(session, pos, reserveSlot, false) },
+                    row = { session, pos, reserveSlot, tag -> ordinaryRow(session, pos, reserveSlot, false, tag) },
                 )
             }
             // The newest eligible chats (#4922, #5196), the same rows and menu; All chats below still lists everything.
@@ -3081,7 +3211,7 @@ internal fun AssistantDrawer(
                         size = Tokens.Space.l, tint = PersonaTheme.palette.ink3) })
             }
             if (recentOpen) itemsIndexed(groups.recent, key = { _, session -> "recent-" + session.key.path }) { index, session ->
-                ordinaryRow(session, GroupPosition.of(index, groups.recent.size), recentHasDisclosure, false)
+                ordinaryRow(session, GroupPosition.of(index, groups.recent.size), recentHasDisclosure, false, null)
             }
             // Every other chat is under one "All chats" row, which opens the list in place (a search lists what it finds
             // at once instead; the drawer's search finds every conversation either way).
@@ -3096,7 +3226,7 @@ internal fun AssistantDrawer(
                 )
             }
             if (searching || showAllChats) itemsIndexed(allChats, key = { _, session -> session.key.path }) { index, session ->
-                ordinaryRow(session, GroupPosition.of(index, allChats.size), othersHaveDisclosure, session.sessionId in groups.pinnedIds)
+                ordinaryRow(session, GroupPosition.of(index, allChats.size), othersHaveDisclosure, session.sessionId in groups.pinnedIds, null)
             }
             // Archived (N) at the end, where the archived conversations are (iOS `archivedRow`); a search lists only what it finds.
             if (!searching && archivedCount > 0 && onArchived != null) item(key = "archived") {
@@ -3116,14 +3246,15 @@ internal fun AssistantDrawer(
                 mainRow()
                 if (!narrowDrawer && merged == null) JDivider(Modifier.padding(vertical = Tokens.Space.s))
             }
-            if (merged != null && hasVisiblePages) item(key = "sidebar-pages") {
+            if (merged != null && display != null) item(key = "sidebar-pages") {
                 JSidebarSectionHeading(stringResource(R.string.assistant_sidebar_pages), open = !pagesFolded,
                     onToggle = { pagesFolded = !pagesFolded; foldStore.setPagesFolded(pagesFolded) })
             }
-            if (hasVisiblePages && (merged == null || !pagesFolded)) {
+            if (display != null && (merged == null || !pagesFolded)) {
                 sidebarPageSections(
-                    sidebarPageEntries, navigation.prefs, drawer, merged != null, morePagesExpanded,
-                    sidebarOmitted = navigation.sidebarOmitted, sidebarEnabled = navigation.sidebarEnabled,
+                    sidebarPageEntries, display.prefs, drawer, merged != null, morePagesExpanded,
+                    sidebarOmitted = display.omitted, sidebarEnabled = display.enabled,
+                    legacySidebar = display.legacySidebar,
                     narrowDrawer = narrowDrawer, onToggleMore = { morePagesExpanded = !morePagesExpanded },
                 )
             }
@@ -3590,6 +3721,9 @@ internal fun ConversationRow(
     reserveLeadingSlot: Boolean = false,
     /** Retired inline direction badge flag (#44826); always false so no direction badge renders. */
     showDirectionMark: Boolean = false,
+    displayedGroupTag: String? = null,
+    swipeOverride: SwipeAction? = null,
+    useSwipeOverride: Boolean = false,
 ) {
     var menu by remember(session.unlisted) { mutableStateOf(false) }
     // What opened an automatic chat takes precedence; a user's own chat keeps its latest message's channel mark (#5196).
@@ -3619,7 +3753,7 @@ internal fun ConversationRow(
     // A hub title's day and kind ("1101 | Fix | ") in the quiet ink across every style, so the topic is what the eye finds.
     val dated = ConversationTitle.parse(title)
     val resources = androidx.compose.ui.platform.LocalResources.current
-    val swipe = onArchive?.takeIf { !session.unlisted && menuEnabled && !leader }?.let {
+    val swipe = if (useSwipeOverride) swipeOverride else onArchive?.takeIf { !session.unlisted && menuEnabled && !leader }?.let {
         SwipeAction(stringResource(R.string.assistant_archive), PersonaIcons.archive, Status.Working, it)
     }
     val deliveryHint = if (said == null) assistantDeliveryHint(session) else null
@@ -3631,6 +3765,7 @@ internal fun ConversationRow(
         SidebarCompactConversationRow(
             data = CompactConversationRowData(
                 session = session,
+                displayedGroupTag = displayedGroupTag,
                 titleLead = dated?.head,
                 titleTopic = dated?.topic ?: title,
                 dotStatus = dotStatus,
@@ -3654,7 +3789,7 @@ internal fun ConversationRow(
             JSidebarHistoryRow(dated?.topic ?: title, ownStatus, selected, onOpen, openMenu,
                 stringResource(R.string.assistant_conversation_actions), hint = if (said == null) deliveryHint ?: counts else null, hintMark = said,
                 titleAccessory = accessory, titleLead = dated?.head, trailingAccessory = disclosure, working = leadActive)
-            ConversationTagLabels(session, Modifier.padding(horizontal = Tokens.Space.l).padding(bottom = Tokens.Space.xs))
+            ConversationTagLabels(session, Modifier.padding(horizontal = Tokens.Space.l).padding(bottom = Tokens.Space.xs), displayedGroupTag)
         }
     } else JSwipeActions(modifier, end = swipe) { JGroupItem(position) {
         val selectedIconTint = if (PersonaTheme.style == AppStyle.Brief) PersonaTheme.palette.ink else PersonaTheme.palette.accent
@@ -3675,7 +3810,7 @@ internal fun ConversationRow(
                     disclosure?.invoke()
                     openMenu?.let { JIconButton(PhIcons.DotsThree, stringResource(R.string.assistant_conversation_actions), it) }
                 }, chevron = false)
-            ConversationTagLabels(session, Modifier.padding(start = rowTitleStart, end = rowPadding, bottom = Tokens.Space.xs))
+            ConversationTagLabels(session, Modifier.padding(start = rowTitleStart, end = rowPadding, bottom = Tokens.Space.xs), displayedGroupTag)
             // Under the title, not the icon: a fixed 16dp put it under the icon in glass and board and past it in brief.
             Row(Modifier.padding(start = rowTitleStart, end = rowPadding, bottom = 10.dp.dense),
                 horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s), verticalAlignment = Alignment.CenterVertically) {

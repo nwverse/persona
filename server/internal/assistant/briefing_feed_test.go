@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -59,8 +62,8 @@ func TestBriefRowsNameTheChatTheyCameFrom(t *testing.T) {
 	e := newBriefRunEnvWith(t, true, func(e *briefRunEnv) {
 		e.later("1", "todo_a", "新接口用 snake_case 还是 camelCase？", time.Hour)
 		e.s.fleet.mu.Lock()
-		e.s.fleet.interactions["ix_bare"] = &pending{ix: proto.Interaction{ID: "ix_bare", Kind: proto.IxQuestion,
-			Questions: []proto.Question{{Question: "不在哪个会话里的问题"}}, CreatedAt: time.Now().Add(-time.Minute)}}
+		pendCard(e.s, cardbooktest.Card{Ix: proto.Interaction{ID: "ix_bare", Kind: proto.IxQuestion,
+			Questions: []proto.Question{{Question: "不在哪个会话里的问题"}}, CreatedAt: time.Now().Add(-time.Minute)}})
 		e.s.fleet.mu.Unlock()
 	})
 	items := e.briefItems()
@@ -123,9 +126,7 @@ func TestBriefAcceptRoute(t *testing.T) {
 		t.Fatalf("an earlier round: %d", code)
 	}
 	// The task is asked again (another round, #4853): the item's button is an earlier round's now.
-	e.s.accept.mu.Lock()
-	e.s.accept.asks["todo_v1"].AskedAt = b.Accept[0].AskedAt.Add(time.Minute)
-	e.s.accept.mu.Unlock()
+	acceptancetest.Edit(e.s.accept, "todo_v1", func(a *acceptance.Ask) { a.AskedAt = b.Accept[0].AskedAt.Add(time.Minute) })
 	old, _ := json.Marshal(b.Accept[0].AskedAt)
 	if code := post(`{"asked_at":` + string(old) + `}`); code != http.StatusConflict || !askOf(e.s, "todo_v1").AcceptedAt.IsZero() {
 		t.Fatalf("the button of the round before: %d", code)
@@ -169,10 +170,10 @@ func TestBriefAcceptAfterARestart(t *testing.T) {
 	e := newBriefEnv(t)
 	asked := time.Now().Add(-30 * time.Hour).UTC()
 	e.s.todos.todos["todo_v1"] = &Todo{ID: "todo_v1", Title: "修登录崩溃", Origin: "conv1"}
-	if err := e.st.PutSetting(context.Background(), acceptanceKey, map[string]*acceptAsk{"todo_v1": {MessageID: "om_v1", Messages: []string{"om_v1"}, AskedAt: asked}}); err != nil {
+	if err := e.st.PutSetting(context.Background(), acceptancetest.Key, map[string]*acceptance.Ask{"todo_v1": {MessageID: "om_v1", Messages: []string{"om_v1"}, AskedAt: asked}}); err != nil {
 		t.Fatal(err)
 	}
-	e.s.accept.loaded, e.s.accept.asks = false, nil
+	rereadAsks(e.s)
 	if ok, _ := e.s.acceptReviewRound(context.Background(), "todo_v1", asked.Format(timeKeyLayout)); !ok.taken {
 		t.Fatal("the button of the round that waits was refused before the asks were read")
 	}
@@ -203,14 +204,11 @@ func TestBriefFeedReadsCurrentAcceptanceRounds(t *testing.T) {
 		s.todos.todos[id] = &Todo{ID: id, CreatedAt: fresh, DoneAt: &fresh}
 	}
 	s.todos.mu.Unlock()
-	s.accept.mu.Lock()
-	s.accept.loaded = true
-	s.accept.asks = map[string]*acceptAsk{
+	acceptancetest.PutAll(s.accept, map[string]*acceptance.Ask{
 		"closed": {AskedAt: old}, "again": {AskedAt: fresh}, "reopened": {AskedAt: old},
 		"accepted": {AskedAt: old, AcceptedAt: closed}, "automatic": {AskedAt: old},
 		"retry": {AskedAt: old, AcceptedAt: closed},
-	}
-	s.accept.mu.Unlock()
+	})
 	page, _ := todoPageGet(t, s, "?closed_limit=50")
 	if len(page.Todos) < 50 {
 		t.Fatalf("bounded list has only %d rows", len(page.Todos))

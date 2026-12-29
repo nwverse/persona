@@ -43,6 +43,10 @@ export struct HealthWorkspacePage {
   @Param row: ResourceRow | undefined = undefined;
   @Param list: boolean = true;
   @Param showReadOnlyHistory: boolean = true;
+  // True only for the companion workspace tab of an active health extension home (#41710).
+  // The extension home already owns water/protein intake, so the legacy gauge is hidden there;
+  // every legacy/offline/demo/old-Manager path leaves this false and renders the gauge unchanged.
+  @Param extensionHome: boolean = false;
   @Event onOpenResource: (row: ResourceRow) => void = (_row: ResourceRow) => {};
   @Event onChat: (row: ResourceRow) => void = (_row: ResourceRow) => {};
   @Event onLink: (url: string) => void = (_url: string) => {};
@@ -412,12 +416,14 @@ export struct HealthWorkspacePage {
         .minFontScale(Tokens.typeMinScale('sectionHeader')).maxFontScale(Tokens.typeMaxScale('sectionHeader')).fontWeight(600).fontColor(Colors.secondary)
         .width('100%').constraintSize({minHeight:PhoneStyle.formSize(40.3,47.7,this.environment.fontScale)}).padding({left:20,right:20})
       Column() {
-        Button({type:ButtonType.Normal}) { this.suggestionLabel('health_upload_report', true) }
-          .width('100%').constraintSize({minHeight:PhoneStyle.formSize(52.3,59.3,this.environment.fontScale)})
-          .padding(0).buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent)
-          .overlay(this.suggestionDivider('health_upload_report'),{align:Alignment.Bottom})
-          .accessibilityText(tr('health_upload_report')).bindMenu(this.reportUploadMenu)
-          .enabled(!this.pickerBusy && this.workspace.canUploadReports()).id('health.report.upload')
+        Stack({ alignContent: Alignment.Bottom }) {
+          Button({type:ButtonType.Normal}) { this.suggestionLabel('health_upload_report', true) }
+            .width('100%').constraintSize({minHeight:PhoneStyle.formSize(52.3,59.3,this.environment.fontScale)})
+            .padding(0).buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent)
+            .accessibilityText(tr('health_upload_report')).bindMenu(this.reportUploadMenu)
+            .enabled(!this.pickerBusy && this.workspace.canUploadReports()).id('health.report.upload')
+          this.suggestionDivider('health_upload_report')
+        }.width('100%')
         if (this.workspace.error) Text(tr(this.workspace.error)).fontSize(Tokens.typeSize('secondary', this.listCompact()))
           .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor(Colors.secondary).width('100%').padding({left:20,right:20})
@@ -430,12 +436,14 @@ export struct HealthWorkspacePage {
           .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor(Colors.danger).width('100%').padding({left:20,right:20})
         ForEach(HEALTH_SUGGESTIONS, (key: string) => {
-          Button({type:ButtonType.Normal}) { this.suggestionLabel(key, false) }
-            .width('100%').constraintSize({minHeight:PhoneStyle.formSize(52.3,59.3,this.environment.fontScale)})
-            .padding(0).buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent)
-            .overlay(this.suggestionDivider(key),{align:Alignment.Bottom})
-            .accessibilityText(tr(key)).enabled(this.workspace.canStartConversation() && !this.pickerBusy)
-            .onClick(() => this.send(tr(key))).id('health.suggestion.'+key)
+          Stack({ alignContent: Alignment.Bottom }) {
+            Button({type:ButtonType.Normal}) { this.suggestionLabel(key, false) }
+              .width('100%').constraintSize({minHeight:PhoneStyle.formSize(52.3,59.3,this.environment.fontScale)})
+              .padding(0).buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent)
+              .accessibilityText(tr(key)).enabled(this.workspace.canStartConversation() && !this.pickerBusy)
+              .onClick(() => this.send(tr(key))).id('health.suggestion.'+key)
+            this.suggestionDivider(key)
+          }.width('100%')
         }, (key: string) => key)
       }.width('100%').alignItems(HorizontalAlign.Start).backgroundColor(Colors.surface).borderRadius(Tokens.radiusPanel)
         .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:Tokens.radiusPanel})
@@ -484,10 +492,13 @@ export struct HealthWorkspacePage {
   }
 
   @Builder home() {
-    Refresh({ refreshing: $$this.refreshing }) {
-    Scroll() {
+    Stack({ alignContent: Alignment.Bottom }) {
+      Refresh({ refreshing: $$this.refreshing }) {
+      Scroll() {
       Column({ space: 14 }) {
-        HealthToday({intake:this.workspace.intake,model:this.model,resolving:this.workspace.loading,unavailable:this.workspace.error,onLink:(link:string) => this.onLink(link)})
+        if (!this.extensionHome) {
+          HealthToday({intake:this.workspace.intake,model:this.model,resolving:this.workspace.loading,unavailable:this.workspace.error,onLink:(link:string) => this.onLink(link)})
+        }
         if (this.healthColumns() > 1) {
           GridRow({ columns: this.healthColumns(), gutter: { x: workspaceGridGutter(this.healthColumns()), y: 14 } }) {
             GridCol({ span: 1 }) { this.suggestions() }
@@ -521,12 +532,14 @@ export struct HealthWorkspacePage {
         }
       }.padding({left:this.healthSidePadding(),right:this.healthSidePadding(),bottom:Tokens.spaceXl,top:PhoneStyle.formSize(4,0,this.environment.fontScale)})
         .width('100%').alignItems(HorizontalAlign.Start)
-    }.scrollable(ScrollDirection.Vertical).scrollBar(BarState.Off).height('100%').width('100%')
-    }.layoutWeight(1).width('100%').onRefreshing(() => {
-      this.refreshing = true;
-      (this.model.connected ? this.workspace.refresh().catch(() => undefined) : Promise.resolve())
-        .finally(() => { this.refreshing = false; });
-    }).overlay(this.healthBottomScrim(), { align: Alignment.Bottom })
+      }.scrollable(ScrollDirection.Vertical).scrollBar(BarState.Off).height('100%').width('100%')
+      }.width('100%').height('100%').onRefreshing(() => {
+        this.refreshing = true;
+        (this.model.connected ? this.workspace.refresh().catch(() => undefined) : Promise.resolve())
+          .finally(() => { this.refreshing = false; });
+      })
+      this.healthBottomScrim()
+    }.layoutWeight(1).width('100%')
   }
 
   private draftOwner(): string {

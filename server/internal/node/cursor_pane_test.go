@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionhistory/historywire"
@@ -198,8 +199,8 @@ func TestCursorPaneSingleIDFromHookAndAlias(t *testing.T) {
 	cursorHook(t, n, cursorPane, "sessionStart", cursorPaneConv, nil)
 	n.setAgents([]host.Agent{a})
 	want := cursor.IDPrefix + cursorPaneConv
-	if n.panes.Agent(want).PaneID == "" || n.panes.Agent(fallback).PaneID != "" {
-		t.Fatalf("linked pane listed as %v, want %q alone and not %q", n.panes.AgentsSnapshot(), want, fallback)
+	if n.panes.View().Agent(want).PaneID == "" || n.panes.View().Agent(fallback).PaneID != "" {
+		t.Fatalf("linked pane listed as %v, want %q alone and not %q", n.panes.View().AgentsSnapshot(), want, fallback)
 	}
 	if got := n.resolveAlias(fallback); got != want {
 		t.Fatalf("resolveAlias(%q) = %q, want %q", fallback, got, want)
@@ -228,8 +229,8 @@ func TestCursorPaneSingleIDFromHookAndAlias(t *testing.T) {
 	cursorHook(t, n, cursorPane, "sessionStart", cursorPaneOther, nil)
 	n.setAgents([]host.Agent{a})
 	nextID := cursor.IDPrefix + cursorPaneOther
-	if n.panes.Agent(nextID).PaneID == "" || n.panes.Agent(want).PaneID != "" {
-		t.Fatalf("after /new listed as %v, want %q alone and not %q", n.panes.AgentsSnapshot(), nextID, want)
+	if n.panes.View().Agent(nextID).PaneID == "" || n.panes.View().Agent(want).PaneID != "" {
+		t.Fatalf("after /new listed as %v, want %q alone and not %q", n.panes.View().AgentsSnapshot(), nextID, want)
 	}
 	if st, ok := n.state.get(nextID); !ok || st.Pane != cursorPane || st.TaskID != "" || st.Model != "" || st.Launcher != "" {
 		t.Fatalf("new conversation %q after /new should only carry Pane, got %+v %v", nextID, st, ok)
@@ -313,7 +314,7 @@ func TestCursorScanYieldsToALaterBind(t *testing.T) {
 	n.state.put(bound, sessionState{Cwd: home, StartedAt: time.Now().Add(-time.Hour)})
 	n.bindPane(cursorPane, bound)
 	for _, tc := range [][2]string{{cursorPane, bound}, {cursorPane, sidC}, {"w9:p9", bound}} { // bound again, another's, or gone
-		relabelPaneLocked(n, cursorPane, found) // the scan's
+		relabelPane(n, cursorPane, found) // the scan's
 		n.bindPane(tc[0], tc[1])
 		n.savePaneMove(cursorPane, found, time.Now, nil, bound)
 		if _, wrote := n.state.get(found); n.state.Sessions[bound].Pane != tc[0] || wrote != (tc[0] != cursorPane) {
@@ -328,7 +329,7 @@ func TestCursorScanYieldsToALaterBind(t *testing.T) {
 		both.Go(func() { n.setAgents([]host.Agent{a}) })
 		both.Go(func() { n.bindPane(cursorPane, bound) })
 		both.Wait()
-		now := n.panes.Session(cursorPane)
+		now := n.panes.View().Session(cursorPane)
 		if st, _ := n.state.get(now); st.Pane != cursorPane || n.state.panes()[cursorPane] != now {
 			t.Fatalf("the pane is %s's, whose record names %q; a restart restores %s (the scan found %s)", now, st.Pane, n.state.panes()[cursorPane], found)
 		}
@@ -353,14 +354,14 @@ func TestCursorScanHandsTheStartRecordOver(t *testing.T) {
 			start := sessionState{Launcher: cursorAgent, Cwd: home, Pane: cursorPane, StartedAt: now.Add(-time.Hour), DispatchReadonly: true, BoundaryConstraints: &proto.BoundaryConstraints{NoOutwardSend: true}}
 			n.state.Sessions = map[string]sessionState{tc.old: start, sidB: {Pane: other, StartedAt: now.Add(-2 * time.Hour), RanAt: now.Add(-time.Minute).Unix()}}
 			n.panes.RestoreMissing(map[string]string{cursorPane: tc.old})
-			seedLiveAgentsLocked(n, map[string]host.Agent{tc.old: {Agent: cursorAgent, PaneID: cursorPane}})
+			seedLiveAgents(n, map[string]host.Agent{tc.old: {Agent: cursorAgent, PaneID: cursorPane}})
 			cursorHook(t, n, cursorPane, "sessionStart", cursorPaneConv, nil)
 			n.state.persistMu.Lock() // the scan's write waits for it
 			scanned := make(chan struct{})
 			go func() { n.setAgents([]host.Agent{a}); close(scanned) }()
-			waitFor(t, "the scan's binding", func() bool { n.mu.Lock(); defer n.mu.Unlock(); return n.panes.Session(cursorPane) == found })
+			waitFor(t, "the scan's binding", func() bool { n.mu.Lock(); defer n.mu.Unlock(); return n.panes.View().Session(cursorPane) == found })
 			n.mu.Lock()
-			n.panes.Bind(n.paneGrantsLocked(), tc.pane, tc.session)
+			n.panes.Bind(n.paneGrants(), tc.pane, tc.session)
 			n.mu.Unlock()
 			n.state.persistMu.Unlock()
 			<-scanned
@@ -422,17 +423,21 @@ func TestStartFollowsTheSessionAScanFinds(t *testing.T) {
 					}
 				}}
 				params, _ := json.Marshal(map[string]any{"cwd": cwd, "launcher": kind, "agent_type": kind, "visitor": true, "boundary_constraints": limits,
-					"content_taint": &proto.ContentTaint{SourceClass: proto.TaintSourceWeb}})
-				_, err := n.handle(ctx, "session.start", params)
+					"content_taint": &proto.ContentTaint{SourceClass: proto.TaintSourceWeb}, "op_id": "op", "creation_id": "creation", "incarnation": "incarnation", "todo_creation_id": "todo_1", "is_subagent": true, "parent_session_id": sidB})
+				res, err := n.handle(ctx, "session.start", params)
 				mustNoErr(t, err)
+				if s := nodekit.StartResultSession(res, nil); s == nil || s.SessionID != real || n.launches[a.PaneID].ID != real {
+					t.Errorf("answered %+v, resumes %q, want %s", s, n.launches[a.PaneID].ID, real)
+				}
 				once.Do(func() { t.Error("no scan came between the start's writes") })
 				mustNoErr(t, n.refreshHosts(context.Background()))
 				st, _ := n.state.get(real)
-				if old, _ := n.state.get(fallback); old.Pane != "" {
-					t.Errorf("%s still names %s", fallback, old.Pane)
+				if old, _ := n.state.get(fallback); old.Pane != "" || old.StartOpID+old.CreationID+old.TodoCreationID+old.ParentSessionID != "" {
+					t.Errorf("%s still has %+v", fallback, old)
 				}
-				if st.Launcher != kind || st.Pane != a.PaneID || !n.isVisitorSession(real) || !n.sessionBoundaryConstraints(real).Equal(limits) || !n.hasSessionContentTaint(real) {
-					t.Errorf("%s: launcher %q in %q, visitor %v, limits %+v, taint %+v", real, st.Launcher, st.Pane, st.Visitor, st.BoundaryConstraints, st.ContentTaint)
+				if st.Launcher != kind || st.Pane != a.PaneID || !n.isVisitorSession(real) || !n.sessionBoundaryConstraints(real).Equal(limits) || !n.hasSessionContentTaint(real) ||
+					st.StartOpID != "op" || st.CreationID != "creation" || st.TodoCreationID != "todo_1" || st.ParentSessionID != sidB {
+					t.Errorf("%s: limits %+v, taint %+v, record %+v", real, st.BoundaryConstraints, st.ContentTaint, st)
 				}
 			})
 		}
@@ -452,9 +457,7 @@ func (c lookedUp) Value(key any) any { c.asked(key); return c.Context.Value(key)
 func TestStartLeavesAKnownSessionAlone(t *testing.T) {
 	n, _ := testNode(t)
 	n.state.put(sidA, sessionState{Launcher: ompAgent, ContentTaint: &proto.ContentTaint{SourceClass: proto.TaintSourceWeb}})
-	n.mu.Lock()
-	seedAliasLocked(n, "omp-w1-p2", sidA, "w1:p2")
-	n.mu.Unlock()
+	seedAlias(n, "omp-w1-p2", sidA, "w1:p2")
 	err := n.noteUnisolatedVisitorStart(map[string]bool{sidA: true}, true, &proto.Session{SessionID: "omp-w1-p2"}, nil, ompAgent)
 	n.applySessionContentTaint("omp-w1-p2", nil, true)
 	if err == nil || n.isVisitorSession(sidA) || !n.hasSessionContentTaint(sidA) {

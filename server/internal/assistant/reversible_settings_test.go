@@ -15,7 +15,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -616,7 +615,7 @@ func TestAutomaticReversibleSettingRequiresPrivateApprovalForJustMe(t *testing.T
 
 func TestReversibleSettingAllowlistIsExact(t *testing.T) {
 	s, _ := newReversibleSettingService(t, true)
-	allowed := strings.Fields(`appearance.ui_placements assistant.main_background_folded assistant.recent_task_chats assistant.briefing_waits labs.todo_detail_layout labs.verify_drawer labs.kb_topic_tree labs.side_workspace labs.session_insights labs.selection_menu labs.review_report labs.sidebar_keep_place labs.code_projects labs.focused_directions labs.task_detail_tabs labs.rpg_role_icons labs.main_context_menu labs.hide_leader_view_bar labs.sidebar_derived_click_popover labs.timeline_highlights labs.agents_highlights labs.visual_answers_density labs.intelligent_ui_v1 labs.readable_work_rows labs.covered_by_task labs.health_strength_atlas`)
+	allowed := strings.Fields(`appearance.ui_placements assistant.main_background_folded assistant.recent_task_chats assistant.briefing_waits labs.todo_detail_layout labs.verify_drawer labs.kb_topic_tree labs.side_workspace labs.session_insights labs.selection_menu labs.review_report labs.sidebar_keep_place labs.code_projects labs.focused_directions labs.task_detail_tabs labs.rpg_role_icons labs.main_context_menu labs.main_tray_exclude_directions labs.hide_leader_view_bar labs.sidebar_derived_click_popover labs.timeline_highlights labs.agents_highlights labs.visual_answers_density labs.intelligent_ui_v1 labs.readable_work_rows labs.covered_by_task labs.health_strength_atlas`)
 	for _, o := range s.ownSettings(t.Context()) {
 		if got, want := reversibleSettingAutoApproved(o.Key), slices.Contains(allowed, o.Key); got != want {
 			t.Errorf("reversibleSettingAutoApproved(%q) = %v, want %v", o.Key, got, want)
@@ -642,7 +641,7 @@ func TestForwardedSettingKeepsHubApprovalWhenSwitchOn(t *testing.T) {
 		t.Fatalf("forwarded setting result = %+v %q", r, reversibleResultText(r))
 	}
 	calls := f.appParams(AppSettings, AppTool)
-	if len(calls) != 1 || calls[0]["name"] != compat.LegacyTool("persona_settings") {
+	if len(calls) != 1 || calls[0]["name"] != "persona_settings" {
 		t.Fatalf("forwarded hub calls = %+v", calls)
 	}
 	args, ok := calls[0]["arguments"].(map[string]any)
@@ -671,7 +670,6 @@ func TestSensitiveSettingsStillRequireApprovalWhenSwitchOn(t *testing.T) {
 		{key: "assistant.task_workspace_preference", value: `"prefer-new"`},
 		{key: "assistant.recording_days", value: `13`},
 		{key: "assistant.minutes_days", value: `365`},
-		{key: "assistant.kb_topics", value: `false`},
 		{key: "assistant.main_compact_window", value: `250000`},
 		{key: "assistant.meeting_attendance_default", value: `"participant"`},
 		{key: "assistant.meeting_transcription_default", value: `"hub"`},
@@ -685,8 +683,8 @@ func TestSensitiveSettingsStillRequireApprovalWhenSwitchOn(t *testing.T) {
 		{key: "assistant.claude_interactive", value: `true`},
 		{key: "assistant.load_all_tools", value: `true`},
 		{key: "assistant.agent_tasks", value: `true`},
-		{key: "assistant.task_lessons", value: `true`},
-		{key: "assistant.memory_dreaming", value: `true`},
+		{key: "assistant.task_lessons", value: `false`},
+		{key: "assistant.memory_dreaming", value: `false`},
 		{key: "assistant.close_ended_terminals", value: `true`},
 		{key: "assistant.inbox_signals", value: `true`},
 		{key: "assistant.auto_supervision_messages", value: `false`},

@@ -7,8 +7,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardroute"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // transferPendingAsks moves supervisor-held cards and untried queued signals to the current assignment.
@@ -19,8 +20,8 @@ func (s *Service) transferPendingAsks(ctx context.Context, t Todo) error {
 }
 
 type transferRouteSnapshot struct {
-	route     askRoute
-	ptr       *askRoute
+	route     cardroute.Snapshot
+	ptr       *cardroute.Route
 	createdAt time.Time
 }
 
@@ -57,22 +58,8 @@ func (s *Service) retargetDirectionSignalsLocked(ctx context.Context, oldID, tar
 	if oldID == "" || target == "" || oldID == target || len(todos) == 0 {
 		return nil
 	}
-	b := &s.accept
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.loadAcceptLocked(ctx) {
-		return nil
-	}
-	dirty := false
-	for id := range todos {
-		if a := b.asks[id]; a != nil && a.AcceptedAt.IsZero() && a.RaisedBy == oldID {
-			a.RaisedBy, dirty = target, true
-		}
-	}
-	if dirty {
-		if err := s.saveAcceptErrLocked(ctx); err != nil {
-			s.logf("direction handoff %s -> %s: update ask RaisedBy: %v", short(oldID), short(target), err)
-		}
+	if err := s.accept.Retarget(ctx, oldID, target, todos); err != nil {
+		s.logf("direction handoff %s -> %s: update ask RaisedBy: %v", short(oldID), short(target), err)
 	}
 	return nil
 }
@@ -168,43 +155,28 @@ func (s *Service) retargetPendingAsksLocked(ctx context.Context, oldID, target s
 	if err := s.forgetSupervision(ctx, release, s.webBase(ctx)); err != nil {
 		return err
 	}
-	previous := map[string]transferRouteSnapshot{}
 	var fresh []superviseSignal
 	now := time.Now()
-	s.fleet.mu.Lock()
-	for id, p := range s.fleet.interactions {
-		route := p.route
-		// A claimed card is already committing an answer and stays with its claimant. A told (delivered) rung is
-		// still revoked here: leaving its ladder on the old supervisor would let that reviewer answer after the
-		// ownership move. The re-targeted fresh ask tells the new owner; the old relay's identity stays.
-		if p.claimed || route == nil || route.at() == "" || route.at() == target {
-			continue
-		}
+	moved := s.fleet.cards.Transfer(target, now, func(todo, from string, ix proto.Interaction) string {
 		// Bind an unassociated route to the single moved task only after proving the source session belongs to it
 		// (active session link or linked agent). A terminal fallback can move a genuinely task-owned card without
 		// stamping todo; an unrelated standalone Inbox card must never gain a guessed task reviewer.
-		effectiveTodo := route.todo
-		if effectiveTodo == "" && len(todos) == 1 {
+		if todo == "" && len(todos) == 1 {
 			for tid := range todos {
-				if s.transferCardBelongsToTodo(tid, p.ix.MachineID, p.ix.SessionID) {
-					effectiveTodo = tid
+				if s.transferCardBelongsToTodo(tid, ix.MachineID, ix.SessionID) {
+					todo = tid
 				}
 			}
 		}
-		if effectiveTodo == "" || !matchesTodo(effectiveTodo, route.at(), superviseSignal{Todo: effectiveTodo, To: route.at()}) {
-			continue
+		if todo == "" || !matchesTodo(todo, from, superviseSignal{Todo: todo, To: from}) {
+			return ""
 		}
-		previous[id] = transferRouteSnapshot{route: *route, ptr: route, createdAt: p.ix.CreatedAt}
-		route.ladder, route.step = []string{target}, 0
-		if route.todo == "" {
-			route.todo = effectiveTodo
-		}
-		route.since, route.held = now, now
-		route.delivered, route.reminded, route.parked = false, false, false
-		fresh = append(fresh, superviseSignal{Todo: route.todo, Kind: sigAsk, To: target, Machine: p.ix.MachineID,
-			Session: p.ix.SessionID, Key: fmt.Sprintf("%s@0", id), At: now})
+		return todo
+	})
+	for _, m := range moved.Moves {
+		fresh = append(fresh, superviseSignal{Todo: m.Todo, Kind: sigAsk, To: target, Machine: m.Ix.MachineID,
+			Session: m.Ix.SessionID, Key: m.Ix.ID + "@0", At: now})
 	}
-	s.fleet.mu.Unlock()
 	// The pending outbox is authoritative over older queued stretches. One checkpoint retires the old
 	// destination and admits the new one; an idle new supervisor need not wait for the old one's turn.
 	b.mu.Lock()
@@ -220,19 +192,13 @@ func (s *Service) retargetPendingAsksLocked(ctx context.Context, oldID, target s
 	}, fresh, b.pending)
 	committed, err := s.superviseOutbox().Reassign(ctx, moves)
 	if err != nil {
-		s.fleet.mu.Lock()
-		for id, snap := range previous {
-			if p := s.fleet.interactions[id]; p != nil && p.route == snap.ptr && p.ix.CreatedAt.Equal(snap.createdAt) && p.route.at() == target {
-				*p.route = snap.route
-			}
-		}
-		s.fleet.mu.Unlock()
+		s.fleet.cards.UndoTransfer(moved)
 		b.mu.Unlock()
 		return fmt.Errorf("supervisor saved; pending card checkpoint failed: retry the transfer: %w", err)
 	}
 	b.pending = committed
-	moved, requeued, retargeted := moves.Changed()
-	for _, g := range slices.Concat(moved, retargeted, fresh) {
+	signalsMoved, requeued, retargeted := moves.Changed()
+	for _, g := range slices.Concat(signalsMoved, retargeted, fresh) {
 		delete(b.sent, g.id())
 	}
 	s.scheduleDigestLocked(now)
@@ -284,13 +250,11 @@ func (s *Service) currentSupervisorSignal(g superviseSignal) superviseSignal {
 		return g
 	}
 	id, step, _ := strings.Cut(g.Key, "@")
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	if p := s.fleet.interactions[id]; p != nil && !p.claimed && !p.told && p.route != nil &&
-		p.route.todo == g.Todo && p.route.step == 0 && !p.route.delivered {
-		g.To = p.route.at()
+	to, ok, gone := s.fleet.cards.SignalFor(id, g.Todo)
+	if ok {
+		g.To = to
 		g.batchTo, g.batchUntil = "", time.Time{}
-	} else if s.fleet.interactions[id] == nil && step == "0" {
+	} else if gone && step == "0" {
 		if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil && t.Supervision.assigned() {
 			g.To = t.Supervision.Supervisor
 		}
@@ -299,17 +263,15 @@ func (s *Service) currentSupervisorSignal(g superviseSignal) superviseSignal {
 }
 func (s *Service) askRelayDelivered(to string, msg relayMsg) {
 	signals, _ := decodeDigestSignals(msg.Signals)
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
 	for _, g := range signals {
 		if g.Kind != sigAsk {
 			continue
 		}
-		for _, p := range s.fleet.interactions {
-			if r := p.route; r != nil && r.todo == g.Todo && r.at() == to && (len(g.Cards) == 0 || slices.ContainsFunc(g.Cards, func(card prompts.SuperviseAsk) bool { return card.ID == p.ix.ID })) {
-				r.delivered = true
-			}
+		ids := make([]string, len(g.Cards))
+		for i, card := range g.Cards {
+			ids[i] = card.ID
 		}
+		s.fleet.cards.NoteAsksDelivered(g.Todo, to, ids)
 	}
 }
 

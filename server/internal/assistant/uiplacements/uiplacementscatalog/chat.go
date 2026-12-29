@@ -100,11 +100,13 @@ func chatRegionDecls() []regionDecl {
 				"ios:compact": {
 					ConversationOverview, ConversationNewChat, ConversationShare,
 					ConversationFiles, "core/conversation.rename", ConversationTerminal,
-					"core/conversation.knowledge",
+					"core/conversation.knowledge", ConversationFind,
+					"core/conversation.context-details",
 				},
 				"ios:regular": {
 					ConversationOverview, ConversationShare, ConversationFiles,
 					"core/conversation.rename", ConversationTerminal, "core/conversation.knowledge",
+					ConversationFind, "core/conversation.context-details",
 				},
 				"harmony:compact": {
 					ConversationNewChat, ConversationShare, "core/conversation.ask-on-side",
@@ -130,7 +132,15 @@ func chatRegionDecls() []regionDecl {
 					recAt("harmony:compact", pinned).
 					recAt("ios:compact", pinned, "ios").webVariant("icon"),
 				hostedEntry(ConversationShare, more, "web", "android", "harmony", "ios"),
-				hostedEntry(ConversationFind, more, "web", "android"),
+				hostedEntry(ConversationFind, more, "web", "android").
+					recAt("ios:compact", hidden, "ios").
+					scopePreAdoption("ios:compact", more).
+					recAt("ios:regular", hidden, "ios").
+					scopePreAdoption("ios:regular", more),
+				scopedOnlyEntry("core/conversation.context-details", "ios:regular", hidden, "ios").
+					recAt("ios:compact", hidden, "ios").
+					scopePreAdoption("ios:compact", more).
+					scopePreAdoption("ios:regular", more),
 				hostedEntry("core/conversation.knowledge", more, "web", "android", "ios"),
 				hostedEntry("core/conversation.ask-on-side", more, "web", "harmony"),
 				hostedEntry("core/conversation.rename", more, "web", "android", "ios"),
@@ -178,10 +188,10 @@ func chatRegionDecls() []regionDecl {
 			id: "core/conversation.header-actions", domain: "chat", countRule: CountRuleNone,
 			entries: []entryDecl{
 				webEntry("core/conversation.team", hidden).webFixedMount(pinned),
-				webEntry("core/conversation.screen", hidden).webFixedMount(pinned).
+				iosAdopted(webEntry("core/conversation.screen", hidden).webFixedMount(pinned).
 					recAt("harmony:compact", hidden, "harmony").
 					recAt("harmony:regular", hidden, "harmony").
-					hostPreAdoption("harmony", pinned),
+					hostPreAdoption("harmony", pinned), more),
 				webEntry("core/conversation.open-spatial", hidden).webFixedMount(pinned),
 				webEntry("core/conversation.terminal-switch", hidden).webFixedMount(pinned),
 				webEntry("core/conversation.takeover-button", hidden).webFixedMount(pinned),
@@ -196,7 +206,8 @@ func chatRegionDecls() []regionDecl {
 			id: "core/conversation.header-overflow", domain: "chat", countRule: CountRuleNone,
 			entries: []entryDecl{
 				webEntry("core/conversation.panel-open-window", hidden).webFixedMount(more),
-				webEntry("core/conversation.panel-remove-task", hidden).webFixedMount(more),
+				iosAdopted(webEntry("core/conversation.panel-remove-task", hidden).webFixedMount(more), more),
+				iosAdopted(hostedEntry("core/conversation.botmux-display-mode", hidden, "ios"), more),
 				webEntry("core/conversation.mark-read", hidden).webFixedMount(more),
 				webEntry("core/conversation.space-agents", hidden).webFixedMount(more),
 				webEntry("core/conversation.assistant-profile", hidden).webFixedMount(more),
@@ -247,10 +258,17 @@ func chatRegionDecls() []regionDecl {
 				webEntry("core/conversation.relation-bar", pinned),
 				webEntry("core/conversation.topics-bar", pinned),
 				webEntry("core/conversation.pinned-anchor-bar", pinned),
-				webEntry("core/conversation.goal-bar", pinned),
+				iosAdopted(webEntry("core/conversation.goal-bar", pinned), pinned),
 				webEntry("core/conversation.running-status-bar", pinned),
 				webEntry("core/conversation.queue-strip", pinned),
 				webEntry("core/conversation.question-outline", hidden),
+			},
+		},
+		{
+			id: "core/conversation.nav-rail-bucket", domain: "chat", countRule: CountRuleNone,
+			entries: []entryDecl{
+				webEntry("core/conversation.nav-rail-bucket-jump", pinned),
+				webEntry("core/conversation.nav-rail-bucket-retry", pinned),
 			},
 		},
 		{

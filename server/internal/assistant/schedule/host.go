@@ -39,6 +39,9 @@ type Host interface {
 
 	// ActiveExternalWatchWake is the watch of Service.activeExternalWatchWake's mark (1 uses).
 	ActiveExternalWatchWake(machine string, session string, now time.Time) (assistantwire.ExternalWatchID, bool)
+	// ArchiveQuietScheduledConversation archives a verified fresh-run conversation.
+	// The root implementation owns all safety fences and the activity-aware commit.
+	ArchiveQuietScheduledConversation(ctx context.Context, machine, session string, expectedRev int64, expectedUpdatedAt time.Time) (bool, error)
 	// ArmFanoutWake is Service.armFanoutWake (1 uses).
 	ArmFanoutWake(w DelayedWait, persisted bool)
 	// ArmReceiptRecheck is Service.armReceiptRecheck (1 uses).
@@ -110,9 +113,9 @@ type Host interface {
 	NodeCall(ctx context.Context, machine string, method string, params any, out any) error
 	// NodeLayer is Service.nodeLayer (1 uses).
 	NodeLayer() bool
-	// NoteAsked is Service.noteAsked (1 uses).
+	// NoteAsked records that the conversation pushed what matters itself (donealert.Book).
 	NoteAsked(session string)
-	// NoteReportTurn is Service.noteReportTurn (1 uses).
+	// NoteReportTurn marks the turn a scheduled run starts to be pushed whatever its length (donealert.Book).
 	NoteReportTurn(session string)
 	// ObserveStoreWriteErr is Service.observeStoreWriteErr (12 uses).
 	ObserveStoreWriteErr(err error)
@@ -208,14 +211,14 @@ type CardWaits interface {
 	// WaitFacts are the ids of the cards session waits on, in any order, and the state published for it on machine with
 	// when it was entered; published is false when none was.
 	WaitFacts(machine, session string) (cards []string, state string, at time.Time, published bool)
-	// ManagerCardsOf is how many cards are held for session on exactly machine; only is false when one of them is not a
-	// question the manager opened about it.
+	// ManagerCardsOf counts cards on that exact machine. Only manager notices
+	// and the manager's verified nonblocking asks can leave the turn free.
 	ManagerCardsOf(machine, session string) (n int, only bool)
 }
 
 // OwnQuestions is the owner of the questions conversations raise through the manager's own tools.
 type OwnQuestions interface {
-	// OwnQuestionOut reports whether session has one out on machine, or on no machine in particular.
+	// OwnQuestionOut reports an outstanding blocking question, including one not yet published.
 	OwnQuestionOut(machine, session string) bool
 }
 

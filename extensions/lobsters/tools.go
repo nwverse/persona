@@ -1,13 +1,14 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
+
+const maxTagChars = 60
 
 type tool struct {
 	Name        string         `json:"name"`
@@ -19,8 +20,8 @@ var readTools = []tool{
 	{Name: "lobsters_stories", Description: "Read Lobsters hot/new computing stories with tags, score, author, original URL and discussion ID. filter is hot or new; optional tags, query and minimum score apply on top of the extension's saved interests.",
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{
 			"filter":    map[string]any{"type": "string", "enum": []string{"hot", "new"}},
-			"tags":      map[string]any{"type": "array", "maxItems": 12, "items": map[string]any{"type": "string", "maxLength": 60}},
-			"query":     map[string]any{"type": "string", "maxLength": 200},
+			"tags":      map[string]any{"type": "array", "maxItems": 12, "items": map[string]any{"type": "string", "maxLength": maxTagChars}},
+			"query":     map[string]any{"type": "string", "maxLength": maxQueryChars},
 			"min_score": map[string]any{"type": "integer", "minimum": 0},
 			"limit":     map[string]any{"type": "integer", "minimum": 1, "maximum": 30},
 		}}},
@@ -29,18 +30,17 @@ var readTools = []tool{
 }
 
 func decode(raw json.RawMessage, out any) error {
-	if len(raw) == 0 || string(raw) == "null" {
-		raw = json.RawMessage(`{}`)
+	return decodeSingleObject(raw, maxArgsBytes, out, true)
+}
+
+func cleanTags(tags []string) []string {
+	var out []string
+	for _, tag := range tags {
+		if trimmed := strings.TrimSpace(tag); trimmed != "" {
+			out = append(out, trimmed)
+		}
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(out); err != nil {
-		return fmt.Errorf("invalid arguments: %w", err)
-	}
-	if dec.More() {
-		return errors.New("invalid arguments: trailing JSON value")
-	}
-	return nil
+	return out
 }
 
 func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (string, error) {
@@ -60,10 +60,15 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 			in.Filter = "hot"
 		}
 		if in.Filter != "hot" && in.Filter != "new" {
-			return "", errors.New("filter must be hot or new")
+			return "", fmt.Errorf("%w: filter must be hot or new", errInvalid)
 		}
-		if in.MinScore < 0 || in.Limit < 0 || in.Limit > 30 || len(in.Tags) > 12 || len([]rune(in.Query)) > 200 {
-			return "", errors.New("invalid filters or limit")
+		if in.MinScore < 0 || in.Limit < 0 || in.Limit > 30 || len(in.Tags) > 12 || utf8.RuneCountInString(in.Query) > maxQueryChars {
+			return "", fmt.Errorf("%w: invalid filters or limit", errInvalid)
+		}
+		for _, tag := range in.Tags {
+			if utf8.RuneCountInString(strings.TrimSpace(tag)) > maxTagChars {
+				return "", fmt.Errorf("%w: tag exceeds maximum length", errInvalid)
+			}
 		}
 		items, err := a.client.stories(ctx, in.Filter == "new")
 		a.record(err)
@@ -77,12 +82,7 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 		if len(filtered) > in.Limit {
 			filtered = filtered[:in.Limit]
 		}
-		var b strings.Builder
-		fmt.Fprintf(&b, "Lobsters %s: %d stories shown.\n", in.Filter, len(filtered))
-		for _, item := range filtered {
-			b.WriteString(formatStory(item, false))
-		}
-		return b.String(), nil
+		return formatStoriesList(in.Filter, filtered, maxToolOutputRunes), nil
 	case "lobsters_story":
 		var in struct {
 			ID string `json:"id"`
@@ -97,25 +97,29 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 		}
 		return formatStory(item, true), nil
 	}
-	return "", fmt.Errorf("no tool %s", name)
+	return "", fmt.Errorf("%w: no tool %s", errInvalid, name)
 }
 
 func filterStories(items []story, cfg config, tags []string, query string, minScore int) []story {
+	reqTags := cleanTags(tags)
+	cfgTags := cleanTags(cfg.Tags)
+	excludeTags := cleanTags(cfg.ExcludeTags)
+	queryLower := strings.ToLower(strings.TrimSpace(query))
 	var out []story
 	for _, item := range items {
 		if item.Score < minScore || item.Score < cfg.MinScore {
 			continue
 		}
-		if len(tags) > 0 && !hasAnyTag(item.Tags, tags) {
+		if len(reqTags) > 0 && !hasAnyTag(item.Tags, reqTags) {
 			continue
 		}
-		if len(cfg.Tags) > 0 && !hasAnyTag(item.Tags, cfg.Tags) {
+		if len(cfgTags) > 0 && !hasAnyTag(item.Tags, cfgTags) {
 			continue
 		}
-		if hasAnyTag(item.Tags, cfg.ExcludeTags) {
+		if len(excludeTags) > 0 && hasAnyTag(item.Tags, excludeTags) {
 			continue
 		}
-		if query != "" && !strings.Contains(strings.ToLower(item.Title+" "+item.Submitter+" "+item.URL), strings.ToLower(query)) {
+		if queryLower != "" && !strings.Contains(strings.ToLower(item.Title+" "+item.Submitter+" "+item.URL), queryLower) {
 			continue
 		}
 		out = append(out, item)
@@ -125,13 +129,72 @@ func filterStories(items []story, cfg config, tags []string, query string, minSc
 
 func hasAnyTag(got, wanted []string) bool {
 	for _, tag := range wanted {
+		wt := strings.TrimSpace(tag)
+		if wt == "" {
+			continue
+		}
 		for _, other := range got {
-			if strings.EqualFold(strings.TrimSpace(tag), strings.TrimSpace(other)) {
+			gt := strings.TrimSpace(other)
+			if gt != "" && strings.EqualFold(wt, gt) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+func formatStoriesList(filter string, stories []story, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	total := len(stories)
+	fullHeader := fmt.Sprintf("Lobsters %s: %d stories shown.\n", filter, total)
+	fullHeaderRunes := utf8.RuneCountInString(fullHeader)
+	if total == 0 {
+		return clipText(fullHeader, maxRunes)
+	}
+
+	type storyBlock struct {
+		text  string
+		runes int
+	}
+	blocks := make([]storyBlock, 0, total)
+	bodyRunes := 0
+	allFit := true
+	for _, item := range stories {
+		block := formatStory(item, false)
+		r := utf8.RuneCountInString(block)
+		if fullHeaderRunes+bodyRunes+r > maxRunes {
+			allFit = false
+			break
+		}
+		blocks = append(blocks, storyBlock{text: block, runes: r})
+		bodyRunes += r
+	}
+
+	if allFit {
+		var b strings.Builder
+		b.WriteString(fullHeader)
+		for _, blk := range blocks {
+			b.WriteString(blk.text)
+		}
+		return b.String()
+	}
+
+	truncHeader := func(shown int) string {
+		return fmt.Sprintf("Lobsters %s: %d of %d stories shown (%d omitted: output cap reached).\n", filter, shown, total, total-shown)
+	}
+	for len(blocks) > 0 && utf8.RuneCountInString(truncHeader(len(blocks)))+bodyRunes > maxRunes {
+		last := blocks[len(blocks)-1]
+		blocks = blocks[:len(blocks)-1]
+		bodyRunes -= last.runes
+	}
+	var b strings.Builder
+	b.WriteString(truncHeader(len(blocks)))
+	for _, blk := range blocks {
+		b.WriteString(blk.text)
+	}
+	return clipText(b.String(), maxRunes)
 }
 
 func formatStory(item story, full bool) string {
@@ -146,8 +209,8 @@ func formatStory(item story, full bool) string {
 			if c.IsDeleted || c.IsModerated {
 				continue
 			}
-			fmt.Fprintf(&b, "\n%sby %s · %d points:\n%s\n", strings.Repeat("  ", min(c.Depth, 8)), c.User, c.Score, clipText(c.Text, 6000))
+			fmt.Fprintf(&b, "\n%sby %s · %d points:\n%s\n", strings.Repeat("  ", max(0, min(c.Depth, 8))), c.User, c.Score, clipText(c.Text, 6000))
 		}
 	}
-	return clipText(b.String(), 90000)
+	return clipText(b.String(), maxToolOutputRunes)
 }

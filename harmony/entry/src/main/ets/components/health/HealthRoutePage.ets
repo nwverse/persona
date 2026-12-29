@@ -93,7 +93,11 @@ export struct HealthRoutePage {
     this.syncTabForMode(false);
   }
 
-  @Monitor('defaultOwnerClient', 'defaultOwnerClient.connected')
+  @Computed get defaultOwnerConnected(): boolean {
+    return this.defaultOwnerClient?.connected === true;
+  }
+
+  @Monitor('defaultOwnerClient', 'defaultOwnerConnected')
   defaultOwnerConnectionChanged(): void {
     if (!this.mounted) return;
     this.syncTabForMode(false);
@@ -344,6 +348,7 @@ export struct HealthRoutePage {
       .alignItems(HorizontalAlign.Start)
       .padding({ left: this.sidePadding(), right: this.sidePadding(), top: Tokens.spaceS, bottom: Tokens.page })
     }
+    .align(Alignment.TopStart)
     .scrollable(ScrollDirection.Vertical)
     .scrollBar(BarState.Off)
     .layoutWeight(1)
@@ -375,6 +380,7 @@ export struct HealthRoutePage {
           HealthWorkspacePage({
             model: this.model,
             showReadOnlyHistory: false,
+            extensionHome: true,
             onOpenResource: (row: ResourceRow) => this.onOpenResource(row),
             onChat: (row: ResourceRow) => this.onChat(row),
             onLink: (address: string) => this.onLink(address),
@@ -394,6 +400,7 @@ export struct HealthRoutePage {
             .alignItems(HorizontalAlign.Start)
             .padding({ left: this.sidePadding(), right: this.sidePadding(), top: Tokens.spaceS, bottom: Tokens.page })
           }
+          .align(Alignment.TopStart)
           .scrollable(ScrollDirection.Vertical)
           .scrollBar(BarState.Off)
           .layoutWeight(1)
@@ -405,6 +412,7 @@ export struct HealthRoutePage {
         HealthWorkspacePage({
           model: this.model,
           showReadOnlyHistory: true,
+          extensionHome: false,
           onOpenResource: (row: ResourceRow) => this.onOpenResource(row),
           onChat: (row: ResourceRow) => this.onChat(row),
           onLink: (address: string) => this.onLink(address),

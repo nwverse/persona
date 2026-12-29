@@ -6,13 +6,14 @@ import { fileURLToPath } from "node:url";
 import { defineConfig, minify, normalizePath, type Logger, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
-import { brotliCopies, earlyCatalogBytes, EARLY_CATALOG_BUDGET, firstScreenBytes, firstScreenOverBudget, firstScreenRoom, fontStartupScript, gzipBytes, IDLE_TIER_BUDGET, idleImports, localeDirs, preloadAfterBase, preloadScript, standalonePages, startupGaps, startupSurplus, stylesheetScript, type PreloadFiles } from "./src/startup-preload";
+import { afterPaintFiles, brotliCopies, chatSlotModules, earlyCatalogBytes, EARLY_CATALOG_BUDGET, firstScreenBytes, firstScreenOverBudget, firstScreenRoom, fontStartupScript, gzipBytes, IDLE_TIER_BUDGET, idleImports, bootFiles, localeDirs, preloadAfterBase, preloadScript, standalonePages, STARTUP_AFTER_PAINT, startupGaps, startupSurplus, stylesheetScript, type PreloadFiles } from "./src/startup-preload";
 import { codeSplitting } from "./src/chunk-groups";
 import { preloadLists } from "./src/preload-lists";
 import { firstScreenCss, FRAMES } from "./src/first-screen-css";
 import { textScale } from "./src/lib/text-scale";
 import { hasSelectors } from "./src/lib/has-selectors";
 import { classicWorkerProblem } from "./src/sw-entry-check";
+import { afterPaintTag, bootTag } from "./src/lib/sw-routes";
 import { clientKeys, earlyEntries, i18nCatalogs, i18nTestCatalogs, moduleIds, namespaceModule, startupEntries } from "./i18n-catalogs";
 import { earlyEntryIds, holdLazyImports } from "./hold-lazy-imports";
 import { pageTokensPlugin } from "./page-tokens";
@@ -78,9 +79,8 @@ const showcaseImages: Plugin = {
   },
 };
 
-// Build only: main.tsx loads the language catalog, then React, then App, each a dynamic import that starts only when
-// the one before is in, so a cold first load waits for them one after another. This lets the client page's <head>
-// start fetching all of them at once (modulepreload fetches and parses, it does not run them: App still runs after
+// Start the React shell and fetch the catalog and workspace concurrently. A modulepreload
+// fetches and parses without evaluation (App still runs only after
 // the catalog is set). The catalog is the preferred language's, picked like i18n/index.ts preferredLanguage (the
 // script is src/startup-preload.ts, tested against it); a module's page of its own (core/module-host.ts
 // `standalonePages`, the live screen's /screen/<machine>) never loads App, so it gets the catalog and its standalone.tsx.
@@ -113,6 +113,11 @@ function startupPreload(idle: Set<string>): Plugin {
   let coalescedFiles: string[] = []; // post-paint coalesced chunks (chat-rare) that also get .br copies
   let earlyCatalogs: [string, string][] = [];
   let idleFiles: string[] = []; // their files beyond the first screen's, set by transformIndexHtml
+  // Lazy chunks `/` loads right after its first render (views/after-paint.tsx, startup lazy entries, and chat-slot
+  // feature modules): the service worker keeps them with the shell (src/lib/sw-routes.ts afterPaintTag) so a kept
+  // shell opens `/` offline or with static assets unreachable (#48635).
+  const afterPaint = new Set<string>();
+  const chatSlotCode = new Set<string>();
   let partCss: { file: string; whole: string; css: string } | undefined; // the first screen's part of the stylesheet
   let logger: Logger | undefined;
   return {
@@ -138,6 +143,26 @@ function startupPreload(idle: Set<string>): Plugin {
     },
     buildEnd(error) {
       if (!building || error) return;
+      // read from the module graph, so it holds however the imports are written, and anew on every build
+      afterPaint.clear();
+      chatSlotCode.clear();
+      const slotDescriptors = CORE_ONLY ? [] : chatSlotModules().map((id) => `/src/modules/${id}/module.ts`);
+      for (const id of this.getModuleIds()) {
+        if (id.endsWith(AFTER_PAINT)) {
+          for (const target of this.getModuleInfo(id)?.dynamicallyImportedIds ?? []) afterPaint.add(target);
+        }
+        if (slotDescriptors.some((suffix) => id.endsWith(suffix))) {
+          for (const target of this.getModuleInfo(id)?.dynamicallyImportedIds ?? []) {
+            afterPaint.add(target);
+            if (!target.startsWith("\0i18n-catalog:")) chatSlotCode.add(target);
+          }
+        }
+      }
+      if (slotDescriptors.length) {
+        afterPaint.add(MODULE_CODE);
+        chatSlotCode.add(MODULE_CODE);
+      }
+      for (const id of STARTUP_AFTER_PAINT_IDS) afterPaint.add(id);
       for (const id of earlyEntryIds) {
         if (!this.getModuleInfo(id)?.dynamicImporters.length) {
           this.error(`startup-preload: ${id} is no longer a lazy entry; remove it from src/i18n/early-entries.json`);
@@ -188,7 +213,14 @@ function startupPreload(idle: Set<string>): Plugin {
       order: "post",
       async handler(html, ctx) {
         const fontTag = (script: string) => ({ tag: "script", children: script, injectTo: "body" as const });
-        if (!ctx.bundle) return normalizePath(ctx.filename) === appHTML ? [fontTag(fontStartupScript("src/ui/font-startup.ts"))] : html;
+        if (!ctx.bundle) {
+          if (normalizePath(ctx.filename) !== appHTML) return html;
+          const url = new URL(ctx.originalUrl ?? ctx.path, "http://localhost");
+          if (url.pathname === "/" && url.searchParams.getAll("safe_ui").includes("1")) {
+            return html.replace(/<script type="module"[^>]*src="[^"]*main.tsx"><\/script>/, "");
+          }
+          return [fontTag(fontStartupScript("src/ui/font-startup.ts"))];
+        }
         if (ctx.chunk?.name !== "main") return html; // not admin/index.html
         const chunks = Object.values(ctx.bundle).filter((c) => c.type === "chunk");
         // react-dom/client shares a chunk with other modules (no facade): look a module up by the chunk holding it.
@@ -220,6 +252,7 @@ function startupPreload(idle: Set<string>): Plugin {
         const shared = group(["/react-dom/client.js", "/src/lib/pwa.ts"].map(find), main);
         const page = (roots: string[]) => group(roots.map(find), new Set([...main, ...shared]));
         const files: PreloadFiles = {
+          entry: entry.filter((file) => file.endsWith(".js")),
           shared,
           app: page(["/src/ui/extension-theme-provider.tsx", "/src/App.tsx"]),
           // the modules with such pages, which main.tsx reads first, then the page's own code; the core-only lane builds
@@ -249,7 +282,12 @@ function startupPreload(idle: Set<string>): Plugin {
         }
         const early = new Set(group([...earlyEntryIds].map(find), new Set(first)));
         earlyFiles = [...early];
-        const earlyGaps = startupGaps(chunks.filter((c) => early.has(c.fileName)).map((c) => c.code), keys, [...startupKeys, ...earlyEntries(meta("en"))]);
+        const chatSlotFiles = new Set(afterPaintFiles(chatSlotCode, chunks, first));
+        const earlyGaps = startupGaps(
+          chunks.filter((c) => early.has(c.fileName) || chatSlotFiles.has(c.fileName)).map((c) => c.code),
+          keys,
+          [...startupKeys, ...earlyEntries(meta("en"))],
+        );
         if (earlyGaps.length) {
           throw new Error(`startup-preload: the main conversation's early entries read ${earlyGaps.join(", ")} before the rest of the catalog is in: add them to src/i18n/early-namespaces.json (a key there takes every key that begins with it, a namespace all of it)`);
         }
@@ -285,7 +323,22 @@ function startupPreload(idle: Set<string>): Plugin {
         const file = `assets/first-screen-${createHash("sha256").update(css).digest("hex").slice(0, 8)}.css`;
         const link = `<link rel="stylesheet" crossorigin href="./${whole}">`;
         if (html.split(link).length !== 2) throw new Error(`startup-preload: index.html does not link ${whole} once, as ${link}`);
-        html = html.replace(link, () => `<script>${stylesheetScript({ part: file, whole })}</script>`);
+        // Keep literal tags for shell fingerprinting and offline verification, but inert for recovery.
+        // Activate after the HTML skeleton, before linking CSS so a stalled stylesheet cannot hide it.
+        const tags: string[] = [];
+        html = html.replace(/<script type="module"[^>]* src="[^"]+"><\/script>|<link rel="modulepreload"[^>]*>/g, (tag) => {
+          tags.push(tag);
+          return "";
+        });
+        if (!tags.some((tag) => tag.includes(ctx.chunk!.fileName))) this.error("startup-preload: missing module entry");
+        html = html.replace(link, "").replace("</body>", () => `<template id="boot-assets">${tags.join("")}</template>
+    <script>
+      if (!window.__personaRecovery) {
+        document.head.appendChild(document.importNode(document.getElementById("boot-assets").content, true));
+      }
+    </script>
+    <script>${stylesheetScript({ part: file, whole })}</script>
+  </body>`);
         files.sheet = { part: file, whole };
         partCss = { file, whole, css };
         screens = screens.map(([lang, files]) => [lang, files.map((f) => (f === whole ? file : f))]);
@@ -303,6 +356,13 @@ function startupPreload(idle: Set<string>): Plugin {
           .filter((c) => c.name === "chat-early")
           .map((c) => c.fileName)
           .sort();
+        // what the page loads before it draws beyond the files named above: the service worker keeps them with the shell,
+        // which cannot start offline without them
+        const boot = bootFiles(ctx.chunk, chunks, new Set([...entry, ...shared, ...files.app]), Object.values(earlyCatalogFiles));
+        if (boot.length) html = html.replace("</head>", () => `${bootTag(boot)}</head>`);
+        const cachedUpFront = new Set([...entry, ...shared, ...files.app, ...own, ...Object.values(files.catalogs), ...Object.values(earlyCatalogFiles), file, ...boot]);
+        const later = afterPaintFiles(afterPaint, chunks, cachedUpFront);
+        if (later.length) html = html.replace("</head>", () => `${afterPaintTag(later)}</head>`);
         return {
           html: preloadAfterBase(html, await compact(preloadScript(files, { earlyAssistant: true }))),
           tags: [fontTag(await compact(fontStartupScript(fonts.fileName, postPaintChunks)))],
@@ -362,6 +422,11 @@ const STANDALONE_CHUNK: ReadonlySet<string> = new Set(CORE_ONLY ? [] : [
 ]);
 /** The pages lazyPage loads at idle: startup-preload finds them while it transforms, before Rolldown cuts the chunks. */
 const IDLE_PAGES = new Set<string>();
+// The module whose lazy imports app-after-render.ts asks for right after the first render (startupPreload keeps their
+// files with the service worker's shell).
+const AFTER_PAINT = "/src/views/after-paint.tsx";
+const MODULE_CODE = src("core/module-code.ts");
+const STARTUP_AFTER_PAINT_IDS = STARTUP_AFTER_PAINT.map(src);
 // Heavy or Markdown-parser early entries that stay in their own chunks rather than coalescing into chat-early.
 const HEAVY_EARLY_EXCLUDES = [
   src("ui/Markdown.tsx"),

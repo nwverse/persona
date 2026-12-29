@@ -29,7 +29,8 @@ import { isCompleteSessionRow, markCompleteSessionRow } from "./complete-session
 import { dueMarks, heldRows, liveMarks, markOver, newMark, nextDue, seenCopy, settleMarks, unansweredMarks, unseen, type SeenMark, type SeenMarks } from "./seen-outbox";
 import { manualRead, onManualReadChange } from "./manual-read";
 import { clearEdgeAuthReloadLock, probeEdge } from "./edge-auth";
-import { api, ApiError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_VERSION, errorText, getToken, isCompatCode, isTemporaryViewSession, isWriteBlockedByCompat, MIN_HUB_PROTOCOL, noteClientCompatRefusal, notifyUnauthorized, onClientCompatRefusal, resetClientCompatRefusal, credentialOwner, invalidateInFlightGets, onCredentialChange, sessionPath, type ClientCompatCode, type ClientCompatRefusal } from "./api";
+import { RestartReadRetry } from "./restart-read-retry";
+import { api, ApiError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_VERSION, errorText, getToken, isCompatCode, isManagerOfflineError, isTemporaryViewSession, isWriteBlockedByCompat, MIN_HUB_PROTOCOL, noteClientCompatRefusal, notifyUnauthorized, onClientCompatRefusal, resetClientCompatRefusal, credentialOwner, invalidateInFlightGets, onCredentialChange, sessionPath, type ClientCompatCode, type ClientCompatRefusal } from "./api";
 import { ListBackoff } from "./read-backoff";
 import { takeEarlyAssistant } from "./early-reads";
 import { clientInstance, helloDeviceId } from "./device-id";
@@ -190,6 +191,7 @@ export interface State {
   todoRead?: TodoReadMetadata & Pick<TodoBoardRead, "settings_revisions_by_manager" | "count_revision" | "count_revisions_by_manager">;
   todosSupported: boolean;
   todosLoaded: boolean;
+  todosRecovering?: boolean;
   /** Highest to-do write sequence of the list held; 0 from an older hub. */
   todoWriteSeq: number;
   /** A complete list read is under way, so a missing row is not proof of deletion yet. */
@@ -240,7 +242,7 @@ function emptyTodoRead(supported = true, loaded = false) {
     todoFirstSeen: {},
     todoRefetchDone: {},
     todoGone: {},
-    todosError: null,
+    todosError: null, todosRecovering: false,
     spacesSupported: supported,
   cardRowVersion: 0,
   };
@@ -425,7 +427,9 @@ runtimeSessions.subscribe(() => {
     listedFull = next;
   }
   const sessions = rowsChanged ? evictUnlistedSessions(rows) : undefined;
-  if (rowsChanged || counts !== state.sessionCounts || sessions) set({ sessionSummaries: rows, sessionCounts: counts, ...(sessions && { sessions }) });
+  if (rowsChanged || counts !== state.sessionCounts || sessions) {
+    set({ sessionSummaries: rows, sessionCounts: counts, ...(sessions && { sessions }) });
+  }
 });
 function evictUnlistedSessions(rows: Session[]): Record<string, Session[]> | undefined {
   if (!runtimeSessions.isSummary() || !rows.length) return undefined;
@@ -615,6 +619,28 @@ function newerListRow(a: Session | undefined, b: Session | undefined): Session |
   const aAt = timeNs(a.updated_at) ?? 0n, bAt = timeNs(b.updated_at) ?? 0n;
   if (bAt !== aAt) return bAt > aAt ? b : a;
   return a;
+}
+
+/** Live session rows for Assistant trays and waiting counts: in list mode, the deduplicated union of
+ *  `sessionSummaries`, `agentSummaries` and `taskRows` (newest list row per session) so manual Agents in the Agents
+ *  window and task Agents outside the 50-row unfiltered page stay visible and fold their child sessions. */
+export function assistantSessionRows(
+  s: Pick<State, "features" | "sessions" | "sessionSummaries"> & { agentSummaries?: Session[]; taskRows?: Record<string, Session> },
+): Session[] {
+  if (!s.features.includes(SESSIONS_LIST_FEATURE)) return Object.values(s.sessions).flat();
+  const agents = s.agentSummaries ?? [];
+  const tasks = Object.values(s.taskRows ?? {});
+  if (!agents.length && !tasks.length) return s.sessionSummaries;
+  const byId = new Map<string, Session>();
+  const add = (row: Session) => {
+    if (row.deleted) return;
+    const id = runtimeIdentity(row);
+    byId.set(id, newerListRow(byId.get(id), row)!);
+  };
+  for (const row of s.sessionSummaries) add(row);
+  for (const row of agents) add(row);
+  for (const row of tasks) add(row);
+  return [...byId.values()];
 }
 
 /** How a task's agents are now, for its status, card and pill (#3274): the newest of the list's row (the unfiltered
@@ -1811,7 +1837,17 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
     }
     case FEATURES_CHANGED:
       // a manager connected, left or changed what it offers since this connection's hello
-      if (appSocketReady()) set({ features: readFeatures(msg) });
+      if (appSocketReady()) {
+        // readFeatures resolves a pending discovery, whose queued read already re-dispatches through the new backbone.
+        // Only a change arriving after the window settled (e.g. a late manager relay) needs an explicit invalidating read.
+        const discoveryWasPending = Boolean(taskDiscovery);
+        const hadContracts = state.features.includes(TASK_CONTRACTS_FEATURE);
+        const features = readFeatures(msg);
+        set({ features });
+        if (!discoveryWasPending && !hadContracts && features.includes(TASK_CONTRACTS_FEATURE)) {
+          void refreshTodos({ invalidate: true });
+        }
+      }
       break;
     case "directions":
       // the direction tree changed (#4352): a leader made or ended anywhere, a name, a task's state. The sidebar's 常驻
@@ -2951,6 +2987,12 @@ function beginTaskDiscovery() {
   });
 }
 
+/** Resolve once the startup capability window has settled (hello/roster advertisement or its bound). Writes that must
+ *  not guess the transport await this instead of creating through the legacy route while capabilities are unknown. */
+export function waitForTaskDiscovery(): Promise<void> {
+  return taskDiscovery ? taskDiscovery.then(() => undefined) : Promise.resolve();
+}
+
 async function readTodos(dedupe = false) {
   const owner = credentialOwner();
   const kept = keptTodos?.owner === owner ? keptTodos : null;
@@ -2971,7 +3013,7 @@ const todosAsked = numbered("/todos");
 const assistantAsked = numbered("/assistant");
 export const assistantReadRevision = () => assistantAsked.revision;
 const readBackoff = new ListBackoff();
-
+const todosRecovery = new RestartReadRetry();
 // The unmodified 200 body and its validator, partitioned by credential and route ("" for the default).
 type KeptAssistant = { owner: string; manager: string; etag: string; body: AssistantInfo; view?: AssistantInfo };
 const keptAssistants = new Map<string, KeptAssistant>();
@@ -3143,7 +3185,8 @@ function applyTodos(read: TodosRead) {
   const { answer, owner, etag, revision, writeSeq, notModified, boardReady, completeConversationFields } = read;
   if (notModified) {
     if (revision && keptTodos && keptTodos.etag === etag) keptTodos.revision = revision;
-    set({ todosLoaded: true, todosSupported: true, todosError: null, ...(writeSeq ? { todoWriteSeq: writeSeq } : {}) });
+    todosRecovery.reset();
+    set({ todosLoaded: true, todosSupported: true, todosError: null, todosRecovering: false, ...(writeSeq ? { todoWriteSeq: writeSeq } : {}) });
     return;
   }
   // Only the answer that may update the rows can replace their validators.
@@ -3172,6 +3215,7 @@ function applyTodos(read: TodosRead) {
   }
   // A fresh row replaces its history copy. Rows outside the bounded window stay until an explicit write.
   const older = olderClosedTodos.filter(({ id }) => !listed.has(id));
+  todosRecovery.reset();
   const rows = list.map((t) => keepDecisionClears(previousById.get(t.id), t));
   publishTodoCache({
     todos: [...rows, ...older],
@@ -3189,7 +3233,7 @@ function applyTodos(read: TodosRead) {
     todoWriteSeq: writeSeq || answer.todo_write_seq || 0,
     todoFirstSeen: firstSeen,
     todoRefetchDone: refetchDone,
-    todosError: null,
+    todosError: null, todosRecovering: false,
     spacesSupported: !list.length || isSpacesSupported(list),
   });
   keepTaskRows([]);
@@ -3398,6 +3442,7 @@ async function refreshTodosApplied(opts?: { coalesce?: boolean; invalidate?: boo
     readBackoff.reset("/todos");
     todosAsked.forget();
     keptTodos = null;
+    todosRecovery.reset();
     clearKeptDomainReads();
     resetTaskLookupState();
   }
@@ -3420,11 +3465,17 @@ async function refreshTodosApplied(opts?: { coalesce?: boolean; invalidate?: boo
     readBackoff.recordFailure("/todos", reason);
     if (!asked.fresh()) return false;
     if (reason instanceof ApiError && reason.status === 404) {
+      todosRecovery.reset();
       keptTodos = null;
       clearKeptDomainReads();
       publishTodoCache(emptyTodoRead(false, true));
+    } else if (todosRecovery.failed(reason, () => void refreshTodos({ coalesce: true }))) {
+      set(isManagerOfflineError(reason)
+        ? { todosLoaded: true, todosError: errorText(reason), todosRecovering: true }
+        : { todosError: null, todosRecovering: true });
     } else {
-      set({ todosLoaded: true, todosError: errorText(reason) });
+      todosRecovery.reset();
+      set({ todosLoaded: true, todosRecovering: false, todosError: errorText(reason) });
     }
     todoReadsChanged();
   } finally {
@@ -4029,6 +4080,7 @@ function resendSeen() {
 export function reset() {
   invalidateInFlightGets();
   clearMissingReadTimer();
+  todosRecovery.reset();
   readBackoff.reset();
   resetAgentsDisplay();
   resetClientCompatRefusal();

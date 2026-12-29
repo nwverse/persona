@@ -180,6 +180,7 @@ struct MachinesView: View {
             let mm = metrics[item.ref]
             MachineLimitSheet(machineName: item.name, alert: item.live(mm, cores: (mm?.system ?? model.machine(item.ref)?.system)?.cores))
         }
+        .devScreen("machines")
         .navigationTitle(String(localized: "Resources"))
         // Large wherever it is pushed (the Agents list's stack would make it inline, and the principal item below would
         // then hide the title); the bar's middle is only for Connecting… and the like.
@@ -344,7 +345,7 @@ struct MachinesView: View {
     private func summary(_ machines: [Machine], alerts: [MetricLevel], waiting: Int) -> some View {
         let online = machines.filter(\.online).count
         // Wraps to a second line rather than cutting the last one off (Japanese did: #5648).
-        return LarkFlowLayout(spacing: Theme.Space.l, lineSpacing: Theme.Space.xs) {
+        return FlowLayoutRow(spacing: Theme.Space.l, lineSpacing: Theme.Space.xs) {
             Label("\(online)/\(machines.count) online", systemImage: Theme.Icon.dot)
                 .labelStyle(DotLabel(color: online == machines.count ? Theme.positive : .secondary))
             if let worst = alerts.max() {

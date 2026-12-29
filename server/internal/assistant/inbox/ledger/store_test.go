@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -249,22 +250,6 @@ func TestNeedsYouIsToldOnceMoreForWhatChangedMeanwhile(t *testing.T) {
 	})
 }
 
-// Held hands the items out only while they are held.
-func TestHeldNeedsAHold(t *testing.T) {
-	b, _, _ := loaded(t, &item{ID: "a"})
-	b.Hold()
-	if b.TryHold() || b.Held().Items()["a"] == nil {
-		t.Fatal("the items were not held")
-	}
-	b.Release()
-	defer func() {
-		if recover() == nil {
-			t.Fatal("the items were handed out without a hold")
-		}
-	}()
-	b.Held()
-}
-
 // While a purge of what is stored is unfinished nobody reads the items, read before or not. The deletion itself goes on.
 func TestAnUnfinishedPurgeKeepsReadersOut(t *testing.T) {
 	b, _, st := loaded(t, &item{ID: "a", Source: "example", UpdatedAt: time.Now()})
@@ -291,5 +276,21 @@ func TestAnUnfinishedPurgeKeepsReadersOut(t *testing.T) {
 	purge(true)
 	if err := b.Ready(t.Context()); err != nil {
 		t.Errorf("a reader after the purge got %v", err)
+	}
+}
+
+// An item a collection has started but not let in yet is already there for whoever would add it again or list it.
+func TestReadsCountWhatTheRunningRoundStarted(t *testing.T) {
+	b, _, _ := loaded(t, &item{ID: "root"})
+	r := b.BeginRound(false)
+	b.mu.Lock()
+	r.Stage(&item{ID: "staged", Parent: &record.InboxParent{Kind: ParentInbox, ID: "root"}}, "source")
+	b.mu.Unlock()
+	if got := b.ExistingIDs([]string{"root", "staged", "other"}); !got["root"] || !got["staged"] || got["other"] {
+		t.Fatalf("existing = %v", got)
+	}
+	tree, err := b.Tree(ParentInbox, "root")
+	if err != nil || len(tree.Children()) != 1 || tree.Children()[0].ID != "staged" {
+		t.Fatalf("children = %+v, %v", tree.Children(), err)
 	}
 }

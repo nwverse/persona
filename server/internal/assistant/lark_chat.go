@@ -4,15 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -166,7 +168,7 @@ func (h larkHost) Setting(ctx context.Context, key string, out any) (bool, error
 func (h larkHost) PutSetting(ctx context.Context, key string, value any) error {
 	st := h.s.store()
 	if st == nil {
-		return nil
+		return errors.New("settings store is unavailable")
 	}
 	return st.PutSetting(ctx, key, value)
 }
@@ -331,7 +333,7 @@ func (h larkHost) AcceptAction(ctx context.Context, a *botcard.CardAction) (stri
 	l, id, card := s.botLang(ctx), a.Str("id"), a.Context.MessageID
 	var result acceptResult
 	var err error
-	ask, hasAsk := s.askCopy(id)
+	ask, hasAsk := s.accept.Ask(id)
 	// Carry the card's round through the action lock so a later replacement cannot inherit this press.
 	cardRound := ""
 	if hasAsk {
@@ -357,12 +359,12 @@ func (h larkHost) AcceptAction(ctx context.Context, a *botcard.CardAction) (stri
 			ask.Chosen = "" // the recommended one: taken as OK takes it
 		}
 	} else if at := a.Str("asked_at"); at != "" { // a button of a briefing card: it accepts the round it was asked in (briefing.go)
-		passCtx := ownerPassContext(s, withOwnerDecisionAnswer(withoutCompositeOneShot(ctx)), id, "", at)
+		passCtx := ownerPassContext(s, withOwnerDecisionAnswer(approvaldurable.WithoutCompositeOneShot(ctx)), id, "", at)
 		result, err = s.acceptReviewRound(passCtx, id, at)
 	} else {
 		result, err = s.acceptTry(ownerPassContext(s, answerCtx, id, card, ""), id, card)
 	}
-	if errors.Is(err, errAcceptStore) { // the asks could not be read or saved: not accepted, the button works again
+	if errors.Is(err, acceptance.ErrStore) { // the asks could not be read or saved: not accepted, the button works again
 		return "error", i18n.T(l, "http-status.unavailable")
 	}
 	if note := inDoubtNote(l, err); note != "" { // it may be with the agent already: look before pressing again
@@ -379,13 +381,13 @@ func (h larkHost) AcceptAction(ctx context.Context, a *botcard.CardAction) (stri
 		return "success", i18n.T(l, "assistant-reports.accept_decided_not_sent", i18n.Args{"error": why})
 	}
 	if result.supervisorHandled {
-		if cur, ok := s.askCopy(id); ok {
+		if cur, ok := s.accept.Ask(id); ok {
 			ask = cur
 		}
 		return "success", acceptedNote(l, &ask)
 	}
 	if result.taken {
-		if cur, ok := s.askCopy(id); ok && cur.Answer != nil {
+		if cur, ok := s.accept.Ask(id); ok && cur.Answer != nil {
 			ask = cur
 		}
 		return "success", acceptedNote(l, &ask) // "verified", "got it", or the recommendation taken (conclusion.go)
@@ -443,7 +445,7 @@ func (h larkHost) AgentGone(ix proto.Interaction) bool {
 }
 
 func (h larkHost) ApprovalNudgeDeadline(ix proto.Interaction) (time.Time, bool) {
-	return clarifyFlow.NudgeDeadline(clarifyPortFor(h.s), ix)
+	return h.s.fleet.cards.NudgeBefore(ix)
 }
 
 // ---- the to-dos of topics and of requests from elsewhere ----

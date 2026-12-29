@@ -436,7 +436,7 @@ func (n *Node) dispatchReadonlyClassifier(ctx context.Context, sid string, fallb
 		if !valid {
 			return false, false
 		}
-		return secgate.MatchDispatchReadonlyPolicy(cfg.Policy, cmd, args)
+		return secgate.MatchDispatchReadonlyPolicy(cfg.Policy, cmd, args, localProgram)
 	}
 }
 
@@ -604,9 +604,7 @@ func (n *Node) paneCaller(pane string) string {
 	if id := n.sessionOfPane(pane); id != "" {
 		return id
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.panes.Session(pane)
+	return n.panes.View().Session(pane)
 }
 
 func (n *Node) replay() *hooks.Replay {

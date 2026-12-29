@@ -204,7 +204,7 @@ export function nativePlacementActions(read: UIPlacementRead | undefined, region
   }
   const serverResolved = findResolvedRegion(read.resolved, clientScope, region.id);
   if (serverResolved) {
-    // Only core/conversation.header enforces a numeric limit; nativePlacementActions keeps with/without-resolved parity without static limit trimming.
+    // Keep saved visibility intact here. Each mount applies its count rule after checking runtime availability.
     const released: HarmonyReleasedRegion = {
       regionId: region.id,
       countRule: 'none',
@@ -294,7 +294,7 @@ export function harmonyPlacementRows(read: UIPlacementRead | undefined, region: 
   return ordered.map((id: UIPlacementID): UIPlacementRow => {
     const option = byID.get(id)!;
     const canEdit = writable && hasHarmonyBinding(entryIn(recommended, option.id));
-    const visibility = native?.visibility.get(id) ?? entryIn(projected, id)?.visibility ?? option.defaultVisibility;
+    const visibility = native?.visibility.get(id) ?? entryIn(projected, id)?.visibility ?? option.unboundVisibility ?? option.defaultVisibility;
     const row: UIPlacementRow = {
       region, id, label: option.label, visibility, canEdit, canRestore: canEdit && hasVisibilityOverride(override, id),
     };

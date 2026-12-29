@@ -11,28 +11,43 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime
 from unittest import mock
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from larkx_persona import connector as connector_mod  # noqa: E402
 from larkx_persona import main as main_mod  # noqa: E402
 from larkx_persona.connector import (  # noqa: E402
+    ACTIONS,
     AGENT_SUFFIX,
     ARCHIVE_IDLE_SECONDS,
     DM_UNKNOWN,
     KEEP_DAYS,
     PRUNE_SECONDS,
+    TOOLS,
     Connector,
     _channel_routing,
+    media_mime,
+    mime_type,
     mention_request,
     normalize_retention_days,
+    rfc3339,
+    sniff_media_mime,
 )
-from larkx_persona.real import SendRejectedError, normalize  # noqa: E402
+from larkx_persona.hooks import Hooks  # noqa: E402
+from larkx_persona.real import (  # noqa: E402
+    RateLimitedError,
+    SendPreparationError,
+    SendRejectedError,
+    normalize,
+)
 from larkx_persona.store import Store  # noqa: E402
 from larkx_persona.wire import RpcError  # noqa: E402
 
 ME = "u_me"
+_MISSING = object()
 
 
 class Expired(Exception):
@@ -70,6 +85,9 @@ class Backend:
         self.members = {}
         self.chat_members_calls = []
         self.chat_info_calls = []
+        self.pinned = []
+        self.pin_calls = []
+        self.pin_error = None
         self.older = {}
         self.restored = []
         self.restore_error = None
@@ -127,13 +145,21 @@ class Backend:
             raise self.reaction_error
         return {i: list(self.owner_reacted.get(i, [])) for i in msg_ids}
 
-    def send(self, chat, text, root, mentions=(), reply_in_thread=True):
+    def send(self, chat, text, root, mentions=(), reply_in_thread=_MISSING, at_all=False):
         if self.send_error:
             raise self.send_error
+        given = reply_in_thread is not _MISSING
         self.sent.append((chat, text, root) if not mentions else (chat, text, root, mentions))
         self.sent_calls.append({"chat": chat, "text": text, "root": root, "mentions": list(mentions),
-                                "reply_in_thread": reply_in_thread})
+                                "reply_in_thread": reply_in_thread if given else True,
+                                "reply_in_thread_given": given, "at_all": at_all})
         return self.send_result
+
+    def edit_message(self, chat, message_id, text, mentions=(), at_all=False):
+        self.edits = getattr(self, "edits", [])
+        self.edits.append({"chat": chat, "message_id": message_id, "text": text,
+                           "mentions": list(mentions), "at_all": at_all})
+        return True
 
     def create_chat(self, user):
         return "c_" + user
@@ -158,6 +184,24 @@ class Backend:
         self.chat_members_calls.append((chat, limit))
         return list(self.members.get(chat, []))[:limit]
 
+    def pins(self, chat, limit):
+        self.pin_calls.append(("pins", chat, limit))
+        if self.pin_error:
+            raise self.pin_error
+        return list(self.pinned)
+
+    def pin_add(self, chat, message_id):
+        self.pin_calls.append(("pin", chat, message_id))
+        if self.pin_error:
+            raise self.pin_error
+        return True
+
+    def pin_remove(self, chat, message_id):
+        self.pin_calls.append(("unpin", chat, message_id))
+        if self.pin_error:
+            raise self.pin_error
+        return True
+
     def download(self, msg_id, chat, key, most):
         return "image/png", b"png"
 
@@ -168,8 +212,12 @@ class Hub:
         self.deleted = False
         self.events = []
         self.logs = []
+        self.received = []
 
     def call(self, method, params):
+        if method == "channel.receive":
+            self.received.append(params)
+            return {}
         if method.endswith("load"):
             return {"data": self.saved} if self.saved else {}
         if method.endswith("save"):
@@ -192,6 +240,34 @@ def message(msg_id, chat, position, sender="u_a", text="你好", kind="dm", at_m
             "in_topic": in_topic}
 
 
+class MediaMimeTest(unittest.TestCase):
+    def test_specific_hints_win_over_generic_byte_signatures(self):
+        docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        self.assertEqual(media_mime("file", b"PK\x03\x04 synthetic docx", docx), docx)
+        self.assertEqual(media_mime("voice", b"\x00\x00\x00\x18ftypM4A  synthetic", "audio/mp4"), "audio/mp4")
+        self.assertEqual(media_mime("image", b"\x00\x00\x00\x18ftypheic synthetic", "image/heic"), "image/heic")
+
+    def test_text_starting_with_bm_is_not_a_bmp(self):
+        self.assertEqual(sniff_media_mime(b"BMW report"), "")
+        self.assertEqual(media_mime("file", b"BMW report"), "application/octet-stream")
+        bmp = (b"BM" + b"\x00\x00\x00\x00" + b"\x00\x00\x00\x00" + b"\x36\x00\x00\x00"
+               + b"\x28\x00\x00\x00" + b"\x14\x00\x00\x00" + b"\x0a\x00\x00\x00"
+               + b"\x01\x00" + b"\x18\x00" + b"\x00" * 20)
+        self.assertEqual(sniff_media_mime(bmp), "image/bmp")
+
+    def test_ftyp_brands_are_told_apart_when_no_hint_is_available(self):
+        self.assertEqual(sniff_media_mime(b"\x00\x00\x00\x18ftypM4A  synthetic"), "audio/mp4")
+        self.assertEqual(sniff_media_mime(b"\x00\x00\x00\x18ftypheic synthetic"), "image/heic")
+        self.assertEqual(sniff_media_mime(b"\x00\x00\x00\x18ftypmp42 synthetic"), "video/mp4")
+        self.assertEqual(sniff_media_mime(b"\x00\x00\x00\x18ftypqt   synthetic"), "video/quicktime")
+
+    def test_mime_values_are_sanitized_and_parameters_are_stripped(self):
+        self.assertEqual(media_mime("file", b"%PDF-1.7", "Application/PDF; charset=binary"), "application/pdf")
+        self.assertEqual(mime_type("text/html\r\nX-Evil: 1"), "")
+        self.assertEqual(media_mime("file", b"unknown bytes", "text/html\r\nX-Evil: 1"), "application/octet-stream")
+        self.assertEqual(media_mime("file", b"\x89PNG\r\n\x1a\n...", "application/octet-stream"), "image/png")
+
+
 class ConnectorTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -200,6 +276,16 @@ class ConnectorTest(unittest.TestCase):
         self.hub = Hub()
         self.c = Connector(self.backend, Store(os.path.join(self.dir.name, "x.db")), self.hub)
         self.addCleanup(self.c.close)
+
+    def test_agent_tools_are_declared_read_only_tools(self):
+        with open(os.path.join(os.path.dirname(__file__), "..", "persona-extension.json"), encoding="utf-8") as f:
+            manifest = json.load(f)
+        names = manifest["contributes"]["connectors"][0]["agent_tools"]
+        tools = {tool["name"] for tool in TOOLS}
+        actions = {action["name"] for action in ACTIONS}
+        self.assertTrue(names)
+        self.assertEqual([name for name in names if name not in tools], [])
+        self.assertEqual([name for name in names if name in actions], [])
 
     def sign_in(self):
         self.backend.linked_done.clear()
@@ -379,6 +465,343 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(self.backend.reactions, [("+", "m1", "OK"), ("-", "m1", "OK")])
         with self.assertRaises(RpcError):
             self.c.actions_do(dict(p, request_id="r3"))
+
+    def seed_forward(self):
+        self.sign_in()
+        for cid, name in (("g1", "源群"), ("g2", "目标群"), ("g3", "另一个群"),
+                          ("g4", "拒收群"), ("g5", "无法转发群")):
+            self.backend.chats[cid] = {"name": name, "last_position": 0}
+        self.c.on_message(message("m1", "g1", 1, kind="group", sender="u_a", text="周五发布"))
+        for index, extra in enumerate(({"type": "SYSTEM", "text": "系统消息"},
+                                       {"text": "撤回的消息", "recalled": True},
+                                       {"text": "删除的消息", "deleted": True}), start=2):
+            bad = message("m_bad%d" % index, "g1", index, kind="group")
+            bad.update(extra)
+            self.c.on_message(bad)
+        for cid in ("g2", "g3", "g4", "g5"):
+            self.c.on_message(message("seed_" + cid, cid, 1, kind="group", sender="u_b", text="旧消息"))
+
+    def test_forward_describe_shows_source_and_targets_and_validates(self):
+        self.seed_forward()
+        args = {"chat": "g1", "message_id": "m1", "to": ["g2", "g3"]}
+        out = self.c.actions_describe({"name": "larkx_forward", "args": args})
+        self.assertEqual(out["action"]["name"], "larkx_forward")
+        self.assertIn("目标群", out["action"]["visible"])
+        self.assertIn("另一个群", out["action"]["visible"])
+        self.assertIn("源群", out["summary"])
+        self.assertIn("小明", out["summary"])
+        self.assertIn("周五发布", out["summary"])
+        self.assertIn("目标群", out["summary"])
+        self.assertIn("g2", out["summary"])
+        self.assertIn("另一个群", out["summary"])
+        self.assertIn("g3", out["summary"])
+        preview = out["preview"]
+        self.assertEqual(preview["channel"], "larkx_forward")
+        self.assertEqual(preview["operation"], "forward")
+        self.assertEqual(preview["body"], "周五发布")
+        self.assertEqual(preview["sender_identity"], "user")
+        self.assertEqual(preview["target_id"], "g2,g3")
+        self.assertFalse(preview["truncated"])
+        for invalid in (
+            {"chat": "g2", "message_id": "m1", "to": ["g2"]},
+            {"chat": "g1", "message_id": "missing", "to": ["g2"]},
+            {"chat": "g1", "message_id": "m_bad2", "to": ["g2"]},
+            {"chat": "g1", "message_id": "m_bad3", "to": ["g2"]},
+            {"chat": "g1", "message_id": "m_bad4", "to": ["g2"]},
+            {"chat": "g1", "message_id": "m1", "to": []},
+            {"chat": "g1", "message_id": "m1", "to": ["g2", "g3", "g4", "g5", "g2", "g3"]},
+            {"chat": "g1", "message_id": "m1", "to": ["g2", "g2"]},
+            {"chat": "g1", "message_id": "m1", "to": ["unknown"]},
+            {"chat": "g1", "message_id": "m1", "to": [""]},
+            {"chat": "g1", "message_id": "m1", "to": "g2"},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(RpcError) as e:
+                self.c.actions_describe({"name": "larkx_forward", "args": invalid})
+            self.assertEqual(e.exception.code, "invalid_params")
+        self.assertEqual(self.c.actions_list({})["tools"][-1]["name"], "larkx_forward")
+
+    def test_forward_happy_path_calls_backend_once_and_returns_message_ref(self):
+        self.seed_forward()
+        calls = []
+
+        def forward(message_id, target_chat_id, *, thread_id=None, cid=None):
+            calls.append((message_id, target_chat_id, thread_id, cid))
+            return {"message_id": "n_" + target_chat_id, "status": 0}
+
+        self.backend.forward_message = forward
+        p = {"name": "larkx_forward", "request_id": "fwd1",
+             "args": {"chat": "g1", "message_id": "m1", "to": ["g2"]}}
+        first = self.c.actions_do(p)
+        again = self.c.actions_do(p)
+        self.assertEqual(first, again)
+        self.assertEqual(calls, [("m1", "g2", None, calls[0][3])])
+        self.assertRegex(calls[0][3], r"^[A-Za-z0-9]{10}$")
+        self.assertEqual(first["message_ref"], "n_g2")
+        self.assertIn("已转发到『目标群』（g2）", first["text"])
+        self.assertIn("n_g2", first["text"])
+        # The echoed copy is recognized by its returned id; a later genuine message is not suppressed.
+        self.assertTrue(self.c._is_outgoing(message("n_g2", "g2", 5, kind="group", sender=ME, text="周五发布")))
+        self.assertFalse(self.c._is_outgoing(message("n_other", "g2", 6, kind="group", sender=ME, text="周五发布")))
+
+    def test_forward_multiple_targets_omits_message_ref_and_suppresses_echo_by_text_without_id(self):
+        self.seed_forward()
+        calls = []
+
+        def forward(message_id, target_chat_id, *, thread_id=None, cid=None):
+            calls.append((message_id, target_chat_id, cid))
+            return {"message_id": "", "status": 0}
+
+        self.backend.forward_message = forward
+        res = self.c.actions_do({"name": "larkx_forward", "request_id": "fwd2",
+                                 "args": {"chat": "g1", "message_id": "m1", "to": ["g2", "g3"]}})
+        self.assertNotIn("message_ref", res)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("目标群", res["text"])
+        self.assertIn("另一个群", res["text"])
+        self.assertIn("飞书未返回新消息 id", res["text"])
+        self.assertTrue(self.c._is_outgoing(message("echo2", "g2", 5, kind="group", sender=ME, text="周五发布")))
+        self.assertTrue(self.c.store.sent_message("echo2", ME))
+        self.assertTrue(self.c._is_outgoing(message("echo3", "g3", 6, kind="group", sender=ME, text="周五发布")))
+        self.assertFalse(self.c._is_outgoing(message("real", "g2", 7, kind="group", sender=ME, text="周五发布")))
+
+    def test_forward_partial_failure_reports_each_target_and_never_retries_uncertain(self):
+        self.seed_forward()
+        calls = []
+
+        def forward(message_id, target_chat_id, *, thread_id=None, cid=None):
+            calls.append(target_chat_id)
+            if target_chat_id == "g2":
+                return {"message_id": "n_g2", "status": 0}
+            if target_chat_id == "g3":
+                raise SendRejectedError(code=230001, message="not allowed")
+            if target_chat_id == "g4":
+                raise TimeoutError("gateway")
+            raise SendPreparationError("target_chat_id must be a non-empty numeric string")
+
+        self.backend.forward_message = forward
+        p = {"name": "larkx_forward", "request_id": "fwd3",
+             "args": {"chat": "g1", "message_id": "m1", "to": ["g2", "g3", "g4", "g5"]}}
+        first = self.c.actions_do(p)
+        again = self.c.actions_do(p)
+        self.assertEqual(first, again)
+        self.assertEqual(calls, ["g2", "g3", "g4", "g5"])
+        self.assertIn("已转发到『目标群』（g2），新消息（n_g2）", first["text"])
+        self.assertIn("『另一个群』（g3）飞书拒收（code=230001，not allowed），没有转发", first["text"])
+        self.assertIn("『无法转发群』（g5）无法转发（target_chat_id must be a non-empty numeric string），没有转发", first["text"])
+        self.assertIn("『拒收群』（g4）结果不确定，可能已经转发，不要重试，请先到飞书里确认", first["text"])
+        self.assertNotIn("message_ref", first)
+        # The uncertain target's echo is still suppressed by chat and text; certain rejections are not.
+        self.assertTrue(self.c._is_outgoing(message("uncertain_echo", "g4", 9, kind="group", sender=ME, text="周五发布")))
+        self.assertFalse(self.c._is_outgoing(message("other_echo", "g5", 10, kind="group", sender=ME, text="周五发布")))
+
+    def test_forward_all_targets_rejected_releases_claim_for_retry(self):
+        self.seed_forward()
+        self.backend.forward_message = mock.Mock(side_effect=SendRejectedError(code=230001, message="nope"))
+        p = {"name": "larkx_forward", "request_id": "fwd_rej",
+             "args": {"chat": "g1", "message_id": "m1", "to": ["g2"]}}
+        with self.assertRaises(RpcError) as e:
+            self.c.actions_do(p)
+        self.assertIn("飞书拒收", e.exception.message)
+        self.assertIn("没有转发", e.exception.message)
+        self.assertFalse(self.c.store.claimed("action:fwd_rej"))
+        self.backend.forward_message = mock.Mock(return_value={"message_id": "n_ok", "status": 0})
+        self.assertEqual(self.c.actions_do(p)["message_ref"], "n_ok")
+
+    def test_forwarded_echo_never_dispatches_agent_when_hooks_are_enabled_without_reply(self):
+        self.seed_forward()
+        fetched = []
+
+        def fetch(*args, **kwargs):
+            fetched.append(args)
+            return 200, "application/json", b"{}"
+
+        self.c.hooks = Hooks(targets=['{"command":"/todo","url":"http://127.0.0.1:8080/hook"}'], fetch=fetch)
+        self.assertFalse(self.c.hooks.replies)
+        self.c.on_message(message("m_src", "g1", 5, kind="group", sender="u_a", text="/agent do something"))
+        self.backend.forward_message = mock.Mock(return_value={"message_id": "n_g2", "status": 0})
+        self.c.actions_do({"name": "larkx_forward", "request_id": "fwd_hook",
+                           "args": {"chat": "g1", "message_id": "m_src", "to": ["g2"]}})
+        with mock.patch.object(self.c.hooks, "dispatch") as dispatch:
+            echo = message("n_g2", "g2", 2, kind="group", sender=ME, text="/agent do something")
+            self.c._on_live(echo)
+            time.sleep(0.1)
+            self.assertEqual(self.hub.received, [])
+            self.assertEqual(fetched, [])
+            dispatch.assert_not_called()
+        self.assertTrue(self.c._is_outgoing(echo))
+        self.assertTrue(self.c._is_outgoing(echo))
+
+    def test_consumed_forward_echo_never_counts_as_guest_human_reply_with_hooks_and_no_routes(self):
+        self.seed_forward()
+        self.c.hooks = Hooks(targets=['{"command":"/todo","url":"http://127.0.0.1:8080/hook"}'])
+        self.c.on_message(message("m_src", "g1", 5, kind="group", sender="u_a", text="/agent do something"))
+        self.backend.forward_message = mock.Mock(return_value={"message_id": "n_g2", "status": 0})
+        self.c.actions_do({"name": "larkx_forward", "request_id": "fwd_guest",
+                           "args": {"chat": "g1", "message_id": "m_src", "to": ["g2"]}})
+        self.c.on_message(message("n_g2", "g2", 20, kind="group", sender=ME,
+                                  text="/agent do something", root="q_root", parent="q_root"))
+        request = message("req_guest", "g2", 19, kind="dm", sender="u_guest", text="/agent q",
+                          root="q_root", parent="q_root")
+        self.assertFalse(self.c._guest_human_reply_exists(request, "q_root", ME))
+        self.assertFalse(self.c._guest_human_reply_exists(request, "q_root", ME))
+
+    def test_forward_replay_keeps_original_message_ref_when_request_id_is_reused_with_other_targets(self):
+        self.seed_forward()
+        calls = []
+
+        def forward(message_id, target_chat_id, *, thread_id=None, cid=None):
+            calls.append(target_chat_id)
+            return {"message_id": "n_" + target_chat_id, "status": 0}
+
+        self.backend.forward_message = forward
+        multi = self.c.actions_do({"name": "larkx_forward", "request_id": "fwd_reuse_multi",
+                                   "args": {"chat": "g1", "message_id": "m1", "to": ["g2", "g3"]}})
+        self.assertNotIn("message_ref", multi)
+        replay_single = self.c.actions_do({"name": "larkx_forward", "request_id": "fwd_reuse_multi",
+                                           "args": {"chat": "g1", "message_id": "m1", "to": ["g2"]}})
+        self.assertEqual(replay_single, multi)
+        self.assertNotIn("message_ref", replay_single)
+        single = self.c.actions_do({"name": "larkx_forward", "request_id": "fwd_reuse_single",
+                                    "args": {"chat": "g1", "message_id": "m1", "to": ["g2"]}})
+        self.assertEqual(single["message_ref"], "n_g2")
+        replay_multi = self.c.actions_do({"name": "larkx_forward", "request_id": "fwd_reuse_single",
+                                          "args": {"chat": "g1", "message_id": "m1", "to": ["g2", "g3"]}})
+        self.assertEqual(replay_multi, single)
+        self.assertEqual(replay_multi["message_ref"], "n_g2")
+        self.assertEqual(calls, ["g2", "g3", "g2"])
+    def test_pinned_tool_lists_newest_first_with_local_fallbacks_and_limit(self):
+        tools = {t["name"]: t for t in self.c.tools_list({})["tools"]}
+        schema = tools["larkx_pinned"]["input_schema"]
+        self.assertEqual(schema["required"], ["chat"])
+        self.assertEqual((schema["properties"]["limit"]["minimum"], schema["properties"]["limit"]["maximum"]), (1, 100))
+        with self.assertRaises(RpcError):
+            self.c.tools_call({"name": "larkx_pinned", "args": {"chat": "c1"}})
+        self.sign_in()
+        self.c.on_message(message("m1", "c1", 1, sender="u_a", text="旧消息", at=1700000150))
+        self.backend.pinned = [
+            {"pin_id": "1", "message_id": "m1", "sender": "u_a", "sender_name": "", "text": "", "create_time": 1700000150},
+            {"pin_id": "2", "message_id": "m2", "sender": ME, "sender_name": "我", "text": "最新置顶", "create_time": 1700000100, "mine": True},
+            {"pin_id": "3", "message_id": "m3", "sender": "u_b", "sender_name": "", "text": "没有本地记录", "create_time": 1700000050},
+            {"pin_id": "4", "message_id": "m4", "sender": "u_other", "sender_name": "小红", "text": "其他会话", "create_time": 1700000200},
+        ]
+        text = self.c.tools_call({"name": "larkx_pinned", "args": {"chat": "c1"}})["text"]
+        lines = text.splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertEqual([line.split("]")[0] for line in lines], ["[id=m4", "[id=m1", "[id=m2", "[id=m3"])
+        self.assertEqual(lines[0], "[id=m4] 小红（%s）：其他会话" % connector_mod.local_time(1700000200))
+        self.assertEqual(lines[1], "[id=m1] 小明（%s）：旧消息" % connector_mod.local_time(1700000150))
+        self.assertEqual(lines[2], "[id=m2] 我（%s）：最新置顶" % connector_mod.local_time(1700000100))
+        self.assertEqual(lines[3], "[id=m3] 飞书用户（%s）：没有本地记录" % connector_mod.local_time(1700000050))
+        self.assertEqual(self.backend.pin_calls[-1], ("pins", "c1", 20))
+
+        limited = self.c.tools_call({"name": "larkx_pinned", "args": {"chat": "c1", "limit": 2}})["text"].splitlines()
+        self.assertEqual([line.split("]")[0] for line in limited], ["[id=m4", "[id=m1"])
+        self.c.tools_call({"name": "larkx_pinned", "args": {"chat": "c1", "limit": 500}})
+        self.assertEqual(self.backend.pin_calls[-1], ("pins", "c1", 100))
+
+        self.backend.pinned = []
+        self.assertEqual(self.c.tools_call({"name": "larkx_pinned", "args": {"chat": "c1"}})["text"], "这个会话还没有置顶消息。")
+        self.backend.pin_error = RuntimeError("upstream failed")
+        with self.assertRaises(RpcError):
+            self.c.tools_call({"name": "larkx_pinned", "args": {"chat": "c1"}})
+
+    def test_pin_and_unpin_actions_validate_describe_and_are_idempotent(self):
+        args = {"chat": "c1", "message_id": "m1"}
+        pin = {"name": "larkx_pin", "args": args, "request_id": "pin1"}
+        with self.assertRaises(RpcError):
+            self.c.actions_do(pin)
+        self.sign_in()
+        self.c.on_message(message("m1", "c1", 1, sender="u_a", text="周五开会吗", kind="group"))
+        self.c.on_message(message("m2", "c2", 1, sender="u_a", text="别的会话"))
+        self.c.on_message(message("m_sys", "c1", 2, msg_type="SYSTEM", text="加入了会话", kind="group"))
+        recalled = message("m_rec", "c1", 3, text="已撤回", kind="group")
+        recalled["recalled"] = True
+        self.c.on_message(recalled)
+        deleted = message("m_del", "c1", 4, text="已删除", kind="group")
+        deleted["deleted"] = True
+        self.c.on_message(deleted)
+        self.c.store.name_chat("c1", "项目群")
+
+        actions = {a["name"]: a for a in self.c.actions_list({})["tools"]}
+        for name in ("larkx_pin", "larkx_unpin"):
+            self.assertEqual(actions[name]["input_schema"]["required"], ["chat", "message_id"])
+
+        card = self.c.actions_describe(pin)
+        self.assertEqual(card["action"], {"name": "larkx_pin", "visible": "项目群"})
+        self.assertIn("项目群", card["summary"])
+        self.assertIn("周五开会吗", card["summary"])
+        self.assertIn("置顶", card["summary"])
+        unpin = {"name": "larkx_unpin", "args": args, "request_id": "unpin1"}
+        unpin_card = self.c.actions_describe(unpin)
+        self.assertEqual(unpin_card["action"], {"name": "larkx_unpin", "visible": "项目群"})
+        self.assertIn("取消置顶", unpin_card["summary"])
+        self.assertEqual(self.backend.pin_calls, [])
+
+        for bad in ({"chat": "c2"}, {"message_id": "missing"}, {"chat": "c2", "message_id": "m1"},
+                    {"message_id": "m_sys"}, {"message_id": "m_rec"}, {"message_id": "m_del"}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(RpcError):
+                    self.c.actions_describe(dict(pin, args=dict(args, **bad)))
+                with self.assertRaises(RpcError):
+                    self.c.actions_do(dict(pin, args=dict(args, **bad)))
+        with self.assertRaises(RpcError):
+            self.c.actions_do(dict(pin, request_id=""))
+        self.assertEqual(self.backend.pin_calls, [])
+
+        res = self.c.actions_do(pin)
+        self.assertEqual(res, {"text": "已置顶（m1）。"})
+        self.assertEqual(self.backend.pin_calls, [("pin", "c1", "m1")])
+        self.assertEqual(self.c.actions_do(pin), res)
+        self.assertEqual(self.backend.pin_calls, [("pin", "c1", "m1")])
+
+        res = self.c.actions_do(unpin)
+        self.assertEqual(res, {"text": "已取消置顶（m1）。"})
+        self.assertEqual(self.backend.pin_calls, [("pin", "c1", "m1"), ("unpin", "c1", "m1")])
+        self.assertEqual(self.c.actions_do(unpin), res)
+        self.assertEqual(len(self.backend.pin_calls), 2)
+
+    def test_pin_releases_claim_on_refusal_and_keeps_it_when_uncertain(self):
+        self.sign_in()
+        self.c.on_message(message("m1", "c1", 1, sender="u_a", text="周五开会吗"))
+        pin = {"name": "larkx_pin", "args": {"chat": "c1", "message_id": "m1"}, "request_id": "pin_retry"}
+        self.backend.pin_error = SendRejectedError(status=400)
+        with self.assertRaises(RpcError):
+            self.c.actions_do(pin)
+        self.backend.pin_error = None
+        self.assertEqual(self.c.actions_do(pin), {"text": "已置顶（m1）。"})
+        self.assertEqual(self.backend.pin_calls, [("pin", "c1", "m1"), ("pin", "c1", "m1")])
+
+        uncertain = dict(pin, request_id="pin_uncertain")
+        self.backend.pin_error = RuntimeError("request outcome unknown")
+        with self.assertRaises(RpcError):
+            self.c.actions_do(uncertain)
+        self.backend.pin_error = None
+        with self.assertRaises(RpcError):
+            self.c.actions_do(uncertain)
+        self.assertEqual(len(self.backend.pin_calls), 3)
+
+    def test_pin_rate_limit_and_lookup_failure_release_the_claim(self):
+        from larkx_persona.real import PinPreparationError, RateLimitedError
+
+        self.sign_in()
+        self.c.on_message(message("m1", "c1", 1, sender="u_a", text="周五开会吗"))
+        pin = {"name": "larkx_pin", "args": {"chat": "c1", "message_id": "m1"}, "request_id": "pin_limited"}
+        self.backend.pin_error = RateLimitedError("rate limited", 2000)
+        with self.assertRaises(RpcError) as raised:
+            self.c.actions_do(pin)
+        self.assertEqual(raised.exception.code, "rate_limited")
+        self.backend.pin_error = None
+        self.assertEqual(self.c.actions_do(pin), {"text": "已置顶（m1）。"})
+
+        unpin = {"name": "larkx_unpin", "args": {"chat": "c1", "message_id": "m1"}, "request_id": "unpin_lookup"}
+        self.backend.pin_error = PinPreparationError("could not read the message's pin")
+        with self.assertRaises(RpcError) as raised:
+            self.c.actions_do(unpin)
+        self.assertNotIn("不确定", raised.exception.message)
+        self.backend.pin_error = None
+        self.assertEqual(self.c.actions_do(unpin), {"text": "已取消置顶（m1）。"})
+        self.assertEqual(self.backend.pin_calls,
+                         [("pin", "c1", "m1"), ("pin", "c1", "m1"), ("unpin", "c1", "m1"), ("unpin", "c1", "m1")])
 
     def test_my_reaction_on_the_last_message_is_reported_as_evidence(self):
         self.sign_in()
@@ -829,9 +1252,206 @@ class ConnectorTest(unittest.TestCase):
         thing = self.thing("g1:q1")
         self.assertEqual(thing["kind"], "mention")
         self.assertEqual(thing["preview"], text)
-        self.assertIn("提及：@Owner", thing["context"])
+        self.assertIn("小明（@了我）（", thing["context"])
+        self.assertNotIn("提及", thing["context"])
         # The hub requires the preview at the end of the context to rule out a clipped preview.
         self.assertTrue(thing["context"].strip().endswith(thing["preview"].strip()))
+
+    def group_message(self, msg_id, position, text, mentions=(), **fields):
+        """A group message as the backend decodes it: each of mentions is an (id, label) that text contains."""
+        m = message(msg_id, "g1", position, kind="group", text=text, **fields)
+        m["mentions"] = [{"id": user, "start": text.index(label), "end": text.index(label) + len(label), "label": label}
+                         for user, label in mentions]
+        m["at_me"] = any(user == ME for user, _ in mentions)
+        m["at_all"] = any(user == "all" for user, _ in mentions)
+        return m
+
+    def context_line(self, m, marks, sender="小明"):
+        return "%s%s（%s）：%s" % (sender, marks, connector_mod.local_time(m["at"]), m["text"])
+
+    def test_group_context_marks_whom_each_message_mentions(self):
+        self.sign_in()
+        me, bob, carol, everyone = (ME, "@Owner"), ("u_b", "@Bob"), ("u_c", "@Carol"), ("all", "@所有人")
+        cases = [
+            ("nobody", "Please confirm the plan", [], "group", ""),
+            ("plain @ text", "@Owner please confirm the plan", [], "group", ""),
+            ("somebody else", "@Bob please confirm the plan", [bob], "group", "（提及他人 @Bob）"),
+            ("several others", "@Bob @Carol please confirm", [bob, carol], "group", "（提及他人 @Bob、@Carol）"),
+            ("the same person twice", "@Bob please confirm, thanks @Bob", [bob, bob], "group", "（提及他人 @Bob）"),
+            ("the user", "@Owner please confirm the plan", [me], "mention", "（@了我）"),
+            ("the user and others", "@Bob @Owner @Carol please confirm", [bob, me, carol], "mention",
+             "（@了我）（提及他人 @Bob、@Carol）"),
+            ("everyone", "@所有人 fill in the report", [everyone], "group", "（@所有人）"),
+            ("everyone and somebody else", "@所有人 ask @Bob", [everyone, bob], "group", "（@所有人）（提及他人 @Bob）"),
+            ("everyone and the user", "@所有人 ask @Owner", [everyone, me], "mention", "（@了我）（@所有人）"),
+            ("all three", "@所有人 ask @Bob or @Owner", [everyone, bob, me], "mention",
+             "（@了我）（@所有人）（提及他人 @Bob）"),
+        ]
+        # A topic and an opted-in group set the newest message apart; a group's main chat lists its messages.
+        for place, opted_in, root in (("topic", False, "q1"), ("opted-in group", True, ""), ("main chat", False, "")):
+            for name, text, mentions, kind, marks in cases:
+                with self.subTest(place=place, case=name):
+                    self.c.store._db.execute("DELETE FROM messages")
+                    self.backend.chats["g1"] = {"name": "Example group", "last_position": 0, "mute": "normal"}
+                    self.c.inbox_triage_chats = {"g1"} if opted_in else set()
+                    m = self.group_message("q1", 1, text, mentions, root=root)
+                    self.c.on_message(m)
+                    thing = self.thing("g1:q1" if root else "g1")
+                    self.assertEqual(thing["kind"], kind)
+                    line = self.context_line(m, marks)
+                    heading = "最新消息：\n" if root or (opted_in and kind == "group") else ""
+                    self.assertEqual(thing["context"], heading + line)
+                    self.assertEqual(thing["extra"]["rule_tier"], "action" if kind == "mention" else "noise")
+                    # The hub splits a line at its first colon into sender and text, looks for the user's mark in
+                    # the sender's part, and requires the preview at the very end.
+                    before, body = line.split("：", 1)
+                    self.assertEqual("@了我" in before, kind == "mention")
+                    self.assertEqual(body, text)
+                    self.assertTrue(thing["context"].endswith(thing["preview"]))
+
+    def test_each_context_message_keeps_its_own_marks(self):
+        self.sign_in()
+        for root in ("q1", ""):
+            with self.subTest(root=root):
+                self.c.store._db.execute("DELETE FROM messages")
+                self.backend.chats["g1"] = {"name": "Example group", "last_position": 0, "mute": "normal"}
+                asked = self.group_message("q1", 1, "@Owner can you check the report?", [(ME, "@Owner")], root=root)
+                handed = self.group_message("q2", 2, "@Bob you can confirm it", [("u_b", "@Bob")], root=root)
+                plain = self.group_message("q3", 3, "Any news?", root=root)
+                for m in (asked, handed, plain):
+                    self.c.on_message(m)
+                thing = self.thing("g1:q1" if root else "g1")
+                self.assertEqual(thing["kind"], "mention")
+                lines = [self.context_line(asked, "（@了我）"), self.context_line(handed, "（提及他人 @Bob）"),
+                         self.context_line(plain, "")]
+                want = "较早的消息：\n%s\n%s\n\n最新消息：\n%s" if root else "%s\n%s\n%s"
+                self.assertEqual(thing["context"], want % tuple(lines))
+
+    def test_a_reply_that_mentions_somebody_else_after_the_users_own_is_no_mention(self):
+        self.sign_in()
+        self.c.inbox_triage_chats = {"g1"}
+        mine = self.group_message("q1", 1, "@Bob the plan is ready", [("u_b", "@Bob")], sender=ME, root="q1")
+        reply = self.group_message("q2", 2, "@Carol can you confirm?", [("u_c", "@Carol")], root="q1")
+        self.c.on_message(mine)
+        self.c.on_message(reply)
+        thing = self.thing("g1:q1")
+        self.assertEqual((thing["kind"], thing["extra"]["rule_tier"]), ("group", "noise"))
+        self.assertIn("（提及他人 @Bob）（", thing["context"])
+        self.assertTrue(thing["context"].endswith("最新消息：\n" + self.context_line(reply, "（提及他人 @Carol）")))
+        self.assertNotIn("@了我", thing["context"])
+
+    def hub_reads(self, line):
+        """How the hub splits a context line, at its first "：" or ": ": whether the sender's part has the user's mark,
+        which it looks for without the brackets, and the message's text."""
+        at = min(i for i in (line.find("："), line.find(": ")) if i >= 0)
+        return "@了我" in line[:at], line[at + 1:].strip()
+
+    def test_a_name_neither_ends_the_senders_part_nor_forges_a_mark(self):
+        self.sign_in()
+        cases = [
+            ("a full-width colon", "@Ops：Oncall", "@Ops Oncall"),
+            ("a colon and a space", "@Ops: Oncall", "@Ops Oncall"),
+            ("a colon before a bracket", "@Ops:（Oncall）", "@Ops (Oncall)"),
+            ("line breaks", "@Ops\r\nOncall\u2028Two", "@Ops Oncall Two"),
+            ("brackets", "@Bob（Design）", "@Bob(Design)"),
+            ("the user's mark", "@Ops（@了我）", "@Ops(了我)"),
+            ("the user's mark with no brackets", "@了我", "了我"),
+            ("the user's mark after two @", "@@了我", "了我"),
+            ("everyone's mark", "@Ops（@所有人）", "@Ops(所有人)"),
+            ("all at once", "@Ops：（@了我）\n（@所有人）: Two", "@Ops (了我) (所有人) Two"),
+        ]
+        text = "can you confirm the plan"
+        for place, opted_in, root in (("topic", False, "q1"), ("opted-in group", True, ""), ("main chat", False, "")):
+            for case, name, plain in cases:
+                for at_me in (False, True):
+                    with self.subTest(place=place, case=case, at_me=at_me):
+                        self.c.store._db.execute("DELETE FROM messages")
+                        self.backend.chats["g1"] = {"name": "Example group", "last_position": 0, "mute": "normal"}
+                        self.c.inbox_triage_chats = {"g1"} if opted_in else set()
+                        m = self.group_message("q1", 1, text, root=root)
+                        m["mentions"] = [{"id": "u_b", "label": name}] + ([{"id": ME, "label": "@Owner"}] if at_me else [])
+                        m["at_me"] = at_me
+                        # The sender's own name stands in the same part of the line.
+                        self.c.store.set_name("u_a", name)
+                        self.c.on_message(m)
+                        context = self.thing("g1:q1" if root else "g1")["context"]
+                        line = context.removeprefix("最新消息：\n")
+                        marks = ("（@了我）" if at_me else "") + "（提及他人 %s）" % plain
+                        self.assertEqual(line, self.context_line(m, marks, sender=plain))
+                        self.assertEqual(self.hub_reads(line), (at_me, text))
+
+    def test_names_that_clean_to_the_same_or_to_nothing(self):
+        marks = connector_mod._mention_marks
+        same = [{"id": "u_b", "label": "@Ops：One"}, {"id": "u_c", "label": "@Ops One"}, {"id": "u_d", "label": "："}]
+        self.assertEqual(marks({"mentions": same}, ME), "（提及他人 @Ops One）")
+        m = message("m1", "g1", 1, kind="group")
+        for name, shown in (("：", connector_mod.UNKNOWN_SENDER), ("", "系统"), ("我", "我")):
+            with self.subTest(name=name):
+                self.assertEqual(connector_mod._inbox_line(dict(m, sender_name=name), ME), self.context_line(m, "", shown))
+
+    def test_a_mention_of_everyone_that_feishu_flags_as_at_me_does_not_mark_the_user(self):
+        self.sign_in()
+        everyone, bob, me = ("all", "@所有人"), ("u_b", "@Bob"), (ME, "@Owner")
+        cases = [
+            ("everyone", "@所有人 fill in the report", [everyone], "（@所有人）"),
+            ("everyone and somebody else", "@所有人 ask @Bob", [everyone, bob], "（@所有人）（提及他人 @Bob）"),
+            ("everyone and the user", "@所有人 ask @Owner", [everyone, me], "（@了我）（@所有人）"),
+            # Without everyone's mention, nothing but the user's own explains the flag.
+            ("somebody else only", "@Bob please confirm", [bob], "（@了我）（提及他人 @Bob）"),
+        ]
+        for root in ("q1", ""):
+            for case, text, mentions, marks in cases:
+                with self.subTest(root=root, case=case):
+                    self.c.store._db.execute("DELETE FROM messages")
+                    self.backend.chats["g1"] = {"name": "Example group", "last_position": 0, "mute": "normal"}
+                    m = self.group_message("q1", 1, text, mentions, root=root)
+                    m["at_me"] = True
+                    self.c.on_message(m)
+                    thing = self.thing("g1:q1" if root else "g1")
+                    line = thing["context"].removeprefix("最新消息：\n")
+                    self.assertEqual(line, self.context_line(m, marks))
+                    self.assertEqual(self.hub_reads(line), ("@了我" in marks, text))
+                    # The item itself still goes by Feishu's flag, as before.
+                    self.assertEqual((thing["kind"], thing["extra"]["rule_tier"]), ("mention", "action"))
+        # With no way to tell whether the user is among the mentions, the flag counts.
+        marks = connector_mod._mention_marks
+        only_all = [{"id": "all", "label": "@所有人"}]
+        both = "（@了我）（@所有人）"
+        self.assertEqual(marks({"at_me": True, "at_all": True, "mentions": []}, ME), both)
+        self.assertEqual(marks({"at_me": True, "mentions": only_all}, ""), both)
+        self.assertEqual(marks({"at_me": True, "mentions": only_all + [{"label": "@Owner"}]}, ME), both)
+
+    def test_direct_and_bot_chats_carry_no_mention_marks(self):
+        self.sign_in()
+        self.backend.chats["b1"] = {"name": "Example bot", "last_position": 0, "kind": "bot", "bot": True}
+        for chat, kind in (("c1", "dm"), ("b1", "bot")):
+            with self.subTest(chat=chat):
+                m = message("m_" + chat, chat, 1, kind=kind, text="@Bob will join us")
+                m["mentions"] = [{"id": "u_b", "start": 0, "end": 4, "label": "@Bob"}]
+                self.c.on_message(m)
+                thing = self.thing(chat)
+                self.assertEqual(thing["kind"], kind)
+                self.assertEqual(thing["context"], self.context_line(m, ""))
+
+    def test_mention_marks_go_by_account_id_and_not_by_name(self):
+        marks = connector_mod._mention_marks
+
+        def mention(user, label):
+            return {"id": user, "label": label}
+        owner, namesake = mention(ME, "@Alex"), mention("u_x", "@Alex")
+        self.assertEqual(marks({"at_me": False, "mentions": [namesake]}, ME), "（提及他人 @Alex）")
+        self.assertEqual(marks({"at_me": True, "mentions": [owner, namesake]}, ME), "（@了我）（提及他人 @Alex）")
+        self.assertEqual(marks({"at_me": False, "mentions": [owner]}, ME), "（@了我）")
+        # Feishu flags the message, but its text could not be matched to its mentions.
+        self.assertEqual(marks({"at_me": True, "mentions": []}, ME), "（@了我）")
+        self.assertEqual(marks({"at_all": True, "mentions": []}, ME), "（@所有人）")
+        self.assertEqual(marks({"mentions": [mention("ou_all", "@All")]}, ME), "（@所有人）")
+        # A mention with no id is somebody else's only in a message that does not mention the user.
+        self.assertEqual(marks({"at_me": False, "mentions": [{"label": "@Bob"}]}, ME), "（提及他人 @Bob）")
+        self.assertEqual(marks({"at_me": True, "mentions": [{"label": "@Bob"}]}, ME), "（@了我）")
+        # The same while it is unknown who is signed in.
+        self.assertEqual(marks({"at_me": True, "mentions": [owner]}, ""), "（@了我）")
+        self.assertEqual(marks({"mentions": [mention("u_b", "")]}, ME), "")
 
     def test_last_text_keeps_a_keyword_that_the_preview_cuts_off(self):
         self.sign_in()
@@ -1371,6 +1991,48 @@ class ConnectorTest(unittest.TestCase):
                 self.c.actions_do({"name": "larkx_send", "args": args, "request_id": target["id"]})
                 self.assertEqual(self.backend.sent[-1], (target["chat"], "Noted", expected_root))
 
+    def test_larkx_send_reply_in_thread_forwarded_and_default_keeps_omitting_it(self):
+        self.sign_in()
+        self.c.on_message(message("m1", "g1", 1, kind="group", text="Topic root"))
+        self.c.on_message(message("m2", "g1", -3, kind="group", text="Topic reply",
+                                  root="m1", parent="m1", in_topic=True))
+        args = {"chat": "g1", "text": "收到", "reply_to": "m2"}
+
+        self.c.actions_do({"name": "larkx_send", "args": args, "request_id": "r_default"})
+        call = self.backend.sent_calls[-1]
+        self.assertEqual(call["root"], "m1")
+        self.assertTrue(call["reply_in_thread"])
+        self.assertFalse(call["reply_in_thread_given"])
+
+        self.c.actions_do({"name": "larkx_send", "args": dict(args, reply_in_thread=False), "request_id": "r_quote"})
+        call = self.backend.sent_calls[-1]
+        self.assertEqual(call["root"], "m2")
+        self.assertIs(call["reply_in_thread"], False)
+        self.assertTrue(call["reply_in_thread_given"])
+        self.assertEqual(self.backend.sent[-1], ("g1", "收到", "m2"))
+
+        self.c.actions_do({"name": "larkx_send", "args": dict(args, reply_in_thread=True), "request_id": "r_thread"})
+        call = self.backend.sent_calls[-1]
+        self.assertEqual(call["root"], "m1")
+        self.assertIs(call["reply_in_thread"], True)
+        self.assertTrue(call["reply_in_thread_given"])
+
+        card = self.c.actions_describe({"name": "larkx_send", "args": dict(args, reply_in_thread=False)})
+        self.assertIn("回复：小明 的消息「Topic reply」（以引用回复发在主消息流里）", card["summary"])
+
+    def test_larkx_send_reply_in_thread_must_be_a_boolean(self):
+        self.sign_in()
+        for i, value in enumerate(("false", 0, 1, None)):
+            with self.subTest(value=value):
+                args = {"chat": "c1", "text": "好", "reply_in_thread": value}
+                with self.assertRaises(RpcError) as e:
+                    self.c.actions_describe({"name": "larkx_send", "args": args})
+                self.assertEqual(e.exception.code, "invalid_params")
+                with self.assertRaises(RpcError) as e:
+                    self.c.actions_do({"name": "larkx_send", "args": args, "request_id": "r_bad_%d" % i})
+                self.assertEqual(e.exception.code, "invalid_params")
+        self.assertEqual(self.backend.sent, [])
+
     def test_larkx_messages_includes_ids_and_topic_linkage_while_inbox_context_stays_clean(self):
         self.sign_in()
         self.backend.chats["g1"] = {"name": "项目群", "last_position": 0}
@@ -1402,6 +2064,32 @@ class ConnectorTest(unittest.TestCase):
         self.assertNotIn("root=", context)
         self.assertNotIn("parent=", context)
 
+    def test_recalled_messages_are_marked_in_tools_and_thread_pages(self):
+        self.sign_in()
+        self.backend.chats["g1"] = {"name": "项目群", "last_position": 0}
+        recalled = message("m_rec", "g1", 1, kind="group", text="retained text")
+        recalled["recalled"] = True
+        self.c.on_message(recalled)
+        self.c.on_message(message("m_ok", "g1", 2, kind="group", text="normal text"))
+
+        lines = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "g1"}})["text"].splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith("[id=m_rec recalled=true] 小明（"))
+        self.assertTrue(lines[1].startswith("[id=m_ok] 小明（"))
+        context = self.c.tools_call({"name": "larkx_context", "args": {"chat": "g1", "message_id": "m_rec"}})["text"]
+        self.assertIn(">>> [id=m_rec recalled=true] 小明（", context)
+        self.assertNotIn("[id=m_ok recalled=true]", context)
+
+        page = self.c.thread_page({"thread": "g1", "limit": 5})["messages"]
+        by_id = {m["id"]: m for m in page}
+        self.assertIs(by_id["m_rec"]["recalled"], True)
+        self.assertNotIn("recalled", by_id["m_ok"])
+
+        batches = self.c.archive_changes({"cursor": "", "limit": 20})["batches"]
+        archived = {m["id"]: m for b in batches for m in b["messages"]}
+        self.assertNotIn("recalled", archived["m_rec"])
+        self.assertNotIn("recalled", archived["m_ok"])
+
     def test_larkx_messages_id_flows_into_larkx_send_reply_to(self):
         self.sign_in()
         self.backend.chats["g1"] = {"name": "项目群", "last_position": 0}
@@ -1431,6 +2119,9 @@ class ConnectorTest(unittest.TestCase):
         self.assertIn("No participant identities", tools["larkx_message_emotions"]["description"])
         actions = {a["name"]: a for a in self.c.actions_list({})["tools"]}
         self.assertIn("larkx_messages", actions["larkx_send"]["input_schema"]["properties"]["reply_to"]["description"])
+        thread_prop = actions["larkx_send"]["input_schema"]["properties"]["reply_in_thread"]
+        self.assertEqual(thread_prop["type"], "boolean")
+        self.assertIn("main chat stream", thread_prop["description"])
         instructions_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assistant", "instructions.md")
         with open(instructions_path, encoding="utf-8") as fh:
             instructions = fh.read()
@@ -1475,6 +2166,42 @@ class ConnectorTest(unittest.TestCase):
         self.assertTrue(refreshed[0].startswith("[id=m1] 小明（"))
         self.assertNotIn("my_reactions=", refreshed[0])
         self.assertTrue(refreshed[2].startswith("[id=m3 my_reactions=DONE] 小明（"))
+
+    def test_cached_typing_pseudo_reaction_is_filtered_from_owner_reactions(self):
+        self.sign_in()
+        now = time.time()
+        self.c.on_message(message("m1", "c1", 1, text="收到请回复", at=now - 30))
+        # A reactions row cached before this change can still carry Feishu's Typing pseudo-reaction.
+        self.c.store._db.execute("INSERT INTO reactions (id, mine, checked_at) VALUES (?, ?, ?)",
+                                 ("m1", json.dumps(["Typing", "OK", "DONE"]), now))
+        self.c.store._db.commit()
+        self.assertEqual(self.c.store.owner_reactions(["m1"]), {"m1": (["OK", "DONE"], now)})
+        self.c.store.set_owner_reactions("m2", ["Typing", "THUMBSUP"], now)
+        self.assertEqual(self.c.store.owner_reactions(["m2"]), {"m2": (["THUMBSUP"], now)})
+
+        with mock.patch("larkx_persona.connector.time.time", return_value=now):
+            lines = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1"}})["text"].splitlines()
+            thing = self.thing("c1")
+        self.assertTrue(lines[0].startswith("[id=m1 my_reactions=OK,DONE] "))
+        self.assertEqual(thing["owner_response"],
+                         {"kind": "reaction", "reaction": "OK", "on": "m1", "position": "reaction:m1:OK"})
+        self.assertEqual(self.backend.reaction_lookups, [])
+
+    def test_cached_typing_only_pseudo_reaction_is_not_reported(self):
+        self.sign_in()
+        now = time.time()
+        self.c.on_message(message("m1", "c1", 1, text="收到请回复", at=now - 30))
+        self.c.store._db.execute("INSERT INTO reactions (id, mine, checked_at) VALUES (?, ?, ?)",
+                                 ("m1", json.dumps(["Typing"]), now))
+        self.c.store._db.commit()
+
+        with mock.patch("larkx_persona.connector.time.time", return_value=now):
+            lines = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1"}})["text"].splitlines()
+            thing = self.thing("c1")
+        self.assertTrue(lines[0].startswith("[id=m1] "))
+        self.assertNotIn("my_reactions=", lines[0])
+        self.assertNotIn("owner_response", thing)
+        self.assertEqual(self.backend.reaction_lookups, [])
 
     def test_larkx_messages_degrades_gracefully_offline_and_on_reaction_lookup_errors(self):
         now = time.time()
@@ -1535,6 +2262,425 @@ class ConnectorTest(unittest.TestCase):
         self.assertNotIn("u_other", last_line)
         self.assertNotIn("u_a", last_line)
         self.assertNotIn(ME, last_line)
+
+    def test_larkx_messages_ids_fetches_only_missing_same_chat_rows(self):
+        self.sign_in()
+        now = time.time()
+        self.c.on_message(message("m1", "c1", 2, text="第一条", at=now - 20))
+        self.backend.owner_reacted["m3"] = ["OK"]
+        self.backend.messages_by_ids = mock.Mock(return_value=[
+            message("m3", "c1", 3, text="第三条", at=now - 5),
+            message("m_other", "c2", 1, text="别的会话", at=now - 4),
+        ])
+        text = self.c.tools_call({"name": "larkx_messages", "args": {
+            "chat": "c1", "ids": ["m3", "m1", "m2", "m_other"],
+        }})["text"]
+        self.backend.messages_by_ids.assert_called_once_with("c1", ["m3", "m2", "m_other"])
+        lines = text.splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith("[id=m1] 小明（"))
+        self.assertTrue(lines[1].startswith("[id=m3 my_reactions=OK] 小明（"))
+        self.assertIsNotNone(self.c.store.message("m3"))
+        self.assertIsNone(self.c.store.message("m_other"))
+
+        only_known = self.c.tools_call({"name": "larkx_messages", "args": {
+            "chat": "c1", "ids": ["m1"],
+        }})["text"]
+        self.backend.messages_by_ids.assert_called_once()
+        self.assertTrue(only_known.startswith("[id=m1] "))
+
+        self.backend.messages_by_ids.return_value = []
+        self.assertEqual(
+            self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1", "ids": ["gone"]}})["text"],
+            "这个会话里没有找到这些消息。")
+        for bad in ([], ["ok", 2], [" "], ["m%d" % i for i in range(51)]):
+            with self.subTest(bad=bad):
+                with self.assertRaises(RpcError) as ctx:
+                    self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1", "ids": bad}})
+                self.assertEqual(ctx.exception.code, "invalid_params")
+
+    def test_larkx_messages_unread_uses_read_position_and_unread_count(self):
+        now = time.time()
+        self.c.store.upsert_feed_chat({
+            "id": "c1", "name": "小明", "kind": "dm", "mute": "normal",
+            "unread": 2, "read_position": 2, "last_position": 5, "last_at": now,
+        }, now)
+        for pos in (1, 2, 3, 4, 5):
+            kind = "SYSTEM" if pos == 4 else "TEXT"
+            self.c.store.add_message(message("m%d" % pos, "c1", pos, text="msg %d" % pos, msg_type=kind),
+                                     "系统" if kind == "SYSTEM" else "小明", False, history_only=True)
+        lines = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1", "unread": True}})["text"].splitlines()
+        self.assertEqual([line.split("]")[0] for line in lines], ["[id=m3", "[id=m5"])
+        limited = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1", "unread": True, "limit": 1}})["text"]
+        self.assertTrue(limited.startswith("[id=m5] "))
+
+        # Without a read position, the newest unread count non-system messages are returned, bounded by limit.
+        self.c.store.upsert_feed_chat({
+            "id": "c2", "name": "小红", "kind": "dm", "mute": "normal",
+            "unread": 2, "read_position": 0, "last_position": 4, "last_at": now,
+        }, now)
+        for pos in (1, 2, 3, 4):
+            kind = "SYSTEM" if pos == 4 else "TEXT"
+            self.c.store.add_message(message("n%d" % pos, "c2", pos, text="msg %d" % pos, msg_type=kind),
+                                     "系统" if kind == "SYSTEM" else "小红", False, history_only=True)
+        newest = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c2", "unread": True}})["text"].splitlines()
+        self.assertEqual([line.split("]")[0] for line in newest], ["[id=n2", "[id=n3"])
+        bounded = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c2", "unread": True, "limit": 1}})["text"]
+        self.assertTrue(bounded.startswith("[id=n3] "))
+
+        self.c.store.upsert_feed_chat({
+            "id": "c3", "name": "小刚", "kind": "dm", "mute": "normal",
+            "unread": 0, "read_position": 0, "last_position": 0, "last_at": now,
+        }, now)
+        self.assertEqual(
+            self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c3", "unread": True}})["text"],
+            "这个会话没有未读消息。")
+
+    def test_larkx_messages_unread_excludes_own_messages(self):
+        now = time.time()
+        self.c.store.upsert_feed_chat({
+            "id": "g1", "name": "项目群", "kind": "group", "mute": "normal",
+            "unread": 2, "read_position": 10, "last_position": 12, "last_at": now,
+        }, now)
+        self.c.store.add_message(message("m10", "g1", 10, kind="group", text="已读", at=now - 300),
+                                 "小明", False, history_only=True)
+        self.c.store.add_message(message("mine_main", "g1", 11, kind="group", text="我发的", at=now - 200),
+                                 "我", True, history_only=True)
+        self.c.store.add_message(message("mine_topic", "g1", -3, kind="group", text="我在话题里的回复", root="m10",
+                                         at=now - 100, in_topic=True), "我", True, history_only=True)
+        self.c.store.add_message(message("t_new", "g1", -3, kind="group", text="新话题回复", root="m10",
+                                         at=now - 50, in_topic=True), "小明", False, history_only=True)
+        lines = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "g1", "unread": True}})["text"].splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("[id=t_new "))
+
+        # Without a read position, the newest unread count incoming messages are returned; own replies never count.
+        self.c.store.upsert_feed_chat({
+            "id": "c2", "name": "小红", "kind": "dm", "mute": "normal",
+            "unread": 2, "read_position": 0, "last_position": 0, "last_at": now,
+        }, now)
+        self.c.store.add_message(message("n1", "c2", 1, text="收到的", at=now - 300, kind="dm"), "小红", False,
+                                 history_only=True)
+        self.c.store.add_message(message("n2", "c2", 2, text="我回的", at=now - 10, kind="dm"), "我", True,
+                                 history_only=True)
+        lines = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c2", "unread": True}})["text"].splitlines()
+        self.assertEqual([line.split("]")[0] for line in lines], ["[id=n1"])
+
+    def test_larkx_messages_unread_includes_topic_replies_by_activity_time(self):
+        now = time.time()
+        self.c.store.upsert_feed_chat({
+            "id": "g1", "name": "项目群", "kind": "group", "mute": "normal",
+            "unread": 2, "read_position": 10, "last_position": 11, "last_at": now,
+        }, now)
+        self.c.store.add_message(message("m10", "g1", 10, kind="group", text="主会话", at=now - 300),
+                                 "小明", False, history_only=True)
+        self.c.store.add_message(message("t_old", "g1", -3, kind="group", text="旧话题回复", root="m1",
+                                         at=now - 400, in_topic=True), "小明", False, history_only=True)
+        self.c.store.add_message(message("t_new", "g1", -3, kind="group", text="新话题回复", root="m1",
+                                         at=now - 100, in_topic=True), "小明", False, history_only=True)
+        self.c.store.add_message(message("m11", "g1", 11, kind="group", text="主会话新消息", at=now - 50),
+                                 "小明", False, history_only=True)
+        # The topic reply newer than the read boundary counts alongside the main-chat message after read_position.
+        lines = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "g1", "unread": True}})["text"].splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith("[id=t_new root=m1] "))
+        self.assertTrue(lines[1].startswith("[id=m11] "))
+        limited = self.c.tools_call({"name": "larkx_messages", "args": {
+            "chat": "g1", "unread": True, "limit": 1,
+        }})["text"]
+        self.assertTrue(limited.startswith("[id=m11] "))
+
+        # A chat whose only unread activity is a topic reply is not reported as having no unread messages.
+        self.c.store.upsert_feed_chat({
+            "id": "g2", "name": "话题群", "kind": "group", "mute": "normal",
+            "unread": 1, "read_position": 10, "last_position": 10, "last_at": now,
+        }, now)
+        self.c.store.add_message(message("m20", "g2", 10, kind="group", text="主会话", at=now - 300),
+                                 "小明", False, history_only=True)
+        self.c.store.add_message(message("t2", "g2", 0, kind="group", text="话题回复", root="m20",
+                                         at=now - 60, in_topic=True), "小明", False, history_only=True)
+        only_topic = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "g2", "unread": True}})["text"]
+        self.assertTrue(only_topic.startswith("[id=t2 "))
+
+        # Without a read position, activity time ranks topic replies ahead of older main-chat messages.
+        self.c.store.upsert_feed_chat({
+            "id": "g3", "name": "另一个群", "kind": "group", "mute": "normal",
+            "unread": 2, "read_position": 0, "last_position": 2, "last_at": now,
+        }, now)
+        for mid, at in (("a1", now - 200), ("a2", now - 150)):
+            self.c.store.add_message(message(mid, "g3", int(mid[1:]), kind="group", text=mid, at=at),
+                                     "小明", False, history_only=True)
+        for mid, at in (("b1", now - 50), ("b2", now - 20)):
+            self.c.store.add_message(message(mid, "g3", -3, kind="group", text=mid, root="a1", at=at,
+                                             in_topic=True), "小明", False, history_only=True)
+        ranked = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "g3", "unread": True}})["text"].splitlines()
+        self.assertEqual(len(ranked), 2)
+        self.assertTrue(ranked[0].startswith("[id=b1 root=a1] "))
+        self.assertTrue(ranked[1].startswith("[id=b2 root=a1] "))
+
+    def test_larkx_messages_unread_fetches_missing_history_before_reporting_none(self):
+        self.sign_in()
+        now = time.time()
+        self.backend.older = {3: message("m3", "c1", 3, text="第三条", at=now - 20),
+                              4: message("m4", "c1", 4, text="第四条", at=now - 10)}
+        calls = []
+        self.backend.history = lambda chat, positions: calls.append((chat, list(positions))) or [
+            self.backend.older[p] for p in positions if p in self.backend.older]
+        self.c.store.upsert_feed_chat({
+            "id": "c1", "name": "小明", "kind": "dm", "mute": "normal",
+            "unread": 2, "read_position": 2, "last_position": 4, "last_at": now,
+        }, now)
+        for pos in (1, 2):
+            self.c.store.add_message(message("m%d" % pos, "c1", pos, text="旧 %d" % pos, at=now - 60 + pos),
+                                     "小明", False, history_only=True)
+        lines = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1", "unread": True}})["text"].splitlines()
+        self.assertEqual([line.split("]")[0] for line in lines], ["[id=m3", "[id=m4"])
+        self.assertEqual(calls, [("c1", [3, 4])])
+        self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1", "unread": True}})
+        self.assertEqual(len(calls), 1)
+
+    def test_larkx_messages_unread_backfills_partially_cached_history(self):
+        self.sign_in()
+        now = time.time()
+        self.backend.older = {
+            1: message("n1", "c4", 1, text="已读", at=now - 60),
+            3: message("n3", "c4", 3, text="第三条", at=now - 20),
+            4: message("n4", "c4", 4, text="第四条", at=now - 10),
+        }
+        calls = []
+        self.backend.history = lambda chat, positions: calls.append((chat, list(positions))) or [
+            self.backend.older[p] for p in positions if p in self.backend.older]
+        self.c.store.upsert_feed_chat({
+            "id": "c4", "name": "小刚", "kind": "dm", "mute": "normal",
+            "unread": 3, "read_position": 1, "last_position": 4, "last_at": now,
+        }, now)
+        self.c.store.add_message(message("n2", "c4", 2, text="第二条", at=now - 30),
+                                 "小刚", False, history_only=True)
+        lines = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c4", "unread": True}})["text"].splitlines()
+        self.assertEqual([line.split("]")[0] for line in lines], ["[id=n2", "[id=n3", "[id=n4"])
+        self.assertEqual(calls, [("c4", [1, 3, 4])])
+
+    def test_larkx_messages_unread_fetches_exact_read_boundary_behind_latest_window(self):
+        self.sign_in()
+        now = time.time()
+        calls = []
+        self.backend.older = {
+            5: message("m5", "g_far", 5, kind="group", text="已读到这条", at=now - 100),
+        }
+        self.backend.history = lambda chat, positions: calls.append((chat, list(positions))) or [
+            self.backend.older[p] for p in positions if p in self.backend.older]
+        self.c.store.upsert_feed_chat({
+            "id": "g_far", "name": "大群", "kind": "group", "mute": "normal",
+            "unread": 2, "read_position": 5, "last_position": 90, "last_at": now,
+        }, now)
+        self.c.store.add_message(message("old_read", "g_far", 2, kind="group", text="更早的已读",
+                                         at=now - 1000), "小明", False, history_only=True)
+        self.c.store.add_message(message("t_read", "g_far", -1, kind="group", text="已读过的话题回复",
+                                         root="old_read", at=now - 300, in_topic=True),
+                                 "小明", False, history_only=True)
+        self.c.store.add_message(message("t_unread", "g_far", -1, kind="group", text="新话题回复",
+                                         root="m5", at=now - 50, in_topic=True),
+                                 "小明", False, history_only=True)
+        lines = self.c.tools_call({"name": "larkx_messages", "args": {
+            "chat": "g_far", "unread": True,
+        }})["text"].splitlines()
+        self.assertEqual(calls, [("g_far", [5] + list(range(41, 91)))])
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("[id=t_unread "))
+
+    def test_larkx_messages_unread_distinguishes_incomplete_cache_from_read_chat(self):
+        self.sign_in()
+        now = time.time()
+        calls = []
+        self.backend.history = lambda chat, positions: calls.append((chat, list(positions))) or []
+        self.c.store.upsert_feed_chat({
+            "id": "c2", "name": "小红", "kind": "dm", "mute": "normal",
+            "unread": 2, "read_position": 1, "last_position": 3, "last_at": now,
+        }, now)
+        self.c.store.add_message(message("r1", "c2", 1, text="旧消息", at=now - 60),
+                                 "小红", False, history_only=True)
+        out = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c2", "unread": True}})["text"]
+        self.assertEqual(out, "这个会话有 2 条未读消息，但本地还没有同步到。")
+        self.assertEqual(calls, [("c2", [2, 3])])
+
+        self.c.store.upsert_feed_chat({
+            "id": "c3", "name": "小刚", "kind": "dm", "mute": "normal",
+            "unread": 0, "read_position": 0, "last_position": 0, "last_at": now,
+        }, now)
+        self.assertEqual(
+            self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c3", "unread": True}})["text"],
+            "这个会话没有未读消息。")
+        self.assertEqual(len(calls), 1)
+
+    def test_larkx_messages_thread_reply_count_adds_metadata_and_degrades(self):
+        self.sign_in()
+        now = time.time()
+        self.c.on_message(message("m1", "g1", 1, kind="group", text="话题根", at=now - 30))
+        self.c.on_message(message("m2", "g1", 2, kind="group", text="话题回复", root="m1", parent="m1",
+                                  in_topic=True, at=now - 20))
+        self.c.on_message(message("m3", "g1", 3, kind="group", text="另一个话题根", root="m3", at=now - 10))
+        self.backend.thread_reply_counts = mock.Mock(return_value={"m1": 2, "m3": 5})
+        lines = self.c.tools_call({"name": "larkx_messages", "args": {
+            "chat": "g1", "thread_reply_count": True,
+        }})["text"].splitlines()
+        self.backend.thread_reply_counts.assert_called_once_with(["m1", "m3"])
+        self.assertTrue(lines[0].startswith("[id=m1 replies=2] 小明（"))
+        self.assertTrue(lines[1].startswith("[id=m2 root=m1] 小明（"))
+        self.assertNotIn("replies=", lines[1])
+        self.assertTrue(lines[2].startswith("[id=m3 replies=5] 小明（"))
+
+        self.backend.thread_reply_counts.reset_mock()
+        plain = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "g1"}})["text"]
+        self.backend.thread_reply_counts.assert_not_called()
+        self.assertNotIn("replies=", plain)
+
+        self.backend.thread_reply_counts = mock.Mock(side_effect=RuntimeError("boom"))
+        degraded = self.c.tools_call({"name": "larkx_messages", "args": {
+            "chat": "g1", "thread_reply_count": True, "ids": ["m3"],
+        }})["text"]
+        self.assertTrue(degraded.startswith("[id=m3] "))
+        self.assertTrue(any("fetching thread reply counts failed: RuntimeError" in line for line in self.hub.logs))
+
+    def test_larkx_messages_thread_reply_count_queries_root_ids_without_topic_root(self):
+        self.sign_in()
+        now = time.time()
+        self.c.on_message(message("r1", "g1", 1, kind="group", text="普通群话题根", at=now - 30))
+        self.c.on_message(message("m_plain", "g1", 2, kind="group", text="普通消息", at=now - 20))
+        self.c.on_message(message("s1", "g1", 3, kind="group", text="系统消息", msg_type="SYSTEM",
+                                  at=now - 10))
+        self.backend.thread_reply_counts = mock.Mock(
+            return_value={"r1": 3, "m_plain": 0})
+        lines = self.c.tools_call({"name": "larkx_messages", "args": {
+            "chat": "g1", "thread_reply_count": True,
+        }})["text"].splitlines()
+        self.backend.thread_reply_counts.assert_called_once_with(["r1", "m_plain"])
+        by_id = {line.split("]")[0]: line for line in lines}
+        self.assertTrue(by_id["[id=r1 replies=3"].startswith("[id=r1 replies=3] "))
+        self.assertNotIn("replies=", by_id["[id=m_plain"])
+        self.assertNotIn("replies=", by_id["[id=s1"])
+        self.assertNotIn("replies=0", "\n".join(lines))
+
+        self.backend.thread_reply_counts.reset_mock()
+        found = self.c.tools_call({"name": "larkx_messages", "args": {
+            "chat": "g1", "ids": ["r1"], "thread_reply_count": True,
+        }})["text"]
+        self.backend.thread_reply_counts.assert_called_once_with(["r1"])
+        self.assertTrue(found.startswith("[id=r1 replies=3] "))
+
+        self.backend.thread_reply_counts.reset_mock()
+        plain = self.c.tools_call({"name": "larkx_messages", "args": {
+            "chat": "g1", "thread_reply_count": False,
+        }})["text"]
+        self.backend.thread_reply_counts.assert_not_called()
+        self.assertNotIn("replies=", plain)
+
+    def test_larkx_chat_info_combines_local_and_remote_metadata(self):
+        self.sign_in()
+        now = time.time()
+        self.c.store.upsert_feed_chat({
+            "id": "c1", "name": "旧名字", "kind": "group", "mute": "normal",
+            "unread": 3, "read_position": 8, "last_position": 10, "last_at": now,
+        }, now)
+        self.backend.chats["c1"] = {"name": "项目群", "kind": "group", "mute": "muted",
+                                    "last_position": 12, "members": 5}
+        out = self.c.tools_call({"name": "larkx_chat_info", "args": {"chat": "c1"}})["text"]
+        self.assertEqual(out.splitlines(), [
+            "name: 项目群", "kind: group", "members: 5", "mute: muted", "unread: 3", "last_position: 12",
+        ])
+
+        self.c.store.upsert_feed_chat({
+            "id": "c2", "name": "本地会话", "kind": "dm", "mute": "muted",
+            "unread": 1, "read_position": 1, "last_position": 2, "last_at": now,
+        }, now)
+        local_only = self.c.tools_call({"name": "larkx_chat_info", "args": {"chat": "c2"}})["text"]
+        self.assertEqual(local_only.splitlines(), [
+            "name: 本地会话", "kind: dm", "mute: muted", "unread: 1", "last_position: 2",
+        ])
+
+        with self.assertRaises(RpcError) as ctx:
+            self.c.tools_call({"name": "larkx_chat_info", "args": {"chat": "unknown_chat"}})
+        self.assertEqual(ctx.exception.code, "invalid_params")
+
+    def test_larkx_chat_info_keeps_local_bot_and_official_kinds(self):
+        self.sign_in()
+        now = time.time()
+        for chat_id, local_kind in (("bot1", "bot"), ("official1", "official")):
+            self.c.store.upsert_feed_chat({
+                "id": chat_id, "name": "服务号", "kind": local_kind, "mute": "normal",
+                "unread": 0, "read_position": 0, "last_position": 1, "last_at": now,
+            }, now)
+            self.backend.chats[chat_id] = {"name": "服务号", "kind": "dm", "mute": "normal", "last_position": 1}
+            out = self.c.tools_call({"name": "larkx_chat_info", "args": {"chat": chat_id}})["text"]
+            self.assertIn("kind: " + local_kind, out)
+        self.c.store.upsert_feed_chat({
+            "id": "d1", "name": "小王", "kind": "group", "mute": "normal",
+            "unread": 0, "read_position": 0, "last_position": 1, "last_at": now,
+        }, now)
+        self.backend.chats["d1"] = {"name": "小王", "kind": "dm", "mute": "normal", "last_position": 1}
+        out = self.c.tools_call({"name": "larkx_chat_info", "args": {"chat": "d1"}})["text"]
+        self.assertIn("kind: dm", out)
+
+    def test_larkx_members_q_filters_by_name_case_insensitively(self):
+        self.sign_in()
+        self.backend.members["g1"] = [
+            {"id": "7001", "name": "Alice Wu", "real_name": "Alice Wu", "kind": "user"},
+            {"id": "7002", "name": "Bob", "real_name": "Bob", "kind": "user"},
+            {"id": "7003", "name": "小明", "real_name": "小明", "kind": "user"},
+            {"id": "7004", "name": "ALINA", "real_name": "ALINA", "kind": "bot"},
+        ]
+        out = self.c.tools_call({"name": "larkx_members", "args": {"chat": "g1", "q": "ali"}})["text"].splitlines()
+        self.assertEqual(len(out), 2)
+        self.assertIn("7001  Alice Wu〔成员〕", out[0])
+        self.assertIn("7004  ALINA〔BOT〕", out[1])
+        self.assertEqual(self.backend.chat_members_calls[-1], ("g1", 200))
+        self.assertIn("7003  小明〔成员〕",
+                      self.c.tools_call({"name": "larkx_members", "args": {"chat": "g1", "q": "小明"}})["text"])
+        self.assertEqual(
+            len(self.c.tools_call({"name": "larkx_members", "args": {"chat": "g1", "q": "ali", "limit": 1}})["text"].splitlines()),
+            1)
+        self.assertEqual(
+            self.c.tools_call({"name": "larkx_members", "args": {"chat": "g1", "q": "nobody"}})["text"],
+            "没有找到匹配的群成员。")
+
+    def test_larkx_doc_titles_and_items_doc_title_batch_first(self):
+        self.sign_in()
+        url_a = "https://example.feishu.cn/docx/doxcnExample1"
+        url_b = "https://example.feishu.cn/wiki/wikcnMissing2"
+        self.backend.doc_titles = mock.Mock(return_value={url_a: "示例设计文档"})
+        text = self.c.tools_call({"name": "larkx_doc_titles", "args": {"urls": [url_a, url_b, url_a]}})["text"]
+        self.backend.doc_titles.assert_called_once_with([url_a, url_b])
+        self.assertEqual(text.splitlines(), [url_a + "  示例设计文档"])
+        self.assertNotIn(url_b, text)
+
+        self.assertEqual(self.c.items_doc_title({"url": url_a}), {"title": "示例设计文档"})
+        self.backend.doc_titles.return_value = {}
+        self.backend.search_docs = lambda query, **kw: {"hits": [
+            {"token": "doxcnExample1", "title": "搜索标题", "url": url_a},
+        ]}
+        self.assertEqual(self.c.items_doc_title({"url": url_a}), {"title": "搜索标题"})
+        self.backend.doc_titles.side_effect = RuntimeError("offline")
+        self.assertEqual(self.c.items_doc_title({"url": url_a}), {"title": "搜索标题"})
+        self.assertEqual(self.c.tools_call({"name": "larkx_doc_titles", "args": {"urls": [url_a]}})["text"],
+                         "没有读到这些链接的标题。")
+        self.assertTrue(any("reading document titles failed: RuntimeError" in line for line in self.hub.logs))
+
+        for bad in ([], ["ok", 2], [" "], ["https://example.feishu.cn/docx/d%d" % i for i in range(21)]):
+            with self.subTest(bad=bad):
+                with self.assertRaises(RpcError) as ctx:
+                    self.c.tools_call({"name": "larkx_doc_titles", "args": {"urls": bad}})
+                self.assertEqual(ctx.exception.code, "invalid_params")
+
+    def test_new_tools_and_arguments_are_declared_in_schemas(self):
+        tools = {t["name"]: t for t in self.c.tools_list({})["tools"]}
+        props = tools["larkx_messages"]["input_schema"]["properties"]
+        self.assertEqual(set(props), {"chat", "limit", "ids", "unread", "thread_reply_count"})
+        self.assertEqual((props["ids"]["minItems"], props["ids"]["maxItems"]), (1, 50))
+        self.assertEqual(tools["larkx_chat_info"]["input_schema"]["required"], ["chat"])
+        self.assertEqual(tools["larkx_members"]["input_schema"]["properties"]["q"]["type"], "string")
+        urls = tools["larkx_doc_titles"]["input_schema"]["properties"]["urls"]
+        self.assertEqual((urls["minItems"], urls["maxItems"]), (1, 20))
+        self.assertIn("thread_reply_count", tools["larkx_messages"]["description"])
+        self.assertIn("larkx_chat_info", tools)
 
     def test_larkx_context_shows_owner_reactions_consistently(self):
         self.sign_in()
@@ -1667,6 +2813,44 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(init_days({"message_retention_days": 0}), KEEP_DAYS)
         self.assertEqual(init_days({"message_retention_days": True}), KEEP_DAYS)
 
+    def test_initialize_hands_keep_recalled_messages_to_connector(self):
+        def init_flag(config):
+            with tempfile.TemporaryDirectory() as data_dir, mock.patch.object(Connector, "start"):
+                plugin = main_mod.Plugin({"id": "larkx", "version": "0", "contributes": {}}, lambda *_: Backend())
+                plugin.initialize({"protocol": main_mod.PROTOCOL, "extension": {"data_dir": data_dir}, "config": config})
+                try:
+                    return plugin.connector.keep_recalled_messages
+                finally:
+                    plugin.connector.close()
+
+        self.assertIs(init_flag({}), False)
+        self.assertIs(init_flag({"keep_recalled_messages": True}), True)
+        for value in (False, None, "true", 1, [True]):
+            self.assertIs(init_flag({"keep_recalled_messages": value}), False, repr(value))
+
+    def test_initialize_hands_hub_locale_to_connector(self):
+        def init_locale(hub=None, *, include_hub=True):
+            with tempfile.TemporaryDirectory() as data_dir, mock.patch.object(Connector, "start"):
+                plugin = main_mod.Plugin({"id": "larkx", "version": "0", "contributes": {}}, lambda *_: Backend())
+                params = {"protocol": main_mod.PROTOCOL, "extension": {"data_dir": data_dir}, "config": {}}
+                if include_hub:
+                    params["hub"] = hub
+                plugin.initialize(params)
+                try:
+                    return plugin.connector.locale
+                finally:
+                    plugin.connector.close()
+
+        self.assertEqual(init_locale(), "zh-Hans")
+        self.assertEqual(init_locale(None), "zh-Hans")
+        self.assertEqual(init_locale({}), "zh-Hans")
+        for locale in ("zh-Hans", "en", "ja"):
+            self.assertEqual(init_locale({"locale": locale}), locale)
+        for invalid in (None, "", "zh", "zh-Hans-CN", "fr", "EN", 1, True, ["en"]):
+            self.assertEqual(init_locale({"locale": invalid}), "zh-Hans", repr(invalid))
+        self.assertEqual(init_locale("en", include_hub=False), "zh-Hans")
+        self.assertEqual(init_locale(["en"]), "zh-Hans")
+
     def test_old_messages_are_pruned_without_archive_and_wiped_from_disk(self):
         self.sign_in()
         self.c.retention_days = 7
@@ -1776,6 +2960,77 @@ class ConnectorTest(unittest.TestCase):
         m = self.c.thread_page({"thread": "c1", "limit": 5})["messages"][0]
         self.assertNotIn("text", m)
         self.assertEqual(self.c.thread_media({"ref": m["media"][0]["ref"]})["data"], base64.b64encode(b"png").decode())
+
+    def test_file_voice_and_video_media_serve_refs_with_metadata(self):
+        self.sign_in()
+        payloads = {
+            "file_k": ("application/octet-stream", b"%PDF-1.7 synthetic"),
+            "voice_k": ("application/octet-stream", b"OggS synthetic"),
+            "video_k": ("application/octet-stream", b"\x00\x00\x00\x18ftypmp42 synthetic"),
+            "cover_k": ("image/png", b"\x89PNG\r\n\x1a\n\x00\x00"),
+        }
+        caps = []
+
+        def download(msg_id, chat, key, most):
+            caps.append(most)
+            return payloads[key]
+
+        self.backend.download = download
+        self.c.on_message(message("m_file", "c1", 1, text="[文件]", msg_type="FILE", media=[
+            {"kind": "file", "key": "file_k", "name": "a.pdf", "size": 18, "mime": "application/pdf"}]))
+        self.c.on_message(message("m_voice", "c1", 2, text="[语音]", msg_type="AUDIO", media=[
+            {"kind": "voice", "key": "voice_k", "size": 17, "duration_ms": 3200}]))
+        self.c.on_message(message("m_video", "c1", 3, text="[视频]", msg_type="MEDIA", media=[
+            {"kind": "video", "key": "video_k", "name": "clip.mp4", "size": 27, "mime": "video/mp4",
+             "duration_ms": 12000, "cover": "cover_k", "cover_width": 640, "cover_height": 360}]))
+        page = {m["id"]: m for m in self.c.thread_page({"thread": "c1", "limit": 5})["messages"]}
+        self.assertEqual(page["m_file"]["media"], [{
+            "kind": "file", "name": "a.pdf", "mime": "application/pdf", "size": 18}])
+        self.assertEqual(page["m_voice"]["media"], [{
+            "kind": "voice", "size": 17, "duration": 3}])
+        self.assertNotIn("ref", page["m_file"]["media"][0])
+        self.assertNotIn("ref", page["m_voice"]["media"][0])
+        self.assertEqual(page["m_video"]["media"], [{
+            "kind": "video", "thumb": "m:m_video:cover_k", "name": "clip.mp4",
+            "mime": "video/mp4", "size": 27, "duration": 12, "width": 640, "height": 360}])
+        file_media = self.c.thread_media({"ref": "m:m_file:file_k"})
+        self.assertEqual(file_media["mime"], "application/pdf")
+        self.assertEqual(file_media["data"], base64.b64encode(b"%PDF-1.7 synthetic").decode())
+        voice_media = self.c.thread_media({"ref": "m:m_voice:voice_k"})
+        self.assertEqual(voice_media["mime"], "audio/ogg")
+        video_media = self.c.thread_media({"ref": "m:m_video:video_k"})
+        self.assertEqual(video_media["mime"], "video/mp4")
+        cover = self.c.thread_media({"ref": "m:m_video:cover_k"})
+        self.assertEqual(cover["mime"], "image/png")
+        self.assertEqual(caps, [4 << 20, 4 << 20, 4 << 20, 4 << 20])
+        batches = self.c.archive_changes({"cursor": "", "limit": 20})["batches"]
+        archived = {x["id"]: x for b in batches for x in b["messages"] if x["id"].startswith("m_")}
+        self.assertEqual(archived["m_video"]["media"], ["m:m_video:video_k"])
+        self.assertEqual(self.c.archive_media({"ref": "m:m_video:video_k"})["mime"], "video/mp4")
+        self.assertEqual(caps[-1], 20 << 20)
+
+    def test_video_cover_refs_use_image_mime_and_subsecond_duration_is_reported(self):
+        self.sign_in()
+        payloads = {
+            "video_k": ("application/octet-stream", b"\x00\x00\x00\x18ftypmp42 synthetic"),
+            "cover_k": ("application/octet-stream", b"\xff\xd8\xff\xe0\x00\x10JFIF cover"),
+        }
+
+        def download(msg_id, chat, key, most):
+            return payloads[key]
+
+        self.backend.download = download
+        self.c.on_message(message("m_video", "c1", 1, text="[视频]", msg_type="MEDIA", media=[
+            {"kind": "video", "key": "video_k", "name": "clip.mp4", "mime": "video/mp4",
+             "duration_ms": 400, "cover": "cover_k"}]))
+        page = self.c.thread_page({"thread": "c1", "limit": 5})["messages"][0]
+        self.assertEqual(page["media"][0]["thumb"], "m:m_video:cover_k")
+        self.assertNotIn("ref", page["media"][0])
+        self.assertEqual(page["media"][0]["duration"], 1)
+        self.assertEqual(self.c.thread_media({"ref": "m:m_video:video_k"})["mime"], "video/mp4")
+        cover = self.c.thread_media({"ref": "m:m_video:cover_k"})
+        self.assertEqual(cover["mime"], "image/jpeg")
+        self.assertEqual(base64.b64decode(cover["data"]), b"\xff\xd8\xff\xe0\x00\x10JFIF cover")
 
     def test_a_rich_post_keeps_markdown_text_and_inline_media(self):
         self.sign_in()
@@ -2116,6 +3371,323 @@ class ConnectorTest(unittest.TestCase):
         self.assertIn("失效", self.c.status({})["error"])
 
 
+class CalendarTest(unittest.TestCase):
+    NOW = 1700000000
+    HOUR = 3600
+    DAY = 86400
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.backend = Backend()
+        self.hub = Hub()
+        self.c = Connector(self.backend, Store(os.path.join(self.dir.name, "x.db")), self.hub)
+        self.addCleanup(self.c.close)
+        self.c._signed_in = True
+        self.c._account_id = ME
+
+    def sample_events(self):
+        return [
+            {"id": "i1", "ref": "e1", "calendar_id": "cal1", "calendar": "Work", "title": "Sprint review",
+             "start": 1700003600, "end": 1700007200, "all_day": False,
+             "url": "https://calendar.example/event/e1"},
+            {"id": "i2", "ref": "e2", "calendar_id": "cal1", "calendar": "Work", "title": "One-on-one",
+             "start": 1700007200, "end": 1700010800, "all_day": True, "url": ""},
+        ]
+
+    def window_events(self):
+        now = self.NOW
+        return [
+            {"id": "e1", "title": "Standup", "calendar": "Work", "start": now - 1800, "end": now - 900,
+             "all_day": False, "url": "https://calendar.example/event/e1"},
+            {"id": "e2", "title": "Design review", "calendar": "Team", "start": now + 1800, "end": now + 3600,
+             "all_day": False, "url": ""},
+            {"id": "e3", "title": "Yesterday wrap", "calendar": "", "start": now - self.DAY,
+             "end": now - self.DAY + 600, "all_day": False, "url": ""},
+            {"id": "e4", "title": "Earlier meeting", "calendar": "Work", "start": now - self.DAY - 1, "end": 0,
+             "all_day": False, "url": ""},
+            {"id": "e5", "title": "Too late", "calendar": "Work", "start": now + 8 * self.DAY,
+             "end": now + 8 * self.DAY + 600, "all_day": False, "url": ""},
+            {"id": "e6", "title": "Oldest meeting", "calendar": "Team", "start": now - 90 * self.DAY,
+             "end": now - 90 * self.DAY + 600, "all_day": False, "url": ""},
+            {"id": "e7", "title": "Too old", "calendar": "Team", "start": now - 90 * self.DAY - 1,
+             "end": now - 90 * self.DAY, "all_day": False, "url": ""},
+        ]
+
+    def test_tool_formats_one_line_per_event_and_clamps_inputs(self):
+        backend_events = mock.Mock(return_value=self.sample_events())
+        self.backend.calendar_events = backend_events
+        out = self.c.tools_call({"name": "larkx_calendar_events", "args": {
+            "start": "2023-11-14T22:13:20Z", "end": "2023-11-15T04:00:00Z", "limit": 900}})["text"]
+        backend_events.assert_called_once_with(1700000000, 1700020800, 500)
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 2)
+        fields = lines[0].split("\t")
+        self.assertEqual(fields[:2], ["i1", "Sprint review"])
+        self.assertEqual(datetime.fromisoformat(fields[2].replace("Z", "+00:00")).timestamp(), 1700003600)
+        self.assertEqual(datetime.fromisoformat(fields[3].replace("Z", "+00:00")).timestamp(), 1700007200)
+        self.assertEqual(fields[4:], ["Work", "https://calendar.example/event/e1"])
+        fields = lines[1].split("\t")
+        self.assertEqual(fields[:2], ["i2", "One-on-one"])
+        self.assertEqual(fields[2], datetime.fromtimestamp(1700007200).strftime("%Y-%m-%d"))
+        self.assertEqual(fields[3], datetime.fromtimestamp(1700010800).strftime("%Y-%m-%d"))
+        self.assertEqual(fields[4:], ["Work"])
+
+    def test_tool_defaults_days_clamps_and_date_only_is_local(self):
+        backend_events = mock.Mock(return_value=[])
+        self.backend.calendar_events = backend_events
+        start = "2026-01-01T00:00:00Z"
+        expected_start = int(datetime.fromisoformat("2026-01-01T00:00:00+00:00").timestamp())
+        self.assertEqual(self.c.tools_call({"name": "larkx_calendar_events", "args": {"start": start}})["text"],
+                         "No events in that window.")
+        backend_events.assert_called_once_with(expected_start, expected_start + 7 * self.DAY, 100)
+        for days, span in ((0, self.DAY), (3, 3 * self.DAY), (91, 90 * self.DAY), ("x", 7 * self.DAY)):
+            backend_events.reset_mock()
+            self.c.tools_call({"name": "larkx_calendar_events", "args": {"start": start, "days": days, "limit": 0}})
+            args = backend_events.call_args.args
+            self.assertEqual(args[1] - args[0], span)
+            self.assertEqual(args[2], 1)
+        backend_events.reset_mock()
+        self.c.tools_call({"name": "larkx_calendar_events", "args": {"start": "2026-01-01", "end": "2026-01-02"}})
+        self.assertEqual(backend_events.call_args.args[:2], (
+            int(datetime(2026, 1, 1).astimezone().timestamp()),
+            int(datetime(2026, 1, 2).astimezone().timestamp()),
+        ))
+
+    def test_tool_uses_hub_timezone_for_dates_and_labels(self):
+        self.c.tz = connector_mod.normalize_timezone("Asia/Shanghai")
+        start_ts = int(datetime.fromisoformat("2026-12-30T00:00:00+08:00").timestamp())
+        end_ts = int(datetime.fromisoformat("2026-12-31T00:00:00+08:00").timestamp())
+        event_start = int(datetime.fromisoformat("2026-12-30T09:00:00+08:00").timestamp())
+        event_end = int(datetime.fromisoformat("2026-12-30T09:30:00+08:00").timestamp())
+        backend_events = mock.Mock(return_value=[
+            {"id": "i1", "title": "Standup", "calendar": "Work", "start": event_start, "end": event_end,
+             "all_day": False, "url": "https://calendar.example/e1"},
+            {"id": "i2", "title": "Offsite", "calendar": "Team", "start": start_ts,
+             "end": int(datetime.fromisoformat("2026-12-30T23:59:00+08:00").timestamp()),
+             "all_day": True, "url": ""},
+        ])
+        self.backend.calendar_events = backend_events
+        out = self.c.tools_call({"name": "larkx_calendar_events", "args": {
+            "start": "2026-12-30", "end": "2026-12-31"}})["text"]
+        backend_events.assert_called_once_with(start_ts, end_ts, 100)
+        lines = out.splitlines()
+        self.assertEqual(lines[0].split("\t")[2:4], ["2026-12-30T09:00:00+08:00", "2026-12-30T09:30:00+08:00"])
+        self.assertEqual(lines[1].split("\t")[2:4], ["2026-12-30", "2026-12-30"])
+        # RFC3339 times stay absolute; only their label follows the hub's zone.
+        backend_events.reset_mock()
+        out = self.c.tools_call({"name": "larkx_calendar_events", "args": {
+            "start": "2026-12-30T01:00:00Z", "end": "2026-12-30T01:30:00Z"}})["text"]
+        backend_events.assert_called_once_with(event_start, event_end, 100)
+        self.assertEqual(out.splitlines()[0].split("\t")[2], "2026-12-30T09:00:00+08:00")
+
+    def test_invalid_or_absent_hub_timezone_falls_back_to_local_time(self):
+        for name in (None, "", "Not/AZone", "UTC+8"):
+            self.assertIsNone(connector_mod.normalize_timezone(name))
+        self.assertEqual(connector_mod.normalize_timezone("Asia/Shanghai"), ZoneInfo("Asia/Shanghai"))
+        self.c.tz = connector_mod.normalize_timezone("Not/AZone")
+        backend_events = mock.Mock(return_value=[])
+        self.backend.calendar_events = backend_events
+        self.c.tools_call({"name": "larkx_calendar_events", "args": {"start": "2026-12-30", "end": "2026-12-31"}})
+        self.assertEqual(backend_events.call_args.args[:2], (
+            int(datetime(2026, 12, 30).astimezone().timestamp()),
+            int(datetime(2026, 12, 31).astimezone().timestamp()),
+        ))
+        at = int(datetime(2026, 12, 30, 9, 0).astimezone().timestamp())
+        when = datetime.fromtimestamp(at).astimezone()
+        expected = when.isoformat(timespec="seconds")
+        expected = expected[:-6] + "Z" if expected.endswith("+00:00") else expected
+        self.assertEqual(connector_mod._when_label(at, False, None), expected)
+        self.assertEqual(connector_mod._when_label(at, True, None), when.strftime("%Y-%m-%d"))
+        utc_at = int(datetime.fromisoformat("2026-12-30T01:00:00+00:00").timestamp())
+        self.assertEqual(connector_mod._when_label(utc_at, False, ZoneInfo("UTC")), "2026-12-30T01:00:00Z")
+        self.assertEqual(connector_mod._when_label(utc_at, False, ZoneInfo("Asia/Shanghai")), "2026-12-30T09:00:00+08:00")
+        self.assertEqual(connector_mod._when_label(0, False, ZoneInfo("Asia/Shanghai")), "")
+
+    def test_initialize_hands_hub_timezone_to_connector(self):
+        def init_tz(params):
+            with tempfile.TemporaryDirectory() as data_dir, mock.patch.object(Connector, "start"):
+                plugin = main_mod.Plugin({"id": "larkx", "version": "0", "contributes": {}}, lambda *_: Backend())
+                plugin.initialize({"protocol": main_mod.PROTOCOL, "extension": {"data_dir": data_dir}, **params})
+                try:
+                    return plugin.connector.tz
+                finally:
+                    plugin.connector.close()
+
+        self.assertEqual(init_tz({"hub": {"timezone": "Asia/Shanghai"}}), ZoneInfo("Asia/Shanghai"))
+        self.assertIsNone(init_tz({}))
+        self.assertIsNone(init_tz({"hub": None}))
+        self.assertIsNone(init_tz({"hub": {"timezone": ""}}))
+        self.assertIsNone(init_tz({"hub": {"timezone": "Not/AZone"}}))
+
+    def test_calendar_operations_refresh_the_hub_timezone_from_hub_context(self):
+        self.c.tz = connector_mod.normalize_timezone("Asia/Shanghai")
+        seen = []
+
+        def context(method, params):
+            seen.append((method, params))
+            return {"timezone": "America/New_York", "locale": "en"}
+
+        self.hub.call = context
+        backend_events = mock.Mock(return_value=[])
+        self.backend.calendar_events = backend_events
+        self.c.tools_call({"name": "larkx_calendar_events", "args": {"start": "2026-12-30", "end": "2026-12-31"}})
+        self.assertEqual(seen, [("hub.context", {})])
+        self.assertEqual(self.c.tz, ZoneInfo("America/New_York"))
+        self.assertEqual(backend_events.call_args.args[:2], (
+            int(datetime.fromisoformat("2026-12-30T00:00:00-05:00").timestamp()),
+            int(datetime.fromisoformat("2026-12-31T00:00:00-05:00").timestamp())))
+
+        # A hub that does not answer hub.context keeps the last zone.
+        self.hub.call = mock.Mock(side_effect=RuntimeError("offline"))
+        backend_events.reset_mock()
+        self.c.tools_call({"name": "larkx_calendar_events", "args": {"start": "2026-12-30", "end": "2026-12-31"}})
+        self.assertEqual(self.c.tz, ZoneInfo("America/New_York"))
+        self.assertEqual(backend_events.call_args.args[:2], (
+            int(datetime.fromisoformat("2026-12-30T00:00:00-05:00").timestamp()),
+            int(datetime.fromisoformat("2026-12-31T00:00:00-05:00").timestamp())))
+
+        # A later timezone change is picked up for the KB items list too; an empty zone falls back to local time.
+        self.hub.call = mock.Mock(return_value={"timezone": "Europe/Berlin"})
+        self.c._calendar_items()
+        self.assertEqual(self.c.tz, ZoneInfo("Europe/Berlin"))
+        self.hub.call = mock.Mock(return_value={"timezone": ""})
+        self.c._calendar_items()
+        self.assertIsNone(self.c.tz)
+
+    def test_tool_rejects_bad_dates_and_windows(self):
+        self.backend.calendar_events = mock.Mock(return_value=[])
+        cases = [
+            ({"start": "tomorrow"}, "start is not a date"),
+            ({"start": "2026-01-01", "end": "next week"}, "end is not a date"),
+            ({"start": "2026-01-02", "end": "2026-01-01"}, "end must be after start."),
+            ({"start": "2026-01-01T00:00:00Z", "end": "2026-01-01T00:00:00Z"}, "end must be after start."),
+        ]
+        for args, message in cases:
+            with self.subTest(args=args), self.assertRaises(RpcError) as ctx:
+                self.c.tools_call({"name": "larkx_calendar_events", "args": args})
+            self.assertEqual(ctx.exception.code, "invalid_params")
+            self.assertIn(message, ctx.exception.message)
+
+    def test_tool_signed_out_unsupported_and_backend_errors(self):
+        self.c._signed_in = False
+        with self.assertRaises(RpcError):
+            self.c.tools_call({"name": "larkx_calendar_events", "args": {}})
+        self.c._signed_in = True
+        with self.assertRaises(RpcError) as ctx:
+            self.c.tools_call({"name": "larkx_calendar_events", "args": {}})
+        self.assertEqual(ctx.exception.code, "unavailable")
+        for error, code in ((RateLimitedError("slow", 1000), "rate_limited"),
+                            (Expired(), "not_signed_in"),
+                            (RuntimeError("upstream down"), "unavailable")):
+            self.backend.calendar_events = mock.Mock(side_effect=error)
+            with self.subTest(error=type(error).__name__), self.assertRaises(RpcError) as ctx:
+                self.c.tools_call({"name": "larkx_calendar_events", "args": {}})
+            self.assertEqual(ctx.exception.code, code)
+
+    def test_items_list_adds_events_and_meetings_after_docs(self):
+        now = self.NOW
+        all_events = self.window_events()
+        calls = []
+
+        def calendar_events(start, end, limit=100, order="oldest"):
+            calls.append((start, end, limit, order))
+            window = sorted((e for e in all_events if start <= e["start"] < end), key=lambda e: e["start"])
+            if order == "newest":
+                window.reverse()
+            return window[:limit]
+
+        self.backend.calendar_events = calendar_events
+        self.backend.search_docs = mock.Mock(return_value={"hits": [
+            {"token": "tok1", "title": "Doc", "url": "https://team.example/doc", "update_at": now - 60,
+             "last_open_at": now - 30, "owner_id": ME},
+        ]})
+        with mock.patch.object(connector_mod.time, "time", return_value=now):
+            items = self.c.items_list({})["items"]
+        self.assertEqual(calls, [
+            (now - self.DAY, now + 8 * self.DAY, 200, "oldest"),
+            (now - self.DAY, now + 8 * self.DAY, 200, "newest"),
+            (now - 90 * self.DAY, now - self.DAY, 30, "newest"),
+        ])
+        self.assertEqual([(i["kind"], i["id"]) for i in items],
+                         [("docs", "tok1"), ("events", "e3"), ("events", "e1"), ("events", "e2"),
+                          ("events", "e4"), ("events", "e6")])
+        self.assertEqual(items[0]["canonical_key"], "feishu_doc:tok1")
+        by_id = {i["id"]: i for i in items}
+        self.assertEqual(by_id["e1"], {
+            "kind": "events", "id": "e1", "title": "Standup",
+            "url": "https://calendar.example/event/e1", "where": "Work",
+            "at": rfc3339(now - 1800), "end_at": rfc3339(now - 900),
+        })
+        self.assertNotIn("where", by_id["e3"])
+        self.assertNotIn("end_at", by_id["e4"])
+        self.assertEqual(by_id["e4"]["kind"], "events")
+        self.assertEqual(by_id["e4"]["where"], "Work")
+        self.assertEqual(by_id["e4"]["at"], rfc3339(now - self.DAY - 1))
+
+    def test_items_list_sanitizes_calendar_item_ids(self):
+        now = self.NOW
+        self.backend.calendar_events = mock.Mock(return_value=[
+            {"id": "i/1 2", "title": "Sprint", "calendar": "Work", "start": now + 60, "end": now + 120,
+             "all_day": False, "url": ""},
+        ])
+        with mock.patch.object(connector_mod.time, "time", return_value=now):
+            items = self.c.items_list({})["items"]
+        self.assertEqual([(i["kind"], i["id"]) for i in items], [("events", "i_1_2")])
+
+    def test_items_list_calendar_failure_keeps_docs_and_logs_only_type(self):
+        self.backend.search_docs = mock.Mock(return_value={"hits": [
+            {"token": "tok1", "title": "Doc", "url": "https://team.example/doc", "update_at": 1700000000},
+        ]})
+        self.backend.calendar_events = mock.Mock(side_effect=RuntimeError("secret cookie value"))
+        items = self.c.items_list({})["items"]
+        self.assertEqual([(i["kind"], i["id"]) for i in items], [("docs", "tok1")])
+        logs = "\n".join(self.hub.logs)
+        self.assertIn("listing calendar events failed: RuntimeError", logs)
+        self.assertIn("listing calendar meetings failed: RuntimeError", logs)
+        self.assertNotIn("secret cookie value", logs)
+
+    def test_items_list_one_calendar_window_failing_keeps_the_others(self):
+        now = self.NOW
+        events = self.window_events()
+        calls = []
+
+        def calendar_events(start, end, limit=100, order="oldest"):
+            calls.append(order)
+            if len(calls) == 2:
+                raise ValueError("private detail")
+            return sorted((e for e in events if start <= e["start"] < end),
+                          key=lambda e: e["start"], reverse=(order == "newest"))
+
+        self.backend.search_docs = mock.Mock(return_value={"hits": []})
+        self.backend.calendar_events = calendar_events
+        with mock.patch.object(connector_mod.time, "time", return_value=now):
+            items = self.c.items_list({})["items"]
+        self.assertEqual([(i["kind"], i["id"]) for i in items],
+                         [("events", "e3"), ("events", "e1"), ("events", "e2"), ("events", "e4"), ("events", "e6")])
+        logs = "\n".join(self.hub.logs)
+        self.assertIn("listing calendar events failed: ValueError", logs)
+        self.assertNotIn("private detail", logs)
+
+    def test_items_list_old_backend_without_order_or_calendar(self):
+        now = self.NOW
+        self.assertEqual(self.c.items_list({})["items"], [])
+        event = {"id": "e1", "title": "Standup", "calendar": "Work", "start": now - 60, "end": now + 60,
+                 "all_day": False, "url": ""}
+        calls = []
+
+        def calendar_events(start, end, limit=100):
+            calls.append((start, end, limit))
+            return [event]
+
+        self.backend.calendar_events = calendar_events
+        with mock.patch.object(connector_mod.time, "time", return_value=now):
+            items = self.c.items_list({})["items"]
+        self.assertEqual([(i["kind"], i["id"]) for i in items], [("events", "e1")])
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0][:2], (now - self.DAY, now + 8 * self.DAY))
+
+
 class NormalizeTest(unittest.TestCase):
     def key(self, msg_type, data):
         return data.get("key", "")
@@ -2394,8 +3966,19 @@ class NormalizeTest(unittest.TestCase):
     def test_media(self):
         image = normalize({"msg_type_name": "IMAGE", "content_data": {"key": "k"}}, self.key)
         self.assertEqual(image["media"], [{"kind": "image", "key": "k"}])
-        document = normalize({"msg_type_name": "FILE", "content_data": {"key": "k", "name": "a.pdf"}}, self.key)
-        self.assertEqual(document["media"], [{"kind": "file", "name": "a.pdf"}])
+        document = normalize({"msg_type_name": "FILE", "content_data": {
+            "key": "k", "name": "a.pdf", "size": "2048", "mime": "application/pdf"}}, self.key)
+        self.assertEqual(document["media"], [
+            {"kind": "file", "name": "a.pdf", "key": "k", "size": 2048, "mime": "application/pdf"}])
+        voice = normalize({"msg_type_name": "AUDIO", "content_data": {
+            "key": "a", "size": 512, "duration": 3200}}, self.key)
+        self.assertEqual(voice["media"], [{"kind": "voice", "key": "a", "size": 512, "duration_ms": 3200}])
+        video = normalize({"msg_type_name": "MEDIA", "content_data": {
+            "key": "v", "name": "clip.mp4", "size": 4096, "mime": "video/mp4", "duration": "12000",
+            "image": {"cover": {"key": "c", "width": 640, "height": 360}}}}, self.key)
+        self.assertEqual(video["media"], [{
+            "kind": "video", "name": "clip.mp4", "key": "v", "size": 4096, "mime": "video/mp4",
+            "duration_ms": 12000, "cover": "c", "cover_width": 640, "cover_height": 360}])
 
     def test_routing_topic_id_extraction(self):
         dm = normalize({"msg_id": "10", "chat_id": "c_dm", "chat_type": 1, "root_id": "9", "scope": "chat", "anchor": ""}, self.key)

@@ -3,14 +3,14 @@ package assistant
 import (
 	"context"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
-	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/inboxvisibility"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
@@ -72,74 +72,18 @@ func (h inboxVisibilityHost) ToolSource(name string) (string, bool) {
 	return resolve.InboxVisibilitySource(name)
 }
 
-// inboxVisibilityMatch evaluates only stored metadata. Explicit ids match groups and direct chats; the direct-chat
-// switch fails closed when a Lark item has no verifiable type. Non-Lark sources are untouched unless named explicitly.
-func inboxVisibilityMatch(it *InboxItem, cfg *assistantwire.InboxVisibilityConfig) bool {
-	if it == nil {
-		return false
-	}
-	var larkFeed string
-	var larkGroup bool
-	if it.Lark != nil {
-		larkFeed, larkGroup = it.Lark.FeedID, it.Lark.IsGroup
-	}
-	var connTags []connector.Tag
-	if it.Connector != nil {
-		connTags = it.Connector.Tags
-	}
-	return inboxview.VisibilityMatch(cfg, it.Source, it.Kind, it.Lark != nil, larkFeed, larkGroup, it.Connector != nil, connTags)
-}
-
-func inboxVisibilityExcluded(it *InboxItem, cfg *assistantwire.InboxVisibilityConfig) bool {
-	return it != nil && (it.VisibilityExcluded || inboxVisibilityMatch(it, cfg))
-}
-
-// inboxVisibilityThingItem gives pre-admission batches the same metadata-only decision as stored items. No body or
-// connector call is needed: migrated Lark blocks, generic chat tags/kind and the legacy chat:<feed> thread are enough.
-func inboxVisibilityThingItem(source string, t connector.InboxThing) *InboxItem {
-	it := &InboxItem{Source: source}
-	fillConnectorItem(it, t)
-	if t.Extra != nil && t.Extra.HasBlock() {
-		setBlocks(it, t.Extra)
-	}
-	if it.Lark == nil && source == migratedConnectorID {
-		if feed, ok := larkChatFeed(t.Thread); ok {
-			it.Lark = &InboxLark{FeedID: feed, IsGroup: t.Kind == KindGroup || t.Kind == KindMention}
-		}
-	}
-	return it
-}
-
 // inboxVisibilityBatchAllowed runs before pre-admission grouping can call its model, group tool, fallback or append.
 // The fresh configuration is returned so candidate events from the same batch can be filtered with the same snapshot.
-func (s *Service) inboxVisibilityBatchAllowed(ctx context.Context, source string, t connector.InboxThing) (assistantwire.InboxConfig, bool) {
+func (s *Service) inboxVisibilityBatchAllowed(ctx context.Context, src string, t connector.InboxThing) (assistantwire.InboxConfig, bool) {
 	cfg, err := s.inboxConfigFresh(ctx)
 	if err != nil {
 		return assistantwire.InboxConfig{}, false
 	}
-	if inboxVisibilityExcluded(inboxVisibilityThingItem(source, t), cfg.Visibility) {
+	if source.ThingItem(src, t).IsVisibilityExcluded(cfg.Visibility) {
 		s.quarantineInboxVisibility(ctx, cfg.Visibility)
 		return cfg, false
 	}
 	return cfg, true
-}
-
-// inboxVisibilityWithMembersExcludedLocked also treats a survivor as excluded when any hidden merged member is
-// excluded. The caller holds inbox.mu; the visited set breaks malformed merge cycles safely.
-func inboxVisibilityWithMembersExcludedLocked(b *inboxBook, it *InboxItem, cfg *assistantwire.InboxVisibilityConfig) bool {
-	return inboxcontext.ExcludedWithMembers(it, nil, cfg,
-		func(cur *InboxItem) *InboxItem {
-			if stored := b.Held().Items()[cur.ID]; stored != nil {
-				return stored
-			}
-			return cur
-		},
-		func(cur *InboxItem) bool { return inboxVisibilityExcluded(cur, cfg) },
-		func(cur *InboxItem) []InboxMergeRef { return cur.MergedFrom },
-		func(cur *InboxItem) []InboxMergeRef { return cur.VisibilityContentRefs },
-		func(ref InboxMergeRef) (string, string) { return ref.ID, ref.Source },
-		func(id string) (*InboxItem, bool) { m := b.Held().Items()[id]; return m, m != nil },
-		func(m, parent *InboxItem) bool { return m.MergedInto == parent.ID })
 }
 
 // inboxVisibilityProviderAllowed requires positive provider support before any selected source's content reaches a
@@ -163,15 +107,7 @@ func inboxVisGate(s *Service) inboxcontext.VisGate {
 	}
 	return inboxcontext.NewVisGate(s.inboxUp, loadCfg, s.inboxVisibilityProviders,
 		func(ctx context.Context, id string, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) (bool, error) {
-			b := &s.inbox
-			return inboxcontext.CheckStoredOrLiveItem(b.Hold, b.Release,
-				func() bool {
-					raw := b.Held().Items()[id]
-					return raw != nil && raw.MergedInto != "" && !inboxVisibilityAllowedLocked(b, raw, visCfg, allowed)
-				},
-				func() (InboxItem, bool) { return b.SnapshotShownLocked(id) },
-				func() (InboxItem, bool, error) { return s.storedInboxItem(ctx, id) },
-				func(it *InboxItem) bool { return inboxVisibilityAllowedLocked(b, it, visCfg, allowed) })
+			return s.inbox.GateItemVisible(ctx, id, visCfg, allowed)
 		}, errInboxUnavailable, ledger.ErrNoItem)
 }
 
@@ -179,97 +115,13 @@ func inboxItemUp(s *Service, w http.ResponseWriter, r *http.Request) bool {
 	return inboxVisGate(s).ItemUp(w, r)
 }
 
-func inboxVisibilityAllowedLocked(
-	b *inboxBook, it *InboxItem, visCfg *assistantwire.InboxVisibilityConfig, providerAllowed map[string]bool,
-) bool {
-	if it == nil {
-		return false
-	}
-	if stored := b.Held().Items()[it.ID]; stored != nil {
-		it = stored
-	}
-	if it.VisibilityExcluded || (providerAllowed != nil && !providerAllowed[it.Source]) {
-		return false
-	}
-	return !inboxVisibilityWithMembersExcludedLocked(b, it, visCfg)
-}
-
-func inboxVisibilityWithMembersAllowedLocked(
-	b *inboxBook, it *InboxItem, visCfg *assistantwire.InboxVisibilityConfig, providerAllowed map[string]bool,
-) bool {
-	if !inboxVisibilityAllowedLocked(b, it, visCfg, providerAllowed) {
-		return false
-	}
-	if stored := b.Held().Items()[it.ID]; stored != nil {
-		it = stored
-	}
-	return inboxcontext.MembersVisible(providerAllowed, it.MergedFrom, it.VisibilityContentRefs,
-		func(ref InboxMergeRef) (string, string) { return ref.ID, ref.Source },
-		func(id string) bool {
-			m := b.Held().Items()[id]
-			return m == nil || inboxVisibilityAllowedLocked(b, m, visCfg, providerAllowed)
-		})
-}
-
-func inboxVisibleOnlyLocked(b *inboxBook, ctx context.Context) map[string]bool {
-	return inboxcontext.VisibleIDSet(ctx, b.Held().Items(), func(it *InboxItem, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) bool {
-		return inboxVisibilityAllowedLocked(b, it, visCfg, allowed)
-	})
-}
-
-func inboxChatTagOf(it *InboxItem) (string, string, bool) {
-	if it == nil {
-		return "", "", false
-	}
-	var tags []connector.Tag
-	if it.Connector != nil {
-		tags = it.Connector.Tags
-	}
-	var feed string
-	hasLark := it.Lark != nil && it.Doc == nil && it.Moment == nil
-	if hasLark {
-		feed = it.Lark.FeedID
-	}
-	return inboxcontext.ChatTagOf(it.Source, tags, it.Connector != nil, feed, hasLark)
-}
-
-func (b *inboxBook) visibleGroupChatsLocked(visCfg *assistantwire.InboxVisibilityConfig) func(string, string) bool {
-	if visCfg == nil || !visCfg.DirectChats {
-		return nil
-	}
-	return inboxcontext.VisibleGroupChats(b.Held().Items(), inboxChatTagOf, func(it *InboxItem) bool { return inboxVisibilityMatch(it, visCfg) })
-}
-
-// inboxHold is the ledger's hold as a sync.Locker, for the rule lists.
-type inboxHold struct{ b *inboxBook }
-
-func (h inboxHold) Lock()   { h.b.Hold() }
-func (h inboxHold) Unlock() { h.b.Release() }
-
-func inboxRuleVisibleLocked(b *inboxBook, source, tag, value string, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) bool {
-	return inboxcontext.ExtensionRuleVisible(source, tag, value, visCfg, allowed, b.visibleGroupChatsLocked(visCfg))
-}
-
-func inboxExtRuleAllowsLocked(b *inboxBook, it *InboxItem) bool {
-	return b.Held().RuleVisibility().Allows(func(cfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) bool {
-		return inboxVisibilityWithMembersAllowedLocked(b, it, cfg, allowed)
-	})
-}
-
-func syncExtRuleVis(ctx context.Context, s *Service) {
-	b := &s.inbox
-	b.Hold()
-	hasExt := slices.ContainsFunc(b.Held().Mutes(), func(m InboxMute) bool { return m.CreatedByExtension != "" }) ||
-		slices.ContainsFunc(b.Held().Policies(), func(p InboxPolicy) bool { return p.CreatedByExtension != "" })
-	b.Release()
-	if snap, ok := inboxcontext.ResolveRuleVis(ctx, hasExt, func(c context.Context) (*assistantwire.InboxVisibilityConfig, error) {
+// resolveExtRuleVis resolves the extension-rule visibility snapshot from the hub configuration. It is the root side of
+// the ledger's RuleVisibility port.
+func resolveExtRuleVis(ctx context.Context, s *Service, hasExt bool) (inboxcontext.RuleVisSnapshot, bool) {
+	return inboxcontext.ResolveRuleVis(ctx, hasExt, func(c context.Context) (*assistantwire.InboxVisibilityConfig, error) {
 		cfg, err := s.inboxConfigFresh(c)
 		return cfg.Visibility, err
-	}, s.inboxVisibilityProviders); ok {
-		b.Hold()
-		b.Held().SetRuleVisibility(snap)
-		b.Release()
-	}
+	}, s.inboxVisibilityProviders)
 }
 
 func inboxExtensionName(s *Service, id string, l i18n.Lang) string {
@@ -284,65 +136,40 @@ func inboxExtensionName(s *Service, id string, l i18n.Lang) string {
 // inboxVisibilityModelAllowed authorizes one item immediately before any model prompt is built from its content.
 // The display cache is not an authorization input. Existing items are quarantined in the same pass; callers handling
 // a not-yet-admitted item persist the excluded verdict themselves. A configuration error never permits a model read.
-func (s *Service) inboxVisibilityModelAllowed(ctx context.Context, it *InboxItem) (bool, error) {
+func (s *Service) inboxVisibilityModelAllowed(ctx context.Context, it *record.InboxItem) (bool, error) {
 	cfg, err := s.inboxConfigFresh(ctx)
 	if err != nil || it == nil {
 		return it == nil && err == nil, err
 	}
-	s.inbox.Hold()
-	if stored := s.inbox.Held().Items()[it.ID]; stored != nil {
-		it = stored
+	source, allowed := s.inbox.ModelVisibilityFacts(it, cfg.Visibility)
+	return s.modelMayRead(ctx, cfg.Visibility, source, allowed), nil
+}
+
+// inboxItemModelAllowed is inboxVisibilityModelAllowed for who holds only a copy of the item under id: one that left the
+// inbox goes to no model.
+func (s *Service) inboxItemModelAllowed(ctx context.Context, id string) (bool, error) {
+	cfg, err := s.inboxConfigFresh(ctx)
+	if err != nil {
+		return false, err
 	}
-	source, allowed := it.Source, inboxVisibilityAllowedLocked(&s.inbox, it, cfg.Visibility, nil)
-	s.inbox.Release()
-	if !s.inboxVisibilityProviderAllowed(cfg.Visibility, source) || !allowed {
-		s.quarantineInboxVisibility(ctx, cfg.Visibility)
-		return false, nil
+	source, allowed := s.inbox.StoredVisibilityFacts(id, cfg.Visibility)
+	return s.modelMayRead(ctx, cfg.Visibility, source, allowed), nil
+}
+
+func (s *Service) modelMayRead(ctx context.Context, cfg *assistantwire.InboxVisibilityConfig, source string, allowed bool) bool {
+	if s.inboxVisibilityProviderAllowed(cfg, source) && allowed {
+		return true
 	}
-	return true, nil
+	s.quarantineInboxVisibility(ctx, cfg)
+	return false
 }
 
 // quarantineInboxVisibility makes the source boundary retroactive without deleting content or sent-attempt audit.
 // The persistent marker also closes old suggestions and direct confirmation calls, including if a source later
 // redelivers the same stored item. A matched item's unfinished handling returns to the owner in the same pass.
 func (s *Service) quarantineInboxVisibility(ctx context.Context, cfg *assistantwire.InboxVisibilityConfig) {
-	b := &s.inbox
-	b.Hold()
-	var writes []*ledger.Write
-	now := time.Now()
-	for _, it := range b.Held().Items() {
-		if !inboxVisibilityWithMembersExcludedLocked(b, it, cfg) {
-			continue
-		}
-		active, pending := inboxAgentReleaseState(it)
-		if it.VisibilityExcluded && !active && !pending {
-			continue
-		}
-		w := ledger.BeginWrite(it)
-		it.VisibilityExcluded = true
-		if active {
-			it.SetHandling(HandlingDone, "", now)
-			b.ChainAdd(it, InboxChainEntry{Kind: ChainConcluded, At: now.UTC(), Text: i18n.T(b.UserLang(), "assistant-inbox_agent.never")})
-		}
-		if a := it.Agent; a != nil {
-			a.Pending, a.Wake, a.Back, a.RetryAfter = nil, false, "", nil
-			a.DeferredAt, a.WakeSlot = nil, false
-			// Detach a live handling session as well as releasing its queue state. Its later tool calls can no longer
-			// find this item, while the origin-based outbound policy remains fail closed.
-			a.MachineID, a.SessionID = "", ""
-			if it.Handling != nil {
-				it.Handling.MachineID, it.Handling.SessionID = "", ""
-			}
-		}
-		b.Settle(w)
-		writes = append(writes, w)
-	}
-	b.Release()
-	s.saveWrites(ctx, writes, "the chat visibility quarantine")
-}
-
-func outboundChannelFamily(channel string) string {
-	return inboxcontext.OutboundChannelFamily(channel)
+	writes := s.inbox.QuarantineVisibility(cfg, time.Now())
+	s.inbox.SaveWrites(ctx, writes, "the chat visibility quarantine")
 }
 
 // lookupInboxReplyPreview returns a bounded single-line preview for replyTo in
@@ -350,23 +177,7 @@ func outboundChannelFamily(channel string) string {
 // enforcing visCfg fail-closed and breaking ties deterministically by
 // UpdatedAt descending, then ID ascending.
 func (s *Service) lookupInboxReplyPreview(channel, target, replyTo string, visCfg *assistantwire.InboxVisibilityConfig) string {
-	b := &s.inbox
-	b.Hold()
-	defer b.Release()
-	return inboxreconcile.SelectInboxReplyPreview(b.Held().Items(), outboundChannelFamily(channel), target, replyTo,
-		func(it *InboxItem) (string, bool, string, bool, string, string, string, string, string, string, time.Time) {
-			if it == nil {
-				return "", false, "", true, "", "", "", "", "", "", time.Time{}
-			}
-			var larkFeed, larkReplyTo, connThread string
-			if it.Lark != nil {
-				larkFeed, larkReplyTo = it.Lark.FeedID, it.Lark.ReplyTo
-			}
-			if it.Connector != nil {
-				connThread = it.Connector.Thread
-			}
-			return it.ID, it.Open(), outboundChannelFamily(it.Source), inboxVisibilityWithMembersExcludedLocked(b, it, visCfg), larkFeed, connThread, it.Last, larkReplyTo, it.Summary, it.Context, it.UpdatedAt
-		}, messageTarget)
+	return s.inbox.ReplyPreview(channel, target, replyTo, visCfg)
 }
 
 func unambiguousConnectorSender(tags []connector.Tag) string {
@@ -374,8 +185,8 @@ func unambiguousConnectorSender(tags []connector.Tag) string {
 }
 
 // ownerStyleTargetLocked captures the conversation coordinates for an inbox item
-// while the caller holds b.mu (takes b.srcMu inside kbChatOf, never disk or DB).
-func (b *inboxBook) ownerStyleTargetLocked(it *InboxItem) ownerstyle.Target {
+// while the caller holds b.mu (takes the directory's lock, never disk or DB).
+func (b *inboxBook) ownerStyleTargetLocked(it *record.InboxItem) ownerstyle.Target {
 	if it == nil {
 		return ownerstyle.Target{}
 	}
@@ -401,7 +212,7 @@ func (b *inboxBook) ownerStyleTargetLocked(it *InboxItem) ownerstyle.Target {
 		it.Connector != nil, connThread, connTags,
 		migratedConnectorID, messageTarget, larkChatFeed, unambiguousConnectorSender,
 	)
-	out := ownerstyle.Target{Source: src, Conversation: conv, KbChat: b.kbChatOf(it), ItemID: strings.TrimSpace(it.ID), TodoID: todoID, ContactID: contactID, Account: account, IsDirect: isDirect, IsBot: isBot}
+	out := ownerstyle.Target{Source: src, Conversation: conv, KbChat: b.sources.KBChat(it), ItemID: strings.TrimSpace(it.ID), TodoID: todoID, ContactID: contactID, Account: account, IsDirect: isDirect, IsBot: isBot}
 	if isMail {
 		out.Chat = assistantwire.ToneChatMail
 	} else if it.Lark != nil && strings.TrimSpace(it.Lark.FeedID) != "" {
@@ -434,41 +245,13 @@ func (s *Service) inboxConversationVisibilityExcluded(ctx context.Context, targe
 	}
 	sessions := map[ownerStyleSessionRef]bool{}
 
-	b := &s.inbox
-	b.Hold()
-	wantFamily := outboundChannelFamily(target.Source)
+	wantFamily := inboxcontext.OutboundChannelFamily(target.Source)
 	if ownerstyle.IsLarkFamilySource(target.Source) {
 		wantFamily = "lark"
 	}
-	var seeds []*InboxItem
-	if target.ItemID != "" {
-		if it := b.Held().Items()[target.ItemID]; it != nil {
-			seeds = append(seeds, it)
-		}
-	}
-	for _, it := range b.Held().Items() {
-		if it == nil {
-			continue
-		}
-		if !ownerStyleItemMatchesConversation(it, wantFamily, chats, targetIDs, target.ContactID) {
-			continue
-		}
-		seeds = append(seeds, it)
-	}
-
-	// Traverse the entire bidirectional merge connected component (MergedInto, MergedFrom,
-	// VisibilityContentRefs) so hidden members/survivors cannot mask quarantine, "Just me"
-	// sessions, or isolated-space Todos.
-	visited := map[string]bool{}
-	excluded := false
-	for _, seed := range seeds {
-		if collectOwnerStyleComponentLocked(b, seed, chats, visCfg, visited, todoIDs, sessions) {
-			excluded = true
-			break
-		}
-	}
-	b.Release()
-	if excluded {
+	if s.inbox.AnyRelated(target.ItemID, func(it *record.InboxItem) bool {
+		return ownerStyleItemMatchesConversation(it, wantFamily, chats, targetIDs, target.ContactID)
+	}, visCfg, ownerStyleStops(chats, visCfg, todoIDs, sessions)) {
 		return true
 	}
 	return s.ownerStyleComponentBlocked(ctx, todoIDs, sessions, false)
@@ -489,48 +272,29 @@ func (s *Service) ownerStyleComponentBlocked(ctx context.Context, todoIDs map[st
 	return false
 }
 
-// collectOwnerStyleComponentLocked walks the full bidirectional merge component
-// starting at seed under b.mu, returning true immediately if any node is excluded.
-func collectOwnerStyleComponentLocked(
-	b *inboxBook, seed *InboxItem, chats []*kb.Chat, visCfg *assistantwire.InboxVisibilityConfig,
-	visited map[string]bool, todoIDs map[string]bool, sessions map[ownerStyleSessionRef]bool,
-) bool {
-	return inboxreconcile.WalkInboxMergeComponent(seed, nil, visited,
-		func(it *InboxItem) string { return it.ID },
-		func(cur *InboxItem) (bool, []string) {
-			if inboxVisibilityWithMembersExcludedLocked(b, cur, visCfg) {
-				return true, nil
+// ownerStyleStops says of each item that stands for a conversation whether it alone excludes it, and else notes the to-dos
+// and the sessions it is linked to.
+func ownerStyleStops(chats []*kb.Chat, visCfg *assistantwire.InboxVisibilityConfig, todoIDs map[string]bool, sessions map[ownerStyleSessionRef]bool) func(*record.InboxItem) bool {
+	note := func(machine, session string) {
+		if sid := strings.TrimSpace(session); sid != "" {
+			sessions[ownerStyleSessionRef{machine: strings.TrimSpace(machine), session: sid}] = true
+		}
+	}
+	return func(cur *record.InboxItem) bool {
+		if ownerstyle.VisibilityApplies(visCfg, cur.Source, chats) && visCfg.DirectChats && ((cur.Lark != nil && !cur.Lark.IsGroup) || cur.Kind == KindDM || cur.Kind == KindBot) {
+			return true
+		}
+		if cur.Agent != nil {
+			if tid := strings.TrimSpace(cur.Agent.TodoID); tid != "" {
+				todoIDs[tid] = true
 			}
-			if ownerstyle.VisibilityApplies(visCfg, cur.Source, chats) && visCfg.DirectChats && ((cur.Lark != nil && !cur.Lark.IsGroup) || cur.Kind == KindDM || cur.Kind == KindBot) {
-				return true, nil
-			}
-			if cur.Agent != nil {
-				if tid := strings.TrimSpace(cur.Agent.TodoID); tid != "" {
-					todoIDs[tid] = true
-				}
-				if sid := strings.TrimSpace(cur.Agent.SessionID); sid != "" {
-					sessions[ownerStyleSessionRef{machine: strings.TrimSpace(cur.Agent.MachineID), session: sid}] = true
-				}
-			}
-			if cur.Handling != nil {
-				if sid := strings.TrimSpace(cur.Handling.SessionID); sid != "" {
-					sessions[ownerStyleSessionRef{machine: strings.TrimSpace(cur.Handling.MachineID), session: sid}] = true
-				}
-			}
-			neighbors := make([]string, 0, 1+len(cur.MergedFrom)+len(cur.VisibilityContentRefs))
-			if cur.MergedInto != "" {
-				neighbors = append(neighbors, cur.MergedInto)
-			}
-			for _, ref := range cur.MergedFrom {
-				neighbors = append(neighbors, ref.ID)
-			}
-			for _, ref := range cur.VisibilityContentRefs {
-				neighbors = append(neighbors, ref.ID)
-			}
-			return false, neighbors
-		},
-		func(id string) *InboxItem { return b.Held().Items()[id] },
-	)
+			note(cur.Agent.MachineID, cur.Agent.SessionID)
+		}
+		if cur.Handling != nil {
+			note(cur.Handling.MachineID, cur.Handling.SessionID)
+		}
+		return false
+	}
 }
 
 // ownerStyleSessionBlocked reports whether session sid is in an active "Just me"
@@ -609,8 +373,8 @@ func (s *Service) ownerStyleTodoBlocked(ctx context.Context, t Todo) bool {
 	return false
 }
 
-func ownerStyleItemMatchesConversation(it *InboxItem, wantFamily string, chats []*kb.Chat, targetIDs map[string]bool, contactID string) bool {
-	itemFamily := outboundChannelFamily(it.Source)
+func ownerStyleItemMatchesConversation(it *record.InboxItem, wantFamily string, chats []*kb.Chat, targetIDs map[string]bool, contactID string) bool {
+	itemFamily := inboxcontext.OutboundChannelFamily(it.Source)
 	if ownerstyle.IsLarkFamilySource(it.Source) {
 		itemFamily = "lark"
 	}
@@ -645,24 +409,22 @@ func (s *Service) ownerStyleHasBotInboxItem(ctx context.Context, target ownersty
 	if err := s.inboxReady(ctx); err != nil {
 		return true
 	}
-	wantFamily := outboundChannelFamily(target.Source)
+	wantFamily := inboxcontext.OutboundChannelFamily(target.Source)
 	if ownerstyle.IsLarkFamilySource(target.Source) {
 		wantFamily = "lark"
 	}
-	b := &s.inbox
-	b.Hold()
-	defer b.Release()
-	return inboxreconcile.HasMatchingBotItem(b.Held().Items(), wantFamily, target.ContactID, targetIDs, func(it *InboxItem) (bool, bool, bool, string, bool, string, string) {
-		if it == nil || it.Kind != KindBot {
-			return false, false, false, "", false, "", ""
-		}
+	bots := map[string]*record.InboxItem{}
+	for _, it := range s.inbox.sources.Copies(func(it *record.InboxItem) bool { return it.Kind == KindBot }) {
+		bots[it.ID] = &it
+	}
+	return inboxreconcile.HasMatchingBotItem(bots, wantFamily, target.ContactID, targetIDs, func(it *record.InboxItem) (bool, bool, bool, string, bool, string, string) {
 		var larkDirect bool
 		var larkSender, connFamily, connSender string
 		if it.Lark != nil && !it.Lark.IsGroup {
 			larkDirect, larkSender = true, it.Lark.SenderID
 		}
 		if it.Connector != nil {
-			connFamily = outboundChannelFamily(it.Source)
+			connFamily = inboxcontext.OutboundChannelFamily(it.Source)
 			if ownerstyle.IsLarkFamilySource(it.Source) {
 				connFamily = "lark"
 			}
@@ -683,11 +445,7 @@ func (s *Service) ownerStyleInboxItemIDExcluded(ctx context.Context, itemID stri
 	if err := s.inboxReady(ctx); err != nil {
 		return true
 	}
-	todoIDs, sessions, visited := map[string]bool{}, map[ownerStyleSessionRef]bool{}, map[string]bool{}
-	b := &s.inbox
-	b.Hold()
-	seed := b.Held().Items()[itemID]
-	excluded := seed != nil && collectOwnerStyleComponentLocked(b, seed, nil, visCfg, visited, todoIDs, sessions)
-	b.Release()
+	todoIDs, sessions := map[string]bool{}, map[ownerStyleSessionRef]bool{}
+	excluded := s.inbox.AnyRelated(itemID, nil, visCfg, ownerStyleStops(nil, visCfg, todoIDs, sessions))
 	return excluded || s.ownerStyleComponentBlocked(ctx, todoIDs, sessions, len(requireKnown) > 0 && requireKnown[0])
 }

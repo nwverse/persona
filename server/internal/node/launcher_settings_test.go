@@ -19,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/localext/program"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -243,7 +245,7 @@ func TestClaudePluginWorktreeSettingsWithoutHooksPlugin(t *testing.T) {
 	}
 	n := &Node{home: home, dir: filepath.Join(home, ".persona"), logger: log.New(io.Discard, "", 0)}
 	ctx := context.Background()
-	cwd := mkdir(t, filepath.Join(n.dir, nodePluginsDir, "plugin", "worktree"))
+	cwd := mkdir(t, filepath.Join(n.dir, program.DirName, "plugin", "worktree"))
 	repo := mkdir(t, filepath.Join(home, "project"))
 	n.setManaged([]proto.ManagedLauncher{{Name: "gateway", BaseURL: "https://gateway.example.com"}})
 	withLauncherSettings(t, map[string]string{"work": "project-settings.json"})
@@ -300,7 +302,7 @@ func TestClaudePluginWorktreeSettingsWithoutHooksPlugin(t *testing.T) {
 func TestClaudePluginWorktreeSettingsUseLaunchConfigDir(t *testing.T) {
 	home := t.TempDir()
 	n := &Node{home: home, dir: filepath.Join(home, ".persona")}
-	cwd := mkdir(t, filepath.Join(n.dir, nodePluginsDir, "plugin", "worktree"))
+	cwd := mkdir(t, filepath.Join(n.dir, program.DirName, "plugin", "worktree"))
 	repo := mkdir(t, filepath.Join(home, "project"))
 	defaultProfile := mkdir(t, filepath.Join(home, ".claude"))
 	plainProfile := mkdir(t, filepath.Join(home, ".config", "claude-work"))
@@ -376,7 +378,7 @@ func TestClaudePluginWorktreeSettingsUseLaunchConfigDir(t *testing.T) {
 func TestClaudePluginWorktreeSettingsExcludeAncestorInstructions(t *testing.T) {
 	home := t.TempDir()
 	n := &Node{home: home, dir: filepath.Join(home, ".persona")}
-	plugins := filepath.Join(n.dir, nodePluginsDir)
+	plugins := filepath.Join(n.dir, program.DirName)
 	parent := filepath.Join(plugins, "plugin", "checkouts")
 	worktree := filepath.Join(parent, "worktree")
 	subdir := filepath.Join(worktree, "subdir")
@@ -466,7 +468,7 @@ func TestManagedGatewaySettingsMaskInheritedModels(t *testing.T) {
 		"CLAUDE_CODE_SUBAGENT_MODEL", "ANTHROPIC_CUSTOM_MODEL_OPTION", "ANTHROPIC_CUSTOM_MODEL_OPTION_NAME",
 		"ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION", "CLAUDE_CODE_MODEL_CAPABILITIES",
 	}
-	userEnv := map[string]string{gatewayDiscoveryVar: "1"}
+	userEnv := map[string]string{modelswitch.GatewayDiscoveryVar: "1"}
 	for _, key := range modelVars {
 		userEnv[key] = "other-gateway-model"
 	}
@@ -536,7 +538,7 @@ func TestManagedGatewaySettingsMaskInheritedModels(t *testing.T) {
 					t.Errorf("modelPicker = %s, want an empty options array (error: %v)", raw, err)
 				}
 			}
-			if _, set := env[gatewayDiscoveryVar]; set {
+			if _, set := env[modelswitch.GatewayDiscoveryVar]; set {
 				t.Error("settings unexpectedly overrode gateway discovery")
 			}
 			if hooks := hookCommands(t, s, "Stop"); !slices.Equal(hooks, []string{"personad hook"}) {

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -51,7 +52,7 @@ func TestAgentCardsToOwnerSkipTheSupervisor(t *testing.T) {
 	e.settle()
 	for _, to := range []string{"lead1", "conv1"} {
 		for _, n := range e.f.noticesTo(to) {
-			if strings.Contains(n, "ix_owner_") {
+			if strings.Contains(n, "ix_owner_") || strings.Contains(n, "signal=needs_you") {
 				t.Fatalf("%s was told of an Agent's card:\n%s", to, n)
 			}
 		}
@@ -327,9 +328,8 @@ func TestQuietTaskPushesOnlyASharedCodexPlan(t *testing.T) {
 	}
 	e.raise(plan)
 	waitFor(t, "the plan is pushed", func() bool { return len(rang(plan.ID)) == 1 })
-	told, at := e.noticeWith("lead1", "Read the notes"), time.Now().Truncate(time.Second)
+	told := e.noticeWith("lead1", "Read the notes")
 	setMutes(e.s, Pins{Sessions: []string{"mac/worker-1"}})
-	waitFor(t, "the next second", func() bool { return time.Now().After(at.Add(time.Second)) }) // a task's notices are one a second
 	e.raise(question)
 	e.raise(muted)
 	if got := rang(plan.ID); !strings.Contains(told, "a push of your own") || e.noticeWith("lead1", "Sort the pages") == "" || len(got) != 1 || len(e.f.pushed()) != 1 ||
@@ -360,7 +360,7 @@ func TestNativeCodexChildCardFollowsDirectionTask(t *testing.T) {
 	if notice := e.noticeWith("lead1", "interaction_id="+ix.ID); !strings.Contains(notice, "session_id="+child.SessionID) || e.pushesOf(ix.ID) != 0 {
 		t.Fatalf("the approval was not held for the leader with the child's full ID: %s", notice)
 	}
-	if todo, routed := e.s.routedTo(ix.ID, "lead1", false); !routed || todo != e.todo.ID {
+	if todo, routed := e.s.fleet.cards.AnswersFrom(ix.ID, "lead1", false); !routed || todo != e.todo.ID {
 		t.Fatalf("route to the leader = (%q, %v), want task %s", todo, routed, e.todo.ID)
 	}
 	if answer("conv2", ix, child.SessionID) == nil || answer("lead1", ix, parent.SessionID) == nil {
@@ -654,7 +654,7 @@ func TestAgentCardSupervisionPersonaSettingsTool(t *testing.T) {
 	if got, _ := tool(`{"action":"get","key":"assistant.agent_card_supervision"}`); got != agentCardSupervisionOff {
 		t.Fatalf("legacy key true did not set scope to off: %q", got)
 	}
-	if settingTitles["assistant.agent_card_supervision"] != "title_agent_card_supervision" {
+	if settings.CardTitleKey("assistant.agent_card_supervision") != "title_agent_card_supervision" {
 		t.Fatal("no approval-card title for assistant.agent_card_supervision")
 	}
 }

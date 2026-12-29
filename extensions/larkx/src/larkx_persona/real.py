@@ -12,6 +12,7 @@ import string
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -26,6 +27,21 @@ PYPI_INDEX = "https://pypi.org/simple"
 # A connection that lasted this long was fine: the next failure starts the backoff over.
 STEADY_SECONDS = 60
 BACKOFF_MOST = 60
+EMOJI_CACHE_SECONDS = 3600
+EMOJI_CATALOGUE_MOST = 500
+EMOJI_GROUPS_MOST = 30
+EMOJI_GROUP_KEYS_MOST = 200
+EMOJI_LABEL_MOST = 80
+QUICK_REACTIONS_MOST = 12
+EMOJI_KEY = re.compile(r"[a-zA-Z0-9_+-]{1,64}")
+
+# Feishu reports a message's typing status in the reaction list under this pseudo type; it is not an emoji reaction.
+TYPING_REACTION = "Typing"
+
+
+def owner_reaction_keys(types):
+    """The signed-in user's own reaction keys, without Feishu's Typing pseudo-reaction."""
+    return [str(t) for t in types or [] if t and str(t) != TYPING_REACTION]
 
 
 class Expired(Exception):
@@ -412,7 +428,20 @@ def _markdown(rich):
                     out += piece
             return out if out.endswith("\n") else out + "\n"
         if tag == 30:  # CODE
-            return _inline_code(_string(prop, 1) if prop else "") + render_children()
+            own = _string(prop, 1) if prop else ""
+            if own or not children:
+                return _inline_code(own) + render_children()
+            code_parts = []
+            for child in children:
+                if child in seen or child not in dictionary:
+                    continue
+                target = dictionary[child]
+                if isinstance(target, dict) and target.get("tag") == 1 and not target.get("childIds"):
+                    seen.add(child)
+                    code_parts.append(_string(target.get("property"), 1))
+                else:
+                    code_parts.append(render(child, depth))
+            return _inline_code("".join(code_parts))
         if tag == 31:  # CODE_BLOCK
             # A fence is only a fence at the start of a line, including when the preceding element was plain text.
             return "\n" + _code_block(_string(prop, 1) if prop else "") + "\n\n" + render_children()
@@ -463,7 +492,7 @@ def _markdown(rich):
         if not piece:
             continue
         tag = dictionary[key].get("tag")
-        if previous_tag == _PARAGRAPH and tag == _MARKDOWN_TAG and piece.startswith("\n"):
+        if previous_tag in (_PARAGRAPH, 29) and tag == _MARKDOWN_TAG and piece.startswith("\n"):
             piece = piece[1:]
         pieces.append(piece)
         previous_tag = tag
@@ -495,6 +524,57 @@ def _clean_id(value):
     return "" if s == "0" else s
 
 
+def _positive_int(value):
+    if isinstance(value, bool):
+        return 0
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return number if number > 0 else 0
+
+
+def _meta_text(value):
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _video_cover(data):
+    """A video message's cover picture: the best image variant Feishu carries."""
+    image = data.get("image") if isinstance(data.get("image"), dict) else {}
+    for name in ("cover", "origin", "thumbnail"):
+        variant = image.get(name) if isinstance(image.get(name), dict) else {}
+        if variant.get("key"):
+            return variant
+    if image.get("key") or image.get("imageKey"):
+        return {"key": image.get("key") or image.get("imageKey"),
+                "width": image.get("width"), "height": image.get("height")}
+    return {}
+
+
+def _media_entry(kind, name, data, key):
+    """One inbound media entry: the resource key and the metadata Feishu provides, without empty fields."""
+    out = {"kind": kind}
+    if name is not None:
+        out["name"] = _meta_text(name)
+    if key:
+        out["key"] = key
+    for field, source in (("size", "size"), ("mime", "mime"), ("duration_ms", "duration")):
+        if field == "mime":
+            value = _meta_text(data.get(source))
+        else:
+            value = _positive_int(data.get(source))
+        if value:
+            out[field] = value
+    if kind == "video":
+        cover = _video_cover(data)
+        if cover.get("key"):
+            out["cover"] = cover["key"]
+            width, height = _positive_int(cover.get("width")), _positive_int(cover.get("height"))
+            if width and height:
+                out["cover_width"], out["cover_height"] = width, height
+    return out
+
+
 def normalize(msg, extract_key):
     """A message of LarkAgentX's, live or from history, as the connector keeps it. Pure, for the tests."""
     msg_type = msg.get("msg_type") or 0
@@ -502,6 +582,9 @@ def normalize(msg, extract_key):
     data = msg.get("content_data") or {}
     key = extract_key(msg_type, data) if isinstance(data, dict) else ""
     text = msg.get("content") or ""
+    if key and name in ("FILE", "AUDIO", "MEDIA") and isinstance(text, str):
+        # LarkAgentX's summary of these messages ends with `key=<resource key>`; keep the key out of the text.
+        text = re.sub(r",\s*key=%s(?=[)\s]|$)" % re.escape(key), "", text)
     if name == "CARD" and isinstance(data, dict):
         from .cards import summary
         text = summary(data, text)
@@ -525,11 +608,11 @@ def normalize(msg, extract_key):
     if name in ("IMAGE", "STICKER") and key:
         media = [{"kind": name.lower(), "key": key}]
     elif name == "FILE":
-        media = [{"kind": "file", "name": data.get("name") or ""}]
+        media = [_media_entry("file", data.get("name") or "", data, key)]
     elif name == "MEDIA":
-        media = [{"kind": "video", "name": data.get("name") or ""}]
+        media = [_media_entry("video", data.get("name") or "", data, key)]
     elif name == "AUDIO":
-        media = [{"kind": "voice"}]
+        media = [_media_entry("voice", None, data, key)]
     at = float(msg.get("create_time") or 0)
     if at > 1e12:
         at /= 1000
@@ -798,12 +881,14 @@ def _inflate_bounded(data, wbits, most=WS_FRAME_MOST):
     return out + rest
 
 
-def _decode_frame_payload(payload, encoding, *, most=None):
+def _decode_frame_payload(payload, encoding, *, payload_type="", most=None):
     """The Frame.payload bytes to parse, or None when the frame is JSON and must be skipped. Never returns the input
     for an unknown encoding: raising lets the caller count one bad frame without printing its bytes."""
     if most is None:
         most = WS_FRAME_MOST
     payload = bytes(payload or b"")
+    if str(payload_type or "").strip().lower() == "json":
+        return None
     enc = str(encoding or "").strip().lower()
     if enc == "json":
         return None
@@ -895,6 +980,38 @@ def _pulled_messages(response):
     return items
 
 
+def _int_value(value):
+    """A calendar timestamp or limit as an int; bools and non-numbers count as zero."""
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, float):
+        try:
+            return int(value)
+        except (OverflowError, ValueError):
+            return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _i18n_text(value):
+    """Text from an I18nVal (defaultVal, or its first non-empty i18nVals value) or an I18nText (defaultText)."""
+    if not isinstance(value, dict):
+        return ""
+    candidates = [value.get("defaultVal")]
+    localized = value.get("i18nVals")
+    if isinstance(localized, dict):
+        candidates.extend(localized.values())
+    candidates.append(value.get("defaultText"))
+    for candidate in candidates:
+        if isinstance(candidate, dict):
+            candidate = candidate.get("defaultVal") or candidate.get("defaultText")
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return ""
+
+
 class RealBackend:
     Expired = Expired
 
@@ -911,6 +1028,12 @@ class RealBackend:
         self._clock = time.monotonic
         self._ws_warning_start = None
         self._ws_warning_counts = {}
+        self._emoji_lock = threading.Lock()
+        self._emoji_cache = None
+        self._emoji_cache_at = 0.0
+        self._quick_cache = None
+        self._quick_cache_at = 0.0
+        self._emoji_account = None
 
     def hook_locale(self):
         """Return (region, locale) for command hook payloads without network calls."""
@@ -992,8 +1115,32 @@ class RealBackend:
         return HubAuth(Path(os.devnull))
 
     def _persist(self):
+        self._sync_emoji_account(self._account_id())
         if self._save is not None:
             self._save(self._credentials())
+
+    def _account_id(self):
+        auth = self._auth
+        return str(auth.user_id) if auth is not None else None
+
+    def _clear_emoji_caches(self):
+        """Forget the signed-out account's emoji labels and MRU."""
+        with self._emoji_lock:
+            self._emoji_cache = None
+            self._emoji_cache_at = 0.0
+            self._quick_cache = None
+            self._quick_cache_at = 0.0
+            self._emoji_account = None
+
+    def _sync_emoji_account(self, account):
+        """Keep the emoji caches only for the account they were learned from."""
+        with self._emoji_lock:
+            if self._emoji_account != account:
+                self._emoji_cache = None
+                self._emoji_cache_at = 0.0
+                self._quick_cache = None
+                self._quick_cache_at = 0.0
+                self._emoji_account = account
 
     def _credentials(self):
         a = self._auth
@@ -1008,6 +1155,7 @@ class RealBackend:
         """The client for self._auth, and who it is."""
         self._client = self._lark.LarkClient(self._auth)
         user = str(self._auth.user_id)
+        self._sync_emoji_account(user)
         return {"id": user, "name": "%s（用户 …%s）" % (self._auth.region.label, user[-4:])}
 
     def restore(self, saved):
@@ -1052,6 +1200,7 @@ class RealBackend:
         self._auth = None
         self._qr = None
         self._save = None
+        self._clear_emoji_caches()
 
     def listen(self, on_message, on_link, stop):
         """Holds the long connection until stop, reconnecting with a growing wait."""
@@ -1111,19 +1260,37 @@ class RealBackend:
         url = client.build_ws_url()
         async with websockets.connect(url) as ws:
             heartbeat = asyncio.create_task(client.heartbeat_loop(ws))
+            receive = asyncio.create_task(self._receive_frames(ws, client, received, P, L, stop))
             try:
-                async for raw in ws:
-                    if stop.is_set():
-                        break
-                    await self._handle_ws_raw(raw, ws, client, received, P, L)
+                done, _ = await asyncio.wait({receive, heartbeat}, return_when=asyncio.FIRST_COMPLETED)
+                error = None
+                for task in (receive, heartbeat):
+                    if task in done and not task.cancelled():
+                        found = task.exception()
+                        if found is not None and (error is None or self._auth_expired(found)):
+                            error = found
+                if error is not None:
+                    raise error
+                # A heartbeat that ends on its own (normally or by error) must not leave a silent connection open.
+                if heartbeat in done:
+                    raise ConnectionError("ws heartbeat stopped")
             finally:
-                heartbeat.cancel()
-                try:
-                    await heartbeat
-                except asyncio.CancelledError:
-                    pass
-                except Exception:
-                    pass
+                for task in (receive, heartbeat):
+                    if not task.done():
+                        task.cancel()
+                for task in (receive, heartbeat):
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception:
+                        pass
+
+    async def _receive_frames(self, ws, client, received, P, L, stop):
+        async for raw in ws:
+            if stop.is_set():
+                return
+            await self._handle_ws_raw(raw, ws, client, received, P, L)
 
     def _auth_expired(self, error):
         cls = getattr(self._lark, "AuthExpired", None)
@@ -1155,6 +1322,7 @@ class RealBackend:
             frame = P.Frame()
             frame.ParseFromString(raw)
             encoding = getattr(frame, "payloadEncoding", "") or ""
+            payload_type = getattr(frame, "payloadType", "") or ""
             payload = getattr(frame, "payload", b"") or b""
         except Exception as error:
             if self._auth_expired(error):
@@ -1162,7 +1330,7 @@ class RealBackend:
             self._warn_ws("frame", error)
             return
         try:
-            decoded = _decode_frame_payload(payload, encoding)
+            decoded = _decode_frame_payload(payload, encoding, payload_type=payload_type)
         except Exception as error:
             if self._auth_expired(error):
                 raise
@@ -1325,7 +1493,7 @@ class RealBackend:
                 return False
             chat_type = int(chat_type) if isinstance(chat_type, (int, float)) or str(chat_type).isdigit() else 0
             msg_type = int(msg_type) if isinstance(msg_type, (int, float)) or str(msg_type).isdigit() else 0
-            if chat_type != 2 or msg_type == 6 or v.get("rootId"):
+            if chat_type != 2 or msg_type == 6 or _clean_id(v.get("rootId")):
                 return False
             chat = str(v.get("chatId") or v.get("channelId") or "")
             if not chat or not hasattr(client, "is_thread_chat"):
@@ -1339,13 +1507,17 @@ class RealBackend:
         thread_chat = self._thread_chat_for(client, v)
         return self._decode_raw_message(v, chat, thread_chat, at_me=at_me)
 
-    def send(self, chat, text, root, mentions=(), reply_in_thread=True, *, plain_reply_to=None, plain=False):
+    def send(self, chat, text, root, mentions=(), reply_in_thread=True, *, plain_reply_to=None, plain=False, at_all=False):
         # Keep LarkAgentX's single-TEXT fast path when there are neither explicit mentions nor Markdown formatting,
         # the caller does not request an in-chat quoted reply (root set with reply_in_thread=False), and the message
         # is not opening a new topic in a topic-mode group (which requires PutMessageRequest.isThreadGroupTopic=True).
+        at_all = _validate_at_all(at_all)
+        if at_all and (plain_reply_to is not None or plain):
+            raise SendPreparationError("at_all is not available on the plain transport")
+        text = normalize_at_all_text(text, at_all)
         try:
             if plain_reply_to is None and not plain:
-                blocks, inner_text, has_rich, has_markdown = parse_markdown_rich_text(text, mentions)
+                blocks, inner_text, has_rich, has_markdown = parse_markdown_rich_text(text, mentions, at_all)
             else:
                 blocks, inner_text, has_rich, has_markdown = [("line", [("text", text)])], text, False, False
         except Exception as error:
@@ -1425,7 +1597,7 @@ class RealBackend:
                 # Starting a new topic in a topic-mode group requires isThreadGroupTopic=True on PutMessageRequest.
                 req.isThreadGroupTopic = True
             if msg_type == 2:
-                tags = _populate_markdown_rich_text(req, text, mentions, inner_text, L, ids)
+                tags = _populate_markdown_rich_text(req, text, mentions, inner_text, L, ids, at_all)
             else:
                 tags = _populate_rich_text(req, use_blocks, use_inner, L, P, ids, as_post=False)
             return builders.wrap_packet(5, req, generate_long_request_id()), tags
@@ -1482,7 +1654,7 @@ class RealBackend:
             print("larkx: inline fallback rejected: type=4 status=%s tags=%s %s" % (fb_status, fb_tags, fb_hint), file=sys.stderr, flush=True)
             if not fb_rejected:
                 return None
-            plain_blocks = [("line", mention_parts(text, mentions) if mentions else [("text", text)])]
+            plain_blocks = [("line", mention_parts(text, mentions, at_all) if mentions or at_all else [("text", text)])]
             p_id, p_status, p_rejected, p_tags, p_hint, p_code, p_msg = build_and_post(4, plain_blocks, text)
             if p_id:
                 return p_id
@@ -1557,7 +1729,8 @@ class RealBackend:
             for reaction in item.get("reactions") or []:
                 key = str(reaction.get("type") or "")
                 count = reaction.get("count")
-                if re.fullmatch(r"[a-zA-Z0-9_+-]{1,64}", key) and type(count) is int and count > 0:
+                if (key != TYPING_REACTION and re.fullmatch(r"[a-zA-Z0-9_+-]{1,64}", key)
+                        and type(count) is int and count > 0):
                     out.setdefault(mid, {})[key] = count
                     if me and me in (str(uid) for uid in reaction.get("userIds") or []):
                         mine.setdefault(mid, []).append(key)
@@ -1575,7 +1748,8 @@ class RealBackend:
                 continue
             for r in item.get("reactions") or []:
                 kind = str(r.get("type") or "")
-                if kind and me in [str(u) for u in r.get("userIds") or []] and kind not in out[msg_id]:
+                if (kind and kind != TYPING_REACTION and me in [str(u) for u in r.get("userIds") or []]
+                        and kind not in out[msg_id]):
                     out[msg_id].append(kind)
         return out
 
@@ -1587,6 +1761,114 @@ class RealBackend:
         req.messageId = str(msg_id)
         req.reactionType = key
         self._client._gateway_post(builders.wrap_packet(cmd, req, generate_long_request_id()))
+
+    def quick_reactions(self):
+        """The user's most used reaction keys, in order, from the account's MRU list."""
+        account = self._account_id()
+        self._sync_emoji_account(account)
+        now = self._clock()
+        with self._emoji_lock:
+            if self._quick_cache is not None and now - self._quick_cache_at < EMOJI_CACHE_SECONDS:
+                return list(self._quick_cache)
+        try:
+            resp = self._api_call("reactions.PullUserMRUReactionsRequest", {})
+        except Exception:
+            return []
+        keys = []
+        raw = resp.get("userMruReactions") if isinstance(resp, dict) else None
+        if isinstance(raw, list):
+            for key in raw:
+                if isinstance(key, str) and EMOJI_KEY.fullmatch(key) and key not in keys:
+                    keys.append(key)
+                    if len(keys) >= QUICK_REACTIONS_MOST:
+                        break
+        if not keys:
+            return []
+        with self._emoji_lock:
+            # A response that arrives after a sign-in switch belongs to the previous account and is not cached.
+            if self._emoji_account == account and (account is None or self._account_id() == account):
+                self._quick_cache, self._quick_cache_at = keys, self._clock()
+        return list(keys)
+
+    def emoji_catalogue(self):
+        """The account's emoji keys with labels and panel groups, or {} when unavailable."""
+        account = self._account_id()
+        self._sync_emoji_account(account)
+        now = self._clock()
+        with self._emoji_lock:
+            if self._emoji_cache is not None and now - self._emoji_cache_at < EMOJI_CACHE_SECONDS:
+                return self._emoji_cache
+        catalogue = self._fetch_emoji_catalogue()
+        if not catalogue:
+            return {}
+        with self._emoji_lock:
+            # A response that arrives after a sign-in switch belongs to the previous account and is not cached.
+            if self._emoji_account == account and (account is None or self._account_id() == account):
+                self._emoji_cache, self._emoji_cache_at = catalogue, self._clock()
+        return catalogue
+
+    def _fetch_emoji_catalogue(self):
+        try:
+            resp = self._api_call("reactions.PullEmojiResourcesRequest", {"currentVersion": 0})
+        except Exception:
+            return {}
+        resources = resp.get("emojiResources") if isinstance(resp, dict) else None
+        if not isinstance(resources, list):
+            return {}
+        emojis, aliases = {}, {}
+        for res in resources:
+            if len(emojis) >= EMOJI_CATALOGUE_MOST:
+                break
+            if not isinstance(res, dict) or res.get("isDeleted"):
+                continue
+            key = res.get("key")
+            if not isinstance(key, str) or not EMOJI_KEY.fullmatch(key) or key in emojis:
+                continue
+            text = res.get("i18nText")
+            label = text.get("defaultText") if isinstance(text, dict) else None
+            label = label.strip() if isinstance(label, str) else ""
+            emojis[key] = {"label": (label or key)[:EMOJI_LABEL_MOST]}
+            skins = res.get("skinKeys")
+            if isinstance(skins, list):
+                for skin in skins:
+                    if isinstance(skin, str) and EMOJI_KEY.fullmatch(skin) and skin not in emojis:
+                        aliases.setdefault(skin, key)
+        if not emojis:
+            return {}
+        try:
+            panel = self._api_call("reactions.PullEmojiPanelRequest", {})
+        except Exception:
+            panel = {}
+        groups, titles = [], set()
+        order = panel.get("emojisOrder") if isinstance(panel, dict) else None
+        for group in order if isinstance(order, list) else []:
+            if len(groups) >= EMOJI_GROUPS_MOST:
+                break
+            if not isinstance(group, dict):
+                continue
+            keys = []
+            entries = group.get("keys")
+            for entry in entries if isinstance(entries, list) else []:
+                if len(keys) >= EMOJI_GROUP_KEYS_MOST:
+                    break
+                if not isinstance(entry, dict) or not isinstance(entry.get("key"), str):
+                    continue
+                raw = entry["key"]
+                key = raw if raw in emojis else aliases.get(raw)
+                if key and key not in keys:
+                    keys.append(key)
+            if not keys:
+                continue
+            title = _i18n_text(group.get("title"))
+            if not title or title in titles:
+                title = next((name for name in ("Feishu", "Custom", "More") if name not in titles), "")
+                if not title:
+                    title = "More %d" % len(titles)
+            titles.add(title)
+            groups.append({"title": title[:EMOJI_LABEL_MOST], "keys": keys})
+        if not groups:
+            groups = [{"title": "Feishu", "keys": list(emojis)}]
+        return {"emojis": emojis, "groups": groups}
 
     def create_chat(self, user):
         chat = self._client.create_chat(user)
@@ -1626,8 +1908,9 @@ class RealBackend:
         message_type = decoders.enum_to_int(v.get("type", 0))
         chat_type = decoders.enum_to_int(v.get("chatType", 0))
         summary, data = decoders.decode_message_content(message_type, v.get("content", b""))
-        root_id = v.get("rootId") or ""
-        scope, anchor = decoders.resolve_scope(v.get("id"), message_type, chat_type, root_id, v.get("threadId") or "",
+        root_id = _clean_id(v.get("rootId"))
+        thread_id = _clean_id(v.get("threadId"))
+        scope, anchor = decoders.resolve_scope(v.get("id"), message_type, chat_type, root_id, thread_id,
                                                thread_chat)
         me = str((self._auth and self._auth.user_id) or "")
         at_ids = set()
@@ -1649,7 +1932,7 @@ class RealBackend:
             "chat_type": chat_type, "scope": scope, "anchor": anchor,
             "at_me": at_me_flag, "at_all": at_all, "is_removed": bool(v.get("isRemoved")),
             "is_deleted": bool(v.get("isDeleted") or v.get("isNoTraceRemoved")),
-            "root_id": root_id, "parent_id": v.get("parentId") or "",
+            "root_id": root_id, "parent_id": _clean_id(v.get("parentId")),
             "position": v.get("position") or pos_fallback,
             "create_time": created, "content": summary, "content_data": data,
         }, self._extract_key)
@@ -1833,6 +2116,111 @@ class RealBackend:
         resp = self._api_call("usearch.UniversalSearchRequest", req)
         return parse_doc_search_response(resp, req.get("header"))
 
+    def calendar_events(self, start, end, limit=100, order="oldest"):
+        """The account's busy calendar events overlapping [start, end), oldest first (or newest first).
+
+        calendars.ListCalendarListRequest names every calendar the account can see (shared and subscribed ones too),
+        paged with syncToken/requireMore. calendarevents.QueryInstanceRequest answers the instances overlapping the
+        window and, in `events`, the event each instance belongs to; an instance's own times are the occurrence's,
+        unlike a recurring event's series start. Deleted, free and untitled entries are left out.
+        """
+        calendar_ids, names, sync_token = [], {}, ""
+        for _ in range(10):
+            params = {"syncToken": sync_token} if sync_token else {}
+            resp = self._api_call("calendars.ListCalendarListRequest", params) or {}
+            for cal in resp.get("calendars") or []:
+                if not isinstance(cal, dict) or cal.get("isDeleted"):
+                    continue
+                calendar_id = str(cal.get("id") or "")
+                if not calendar_id or calendar_id in names:
+                    continue
+                calendar_ids.append(calendar_id)
+                names[calendar_id] = str(cal.get("summary") or "").strip()
+            token = str(resp.get("syncToken") or "")
+            if not resp.get("requireMore") or not token or token == sync_token:
+                break
+            sync_token = token
+        if not calendar_ids:
+            return []
+        resp = self._api_call("calendarevents.QueryInstanceRequest", {
+            "calendarIds": calendar_ids,
+            "startTime": int(start),
+            "endTime": int(end),
+            "needsBriefEvents": True,
+        }) or {}
+        events = resp.get("events") or {}
+        if isinstance(events, list):
+            events = {str(e.get("id") or e.get("eventRefId") or ""): e for e in events if isinstance(e, dict)}
+        instances = resp.get("calendarEventInstance") or []
+        if isinstance(instances, dict):
+            instances = list(instances.values())
+        out = []
+        for inst in instances:
+            if not isinstance(inst, dict):
+                continue
+            event = events.get(str(inst.get("eventRefId") or "")) or {}
+            if not isinstance(event, dict) or event.get("isDeleted") or event.get("isFree"):
+                continue
+            title = str(event.get("summary") or "").strip()
+            begin = _int_value(inst.get("beginTime"))
+            instance_id = str(inst.get("id") or "")
+            if not title or not begin or not instance_id:
+                continue
+            calendar_id = str(inst.get("calendarId") or event.get("calendarId") or "")
+            out.append({
+                "id": instance_id,
+                "ref": str(inst.get("eventRefId") or ""),
+                "calendar_id": calendar_id,
+                "calendar": names.get(calendar_id, ""),
+                "title": title,
+                "start": begin,
+                "end": _int_value(inst.get("endTime")) or _int_value(event.get("end")),
+                "all_day": bool(event.get("isAllDay")),
+                "url": str(event.get("url") or ""),
+            })
+        out.sort(key=lambda e: e["start"], reverse=(order == "newest"))
+        try:
+            limit = max(0, int(limit))
+        except (TypeError, ValueError):
+            limit = 100
+        return out[:limit]
+    def doc_titles(self, urls):
+        """Titles of Feishu document links: {url: title}. Unknown or unreadable links are left out; a failure is an
+        empty map, never an error."""
+        wanted = []
+        for url in urls or ():
+            value = str(url or "").strip()
+            if not value or value in wanted:
+                continue
+            wanted.append(value)
+            if len(wanted) >= 20:
+                break
+        if not wanted:
+            return {}
+        try:
+            resp = self._api_call("docs.PullDocByURLsRequest", {"urls": wanted}) or {}
+        except Exception:
+            return {}
+        docs = resp.get("docs") if isinstance(resp, dict) else {}
+        if not isinstance(docs, dict):
+            docs = {}
+        by_token = {}
+        for doc in docs.values():
+            if isinstance(doc, dict) and doc.get("token"):
+                by_token[str(doc["token"])] = doc
+        out = {}
+        for url in wanted:
+            doc = docs.get(url)
+            if not isinstance(doc, dict):
+                # Look the token up by URL path only, so query strings and fragments do not stick to it.
+                path = urllib.parse.urlsplit(url).path.rstrip("/")
+                token = path.rsplit("/", 1)[-1] if path else ""
+                doc = by_token.get(token) or {}
+            title = doc.get("name") or doc.get("title") or ""
+            if isinstance(title, str) and title.strip():
+                out[url] = title.strip()
+        return out
+
     def message_read_state(self, chat, message_id):
         """Query who read / has not read one message via messages.PullMessageReadStateRequest (cmd 12)."""
         from .feed import parse_read_state_response
@@ -1888,15 +2276,52 @@ class RealBackend:
             "before": first if first > 1 else 0,
         }
 
-    def edit_message(self, chat, message_id, text, mentions=()):
+    def thread_reply_counts(self, ids):
+        """Reply counts of Feishu threads/topics by thread id, leaving out ids Feishu did not return."""
+        from .feed import parse_thread_summary_response
+        cleaned = []
+        for item in ids or ():
+            value = str(item).strip()
+            if not value or value in cleaned:
+                continue
+            cleaned.append(value)
+            if len(cleaned) >= 50:
+                break
+        if not cleaned:
+            return {}
+        resp = self._api_call("thread.PullThreadsByIDsRequest", {
+            "threadIds": cleaned,
+            "lastMessageCount": 0,
+        }) or {}
+        threads = resp.get("threads") if isinstance(resp, dict) else {}
+        if not isinstance(threads, dict):
+            return {}
+        by_key = {}
+        for key, thread in threads.items():
+            if not isinstance(thread, dict):
+                continue
+            for alias in (str(key), str(thread.get("id") or ""), str(thread.get("rootMessageId") or "")):
+                if alias:
+                    by_key.setdefault(alias, thread)
+        out = {}
+        for tid in cleaned:
+            thread = by_key.get(tid)
+            if thread is None:
+                continue
+            out[tid] = int(parse_thread_summary_response({"threads": {tid: thread}}, tid).get("reply_count") or 0)
+        return out
+
+    def edit_message(self, chat, message_id, text, mentions=(), at_all=False):
         """Edit one message sent by the signed-in user via messages.EditMessageRequest (cmd 900010)."""
         from larkx.proto import builders, ids, lark_all_pb2 as L, proto_pb2 as P
         from larkx.proto.ids import generate_long_request_id
         mid = str(message_id or "").strip()
         if not mid.isdecimal() or int(mid) <= 0:
             raise SendPreparationError("invalid message_id")
+        at_all = _validate_at_all(at_all)
+        text = normalize_at_all_text(text, at_all)
         try:
-            blocks, inner_text, _, has_markdown = parse_markdown_rich_text(text, mentions)
+            blocks, inner_text, _, has_markdown = parse_markdown_rich_text(text, mentions, at_all)
         except Exception as error:
             raise SendPreparationError("message formatting failed") from error
         req = L.messages.EditMessageRequest()
@@ -1904,7 +2329,7 @@ class RealBackend:
         req.cid = generate_long_request_id()
         req.type = 2 if has_markdown else 4
         if has_markdown:
-            _populate_markdown_rich_text(req, text, mentions, inner_text, L, ids)
+            _populate_markdown_rich_text(req, text, mentions, inner_text, L, ids, at_all)
         else:
             _populate_rich_text(req, blocks, inner_text, L, P, ids, as_post=False)
         packet = builders.wrap_packet(900010, req, generate_long_request_id())
@@ -1955,6 +2380,141 @@ class RealBackend:
             out.append(self._decode_raw_message(v, chat, thread_chat))
         return out
 
+    def pins(self, chat, limit=20):
+        """A chat's pinned messages, newest first (pin.PullChatPinsRequest), with sender names and decoded text."""
+        chat_id = _pin_id(chat, "chat_id")
+        count = max(1, min(_pin_number(limit, 20), 100))
+        resp = self._api_call("pin.PullChatPinsRequest", {
+            "chatId": chat_id, "count": count,
+            "isPullUserAllPin": True, "withMessages": True}) or {}
+        by_id = {}
+        raw_pined = resp.get("pinedMessages") or {}
+        if hasattr(raw_pined, "items"):
+            pairs = raw_pined.items()
+        elif isinstance(raw_pined, (list, tuple)):
+            pairs = [(None, item) for item in raw_pined]
+        else:
+            pairs = ()
+        for key, raw in pairs:
+            value = _message_dict(raw)
+            if not isinstance(value, dict):
+                continue
+            for ident in (value.get("id"), key):
+                text_id = str(ident or "").strip()
+                if text_id:
+                    by_id.setdefault(text_id, value)
+        me = ""
+        if self._auth is not None:
+            user = getattr(self._auth, "user_id", "")
+            if isinstance(user, (str, int)) and not isinstance(user, bool):
+                me = str(user)
+        names = {}
+        budget = [10]
+
+        def sender_name(sender):
+            if not sender:
+                return ""
+            if sender in names:
+                return names[sender]
+            name = ""
+            lookup = getattr(self._client, "get_user_name", None)
+            if callable(lookup) and budget[0] > 0:
+                budget[0] -= 1
+                try:
+                    got = lookup(sender, str(chat_id))
+                    if isinstance(got, str) and got.strip() and len(got.strip()) <= 256:
+                        name = got.strip()
+                except Exception:
+                    name = ""
+            names[sender] = name
+            return name
+
+        raw_pins = resp.get("pins") or []
+        if hasattr(raw_pins, "values"):
+            raw_pins = list(raw_pins.values())
+        elif not isinstance(raw_pins, (list, tuple)):
+            raw_pins = []
+        decoders = None
+        out = []
+        for pin in raw_pins:
+            if not isinstance(pin, dict) or _pin_number(pin.get("deletedTime")):
+                continue
+            mid = str(pin.get("messageId") or "").strip()
+            value = by_id.get(mid) or {}
+            if not isinstance(value, dict):
+                value = {}
+            msg_type, text = 0, ""
+            if value:
+                if decoders is None:
+                    from larkx.proto import decoders as decoders_module
+                    decoders = decoders_module
+                msg_type = decoders.enum_to_int(value.get("type", 0))
+                text, _ = decoders.decode_message_content(msg_type, value.get("content", b""))
+            sender = str(value.get("fromId") or "").strip()
+            created = value.get("createTime") or value.get("createTimeMs") or pin.get("createTime")
+            out.append({
+                "pin_id": str(pin.get("id") or "").strip(),
+                "message_id": mid,
+                "sender": sender,
+                "sender_name": sender_name(sender),
+                "mine": bool(me and sender == me),
+                "type_name": decoders.MSG_TYPE_NAMES.get(msg_type, "") if (value and decoders) else "",
+                "text": text or "",
+                "create_time": _pin_seconds(created),
+            })
+        out.sort(key=lambda p: p["create_time"] or 0, reverse=True)
+        return out
+
+    def _pin_write(self, req_name, payload):
+        try:
+            return self._api_call(req_name, payload)
+        except (Expired, RateLimitedError, SendRejectedError):
+            raise
+        except Exception as e:
+            response = getattr(e, "response", None)
+            status = getattr(response, "status_code", None)
+            if isinstance(status, int) and not isinstance(status, bool) and 400 <= status < 500:
+                raise SendRejectedError(status=status) from e
+            raise
+
+    def pin_add(self, chat, message_id):
+        """Pin one message in a chat (pin.PutPinRequest)."""
+        chat_id = _pin_id(chat, "chat_id")
+        mid = _pin_id(message_id, "message_id")
+        self._pin_write("pin.PutPinRequest", {"chatId": chat_id, "messageId": mid})
+        return True
+
+    def pin_remove(self, chat, message_id):
+        """Unpin one message: look up the pin id by message id, then delete that pin.
+
+        Only the DeletePinRequest can change the pin. Any failure while reading the pin (other than a rate limit
+        or an explicit refusal) is a PinPreparationError, so the caller knows nothing was sent and may retry.
+        """
+        chat_id = _pin_id(chat, "chat_id")
+        mid = _pin_id(message_id, "message_id")
+        try:
+            resp = self._api_call("pin.PullPinsByMessageIDsRequest", {"messageIds": [mid]}) or {}
+            raw = resp.get("pins") or {}
+            if hasattr(raw, "values"):
+                raw = list(raw.values())
+            elif not isinstance(raw, (list, tuple)):
+                raw = []
+            pins = [p for p in raw if isinstance(p, dict) and not _pin_number(p.get("deletedTime"))]
+            if not pins:
+                raise SendPreparationError("message is not pinned")
+            pin = pins[0]
+            pin_id = _pin_id(pin.get("id"), "pin_id")
+            raw_chat = pin.get("chatId")
+            pin_chat = chat_id
+            if raw_chat not in (None, "", 0, "0"):
+                pin_chat = _pin_id(raw_chat, "chat_id")
+        except (Expired, RateLimitedError, SendRejectedError, SendPreparationError):
+            raise
+        except Exception as e:
+            raise PinPreparationError("could not read the message's pin") from e
+        self._pin_write("pin.DeletePinRequest", {"id": pin_id, "chatId": pin_chat})
+        return True
+
     def chat_info(self, chat):
         return _chat_info(self._client.get_chat_info(chat))
 
@@ -1967,7 +2527,16 @@ class RealBackend:
         scope = "owner_dm" if (type(kind) is int and kind == 1) or kind == "P2P" else "unknown"
         if (type(kind) is int and kind in (2, 3)) or kind in ("GROUP", "TOPIC_GROUP"):
             scope = "group"
-        return {"scope": scope, "name": info.get("name") or ""}
+        proof = {"scope": scope, "name": info.get("name") or ""}
+        # Only a regular group or a direct chat can receive a plain cross-connector post.
+        if scope != "unknown":
+            from .feed import classify_chat
+            chat_kind, _, topic = classify_chat(info)
+            if chat_kind in ("dm", "group") and not topic and info.get("chatMode") in (None, 0, 1, "0", "1", "DEFAULT"):
+                proof["plain_chat"] = True
+                if info.get("openChatId"):
+                    proof["open_chat_id"] = info["openChatId"]
+        return proof
 
     def outbound_user_dm(self, user):
         """Read-only lookup of the existing P2P chat for an exact user id.
@@ -2625,6 +3194,10 @@ class SendPreparationError(ValueError):
     """Building the message failed before the gateway was called."""
 
 
+class PinPreparationError(RuntimeError):
+    """Reading a message's pin for unpinning failed before any pin write was sent; nothing changed."""
+
+
 def _validate_forward_id(value, name):
     if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]*", value):
         raise SendPreparationError("%s must be a non-empty numeric string" % name)
@@ -2645,6 +3218,41 @@ def _forwarded_message_id(response):
         if entry.message.id:
             return entry.message.id
     return ""
+
+
+def _pin_id(value, name):
+    if isinstance(value, bool) or value is None or isinstance(value, float):
+        raise SendPreparationError("%s must be a numeric int64 id" % name)
+    text = str(value).strip()
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", text):
+        raise SendPreparationError("%s must be a numeric int64 id" % name)
+    number = int(text)
+    if number > 0x7FFFFFFFFFFFFFFF:
+        raise SendPreparationError("%s must be a numeric int64 id" % name)
+    return number
+
+
+def _pin_number(value, default=0):
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            return default
+        return int(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if text and re.fullmatch(r"-?[0-9]+", text):
+            return int(text)
+    return default
+
+
+def _pin_seconds(value):
+    number = _pin_number(value)
+    if number <= 0:
+        return 0
+    return number // 1000 if number > 10 ** 12 else number
 
 
 class SendRejectedError(RuntimeError):
@@ -2758,17 +3366,108 @@ def _validate_mentions(mentions):
     return targets
 
 
-def mention_parts(text, mentions):
+AT_ALL_ID = "all"
+AT_ALL_NAME = "所有人"
+_AT_ALL_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.-])@(?:所有人|all)(?![\w-])", re.IGNORECASE)
+
+
+def _validate_at_all(value):
+    if type(value) is not bool:
+        raise ValueError("at_all must be a boolean")
+    return value
+
+
+def _mention_excluded_spans(text):
+    """Source ranges whose @text is code, a valid Markdown link or a bare URL."""
+    excluded = []
+    fence = None
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        end = offset + len(line)
+        if fence is not None:
+            excluded.append((offset, end))
+            if _is_fence_close(line, fence):
+                fence = None
+        else:
+            opened = _is_fence_open(line)
+            if opened:
+                fence = opened[0]
+                excluded.append((offset, end))
+        offset = end
+    for match in _MD_CODE_SPAN_RE.finditer(text):
+        excluded.append((match.start(), match.end()))
+    for match in _MD_LINK_SPAN_RE.finditer(text):
+        if _safe_http_url(match.group(1)):
+            excluded.append((match.start(), match.end()))
+    for match in _MD_URL_SPAN_RE.finditer(text):
+        excluded.append((match.start(), match.end()))
+    return excluded
+
+
+def _at_all_spans(text):
+    """Literal @all tokens outside fenced/inline code, Markdown links and bare URLs."""
+    excluded = _mention_excluded_spans(text)
+    return [match.span() for match in _AT_ALL_TOKEN_RE.finditer(text)
+            if not any(start <= match.start() < end for start, end in excluded)]
+
+
+def normalize_at_all_text(text, at_all=False):
+    """Use one eligible literal @all, or add one at the start; never change text unless enabled."""
+    if not _validate_at_all(at_all):
+        return text
+    if not at_all:
+        return text
+    if not text:
+        return "@" + AT_ALL_NAME
+    spans = _at_all_spans(text)
+    if spans:
+        start, end = spans[0]
+        return text[:start] + "@" + AT_ALL_NAME + text[end:]
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    first_line = next((line for line in lines if line.strip()), "")
+    first_index = lines.index(first_line) if first_line else 0
+    if (_is_fence_open(first_line) or _HEADING_RE.match(first_line) or _QUOTE_RE.match(first_line)
+            or _UL_RE.match(first_line) or _OL_RE.match(first_line) or _HR_RE.match(first_line)
+            or _is_table_start(lines, first_index)):
+        return "@" + AT_ALL_NAME + "\n" + text.lstrip("\n")
+    return "@" + AT_ALL_NAME + " " + text.lstrip()
+
+
+def _mention_targets(mentions, at_all=False):
+    targets = _validate_mentions(mentions) if mentions else []
+    if at_all:
+        if any(name.casefold() in (AT_ALL_NAME.casefold(), "all") for _, name in targets):
+            raise ValueError("an explicit person mention cannot use the reserved at-all display name")
+        targets.append((AT_ALL_ID, AT_ALL_NAME))
+    return targets
+
+
+def mention_parts(text, mentions, at_all=False):
     """Split only exact @name occurrences of explicit, numeric user ids; longest names win at the same position."""
-    targets = _validate_mentions(mentions)
+    targets = _mention_targets(mentions, at_all)
     pattern = re.compile("(" + "|".join("@" + re.escape(name) for _, name in targets) + r")(?![\w-])") if targets else None
     by_name = {name: {"id": user_id, "name": name} for user_id, name in targets}
     out = []
-    for part in pattern.split(text) if pattern else [text]:
-        if not part:
-            continue
-        out.append(("at", by_name[part[1:]]) if part.startswith("@") and part[1:] in by_name else ("text", part))
-    if targets and not any(kind == "at" for kind, _ in out):
+    matched_ids = set()
+    if not pattern:
+        return [("text", text)] if text else []
+    excluded = _mention_excluded_spans(text)
+    cursor = 0
+    for match in pattern.finditer(text):
+        if match.start() > cursor:
+            out.append(("text", text[cursor:match.start()]))
+        raw = match.group(0)
+        cursor = match.end()
+        mention = by_name.get(raw[1:])
+        protected = any(start <= match.start() < end for start, end in excluded)
+        if mention and not protected and mention["id"] == AT_ALL_ID and AT_ALL_ID in matched_ids:
+            mention = None
+        if mention and not protected:
+            matched_ids.add(mention["id"])
+        out.append(("at", mention) if mention and not protected else ("text", raw))
+    if cursor < len(text):
+        out.append(("text", text[cursor:]))
+    if any(user_id != AT_ALL_ID and user_id not in matched_ids for user_id, _ in targets):
         raise ValueError("write @name in text for every person to mention")
     return out
 
@@ -2796,7 +3495,6 @@ _INLINE_RE = re.compile(
     r"|(?<![A-Za-z0-9_])_(?P<italic_under>[^\s_\n](?:[^_\n]*[^\s_\n])?)_(?![A-Za-z0-9_])"
     r"|~~(?P<strike>[^\s~\n](?:[^~\n]*[^\s~\n])?)~~"
 )
-_INLINE_CODE_STYLE = {"backgroundColor": "#eff0f1", "color": "#1f2329"}
 
 
 def _is_fence_open(line):
@@ -2851,7 +3549,7 @@ def _safe_http_url(url):
 def _make_inline_parser(targets=()):
     mention_re = re.compile("(" + "|".join("@" + re.escape(name) for _, name in targets) + r")(?![\w-])") if targets else None
     by_name = {name: {"id": user_id, "name": name} for user_id, name in targets}
-    state = {"matched_at": False, "has_rich": False, "has_markdown": False}
+    state = {"matched_ids": set(), "has_rich": False, "has_markdown": False}
 
     def split_mentions(segment, style="text"):
         if not segment:
@@ -2865,10 +3563,13 @@ def _make_inline_parser(targets=()):
         for part in mention_re.split(segment):
             if not part:
                 continue
-            if part.startswith("@") and part[1:] in by_name:
-                state["matched_at"] = True
+            target = by_name.get(part[1:]) if part.startswith("@") else None
+            if target and target["id"] == AT_ALL_ID and AT_ALL_ID in state["matched_ids"]:
+                nodes.append((style, part))
+            elif target:
+                state["matched_ids"].add(target["id"])
                 state["has_rich"] = True
-                nodes.append(("at", by_name[part[1:]]))
+                nodes.append(("at", target))
             else:
                 nodes.append((style, part))
         return nodes
@@ -2965,14 +3666,14 @@ def _line_has_mention(line, mention_re):
     return pos < len(line) and bool(mention_re.search(line[pos:]))
 
 
-def parse_markdown_rich_text(text, mentions=()):
+def parse_markdown_rich_text(text, mentions=(), at_all=False):
     """Parse common Markdown plus explicit mentions into an intermediate Feishu rich-text tree.
 
     Returns (blocks, inner_text, has_rich, has_markdown). Plain text without mentions or Markdown formatting keeps
     has_rich=False so callers stay on the original single-TEXT fast path; has_markdown distinguishes messages that
     carry Markdown formatting (sent as Feishu POST type=2 with empty title) from mentions-only TEXT (type=4).
     """
-    targets = _validate_mentions(mentions) if mentions else []
+    targets = _mention_targets(mentions, at_all)
     _, state, parse_inline = _make_inline_parser(targets)
 
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
@@ -3065,7 +3766,7 @@ def parse_markdown_rich_text(text, mentions=()):
         blocks.append(("line", parse_inline(line)))
         i += 1
 
-    if targets and not state["matched_at"]:
+    if any(user_id != AT_ALL_ID and user_id not in state["matched_ids"] for user_id, _ in targets):
         raise ValueError("write @name in text for every person to mention")
 
     def inline_plain(nodes):
@@ -3254,7 +3955,8 @@ def _rich_text_emitters(req, L, ids, as_post=False):
         element = rich.elements.dictionary[element_id]
         element.tag = tag
         # Feishu's server-side proto2 schema requires RichTextElement.property to be present on the wire even when
-        # the serialized property message is empty (e.g. ParagraphProperty) or a MARKDOWN(49) payload.
+        # the serialized property message is empty (e.g. ParagraphProperty, QuoteProperty, CodeProperty) or a
+        # MARKDOWN(49) payload.
         if prop_bytes is not None:
             element.property = prop_bytes
         if style:
@@ -3274,10 +3976,11 @@ def _rich_text_emitters(req, L, ids, as_post=False):
             m = node[1]
             eid = add_element(5, rte.AtProperty(userId=m["id"], content="@" + m["name"]).SerializeToString(), top=top)
             rich.atIds.append(eid)
-            user_id = int(m["id"])
-            if user_id not in notified:
-                req.atUserIdList.append(user_id)
-                notified.add(user_id)
+            if m["id"] != AT_ALL_ID:
+                user_id = int(m["id"])
+                if user_id not in notified:
+                    req.atUserIdList.append(user_id)
+                    notified.add(user_id)
             return eid
         if kind == "bold":
             return add_element(1, rte.TextProperty(content=node[1]).SerializeToString(), style={"fontWeight": "bold"}, top=top)
@@ -3298,11 +4001,13 @@ def _rich_text_emitters(req, L, ids, as_post=False):
                 top=top,
             )
         if kind == "code":
-            return add_element(1, rte.TextProperty(content=node[1]).SerializeToString(), style=_INLINE_CODE_STYLE, top=top)
+            child_id = add_element(1, rte.TextProperty(content=node[1]).SerializeToString(), top=False)
+            return add_element(30, rte.CodeProperty().SerializeToString(), child_ids=[child_id], top=top)
         if kind == "badge":
             return add_element(1, rte.TextProperty(content=node[1]).SerializeToString(), style=_BADGE_TONES[node[2]], top=top)
         if kind == "styled":
             st = {}
+            has_code = False
             for name in node[2]:
                 if name == "bold":
                     st["fontWeight"] = "bold"
@@ -3313,13 +4018,16 @@ def _rich_text_emitters(req, L, ids, as_post=False):
                 elif name == "lineThrough":
                     st["textDecoration"] = "lineThrough"
                 elif name == "code":
-                    st.update(_INLINE_CODE_STYLE)
+                    has_code = True
+            if has_code:
+                child_id = add_element(1, rte.TextProperty(content=node[1]).SerializeToString(), style=st or None, top=False)
+                return add_element(30, rte.CodeProperty().SerializeToString(), child_ids=[child_id], top=top)
             return add_element(1, rte.TextProperty(content=node[1]).SerializeToString(), style=st or None, top=top)
         if kind == "link":
             label, url = node[1], node[2]
             styles = {"bold": {"fontWeight": "bold"}, "italic": {"fontStyle": "italic"},
                       "bold_italic": {"fontWeight": "bold", "fontStyle": "italic"},
-                      "strike": {"textDecoration": "lineThrough"}, "code": _INLINE_CODE_STYLE}
+                      "strike": {"textDecoration": "lineThrough"}}
             style = styles.get(node[3]) if len(node) > 3 else None
             eid = add_element(6, rte.AnchorProperty(href=url, content=label, textContent=label).SerializeToString(),
                               style=style, top=top)
@@ -3378,10 +4086,10 @@ def _populate_rich_text(req, blocks, inner_text, L, P, ids, as_post=False):
     return used_tags
 
 
-def _populate_markdown_rich_text(req, text, mentions, inner_text, L, ids):
+def _populate_markdown_rich_text(req, text, mentions, inner_text, L, ids, at_all=False):
     """Populate POST type=2 with native MARKDOWN(49), mixing P(3)+AT(5) only on explicit mention lines."""
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    targets = _validate_mentions(mentions) if mentions else []
+    targets = _mention_targets(mentions, at_all)
     rich, rte, used_tags, add_element, _, wrap_paragraph = _rich_text_emitters(req, L, ids, as_post=True)
 
     def emit_markdown(md_text):
@@ -3414,13 +4122,17 @@ def _populate_markdown_rich_text(req, text, mentions, inner_text, L, ids):
         flush_separator_for_p()
         prev_p_id = wrap_paragraph(nodes, top=True)
 
+    def emit_quote(nodes):
+        nonlocal prev_p_id
+        flush_separator_for_p()
+        p_id = wrap_paragraph(nodes, top=False)
+        add_element(29, rte.QuoteProperty().SerializeToString(), child_ids=[p_id], top=True)
+        prev_p_id = None
+
     def render_mention_line(line):
         hm = _HEADING_RE.match(line)
         if hm:
             return parse_inline(hm.group(1), default_style="bold")
-        qm = _QUOTE_RE.match(line)
-        if qm:
-            return [("text", "> ")] + parse_inline(qm.group(1))
         if not _HR_RE.match(line):
             um = _UL_RE.match(line)
             if um:
@@ -3460,7 +4172,11 @@ def _populate_markdown_rich_text(req, text, mentions, inner_text, L, ids):
             i = j
             continue
         if _line_has_mention(line, mention_re):
-            emit_p(render_mention_line(line))
+            qm = _QUOTE_RE.match(line)
+            if qm:
+                emit_quote(parse_inline(qm.group(1)))
+            else:
+                emit_p(render_mention_line(line))
         else:
             md_lines.append(line)
         i += 1

@@ -13,10 +13,12 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/aisearch"
 	"github.com/nwverse/persona/server/internal/assistant/closeoutgate"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/matter/gate"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
+	"github.com/nwverse/persona/server/internal/assistant/task/orphans"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
@@ -59,6 +61,7 @@ type recordedFinding struct {
 	investigationFinding
 	Disposition         findingDisposition            `json:"disposition,omitempty"`
 	ReportedAt          time.Time                     `json:"reported_at"`
+	BindingVersion      uint64                        `json:"binding_version,omitempty"`
 	OwnerAbandonments   map[string]db.TodoDecisionRow `json:"owner_abandoned_follow_ups,omitempty"`
 	DeletedAbandonments map[string]string             `json:"deleted_abandoned_follow_ups,omitempty"`
 }
@@ -112,12 +115,6 @@ func hasFindingDropOption(options []DecisionOption) bool {
 	return slices.ContainsFunc(options, func(o DecisionOption) bool { return len(o.DropsFindings) > 0 })
 }
 
-// Treat every answer on a drop card (including Keep) as owner-only.
-func findingDropCard(question string, options []DecisionOption) bool {
-	_, legacy := taskapp.FindingDropIDs(question)
-	return hasFindingDropOption(options) || legacy
-}
-
 // Recheck at settlement too. A new report can reuse an ID while a card is open.
 func validateFindingDropOptions(t Todo, options []DecisionOption, asked time.Time) error {
 	v := t.Supervision
@@ -153,8 +150,8 @@ func (r *investigationFindings) current(t Todo, v *Supervision) bool {
 // Successive reports add and update findings by id; omitting an earlier finding
 // never removes it. A changed finding has to be disposed of again.
 func (s *Service) recordInvestigationFindings(ctx context.Context, t Todo, worker SessionRef, in []investigationFinding, now time.Time) (uint64, error) {
-	s.reviewDismissals.actions.acquire(t.ID)
-	defer s.reviewDismissals.actions.release(t.ID)
+	turn := s.accept.BeginTurn(t.ID)
+	defer turn.End()
 	readonly, readErr := s.readonlyStage(ctx, t.ID)
 	if readErr != nil {
 		return 0, readErr
@@ -193,6 +190,7 @@ func (s *Service) recordInvestigationFindings(ctx context.Context, t Todo, worke
 			}
 			next := recordedFinding{investigationFinding: f, ReportedAt: now.UTC()}
 			if i >= 0 {
+				next.BindingVersion = r.Items[i].BindingVersion + 1
 				r.Items[i] = next
 			} else {
 				r.Items = append(r.Items, next)
@@ -243,7 +241,19 @@ func (r *investigationFindings) review(t Todo, v *Supervision, in findingReview,
 			return d.ID, d.FollowUp, d.FollowUps, d.WaitTarget, d.Done, d.Drop, d.NeedsUser
 		},
 		func(idx int, followUp string, followUps []string, waitTarget, done, drop, needsUser string) {
-			r.Items[idx].Disposition = findingDisposition{ID: ids[idx], FollowUp: followUp, FollowUps: followUps, WaitTarget: waitTarget, Done: done, Drop: drop, NeedsUser: needsUser}
+			prevIDs := r.Items[idx].Disposition.followUpIDs()
+			nextDisp := findingDisposition{ID: ids[idx], FollowUp: followUp, FollowUps: followUps, WaitTarget: waitTarget, Done: done, Drop: drop, NeedsUser: needsUser}
+			nextIDs := nextDisp.followUpIDs()
+			if !slices.Equal(prevIDs, nextIDs) {
+				r.Items[idx].BindingVersion++
+				for _, oldID := range prevIDs {
+					if !slices.Contains(nextIDs, oldID) {
+						delete(r.Items[idx].OwnerAbandonments, oldID)
+						delete(r.Items[idx].DeletedAbandonments, oldID)
+					}
+				}
+			}
+			r.Items[idx].Disposition = nextDisp
 		})
 	if err != nil {
 		return err
@@ -285,18 +295,18 @@ func (s *Service) todoAgentPositivelyStopped(ctx context.Context, a TodoAgent) b
 	}
 	return s.todoAgentConfirmedMissing(ctx, a)
 }
-func orphanCoversAgent(o TodoOrphan, a TodoAgent) bool {
-	return taskapp.OrphanCoversAgent(o.key, a.MachineID, a.SessionID)
+func orphanCoversAgent(o orphans.Observation, a TodoAgent) bool {
+	return taskapp.OrphanCoversAgent(o.Key(), a.MachineID, a.SessionID)
 }
 func (s *Service) todoAgentLiveListed(ctx context.Context, a TodoAgent) bool {
-	return s.todoAgentLiveListedAt(ctx, a, false, TodoOrphan{}, time.Now())
+	return s.todoAgentLiveListedAt(ctx, a, false, orphans.Observation{}, time.Now())
 }
-func (s *Service) todoAgentLiveListedAt(ctx context.Context, a TodoAgent, hasOrphan bool, o TodoOrphan, now time.Time) bool {
+func (s *Service) todoAgentLiveListedAt(ctx context.Context, a TodoAgent, hasOrphan bool, o orphans.Observation, now time.Time) bool {
 	if !slices.ContainsFunc(s.devices(ctx), func(d Device) bool { return d.ID == a.MachineID && d.Reachable }) {
 		return true
 	}
 	connected := s.models().DeviceConnectedAt(a.MachineID)
-	if lifecycleapi.AgentReconnectWaitOpen(connected, o.observed, now, orphanReconnectWait, hasOrphan) {
+	if lifecycleapi.AgentReconnectWaitOpen(connected, o.Observed(), now, orphanReconnectWait, hasOrphan) {
 		return true
 	}
 	list, err := s.sessions(ctx, a.MachineID)
@@ -320,7 +330,7 @@ func (s *Service) todoAgentLiveListedAt(ctx context.Context, a TodoAgent, hasOrp
 	if s.todoAgentConfirmedMissing(ctx, a) {
 		return false
 	}
-	if hasOrphan && (o.Reason == orphanClosed || o.Reason == orphanError) && orphanCoversAgent(o, a) &&
+	if hasOrphan && (o.Reason() == orphanClosed || o.Reason() == orphanError) && orphanCoversAgent(o, a) &&
 		agentGone(orphanAgent{machine: a.MachineID, session: a.SessionID, reachable: true, listed: false, connected: connected}, now) == orphanClosed {
 		return false
 	}
@@ -339,13 +349,13 @@ func (s *Service) investigationWorkerGone(ctx context.Context, t Todo) ([]TodoAg
 	if !slices.ContainsFunc(active, func(a TodoAgent) bool { return !s.todoAgentPositivelyStopped(ctx, a) }) {
 		return active, true
 	}
-	o, ok := s.orphanOf(t.ID)
-	if !ok || (o.Reason != orphanClosed && o.Reason != orphanError) {
+	o, ok := s.orphans.Snapshot(t.ID)
+	if !ok || (o.Reason() != orphanClosed && o.Reason() != orphanError) {
 		return nil, false
 	}
 	now := time.Now()
 	for _, a := range active {
-		if !o.Since.IsZero() && a.LinkedAt.After(o.Since) || !orphanCoversAgent(o, a) || s.todoAgentLiveListedAt(ctx, a, true, o, now) {
+		if !o.Since().IsZero() && a.LinkedAt.After(o.Since()) || !orphanCoversAgent(o, a) || s.todoAgentLiveListedAt(ctx, a, true, o, now) {
 			return nil, false
 		}
 	}
@@ -432,12 +442,12 @@ func (s *Service) investigationDecisionMatches(ctx context.Context, parent Todo,
 	if !ok || target.ID == parent.ID || target.PartOf != parent.ID || target.Cancelled() {
 		return false
 	}
-	ask, ok := s.askCopy(target.ID)
-	if !ok || !decideAsk(&ask) || ask.Superseded || acceptAskStale(&ask, target) ||
+	ask, ok := s.accept.Ask(target.ID)
+	if !ok || !ask.IsDecision() || ask.Superseded || ask.Stale(taskFacts(target)) ||
 		(ask.Reason != f.Next && ask.Headline != f.Next) || ask.AskedAt.Before(f.ReportedAt.Truncate(time.Microsecond)) {
 		return false
 	}
-	if allowOpen && target.Supervision.state(target) == reviewNeedsUser && decisionOpen(&ask, target) {
+	if allowOpen && target.Supervision.state(target) == reviewNeedsUser && ask.Open(taskFacts(target)) {
 		return true
 	}
 	if ask.AcceptedAt.IsZero() {
@@ -630,9 +640,9 @@ func (s *Service) investigationSupervisorName(ctx context.Context, v *Supervisio
 		return i18n.ErrEnglish("assistant-feishu_cards.main_chat")
 	}
 	leader := s.supervisionRoleOf(ctx, id).IsLeader()
-	var d direction
+	var d directionowner.Direction
 	if seat, _ := s.activeSupervisor(ctx, id); seat.IsDirection() {
-		d, _, _ = s.directionSnapshot(ctx, id)
+		d, _, _ = s.directions().Snapshot(ctx, id)
 	}
 	// Match the main-chat fallback in canReviewLedger for legacy assignments.
 	if leader && d.Outside != nil || !leader && !v.assigned() {
@@ -641,8 +651,8 @@ func (s *Service) investigationSupervisorName(ctx context.Context, v *Supervisio
 		}
 		return nil
 	}
-	titles, _ := s.conversationTitles()
-	name := oneLine(cmp.Or(s.directionNames(ctx, cfg, titles, true)[id], titles[id].title))
+	titles, _ := s.titles.Snapshot()
+	name := oneLine(cmp.Or(s.directionNames(ctx, cfg, titles, true)[id], titles[id].Title()))
 	if name == "" || name == id {
 		if c, ok := s.session(ctx, cmp.Or(d.MachineID, cfg.MachineID), id); ok && c.Assistant && !c.IsDeleted() {
 			name = oneLine(searchTitleOf(c, cfg.Main))
@@ -670,9 +680,9 @@ func (s *Service) findingsTakeoverSupervisor(ctx context.Context, self string, t
 		return "", false
 	}
 	archived, archErr := s.archive().Snapshot(ctx)
-	var d direction
+	var d directionowner.Direction
 	if seat, _ := s.activeSupervisor(ctx, sup); seat.IsDirection() {
-		d, _, _ = s.directionSnapshot(ctx, sup)
+		d, _, _ = s.directions().Snapshot(ctx, sup)
 	}
 	if decided, allowed := taskapp.FindingsTakeoverStoreUnavailable(archErr != nil, archErr == nil && archived.Has(sup), d.Outside != nil, false, false, false); decided {
 		return origSup, allowed
@@ -952,7 +962,7 @@ func (v *Supervision) handoffOnly() *Supervision {
 	if len(items) == 0 {
 		return nil
 	}
-	return &Supervision{Investigation: &investigationFindings{Items: items}}
+	return &Supervision{Investigation: &investigationFindings{Version: v.Investigation.Version, Confirmed: v.Investigation.Confirmed, Items: items}}
 }
 func (s *Service) visitInvestigationFindingsLocked(fn func(parentID string, items []recordedFinding)) {
 	for _, t := range s.todos.todos {
@@ -1105,7 +1115,7 @@ func (s *Service) markCloseBlockers(ctx context.Context, f *projection.Facts, li
 	if live.closedForGood() {
 		return
 	}
-	if !lifecycleapi.HasOwnerOutsideWithdraw(ctx) && s.outsideBackingPending(live.ID) {
+	if !lifecycleapi.HasOwnerOutsideWithdraw(ctx) && s.accept.OutsideWaits(live.ID) {
 		f.OutsideDecisionPending = true
 		return
 	}
@@ -1143,7 +1153,7 @@ const (
 // notifySupervisorInvestigationReviewBlocked emits a deduped supervisor handoff wake
 // when an owner Pass/close/delete is legitimately blocked by unconfirmed or stale
 // investigation findings, since only the supervisor can confirm findings via task_review.
-// Callers must NOT hold s.accept.mu, s.todos.writing, s.todos.mu, or s.supervise.mu.
+// Callers must NOT hold s.todos.writing, s.todos.mu, or s.supervise.mu.
 func (s *Service) notifySupervisorInvestigationReviewBlocked(ctx context.Context, t Todo, err error) {
 	if !isInvestigationReviewRequiredError(err) || t.DoneAt != nil || t.Supervision == nil || t.Supervision.Investigation == nil {
 		return
