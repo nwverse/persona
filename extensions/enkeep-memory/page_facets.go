@@ -1387,7 +1387,7 @@ func (a *app) cardPage(t tr, st *store.State, s page, who string) *wire.View {
 	}
 	v.Sections = append(v.Sections, wire.Section{
 		Title: t.s("综合画像总览（仅供参考）", "Portrait summary (for reference only)"),
-		Footer: t.s("仅在插件页与 私人维度私有通道可见，不直接写入对外草稿。",
+		Footer: t.s("仅在插件页与人物关系的私人通道可见，不直接写入对外草稿。",
 			"Visible only here and via the relationships scene-gated channel; never pasted into outbound drafts."),
 		Items: sumItems,
 	})

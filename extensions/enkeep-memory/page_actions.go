@@ -796,7 +796,10 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 			st.PersonMerges = slices.DeleteFunc(st.PersonMerges, func(m entry.PersonMerge) bool { return m.ID == id })
 			return false, nil
 		})
-		toast, s.Open = t.s("拆开了", "Split"), ""
+		toast = t.s("拆开了", "Split")
+		if !popPage(s) {
+			*s = page{Tab: tabPeople}
+		}
 	case act == "people:add" || strings.HasPrefix(act, "people:addone:") || strings.HasPrefix(act, "people:remove:"):
 		who, choice := values["add_person"], people.Added
 		switch {

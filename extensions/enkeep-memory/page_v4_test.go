@@ -104,6 +104,11 @@ func act(t *testing.T, a *app, s page, action string, values map[string]string, 
 	if err != nil {
 		t.Fatal(err)
 	}
+	if res.View != nil {
+		if err := wire.CheckView(res.View); err != nil {
+			t.Fatalf("action %s from page %+v returns an invalid view: %v", action, s, err)
+		}
+	}
 	var next page
 	if res.View != nil {
 		_ = json.Unmarshal([]byte(res.View.State), &next)

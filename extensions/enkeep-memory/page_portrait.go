@@ -332,13 +332,18 @@ func (a *app) portraitClaimPage(t tr, st *store.State, id string, states ...page
 	v.Sections = append(v.Sections, wire.Section{Title: t.s("操作", "Actions"), Items: acts})
 
 	var evidence []entry.Evidence
+	var quoteValues []portrait.PortraitQuote
 	for _, q := range cl.Quotes {
 		if strings.TrimSpace(q.Text) == "" {
 			continue
 		}
-		ev, ok := portrait.ResolveQuoteEvidence(st, *cl, q)
+		quoteValues = append(quoteValues, q)
+	}
+	resolved := portrait.ResolveQuoteEvidenceForClaim(st, *cl, quoteValues)
+	for i, q := range quoteValues {
+		ev, ok := resolved[i].Evidence, resolved[i].Found
 		if !ok {
-			ev = entry.Evidence{Source: q.Source, Ref: q.Ref, Day: q.Day, Role: "unverified"}
+			ev = entry.Evidence{Source: q.Source, Day: q.Day, Role: "unverified"}
 		}
 		ev.Quote, ev.QuoteRef = q.Text, ""
 		evidence = append(evidence, ev)
