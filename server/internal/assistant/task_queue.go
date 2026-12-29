@@ -128,7 +128,7 @@ func (s *Service) queueAdmissionRefusal(planID string, i int, t PlanTask, err er
 	// The current refusal and the last saved refusal must both be resource lines. The notice's durable
 	// fingerprint covers the entire queue stretch, so changed readings or a restart cannot repeat it.
 	if before != nil && admissionline.ResourceRefusal(before.Key) && admissionline.ResourceRefusal(q.Key) && denied.recommended != "" && !t.canReroute() {
-		s.noticeAdmissionWait(ctx, planID, t, q, now)
+		s.noticeAdmissionWait(ctx, planID, t, q, now, "assistant-tasks.admission_queue_supervision")
 	}
 }
 
@@ -155,27 +155,10 @@ func admissionWaitKey(planID string, q *TaskQueue) string {
 	return startfailure.AdmissionWaitKey(planID, q.QueuedAt)
 }
 
-func (s *Service) noticeAdmissionWait(ctx context.Context, planID string, t PlanTask, q TaskQueue, at time.Time) {
+func (s *Service) noticeAdmissionWait(ctx context.Context, planID string, t PlanTask, q TaskQueue, at time.Time, detailKey string) {
 	todo, ok := s.todoNow(t.TodoID)
 	if !ok || todo.Supervision == nil || todo.DoneAt != nil || todo.Cancelled() {
 		return
-	}
-	s.signal(superviseSignal{Todo: t.TodoID, Kind: sigAdmissionWait, Machine: t.Machine,
-		Key: admissionWaitKey(planID, &q), At: at,
-		Detail: i18n.T(s.lang(ctx), "assistant-tasks.admission_queue_supervision", i18n.Args{"reason": q.Reason}),
-	})
-}
-
-// noticeQueuedCapacityWait is the 30-minute notice for an uncapped capacity stretch. Pinned tasks keep the
-// "selected computer refused" copy; movable and automatic-placement tasks have no selected computer.
-func (s *Service) noticeQueuedCapacityWait(ctx context.Context, planID string, t PlanTask, q TaskQueue, at time.Time) {
-	todo, ok := s.todoNow(t.TodoID)
-	if !ok || todo.Supervision == nil || todo.DoneAt != nil || todo.Cancelled() {
-		return
-	}
-	detailKey := "assistant-tasks.admission_queue_waiting_supervision"
-	if !t.canReroute() && q.Key != pendingPlacementQueueKey {
-		detailKey = "assistant-tasks.admission_queue_supervision"
 	}
 	s.signal(superviseSignal{Todo: t.TodoID, Kind: sigAdmissionWait, Machine: t.Machine,
 		Key: admissionWaitKey(planID, &q), At: at,
@@ -226,8 +209,7 @@ func (s *Service) prerequisiteQueueSignalHolds(ctx context.Context, t Todo, g su
 func (s *Service) admissionWaitSignalHolds(ctx context.Context, t Todo, g superviseSignal) (holds bool, err error) {
 	p, i, err := s.currentPlanAssignment(ctx, t)
 	if errors.Is(err, errTaskNotInPlan) || errors.Is(err, errPlanNotFound) {
-		// An automatic-placement task is queued before its Agent/plan binding, so locate its pending queue by the
-		// durable fingerprint instead of the plan assignment.
+		// Automatic placement queues before Agent binding; match its pending queue by fingerprint.
 		if pp, _, pt, ok := s.findPendingPlacementTask(ctx, t.ID); ok && pt.Queue != nil &&
 			admissionWaitKey(pp.ID, pt.Queue) == g.Key && (t.ReopenedAt == nil || !t.ReopenedAt.After(pt.Queue.QueuedAt)) {
 			return true, nil
@@ -238,8 +220,7 @@ func (s *Service) admissionWaitSignalHolds(ctx context.Context, t Todo, g superv
 		return false, err
 	}
 	task := p.Tasks[i]
-	// The fingerprint is the queue episode, so a reroute that keeps the same wait stretch is still valid; only a
-	// cleared/replaced queue (or a reopened todo) drops the signal.
+	// The fingerprint covers the queue episode; a cleared queue or reopened todo drops the signal.
 	return p.State == planStarted && task.Queue != nil &&
 		(t.ReopenedAt == nil || !t.ReopenedAt.After(task.Queue.QueuedAt)) &&
 		admissionWaitKey(p.ID, task.Queue) == g.Key, nil
@@ -419,11 +400,13 @@ func (s *Service) sweepAdmissionQueue(ctx context.Context) {
 			}
 			continue
 		}
-		// An uncapped capacity wait that reached the old deadline tells the supervisor once for this stretch; the
-		// fingerprint and durable dedupe cover later sweeps and restarts, and flexible/auto-placement waits are valid
-		// while the same queue episode is still recorded.
+		// Notify once per uncapped capacity stretch; the fingerprint and durable dedupe cover sweeps and restarts.
 		if admissionline.CapacityRefusal(q.Key) && now.Sub(q.QueuedAt) >= admissionQueueMaxWait {
-			s.noticeQueuedCapacityWait(cctx, p.ID, pt, *q, now)
+			detailKey := "assistant-tasks.admission_queue_waiting_supervision"
+			if !pt.canReroute() {
+				detailKey = "assistant-tasks.admission_queue_supervision"
+			}
+			s.noticeAdmissionWait(cctx, p.ID, pt, *q, now, detailKey)
 		}
 		if s.runtimeBusyExpired(cctx, q, now) {
 			s.failQueuedStart(cctx, p, i, pt, q)
@@ -531,9 +514,8 @@ func (s *Service) admissionLineClear(ctx context.Context, now time.Time, pt Plan
 	return false
 }
 
-// queueBounded says the generic attempt and time bounds apply. Capacity waits (machine resources, direction, group
-// and resource lock) have no cap of their own; prerequisite, quota, workspace, placement, blocker and busy-runtime
-// waits manage their own.
+// queueBounded says the generic bounds apply. Capacity waits (resources, direction, group, resource lock) are
+// uncapped; prerequisite, quota, workspace, placement, blocker and busy-runtime waits manage their own.
 func queueBounded(q *TaskQueue) bool {
 	return !admissionline.CapacityRefusal(q.Key) && q.Key != requestGateKey && q.Key != gatewayQuotaWaitKey && q.Key != workspaceQueueKey &&
 		q.Key != pendingPlacementQueueKey && q.Key != blockerWaitQueueKey && q.Key != budgetPauseQueueKey && !runtimeBusyWaitKey(q.Key)
