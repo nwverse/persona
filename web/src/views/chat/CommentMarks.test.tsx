@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { pinDraftPreview } from "../../test/composer-placements";
-import { act, StrictMode, useRef, type ComponentProps } from "react";
+import { act, StrictMode, useCallback, useRef, useState, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { currentLanguage, t } from "../../i18n";
@@ -1061,5 +1061,175 @@ describe("CommentMarks multi-instance CSS.highlights coordination", () => {
       entry.host.querySelector<HTMLButtonElement>('[data-comment-pin="1"]')!.click();
     });
     expect(document.querySelector("[data-comment-bar]")).toBeNull();
+  });
+
+  it("keeps unfocused selection bar open on scrollbar drag, moves on content resize, docks when virtualized, and jumps via visitMessage", async () => {
+    await overlay.preloadCommentBar();
+    Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 800, configurable: true });
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === "(any-pointer: fine)",
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    }));
+    const resizeCallbacks: ResizeObserverCallback[] = [];
+    Object.defineProperty(globalThis, "ResizeObserver", {
+      configurable: true,
+      writable: true,
+      value: class CapturingResizeObserver {
+        cb: ResizeObserverCallback;
+        constructor(cb: ResizeObserverCallback) {
+          this.cb = cb;
+          resizeCallbacks.push(cb);
+        }
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    });
+    const origRaf = window.requestAnimationFrame;
+    window.requestAnimationFrame = (cb: FrameRequestCallback) => {
+      cb(0);
+      return 1;
+    };
+    let rect = new DOMRect(320, 140, 90, 18);
+    let includeEmptyTrail = true;
+    Range.prototype.getClientRects = function fakeScrollRects() {
+      const zero = new DOMRect(0, 0, 0, 0);
+      return (includeEmptyTrail ? [rect, zero] : [rect]) as unknown as DOMRectList;
+    };
+    const visit = vi.fn();
+    try {
+      const key = "test-unfocused-scroll-dock-and-scrollbar";
+      const entry = mountPane(<ChatPane draftKey={key} itemId="m1" text="Selected passage in a long streaming chat." visitMessage={visit} />);
+      const scroller = entry.host.firstElementChild as HTMLDivElement;
+      scroller.getBoundingClientRect = () => new DOMRect(260, 48, 1020, 612);
+      Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: 2400 });
+      Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 612 });
+      Object.defineProperty(scroller, "offsetWidth", { configurable: true, value: 1020 });
+      Object.defineProperty(scroller, "clientWidth", { configurable: true, value: 1006 });
+
+      const textNode = scroller.querySelector("p")!.firstChild as Text;
+      const range = document.createRange();
+      range.setStart(textNode, 0);
+      range.setEnd(textNode, 16);
+      const sel = document.getSelection()!;
+      sel.removeAllRanges();
+      sel.addRange(range);
+      act(() => document.dispatchEvent(new Event("selectionchange")));
+
+      const bar = () => document.querySelector<HTMLElement>("[data-comment-bar]");
+      expect(bar()).not.toBeNull();
+      expect(bar()!.dataset.docked).toBeUndefined();
+      const startTop = parseInt(bar()!.style.top, 10);
+
+      // Dragging the scrollbar gutter must not dismiss the floating bar
+      act(() => {
+        scroller.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse", clientX: 1274, clientY: 200 }));
+      });
+      expect(bar()).not.toBeNull();
+
+      // Content height shift without a scroll event still repositions the floating bar
+      includeEmptyTrail = false;
+      act(() => {
+        rect = new DOMRect(320, 260, 90, 18);
+        for (const cb of resizeCallbacks) cb([], {} as ResizeObserver);
+      });
+      expect(bar()!.dataset.docked).toBeUndefined();
+      expect(parseInt(bar()!.style.top, 10)).toBeGreaterThan(startTop);
+
+      // Virtualization detaching the message collapses selection -> bar stays pane-docked and Back to quote calls visitMessage
+      act(() => {
+        scroller.querySelector("[data-items]")!.remove();
+        sel.removeAllRanges();
+        document.dispatchEvent(new Event("selectionchange"));
+      });
+      expect(bar()).not.toBeNull();
+      expect(bar()!.dataset.docked).toBe("true");
+      expect(bar()!.dataset.dockMode).toBe("pane");
+      act(() => bar()!.querySelector<HTMLButtonElement>("[data-comment-jump]")!.click());
+      expect(visit).toHaveBeenCalledTimes(1);
+
+      // Clicking outside the scrollbar gutter dismisses the docked bar and later scrolling does not resurrect it
+      act(() => {
+        scroller.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse", clientX: 500, clientY: 200 }));
+      });
+      expect(bar()).toBeNull();
+      act(() => scroller.dispatchEvent(new Event("scroll")));
+      expect(bar()).toBeNull();
+    } finally {
+      window.requestAnimationFrame = origRaf;
+    }
+  });
+
+  it("rebinds scroll tracking without remounting when scrollEl swaps to a new container", async () => {
+    await overlay.preloadCommentBar();
+    Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 800, configurable: true });
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === "(any-pointer: fine)",
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    }));
+    const origRaf = window.requestAnimationFrame;
+    window.requestAnimationFrame = (cb: FrameRequestCallback) => {
+      cb(0);
+      return 1;
+    };
+    let rect = new DOMRect(320, 140, 90, 18);
+    Range.prototype.getClientRects = function fakeSwapRects() {
+      return [rect] as unknown as DOMRectList;
+    };
+    try {
+      const key = "test-scroll-el-swap";
+      function SwapPane({ version }: { version: number }) {
+        const scroller = useRef<HTMLDivElement | null>(null);
+        const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
+        const bind = useCallback((el: HTMLDivElement | null) => {
+          scroller.current = el;
+          setScrollEl(el);
+        }, []);
+        return (
+          <ChatActionsContext.Provider value={makeActions(key)}>
+            <div key={version} ref={bind} data-chat-scroll style={{ position: "relative" }}>
+              <div>
+                <div data-items="m1"><p>Swapped scroller words.</p></div>
+              </div>
+            </div>
+            <CommentMarks scroller={scroller} scrollEl={scrollEl} />
+          </ChatActionsContext.Provider>
+        );
+      }
+
+      const entry = mountPane(<SwapPane version={1} />);
+      act(() => entry.root.render(<SwapPane version={2} />));
+      const scroller = entry.host.querySelector<HTMLDivElement>("[data-chat-scroll]")!;
+      scroller.getBoundingClientRect = () => new DOMRect(260, 48, 1020, 612);
+      const textNode = scroller.querySelector("p")!.firstChild as Text;
+      const range = document.createRange();
+      range.setStart(textNode, 0);
+      range.setEnd(textNode, 7);
+      const sel = document.getSelection()!;
+      sel.removeAllRanges();
+      sel.addRange(range);
+      act(() => document.dispatchEvent(new Event("selectionchange")));
+      expect(document.querySelector<HTMLElement>("[data-comment-bar]")!.dataset.docked).toBeUndefined();
+
+      act(() => {
+        rect = new DOMRect(320, -40, 90, 18);
+        scroller.dispatchEvent(new Event("scroll"));
+      });
+      expect(document.querySelector<HTMLElement>("[data-comment-bar]")!.dataset.docked).toBe("true");
+    } finally {
+      window.requestAnimationFrame = origRaf;
+    }
   });
 });
