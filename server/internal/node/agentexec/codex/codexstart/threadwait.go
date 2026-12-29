@@ -72,8 +72,10 @@ func WaitThread(ctx context.Context, pane, cwd, prompt string, began time.Time, 
 	}
 	deadline := now().Add(p.MaxWait)
 	matches := matchingRollouts(pane, cwd, prompt, began, p)
-	for now().Before(deadline) {
-		wait := min(time.Until(deadline), p.Poll)
+	// Use one clock for both the deadline and the next poll. Mixing in
+	// wall time can leave the waiter spinning without observing cancellation.
+	for left := deadline.Sub(now()); left > 0; left = deadline.Sub(now()) {
+		wait := min(left, p.Poll)
 		if wait > 0 && !p.Sleep(ctx, wait) {
 			return "", ctx.Err()
 		}
