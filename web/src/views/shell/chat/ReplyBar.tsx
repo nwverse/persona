@@ -442,12 +442,16 @@ export function MessageMarks({ star, pin }: { star?: StarOrigin; pin?: MessagePi
 }
 
 function usePinControl(pin: MessagePinSource | undefined, text: string, loadFull: (() => Promise<string>) | undefined) {
-  const state = usePinState(pin);
-  if (!pin || !text.trim() || state === "other") return null;
-  const pinned = state === "pinned";
+  const pinned = usePinState(pin) === "pinned";
+  if (!pin || !text.trim()) return null;
   const label = t(pinned ? "chat-messagepins.unpin" : "chat-messagepins.pin");
   const toggle = () => {
     const result = toggleMessagePin(pin, text);
+    if (result.action === "other") {
+      openPanel({ kind: "message", mid: pin.mid, sid: pin.sid, ...result.pin });
+      toast(t("starred.source_unavailable"));
+      return;
+    }
     if (result.action === "limit") {
       toast(t("chat-messagepins.limit_reached", { max: result.max }), "info");
       return;

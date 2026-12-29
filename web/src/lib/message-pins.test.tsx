@@ -49,7 +49,7 @@ describe("message-pins store", () => {
     pinMessage(pin, "Train");
     window.dispatchEvent(new StorageEvent("storage", { key: MESSAGE_PINS_STORAGE_KEY }));
     updatePinnedMessageText(pin.mid, pin.sid, pin.id, "Bus", replacement);
-    toggleMessagePin(replacement, "Train");
+    expect(toggleMessagePin(replacement, "Train")).toMatchObject({ action: "other", pin: { generation: pin.generation } });
     const lines = chatLines([{ id: pin.id, seq: 8, role: "user", kind: "text", text: "Train", input_generation: replacement.generation }]);
     const ticks: NavRailTick[] = [{ id: "seg:8#0", lineId: lines[0].id, seq: 8, ordinal: 1, preview: "Train" }];
     expect(overlayPinnedTicks(ticks, getMessagePins(pin.mid, pin.sid), lines)).toBe(ticks);

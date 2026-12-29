@@ -62,6 +62,7 @@ export type PinMessageResult =
 export type TogglePinResult =
   | { action: "pinned"; pin: MessagePin }
   | { action: "unpinned"; pin: MessagePin }
+  | { action: "other"; pin: MessagePin }
   | { action: "limit"; max: number }
   | { action: "empty" };
 
@@ -233,7 +234,7 @@ export function unpinMessage(mid: string, sid: string, id: string): MessagePin |
 
 export function toggleMessagePin(source: MessagePinSource, text: string, now = Date.now()): TogglePinResult {
   const saved = getMessagePins(source.mid, source.sid).find((p) => p.id === source.id);
-  if (saved && !matchesPin(saved, source.generation, source.ts)) return { action: "empty" };
+  if (saved && !matchesPin(saved, source.generation, source.ts)) return { action: "other", pin: saved };
   const existing = unpinMessage(source.mid, source.sid, source.id);
   if (existing) return { action: "unpinned", pin: existing };
   const result = pinMessage(source, text, now);

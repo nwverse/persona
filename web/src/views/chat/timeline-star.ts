@@ -279,42 +279,32 @@ export function buildTurnStarControl({
             return { text: fallbackText, seq: startSeq, role: isUser ? "user" : "assistant" };
           };
 
+          const input: StarInput = {
+            machine_id: mid,
+            session_id: sid,
+            item_id: rawId,
+            conversation,
+            role: isUser ? "user" : "assistant",
+            source_manager: chat.sourceManager,
+            title: chat.title,
+            speaker: isUser ? "" : chat.speaker,
+            seq: startSeq,
+            text: fallbackText,
+          };
           if (positional || (isUser && numericInputID(rawId))) {
             const resolved = await resolveText();
             if ((positional && !resolved.fp) || !resolved.text) return;
-            void addStar({
-              machine_id: mid,
-              session_id: sid,
-              item_id: rawId,
-              conversation,
-              source_fingerprint: resolved.fp,
-              input_generation: !chat.assistant && numericInputID(rawId) ? resolved.generation : undefined,
-              role: resolved.role,
-              source_manager: chat.sourceManager,
-              title: chat.title,
-              speaker: resolved.role === "user" ? "" : chat.speaker,
-              seq: resolved.seq,
-              written_at: resolved.ts,
-              text: resolved.text,
-            });
+            input.source_fingerprint = resolved.fp;
+            if (!chat.assistant && !positional) input.input_generation = resolved.generation;
+            input.role = resolved.role;
+            input.speaker = resolved.role === "user" ? "" : chat.speaker;
+            input.seq = resolved.seq;
+            input.written_at = resolved.ts;
+            input.text = resolved.text;
+            void addStar(input);
             return;
           }
-
-          void addStar(
-            {
-              machine_id: mid,
-              session_id: sid,
-              item_id: rawId,
-              conversation,
-              role: isUser ? "user" : "assistant",
-              source_manager: chat.sourceManager,
-              title: chat.title,
-              speaker: isUser ? "" : chat.speaker,
-              seq: startSeq,
-              text: fallbackText,
-            },
-            async () => (await resolveText()).text,
-          );
+          void addStar(input, async () => (await resolveText()).text);
         },
       );
     },
