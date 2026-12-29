@@ -49,9 +49,7 @@ func firstNonEmpty(values ...string) string {
 
 func newOpID() string {
 	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "00000000-0000-4000-8000-000000000000"
-	}
+	_, _ = rand.Read(b[:]) // Never fails since Go 1.24. A fixed fallback id would replay another write's receipt.
 	// RFC 4122 version 4 / variant 10xx; the hub validates X-Persona-Op-Id as a UUID.
 	b[6] = (b[6] & 0x0f) | 0x40
 	b[8] = (b[8] & 0x3f) | 0x80
