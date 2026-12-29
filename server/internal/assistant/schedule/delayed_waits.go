@@ -249,7 +249,11 @@ func sameReceiptBinding(a, b DelayedWait) bool {
 		a.Receipt.ReconnectConfirm == b.Receipt.ReconnectConfirm && a.Receipt.ConnAt.Equal(b.Receipt.ConnAt)
 }
 
-func (s *Component) ClaimDelayedWait(ctx context.Context, id, token string, now time.Time) (claimed DelayedWait, ok bool, err error) {
+func (s *Component) ClaimDelayedWait(ctx context.Context, id, token string, now time.Time) (DelayedWait, bool, error) {
+	return s.claimDelayedWait(ctx, id, token, now, nil)
+}
+
+func (s *Component) claimDelayedWait(ctx context.Context, id, token string, now time.Time, match func(DelayedWait) bool) (claimed DelayedWait, ok bool, err error) {
 	err = s.UpdateDelayedWaits(ctx, func(doc *DelayedWaitDoc) (bool, error) {
 		claimed, ok = DelayedWait{}, false
 		for i := range doc.Waits {
@@ -258,7 +262,7 @@ func (s *Component) ClaimDelayedWait(ctx context.Context, id, token string, now 
 				continue
 			}
 			claimed = *w
-			if w.Claim != "" || w.Unknown || w.At.After(now) {
+			if w.Claim != "" || w.Unknown || w.At.After(now) || match != nil && !match(*w) {
 				return false, nil
 			}
 			w.Claim = token
