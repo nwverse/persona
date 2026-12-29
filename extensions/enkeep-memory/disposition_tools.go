@@ -126,7 +126,7 @@ func (a *app) correctionListTool(raw json.RawMessage) (string, error) {
 					"status": r.Status, "confirmed_by": r.ConfirmedBy, "confirmed_at": r.ConfirmedAt,
 					"hard_reason": r.HardReason, "revision": r.Revision, "user_edited": r.UserEdited,
 					"user_confirmed_text": r.UserConfirmedText, "scope": r.Scope}
-				corrs := settle.SelectClaimsCorrections(corrEvents, r.ID, settle.DefaultCorrectionGroupID)
+				corrs, _ := settle.SelectClaimsCorrections(corrEvents, r.ID, settle.DefaultCorrectionGroupID)
 				if executors, ok := settle.SupervisorExecutors(corrs); ok {
 					item["who"] = map[string]any{"mode": "limited", "executors": executors}
 				}
