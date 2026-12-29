@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func TestConnectorCallContextOriginDeviceLifecycle(t *testing.T) {
@@ -19,7 +20,7 @@ func TestConnectorCallContextOriginDeviceLifecycle(t *testing.T) {
 	s, _, _ := infoUseService(t)
 
 	// Initially empty
-	send := func(text, device string) {
+	send := func(text string, device wireids.DeviceID) {
 		t.Helper()
 		params := map[string]any{}
 		if text != "" {
@@ -70,9 +71,11 @@ func TestConnectorCallContextOriginDeviceLifecycle(t *testing.T) {
 }
 
 func TestConnectorCallerRoles(t *testing.T) {
-	s, f := directionRouteEnv(t, "lead", "closed")
+	e := directionEnv(t, &memStore{})
+	s, f := e.s, e.f
 	ctx, now := t.Context(), time.Now()
-	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead", "closed"} })
+	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
+	e.leaders("lead", "closed")
 	s.directions.mu.Lock()
 	s.directions.loaded, s.directions.m = true, map[string]*direction{"lead": {MachineID: "server", Project: "alpha"}, "closed": {MachineID: "server", Project: "beta", EndedAt: &now}}
 	s.directions.mu.Unlock()
@@ -201,10 +204,7 @@ func TestScheduledTurnClearsOriginDeviceOnReusedConversation(t *testing.T) {
 
 	// 2. Direct DeviceAssistantSend into an existing session_id (e.g. runTask) also clears origin_device_id.
 	s.setConversationOriginDevice("conv1", "dev_phone_b")
-	if err := s.call(ctx, "server", DeviceAssistantSend, map[string]any{
-		"session_id": "conv1",
-		"text":       "scheduled task run",
-	}, nil); err != nil {
+	if err := s.call(ctx, "server", DeviceAssistantSend, map[string]any{"session_id": "conv1", "text": "scheduled task run"}, nil); err != nil {
 		t.Fatalf("DeviceAssistantSend: %v", err)
 	}
 	if got := s.connectorCallContext(ctx, "conv1"); got.OriginDeviceID != "" {
