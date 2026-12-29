@@ -474,7 +474,12 @@ struct AssistantView: View {
         .navigationDestination(isPresented: $showHealth) { healthPage }
         .navigationDestination(item: $openedSpace) { spacePage($0) }
         .modifier(ShellDestinations(path: $path, enabled: placesByValue && !embedded, inboxChat: inboxChatPush))
-        .modifier(ClassicDestinations(path: $path, enabled: shell == nil && !padPlaces && !embedded))
+        .modifier(AgentRouteDestinations(
+            path: $path,
+            enabled: shell == nil && !padPlaces && !embedded,
+            style: .plain,
+            includesAssistantProfile: true
+        ))
         #if os(iOS)
         .modifier(SidebarRouteDestinations(enabled: embedded, page: sidebarPage))
         #endif
@@ -519,7 +524,15 @@ struct AssistantView: View {
             .modifier(TopExtraBesideStatusBar(extra: currentSpace == nil ? 0 : categoriesHeight))
         // No system bar: the top bar floats over the conversation with a fog under it (it scrolls beneath).
         .toolbarVisibility(.hidden, for: .navigationBar)
-        .background { RootBarHidden(atRoot: atRoot, roots: embedded ? unified : nil) }
+        .background {
+            let roots = embedded ? unified : nil
+            HiddenNavBarBridge(
+                active: atRoot,
+                delays: HiddenNavBarBridge.rootDelays,
+                requireSingleViewController: true,
+                canHide: { [weak roots] in roots?.root.value == nil }
+            )
+        }
         .overlay(alignment: {
             #if os(iOS)
             topBarFloatingCorner ? .topLeading : .top
@@ -3234,79 +3247,5 @@ struct StarterModesMenu: View, Equatable {
         if next != current?.launcher { modes.effort = "" }
         modes.launcher = launcher
         modes.launcherModel = picked
-    }
-}
-
-/// Hides the stack's navigation bar again once the page is back at its root. Swiped back from a pushed page with its
-/// search still open (Knowledge), UIKit left the bar showing over the root, with the root's title and ~106 pt tall: the top
-/// bar was pushed down under it, and a tap where the switch belongs hit the empty bar (2026-11-01). SwiftUI still has
-/// the bar hidden, so it never hides it again.
-///
-/// Only while the conversation is the root (#8359): in the Sidebar layout another root (a place, an Agent's chat) takes
-/// its place in the same stack, and a hide still waiting from the conversation's last update hid that root's bar, its
-/// title and, on the open Duo upright, the button that brings the sidebar back.
-private struct RootBarHidden: UIViewRepresentable {
-    var atRoot: Bool
-    /// The Sidebar layout's roots (#8596): a hide runs only while the conversation is still the root in front, read when
-    /// it runs. The view taken away (`dismantleUIView`) was not enough: SwiftUI kept it in the window a moment after
-    /// Recordings had replaced it, and a hide waiting 0.4 s hid Recordings' bar (the open Duo, one run in two).
-    var roots: UnifiedSidebar?
-
-    /// The conversation is still on screen: cleared when it is taken away (`dismantleUIView`).
-    final class Coordinator {
-        var live = true
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    func makeUIView(context: Context) -> UIView {
-        let v = UIView()
-        v.isUserInteractionEnabled = false
-        return v
-    }
-
-    static func dismantleUIView(_ v: UIView, coordinator: Coordinator) {
-        coordinator.live = false
-    }
-
-    func updateUIView(_ v: UIView, context: Context) {
-        guard atRoot else { return }
-        let coordinator = context.coordinator
-        let roots = roots
-        // Now, and once the pop and the search's own dismissal have finished.
-        for delay in [0.0, 0.4, 0.9] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak v, weak roots] in
-                guard coordinator.live, v?.window != nil else { return }
-                if let roots, roots.root.value != nil { return } // another root is in front now
-                var r: UIResponder? = v
-                while let next = r?.next, !(next is UIViewController) { r = next }
-                guard let nav = (r?.next as? UIViewController)?.navigationController,
-                      nav.viewControllers.count == 1, !nav.isNavigationBarHidden else { return }
-                nav.setNavigationBarHidden(true, animated: false)
-            }
-        }
-    }
-}
-
-/// The classic layout has no ShellDestinations, so nothing registers the todo detail route in this stack: a todo row
-/// pushed from the todo list (TodosView) would open nothing. Nor the agent page Full Screen pushes (`SessionKey`). The
-/// shell registers both itself (ShellHome.swift).
-private struct ClassicDestinations: ViewModifier {
-    @Binding var path: NavigationPath
-    var enabled: Bool
-
-    func body(content: Content) -> some View {
-        if enabled {
-            content
-                .navigationDestination(for: AssistantProfileRootRoute.self) { _ in AssistantProfileView() }
-                .navigationDestination(for: AssistantProfileRoute.self) { $0.destination }
-                .navigationDestination(for: TodoDetailRoute.self) { r in TodoDetailView(todoID: r.id, openDetail: { (route: TodoDetailRoute) in path.append(route) }) }
-                .navigationDestination(for: MachineListRoute.self) { r in MachinesView(initialSection: r.section) }
-                .navigationDestination(for: MachineDetailRoute.self) { r in MachineDetailView(ref: r.ref) }
-                .navigationDestination(for: MachineUsageMapRoute.self) { r in UsageMapView(route: r) }
-                .navigationDestination(for: SessionKey.self) { key in ChatView(key: key).id(key) }
-        } else {
-            content
-        }
     }
 }

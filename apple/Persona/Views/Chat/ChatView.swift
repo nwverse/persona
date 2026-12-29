@@ -650,10 +650,13 @@ struct ChatView: View {
             #if os(iOS)
             // On unfolded Duo / iPad regular width (`columns == .detailOnly` portrait), replacing `conversationPage` with
             // an Agent `ChatView` root can leave UIKit's `UINavigationBar` frame uncollapsed (~106 pt ghost safe-area inset)
-            // despite `.toolbarVisibility(.hidden, for: .navigationBar)`. Mirror `RootBarHidden` to collapse it immediately.
+            // despite `.toolbarVisibility(.hidden, for: .navigationBar)`. Collapse it via `HiddenNavBarBridge`.
             .background {
                 if style == .dev, horizontalSizeClass == .regular, !backgroundActivity, !sideBars {
-                    ChatNavBarHidden()
+                    HiddenNavBarBridge(
+                        delays: HiddenNavBarBridge.chatDelays,
+                        requireSingleViewController: false
+                    )
                 }
             }
             #endif
@@ -13461,123 +13464,6 @@ private extension View {
         opacity(hidden ? 0 : 1).disabled(hidden).accessibilityHidden(hidden)
     }
 }
-
-extension View {
-    /// Whether the system presents this page's bars down the side of the screen (iPhone Duo); always false before iOS 27.1.
-    /// The Agents chat and the pages that host it before it is there (a task's page, a side session's) read the same, so
-    /// their Back is in the same place (#9971). DEBUG `-sideBars YES` says yes on any simulator (screenshots, tests).
-    func readsVerticalBars(_ vertical: Binding<Bool>) -> some View { modifier(VerticalBarsReader(vertical: vertical)) }
-}
-
-private struct VerticalBarsReader: ViewModifier {
-    @Binding var vertical: Bool
-
-    func body(content: Content) -> some View {
-        Group {
-            #if compiler(>=6.4) && os(iOS) // `toolbarVerticalEdge` is in the iOS 27.1 SDK; Xcode 26 (Swift ≤ 6.3) has no such key path
-            if #available(iOS 27.1, *) {
-                content.modifier(VerticalBarsEdgeReader(vertical: $vertical))
-            } else {
-                content
-            }
-            #else
-            content
-            #endif
-        }
-        #if DEBUG
-        .onAppear { if UserDefaults.standard.bool(forKey: "sideBars") { vertical = true } }
-        #endif
-    }
-}
-
-/// Mirrors `RootBarHidden` for regular-width Agent `ChatView` roots so UIKit's `UINavigationController` collapses
-/// its navigation bar immediately when replacing another root inside `NavigationSplitView` (`.detailOnly` portrait).
-#if os(iOS)
-private struct ChatNavBarHidden: UIViewRepresentable {
-    final class Coordinator { var live = true }
-    func makeCoordinator() -> Coordinator { Coordinator() }
-    func makeUIView(context: Context) -> UIView {
-        let v = UIView()
-        v.isUserInteractionEnabled = false
-        return v
-    }
-    static func dismantleUIView(_ v: UIView, coordinator: Coordinator) {
-        coordinator.live = false
-    }
-    func updateUIView(_ v: UIView, context: Context) {
-        let coordinator = context.coordinator
-        for delay in [0.0, 0.25, 0.6] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak v] in
-                guard coordinator.live, v?.window != nil else { return }
-                var r: UIResponder? = v
-                while let next = r?.next, !(next is UIViewController) { r = next }
-                guard let nav = (r?.next as? UIViewController)?.navigationController,
-                      !nav.isNavigationBarHidden else { return }
-                nav.setNavigationBarHidden(true, animated: false)
-            }
-        }
-    }
-}
-#endif
-
-/// Whether bars are down the side, known on the page's first drawing (`readsVerticalBars` learns it a moment later): a
-/// page whose system Back depends on it has that Back from the start, which iOS's swipe back from anywhere needs (#9971).
-struct WithVerticalBars<Content: View>: View {
-    @ViewBuilder var content: (Bool) -> Content
-
-    #if DEBUG
-    /// `-sideBars YES` (screenshots, tests), read once.
-    static var forced: Bool { VerticalBarsForced.value }
-    #else
-    static var forced: Bool { false }
-    #endif
-
-    var body: some View {
-        #if compiler(>=6.4) && os(iOS) // `toolbarVerticalEdge` is in the iOS 27.1 SDK
-        if #available(iOS 27.1, *) {
-            VerticalBarsEnvironment(content: content)
-        } else {
-            content(Self.forced)
-        }
-        #else
-        content(Self.forced)
-        #endif
-    }
-}
-
-#if DEBUG
-private enum VerticalBarsForced {
-    static let value = UserDefaults.standard.bool(forKey: "sideBars")
-}
-#endif
-
-#if compiler(>=6.4) && os(iOS)
-@available(iOS 27.1, *)
-private struct VerticalBarsEnvironment<Content: View>: View {
-    @Environment(\.toolbarVerticalEdge) private var edge
-    var content: (Bool) -> Content
-
-    var body: some View {
-        #if DEBUG
-        content(edge != nil || VerticalBarsForced.value)
-        #else
-        content(edge != nil)
-        #endif
-    }
-}
-
-@available(iOS 27.1, *)
-private struct VerticalBarsEdgeReader: ViewModifier {
-    @Environment(\.toolbarVerticalEdge) private var edge
-    @Binding var vertical: Bool
-
-    func body(content: Content) -> some View {
-        content.onChange(of: edge != nil, initial: true) { _, v in
-            if vertical != v { vertical = v }
-        }
-    }
-}
-#endif
 
 #if DEBUG
 /// The open conversation (`probe.chat`, docs/apple/ios-state.md): which one, for the tests to check against what was tapped.
