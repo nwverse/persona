@@ -3,6 +3,7 @@ package desk
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -20,26 +21,24 @@ func (o *op) patch(id string, u ext.UpdateTodoRequest) (*ext.Todo, error) {
 	if domain == "" {
 		domain = hub.DomainTask
 	}
-	if domain != hub.DomainPersonal {
-		o.taskDueFields(&u)
-	}
 	dependencyEdit := u.After != nil || u.PartOf != nil
 	var expectedVersion *int64
-	if dependencyEdit && domain != hub.DomainPersonal {
-		if complete, ok := o.depsComplete[id]; ok && !complete {
-			return nil, errors.New("前置依赖未完整返回，隐藏前置无法安全整体修改，请刷新后在原生待办中处理")
+	if dependencyEdit && domain != hub.DomainPersonal && o.c.TasksContract() {
+		if complete, known := o.depsComplete[id]; known && !complete {
+			return nil, errors.New("前置依赖未完整返回，隐藏前置无法安全整体修改，请刷新后重试")
 		}
-		// Re-read immediately before a dependency mutation to obtain the current revision.
-		revision, err := o.c.Revision(o, id)
-		if err != nil {
-			return nil, err
-		}
-		if revision > 0 {
-			expectedVersion = &revision
-		}
+		// The revision must be the one from the snapshot that computed u.After; a fresh version
+		// would let a concurrent dependency edit pass the CAS check and be overwritten. Zero is a
+		// valid revision on the new route and is sent explicitly.
+		rev := o.revisions[id]
+		expectedVersion = &rev
 	}
-	t, err := o.c.UpdateTodo(o, id, domain, u, expectedVersion)
+	t, revision, err := o.c.UpdateTodo(o, id, domain, u, expectedVersion)
 	if err != nil {
+		var he *ext.HubHTTPError
+		if errors.As(err, &he) && he.StatusCode == http.StatusConflict {
+			return nil, errors.New("原生待办已被他人修改，请刷新后重试")
+		}
 		return nil, err
 	}
 	if t.ID != id {
@@ -50,13 +49,16 @@ func (o *op) patch(id string, u ext.UpdateTodoRequest) (*ext.Todo, error) {
 		return nil, errors.New("快照已过期")
 	}
 	mergeConfirmed(target, u, t)
+	if revision > 0 {
+		o.revisions[id] = revision
+	}
 	return target, nil
 }
 
 // mergeConfirmed updates only the fields the request changed. The task write receipt is a narrow
 // TaskWritten projection without planning fields, so replacing the whole row would wipe After,
-// Agents and the dependency projection. Lifecycle scalars the receipt authoritatively returns are
-// merged when present.
+// Agents and the dependency projection. When Done changed, lifecycle values follow the receipt,
+// including its zero/cleared values (reopening clears completion).
 func mergeConfirmed(target *ext.Todo, u ext.UpdateTodoRequest, receipt ext.Todo) {
 	if u.Title != nil {
 		target.Title = *u.Title
@@ -97,56 +99,14 @@ func mergeConfirmed(target *ext.Todo, u ext.UpdateTodoRequest, receipt ext.Todo)
 		target.Audience = *u.Audience
 	}
 	if u.Done != nil {
-		// The receipt carries the authoritative completion timestamps.
-		if receipt.DoneAt != nil {
-			target.DoneAt = receipt.DoneAt
-		}
-		if receipt.CancelledAt != nil {
-			target.CancelledAt = receipt.CancelledAt
-		}
-		if receipt.ReopenedAt != nil {
-			target.ReopenedAt = receipt.ReopenedAt
-		}
-	}
-	if receipt.DoneBy != "" {
+		target.DoneAt = receipt.DoneAt
+		target.CancelledAt = receipt.CancelledAt
 		target.DoneBy = receipt.DoneBy
-	}
-	if receipt.DoneReason != "" {
 		target.DoneReason = receipt.DoneReason
 	}
 	if receipt.StartError != "" {
 		target.StartError = receipt.StartError
 	}
-}
-
-// endOfLocalDay converts a date-only due day to the hub timezone's end of day (next calendar day
-// minus one second), matching the server's local-day boundary without a 24h DST assumption.
-func endOfLocalDay(zone *time.Location, day string) (time.Time, error) {
-	when, err := time.ParseInLocation(time.DateOnly, day, zone)
-	if err != nil {
-		return time.Time{}, err
-	}
-	return when.AddDate(0, 0, 1).Add(-time.Second), nil
-}
-
-// taskDueFields maps the legacy day-level due_date onto the Core task instant field. The task
-// route rejects due_date (that is the personal checklist domain); a calendar day becomes the end
-// of that day in the hub timezone. An empty date clears the task deadline.
-func (o *op) taskDueFields(u *ext.UpdateTodoRequest) {
-	if u.DueDate == nil || u.DueAt != nil {
-		return
-	}
-	day := *u.DueDate
-	at := ""
-	if day != "" {
-		when, err := endOfLocalDay(o.zone, day)
-		if err != nil {
-			return
-		}
-		at = when.Format(time.RFC3339)
-	}
-	u.DueAt = &at
-	u.DueDate = nil
 }
 
 func (o *op) remove(p project, t *ext.Todo) error {
@@ -300,14 +260,9 @@ func (o *op) change(p project, cmd string, a args) (string, error) {
 		return "", err
 	}
 	if cmd == "create" {
+		// The hub client converts the day date on the task route but preserves it on legacy.
 		req := ext.CreateTodoRequest{Title: next.Title, Notes: next.Notes, DirectionID: next.DirectionID, DueDate: next.DueDate, DueAt: next.DueAt}
-		if req.DueAt == nil && req.DueDate != "" {
-			if when, err := endOfLocalDay(o.zone, req.DueDate); err == nil {
-				req.DueAt = &when
-			}
-		}
-		req.DueDate = ""
-		t, e := o.c.CreateTodo(o, req)
+		t, revision, e := o.c.CreateTodo(o, req)
 		if e != nil {
 			return "", e
 		}
@@ -318,6 +273,7 @@ func (o *op) change(p project, cmd string, a args) (string, error) {
 		o.state.NodeProject[id] = p.ID
 		ids[0] = id
 		o.ts = append(o.ts, t)
+		o.revisions[id] = revision
 		if len(next.After) > 0 || next.PartOf != "" {
 			if _, e = o.patch(id, ext.UpdateTodoRequest{After: u.After, PartOf: u.PartOf}); e != nil {
 				o.propose(p, "repair", "补写依赖："+next.Title, toJSON(args{"node": id, "parent": next.PartOf, "after": strings.Join(next.After, ","), "track": a["track"]}), "repair:"+id, id, "")

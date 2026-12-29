@@ -53,6 +53,15 @@ type Client struct {
 
 	mu  sync.Mutex
 	gen generation
+
+	zone *time.Location
+}
+
+// SetTimezone configures the hub timezone used for date-only due conversion.
+func (c *Client) SetTimezone(name string) {
+	if loc, err := time.LoadLocation(name); err == nil && loc != nil {
+		c.zone = loc
+	}
 }
 
 func (c *Client) setGeneration(g generation) {
@@ -67,9 +76,15 @@ func (c *Client) generation() generation {
 	return c.gen
 }
 
+// TasksContract reports whether the last snapshot used the strict task domain. The desk sends
+// expected_version and day-level date conversion only on that route.
+func (c *Client) TasksContract() bool {
+	return c.generation() == genTasks
+}
+
 func New(rpc RPC, base, token string) (*Client, error) {
 	h := &http.Client{Timeout: 25 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	c := &Client{RPC: rpc, http: h, base: strings.TrimRight(base, "/"), token: token}
+	c := &Client{RPC: rpc, http: h, base: strings.TrimRight(base, "/"), token: token, zone: time.UTC}
 	if base == "" || token == "" {
 		return c, nil
 	}
@@ -162,7 +177,7 @@ type TodoSnapshot struct {
 	Todos                []ext.Todo
 	Causal               map[string]TodoCausal
 	Domains              map[string]Domain
-	Managers             map[string]string
+	Revisions            map[string]int64
 	DependenciesComplete map[string]bool
 	ClosedHasMore        bool
 }

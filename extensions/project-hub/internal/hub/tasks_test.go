@@ -314,9 +314,6 @@ func TestGetTodoRoutesByDomain(t *testing.T) {
 	if err != nil || detail.Todo.ID != "task-1" {
 		t.Fatalf("task detail: %+v err=%v", detail, err)
 	}
-	if rev, err := c.Revision(t.Context(), "task-1"); err != nil || rev != 4 {
-		t.Fatalf("revision = %d err=%v", rev, err)
-	}
 	detail, err = c.GetTodo(t.Context(), "person-1")
 	if err != nil || detail.Todo.ID != "person-1" {
 		t.Fatalf("business 404 should probe personal: %+v err=%v", detail, err)
@@ -340,7 +337,7 @@ func TestWriteRoutesAndExpectedVersion(t *testing.T) {
 	})
 	c.setGeneration(genTasks)
 
-	created, err := c.CreateTodo(t.Context(), ext.CreateTodoRequest{Title: "x"})
+	created, _, err := c.CreateTodo(t.Context(), ext.CreateTodoRequest{Title: "x"})
 	if err != nil || created.ID != "new-1" {
 		t.Fatalf("create: %+v err=%v", created, err)
 	}
@@ -348,7 +345,7 @@ func TestWriteRoutesAndExpectedVersion(t *testing.T) {
 		t.Fatal("create missing operation id")
 	}
 	rev := int64(7)
-	updated, err := c.UpdateTodo(t.Context(), "new-1", DomainTask,
+	updated, _, err := c.UpdateTodo(t.Context(), "new-1", DomainTask,
 		ext.UpdateTodoRequest{After: &[]string{"a"}}, &rev)
 	if err != nil || updated.ID != "new-1" {
 		t.Fatalf("update: %+v err=%v", updated, err)
@@ -400,7 +397,7 @@ func TestWritesFallbackOnceWhenTaskRouteAbsentWithSameOpID(t *testing.T) {
 		}
 	})
 	c.setGeneration(genTasks)
-	created, err := c.CreateTodo(t.Context(), ext.CreateTodoRequest{Title: "x"})
+	created, _, err := c.CreateTodo(t.Context(), ext.CreateTodoRequest{Title: "x"})
 	if err != nil || created.ID != "old-1" {
 		t.Fatalf("fallback create: %+v err=%v", created, err)
 	}
@@ -408,3 +405,101 @@ func TestWritesFallbackOnceWhenTaskRouteAbsentWithSameOpID(t *testing.T) {
 		t.Fatalf("calls=%+v", *calls)
 	}
 }
+
+func TestFallbackCreatePreservesDayDate(t *testing.T) {
+	c, calls := newTaskHub(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/v1/tasks" && r.Method == http.MethodPost:
+			http.NotFound(w, r)
+		case r.URL.Path == "/api/v1/todos" && r.Method == http.MethodPost:
+			writeJSON(w, map[string]any{"todo": map[string]any{"id": "old-1"}})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	c.setGeneration(genTasks)
+	_, _, err := c.CreateTodo(t.Context(), ext.CreateTodoRequest{Title: "x", DueDate: "2026-12-29"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(*calls) != 2 {
+		t.Fatalf("calls=%+v", *calls)
+	}
+	var body map[string]any
+	_ = json.Unmarshal((*calls)[1].body, &body)
+	if body["due_date"] != "2026-12-29" {
+		t.Fatalf("legacy fallback body must keep due_date: %v", body)
+	}
+	if _, ok := body["due_at"]; ok {
+		t.Fatalf("legacy fallback must not send converted due_at: %v", body)
+	}
+}
+
+func TestPersonalInvalidItemFailsWholeSnapshot(t *testing.T) {
+	c, _ := newTaskHub(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == tasksPath {
+			taskListPage(w, []map[string]any{planningRow("task-1", nil)}, "")
+			return
+		}
+		if r.URL.Path == personalItemsPath {
+			writeJSON(w, map[string]any{"items": []map[string]any{{"title": "no id"}}})
+			return
+		}
+		http.NotFound(w, r)
+	})
+	if _, err := c.Snapshot(t.Context()); !isIncompleteErr(err) {
+		t.Fatalf("want incomplete error, got %v", err)
+	}
+}
+
+func TestDependenciesCompleteStricterAcrossManagers(t *testing.T) {
+	c, _ := newTaskHub(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != tasksPath {
+			http.NotFound(w, r)
+			return
+		}
+		complete := planningRow("dup", func(m map[string]any) { m["manager"] = "m1" })
+		incomplete := planningRow("dup", func(m map[string]any) {
+			m["manager"] = "m2"
+			m["planning"].(map[string]any)["dependencies_complete"] = false
+		})
+		taskListPage(w, []map[string]any{complete, incomplete}, "")
+	})
+	snap, err := c.Snapshot(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.DependenciesComplete["dup"] {
+		t.Fatalf("must take stricter completeness across managers: %+v", snap.DependenciesComplete)
+	}
+}
+
+func TestUpdateFallbackPreservesDayDate(t *testing.T) {
+	c, calls := newTaskHub(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/v1/tasks/x" && r.Method == http.MethodPatch:
+			http.NotFound(w, r)
+		case r.URL.Path == "/api/v1/todos/x" && r.Method == http.MethodPatch:
+			writeJSON(w, map[string]any{"todo": map[string]any{"id": "x"}})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	c.setGeneration(genTasks)
+	_, _, err := c.UpdateTodo(t.Context(), "x", DomainTask,
+		ext.UpdateTodoRequest{DueDate: ptrString("2026-12-29")}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var legacy map[string]any
+	for _, call := range *calls {
+		if call.path == "/api/v1/todos/x" {
+			_ = json.Unmarshal(call.body, &legacy)
+		}
+	}
+	if legacy["due_date"] != "2026-12-29" {
+		t.Fatalf("legacy update must keep due_date: %v", legacy)
+	}
+}
+
+func ptrString(v string) *string { return &v }

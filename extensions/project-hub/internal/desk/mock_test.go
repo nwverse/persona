@@ -61,6 +61,37 @@ type fixture struct {
 	// depsIncomplete marks rows whose planning.dependencies_complete is false.
 	depsIncomplete map[string]bool
 	patchBodies    [][]byte
+	postBodies     [][]byte
+	// revisions models server state_revision; writes validate expected_version and increment.
+	revisions map[string]int64
+	// conflictOnce makes the next PATCH for the id fail version_conflict without mutating.
+	conflictOnce map[string]bool
+}
+
+func (f *fixture) revisionOf(id string) int64 {
+	if f.revisions == nil {
+		return 1
+	}
+	if v, ok := f.revisions[id]; ok {
+		return v
+	}
+	return 1
+}
+
+func (f *fixture) bumpRevision(id string) int64 {
+	if f.revisions == nil {
+		f.revisions = map[string]int64{}
+	}
+	v := f.revisionOf(id) + 1
+	f.revisions[id] = v
+	return v
+}
+
+func (f *fixture) setRevision(id string, v int64) {
+	if f.revisions == nil {
+		f.revisions = map[string]int64{}
+	}
+	f.revisions[id] = v
 }
 
 func (f *fixture) KBList(_ context.Context, p wire.KBListParams) (wire.KBListResult, error) {
@@ -187,7 +218,7 @@ func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		rows := make([]map[string]any, 0, len(f.list))
 		for _, todo := range f.list {
-			rows = append(rows, planningTaskJSON(todo, !f.depsIncomplete[todo.ID]))
+			rows = append(rows, planningTaskJSON(todo, !f.depsIncomplete[todo.ID], f.revisionOf(todo.ID)))
 		}
 		reply(map[string]any{"tasks": rows, "counts": map[string]int{"open": len(rows)}})
 	case len(parts) == 2 && parts[0] == "tasks" && r.Method == "GET":
@@ -204,21 +235,28 @@ func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if taskEnvelope {
 			reply(map[string]any{"task": map[string]any{
-				"id": t.ID, "notes": t.Notes, "agents": t.Agents, "state_revision": 1,
+				"id": t.ID, "notes": t.Notes, "agents": t.Agents, "state_revision": f.revisionOf(parts[1]),
 			}})
 		} else {
 			reply(map[string]any{"todo": t})
 		}
 	case key == "POST tasks" || key == "POST todos":
+		rawPost, _ := io.ReadAll(r.Body)
+		f.mu.Lock()
+		f.postBodies = append(f.postBodies, rawPost)
+		f.mu.Unlock()
 		var x ext.CreateTodoRequest
-		_ = json.NewDecoder(r.Body).Decode(&x)
+		_ = json.Unmarshal(rawPost, &x)
 		if x.Project != nil {
 			f.t.Error("新建不应写原生项目")
 		}
 		t := ext.Todo{ID: fmt.Sprintf("node%d", len(f.list)+1), Title: x.Title, Notes: x.Notes, DirectionID: x.DirectionID, DueAt: x.DueAt, DueDate: x.DueDate}
 		f.list = append(f.list, t)
+		f.setRevision(t.ID, 1)
 		if taskEnvelope {
-			reply(map[string]any{"task": map[string]any{"id": t.ID, "title": t.Title}})
+			reply(map[string]any{"task": map[string]any{
+				"id": t.ID, "title": t.Title, "state_revision": 1,
+			}})
 		} else {
 			reply(envelope(t))
 		}
@@ -229,45 +267,73 @@ func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		rawBody, _ := io.ReadAll(r.Body)
-		var x ext.UpdateTodoRequest
+		var x struct {
+			ext.UpdateTodoRequest
+			ExpectedVersion *int64 `json:"expected_version"`
+		}
 		if e := json.Unmarshal(rawBody, &x); e != nil {
 			f.t.Error(e)
 		}
+		id := parts[1]
+		if taskEnvelope {
+			if f.conflictOnce[id] {
+				delete(f.conflictOnce, id)
+				f.bumpRevision(id)
+				w.WriteHeader(http.StatusConflict)
+				reply(map[string]any{"code": "version_conflict", "current_version": f.revisionOf(id)})
+				return
+			}
+			if x.ExpectedVersion != nil && *x.ExpectedVersion != f.revisionOf(id) {
+				w.WriteHeader(http.StatusConflict)
+				reply(map[string]any{"code": "version_conflict", "current_version": f.revisionOf(id)})
+				return
+			}
+		}
+		u := x.UpdateTodoRequest
 		f.mu.Lock()
 		f.patchBodies = append(f.patchBodies, rawBody)
 		f.mu.Unlock()
-		if x.After != nil {
-			t.After = *x.After
+		if u.After != nil {
+			t.After = *u.After
 		}
-		if x.Project != nil {
+		if u.Project != nil {
 			f.t.Error("禁止改写原生项目")
 		}
-		for dest, src := range map[*string]*string{&t.Project: x.Project, &t.Title: x.Title, &t.PartOf: x.PartOf, &t.Notes: x.Notes, &t.DueDate: x.DueDate, &t.DirectionID: x.DirectionID} {
+		for dest, src := range map[*string]*string{&t.Project: u.Project, &t.Title: u.Title, &t.PartOf: u.PartOf, &t.Notes: u.Notes, &t.DueDate: u.DueDate, &t.DirectionID: u.DirectionID} {
 			if src != nil {
 				*dest = *src
 			}
 		}
-		if x.DueAt != nil {
-			if when, err := time.Parse(time.RFC3339, *x.DueAt); err == nil {
+		if u.DueAt != nil {
+			if *u.DueAt == "" {
+				t.DueAt = nil
+			} else if when, err := time.Parse(time.RFC3339, *u.DueAt); err == nil {
 				t.DueAt = &when
 				t.DueDate = ""
 			}
 		}
-		if x.Done != nil {
+		if u.Done != nil {
 			t.DoneAt = nil
-			if *x.Done {
+			t.DoneBy = ""
+			t.DoneReason = ""
+			if *u.Done {
 				v := f.now
 				t.DoneAt = &v
+				t.DoneBy = "review"
+				t.DoneReason = "测试完成"
 			}
 		}
+		newRevision := f.bumpRevision(id)
 		if taskEnvelope {
 			// Narrow TaskWritten receipt: lifecycle scalars only, no planning projection.
 			written := map[string]any{
 				"id": t.ID, "title": t.Title, "notes": t.Notes,
-				"updated_at": f.now.Format(time.RFC3339), "state_revision": 1,
+				"updated_at": f.now.Format(time.RFC3339), "state_revision": newRevision,
 			}
 			if t.DoneAt != nil {
 				written["done_at"] = t.DoneAt.Format(time.RFC3339)
+				written["done_by"] = t.DoneBy
+				written["done_reason"] = t.DoneReason
 			}
 			reply(map[string]any{"task": written})
 		} else {
@@ -510,7 +576,7 @@ func event(t *testing.T, d *Desk, name string, v any) {
 
 // planningTaskJSON renders the real TaskSummary + planning envelope the server returns for
 // include=owner_rows,planning. Missing required planning members are exercised separately.
-func planningTaskJSON(t ext.Todo, dependenciesComplete bool) map[string]any {
+func planningTaskJSON(t ext.Todo, dependenciesComplete bool, revision int64) map[string]any {
 	agents := make([]map[string]any, 0, len(t.Agents))
 	for _, a := range t.Agents {
 		agent := map[string]any{
@@ -550,7 +616,7 @@ func planningTaskJSON(t ext.Todo, dependenciesComplete bool) map[string]any {
 		"direction_id":   t.DirectionID,
 		"created_at":     t.CreatedAt.Format(time.RFC3339),
 		"updated_at":     t.UpdatedAt.Format(time.RFC3339),
-		"state_revision": 1,
+		"state_revision": revision,
 		"part_of":        t.PartOf,
 		"split_from":     t.SplitFrom,
 		"merged_into":    t.MergedInto,

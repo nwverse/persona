@@ -86,11 +86,12 @@ type taskPage struct {
 }
 
 // mergePersonal appends personal-only rows after the authoritative task rows, deduplicating by ID.
-func (s *TodoSnapshot) mergePersonal(raw []json.RawMessage) {
+// A malformed item fails the whole read rather than silently dropping a row.
+func (s *TodoSnapshot) mergePersonal(raw []json.RawMessage) error {
 	for _, item := range raw {
 		var t ext.Todo
 		if err := json.Unmarshal(item, &t); err != nil || t.ID == "" {
-			continue
+			return fmt.Errorf("%w: personal item invalid", ErrTodoIncomplete)
 		}
 		if _, ok := s.Domains[t.ID]; ok {
 			continue
@@ -98,6 +99,7 @@ func (s *TodoSnapshot) mergePersonal(raw []json.RawMessage) {
 		s.Todos = append(s.Todos, t)
 		s.Domains[t.ID] = DomainPersonal
 	}
+	return nil
 }
 
 // planningWire is the required "planning" object of GET /api/v1/tasks?include=owner_rows,planning.
@@ -188,10 +190,11 @@ func (c *Client) snapshotTasks(ctx context.Context) (TodoSnapshot, error) {
 	s := TodoSnapshot{
 		Causal:               map[string]TodoCausal{},
 		Domains:              map[string]Domain{},
-		Managers:             map[string]string{},
+		Revisions:            map[string]int64{},
 		DependenciesComplete: map[string]bool{},
 	}
 	seen := map[string]bool{}
+	cursors := map[string]bool{}
 	cursor := ""
 	for page := 0; page < 50; page++ {
 		q := url.Values{}
@@ -211,8 +214,9 @@ func (c *Client) snapshotTasks(ctx context.Context) (TodoSnapshot, error) {
 		for _, raw := range out.Tasks {
 			var row struct {
 				ext.Todo
-				Manager  string        `json:"manager"`
-				Planning *planningWire `json:"planning"`
+				Manager       string        `json:"manager"`
+				StateRevision int64         `json:"state_revision"`
+				Planning      *planningWire `json:"planning"`
 			}
 			if err := json.Unmarshal(raw, &row); err != nil || row.ID == "" || row.Planning == nil {
 				return TodoSnapshot{}, fmt.Errorf("%w: %v", ErrTodoIncomplete, errPlanningIncomplete)
@@ -233,8 +237,12 @@ func (c *Client) snapshotTasks(ctx context.Context) (TodoSnapshot, error) {
 			}
 			s.Todos = append(s.Todos, t)
 			s.Domains[t.ID] = DomainTask
-			s.Managers[t.ID] = row.Manager
-			s.DependenciesComplete[t.ID] = *row.Planning.DependenciesComplete
+			s.Revisions[t.ID] = row.StateRevision
+			complete := *row.Planning.DependenciesComplete
+			if prev, ok := s.DependenciesComplete[t.ID]; ok {
+				complete = prev && complete
+			}
+			s.DependenciesComplete[t.ID] = complete
 		}
 		if out.NextCursor == "" {
 			items, perr := c.listPersonalItems(ctx)
@@ -245,13 +253,16 @@ func (c *Client) snapshotTasks(ctx context.Context) (TodoSnapshot, error) {
 					return TodoSnapshot{}, perr
 				}
 			} else {
-				s.mergePersonal(items)
+				if err := s.mergePersonal(items); err != nil {
+					return TodoSnapshot{}, err
+				}
 			}
 			return s, nil
 		}
-		if cursor == out.NextCursor {
+		if cursor == out.NextCursor || cursors[out.NextCursor] {
 			return TodoSnapshot{}, ErrTodoCursor
 		}
+		cursors[out.NextCursor] = true
 		cursor = out.NextCursor
 	}
 	return TodoSnapshot{}, ErrTodoPages
@@ -290,50 +301,23 @@ func (c *Client) getJSON(ctx context.Context, method, path string, query url.Val
 		return nil, errors.New("会话请求失败，请核对原生记录")
 	}
 	defer res.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(res.Body, 16<<20+1))
+	if err != nil {
+		return res, err
+	}
+	if len(raw) > 16<<20 {
+		return res, errors.New("Hub 响应超过 16 MiB 安全上限")
+	}
 	if res.StatusCode/100 != 2 {
-		body, _ := readAllLimited(res.Body)
-		code, message := errorFields(body)
-		return res, &ext.HubHTTPError{Method: method, Path: path, StatusCode: res.StatusCode, Code: code, Message: message, Body: bytes.TrimSpace(body)}
+		code, message := errorFields(raw)
+		return res, &ext.HubHTTPError{Method: method, Path: path, StatusCode: res.StatusCode, Code: code, Message: message, Body: bytes.TrimSpace(raw)}
 	}
 	if out != nil {
-		if err := json.NewDecoder(res.Body).Decode(out); err != nil {
+		if err := json.Unmarshal(raw, out); err != nil {
 			return res, err
 		}
 	}
 	return res, nil
-}
-
-func readAllLimited(r io.Reader) ([]byte, error) {
-	return io.ReadAll(io.LimitReader(r, 16<<20))
-}
-
-// Revision reads the current optimistic-concurrency revision of one row immediately before a
-// dependency mutation. Both task and legacy detail envelopes carry state_revision when supported.
-func (c *Client) Revision(ctx context.Context, id string) (int64, error) {
-	escaped, err := Path(id)
-	if err != nil {
-		return 0, err
-	}
-	if c.generation() == genLegacy {
-		var env struct {
-			Todo struct {
-				StateRevision int64 `json:"state_revision"`
-			} `json:"todo"`
-		}
-		if err := c.request(ctx, http.MethodGet, "todos/"+escaped, nil, &env); err != nil {
-			return 0, err
-		}
-		return env.Todo.StateRevision, nil
-	}
-	var env struct {
-		Task struct {
-			StateRevision int64 `json:"state_revision"`
-		} `json:"task"`
-	}
-	if err := c.request(ctx, http.MethodGet, "tasks/"+escaped, nil, &env); err != nil {
-		return 0, err
-	}
-	return env.Task.StateRevision, nil
 }
 
 // GetTodo reads one row from the domain it belongs to. The task route is tried first; a business
@@ -403,114 +387,162 @@ func (c *Client) getPersonalTodo(ctx context.Context, escaped string) (ext.TodoD
 	return ext.TodoDetail{}, &ext.HubHTTPError{StatusCode: http.StatusNotFound, Path: personalItemsPath + "/" + escaped}
 }
 
-func (c *Client) CreateTodo(ctx context.Context, req ext.CreateTodoRequest) (ext.Todo, error) {
+func (c *Client) CreateTodo(ctx context.Context, req ext.CreateTodoRequest) (ext.Todo, int64, error) {
 	if c.generation() == genLegacy {
-		return c.HubHTTPClient.CreateTodo(ctx, req)
+		t, err := c.HubHTTPClient.CreateTodo(ctx, req)
+		return t, 0, err
 	}
 	opID := newOpID()
 	var env struct {
 		Task json.RawMessage `json:"task"`
 	}
-	body := taskCreateBody(req)
-	err := c.requestOp(ctx, http.MethodPost, "tasks", body, &env, opID)
+	body, err := taskCreateBody(req, c.zone)
+	if err != nil {
+		return ext.Todo{}, 0, err
+	}
+	err = c.requestOp(ctx, http.MethodPost, "tasks", body, &env, opID)
 	if err != nil && ext.IsExtensionRouteAbsent(err) {
 		var legacyEnv struct {
 			Todo ext.Todo `json:"todo"`
 		}
+		// The legacy route keeps the original day-level due_date and its own receipt shape.
 		err = c.requestOp(ctx, http.MethodPost, "todos", req, &legacyEnv, opID)
 		if err != nil {
-			return ext.Todo{}, err
+			return ext.Todo{}, 0, err
 		}
-		return legacyEnv.Todo, nil
+		return legacyEnv.Todo, 0, nil
 	}
 	if err != nil {
-		return ext.Todo{}, err
+		return ext.Todo{}, 0, err
 	}
-	var t ext.Todo
-	if err := json.Unmarshal(env.Task, &t); err != nil || t.ID == "" {
-		return ext.Todo{}, errors.New("Hub 未返回有效任务回执")
+	t, revision, err := decodeTaskReceipt(env.Task)
+	if err != nil {
+		return ext.Todo{}, 0, err
 	}
-	return t, nil
+	return t, revision, nil
 }
 
-func taskCreateBody(req ext.CreateTodoRequest) ext.CreateTaskRequest {
+func taskCreateBody(req ext.CreateTodoRequest, zone *time.Location) (ext.CreateTaskRequest, error) {
+	dueAt := req.DueAt
+	if dueAt == nil && req.DueDate != "" {
+		when, err := endOfLocalDay(zone, req.DueDate)
+		if err != nil {
+			return ext.CreateTaskRequest{}, err
+		}
+		dueAt = &when
+	}
 	return ext.CreateTaskRequest{
 		Title:       req.Title,
 		Notes:       req.Notes,
 		Project:     req.Project,
 		Kind:        req.Kind,
-		DueAt:       req.DueAt,
+		DueAt:       dueAt,
 		Priority:    req.Priority,
 		Audience:    req.Audience,
 		DirectionID: req.DirectionID,
 		Responsible: req.Responsible,
-	}
+	}, nil
 }
 
-// UpdateTodo patches one row. expectedVersion is sent as expected_version for dependency
-// edits after the caller re-read the row. The returned receipt is intentionally narrow; callers
-// must merge only fields they changed rather than replacing the whole planning projection.
-func (c *Client) UpdateTodo(ctx context.Context, id string, domain Domain, req ext.UpdateTodoRequest, expectedVersion *int64) (ext.Todo, error) {
+// UpdateTodo patches one row. expectedVersion is sent on the task route from the snapshot the
+// caller computed the edit against (zero is sent as 0); the legacy route does not send it. The
+// returned receipt is intentionally narrow; callers merge only changed fields.
+func (c *Client) UpdateTodo(ctx context.Context, id string, domain Domain, req ext.UpdateTodoRequest, expectedVersion *int64) (ext.Todo, int64, error) {
 	escaped, err := Path(id)
 	if err != nil {
-		return ext.Todo{}, err
+		return ext.Todo{}, 0, err
 	}
 	if domain == DomainPersonal && c.generation() != genLegacy {
-		return c.updatePersonalTodo(ctx, escaped, req)
+		t, err := c.updatePersonalTodo(ctx, escaped, req)
+		return t, 0, err
 	}
 	opID := newOpID()
 	var env struct {
 		Task json.RawMessage `json:"task"`
 	}
 	if c.generation() == genLegacy {
-		body := updateTodoMap(req, expectedVersion)
 		var legacyEnv struct {
 			Todo ext.Todo `json:"todo"`
 		}
-		err = c.requestOp(ctx, http.MethodPatch, "todos/"+escaped, body, &legacyEnv, opID)
+		err = c.requestOp(ctx, http.MethodPatch, "todos/"+escaped, updateTodoMap(req), &legacyEnv, opID)
 		if err != nil {
-			return ext.Todo{}, err
+			return ext.Todo{}, 0, err
 		}
-		return legacyEnv.Todo, nil
+		return legacyEnv.Todo, 0, nil
 	}
-	body := taskUpdateBody(req)
+	body, err := taskUpdateBody(req, c.zone)
+	if err != nil {
+		return ext.Todo{}, 0, err
+	}
 	body.ExpectedVersion = expectedVersion
 	err = c.requestOp(ctx, http.MethodPatch, "tasks/"+escaped, body, &env, opID)
 	if err != nil && ext.IsExtensionRouteAbsent(err) {
 		var legacyEnv struct {
 			Todo ext.Todo `json:"todo"`
 		}
-		legacyBody := updateTodoMap(req, expectedVersion)
-		err = c.requestOp(ctx, http.MethodPatch, "todos/"+escaped, legacyBody, &legacyEnv, opID)
+		err = c.requestOp(ctx, http.MethodPatch, "todos/"+escaped, updateTodoMap(req), &legacyEnv, opID)
 		if err != nil {
-			return ext.Todo{}, err
+			return ext.Todo{}, 0, err
 		}
-		return legacyEnv.Todo, nil
+		return legacyEnv.Todo, 0, nil
 	}
 	if err != nil {
-		return ext.Todo{}, err
+		return ext.Todo{}, 0, err
 	}
-	var t ext.Todo
-	if err := json.Unmarshal(env.Task, &t); err != nil || t.ID == "" {
-		return ext.Todo{}, errors.New("Hub 未返回有效任务回执")
+	t, revision, err := decodeTaskReceipt(env.Task)
+	if err != nil {
+		return ext.Todo{}, 0, err
 	}
-	return t, nil
+	return t, revision, nil
 }
 
-// updateTodoMap serializes the wide legacy request and adds the CAS revision for old servers.
-func updateTodoMap(req ext.UpdateTodoRequest, expectedVersion *int64) map[string]any {
+func decodeTaskReceipt(raw json.RawMessage) (ext.Todo, int64, error) {
+	var t ext.Todo
+	if len(raw) == 0 || json.Unmarshal(raw, &t) != nil || t.ID == "" {
+		return ext.Todo{}, 0, errors.New("Hub 未返回有效任务回执")
+	}
+	var meta struct {
+		StateRevision int64 `json:"state_revision"`
+	}
+	_ = json.Unmarshal(raw, &meta)
+	return t, meta.StateRevision, nil
+}
+
+// updateTodoMap serializes the wide legacy request without the task-only CAS field.
+func updateTodoMap(req ext.UpdateTodoRequest) map[string]any {
 	raw, _ := json.Marshal(req)
 	var body map[string]any
 	if err := json.Unmarshal(raw, &body); err != nil {
-		body = map[string]any{}
-	}
-	if expectedVersion != nil {
-		body["expected_version"] = *expectedVersion
+		return map[string]any{}
 	}
 	return body
 }
 
-func taskUpdateBody(req ext.UpdateTodoRequest) ext.UpdateTaskRequest {
+// endOfLocalDay is the next calendar day minus one second in the hub timezone, avoiding a 24h
+// assumption across DST.
+func endOfLocalDay(zone *time.Location, day string) (time.Time, error) {
+	when, err := time.ParseInLocation(time.DateOnly, day, zone)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return when.AddDate(0, 0, 1).Add(-time.Second), nil
+}
+
+func taskUpdateBody(req ext.UpdateTodoRequest, zone *time.Location) (ext.UpdateTaskRequest, error) {
+	dueAt := req.DueAt
+	if req.DueDate != nil {
+		if *req.DueDate == "" {
+			empty := ""
+			dueAt = &empty
+		} else {
+			when, err := endOfLocalDay(zone, *req.DueDate)
+			if err != nil {
+				return ext.UpdateTaskRequest{}, err
+			}
+			value := when.Format(time.RFC3339)
+			dueAt = &value
+		}
+	}
 	return ext.UpdateTaskRequest{
 		Title:       req.Title,
 		Notes:       req.Notes,
@@ -518,13 +550,13 @@ func taskUpdateBody(req ext.UpdateTodoRequest) ext.UpdateTaskRequest {
 		Project:     req.Project,
 		PartOf:      req.PartOf,
 		After:       req.After,
-		DueAt:       req.DueAt,
+		DueAt:       dueAt,
 		Priority:    req.Priority,
 		Audience:    req.Audience,
 		DirectionID: req.DirectionID,
 		ItemType:    req.ItemType,
 		Responsible: req.Responsible,
-	}
+	}, nil
 }
 
 func (c *Client) updatePersonalTodo(ctx context.Context, escaped string, req ext.UpdateTodoRequest) (ext.Todo, error) {

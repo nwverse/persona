@@ -135,6 +135,7 @@ func program() ext.Program {
 			if e != nil {
 				return nil, e
 			}
+			c.SetTimezone(i.Hub.Timezone)
 			dataDir := i.Info().DataDir
 			store.Remember(dataDir)
 			d, e = desk.New(c, dataDir, i.Hub.Timezone, cfg, func() {

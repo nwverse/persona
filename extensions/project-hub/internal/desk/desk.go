@@ -146,6 +146,7 @@ type op struct {
 	ts            []ext.Todo
 	todoCausal    map[string]hub.TodoCausal
 	domains       map[string]hub.Domain
+	revisions     map[string]int64
 	depsComplete  map[string]bool
 	closedLimited bool
 	historyReads  int
@@ -288,6 +289,10 @@ func (o *op) load() error {
 	o.domains = s.Domains
 	if o.domains == nil {
 		o.domains = map[string]hub.Domain{}
+	}
+	o.revisions = s.Revisions
+	if o.revisions == nil {
+		o.revisions = map[string]int64{}
 	}
 	o.depsComplete = s.DependenciesComplete
 	if o.depsComplete == nil {
