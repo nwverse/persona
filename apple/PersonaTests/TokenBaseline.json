@@ -1,7 +1,4 @@
 {
-  "Persona\/Views\/Assistant\/AssistantSidebar.swift" : {
-    "padding" : 1
-  },
   "Persona\/Views\/Chat\/ChatView.swift" : {
     "animation" : 5,
     "padding" : 1
@@ -9,18 +6,11 @@
   "Persona\/Views\/Chats\/AgentsSlotRows.swift" : {
     "padding" : 1
   },
-  "Persona\/Views\/Inbox\/InboxView.swift" : {
-    "rawSymbol" : 1
-  },
   "Persona\/Views\/Inbox\/Lark\/LarkInline.swift" : {
     "hexColor" : 32
   },
   "Persona\/Views\/Inbox\/Lark\/LarkMessageContent.swift" : {
     "hexColor" : 8
-  },
-  "Persona\/Views\/Interactions\/InteractionViews.swift" : {
-    "animation" : 1,
-    "padding" : 3
   },
   "Persona\/Views\/Machines\/MetricCharts.swift" : {
     "hexColor" : 16
