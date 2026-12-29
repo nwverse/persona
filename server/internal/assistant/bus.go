@@ -770,6 +770,10 @@ func (b *BusHub) helloNow() Hello {
 	return h
 }
 
+func (b *BusHub) DefersNodeParams() bool {
+	return b != nil && (b.opts.Devices == nil || devicewire.DefersNodeParams(b.opts.Devices, nil))
+}
+
 func (b *BusHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
 	if out, ok, err := b.localDeviceCall(ctx, p); ok { // the manager's own machines (devices.go)
 		return out, err
@@ -1136,6 +1140,8 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 			return nil, err
 		}
 		return map[string]any{}, s.FeishuMenu(ctx, p)
+	case assistantwire.MethodFleetSessionLookup:
+		return handleBusRequest(ctx, assistantwire.FleetSessionLookupMethod, decode, s.fleetSessionLookup)
 	case assistantwire.MethodFleetAsk:
 		return handleBusRequest(ctx, assistantwire.FleetAskMethod, decode, func(ctx context.Context, p assistantwire.FleetAskParams) (proto.Resolution, error) {
 			return s.askHub(ctx, p.Interaction)

@@ -117,8 +117,8 @@ func (s *Service) reportInterruptedStart(ctx context.Context, p *TaskPlan, pt Pl
 	s.tasks.mu.Lock()
 	s.tasks.receipted[pt.TodoID] = time.Now()
 	s.tasks.mu.Unlock()
-	_, err := s.appendFeed(ctx, p.Conversation, feedReceipt, pt.TodoID, receiptBody{Title: pt.Title, State: "failed",
-		Summary: i18n.T(s.lang(ctx), "assistant-tasks.failed_start", i18n.Args{"reason": reason})})
+	_, err := s.appendFeedAt(ctx, p.Conversation, feedReceipt, pt.TodoID, receiptBody{Title: pt.Title, State: "failed",
+		Summary: i18n.T(s.lang(ctx), "assistant-tasks.failed_start", i18n.Args{"reason": reason})}, time.Now())
 	if todo, ok := s.todoNow(pt.TodoID); ok {
 		s.taskStartFailed(ctx, todo, pt.Machine, pt.Start, reason)
 		s.taskReport(todo, reportFailed, pt.Machine, [2]string{}, reason, nil)

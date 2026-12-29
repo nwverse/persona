@@ -242,7 +242,7 @@ struct TerminalPanel: View {
                                            fill: fillShortcut,
                                            send: { send(["enter"], text: $0); showShortcuts = false },
                                            edit: { showShortcuts = false; showSettings = true })
-                                .padding(.bottom, 52)
+                                .padding(.bottom, Theme.Size.tapTarget + Theme.Space.s)
                                 .transition(reduceMotion ? .identity : .scale(scale: 0.6, anchor: .bottomLeading).combined(with: .opacity))
                         }
                     }
@@ -740,8 +740,15 @@ struct TerminalPanel: View {
         for item in items {
             guard let data = try? await item.loadTransferable(type: Data.self) else { failed += 1; continue }
             let type = item.supportedContentTypes.first
-            if TerminalPaste.needsJPEG(type), let jpeg = UIImage(data: data)?.jpegData(compressionQuality: 0.9) {
-                sources.append(.data(jpeg, name: TerminalPaste.pictureName(.jpeg)))
+            if TerminalPaste.needsJPEG(type) {
+                let jpeg = await Task.detached(priority: .userInitiated) {
+                    UIImage(data: data)?.jpegData(compressionQuality: 0.9)
+                }.value
+                if let jpeg {
+                    sources.append(.data(jpeg, name: TerminalPaste.pictureName(.jpeg)))
+                } else {
+                    sources.append(.data(data, name: TerminalPaste.photoName(type)))
+                }
             } else {
                 sources.append(.data(data, name: TerminalPaste.photoName(type)))
             }

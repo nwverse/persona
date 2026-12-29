@@ -1411,8 +1411,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		defer unlock()
 	}
 	assignmentAt := time.Now().UTC()
-	_, bus := s.hub.(*BusHub)
-	ctx, params = memoryapp.DeferDispatchOrResolve(ctx, params, bus)
+	ctx = memoryapp.DeferDispatch(ctx)
 	ctx, wireParams := agyRelayWireParams(ctx, device, method, params)
 	raw, err := json.Marshal(larkxComponent(s).PrepareVisitorStart(kept, wireParams))
 	if err != nil {
@@ -1769,10 +1768,7 @@ func (s *Service) publishSnapshotMode(ctx context.Context, directions, force boo
 	}); err != nil && !errors.Is(err, ErrStaleSnapshot) {
 		s.logf("assistant: snapshot: %v", err)
 	}
-	if finishFleet != nil {
-		s.fleet.followUps.Add(1)
-		go func() { defer s.fleet.followUps.Add(-1); finishFleet() }()
-	}
+	s.fleet.followUp(finishFleet)
 	if directions {
 		s.directionsSoon()
 	}

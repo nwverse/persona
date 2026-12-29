@@ -5,6 +5,7 @@ import PersonaModuleAPI
 import UIKit
 #endif
 import PersonaWire
+import PersonaExtensionWire
 
 /// One group of paired hubs as the app runs it (docs/protocol/multi-hub.md): its socket, the hello of the hub it is on, and the
 /// per-hub things that came with it. The default group's link is the only one until a second group is paired.
@@ -225,6 +226,7 @@ final class HubLink: Identifiable {
     }
 
     var loadsHealth: Bool { currentFeatures.loadsHealth }
+    var allowsPhoneHealth: Bool { currentFeatures.allowsPhoneHealth }
     var api: APIClient {
         var c = APIClient(config: config, group: group)
         c.requestRoute = { [weak live] in try await live?.waitForRoute() }
@@ -1039,7 +1041,7 @@ extension AppModel {
             // Keep HealthKit background observers registered across background link suspension;
             // they are revoked only on an explicit hello without Health, unpair, or local toggle off.
         }
-        if expired, !link.features.isDisjoint(with: ["module.health", "module.recording"]) {
+        if expired, !link.features.isDisjoint(with: ["module.health", "module.recording", "phone_health"]) {
             syncExtensionSurfaces()
             pushWatchConfigs()
         }
@@ -1220,7 +1222,7 @@ extension AppModel {
             guard let primary = registry.primary(group), let link = link(group),
                   link.surfaceCapabilitiesConfig == primary.config else { return nil }
             // Other capabilities keep their offline behavior. Opt-in grants expire with the socket.
-            let grants: Set<String> = ["module.health", "module.recording"]
+            let grants: Set<String> = ["module.health", "module.recording", "phone_health"]
             return (group, link.features.subtracting(grants.subtracting(link.currentFeatures)).sorted())
         })
     }
