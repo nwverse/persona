@@ -75,8 +75,7 @@ func (n *Node) adoptSpareProc(cwd, launcher string, options ...modelExecution) *
 		p.StartedWith().MCPRevision != n.assistantPrepared[assistantPrepareDir(p.StartedWith().Cwd)].mcpMounts.Revision || p.NoAskStale()) {
 		return nil
 	}
-	n.processes.TakeSpare()
-	n.processes.Register(p.ID(), "", p)
+	n.processes.AdoptSpare()
 	n.keeper().registerSession(p) // n.mu held: n.mu -> k.mu
 	return p
 }

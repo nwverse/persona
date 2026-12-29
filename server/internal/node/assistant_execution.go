@@ -19,11 +19,10 @@ func (n *Node) assistantExecution(ctx context.Context, id string) proto.Assistan
 	if id == "" {
 		return out
 	}
-	recovering := false
-	status := n.Assistants().Status(id, func() {
-		recovery := n.recoveryReg().Lookup(id)
-		recovering = recovery != nil && recovery.running
-	})
+	n.mu.Lock()
+	status, recovery := n.processes.Status(id), n.recoveryReg().Lookup(id)
+	recovering := recovery != nil && recovery.running
+	n.mu.Unlock()
 	if status.Alive {
 		out.Source, out.Harness = "native", status.Agent
 		out.Mode, out.ModeNote = status.Mode, status.ModeNote
@@ -110,7 +109,7 @@ func executionLocation(in *proto.ExecutionLocation) *proto.ExecutionLocation {
 }
 
 // Assistants answers what n's assistant processes are.
-func (n *Node) Assistants() nodeassistant.View { return nodeassistant.NewView(&n.mu, &n.processes, n) }
+func (n *Node) Assistants() *nodeassistant.Owner { return &n.processes }
 
 // ObserveUpdate runs the full assistant activity read for one referenced
 // process; the root assembles the inventory rows as before.

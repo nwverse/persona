@@ -312,7 +312,7 @@ type Node struct {
 	launches  map[string]claudeLaunch // herdr pane -> how Persona started its Claude, for herdr's restore (herdrresume.go)
 	resumes   resumeLocks             // one resume report at a time per herdr pane (herdrresume.go reportResume)
 	panes     panes.PaneBook          // which session runs in which pane and what the hosts said; it has its own lock
-	processes nodeassistant.Table
+	processes nodeassistant.Owner
 	// assistantState is the single handle for assistant-Chat fields that no root
 	// white-box test pins by a bare Node selector; see assistantState.
 	assistantState assistantState
@@ -4222,7 +4222,7 @@ func (n *Node) stopLossProtected(id string) bool {
 }
 func (n *Node) interruptStopLossMatches() []string {
 	var active [][2]string
-	for _, idn := range n.Assistants().Provisional() {
+	for _, idn := range n.processes.ProvisionalIdentities() {
 		if idn.ID != "" {
 			active = append(active, [2]string{string(idn.ID), idn.Launcher})
 		}

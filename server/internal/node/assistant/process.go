@@ -171,7 +171,7 @@ type Process struct {
 	work      turnend.Work // what the running turn has done, for the line about one that ends with no reply; its reader's alone
 
 	// owner routes via the stable Resident Router: one shared per resident process, rebound on reconnect, or private per proc standalone (#4259); zero in synthetic tests.
-	owner resident.Owner[Owner]
+	owner resident.Owner[Connection]
 	// stopped: stop() was called, so its exit waiter sweeps stragglers from its process group before it closes exited.
 	stopFlag atomic.Bool
 	watched  atomic.Bool // WatchedOn was called

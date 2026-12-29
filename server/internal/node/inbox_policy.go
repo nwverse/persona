@@ -43,12 +43,12 @@ func (n *Node) assistantOriginCwd(id string) (string, string) {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if idn, ok := n.Assistants().LocalLocked(id); ok {
+	if idn, ok := n.processes.Local(id); ok {
 		return idn.Origin, idn.Cwd
 	}
 	// The session and provisional lookups above miss a Codex process whose own
 	// id or connection key names this conversation under another entry.
-	for _, idn := range n.Assistants().ProvisionalLocked() {
+	for _, idn := range n.processes.ProvisionalIdentities() {
 		if string(idn.ID) == id || idn.Key == id {
 			return idn.Origin, idn.Cwd
 		}

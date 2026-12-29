@@ -123,11 +123,8 @@ func (n *Node) takeAssistant(id string) *nodeassistant.Process {
 
 func (n *Node) takeAssistantLocked(id string) *nodeassistant.Process {
 	p := n.processes.Session(id)
-	if p != nil {
-		n.processes.Take(p)
-	}
-	keepLaunch(&n.policy, p) // for its replacement while there is no policy to go by
-	return p
+	keepLaunch(&n.policy, p) // for its replacement while there is no policy to go by; before the table forgets it, since launch policy is read without n.mu
+	return n.processes.Take(id)
 }
 
 func (n *Node) retireAuthority(ok bool, p *nodeassistant.Process, keepRecovery bool) { // keepRecovery only for a same-id restart replacement retaining its chain (#33387 P1); callers must not hold p.mu (n->k->p)
