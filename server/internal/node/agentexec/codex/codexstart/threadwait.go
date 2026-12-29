@@ -3,6 +3,7 @@ package codexstart
 import (
 	"context"
 	"fmt"
+	"iter"
 	"strings"
 	"time"
 
@@ -70,10 +71,7 @@ func WaitThread(ctx context.Context, pane, cwd, prompt string, began time.Time, 
 		now = time.Now
 	}
 	deadline := now().Add(p.MaxWait)
-	resolved := cwd
-	if r, err := p.EvalSymlinks(cwd); err == nil {
-		resolved = r
-	}
+	matches := matchingRollouts(pane, cwd, prompt, began, p)
 	for now().Before(deadline) {
 		wait := min(time.Until(deadline), p.Poll)
 		if wait > 0 && !p.Sleep(ctx, wait) {
@@ -92,21 +90,9 @@ func WaitThread(ctx context.Context, pane, cwd, prompt string, began time.Time, 
 			}
 			return "", fmt.Errorf("%s", msg)
 		}
-		scanBy := now().Add(p.HomeBudget())
-		for _, home := range p.Homes(pane) {
-			for _, r := range p.Rollouts(home, scanBy) {
-				if r.Mtime.Before(began.Add(-time.Second)) || !sameCwd(r.Cwd, cwd, resolved, p.SameDir) {
-					continue
-				}
-				// A thread begun by this launch (not one resumed in the same
-				// directory) whose first message is ours.
-				at, first := p.ThreadStart(r.Path)
-				if !at.Before(began.Add(-2*time.Second)) && strings.TrimSpace(first) == strings.TrimSpace(prompt) {
-					id := p.PublicID(home, r.ID)
-					if p.Claim(pane, id) {
-						return id, nil
-					}
-				}
+		for id := range matches {
+			if p.Claim(pane, id) {
+				return id, nil
 			}
 		}
 		if err != nil {
@@ -142,4 +128,34 @@ func sameCwd(candidate, requested, resolved string, sameDir func(left, right str
 		return true
 	}
 	return sameDir != nil && (sameDir(candidate, requested) || sameDir(candidate, resolved))
+}
+
+func matchingRollouts(pane, cwd, prompt string, began time.Time, p ThreadWaitPorts) iter.Seq[string] {
+	resolved := cwd
+	if r, err := p.EvalSymlinks(cwd); err == nil {
+		resolved = r
+	}
+	now := p.Now
+	if now == nil {
+		now = time.Now
+	}
+	return func(yield func(string) bool) {
+		scanBy := now().Add(p.HomeBudget())
+		for _, home := range p.Homes(pane) {
+			for _, r := range p.Rollouts(home, scanBy) {
+				if r.Mtime.Before(began.Add(-time.Second)) || !sameCwd(r.Cwd, cwd, resolved, p.SameDir) {
+					continue
+				}
+				// A thread begun by this launch (not one resumed in the same
+				// directory) whose first message is ours.
+				at, first := p.ThreadStart(r.Path)
+				if !at.Before(began.Add(-2*time.Second)) && strings.TrimSpace(first) == strings.TrimSpace(prompt) {
+					id := p.PublicID(home, r.ID)
+					if !yield(id) {
+						return
+					}
+				}
+			}
+		}
+	}
 }

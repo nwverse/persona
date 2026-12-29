@@ -10,8 +10,12 @@ import (
 // Review preserves the observed dialog across the handoff from either startup
 // waiter. Callers without an owner interaction still get the original refusal.
 type Review struct {
-	err             error
-	revision, count string
+	err                error
+	revision, count    string
+	ports              ReviewPorts
+	pid                int
+	birth, thread      string
+	replaced, released bool
 }
 
 func (r *Review) Error() string { return r.err.Error() }

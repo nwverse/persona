@@ -16,11 +16,14 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/startreceipt"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -921,4 +924,40 @@ var errWebBundleReviewSession = i18n.Err("web-bundle.restricted_session")
 
 func webBundleSessionReserved(ids ...string) bool {
 	return slices.ContainsFunc(ids, extwire.IsWebBundleReviewSession)
+}
+
+// Only the goroutine holding the resident start receipt can move completion
+// to a new connection. Duplicates wait on that receipt, including over a reconnect.
+type startOwnerKey struct{}
+type startOwnerRef struct{ owner *Node }
+
+func startOwner(ctx context.Context, original *Node) *Node {
+	if ref, _ := ctx.Value(startOwnerKey{}).(*startOwnerRef); ref != nil && ref.owner != nil {
+		return ref.owner
+	}
+	return original
+}
+
+func (n *Node) reviewOwner() *Node {
+	if n.peer != nil && n.peer.Err() == nil {
+		return n
+	}
+	if next, ok := n.switches().serving().(*Node); ok && next.peer != nil && next.peer.Err() == nil {
+		return next
+	}
+	return nil
+}
+
+func (n *Node) askCodexReview(ctx context.Context, ix proto.Interaction) proto.Resolution {
+	res, ok, err := nodeassistant.AskResumableWith(ctx, ix, n.keeper() != nil, time.Until(ix.ExpiresAt), nodeclient.ResumeRetry, time.Now,
+		func(ctx context.Context, ix proto.Interaction) (proto.Resolution, bool, error) {
+			if owner := n.reviewOwner(); owner != nil {
+				return owner.askOnce(ctx, ix)
+			}
+			return proto.Resolution{}, false, hooks.ErrDisconnected
+		}, func(err error) bool { return errors.Is(err, hooks.ErrDisconnected) }, nil)
+	if err != nil || !ok {
+		return proto.Resolution{Dismiss: true}
+	}
+	return res
 }
