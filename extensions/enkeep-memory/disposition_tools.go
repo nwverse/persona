@@ -529,7 +529,7 @@ func (a *app) revokeDispositionEvents(opID string, events []settle.Applicability
 	for _, ev := range events {
 		revokes = append(revokes, settle.FinalizeApplicabilityLogEvent(settle.ApplicabilityLogEvent{
 			V: 1, At: a.localNow().Format(time.RFC3339Nano), Type: settle.ApplicabilityRevoke,
-			Group: ev.Group, Dimension: ev.Dimension, Actor: ev.Actor, Revokes: ev.ID,
+			Group: ev.Group, Revokes: ev.ID,
 			By:    settle.ApplicabilityBySupervisor,
 			Basis: settle.ApplicabilityBasis{Kind: settle.BasisSupervisorDecision, Ref: opID, Day: a.localDay()},
 		}))
