@@ -33,35 +33,39 @@ struct StorageUsageTests {
         #expect(StorageUsage.owned(cachesEntry: "markdown-render", sandboxed: false, bundleID: "test.bundle"))
     }
 
-    @MainActor @Test func forgetInMemoryOtherClearsThumbnailAndMarkdownCaches() async throws {
+    @MainActor @Test func clearMemoryDropsThumbnailAndMarkdownCaches() async throws {
         let png = try #require(UIGraphicsImageRenderer(size: CGSize(width: 2, height: 2)).image { ctx in
             UIColor.systemBlue.setFill()
             ctx.fill(CGRect(x: 0, y: 0, width: 2, height: 2))
         }.pngData())
 
         let token = UUID().uuidString
+        let root = URL.temporaryDirectory.appending(path: "storage-cache-test-\(token)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
         let markdownSource = "graph TD; A\(token)-->B"
         let markdownKey = MarkdownRenderer.key(.mermaid, markdownSource, dark: false, points: 14)
-        let markdownDir = URL.cachesDirectory.appending(path: "markdown-render", directoryHint: .isDirectory)
+        let markdownDir = root.appending(path: "markdown-render", directoryHint: .isDirectory)
         let markdownFile = markdownDir.appending(path: markdownKey + ".png")
         try FileManager.default.createDirectory(at: markdownDir, withIntermediateDirectories: true)
         try png.write(to: markdownFile, options: .atomic)
-        defer { try? FileManager.default.removeItem(at: markdownFile) }
+        let markdown = MarkdownRenderer(cacheDirectory: markdownDir)
 
-        _ = try await MarkdownRenderer.shared.image(.mermaid, markdownSource, dark: false, points: 14)
-        #expect(MarkdownRenderer.shared.cached(.mermaid, markdownSource, dark: false, points: 14) != nil)
+        _ = try await markdown.image(.mermaid, markdownSource, dark: false, points: 14)
+        #expect(markdown.cached(.mermaid, markdownSource, dark: false, points: 14) != nil)
 
         let thumbRef = FileRef(group: "storage-test", machineID: "m1", path: "/tmp/\(token).png", cwd: nil)
         let thumbKey = FileThumbnails.key(group: thumbRef.group, machine: thumbRef.machineID, path: thumbRef.path, size: 64, modified: nil)
-        let thumbDir = URL.cachesDirectory.appending(path: "file-thumbnails", directoryHint: .isDirectory)
+        let thumbDir = root.appending(path: "file-thumbnails", directoryHint: .isDirectory)
         let thumbFile = thumbDir.appending(path: thumbKey)
         try FileManager.default.createDirectory(at: thumbDir, withIntermediateDirectories: true)
         try png.write(to: thumbFile, options: .atomic)
-        defer { try? FileManager.default.removeItem(at: thumbFile) }
+        let thumbnails = FileThumbnails(directory: thumbDir)
 
         let hub = FakeHub()
         let cancelled = Task<UIImage?, Never> {
-            await FileThumbnails.shared.thumbnail(
+            await thumbnails.thumbnail(
                 thumbRef,
                 size: 64,
                 modified: nil,
@@ -72,12 +76,13 @@ struct StorageUsageTests {
         }
         cancelled.cancel()
         _ = await cancelled.value
-        #expect(FileThumbnails.shared.cached(thumbKey) != nil)
+        #expect(thumbnails.cached(thumbKey) != nil)
 
-        StorageView.forgetInMemory(.other)
+        markdown.clearMemory()
+        thumbnails.clearMemory()
 
-        #expect(MarkdownRenderer.shared.cached(.mermaid, markdownSource, dark: false, points: 14) == nil)
-        #expect(FileThumbnails.shared.cached(thumbKey) == nil)
+        #expect(markdown.cached(.mermaid, markdownSource, dark: false, points: 14) == nil)
+        #expect(thumbnails.cached(thumbKey) == nil)
     }
 
     @Test func clearingPageStateDrainsWritesResetsMigrationBufferAndPreservesLocalStateStore() async throws {
