@@ -9,9 +9,6 @@
   "Persona\/Views\/Chats\/ChatsView.swift" : {
     "padding" : 1
   },
-  "Persona\/Views\/Inbox\/InboxView.swift" : {
-    "rawSymbol" : 1
-  },
   "Persona\/Views\/Inbox\/Lark\/LarkInline.swift" : {
     "hexColor" : 32
   },
