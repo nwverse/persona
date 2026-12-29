@@ -422,6 +422,24 @@ func TestPhoneCurationEightStatesAndFourSurfaces(t *testing.T) {
 	}
 }
 
+func TestPhoneDetailBackRestoresListQueryAndPosition(t *testing.T) {
+	a := v4App(t)
+	list := page{Tab: tabFacets, Facet: string(entry.Workflow), Query: "synthetic", Pos: map[string]int{"facet": 40, "evidence": 20}}
+	e := &entry.Entry{ID: "e-nav", Facet: entry.Workflow, Text: "synthetic navigation"}
+	r := entryRow(tr{en: true}, e, nil, list)
+	var detail page
+	if err := json.Unmarshal([]byte(r.Action.Push.State), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.From == nil || detail.From.Query != "synthetic" || detail.From.Pos["facet"] != 40 || detail.Query != "" {
+		t.Fatalf("detail did not preserve a clean previous layer: %+v", detail)
+	}
+	_, back := act(t, a, detail, "back", nil, "en")
+	if back.Query != "synthetic" || back.Pos["facet"] != 40 {
+		t.Fatalf("back lost list state: %+v", back)
+	}
+}
+
 func TestPhoneCard300EntriesReachLastAndSearch(t *testing.T) {
 	a := v4App(t)
 	seed(a)

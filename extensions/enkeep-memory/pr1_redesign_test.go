@@ -255,7 +255,7 @@ func TestPR1TodayCardLimitsAndDate(t *testing.T) {
 	for _, sec := range home.Sections {
 		for _, item := range sec.Items {
 			if item.Type == wire.ComponentHeader {
-				if len(item.Facts) != 1 || !strings.Contains(item.Facts[0].Value, "还没有完成的日级整理") || strings.Contains(item.Facts[0].Value, snap.Profile.Day) {
+				if len(item.Facts) != 1 || !strings.Contains(item.Facts[0].Value, "还没整理过") || strings.Contains(item.Facts[0].Value, snap.Profile.Day) {
 					t.Fatalf("unexpected startup date/progress: %+v", item.Facts)
 				}
 			}

@@ -281,10 +281,15 @@ func (a *app) homeSections(ctx context.Context, t tr, st *store.State) []wire.Se
 // and an optional open entry.
 func (a *app) todayCard(t tr, st *store.State, version int) *wire.View {
 	priority := len(a.proposalPriority(st))
+	updated := lastDailyDay(st)
+	if updated == "" {
+		updated = t.s("还没运行", "not run yet")
+	}
 	head := wire.Component{Type: wire.ComponentHeader, Title: t.s("enkeep 记忆", "enkeep memory"),
 		Subtitle: a.curationStatus(t, st)}
 	stats := []wire.Stat{
 		{Label: t.s("建议先看", "Review first"), Value: fmt.Sprint(priority), Tone: toneForCount(priority)},
+		{Label: t.s("最近整理", "Updated"), Value: updated},
 	}
 	items := []wire.Component{{Type: wire.ComponentStatGrid, Stats: stats}}
 	// The manifest opens Home. An older SDK would render the full page inside this card.
