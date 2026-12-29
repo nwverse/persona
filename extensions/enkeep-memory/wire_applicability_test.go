@@ -43,7 +43,6 @@ func newWireApplicabilityTestApp(t *testing.T, count int, hubCaps []string, read
 	a.setHubCapabilities(hubCaps)
 	a.wireReader = reader
 	a.wireReaderKey = readerKey
-	t.Cleanup(a.waitWarmPool)
 	t.Cleanup(a.Close)
 	a.c = &curate.Curator{
 		St:   st,
@@ -1036,6 +1035,8 @@ func TestAppWireApplicabilityStatusExcludesNonServingPoolWhenSelfcardAtlasActive
 		testAppPerEntryWireReader(nil), "w2-status-only")
 	a.c.OnPublish = func(*store.State) {}
 	a.asOfDay = "2026-08-15"
+	waitForTestBackground(a)
+	memsrc.ClearPagePoolCache()
 	if err := a.UpdateConfig(json.RawMessage(`{"wire_applicability":true,"selfcard_atlas":true}`)); err != nil {
 		t.Fatalf("UpdateConfig(wire+w2): %v", err)
 	}
