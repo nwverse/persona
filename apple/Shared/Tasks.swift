@@ -2485,7 +2485,7 @@ nonisolated extension APIClient {
 
     private func personalTodosForList() async throws -> (items: [TodoItem], due: TodoBoardDue?)? {
         let route = taskRouteFeatures.personalTodosRoute
-        if route == .disabled { return (items: [], due: nil) }
+        if route == .disabled || route == .moduleOffRemembered { return (items: [], due: nil) }
         // Unknown target (roster not arrived/missing): try the module list once; a proven missing route means an old
         // Hub, whose complete legacy ledger is already read through the Core list's fallback.
         guard route == .module || route == .unknown else { return nil }

@@ -511,10 +511,6 @@ final class TodoStore {
     func named(_ id: String) -> String? { managers.naming(byID[id]?.manager) }
 
     /// The client a change to to-do `id` goes through: the one given (tests) or the hub's, naming the to-do's manager.
-    private func taskRouteFallbackDomain(_ api: APIClient) -> TodoDomain {
-        api.taskWriteRoutes ? .task : .personal
-    }
-
     private func client(for id: String, _ injected: APIClient?) -> APIClient? {
         (injected ?? AppModel.shared.api)?.manager(named(id))
     }
@@ -1402,7 +1398,12 @@ final class TodoStore {
         guard let api = client(for: id, injected) else { throw APIError(status: 0, message: String(localized: "Not connected to a hub [Todo Store 04f822]")) }
         let targetGeneration = generation
         let owner = byID[id]?.manager
-        let domain = byID[id]?.domain ?? taskRouteFallbackDomain(api)
+        let domain: TodoDomain
+        if let knownDomain = byID[id]?.domain {
+            domain = knownDomain
+        } else {
+            domain = await api.resolveTodoWriteDomain(id: id)
+        }
         let reply = try await api.updateTodoReply(id: id, title: title, notes: notes, done: done, domain: domain)
         let res = stamped(reply.todo, as: owner, routes: api.taskRouteFeatures)
         if notice, done == true, let work = reply.stillRunning {
@@ -1426,7 +1427,12 @@ final class TodoStore {
         guard let api = client(for: id, injected) else { throw APIError(status: 0, message: String(localized: "Not connected to a hub [Todo Store 04f822]")) }
         let targetGeneration = generation
         let owner = byID[id]?.manager
-        let domain = byID[id]?.domain ?? taskRouteFallbackDomain(api)
+        let domain: TodoDomain
+        if let knownDomain = byID[id]?.domain {
+            domain = knownDomain
+        } else {
+            domain = await api.resolveTodoWriteDomain(id: id)
+        }
         let res = try await stamped(api.updateTodoPlan(id: id, change, domain: domain), as: owner,
                                     routes: api.taskRouteFeatures)
         guard generation == targetGeneration else { return res }
@@ -1594,7 +1600,12 @@ final class TodoStore {
     func delete(id: String, api injected: APIClient? = nil) async throws {
         guard let api = client(for: id, injected) else { throw APIError(status: 0, message: String(localized: "Not connected to a hub [Todo Store 04f822]")) }
         let targetGeneration = generation
-        let domain = byID[id]?.domain ?? (taskRouteFallbackDomain(api))
+        let domain: TodoDomain
+        if let knownDomain = byID[id]?.domain {
+            domain = knownDomain
+        } else {
+            domain = await api.resolveTodoWriteDomain(id: id)
+        }
         try await api.deleteTodo(id: id, domain: domain)
         guard generation == targetGeneration else { return }
         mutationRevision += 1
@@ -1621,7 +1632,9 @@ final class TodoStore {
         guard let api = client(for: id, injected) else { throw APIError(status: 0, message: String(localized: "Not connected to a hub [Todo Store 04f822]")) }
         let domain = byID[id]?.domain ?? .personal
         if domain == .task,
-           api.taskRouteFeatures.personalTodosRoute == .module || api.taskRouteFeatures.personalTodosRoute == .disabled,
+           api.taskRouteFeatures.personalTodosRoute == .module
+            || api.taskRouteFeatures.personalTodosRoute == .disabled
+            || api.taskRouteFeatures.personalTodosRoute == .moduleOffRemembered,
            byID[id]?.hasActiveSomeday() != true {
             throw TodoDomainUnsupportedError(operation: "someday")
         }
@@ -1667,14 +1680,16 @@ final class TodoStore {
         let targetGeneration = generation
         var created: String?
         var delivered: String?
-        let rowDomain: TodoDomain = byID[id]?.domain ?? {
-            switch write {
-            case .create(_, _, _, _, let project):
-                return project?.isEmpty == false ? .task : .personal
-            default:
-                return api.taskWriteRoutes ? .task : .personal
-            }
-        }()
+        let rowDomain: TodoDomain
+        if let knownDomain = byID[id]?.domain {
+            rowDomain = knownDomain
+        } else if case .create(_, _, _, _, let project) = write {
+            rowDomain = project?.isEmpty == false ? .task : .personal
+        } else {
+            // An offline/outbox row missing from the list has no classification: on an unknown target read the
+            // detail first (as Android does) so a task tick is not sent to the Personal module and lost.
+            rowDomain = await api.resolveTodoWriteDomain(id: id)
+        }
         switch write {
         case .done(let done):
             let reply = try await api.setTodoDoneReply(id: id, done: done, opID: opID, domain: rowDomain)

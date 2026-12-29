@@ -730,6 +730,18 @@ extension APIClient {
         return .personal
     }
 
+    /// Resolve the write domain for an id the caller's list did not classify (an offline outbox entry whose row left
+    /// the list, a manager roster that has not arrived, or a direct call without a domain). When the target's
+    /// capabilities are unknown, read the detail first — the same read Android's `resolveWriteDomain` uses — instead
+    /// of guessing personal and losing a task write to a Personal-module 404. A failed read keeps the old default.
+    func resolveTodoWriteDomain(id: String) async -> TodoDomain {
+        guard taskRouteFeatures.targetUnknown else { return defaultTodoWriteDomain }
+        if let viewed = try? await todo(id: id) {
+            return viewed.todo.domain
+        }
+        return defaultTodoWriteDomain
+    }
+
     /// Link a whole project to a to-do (`PUT …/tasks/{id}/spaces…` when advertised, `/todos/…` on an older hub).
     func linkTodoSpace(todoID: String, machineID: String, space: String) async throws {
         let legacy = TodosLogic.spacePath(todoID: todoID, machineID: machineID, space: space)
@@ -823,7 +835,12 @@ extension APIClient {
         let encId = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
         let body = UpdateTodoRequest(title: title, notes: notes, done: done)
         let timeout: TimeInterval = done == true ? Self.todoCloseConfirmWait : 30
-        let target = domain ?? defaultTodoWriteDomain
+        let target: TodoDomain
+        if let domain {
+            target = domain
+        } else {
+            target = await resolveTodoWriteDomain(id: id)
+        }
         switch target {
         case .task:
             if taskWriteCanonical {
@@ -900,24 +917,45 @@ extension APIClient {
             if let priority { try c.encode(priority, forKey: .priority) }
             if let project { try c.encode(project, forKey: .project) }
         }
+
+        /// Fields the Core Task write boundary rejects with 400 even when present as null: `due_date`,
+        /// `remind_at` and `someday_until` (`RejectPersonalFields`). An unknown-capability target that may still be
+        /// an older hub must send such a task-domain write to the legacy route instead of `/tasks`.
+        var rejectsTaskRoute: Bool {
+            if case .day = due { return true }
+            if remindAt != nil { return true }
+            return false
+        }
     }
 
     public func updateTodoPlan(id: String, _ change: TodoPlanChange, domain: TodoDomain? = nil) async throws -> TodoItem {
         let encId = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
-        let target = domain ?? defaultTodoWriteDomain
+        let target: TodoDomain
+        if let domain {
+            target = domain
+        } else {
+            target = await resolveTodoWriteDomain(id: id)
+        }
         switch target {
         case .task:
+            let legacyPatch: () async throws -> TodoItem = {
+                let data = try await request("PATCH", "/api/v1/todos/\(encId)", body: change)
+                return try checkedTodoIdentity(try JSON.decoder.decode(TodoResponse.self, from: data).todo, expected: id)
+            }
+            // An unknown target may be an older hub: its `/tasks` route rejects due_date/remind_at (even null) with
+            // a 400 that is not replayed, so keep schedule-field edits on the legacy route there.
+            if taskRouteFeatures.targetUnknown && change.rejectsTaskRoute {
+                return try await legacyPatch()
+            }
             if taskWriteCanonical {
                 return try await TaskRouteFallback.twinWrite(canonical: true) {
                     let data = try await request("PATCH", "/api/v1/tasks/\(encId)", body: change)
                     return try checkedTodoIdentity(try JSON.decoder.decode(CoreTaskWriteReplyWire.self, from: data).task.todo(), expected: id)
                 } legacy: {
-                    let data = try await request("PATCH", "/api/v1/todos/\(encId)", body: change)
-                    return try checkedTodoIdentity(try JSON.decoder.decode(TodoResponse.self, from: data).todo, expected: id)
+                    try await legacyPatch()
                 }
             }
-            let data = try await request("PATCH", "/api/v1/todos/\(encId)", body: change)
-            return try checkedTodoIdentity(try JSON.decoder.decode(TodoResponse.self, from: data).todo, expected: id)
+            return try await legacyPatch()
         case .personal:
             // The Personal module rejects unknown fields: `project` belongs to Core Tasks and is never sent there.
             // The legacy `/todos` route accepted project on ordinary rows, so N-1 keeps that behavior.
@@ -987,7 +1025,12 @@ extension APIClient {
 
     public func deleteTodo(id: String, domain: TodoDomain? = nil) async throws {
         let encId = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
-        let target = domain ?? defaultTodoWriteDomain
+        let target: TodoDomain
+        if let domain {
+            target = domain
+        } else {
+            target = await resolveTodoWriteDomain(id: id)
+        }
         switch target {
         case .task:
             _ = try await TaskRouteFallback.twinWrite(canonical: taskWriteCanonical) {

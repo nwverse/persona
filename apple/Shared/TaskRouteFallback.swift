@@ -48,7 +48,11 @@ nonisolated struct TaskRouteFeatures: Equatable, Sendable {
     /// an unknown target tries the module route first and only falls back on a proven missing route.
     var personalTodosRoute: PersonalTodosRoute {
         if personalTodos { return .module }
-        if personalTodosDisabled { return .disabled }
+        if modulesSupported {
+            // A live hello is authoritative: the module is switched off. Restored memory is stale, so try the route
+            // once (it may have been re-enabled); a missing route is the off state, not an older hub.
+            return targetUnknown ? .moduleOffRemembered : .disabled
+        }
         if targetUnknown { return .unknown }
         return .legacy
     }
@@ -61,6 +65,10 @@ nonisolated enum PersonalTodosRoute: Equatable, Sendable {
     /// The target's capabilities are not known yet (roster missing, or a remembered hello outside the live
     /// connection). Try the module route first and use the single pre-handler legacy fallback on an old hub.
     case unknown
+    /// The last hello carried the `"modules"` marker but no personal-todos feature, from memory outside the live
+    /// connection. Try the module route once for a re-enable; if the route is missing, surface the module-off error
+    /// and never fall back to the legacy `/todos` write.
+    case moduleOffRemembered
 }
 
 /// Capabilities a Hub advertises in its authenticated hello that decide the `/api/v1/tasks…` and module routes an
@@ -97,13 +105,13 @@ nonisolated enum TaskRouteCapabilities {
     }
 
     /// Apply capabilities restored from a previous hello outside the live connection (Intents and notification
-    /// actions). Positive flags are usable hints, but absent flags — including a remembered `"modules"` marker without
-    /// the personal-todos flag — are unknown rather than proof that an older hub or an explicit module switch-off is
-    /// current. Routing tries the canonical route first so a hub that upgraded or re-enabled the module since the last
-    /// hello still answers; a real off state comes back as the handler's refusal (#34278).
+    /// actions). Positive flags and the `"modules"` marker are kept: a hub that ever reported the module system is
+    /// not an older hub, so a missing personal-todos flag means the module was off (or re-enabled since). The
+    /// remembered hello is not current proof, so the route is tried once; a route-level miss becomes the
+    /// module-off error instead of a legacy `/todos` write. Without the marker, absent flags are genuinely unknown
+    /// and the normal legacy fallback applies (#34278).
     static func applyRemembered(_ listed: Set<String>, to api: inout APIClient) {
         var features = TaskRouteFeatures(listed)
-        features.modulesSupported = false
         features.targetUnknown = true
         api.helloTaskRouteFeatures = features
     }
@@ -253,6 +261,14 @@ nonisolated enum TaskRouteFallback {
         switch api.taskRouteFeatures.personalTodosRoute {
         case .module, .unknown:
             return try await twinWrite(canonical: true, module, legacy: legacy)
+        case .moduleOffRemembered:
+            do {
+                return try await module()
+            } catch let error where isPreHandlerRouteMissing(error) {
+                // The module route is not registered because Personal To-dos is switched off. The hub is not an old
+                // one (its modules marker was remembered), so never post to the legacy route.
+                throw PersonalTodosModuleOffError()
+            }
         case .disabled:
             throw PersonalTodosModuleOffError()
         case .legacy:

@@ -130,12 +130,18 @@ nonisolated extension APIClient {
                 let legacy = try await getDecodedOffMain("/api/v1/todos/\(path)", as: LegacyAnswer.self)
                 return viewed(try checkedTodoIdentity(legacy.todo, expected: id), view: legacy.view)
             } catch let error as APIError where domain == nil && error.status == 404 {
-                // A Personal To-do has no Core task row: try the Personal module when it is on or its state is unknown.
-                if taskRouteFeatures.personalTodosRoute == .module
-                    || taskRouteFeatures.personalTodosRoute == .unknown {
-                    let data = try await getDecodedOffMain("/api/v1/modules/personal-todos/items/\(path)", as: PersonalTodoReplyWire.self)
-                    let item = try checkedTodoIdentity(data.item.todo(manager: managerID), expected: id)
-                    return viewed(item)
+                // A Personal To-do has no Core task row: try the Personal module when it is on, unknown, or only
+                // remembered as off (it may have been re-enabled).
+                let route = taskRouteFeatures.personalTodosRoute
+                if route == .module || route == .unknown || route == .moduleOffRemembered {
+                    do {
+                        let data = try await getDecodedOffMain("/api/v1/modules/personal-todos/items/\(path)", as: PersonalTodoReplyWire.self)
+                        let item = try checkedTodoIdentity(data.item.todo(manager: managerID), expected: id)
+                        return viewed(item)
+                    } catch let moduleError where route == .moduleOffRemembered
+                        && TaskRouteFallback.isPreHandlerRouteMissing(moduleError) {
+                        throw TaskRouteFallback.PersonalTodosModuleOffError()
+                    }
                 }
                 throw error
             }
@@ -150,6 +156,15 @@ nonisolated extension APIClient {
                     return ViewedTodo(todo: item, view: nil)
                 } catch let error where TaskRouteFallback.isUnavailable(error) {
                     // Older Hub missing the module route: the single read fallback to the legacy detail.
+                }
+            case .moduleOffRemembered:
+                do {
+                    let data = try await getDecodedOffMain("/api/v1/modules/personal-todos/items/\(path)",
+                                                           as: PersonalTodoReplyWire.self)
+                    let item = try checkedTodoIdentity(data.item.todo(manager: managerID), expected: id)
+                    return ViewedTodo(todo: item, view: nil)
+                } catch let error where TaskRouteFallback.isPreHandlerRouteMissing(error) {
+                    throw TaskRouteFallback.PersonalTodosModuleOffError()
                 }
             case .disabled:
                 throw TaskRouteFallback.PersonalTodosModuleOffError()
@@ -186,6 +201,10 @@ nonisolated extension APIClient {
             throw TodoDomainUnsupportedError(operation: "someday")
         }
         let path = Self.todoPath(id)
+        if domain == .task {
+            let data = try await request("PUT", "/api/v1/todos/\(path)/someday", body: Body(until: until), opID: opID)
+            return try checkedTodoIdentity(try JSON.decoder.decode(TodoAnswer.self, from: data).todo, expected: id)
+        }
         return try await TaskRouteFallback.personalWrite(api: self) {
             let data = try await request("PUT", "/api/v1/modules/personal-todos/items/\(path)/someday",
                                          body: Body(until: until), opID: opID)
@@ -233,7 +252,12 @@ nonisolated extension APIClient {
         let path = Self.todoPath(id)
         let timeout: TimeInterval = done ? Self.todoCloseConfirmWait : 30
         let body = Body(done: done)
-        let target = domain ?? defaultTodoWriteDomain
+        let target: TodoDomain
+        if let domain {
+            target = domain
+        } else {
+            target = await resolveTodoWriteDomain(id: id)
+        }
         switch target {
         case .task:
             if taskWriteCanonical {
@@ -274,7 +298,12 @@ nonisolated extension APIClient {
     /// `/todos/{id}` on an older hub).
     func deleteTodo(id: String, opID: UUID, domain: TodoDomain? = nil) async throws {
         let path = Self.todoPath(id)
-        let target = domain ?? defaultTodoWriteDomain
+        let target: TodoDomain
+        if let domain {
+            target = domain
+        } else {
+            target = await resolveTodoWriteDomain(id: id)
+        }
         switch target {
         case .task:
             _ = try await TaskRouteFallback.twinWrite(canonical: taskWriteCanonical) {
@@ -316,6 +345,13 @@ nonisolated extension APIClient {
         let target = domain ?? ((project?.isEmpty == false) ? .task : .personal)
         switch target {
         case .task:
+            // The task create boundary rejects due_date (and null schedule fields) with a non-replayable 400.
+            // On an unknown target that may be an older hub, a date-bearing create stays on the legacy route.
+            let dateBearing = dueAt != nil || dueDate != nil
+            if taskRouteFeatures.targetUnknown && dateBearing {
+                let data = try await request("POST", "/api/v1/todos", body: body, opID: opID)
+                return try JSON.decoder.decode(TodoAnswer.self, from: data).todo
+            }
             if taskWriteCanonical {
                 return try await TaskRouteFallback.twinWrite(canonical: true) {
                     let data = try await request("POST", "/api/v1/tasks", body: body, opID: opID)
