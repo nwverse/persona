@@ -2,6 +2,7 @@ package settle
 
 import (
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -77,13 +78,10 @@ type ClaimsContext struct {
 	// entries) may enter MemberCache. When nil, hot entries are never cached so
 	// transient cold-decoded *entry.Entry pointers can never be pinned.
 	MemberCacheResident func(*entry.Entry) bool `json:"-"`
-	// ClaimsReadable, when non-nil, overrides c.ReadableFor(e.Evidence) so
-	// lazy-evidence states validate c.Seen against the precomputed full-evidence
-	// digest without reading the evidence sidecar on disk.
+	// ClaimsReadable overrides ReadableFor using precomputed lazy-evidence digests.
 	ClaimsReadable func(*entry.Entry, *entry.Claims) (bool, string) `json:"-"`
-	CurrentEntry *entry.Entry `json:"-"`
-	// EntryEvidence resolves full evidence for legacy fallback and old-coordinate recomputation.
-	EntryEvidence func(*entry.Entry) []entry.Evidence `json:"-"`
+	CurrentEntry   *entry.Entry                                     `json:"-"`
+	EntryEvidence  func(*entry.Entry) []entry.Evidence              `json:"-"`
 	// EntrySelfFact, when non-nil, evaluates entry.SelfFact(e) in O(1) against lazy
 	// evidence metadata without reading the evidence sidecar on disk.
 	EntrySelfFact func(*entry.Entry) bool `json:"-"`
@@ -411,20 +409,23 @@ func claimGroupCorrections(g entry.ClaimGroup, cs []ClaimsCorrection) []Applicab
 }
 
 func claimRefAllVerified(p entry.ClaimCoord, ctx ClaimsContext) bool {
-	if ctx.CurrentEntry == nil { return false }
-	evs := ctx.CurrentEntry.Evidence
-	if ctx.EntryEvidence != nil { evs = ctx.EntryEvidence(ctx.CurrentEntry) }
-	if len(evs) == 0 { evs = ctx.CurrentEntry.Evidence }
-	ref, matched := claimCoordRef(p), 0
-	for _, ev := range evs {
-		if ev.Ref != ref { continue }
-		matched++
-		if !entry.IsVerifiedOwnerEvidenceResolved(ev, entry.SessionQuoteHint{}, "", true) { return false }
+	if ctx.CurrentEntry == nil {
+		return false
 	}
-	return matched > 0
+	evs := ctx.CurrentEntry.Evidence
+	if ctx.EntryEvidence != nil {
+		evs = ctx.EntryEvidence(ctx.CurrentEntry)
+	}
+	ref := claimCoordRef(p)
+	evs = slices.DeleteFunc(slices.Clone(evs), func(ev entry.Evidence) bool { return ev.Ref != ref })
+	if len(evs) == 0 {
+		return false
+	}
+	return !slices.ContainsFunc(evs, func(ev entry.Evidence) bool {
+		return !entry.IsVerifiedOwnerEvidenceResolved(ev, entry.SessionQuoteHint{}, "", true)
+	})
 }
 
-// ClaimGroupInput builds the ComputeApplicability input of one group.
 func ClaimGroupInput(g entry.ClaimGroup, ctx ClaimsContext) ApplicabilityInput {
 	verifiedPlace := len(g.P) == 0 || g.K.B != "" || claimSeedOnly(g)
 	if !verifiedPlace {
