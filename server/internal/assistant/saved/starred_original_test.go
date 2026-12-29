@@ -29,6 +29,11 @@ func TestStarredExactNumericInputCanChangeFallbackTime(t *testing.T) {
 	if err != nil || retry.ID != first.ID || !retry.WrittenAt.Equal(at) || store.revision != 1 {
 		t.Fatalf("retry changed an exact source: %v (revision %d)", err, store.revision)
 	}
+	old.Text = "A different message now occupies this slot"
+	replacement, err := b.add(t.Context(), old)
+	if err != nil || replacement.ID == first.ID || store.revision != 2 {
+		t.Fatalf("a reused slot suppressed an independent star: %v", err)
+	}
 }
 
 func TestStarredFormerInput(t *testing.T) {
