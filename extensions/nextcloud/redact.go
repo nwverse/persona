@@ -116,16 +116,53 @@ func canonicalPercentHex(s string) string {
 	return string(b)
 }
 
-func addSecretVariants(dst map[string]struct{}, s string) {
+func normalizedSecretVariants(s string) []string {
 	if s == "" {
-		return
+		return nil
 	}
-	dst[s] = struct{}{}
-	if q := url.QueryEscape(s); q != "" {
+	variants := []string{s}
+	normalized := normalizeMultiline(s)
+	if normalized != "" && normalized != s {
+		variants = append(variants, normalized)
+	}
+	stripped := stripAllFormat(s)
+	if stripped != "" && stripped != s && stripped != normalized {
+		variants = append(variants, stripped)
+	}
+	return variants
+}
+
+func registerSecretVariant(dst map[string]struct{}, variant string) {
+	dst[variant] = struct{}{}
+	if q := url.QueryEscape(variant); q != "" {
 		dst[q] = struct{}{}
 	}
-	if p := url.PathEscape(s); p != "" {
+	if p := url.PathEscape(variant); p != "" {
 		dst[p] = struct{}{}
+	}
+}
+
+// addSecretVariants registers the original secret and its normalized and
+// format-stripped forms, each also as QueryEscape and PathEscape variants, so
+// credentials containing invisible format characters still match normalized
+// text.
+func addSecretVariants(dst map[string]struct{}, s string) {
+	for _, variant := range normalizedSecretVariants(s) {
+		registerSecretVariant(dst, variant)
+	}
+}
+
+// addSecretVariantsMinLen registers the same variants as addSecretVariants,
+// but checks each variant's own length against minLen before registering it
+// and its escaped forms. A short fragment hidden behind invisible format
+// characters therefore cannot expand into a common word that over-redacts
+// ordinary text and file paths.
+func addSecretVariantsMinLen(dst map[string]struct{}, s string, minLen int) {
+	for _, variant := range normalizedSecretVariants(s) {
+		if len(variant) < minLen {
+			continue
+		}
+		registerSecretVariant(dst, variant)
 	}
 }
 
@@ -139,21 +176,15 @@ func collectProxyURLSecrets(dst map[string]struct{}, raw string) {
 	}
 	if u, err := url.Parse(raw); err == nil && u != nil && u.User != nil {
 		if rawUI := u.User.String(); rawUI != "" {
-			addSecretVariants(dst, rawUI)
+			addSecretVariantsMinLen(dst, rawUI, 5)
 			if uPart, pPart, ok := strings.Cut(rawUI, ":"); ok {
-				if len(uPart) >= 5 {
-					addSecretVariants(dst, uPart)
-				}
-				if len(pPart) >= 5 {
-					addSecretVariants(dst, pPart)
-				}
+				addSecretVariantsMinLen(dst, uPart, 5)
+				addSecretVariantsMinLen(dst, pPart, 5)
 			}
 		}
-		if user := u.User.Username(); len(user) >= 5 {
-			addSecretVariants(dst, user)
-		}
-		if pass, ok := u.User.Password(); ok && len(pass) >= 5 {
-			addSecretVariants(dst, pass)
+		addSecretVariantsMinLen(dst, u.User.Username(), 5)
+		if pass, ok := u.User.Password(); ok {
+			addSecretVariantsMinLen(dst, pass, 5)
 		}
 	}
 	rest := raw
@@ -166,14 +197,10 @@ func collectProxyURLSecrets(dst map[string]struct{}, raw string) {
 	if at := strings.LastIndexByte(rest, '@'); at > 0 {
 		auth := rest[:at]
 		if auth != "" {
-			addSecretVariants(dst, auth)
+			addSecretVariantsMinLen(dst, auth, 5)
 			if uPart, pPart, ok := strings.Cut(auth, ":"); ok {
-				if len(uPart) >= 5 {
-					addSecretVariants(dst, uPart)
-				}
-				if len(pPart) >= 5 {
-					addSecretVariants(dst, pPart)
-				}
+				addSecretVariantsMinLen(dst, uPart, 5)
+				addSecretVariantsMinLen(dst, pPart, 5)
 			}
 		}
 	}
@@ -543,8 +570,12 @@ func collectSecretSet(username, password string) []string {
 	if password != "" {
 		addSecretVariants(secretSet, password)
 		if username != "" {
-			encoded := base64.StdEncoding.EncodeToString([]byte(username + ":" + password))
-			addSecretVariants(secretSet, encoded)
+			for _, user := range normalizedSecretVariants(username) {
+				for _, pass := range normalizedSecretVariants(password) {
+					encoded := base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
+					addSecretVariants(secretSet, encoded)
+				}
+			}
 		}
 	}
 	for _, envKey := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {

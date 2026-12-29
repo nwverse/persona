@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// The cap the phone puts on the video channel (#3954, docs/extensions/computer-use.md "Adaptation"): the helper's
 /// bandwidth adaptation works under it. 12 Mbit/s on Wi-Fi, 4 on cellular, 1.5 in Low Data Mode; 15 frames a second in
@@ -31,21 +32,26 @@ nonisolated struct ScreenVideoBudget: Equatable, Sendable {
 nonisolated struct ScreenVideoBackoff: Equatable, Sendable {
     let first: Duration
     let longest: Duration
-    private(set) var next: Duration
+    private var state: ExponentialBackoff
+
+    var next: Duration {
+        state.duration(forAttempt: state.attempt)
+    }
 
     init(first: Duration = .seconds(30), longest: Duration = .seconds(300)) {
         self.first = first
         self.longest = longest
-        next = first
+        let firstSeconds = Double(first.components.seconds) + Double(first.components.attoseconds) / 1e18
+        let longestSeconds = Double(longest.components.seconds) + Double(longest.components.attoseconds) / 1e18
+        self.state = ExponentialBackoff(base: firstSeconds, cap: longestSeconds)
     }
 
     /// The wait before this retry; the one after is twice as long.
     mutating func take() -> Duration {
-        defer { next = min(next * 2, longest) }
-        return next
+        state.nextDuration()
     }
 
-    mutating func reset() { next = first }
+    mutating func reset() { state.reset() }
 }
 
 /// Why the page shows VNC while video was chosen (#3954), in words anyone reads: no protocol or codec names.
@@ -325,11 +331,9 @@ import UIKit
         startedOn = route.map { UpdateMessage.Path($0.to) }
         let start = StartMessage(display: target.0.display, maxSize: Self.maxSize, fps: budget.fps, maxKbps: budget.maxKbps,
                                  codecs: ["hevc", "h264"], path: startedOn)
-        // The tiers (#6396), when this app has them: they start once the helper's hello says it has them too.
-        let tiers = ScreenTiers.appSupported
-            ? ScreenVideoTiers(.init(bias: bias, budget: tieredBudget, maxSize: Self.maxSize, link: route?.to,
-                                     remembered: Self.settled[settledKey(target.1)]))
-            : nil
+        // The tiers (#6396): they start once the helper's hello says it has them too.
+        let tiers = ScreenVideoTiers(.init(bias: bias, budget: tieredBudget, maxSize: Self.maxSize, link: route?.to,
+                                           remembered: Self.settled[settledKey(target.1)]))
         tier = nil
         tierAt = nil
         let s = ScreenVideoStream(transport: t, start: start, tiers: tiers, onEvent: streamEvents(tiers: tiers))
@@ -390,7 +394,7 @@ import UIKit
         if h.features?.contains("tiers") == true {
             tiers = true
             // On mobile data, the picture starts on Data Saver; until the user chooses, ask (twice at most).
-            if ScreenTiers.appSupported, net.expensive, !net.constrained, ScreenMobileData.shouldAsk, !askMobileData {
+            if net.expensive, !net.constrained, ScreenMobileData.shouldAsk, !askMobileData {
                 ScreenMobileData.markAsked()
                 onHotspot = !net.cellular
                 askMobileData = true

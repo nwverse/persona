@@ -28,7 +28,7 @@ func (s *Service) schedule() *schedule.Component {
 		return c
 	}
 	c := schedule.NewWithFeatures(scheduleHost{s, s, s, s, s}, scheduleBriefing{s}, s.pageRoutine(), s.pushRoutine, schedule.WithOwnedSlotResolver(schedule.OwnedSlotResolver(&s.moduleRuntime)),
-		schedule.WithWaits(&s.fleet, &s.questions, s.fleetOn),
+		schedule.WithWaits(cardWaits{s}, &s.questions, s.fleetOn),
 		askround.ScheduleChecks(s, &s.askTodos, &s.live.asked, s.routineChecks, s.privateSeats, s.outwardReader, s.toolVisibilityRefusal))
 	c.SetParkWake(s.listParkWakeOns, s.applyParkWakeOn)
 	c.SetScriptNodeCapable(func(m string) bool { return routinecheck.ScheduledScriptCapable(m, s.devs) })
@@ -185,9 +185,11 @@ func (h scheduleHost) NodeCall(ctx context.Context, machine string, method strin
 
 func (h scheduleHost) NodeLayer() bool { return h.s.nodeLayer() }
 
-func (h scheduleHost) NoteAsked(session string) { h.s.noteAsked(session) }
+func (h scheduleHost) NoteAsked(session string) { h.s.fleet.done.NoteAsked(session, time.Now()) }
 
-func (h scheduleHost) NoteReportTurn(session string) { h.s.noteReportTurn(session) }
+func (h scheduleHost) NoteReportTurn(session string) {
+	h.s.fleet.done.NoteReportTurn(session, time.Now())
+}
 
 func (h scheduleHost) ObserveStoreWriteErr(err error) { h.s.observeStoreWriteErr(err) }
 

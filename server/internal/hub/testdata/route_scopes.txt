@@ -340,6 +340,8 @@ machines.read        GET /api/v1/assistant/machine-resources
 -                    GET /api/v1/assistant/memory/dreams/proposals
 -                    GET /api/v1/assistant/memory/quality-report
 -                    GET /api/v1/assistant/memory/settings
+-                    GET /api/v1/assistant/migration-batches
+-                    GET /api/v1/assistant/migration-batches/{id}
 -                    GET /api/v1/assistant/modules
 -                    GET /api/v1/assistant/north-star
 -                    GET /api/v1/assistant/notifications
@@ -537,6 +539,7 @@ machines.read        GET /api/v1/machines
 -                    GET /api/v1/machines/persona-session-filter
 machines.read        GET /api/v1/machines/{id}/metrics
 machines.read        GET /api/v1/machines/{id}/usage
+-                    GET /api/v1/machines/{mid}/agent-clis/install
 -                    GET /api/v1/machines/{mid}/agent-dirs/hidden
 -                    GET /api/v1/machines/{mid}/agy-profiles
 -                    GET /api/v1/machines/{mid}/agy-settings
@@ -996,6 +999,9 @@ leaders.write        POST /api/v1/assistant/directions/{id}/progress
 -                    POST /api/v1/assistant/memory/dreams/proposals/{id}/approve
 -                    POST /api/v1/assistant/memory/dreams/proposals/{id}/reject
 -                    POST /api/v1/assistant/memory/dreams/{id}/undo
+-                    POST /api/v1/assistant/migration-batches
+-                    POST /api/v1/assistant/migration-batches/{id}/retry
+-                    POST /api/v1/assistant/migration-batches/{id}/undo
 -                    POST /api/v1/assistant/notifications/seen
 -                    POST /api/v1/assistant/notifications/{id}/ack
 -                    POST /api/v1/assistant/onboard-presets/apply
@@ -1191,6 +1197,7 @@ agents.control       POST /api/v1/interactions/{id}/resolve
 -                    POST /api/v1/machines/{id}/confirm
 -                    POST /api/v1/machines/{id}/reject
 -                    POST /api/v1/machines/{id}/revoke
+-                    POST /api/v1/machines/{mid}/agent-clis/{cli}/install
 -                    POST /api/v1/machines/{mid}/agy-profiles
 -                    POST /api/v1/machines/{mid}/browser/cookies
 -                    POST /api/v1/machines/{mid}/browser/cookies/sync

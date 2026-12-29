@@ -46,7 +46,8 @@ final class NewAgentAttachments {
 
     var images: [(UIImage, ImagePayload)] = []
     private(set) var files: [File] = []
-    let uploads = FileUploads()
+    @ObservationIgnored private lazy var uploadsStorage = FileUploads()
+    var uploads: FileUploads { uploadsStorage }
     /// Why files went: they are on the computer picked before.
     private(set) var note: String?
     /// The computer the files are uploaded to (`MachineRef.path`); "" before the first.
@@ -60,6 +61,7 @@ final class NewAgentAttachments {
     /// as a file with the others (written off the main actor), or turned away with no computer yet.
     func add(_ img: UIImage, model: AppModel, to ref: MachineRef?) {
         note = nil
+        let limits = model.imageLimits(ref?.group)
         let spill: ((UIImage) -> Bool)? = ref.map { ref in
             { [weak self] img in
                 Task { @MainActor in
@@ -70,7 +72,10 @@ final class NewAgentAttachments {
                 return true
             }
         }
-        MessagePhotos.add(img, to: &images, model: model, limits: model.imageLimits(ref?.group), spill: spill)
+        Task { @MainActor [weak self] in
+            guard let self, let encoded = await MessagePhotos.encodeAsync(img, maxSide: CGFloat(limits.maxSide)) else { return }
+            MessagePhotos.addPreencoded(encoded, original: img, to: &self.images, model: model, limits: limits, spill: spill)
+        }
     }
 
     func load(_ items: [PhotosPickerItem], model: AppModel, to ref: MachineRef?) async {

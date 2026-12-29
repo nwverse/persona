@@ -47,7 +47,7 @@ func TestInboxTaskLegacyHumanCanStillLink(t *testing.T) {
 	}
 	// An explicit user identity in another connector's opaque ID is not a Lark identity.
 	it.Connector.Thread = "example:chat:other"
-	if inboxTaskLinkEligible(it) {
+	if it.TaskLinkEligible() {
 		t.Fatal("a different connector's sender ID overrode its bot kind")
 	}
 }
@@ -57,7 +57,7 @@ func TestInboxTaskHandledBroadcastDoesNotFollowContinuation(t *testing.T) {
 	previous := supervisedTodo(t, s, "Old work")
 	next := supervisedTodo(t, s, "Continuing work")
 	closeTodo(t, s, previous.ID)
-	continuesTask(s, next.ID, previous.ID)
+	continuesTask(t, s, next.ID, previous.ID)
 	it := heldItem(s, previous.ID)
 	now := time.Now()
 	s.inbox.Hold()

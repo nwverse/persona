@@ -1,5 +1,9 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- A long reply can push the tool error count out of a summary (#48740). Reserve space for the hint
+  when sizing the truncation notice. Keep the summary body intact so explicit pages still line up,
+  and only reuse the error offset if the prefix through the end of the excerpt survives redaction byte for byte.
+
 - Mirror persisted decisions from the shared `decisionInserted` hook, including post-transaction receipt writers.
   Keep updates that bypass insertion separate, and test duplicate and failed inserts as well as POST and PATCH.
   A callback at individual routes misses internal writers; retaining those callbacks after adding the hook doubles sends.
@@ -802,9 +806,17 @@ skipped compaction when JSON escaping (`<` becomes six bytes) made it long, and 
 key the owner confirmed for one unreadable path was confirmed against the revocations of that moment: a later
 revocation of a directory containing the path needs its own key, or the old card starts inside it.
 
+## Check the actual recipient of a supervision round (#48764)
+
+A model preview can resolve correctly even when no message reaches that conversation. Exercise a real plan through the digest, queue recheck and review. Verify the recipient and model at the node boundary and check that Main received no duplicate. Prepare the shared reviewer before taking the delivery locks because replacement may need those same locks to recover the queue.
+
 ## Supervisor assignment must respect the policy channel (#10338)
 
 A runtime-backed chat can plan work and receive owner replies. A task reviewer needs a separate policy channel on every supervised turn. Check the session's execution source when dispatch assigns the reviewer, including plans that waited for approval and scheduled chats listed as leaders. A permanent policy refusal ends that relay. The task and its worker reports stay available for review. Routing only at dispatch is not enough: tasks a runtime chat supervised before that, and digests already queued for it, must route around it when they are delivered (`digestTarget`), and the node must never shut the owner out because a policy came with an ordinary message: it refuses only the manager's supervision message (#11121).
+
+A terminal timestamp can be the time a launch failed (#48828). Check the start error and cancellation state before excluding a task from follow-up. A failed-start batch also stamps the recipient after selection. Revalidating that stamp as a transfer on dequeue sends the same failure to the wrong conversation.
+
+Queue migration also stamps the destination (#48876). Recheck task ownership, the active delivery and the exact failed attempt before allowing a retry. An independent review can end while the original terminal still needs the owner. Test the retained terminal through owner recovery and expiry separately from the retryable failure.
 
 ## The supervision fingerprint only sees the agent's words (#6027)
 
@@ -1477,6 +1489,14 @@ slash-only message on its own, leaves the snapshot unsent for the next message, 
 snapshot the conversation has seen (`TestAssistantOnARuntimeSendsASlashCommandOnItsOwn`). The chat bubble showed the
 doubled text because the chat is drawn from the agent's own transcript: when a user bubble looks wrong, compare it with
 the hub's record of what was sent before looking at the client.
+
+## Long messages make automatic recall time out (#47559)
+
+- Bound the text automatic recall searches for, not only its deadline. Reranking cost grows with query length, so a
+  long paste times out while a short question on the same engine succeeds, and its extra terms also hide local facts.
+  Screen the complete message first, then focus it. Log delivered rounds too: zero-only logs cannot give a success rate.
+- Do not check a semantic engine's results again by shared words. A right answer often shares none with the question, and
+  two shared Chinese fragments are common between unrelated sentences, so the check dropped answers and kept old logs.
 
 ## A content revision is not a save counter (#40923)
 
@@ -2201,3 +2221,36 @@ The Today card is stored on first open. A date-only row used to turn a slow cale
 nothing was scheduled. Preserve an explicit empty meeting list across JSON, keep a missing list unknown, and
 complete the existing feed row under its date lock. Test a second open during the read and a reload from Postgres.
 Personal deadlines also need their own selection because a manually created to-do has no task origin.
+
+## What a supervisor's message deals with is one Agent's (#48903)
+
+A task can have several Agents, and the turn ledger keeps one turn per task. A cutoff, a retraction or a handled mark
+kept by task alone lets a message to one Agent take away another's question.
+
+- Key what a supervisor dealt with by the Agent it wrote to (computer and session). Keep the task-wide value for a
+  verdict and for stored data that has no Agent, and read it as before.
+- Take the moment at the event (the computer's answer to the send), not after its bookkeeping. The bookkeeping waits
+  for locks and writes, and a report made meanwhile is from after the message. The same holds for the time a handled
+  mark gets.
+- Striking one signal from a queued message regathers the rest. The queue's admission already counted the rest as
+  told, so release those deduplication entries or the rest is dropped as said.
+- Where a signal names no session and nothing places it, tell it once more. Do not let it retire or hold back
+  anything.
+- Test with two Agents and every place a signal waits (gathering, queued, stored), across a restart, and with a hook
+  that holds the bookkeeping. A property test over both Agents found the second-order cases here.
+
+## The cards have a lock of their own, before the session list's (#43445)
+
+- **Order.** To-do write, asked questions, relay queues, the cards (`cardbook.Book`), then the session list (`fleet.mu`) or
+  the screen cards' memory (`screencard.Book`). Never call `s.fleet.cards` while holding `fleet.mu`: the overdue tick holds
+  the cards and asks for the session list, so the other way round deadlocks. Tests are callers too; the ones that put cards
+  in the old map under `fleet.mu` had to drop that lock.
+- **A callback given to `cardbook` runs under its lock.** It may read a store or the session list, and must not call `Book`.
+- **Hold the pointer, not the ID.** A card ID recurs. Keep the `*cardbook.Card` you were given and let the operation compare
+  it: looked up again by ID after a wait, a newer card is ended by an older one's timer.
+- **A deadline that is "none" still needs a real timer.** `Stop` on a zero `time.Timer` panics; use a stopped one.
+- **Move an error value, never copy it.** The routes pick a status with `errors.Is`. When the refusals moved into `cardbook`
+  and the root kept its own values with the same text, a refused secret approval answered 502 instead of 403. Everything
+  compiled, and one of the four had no test. Delete the old value in the same change.
+- **A node's answer gets the card as the node listed it.** What was decided about the card since (its decision class) is
+  part of the burst pattern: read from the live card, a hand-back reset another pattern and the next ask was not pushed.

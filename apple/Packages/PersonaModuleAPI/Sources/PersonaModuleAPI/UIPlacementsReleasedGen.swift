@@ -52,6 +52,8 @@ public enum UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id: "core/conversation.rename", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/conversation.terminal", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/conversation.knowledge", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/conversation.find", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/conversation.context-details", visibility: .more),
                 ]
             ),
             "ios:regular": UIPlacementReleasedRegion(
@@ -685,6 +687,24 @@ public enum UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id: "core/tasks.add-gate", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/tasks.rename", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/tasks.link-agent", visibility: .more),
+                ]
+            ),
+        ],
+        "core/settings.assistant-migration": [
+            "ios:compact": UIPlacementReleasedRegion(
+                regionId: "core/settings.assistant-migration",
+                scope: "ios:compact",
+                countRule: .none,
+                entries: [
+                    UIPlacementReleasedEntry(id: "core/assistant-migration", visibility: .hidden),
+                ]
+            ),
+            "ios:regular": UIPlacementReleasedRegion(
+                regionId: "core/settings.assistant-migration",
+                scope: "ios:regular",
+                countRule: .none,
+                entries: [
+                    UIPlacementReleasedEntry(id: "core/assistant-migration", visibility: .hidden),
                 ]
             ),
         ],

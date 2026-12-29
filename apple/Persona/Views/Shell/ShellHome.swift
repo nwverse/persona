@@ -406,35 +406,7 @@ struct StartErrorNote: View {
     var text: String
 
     var body: some View {
-        if AppStyle.current.usesBeautifulUI {
-            ShellErrorNote(text: text).padding(.horizontal, Theme.Space.s)
-        } else {
-            Label(text, systemImage: Theme.Icon.error)
-                .font(Theme.Font.caption)
-                .foregroundStyle(Theme.danger)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, Theme.Space.l)
-        }
-    }
-}
-
-/// The BeautifulUI style's start error: the message in its red on a soft red card, whole (a pill would cut it).
-private struct ShellErrorNote: View {
-    var text: String
-    @Environment(\.buiTheme) private var theme
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.sm) {
-            ThemedIcon(Theme.Icon.error)
-            Text(text).fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-        }
-        .buiFont(.detail)
-        .foregroundStyle(theme.colors.red)
-        .padding(.horizontal, Theme.Space.m)
-        .padding(.vertical, Theme.Space.sm)
-        .background(Theme.Fill.well, in: .rect(cornerRadius: theme.radii.card, style: .continuous))
-        .accessibilityElement(children: .combine)
+        ThemedErrorNote(text: text)
     }
 }
 
@@ -498,9 +470,10 @@ struct ShellNeedsYou: View {
     /// Its own height whatever it is offered: `body` picks the first that fits. `folded` is one line: the first row
     /// with the rest as a "+N" at its end; BeautifulUI's card, which has no such row, shows its count line alone.
     private func list(_ all: [Line], shown: Int, folded: Bool = false) -> some View {
-        Group {
-            if AppStyle.current.usesBeautifulUI { beautiful(all, shown: folded ? (all.count == 1 ? 1 : 0) : shown) }
-            else { plain(all, shown: shown, folded: folded) }
+        StyleAdaptiveView {
+            beautiful(all, shown: folded ? (all.count == 1 ? 1 : 0) : shown)
+        } plain: {
+            plain(all, shown: shown, folded: folded)
         }
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -735,7 +708,11 @@ struct ShellDestinations: ViewModifier {
                 }
                 .navigationDestination(for: AssistantProfileRoute.self) { routed($0.destination) }
                 .modifier(InboxDestinations(accounts: accounts.accounts, inboxChat: routeChat, openFeishu: { path.append($0) }))
-                .modifier(AgentRoutes(path: $path, on: agentRoutes, chat: routeChat, openFeishu: { path.append($0) }))
+                .modifier(AgentRouteDestinations(
+                    path: $path,
+                    enabled: agentRoutes,
+                    style: .shell(chat: routeChat, openFeishu: { path.append($0) })
+                ))
                 .navigationDestination(for: InboxChatRoute.self) { r in routed(ChatView(key: r.key, itemManager: r.manager).id(r.key)) }
                 .environment(\.feishuOpen) { path.append($0) }
                 .environment(\.pushInboxChat, routeChat)
@@ -754,49 +731,6 @@ struct ShellDestinations: ViewModifier {
         content
             .modifier(InboxDestinationEnvironment(chat: routeChat, openFeishu: { path.append($0) }))
             .environment(\.splitPush, splitPush)
-    }
-
-    /// What the Agents list registers as well: here only where it does not (the shell, the iPad's Persona tab).
-    private struct AgentRoutes: ViewModifier {
-        @Binding var path: NavigationPath
-        var on: Bool
-        var chat: ((InboxChatRoute) -> Void)?
-        var openFeishu: ((FeishuRoute) -> Void)?
-
-        func body(content: Content) -> some View {
-            if on {
-                content
-                    .navigationDestination(for: TodoDetailRoute.self) { r in
-                        TodoDetailView(todoID: r.id, openDetail: { (route: TodoDetailRoute) in path.append(route) })
-                            .modifier(InboxDestinationEnvironment(chat: chat, openFeishu: openFeishu))
-                    }
-                    .navigationDestination(for: MachineListRoute.self) { r in
-                        MachinesView(initialSection: r.section)
-                            .modifier(InboxDestinationEnvironment(chat: chat, openFeishu: openFeishu))
-                    }
-                    .navigationDestination(for: MachineDetailRoute.self) { r in
-                        MachineDetailView(ref: r.ref)
-                            .modifier(InboxDestinationEnvironment(chat: chat, openFeishu: openFeishu))
-                    }
-                    .navigationDestination(for: MachineUsageMapRoute.self) { r in
-                        UsageMapView(route: r)
-                            .modifier(InboxDestinationEnvironment(chat: chat, openFeishu: openFeishu))
-                    }
-                    .navigationDestination(for: TerminalsRoute.self) { r in
-                        TerminalsView(only: r.machine)
-                            .modifier(InboxDestinationEnvironment(chat: chat, openFeishu: openFeishu))
-                    }
-                    .navigationDestination(for: HomeTerminalRoute.self) { r in
-                        HomeTerminalView(initialMachine: r.machine, initialTerminal: r.terminal)
-                            .modifier(InboxDestinationEnvironment(chat: chat, openFeishu: openFeishu))
-                    }
-                    .navigationDestination(for: SessionKey.self) { key in
-                        ChatView(key: key).id(key).modifier(InboxDestinationEnvironment(chat: chat, openFeishu: openFeishu))
-                    }
-            } else {
-                content
-            }
-        }
     }
 
     /// The Sidebar layout's places are the split's first pages: no back to the conversation under them (#6332).

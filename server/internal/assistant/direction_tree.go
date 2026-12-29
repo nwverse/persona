@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"maps"
 	"net/http"
@@ -426,25 +425,25 @@ func (s *Service) directionTreeCurrent(ctx context.Context, result *directionTre
 
 func (s *Service) buildDirectionTreeResult(ctx context.Context, now time.Time, gen uint64) *directionTreeResult {
 	tree, result := s.directionTreeWake(ctx, now)
-	raw, err := json.Marshal(tree)
-	if err != nil {
+	body, legacy, digest, sessions, machines, complete, ok := sidebar.BuildDirectionTree(
+		tree, tree.legacyProjection(), slices.Concat(tree.Directions, tree.Conversations),
+		func(d treeDirection) (string, bool, []directionSession) { return d.ID, d.Secretary, d.Sessions },
+		func(s directionSession) string { return s.MachineID },
+		func(visit func(map[string]*direction)) bool {
+			return sidebar.WithLocked(&s.directions.mu, func() bool { return s.directionsLocked(ctx) }, func() map[string]*direction { return s.directions.m }, visit)
+		},
+		func(d *direction) *leaderProgress { return d.Progress },
+		tree.SpaceSupervisors,
+		func(sp wire.SpaceSupervisorProjection) string { return sp.SpaceSlug + "/" + string(sp.ID) },
+		func(visit func(map[string]leaderProgress)) bool {
+			return sidebar.WithLocked(&s.lreports.mu, func() bool { return s.leaderReportsLocked(ctx) }, func() map[string]leaderProgress { return s.lreports.told.Progress }, visit)
+		},
+	)
+	if !ok {
 		return nil
 	}
-	legacy, err := json.Marshal(tree.legacyProjection())
-	if err != nil {
-		return nil
-	}
-	result.gen, result.digest, result.body = gen, sidebar.DirectionTreeDigest(raw, legacy), append(raw, '\n')
-	result.legacy = append(legacy, '\n')
-	result.sessions, result.machines = map[string][]directionSession{}, map[string]bool{}
-	for _, direction := range slices.Concat(tree.Directions, tree.Conversations) {
-		if len(direction.Sessions) > 0 {
-			result.sessions[direction.ID] = direction.Sessions
-		}
-		for _, session := range direction.Sessions {
-			result.machines[session.MachineID] = true
-		}
-	}
+	result.gen, result.digest, result.body, result.legacy = gen, digest, body, legacy
+	result.sessions, result.machines, result.partial = sessions, machines, result.partial || !complete
 	return &result
 }
 
@@ -805,6 +804,7 @@ func (s *Service) directionTreeParts(ctx context.Context, now time.Time) (*treeB
 			}
 		}
 	}
+	hydrateTodoFreshness(ctx, s.store(), all, map[string]bool{}, now)
 	lists, reached := s.agentSessionLists(ctx, undone)
 	cards := s.todoRunCards(wantCards)
 	heldOnly := s.heldOnlySessions()
@@ -831,6 +831,7 @@ func (tb *treeBuild) treeDeadlines() {
 			continue
 		}
 		tb.noteTreeDeadline(tb.views[id].NextChangeAt)
+		tb.noteTreeDeadline(tb.attention[id].FreshnessNext())
 		placed := tb.placed[id]
 		if todo.blockerReadFailed || todo.DoneAt == nil && !tb.reached[id] && !tb.s.fleetOn() {
 			tb.result.partial = true
@@ -857,27 +858,13 @@ func (tb *treeBuild) treeDeadlines() {
 	tb.result.partial = tb.result.partial || !tb.s.accept.Loaded() || !tb.s.titles.Loaded()
 }
 
-func visitTreeAgents(agents []treeAgent, fn func(string) bool) bool {
-	for _, a := range agents {
-		if fn(a.SessionID) || visitTreeAgents(a.Children, fn) {
-			return true
-		}
-	}
-	return false
-}
-
 func visitTreeRows(rows []treeDirection, hiddenTasks map[string]bool, fn func(string) bool) bool {
 	for _, row := range rows {
-		if fn(row.ID) {
+		if fn(row.ID) || slices.ContainsFunc(row.Sessions, func(s directionSession) bool { return fn(s.SessionID) }) {
 			return true
 		}
 		for _, task := range row.Tasks {
-			if hiddenTasks[task.ID] || visitTreeAgents(task.Agents, fn) {
-				return true
-			}
-		}
-		for _, sess := range row.Sessions {
-			if fn(sess.SessionID) {
+			if hiddenTasks[task.ID] || sidebar.AnyTreeNode(task.Agents, func(a treeAgent) []treeAgent { return a.Children }, func(a treeAgent) bool { return fn(a.SessionID) }) {
 				return true
 			}
 		}
@@ -1057,7 +1044,7 @@ func newTreeBuild(ctx context.Context, s *Service, main string, leads []string, 
 		for _, c := range list {
 			c.MachineID = machine
 			tb.sessions[[2]string{machine, c.SessionID}] = c
-			if c.ParentSessionID != "" && treeGoing(c) {
+			if c.ParentSessionID != "" && !c.Archived && !c.IsDeleted() && !s.agentPrefs().SessionHiddenByHubDeletion(machine, c) && treeGoing(c) {
 				k := [2]string{machine, c.ParentSessionID}
 				tb.codexKid[k] = append(tb.codexKid[k], c)
 			}
@@ -1110,7 +1097,7 @@ func newTreeBuild(ctx context.Context, s *Service, main string, leads []string, 
 		v := tb.views[t.ID]
 		tb.index(t)
 		tb.placed[t.ID] = todoTriageFromProjectionView(t, v, look)
-		if workspace.ViewCountsAsOpen(v) && v.Reason != assistantwire.TodoReasonCanWait {
+		if workspace.ViewCountsAsOpen(v) && (v.Reason != assistantwire.TodoReasonCanWait || tb.attention[t.ID].NeedsAttention()) {
 			tb.open = append(tb.open, t.ID)
 		}
 	}
@@ -1179,7 +1166,9 @@ func (tb *treeBuild) leaderOf(t Todo) (treeAttach, bool) {
 	}
 	k := [2]string{tb.s.canonical(machine), sid}
 	for _, id := range tb.leaderAgent[k] {
-		if id != t.ID && tb.isOpen(id) && treeActiveLeader(tb.todos[id].Todo, k) {
+		if id != t.ID && tb.isOpen(id) && !tb.agentHidden(k[0], k[1]) && slices.ContainsFunc(tb.todos[id].Agents, func(a TodoAgent) bool {
+			return a.Source == sourceLeader && a.active() && a.MachineID == k[0] && a.SessionID == k[1]
+		}) {
 			return treeAttach{task: id, agent: k}, true
 		}
 	}
@@ -1191,7 +1180,7 @@ func (tb *treeBuild) leaderOf(t Todo) (treeAttach, bool) {
 			continue
 		}
 		for _, l := range tb.todos[a.Via].Agents {
-			if l.Source == sourceLeader && l.active() && (!found || l.LinkedAt.After(best.LinkedAt)) {
+			if l.Source == sourceLeader && l.active() && !tb.agentHidden(l.MachineID, l.SessionID) && (!found || l.LinkedAt.After(best.LinkedAt)) {
 				best, found = l, true
 				at = treeAttach{task: a.Via, agent: [2]string{l.MachineID, l.SessionID}}
 			}
@@ -1200,11 +1189,11 @@ func (tb *treeBuild) leaderOf(t Todo) (treeAttach, bool) {
 	return at, found
 }
 
-// treeActiveLeader: k is an active leader Agent of t.
-func treeActiveLeader(t Todo, k [2]string) bool {
-	return slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
-		return a.Source == sourceLeader && a.active() && a.MachineID == k[0] && a.SessionID == k[1]
-	})
+func (tb *treeBuild) agentHidden(machine, sid string) bool {
+	c, listed := tb.sessions[[2]string{machine, sid}]
+	canon := tb.s.canonical(machine)
+	_, archived := tb.s.agentArchives.snapshot.ArchivedAt(canon, sid)
+	return sidebar.TreeAgentHidden(c, listed, archived, tb.s.agentPrefs().HubSessionHidden(canon, sid, c, listed))
 }
 
 // taskOwner is t's supervisor, or its task leader's own supervisor for a worker listed on its own.
@@ -1269,12 +1258,10 @@ func (tb *treeBuild) state(t listedTodo) string {
 func (tb *treeBuild) stateWithRunning(t listedTodo, running bool) string {
 	tr := tb.placed[t.ID]
 	v, hasView := tb.views[t.ID]
+	att := tb.attention[t.ID]
 	needsYou := tr.Section == triageWaiting
 	if hasView {
-		needsYou = workspace.ViewNeedsYou(v, t.Quiet) && !tb.carried[t.ID]
-		if !needsYou && !t.Quiet && !tb.carried[t.ID] && tb.attention[t.ID].PipelineNeedsYou() {
-			needsYou = true
-		}
+		needsYou = (att.NeedsAttention() || !t.Quiet && att.PipelineNeedsYou()) && !tb.carried[t.ID]
 	}
 	ask := triageOpenAsk(t.Ask)
 	verifyAsk := ask != nil && (ask.Outcome == "" || ask.Outcome == acceptance.OutcomeDone)
@@ -1289,6 +1276,8 @@ func (tb *treeBuild) stateWithRunning(t listedTodo, running bool) string {
 	case tb.reviewing[t.ID] || (v.Section == assistantwire.TodoListSectionJustFinished || tr.Section != triageWorking) &&
 		(t.Supervision.state(t.Todo) == reviewPending || verifyAsk):
 		return treeReview
+	case hasView && att.RecheckHidden() && !tb.carried[t.ID]:
+		return cond(running, treeWorking, treeWaiting)
 	case notStarted(t.Todo) && !(hasView && v.Section == assistantwire.TodoListSectionWorking) && !tb.taskWaiting(t, v, hasView, running):
 		return treePlanned
 	case taskStuck(t.Todo, tr, tb.reached[t.ID], tb.now):
@@ -1380,7 +1369,7 @@ func (d *treeDirection) setSessions(sessions []directionSession) {
 
 // treeRunning: one of these Agents, or one under them, is at work (its session working as its row shows it).
 func treeRunning(agents []treeAgent) bool {
-	return slices.ContainsFunc(agents, func(a treeAgent) bool { return a.State == proto.StateWorking || treeRunning(a.Children) })
+	return sidebar.AnyTreeNode(agents, func(a treeAgent) []treeAgent { return a.Children }, func(a treeAgent) bool { return a.State == proto.StateWorking })
 }
 
 // agents are task id's active Agents as nodes: one spawned by another Agent of the task under it, the rest at the top
@@ -1390,7 +1379,7 @@ func (tb *treeBuild) agents(id string, seen map[[2]string]bool) []treeAgent {
 	var active []TodoAgent
 	mine := map[[2]string]bool{}
 	for _, a := range t.Agents {
-		if a.active() {
+		if a.active() && !tb.agentHidden(a.MachineID, a.SessionID) {
 			active = append(active, a)
 			mine[[2]string{a.MachineID, a.SessionID}] = true
 		}

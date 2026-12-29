@@ -3410,3 +3410,42 @@ items:
         - apple/Persona/Views/Assistant/Tasks/TaskViews.swift
         - android/core/contracts/src/main/kotlin/persona/core/contracts/Tasks.kt
         - harmony/tests/assistant-feed.test.mjs
+  - id: assistant-computer-migration
+    title: Move an assistant setup between computers with preview and rollback
+    priority: P1
+    kind: feature
+    client_changes:
+      - Expose read-only preflight, durable progress, safe retries and conditional rollback through the manager API.
+      - Add a lazy Web wizard under Assistant Runs on, with explicit personal-file opt-in and preserved copies on undo.
+      - Offer the native migration wizard beside the iOS default computer setting.
+    impact: Owners can move conversations, scheduled tasks, the Inbox execution computer and selected personal notes without editing internal settings.
+    rollout: Web and iOS ship the experimental entry hidden by default. Android and HarmonyOS remain later slices.
+    clients:
+      server:
+        status: experiment
+        note: Migration batches, snapshots, retries and rollback are implemented for the experimental owner-confirmed flow.
+      web:
+        status: experiment
+        note: The lazy settings wizard covers preflight, confirmation, progress, retry and undo behind the governed entry.
+      ios:
+        status: experiment
+        note: Interface Layout enables the native wizard for preview, confirmation, progress, retry and undo.
+      android:
+        status: gap
+        note: No migration entry or client flow is implemented yet.
+      harmony:
+        status: gap
+        note: No migration entry or client flow is implemented yet.
+    exit_bar: Every supported client presents the same server-computed readiness, failure and rollback states, and the optional entries are explicitly enabled.
+    evidence:
+      issues: [48620]
+      paths:
+        - apple/Persona/Views/Settings/AssistantMigrationSheet.swift
+        - apple/Persona/Views/Settings/AssistantMigrationModel.swift
+        - apple/PersonaTests/AssistantMigrationTests.swift
+        - server/internal/assistant/settings/migrate/state.go
+        - server/internal/assistant/settings/migrate/migrate_rapid_test.go
+        - server/internal/assistantwire/migration.go
+        - web/src/views/settings-v2/AssistantPage.tsx
+        - web/src/views/settings-v2/AssistantMigrationWizard.tsx
+        - spec/cross-client-tracking.yaml

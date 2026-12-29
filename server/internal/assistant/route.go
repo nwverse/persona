@@ -344,7 +344,7 @@ func (s *Service) directionTodoOps() convpins.DirectionTodoOps {
 			return err
 		},
 		s.logf,
-	).WithAfterClaim(func(ctx context.Context, dirID string, claimed []string) {
+	).WithSyncWriters(func() { s.todos.writing.Lock(); s.todos.writing.Unlock() }).WithAfterClaim(func(ctx context.Context, dirID string, claimed []string) {
 		cfg, lists := s.settings(ctx), machineSessions{}
 		convpins.SuperviseClaimedDirectionTasks(ctx, dirID, claimed,
 			s.runtimeWithoutSupervisionPolicy(ctx, s.directionMachine(ctx, cfg, dirID), dirID),
@@ -470,7 +470,7 @@ func resolveEditableConversation(ctx context.Context, s *Service, value Settings
 		}
 		session, ok := s.devs.Session(machine, id)
 		host, known := s.fleetMachine(machine)
-		return convpins.ClassifyAssistant(session, ok && known, func() bool { return host.isAssistant(session) })
+		return convpins.ClassifyAssistant(session, ok && known, func() bool { return fleetIsAssistant(host, session) })
 	}
 	inspect := func(machine string, row proto.Session) (string, string, string, bool, bool, bool) {
 		_, guest, guestErr := s.guestOf(ctx, machine, id)

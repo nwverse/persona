@@ -844,7 +844,7 @@ func (s *Service) ordinaryAnswerTarget(ctx context.Context, machine, to string) 
 	c, ok := s.session(ctx, machine, to)
 	o, read := s.originOf(ctx, to)
 	_, guest, err := s.guestOf(ctx, machine, to)
-	return listed && (s.devs == nil || found && !m.isAssistant(row)) && ok && read && o == nil && err == nil && !guest &&
+	return listed && (s.devs == nil || found && !fleetIsAssistant(m, row)) && ok && read && o == nil && err == nil && !guest &&
 		supervisequeue.OrdinaryAnswerRows(to, row, c, s.isAssistantRow)
 }
 
@@ -898,7 +898,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	}
 	if msg.standalonePermission() {
 		cfg := s.settings(ctx)
-		ix, pending := s.pendingStandalonePermission(to, msg, time.Now())
+		ix, pending := s.fleet.cards.Woken(msg.wake(to), time.Now())
 		if !pending || s.canonical(s.directionMachine(ctx, cfg, to)) != s.canonical(machine) || s.directoryHiddenSession(ix.MachineID, ix.SessionID) {
 			return superviseRoundReply{}, false, errStandalonePermissionStale
 		}
@@ -986,21 +986,13 @@ func (s *Service) relayDeliveredWithLater(ctx context.Context, to string, msg re
 	s.settleRelayLaterCarry(ctx, to, keptwatch.CarryKey(to, relayMsgID(to, msg)), settleLater)
 	s.handoffDelivered(to, msg) // what it hands over is taken now (handoffstats)
 	if msg.Tool == assistantwire.DaemonAlertTool {
-		// Reaching the conversation starts the 10-minute same-key cooldown and returns without noteReportTurn,
+		// Reaching the conversation starts the 10-minute same-key cooldown and returns without NoteReportTurn,
 		// so the supervisor's answer gets no automatic phone-push marker from this alert.
 		s.relays.daemonAlerts.MarkDelivered(to, msg.From, msg.Key, msg.State, s.relays.daemonAlerts.Clock())
 		return
 	}
 	if msg.standalonePermission() {
-		if ix, ok := s.pendingStandalonePermission(to, msg, time.Now()); ok {
-			if msg.CardRouted {
-				s.chainCardDelivered(to, ix.ID, msg.At) // a chain card's rung holds it from now
-			}
-			s.fleet.mu.Lock()
-			if p := s.fleet.interactions[ix.ID]; p != nil && p.route != nil {
-				p.route.MarkDeliveredAt(msg.At, msg.CardRouted)
-			}
-			s.fleet.mu.Unlock()
+		if ix, ok := s.fleet.cards.NoteDelivered(msg.wake(to), time.Now()); ok { // a chain card's rung holds it from now
 			s.workEvent(ix.MachineID, ix.SessionID, "ask_internal_delivered", map[string]any{"id": ix.ID, "to": to})
 		}
 		return
@@ -1018,7 +1010,7 @@ func (s *Service) relayDeliveredWithLater(ctx context.Context, to string, msg re
 			s.noteToldSignals(ctx, to, msg, signals)
 		}
 		if !s.shouldHoldSupervisionPushes(ctx, to, msg) {
-			s.noteReportTurn(to)
+			s.fleet.done.NoteReportTurn(to, time.Now())
 		}
 		return
 	}
@@ -1030,12 +1022,12 @@ func (s *Service) relayDeliveredWithLater(ctx context.Context, to string, msg re
 		return // Only a spawned conversation's notice participates in its relay chain.
 	}
 	if msg.Tool == noticeTool || msg.Tool == askAnswerTool {
-		s.noteReportTurn(to) // the answer to a task's notice (or to the owner's late call) is pushed however quick it was (#3438)
+		s.fleet.done.NoteReportTurn(to, time.Now()) // the answer to a task's notice (or to the owner's late call) is pushed however quick it was (#3438)
 		return
 	}
 	if msg.Tool == extensionEventTool { // not a hop of any chain; the answer to a warning or a critical one is pushed, an info one's goes by the device's setting
 		if msg.State != assistantwire.EventSeverityInfo {
-			s.noteReportTurn(to)
+			s.fleet.done.NoteReportTurn(to, time.Now())
 		}
 		return
 	}
