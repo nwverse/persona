@@ -16,16 +16,16 @@ items:
         note: Device-local mobile shell presentation trial; adds no server routes, wire fields or shared profile writes.
       web:
         status: n/a
-        note: Web shipped its own default chat-first home screen and progressive Agents sidebar disclosure separately (#48955); this entry tracks the mobile device-local Chats first trial aligned to iOS.
+        note: "Web shipped its own default chat-first home screen and progressive Agents sidebar disclosure separately (#48955); this entry tracks the mobile device-local Chats first trial aligned to iOS."
       ios:
         status: experiment
         note: "Opt-in iPhone trial behind Settings › About & Labs › Labs › This Device › Chats first (#42803, #43491): resumes conversations over a stationary chat with full-width history, editable up-to-four-shortcut More strip and reversible rollback."
       android:
         status: gap
-        note: Not yet implemented; follow the iOS Chats first contract (#42803, #43491) in `docs/design/DESIGN_SYSTEM.md`.
+        note: "Not yet implemented; follow the iOS Chats first contract (#42803, #43491) in `docs/design/DESIGN_SYSTEM.md`."
       harmony:
         status: gap
-        note: Not yet implemented; follow the iOS Chats first contract (#42803, #43491) in `docs/design/DESIGN_SYSTEM.md`.
+        note: "Not yet implemented; follow the iOS Chats first contract (#42803, #43491) in `docs/design/DESIGN_SYSTEM.md`."
     exit_bar: Android and HarmonyOS ship the opt-in device-local Chats first trial matching the iOS reference contract (history layer, stationary chat, four-shortcut More bar, reversible rollback) with light/dark verification.
     evidence:
       issues: [42803, 43491, 48955]

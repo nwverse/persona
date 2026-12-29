@@ -117,8 +117,8 @@
    - **Server** (`n/a`): Device-local mobile shell presentation trial; adds no server routes, wire fields or shared profile writes.
    - **Web** (`n/a`): Web shipped its own default chat-first home screen and progressive Agents sidebar disclosure separately (#48955); this entry tracks the mobile device-local Chats first trial aligned to iOS.
    - **iOS** (`experiment`): Opt-in iPhone trial behind Settings › About & Labs › Labs › This Device › Chats first (#42803, #43491): resumes conversations over a stationary chat with full-width history, editable up-to-four-shortcut More strip and reversible rollback.
-   - **Android** (`gap`): Not yet implemented; follow the iOS Chats first contract (#42803,
-   - **Harmony** (`gap`): Not yet implemented; follow the iOS Chats first contract (#42803,
+   - **Android** (`gap`): Not yet implemented; follow the iOS Chats first contract (#42803, #43491) in `docs/design/DESIGN_SYSTEM.md`.
+   - **Harmony** (`gap`): Not yet implemented; follow the iOS Chats first contract (#42803, #43491) in `docs/design/DESIGN_SYSTEM.md`.
 5. **Exit bar**: Android and HarmonyOS ship the opt-in device-local Chats first trial matching the iOS reference contract (history layer, stationary chat, four-shortcut More bar, reversible rollback) with light/dark verification.
 6. **Evidence**:
    - Issues: [#42803](https://github.com/nwverse/persona/issues/42803), [#43491](https://github.com/nwverse/persona/issues/43491), [#48955](https://github.com/nwverse/persona/issues/48955)
