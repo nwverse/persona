@@ -8,7 +8,6 @@ import (
 	"maps"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -376,24 +375,7 @@ func (idx *inboxForwardTodoIndex) match(it inboxlink.Subject) (todoForwardMatch,
 
 	// 3. Fallback for GitHub shared numbering (e.g. notification URL uses /issues/N for PR #N, or thread owner/repo#N).
 	// Still prefer PR bindings over Issue bindings, while preserving the event's exact canonical URL and kind when known.
-	candidates := make([]repoNumCandidate, 0, len(prs)+len(issues)+len(fallbackRepoNums))
-	seen := map[string]bool{}
-	addCandidate := func(c repoNumCandidate) {
-		if c.repoNum != "" && !seen[c.repoNum] {
-			seen[c.repoNum] = true
-			candidates = append(candidates, c)
-		}
-	}
-	for _, u := range prs {
-		addCandidate(repoNumCandidate{repoNum: githubCanonicalRepoNum(u), canonicalURL: u, matchKind: todoForwardMatchPR})
-	}
-	for _, u := range issues {
-		addCandidate(repoNumCandidate{repoNum: githubCanonicalRepoNum(u), canonicalURL: u, matchKind: todoForwardMatchIssue})
-	}
-	for _, rn := range fallbackRepoNums {
-		addCandidate(repoNumCandidate{repoNum: rn})
-	}
-
+	candidates := inboxlink.Numbers(prs, issues, fallbackRepoNums)
 	if m, matched, ambiguous := idx.matchRepoNumCandidates(candidates, idx.prByRepoNum, todoForwardMatchPR); matched {
 		return m, true
 	} else if ambiguous {
@@ -405,74 +387,14 @@ func (idx *inboxForwardTodoIndex) match(it inboxlink.Subject) (todoForwardMatch,
 	return idx.matchJudge(it)
 }
 
-type repoNumCandidate struct {
-	repoNum      string
-	canonicalURL string
-	matchKind    string
-}
-
 func (idx *inboxForwardTodoIndex) matchCandidates(urls []string, table map[string][]string, kind string) (todoForwardMatch, bool, bool) {
-	found := map[string]string{} // todoID -> first matched canonical URL
-	for _, u := range urls {
-		for _, id := range table[u] {
-			if _, exists := found[id]; !exists {
-				found[id] = u
-			}
-		}
-	}
-	if len(found) == 0 {
-		return todoForwardMatch{}, false, false
-	}
-	if len(found) > 1 {
-		return todoForwardMatch{}, false, true
-	}
-	for id, u := range found {
-		if kind == todoForwardMatchLink {
-			if _, linkKind, ok := normalizeTaskLinkURL(u); ok {
-				kind = linkKind
-			}
-		}
-		return todoForwardMatch{todo: idx.open[id], canonicalURL: u, matchKind: kind}, true, false
-	}
-	return todoForwardMatch{}, false, false
+	m, found, ambiguous := inboxlink.ByLink(urls, table, kind)
+	return todoForwardMatch{todo: idx.open[m.TodoID], canonicalURL: m.URL, matchKind: m.Kind}, found, ambiguous
 }
 
-func (idx *inboxForwardTodoIndex) matchRepoNumCandidates(candidates []repoNumCandidate, table map[string][]string, fallbackKind string) (todoForwardMatch, bool, bool) {
-	found := map[string]todoForwardMatch{} // todoID -> first matched candidate
-	seg := "issues"
-	if fallbackKind == todoForwardMatchPR {
-		seg = "pull"
-	}
-	for _, c := range candidates {
-		canonical, kind := c.canonicalURL, c.matchKind
-		if canonical == "" {
-			repo, num, ok := strings.Cut(c.repoNum, "#")
-			if !ok || repo == "" {
-				continue
-			}
-			n, err := strconv.ParseUint(num, 10, 64)
-			if err != nil || n == 0 {
-				continue
-			}
-			canonical = fmt.Sprintf("https://github.com/%s/%s/%d", repo, seg, n)
-			kind = fallbackKind
-		}
-		for _, id := range table[c.repoNum] {
-			if _, exists := found[id]; !exists {
-				found[id] = todoForwardMatch{todo: idx.open[id], canonicalURL: canonical, matchKind: kind}
-			}
-		}
-	}
-	if len(found) == 0 {
-		return todoForwardMatch{}, false, false
-	}
-	if len(found) > 1 {
-		return todoForwardMatch{}, false, true
-	}
-	for _, m := range found {
-		return m, true, false
-	}
-	return todoForwardMatch{}, false, false
+func (idx *inboxForwardTodoIndex) matchRepoNumCandidates(numbers []inboxlink.RepoNumber, table map[string][]string, kind string) (todoForwardMatch, bool, bool) {
+	m, found, ambiguous := inboxlink.ByNumber(numbers, table, kind)
+	return todoForwardMatch{todo: idx.open[m.TodoID], canonicalURL: m.URL, matchKind: m.Kind}, found, ambiguous
 }
 
 func inboxTodoForwardKey(itemID, todoID string) string {
