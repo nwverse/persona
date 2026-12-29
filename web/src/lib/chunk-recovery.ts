@@ -8,6 +8,12 @@ export const SHELL_CACHE_NAME = "persona-shell-v2";
 const RELOADED = "persona.chunkReload";
 const RELOAD_WINDOW_MS = 60_000;
 
+// Diagnostics are installed by the post-render version checker.
+export let recordReloadReason: (entry: string, detail?: string) => void = () => {};
+export function trackReloads(record: typeof recordReloadReason) {
+  recordReloadReason = record;
+}
+
 /** Whether an error is a chunk that would not load (a dynamic import whose file is gone, a bad MIME type, or a network failure). */
 export function isChunkError(e: unknown): boolean {
   const msg = e instanceof Error ? `${e.name} ${e.message}` : String(e);
@@ -46,17 +52,66 @@ export async function clearShellCache(): Promise<void> {
 }
 
 /** Reloads the page after clearing any stale cached shell when CacheStorage is available. */
-export function reloadClearingShell(reload: () => void = reloadPage): void {
+export function reloadClearingShell(reload: () => void = reloadPage, reason = "manual-or-boundary-reload"): void {
+  recordReloadReason("chunk-recovery", reason);
   if ("caches" in globalThis) void clearShellCache().finally(reload);
   else reload();
 }
 
-/** Reloads once when a hashed chunk fails to load (e.g. after a hub redeploy); returns true when a reload was started. */
+// Shared by the Vite listener and route boundaries. Keep the import rejection available to local fallbacks.
+export let updating = false;
+export function setBuildWaiting(value: boolean) {
+  updating = value;
+}
+
+/** How long the server gets to say whether the build is gone before the reload goes ahead without clearing. */
+const ASK_MS = 4000;
+
+/** Whether to drop the cached shell before the reload: only when this page's build is gone from the server (a redeploy:
+ *  the file the error names, else the page's entry script, answers 404 or 410). When the file cannot be had at all (the
+ *  server out of reach while the browser reports itself online) the reload must find the service worker's copy, so the
+ *  shell stays. index.html's boot guard asks the same way (askServer). */
+export async function staleBuild(error: unknown): Promise<boolean> {
+  const msg = error instanceof Error ? error.message : String(error);
+  const named = /(?:https?:\/\/[^\s'")]+)?\/assets\/[^\s'"?#)]+/.exec(msg)?.[0];
+  const page = typeof document === "undefined" ? undefined : document;
+  const target = named ?? page?.querySelector<HTMLScriptElement>('script[type="module"][src*="assets/"]')?.src;
+  let url: URL;
+  try {
+    url = new URL(target ?? "", page?.baseURI);
+  } catch {
+    return false;
+  }
+  if (!target || typeof fetch !== "function") return false;
+  // A timer of its own, not AbortSignal.timeout, which older browsers lack (Safari before 16): the reload waits at most
+  // ASK_MS for the answer wherever it runs.
+  const abort = typeof AbortController === "function" ? new AbortController() : undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => {
+      abort?.abort();
+      resolve(false);
+    }, ASK_MS);
+  });
+  const ask = fetch(url, { method: "HEAD", cache: "no-store", credentials: "same-origin", signal: abort?.signal }).then(
+    (r) => r.status === 404 || r.status === 410,
+    () => false,
+  );
+  try {
+    return await Promise.race([ask, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Reloads once when a hashed chunk fails to load (e.g. after a hub redeploy); returns true when a reload was started.
+ *  The cached shell is dropped first only when the server says the build is gone (staleBuild). */
 export function reloadForStaleChunk(
   error: unknown,
   reload: () => void = reloadPage,
   match: (error: unknown) => boolean = isChunkError,
 ): boolean {
+  if (updating) return false;
   if (typeof navigator !== "undefined" && navigator.onLine === false) return false;
   if (typeof location !== "undefined" && new URLSearchParams(location.search).getAll("no_boot_reload").includes("1")) return false;
   if (!reloadsFor(error, lastReload(), Date.now(), match)) return false;
@@ -73,6 +128,22 @@ export function reloadForStaleChunk(
       : undefined;
     if (nav?.type === "reload") return false;
   }
-  reloadClearingShell(reload);
+  // The reload follows the server's answer (at most ASK_MS) whatever the address does meanwhile: the app rewrites it on
+  // the same page (?at=, ?session=, a conversation's tab address), so it cannot tell a new page from the same one.
+  // The one exception is a new build found while asking: its own reload is coming and the shell it has just cached
+  // stays, so this reload is given back.
+  void staleBuild(error)
+    .then((stale) => (stale && !updating ? clearShellCache() : undefined))
+    .finally(() => {
+      if (!updating) {
+        recordReloadReason("chunk-recovery", "stale-chunk");
+        return reload();
+      }
+      try {
+        sessionStorage.removeItem(RELOADED);
+      } catch {
+        // storage blocked: nothing was kept
+      }
+    });
   return true;
 }

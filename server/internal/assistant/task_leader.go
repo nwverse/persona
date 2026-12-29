@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistant/reworkescalation"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -320,7 +321,7 @@ type leaderTaskIn struct {
 	BoundaryConstraints *proto.BoundaryConstraints `json:"boundary_constraints,omitempty"`
 	ExpectMinutes       int                        `json:"expect_minutes"`
 	Why                 string                     `json:"why"`
-	DistinctFrom        []TaskDistinctFrom         `json:"distinct_from"`
+	DistinctFrom        []briefs.TaskDistinctFrom  `json:"distinct_from"`
 }
 
 // workerTasks reads a leader's task_plan arguments as worker tasks beneath its task.
@@ -718,7 +719,7 @@ func (s *Service) sendLeaderSupervision(ctx context.Context, lead TodoAgent, tex
 		return err
 	}
 	params := sendParams(lead.SessionID, text, false)
-	if err := s.accept.replyImages.LoadSignalImagesToParams(ctx, s.store(), params, taskapp.EncodeSignalImageRefs(list, func(g superviseSignal) (string, string) { return g.Todo, g.DecisionImageAskKey })); err != nil {
+	if err := s.tasks.replyImages.LoadSignalImagesToParams(ctx, s.store(), params, taskapp.EncodeSignalImageRefs(list, func(g superviseSignal) (string, string) { return g.Todo, g.DecisionImageAskKey })); err != nil {
 		return beforeNodeWrite(DeviceSessionSend, err)
 	}
 	var reply todoNodeReceipt

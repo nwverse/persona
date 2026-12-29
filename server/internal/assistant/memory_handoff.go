@@ -5,7 +5,6 @@ import (
 	"context"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
@@ -45,8 +44,7 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 	all, info := s.memorySources(ctx, entries, ext, f)
 	var a assembled
 	if rulesOn {
-		f.ExtensionStanding = ext.standingBudget(s.memoryExtensionStandingBytes(ctx))
-		a = assembleHandoffChannels(all, f, info, ext)
+		a = assembleHandoffChannels(s.logf, all, f, info, ext)
 	} else if len(all) > 0 {
 		a = assembleEntries(all, f, info)
 	}
@@ -79,8 +77,9 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 	return a
 }
 
-func assembleHandoffChannels(all []proto.AssistantEntry, f assembleFor, info func(proto.AssistantEntry) infoUse, ext memoryExtensionBatch) assembled {
+func assembleHandoffChannels(logf func(string, ...any), all []proto.AssistantEntry, f assembleFor, info func(proto.AssistantEntry) infoUse, ext memoryExtensionBatch) assembled {
 	entries, sensitive := memoryapp.SelectHandoff(all, memoryAssembly(f), info, memoryUsage, ext.Entries)
+	kbtools.ObserveHandoffRules(logf, f.MemoryRole, string(f.Scene.CallerScene()), entries, memoryapp.HandoffRuleIDs(ext.Entries))
 	return assembled{Entries: entries, Sensitive: sensitive}
 }
 
@@ -96,25 +95,13 @@ func (s *Service) noteHandOffMemory(ctx context.Context, supervisor, todoID stri
 		return
 	}
 	s.journalMemory(ctx, supervisor, "worker", "handoff", a.Entries, a.project, todoID)
-	brief, ok := s.briefOfTodo(todoID)
+	brief, ok := s.tbriefs.OfTodo(s, todoID)
 	if todoID == "" || !ok {
 		s.logf("task %s: memory: %d entries carried, no brief to note them in", todoID, len(a.Entries))
 		return
 	}
 	ids, sensitive := memoryapp.EntryIDs(a.Entries), slices.Clone(a.Sensitive)
-	if _, _, err := s.changeBrief(ctx, brief.ID, func(tb *taskBrief) bool {
-		for i := len(tb.st.Log) - 1; i >= 0; i-- {
-			if e := tb.st.Log[i]; e.Kind == briefEventMemory && e.Todo == todoID {
-				if slices.Equal(e.Entries, ids) {
-					return false
-				}
-				break
-			}
-		}
-		tb.st.Log = append(tb.st.Log, BriefEvent{At: time.Now().UTC(), Kind: briefEventMemory, Todo: todoID, Entries: ids,
-			SensitiveEntries: sensitive})
-		return true
-	}); err != nil {
+	if _, err := s.tbriefs.RecordMemory(ctx, s, brief.ID, todoID, ids, sensitive); err != nil {
 		s.logf("task %s: memory: note in brief: %v", todoID, err)
 	}
 }

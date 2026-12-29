@@ -21,8 +21,13 @@ type DayMessage struct {
 	Authored        proto.SentAuthored    `json:"authored,omitempty"`
 	ToneCard        proto.ToneCardID      `json:"tone_card,omitempty"`
 	ToneCardVersion proto.ToneCardVersion `json:"tone_card_version,omitempty"`
-	N               int                   `json:"n"`
-	Text            string                `json:"text"`
+	// AuthorType is the verified author class of the archived record (human, bot, app, agent_on_behalf).
+	// "human" identifies a human account, not necessarily the owner (in shared threads, issues, or PRs it may be
+	// another person). agent_on_behalf is set only when the platform's own sent-as-user ledger recorded the action.
+	// When sent_origin is not "available", owner-account records omit author_type rather than claiming "human". Empty means unknown.
+	AuthorType SourceAuthorType `json:"author_type,omitempty"`
+	N          int              `json:"n"`
+	Text       string           `json:"text"`
 }
 
 // Detail is everything about one entity: its metadata, compressed context, a project's timeline, a chat's latest text.
@@ -246,7 +251,7 @@ type Entry struct {
 	Category            string            `json:"category,omitempty"`
 	Sensitive           bool              `json:"sensitive,omitempty"`
 	Extra               string            `json:"extra,omitempty"` // projects: short / long · status; chats: dm / group…
-	ProjectStatus       string            `json:"-"`               // Internal tool filtering only.
+	ProjectStatus       ProjectStatus     `json:"-"`               // Internal tool filtering only.
 	ProjectMode         string            `json:"project_mode,omitempty"`
 	Freshness           *ProjectFreshness `json:"freshness,omitempty"`
 	Sources             []ProjectSource   `json:"sources,omitempty"`
@@ -349,11 +354,11 @@ type ToolSearchEvidence struct {
 }
 
 type SearchCitation struct {
-	Path    string     `json:"path"`
-	Kind    string     `json:"kind,omitempty"`
-	ID      EntryRefID `json:"id,omitempty"`
-	Start   int        `json:"start_line"`
-	End     int        `json:"end_line"`
-	Snippet string     `json:"snippet"`
-	Layer   string     `json:"layer"`
+	Path    string        `json:"path"`
+	Kind    CitationKind  `json:"kind,omitempty"`
+	ID      EntryRefID    `json:"id,omitempty"`
+	Start   int           `json:"start_line"`
+	End     int           `json:"end_line"`
+	Snippet string        `json:"snippet"`
+	Layer   CitationLayer `json:"layer"`
 }

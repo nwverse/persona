@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
@@ -240,7 +241,7 @@ func TestAgyRemoteLauncherRefusesModelRun(t *testing.T) {
 		if plan, err := n.resolveLauncherPlan(t.Context(), proto.Launcher{Name: name}, agentexec.HealthProbe); err != nil || string(plan.Adapter.Family) != agyAgent {
 			t.Fatalf("resolveLauncherPlan(%s) = %+v, %v, want agy", name, plan.Adapter, err)
 		}
-		_, err := n.RunAgyModel(t.Context(), proto.ModelRunParams{Launcher: name}, false, nil)
+		_, err := invokeModel(t.Context(), n, agyAgent, proto.ModelRunParams{Launcher: name})
 		if err == nil || !strings.Contains(err.Error(), "remote agents") {
 			t.Fatalf("%s: model run = %v, want a pane-only refusal", name, err)
 		}
@@ -276,7 +277,7 @@ func TestFixedAgyArgsRemoteProject(t *testing.T) {
 		{[]string{"--remote-agent", "--new-project"}, false},
 		{[]string{"--remote-control"}, false},
 	} {
-		if got := fixedAgyArgs(tc.args, true); got != tc.ok {
+		if got := agy.FixedArgs(tc.args, true); got != tc.ok {
 			t.Errorf("fixedAgyArgs(%q) = %v, want %v", tc.args, got, tc.ok)
 		}
 	}

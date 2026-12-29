@@ -185,9 +185,11 @@ func (h scheduleHost) NodeCall(ctx context.Context, machine string, method strin
 
 func (h scheduleHost) NodeLayer() bool { return h.s.nodeLayer() }
 
-func (h scheduleHost) NoteAsked(session string) { h.s.noteAsked(session) }
+func (h scheduleHost) NoteAsked(session string) { h.s.fleet.done.NoteAsked(session, time.Now()) }
 
-func (h scheduleHost) NoteReportTurn(session string) { h.s.noteReportTurn(session) }
+func (h scheduleHost) NoteReportTurn(session string) {
+	h.s.fleet.done.NoteReportTurn(session, time.Now())
+}
 
 func (h scheduleHost) ObserveStoreWriteErr(err error) { h.s.observeStoreWriteErr(err) }
 
@@ -610,10 +612,7 @@ func (hook scheduleBriefing) Prepare(ctx context.Context, task *schedule.Task, a
 
 func (hook scheduleBriefing) InputsQuiet(ctx context.Context, task schedule.Task, at time.Time) bool {
 	service := hook.s
-	service.accept.mu.Lock()
-	loaded := service.accept.loaded
-	service.accept.mu.Unlock()
-	if !loaded || !service.todosLoaded() || !service.inboxBookLoaded() || service.inboxHasBriefingUpdates(at.Add(-24*time.Hour)) {
+	if !service.accept.Loaded() || !service.todosLoaded() || !service.inboxBookLoaded() || service.inboxHasBriefingUpdates(at.Add(-24*time.Hour)) {
 		return false
 	}
 	if !briefingadapt.ExternalInputsAbsent(ctx, service.appCall) {

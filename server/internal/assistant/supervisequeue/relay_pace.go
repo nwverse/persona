@@ -136,7 +136,17 @@ type Sender struct {
 	from, tool string
 	mayBeThere bool
 	queued     time.Time
+	lookAfter  time.Time
 }
+
+// WithLookAfter records a future wait deadline on an untried queued message (e.g. a model quota reset).
+func (s Sender) WithLookAfter(at time.Time) Sender {
+	s.lookAfter = at
+	return s
+}
+
+// MayBeThere reports whether an earlier delivery attempt may already have landed.
+func (s Sender) MayBeThere() bool { return s.mayBeThere }
 
 // SentBy is the Sender of message id, which conversation from sent with tool. mayBeThere: an earlier try may have arrived.
 func SentBy(id, from, tool string, mayBeThere bool, queued time.Time) Sender {
@@ -145,9 +155,9 @@ func SentBy(id, from, tool string, mayBeThere bool, queued time.Time) Sender {
 
 // SenderOf is the Sender of queued message m. An earlier try of it may have arrived when any mark of a try is left on it: a
 // refusal that says that nothing was taken leaves none. doubted has those that are not on the message.
-func SenderOf[Q, R any](id string, m *db.RelayMessage[Q, R], doubted map[string]time.Time) Sender {
-	mayBeThere := m.DeliveryQueued || !m.TriedAt.IsZero() || !m.DoubtedAt.IsZero() || !doubted[id].IsZero()
-	return SentBy(id, m.From, m.Tool, mayBeThere, QueuedSince(m.QueuedAt, m.At))
+func SenderOf[Q, R any](id string, m *db.RelayMessage[Q, R], inDoubt bool) Sender {
+	mayBeThere := m.DeliveryQueued || !m.TriedAt.IsZero() || !m.DoubtedAt.IsZero() || inDoubt
+	return SentBy(id, m.From, m.Tool, mayBeThere, QueuedSince(m.QueuedAt, m.At)).WithLookAfter(m.LookAfter)
 }
 
 // hears reports whether there is somebody to tell of the message's fate at conversation conv: Persona's notices, which these
@@ -183,8 +193,8 @@ func NoticeState(about prompts.RelayRefused) string {
 
 // Holding reports whether what conversation from was told still stands: that its messages wait at conversation at, where queue
 // is what waits. A notice of it that waits itself is not news once they went in there, ended or were taken back.
-func Holding[M any](notified map[string][]string, at, from string, queue []M, sentBy func(M) Sender) bool {
-	return slices.ContainsFunc(notified[at], func(mark string) bool { sender, isTold := toldSender(mark); return isTold && sender == from }) &&
+func Holding[M any](h *HeldQueues, at, from string, queue []M, sentBy func(M) Sender) bool {
+	return slices.ContainsFunc((*h.notified)[at], func(mark string) bool { sender, isTold := toldSender(mark); return isTold && sender == from }) &&
 		slices.ContainsFunc(queue, func(msg M) bool { by := sentBy(msg); return by.from == from && by.hears(at) })
 }
 
@@ -235,16 +245,16 @@ func (f Failed[M]) Tell(answered []string, owner func(code, on string), sender f
 // Next is what follows for message id, queued at queued for conv, after a refusal with err that did not end it: delay is its
 // own wait (previous is the last one, gap the first), or end the code it ends with now. permanent counts the refusals in a
 // row that a few tries end (PermanentRPCError), which are at most tries. What can't leave the queue goes on with delay.
-func (h *HeldQueues) Next(permanent *map[string]int, conv, id string, err error, failure, tries int, queued time.Time, gap, previous time.Duration, now time.Time) (end string, delay time.Duration) {
+func (h *HeldQueues) Next(finals int, mended bool, conv string, err error, failure, tries int, queued time.Time, gap, previous time.Duration, now time.Time) (end string, delay time.Duration) {
 	code, permanently := PermanentRPCError(err)
-	delay, fails := RelayRetryDelay(permanent, id, failure, permanently, gap, previous)
+	delay = RelayRetryDelay(finals, permanently, mended, failure, gap, previous)
 	if pace := PaceOf(HeldCode(err)); !permanently && Paced(failure) && !pace.together && pace.gap > gap && gap > 0 {
 		delay = min(max(gap, 2*previous), pace.gap)
 	}
 	if h.ended(conv, err, failure, queued, now) {
 		return CodeExpired, delay
 	}
-	if permanently && fails >= tries {
+	if permanently && finals >= tries {
 		return code, delay
 	}
 	return "", delay
@@ -544,7 +554,77 @@ func (h *HeldQueues) RetryNow(conv string) {
 // itself, and none of it may have arrived: the queue then does not keep the conversation from being switched, which may be
 // the one thing that lets it in.
 func OnlyChangeHelps[M any](h *HeldQueues, conv string, queue []M, sentBy func(M) Sender, now time.Time) bool {
+	if slices.ContainsFunc(queue, func(msg M) bool { return sentBy(msg).mayBeThere }) {
+		return false
+	}
 	clock, held := h.setup.clocks[conv]
-	return held && clock.waitsFor != waitsPassing && now.Sub(clock.last) <= unbroken &&
-		!slices.ContainsFunc(queue, func(msg M) bool { return sentBy(msg).mayBeThere })
+	if held && clock.waitsFor != waitsPassing && now.Sub(clock.last) <= unbroken {
+		return true
+	}
+	// Untried messages deferred into the future via LookAfter are waiting on the
+	// conversation's current model/quota pick (models.RelayWaitUntil); switching
+	// away is what lets them go in.
+	return len(queue) > 0 && !slices.ContainsFunc(queue, func(msg M) bool {
+		return !sentBy(msg).lookAfter.After(now)
+	})
+}
+
+// ClearUntriedLookAfter clears LookAfter on untried queued messages (where no
+// delivery attempt may have landed) for sid, or across all conversations when
+// sid == "". It returns the conversation IDs whose queue changed.
+func ClearUntriedLookAfter[M any](queues map[string][]M, sid string, sentBy func(conv string, m M) Sender, clear func(*M)) []string {
+	var cleared []string
+	clearConv := func(conv string) {
+		q := queues[conv]
+		changed := false
+		for i := range q {
+			s := sentBy(conv, q[i])
+			if !s.lookAfter.IsZero() && !s.mayBeThere {
+				clear(&q[i])
+				changed = true
+			}
+		}
+		if changed {
+			queues[conv] = q
+			cleared = append(cleared, conv)
+		}
+	}
+	if sid != "" {
+		clearConv(sid)
+		return cleared
+	}
+	for conv := range queues {
+		clearConv(conv)
+	}
+	return cleared
+}
+
+// HasUntriedLookAfter reports whether any queued message is deferred via LookAfter
+// without an earlier in-doubt delivery attempt.
+func HasUntriedLookAfter[M any](queues map[string][]M, sentBy func(conv string, m M) Sender) bool {
+	for conv, q := range queues {
+		for _, m := range q {
+			s := sentBy(conv, m)
+			if !s.lookAfter.IsZero() && !s.mayBeThere {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ResumeWithLookAfter combines HeldQueues.Resume with clearing untried LookAfter
+// deadlines so conversations unblocked by a model switch or launcher change drain immediately.
+func ResumeWithLookAfter[M any](h *HeldQueues, queues map[string][]M, loaded bool, named, machine string, same func(a, b string) bool, sentBy func(conv string, m M) Sender, clear func(*M)) (convs, machines []string, changed bool) {
+	convs, machines, changed = h.Resume(named, machine, same)
+	if !loaded {
+		return convs, machines, changed
+	}
+	for _, id := range ClearUntriedLookAfter(queues, named, sentBy, clear) {
+		changed = true
+		if !slices.Contains(convs, id) {
+			convs, machines = append(convs, id), append(machines, "")
+		}
+	}
+	return convs, machines, changed
 }

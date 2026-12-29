@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/codexq"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardroute"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
@@ -112,8 +113,8 @@ type pending struct {
 	pushed bool
 	// handedToOwner blocks assistant answers that were in flight during an explicit standalone handoff.
 	handedToOwner bool
-	// route: on its way up to the user through its task's supervisors (ask_route.go); nil once it is the user's.
-	route *askRoute
+	// route: on its way up to the user through its task's supervisors (cardroute); nil once it is the user's.
+	route *cardroute.Route
 	// seenTTL and deadlineChanged govern owner-only timed cards whose short countdown starts only
 	// when the user views the card in an app (owner_card_expiry.go).
 	seenTTL         time.Duration
@@ -157,7 +158,7 @@ func snapshotActiveCardLocked(p *pending) fleetstate.ActiveCardView {
 		p.prepared != nil, waiting, terminal, durable, gen,
 	).WithEnding(p.graceEnded, p.expired)
 	if p.route != nil {
-		v = v.WithRoute(p.route.todo, p.route.work, p.route.wakeInFlight)
+		v = v.WithRoute(p.route.Todo(), p.route.Work(), p.route.WakeInFlight())
 	}
 	return v
 }
@@ -492,7 +493,7 @@ func (s *Service) pushQuietPlan(ix proto.Interaction) bool {
 	_, hushed := s.cardBurstTracker().ShouldSuppressNotification(ix.ID)
 	if _, waits := s.pendingUnroutedIx(ix.ID); ok && waits && !hushed && !s.muted(ix.MachineID, ix.SessionID) {
 		machine, main := s.mainChat(ctx)
-		s.push(withCard(ctx, cardAgentCardsToOwner), Notification{CardID: ix.ID, ForCard: true, DeviceID: machine, SessionID: main, Subtitle: s.machineName(ix.MachineID), Title: title, Body: body})
+		s.push(withCard(ctx, cardAgentCardsToOwner), Notification{CardID: ix.ID, ForCard: true, CardCreatedAt: ix.CreatedAt, DeviceID: machine, SessionID: main, Subtitle: s.machineName(ix.MachineID), Title: title, Body: body})
 	}
 	return ok
 }
@@ -2167,20 +2168,12 @@ func (s *Service) pendingOf(want map[string]map[string]bool) map[[2]string][]pro
 	if len(want) == 0 {
 		return map[[2]string][]proto.Interaction{}
 	}
-	return fleetinventory.FileCards(fleetstate.UnclaimedDisplayCards(s.fleet.activeCardViews(), false), want, s.canonical, s.foldPlace)
-}
-
-// foldPlace is sid's Fold.Placement and Fold.Via in machine's last complete list (FileCards, HeldOnlySessions).
-func (s *Service) foldPlace(machine, sid string) (underMachine, under, as, side string, via []string) {
-	s.fleet.foldMu.Lock()
-	defer s.fleet.foldMu.Unlock()
-	underMachine, under, as, side = s.fleet.folds[machine].Placement(sid)
-	return underMachine, under, as, side, s.fleet.folds[machine].Via(sid)
+	return fleetinventory.FileCards(fleetstate.UnclaimedDisplayCards(s.fleet.activeCardViews(), false), want, s.canonical, s.foldPlacement)
 }
 
 // heldOnlySessions snapshots unclaimed cards before projecting the sessions held only by a supervisor or assistant.
 func (s *Service) heldOnlySessions() map[[2]string]bool {
-	return fleetinventory.HeldOnlySessions(fleetstate.UnclaimedRawCards(s.fleet.activeCardViews()), s.canonical, s.foldPlace)
+	return fleetinventory.HeldOnlySessions(fleetstate.UnclaimedRawCards(s.fleet.activeCardViews()), s.canonical, s.foldPlacement)
 }
 
 // cardStateChanged refreshes todo views and the direction tree when a card is routed, escalated, or resolved, even if
@@ -2396,10 +2389,15 @@ func honest(ix proto.Interaction, r proto.Resolution) proto.Resolution {
 // scopes), nowhere else, and the tool gets its name for people when the catalog has one. No card the manager asks itself
 // has a computer terminal to hand back to, a question no more than a permission (#23250), so NoHandBack is always set.
 func (s *Service) ownCard(ctx context.Context, ix proto.Interaction) proto.Interaction {
+	priorReview := ix.RequiresReview
 	ix = s.resolveInteractionSessionTitle(ctx, ix)
 	ix.LoopPathsVerified, ix.WorkspaceWriteVerified, ix.ReadPathsVerified, ix.ExternalReadVerified = false, false, false, false
 	ix.PlanSelfEntered = false
 	ix.NoHandBack, ix.ReadOnlyCommand, ix.ReadPathsUnconfirmed, ix.RequiresReview = true, false, false, false // only a node's shell card carries the manager's read-only proof
+	if priorReview && ix.IsOutwardCard() {
+		ix.RequiresReview = true
+	}
+	ix.EnforceMessagePreviewReviewFloor()
 	if ix.Kind != proto.IxPermission {
 		return ix
 	}
@@ -2992,7 +2990,7 @@ func (s *Service) restoreRoute(ctx context.Context, ix proto.Interaction) bool {
 	// A question may have rung the user before the restart: its timeout only puts it back on the apps. An approval is
 	// not quiet: only the user can answer it, so its timeout rings (ringAsks) instead of leaving the agent blocked
 	// with nobody told.
-	p.route = &askRoute{todo: todo, machine: home, machines: machines, ladder: ladder, routedAt: now, since: now, held: now, maybeTold: ix.Kind == proto.IxQuestion}
+	p.route = cardroute.Restored(todo, home, machines, ladder, ix.Kind == proto.IxQuestion, now)
 	p.ix.Delegating = true
 	shown := p.ix
 	s.fleet.mu.Unlock()

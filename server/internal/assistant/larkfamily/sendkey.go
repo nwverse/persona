@@ -101,7 +101,9 @@ func cliSendKey(path string) bool {
 		actionTokens := keyActionTokens(path)
 		hasMailEmitVerb := false
 		for _, t := range actionTokens {
-			if t == "send" || t == "reply" || t == "forward" {
+			// LarkPattern blanks a versioned action such as send_v2 to "*". The normalized key no longer
+			// distinguishes it from a read-shaped versioned action, so fail closed for the wildcard.
+			if t == "send" || t == "reply" || t == "forward" || t == "*" {
 				hasMailEmitVerb = true
 				continue
 			}

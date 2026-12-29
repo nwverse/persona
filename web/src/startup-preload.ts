@@ -56,6 +56,21 @@ export function standalonePages(dir = fileURLToPath(new URL("./modules/", import
     });
 }
 
+/** The files main.tsx loads before it draws that no tag or preload list names, for the service worker to keep with the
+ *  shell (src/lib/sw-routes.ts bootTag): its lazy imports that bring nothing beyond the files already started (Rolldown's
+ *  small chunks that only re-export a startup chunk: react, the client, the PWA helper, App…), and the early part of each
+ *  language's catalog, which the main conversation waits for (src/i18n/index.ts loadEarly). */
+export function bootFiles(
+  main: { dynamicImports: readonly string[] },
+  chunks: readonly { fileName: string; imports: readonly string[] }[],
+  started: ReadonlySet<string>,
+  earlyCatalogs: readonly string[],
+): string[] {
+  const lazy = main.dynamicImports.flatMap((file) => chunks.find((c) => c.fileName === file) ?? []);
+  const reexports = lazy.filter((c) => !started.has(c.fileName) && c.imports.every((name) => started.has(name)));
+  return [...new Set([...reexports.map((c) => c.fileName), ...earlyCatalogs])];
+}
+
 /** Keep the hub's <base> verbatim and run the classic script before any stylesheet can block it. */
 export function preloadAfterBase(html: string, script: string): string {
   const base = /<base(?=[\s/>])(?:[^"'<>]|"[^"]*"|'[^']*')*>/i.exec(html);
@@ -179,11 +194,13 @@ export function preloadScript(files: PreloadFiles, { earlyAssistant = false } = 
 })();`;
 }
 
-/** Font registration and the Hub read are deferred until after the app commits and the browser has painted it. */
-export function fontStartupScript(module: string): string {
+/** Font registration, the Hub read, and optional post-paint idle chunk prefetch are deferred until after the app
+ *  commits and the browser has painted it. */
+export function fontStartupScript(module: string, prefetch: readonly string[] = []): string {
+  const warmSet = prefetch.length ? `\n  window.__personaWarm = ${JSON.stringify(prefetch)};` : "";
   return `(function () {
   var root = document.getElementById("root");
-  if (/^screen\\/[^/]/.test(location.pathname.slice(new URL(document.baseURI).pathname.length))) return;
+  if (/^screen\\/[^/]/.test(location.pathname.slice(new URL(document.baseURI).pathname.length))) return;${warmSet}
   function start() {
     requestAnimationFrame(function () {
       requestAnimationFrame(function () {
@@ -856,7 +873,18 @@ export function earlyCatalogBytes(dir: string, catalogs: [string, string][]): Pr
 //   - branch: en 483,912 B, ja 485,710 B, zh-Hans 484,517 B (-7,461 B ja)
 // Restore FIRST_SCREEN_BUDGET to 488,583 B (493,350 -> 488,583, -4,767 B),
 // leaving 2,873 B of headroom.
-export const FIRST_SCREEN_BUDGET = 488_583;
+// 2026-12-28 hub-restart list recovery (#45541): the merged main base measures
+// ja 488,448 B with only 135 B room. The first-screen snapshot flag, gap
+// classification and the calm recheck add en 486,964 / ja 488,778 / zh-Hans
+// 487,580 B (+330 B ja); timers, probes and i18n stay in lazy/prefetched
+// modules. Move the ceiling to measured ja + the standard 10 B room:
+// 488,583 -> 488,788 (+205). Accounting only; the counting rule is unchanged.
+// 2026-12-29 readiness probe convergence (live test showed the bare limit=1
+// probes answering 200 before the federated session query and assistant tasks):
+// the probe module grows slightly and hash/alias normalization shifts the
+// first screen +21 B (en 487,114 / ja 488,928 / zh-Hans 487,730). Ceiling moves
+// to measured ja + 10 B room: 488,917 -> 488,938 (+21).
+export const FIRST_SCREEN_BUDGET = 488_938;
 // The hash in a built file's name: the 8 characters of Rollup's [hash] (url-safe base64) between "-" and the
 // extension, as vite.config.ts names every chunk and asset ("assets/[name]-[hash].js", "[name]-[hash][extname]").
 const NAME_HASH = /-([A-Za-z0-9_-]{8})\.[^./]+$/;

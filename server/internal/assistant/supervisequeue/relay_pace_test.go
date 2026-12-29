@@ -7,9 +7,11 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -43,7 +45,7 @@ func refusal(code string) error {
 
 // hub is the manager's side of the rules: what is queued and what everybody was told, with the parts that a restart loses.
 type hub struct {
-	fails    map[string]int
+	tries    relay.Attempts[string]
 	backoff  map[string]time.Duration // by message
 	setup    supervisequeue.SetupTracker
 	offline  supervisequeue.OfflineTracker
@@ -64,10 +66,17 @@ func (h *hub) waits(conv, from string) bool {
 
 // next is what follows for the message id after a refusal with code.
 func (h *hub) next(conv, id, code string, queued, now time.Time) (end string, delay time.Duration) {
+	return h.nextOf(conv, id, code, classOf(code), queued, now)
+}
+
+func (h *hub) nextOf(conv, id, code string, failure int, queued, now time.Time) (end string, delay time.Duration) {
+	_, final := supervisequeue.PermanentRPCError(refusal(code))
+	relay.NewDelivery[string, any](&sync.Mutex{}, nil, &h.tries, nil, time.Now).Refused(conv, id, final, func(finals int, mended bool, _ time.Duration, _ time.Time) {
+		end, delay = h.holds().Next(finals, mended, conv, refusal(code), failure, 3, queued, retryBase, h.backoff[id], now)
+	})
 	if h.backoff == nil {
 		h.backoff = map[string]time.Duration{}
 	}
-	end, delay = h.holds().Next(&h.fails, conv, id, refusal(code), classOf(code), 3, queued, retryBase, h.backoff[id], now)
 	h.backoff[id] = delay
 	return end, delay
 }
@@ -148,14 +157,13 @@ func TestPaceOfEveryRefusal(t *testing.T) {
 		h := &hub{queues: map[string][]queuedMessage{"chat": {{id: "1", from: "lead", tool: "conversation_send", queued: start}}}}
 		got, now := pace{none, none, none, 0}, start
 		for now.Sub(start) < 72*time.Hour {
-			end, own := h.holds().Next(&h.fails, "chat", "1", refusal(code), supervisequeue.FailureNotNow, 3, start, retryBase, h.backoff["1"], now)
+			end, own := h.nextOf("chat", "1", code, supervisequeue.FailureNotNow, start, now)
 			if end != "" {
 				if got.end = now.Sub(start); end != supervisequeue.CodeExpired {
 					t.Errorf("%s: ends with %s", code, end)
 				}
 				break
 			}
-			h.backoff = map[string]time.Duration{"1": own}
 			wait, owner, senders, about := h.fail("chat", "box", "1", code, now)
 			wait = max(wait, own, retryBase) // the drain's own
 			if owner > 0 {
@@ -392,7 +400,7 @@ func TestHeldQueuesTellEverybodyOnce(t *testing.T) {
 					for key := range state[name].senders {
 						told = told || strings.HasPrefix(key, from+" ")
 					}
-					if told = told && h.waits(name, from); supervisequeue.Holding(h.notified, name, from, h.queues[name], queuedMessage.sentBy) != told {
+					if told = told && h.waits(name, from); supervisequeue.Holding(h.holds(), name, from, h.queues[name], queuedMessage.sentBy) != told {
 						rt.Fatalf("%s was told that its messages wait at %s, where one does: %v; notified %v", from, name, told, h.notified)
 					}
 				}
@@ -615,18 +623,17 @@ func TestSenderOfAMessageThatWasTried(t *testing.T) {
 	type message = db.RelayMessage[struct{}, struct{}]
 	for name, tc := range map[string]struct {
 		msg     message
-		doubted map[string]time.Time
+		inDoubt bool
 		want    bool
 	}{
 		"never tried":         {msg: message{}},
 		"tried":               {msg: message{TriedAt: at}, want: true},
 		"in doubt":            {msg: message{DoubtedAt: at}, want: true},
 		"queued there":        {msg: message{DeliveryQueued: true}, want: true},
-		"in doubt, kept here": {doubted: map[string]time.Time{"1": at}, want: true},
-		"another in doubt":    {doubted: map[string]time.Time{"2": at}},
+		"in doubt, kept here": {inDoubt: true, want: true},
 	} {
 		tc.msg.From, tc.msg.Tool, tc.msg.At = "lead", "conversation_send", at
-		if got := supervisequeue.SenderOf("1", &tc.msg, tc.doubted); got != supervisequeue.SentBy("1", "lead", "conversation_send", tc.want, at) {
+		if got := supervisequeue.SenderOf("1", &tc.msg, tc.inDoubt); got != supervisequeue.SentBy("1", "lead", "conversation_send", tc.want, at) {
 			t.Errorf("%s: %+v, want it may be there: %v", name, got, tc.want)
 		}
 	}
@@ -720,5 +727,71 @@ func TestHeldNoticeByProblem(t *testing.T) {
 		if other == first {
 			t.Error("another problem replaces the notice")
 		}
+	}
+}
+
+func TestOnlyChangeHelpsUntriedLookAfterAndClear(t *testing.T) {
+	now := time.Date(2026, 12, 29, 4, 37, 0, 0, time.UTC)
+	future := now.Add(41 * time.Hour)
+	past := now.Add(-time.Minute)
+	type item struct {
+		id         string
+		mayBeThere bool
+		lookAfter  time.Time
+	}
+	sentBy := func(m item) supervisequeue.Sender {
+		return supervisequeue.SentBy(m.id, "supervise", "supervise", m.mayBeThere, now).WithLookAfter(m.lookAfter)
+	}
+	h := &hub{queues: map[string][]queuedMessage{}}
+
+	// Untried future LookAfter (e.g. model quota reset) must not block switching even without a setup hold clock.
+	if !supervisequeue.OnlyChangeHelps(h.holds(), "chat", []item{{id: "1", lookAfter: future}}, sentBy, now) {
+		t.Fatal("untried future LookAfter must allow switch")
+	}
+	// If any message may already have arrived (TriedAt/DoubtedAt/DeliveryQueued), switch stays blocked.
+	if supervisequeue.OnlyChangeHelps(h.holds(), "chat", []item{{id: "1", mayBeThere: true, lookAfter: future}}, sentBy, now) {
+		t.Fatal("in-doubt LookAfter must not allow switch")
+	}
+	// If a message is due now or has no LookAfter, switch stays blocked.
+	if supervisequeue.OnlyChangeHelps(h.holds(), "chat", []item{{id: "1", lookAfter: future}, {id: "2"}}, sentBy, now) {
+		t.Fatal("mixed ready and deferred messages must not allow switch")
+	}
+	if supervisequeue.OnlyChangeHelps(h.holds(), "chat", []item{{id: "1", lookAfter: past}}, sentBy, now) {
+		t.Fatal("past LookAfter is ready to drain and must not be treated as held")
+	}
+
+	// ClearUntriedLookAfter clears only untried items and preserves in-doubt items.
+	queues := map[string][]item{
+		"c1": {{id: "u1", lookAfter: future}, {id: "d1", mayBeThere: true, lookAfter: future}},
+		"c2": {{id: "u2", lookAfter: future}},
+	}
+	convSentBy := func(_ string, m item) supervisequeue.Sender { return sentBy(m) }
+	if !supervisequeue.HasUntriedLookAfter(queues, convSentBy) {
+		t.Fatal("expected HasUntriedLookAfter to be true")
+	}
+	cleared := supervisequeue.ClearUntriedLookAfter(queues, "c1", convSentBy, func(m *item) { m.lookAfter = time.Time{} })
+	if len(cleared) != 1 || cleared[0] != "c1" {
+		t.Fatalf("cleared = %v, want [c1]", cleared)
+	}
+	if !queues["c1"][0].lookAfter.IsZero() {
+		t.Fatal("untried LookAfter in c1 was not cleared")
+	}
+	if !queues["c1"][1].lookAfter.Equal(future) {
+		t.Fatal("in-doubt LookAfter in c1 must be preserved")
+	}
+	if !queues["c2"][0].lookAfter.Equal(future) {
+		t.Fatal("targeted clear for c1 touched c2")
+	}
+	clearedAll := supervisequeue.ClearUntriedLookAfter(queues, "", convSentBy, func(m *item) { m.lookAfter = time.Time{} })
+	if len(clearedAll) != 1 || clearedAll[0] != "c2" || supervisequeue.HasUntriedLookAfter(queues, convSentBy) {
+		t.Fatalf("broad clear failed: clearedAll=%v hasUntried=%v", clearedAll, supervisequeue.HasUntriedLookAfter(queues, convSentBy))
+	}
+
+	// ResumeWithLookAfter clears untried LookAfter and reports the unblocked conversation.
+	queues["c3"] = []item{{id: "u3", lookAfter: future}}
+	same := func(a, b string) bool { return a == b }
+	convs, _, changed := supervisequeue.ResumeWithLookAfter(h.holds(), queues, true, "c3", "", same, convSentBy, func(m *item) { m.lookAfter = time.Time{} })
+	if !changed || len(convs) != 1 || convs[0] != "c3" || !queues["c3"][0].lookAfter.IsZero() {
+		t.Fatalf("ResumeWithLookAfter failed: convs=%v changed=%v lookAfter=%v", convs, changed, queues["c3"][0].lookAfter)
 	}
 }

@@ -48,6 +48,8 @@ type config struct {
 	CandidateSelected func() bool
 	// ActivateRun performs candidate activation after the run is up.
 	ActivateRun func(id, runID string)
+	// AssistantHTTP replays Assistant-owned uploads over the bus.
+	AssistantHTTP AssistantHTTP
 }
 
 // TranscriptionRelay is the generic transcription extension point
@@ -101,6 +103,11 @@ func WithCandidateSelected(f func() bool) Option {
 }
 func WithActivateRun(f func(id, runID string)) Option {
 	return func(c *config) { c.ActivateRun = f }
+}
+
+// WithAssistantHTTP supplies the authenticated Assistant bus call.
+func WithAssistantHTTP(a AssistantHTTP) Option {
+	return func(c *config) { c.AssistantHTTP = a }
 }
 
 // New builds the service. Start launches the sockets before extension
@@ -264,6 +271,26 @@ func (s *Service) BindRun(id string, spec *host.Spec) {
 	s.bindCaptureToken(id, spec)
 }
 
+// SandboxSockets returns the exact socket files for bridges that are started
+// and whose consumer set authorizes id. Other ids and absent bridges yield no
+// paths; socket access still requires a per-run token.
+func (s *Service) SandboxSockets(id string) []string {
+	if s == nil || !s.serves(id) {
+		return nil
+	}
+	var paths []string
+	if s.session != nil && s.session.consumers.allows(id) {
+		paths = append(paths, s.session.path)
+	}
+	if s.audio != nil && s.audio.consumers.allows(id) {
+		paths = append(paths, s.audio.path)
+	}
+	if s.transcription != nil && s.transcription.consumers.allows(id) {
+		paths = append(paths, s.transcription.path)
+	}
+	return paths
+}
+
 // RevokeRun drops grants and the credential for one id. When generation is
 // nonzero it only clears a credential bound to that generation: a late stop
 // of an old process must not erase a newer run's token. Generation 0 revokes
@@ -336,14 +363,6 @@ func (s *Service) RunCredential(id string, generation uint64) (runID, token stri
 	runID, token = c.runID, c.token
 	s.mu.Unlock()
 	return runID, token, true
-}
-
-// RunBinding returns the storage key and session generation for handoff refs.
-func (s *Service) RunBinding(id string) (storageKey, generation string) {
-	if !s.serves(id) {
-		return "", ""
-	}
-	return s.runBinding(id)
 }
 
 func (s *Service) storeCredential(id, runID, token string) {

@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/actionbatch"
 	"github.com/nwverse/persona/server/internal/agentprompt"
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/actionbatchhost"
 	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
@@ -53,6 +54,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
+	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
@@ -62,7 +64,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistant/spacereview"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/recovery"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -222,11 +226,12 @@ func (s *Service) tool(ctx context.Context, call ToolCall) (ret proto.ToolResult
 	if outward {
 		ctx = requestrole.WithVisitor(withOutwardReader(ctx), s.visitor(ctx, call.MachineID, call.SessionID)) // and a visitor's, whose tree
 	}
-	res, err := s.runTool(ctx, call.MachineID, call.SessionID, call.Name, args)
+	res, err := s.runWithBackgroundProgress(ctx, call, func() (string, error) {
+		return s.runTool(ctx, call.MachineID, call.SessionID, call.Name, args)
+	})
 	if err != nil {
 		return toolschema.Failure(err, outwardText(outward, err.Error()))
 	}
-	s.noteBackgroundToolProgress(ctx, call.SessionID, call.Name, args)
 	// A conversation that writes to other people never reads the private parts of a profile, whichever tool would
 	// give them (guest.go).
 	result := proto.TextResult(outwardText(outward, res), false)
@@ -236,10 +241,26 @@ func (s *Service) tool(ctx context.Context, call ToolCall) (ret proto.ToolResult
 	return appendOwnerWaitingNotice(result, call.SessionID, s)
 }
 
+// Capture the round before dispatch. The tool runs unlocked and can outlive its turn.
+func (s *Service) runWithBackgroundProgress(ctx context.Context, call ToolCall, run func() (string, error)) (string, error) {
+	if !supervisepure.IsBackgroundProgressTool(call.Name) || !s.isBackgroundCallerOn(ctx, call.MachineID, call.SessionID) {
+		return run()
+	}
+	r := &s.background.rounds
+	r.mu.Lock()
+	ref := backgroundRoundRef{active: r.breaker.active, seq: r.breaker.seq, authSeq: r.breaker.authSeq}
+	r.mu.Unlock()
+	res, err := run()
+	if err == nil && supervisepure.BackgroundToolProgress(call.Name, res) {
+		s.noteBackgroundToolProgress(ctx, ref, call)
+	}
+	return res, err
+}
+
 // appTool runs a tool that is app's (app.call app.tool).
 func (s *Service) appTool(ctx context.Context, app string, call ToolCall, args json.RawMessage) proto.ToolResult {
 	var res proto.ToolResult
-	params := map[string]any{"name": compat.LegacyTool(call.Name), "arguments": args, "machine_id": call.MachineID,
+	params := map[string]any{"name": call.Name, "arguments": args, "machine_id": call.MachineID,
 		"session_id": call.SessionID}
 	mcpwaitreport.Params(ctx, params)
 	if err := s.appCall(ctx, app, AppTool, params, &res); err != nil {
@@ -1107,7 +1128,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				err = s.call(lctx, am.ID, DeviceSessionSend, params, &sent)
 			}
 			note.sent(lctx, err) // an unknown answer counts for the agent's next turn: it may still arrive
-			if err == nil {
+			if err == nil && !sent.deferred() {
 				s.progressMade(am.ID, c.SessionID, time.Now()) // the supervisor told it something: a new stretch (supervise_progress.go)
 			}
 			if err != nil {
@@ -1117,8 +1138,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				return "", task.sendFailed(ctx, s, compensateEffort(err, sendUnknown(err)))
 			}
 			if handoff != nil {
-				return finish(lctx, fmt.Sprintf("Handoff %s confirmed for %s. It is waiting for %s to report the result.",
-					handoff.ID, handoff.origin, handoff.Target.Title)+handed.said()+s.supervisorBacklogHintOnWait(lctx, self, handoff.origin, reviewParked))
+				return finish(lctx, agentdelivery.HandoffSendReceipt(handoff.ID, handoff.origin, handoff.Target.Title, agentLabel(c), sent.Queued, sent.CompactAfterTurn)+
+					handed.said()+s.supervisorBacklogHintOnWait(lctx, self, handoff.origin, reviewParked))
 			}
 			if sent.CompactAfterTurn {
 				return finish(lctx, fmt.Sprintf("Queued for %s on %s: it is in the middle of a turn and its context is nearly full, so once "+
@@ -1181,7 +1202,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		var a struct {
 			assistantwire.AgentStartInput
-			DistinctFrom []TaskDistinctFrom `json:"distinct_from"`
+			DistinctFrom []briefs.TaskDistinctFrom `json:"distinct_from"`
 		}
 		if err := checkSecretEnvArg(args); err != nil {
 			return "", fmt.Errorf("%w; no agent was started", err)
@@ -1255,9 +1276,13 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if a.Pool == "" && strings.TrimSpace(a.Machine) == "" {
 			return "", i18n.Err("assistant-execution.err_start_destination")
 		}
-		am, ok := s.machineByName(ctx, a.Machine)
+		inventory, readErr := s.deviceInventoryWithErr(ctx)
+		if readErr != nil {
+			return "", startfailure.BeforeDispatch(readErr)
+		}
+		am, ok := machineNamed(inventory.Devices, a.Machine)
 		if !ok {
-			return "", fmt.Errorf("unknown machine %q (machines: %s)", a.Machine, s.machineIDs(ctx))
+			return "", fmt.Errorf("unknown machine %q (machines: %s)", a.Machine, assistantwire.MachineIDs(inventory.Devices))
 		}
 		if preview != nil {
 			req := models.LaunchResolveReq{Draft: assistantwire.LaunchDraftInput{Machine: am.ID, Workdir: a.Cwd, Host: a.Host}, EntryPoint: "agent_start", Lang: s.lang(ctx)}
@@ -2069,7 +2094,7 @@ func (s *Service) reserveDecision(ctx context.Context, id, todo string, i *decis
 	err = i.History(len(v.Reviews), v.State == reviewNeedsUser, time.Now(), func(j int) decisionbrief.Round {
 		r := v.Reviews[j]
 		recheck := r.RecheckAt
-		if a, ok := s.askCopy(todo); ok && j == len(v.Reviews)-1 && decisionOpen(&a, t) {
+		if a, ok := s.accept.Ask(todo); ok && j == len(v.Reviews)-1 && a.Open(taskFacts(t)) {
 			recheck = maxTime(recheck, a.RaisedAt) // back from its supervisor: asking the same again confirms it
 		}
 		return decisionbrief.ReviewRound(r.DecisionKey, r.At, r.OwnerResponseAt, recheck, r.RestateAt,
@@ -2680,32 +2705,38 @@ func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, s
 	var legacySessions []proto.Session
 	listedSet := map[[2]string]bool{}
 	var offline, unresponsive []string
-	want, wanted := Device{}, false
-	if machine != "" {
-		want, wanted = s.machineByName(ctx, machine)
+	inventory, inventoryErr := s.deviceInventoryWithErr(ctx)
+	if inventoryErr != nil {
+		return "Computer status unavailable. Retry the check later."
 	}
+	want, wanted := machineNamed(inventory.Devices, machine)
 	callerIsLead := callerSpace != "" && self != "" && !s.isMain(ctx, self) && s.canGovern(ctx, self, supervisionstore.NewTarget(callerSpace, "", ""))
 	var callerRecord custodyadapt.Record
 	if self != "" {
 		callerRecord = s.custodyCallerRecord(ctx, callerMachine, self)
 	}
-	for _, m := range s.devices(ctx) {
+	for _, m := range inventory.Devices {
 		if ctx.Err() != nil {
 			return ""
 		}
 		if machine != "" && (!wanted || want.ID != m.ID) {
 			continue
 		}
-		if !m.Online {
-			offline = append(offline, m.Name)
-		} else if s.devs != nil {
-			if _, sample, _ := s.devs.MachineResources(m.ID); sample != nil {
-				if stale, silent := s.silentNode(m, sample, time.Now()); stale {
-					unresponsive = append(unresponsive, fmt.Sprintf("%s (nothing reported for %s)", m.Name, silent.Round(time.Second)))
-				}
-			}
+		var card *proto.Machine
+		var sample *proto.MetricSample
+		if s.devs != nil {
+			card, sample, _ = s.devs.MachineResources(m.ID)
 		}
-		list, muted, _ := s.sessionsMuted(ctx, m.ID)
+		list, muted, listErr := s.sessionsMuted(ctx, m.ID)
+		if stale, silent := s.silentNode(m, sample, now); stale {
+			unresponsive = append(unresponsive, fmt.Sprintf("%s (nothing reported for %s)", m.Name, silent.Round(time.Second)))
+		} else if placementrank.StatusTimedOut(m, card) {
+			unresponsive = append(unresponsive, m.Name+" (status timed out)")
+		} else if !m.Online && !m.Reachable {
+			offline = append(offline, m.Name)
+		} else if apierr.NodeCode(listErr) == "timeout" {
+			unresponsive = append(unresponsive, m.Name+" (session list timed out)")
+		}
 		for _, c := range list {
 			if ctx.Err() != nil {
 				return ""
