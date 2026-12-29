@@ -522,7 +522,7 @@ func (e *Engine) SettleAcceptedProjectMemory(slug string, in AcceptedProjectMemo
 	// choice alone so an accepted re-statement still does not resurrect them.
 	vetoDecisionChoiceOnly := map[string]bool{}
 	for _, r := range all {
-		if r.TodoID != in.todoID || r.Origin == OriginHuman {
+		if r.TodoID != in.todoID {
 			continue
 		}
 		if (r.Type == "" || r.Type == ProjectMemoryOutcome) && (retired[r.ID] || superseded[r.ID]) {

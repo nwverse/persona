@@ -176,7 +176,7 @@ func (c *Component) LaneSet(r *Rounds) *kbLanes {
 		&Lane{name: "index", run: func(ctx context.Context, e *kb.Engine) { c.kbIndexLane(ctx, e, indexed) }},
 	}
 	if c.memoryRetainer != nil && c.memoryRetainer.MemoryRetainConfigured() {
-		lanes = append(lanes, c.sourceEventsLane(), c.memoryRetainLane(), c.memoryReceiptsLane(), c.cardLane())
+		lanes = append(lanes, c.sourceEventsLane(), c.memoryRetainLane(), c.memoryReceiptsLane())
 	}
 	return newKBLanes(lanes...)
 }

@@ -342,7 +342,7 @@ func TestMemoryRetainDisabledHasNoLaneOrCheckpoint(t *testing.T) {
 	}}
 	c.BindExtensions(p)
 	if slices.ContainsFunc(c.LaneSet(&Rounds{}).lanes, func(l *Lane) bool {
-		return l.name == "memory-retain" || l.name == "source-events" || l.name == "memory-receipts" || l.name == "card-answers"
+		return l.name == "memory-retain" || l.name == "source-events" || l.name == "memory-receipts"
 	}) {
 		t.Fatal("disabled retain scheduled a lane")
 	}

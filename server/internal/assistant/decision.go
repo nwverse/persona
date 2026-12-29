@@ -462,8 +462,10 @@ func ownerDecisionProvenance(ctx context.Context, todo Todo, ask acceptance.Ask,
 		return row
 	}
 	agent := lastAgent(todo)
-	row.Source, row.SourceMessage = db.DecisionCard, projection.DecisionAskID(ask.AskedAt)
-	row.SourceMachine, row.SourceSession = agent.MachineID, agent.SessionID
+	row.Source = db.DecisionCard
+	row.SourceMachine = agent.MachineID
+	row.SourceSession = agent.SessionID
+	row.SourceMessage = projection.DecisionAskID(ask.AskedAt)
 	row.GrantsExecute = option.GrantsExecute && ask.IsDecision() && ask.Check == "" && ask.OutsideID == "" &&
 		ask.MachineID == agent.MachineID && ask.SessionID == agent.SessionID
 	permconfirm.ApplyDecisionProvenance(ctx, &row)
@@ -691,7 +693,6 @@ func (s *Service) answerDecisionTextLocked(ctx context.Context, st todoStore, t 
 		Reason:   proof.Reason, Source: db.DecisionManual, SourceMachine: ref.MachineID, SourceSession: ref.SessionID,
 		SourceMessage: proof.SourceMessage, CreatedAt: at}
 	if a.Check == "" {
-		row = ownerDecisionProvenance(ctx, t, *a, DecisionOption{}, row)
 		result, _, err := s.takeRecordedDecisionAnswer(ctx, id, t, a, row, text, "")
 		if err != nil {
 			return FeedItem{}, acceptResult{}, err

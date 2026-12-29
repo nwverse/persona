@@ -19,8 +19,6 @@ func SummarySourceEntity(source string) (kind, id string, ok bool) {
 		return "", "", false
 	}
 	switch prefix {
-	case "answer":
-		return KindCardAnswer, id, true
 	case "project":
 		return KindProject, id, true
 	case "person":
@@ -278,10 +276,6 @@ func (s *Store) publishProjectLog(id string, u UserUpdate) error {
 }
 
 func (s *Store) currentSummaryLocked(ref kbwire.DurableSourceRef) (kbwire.RetainMaterial, error) {
-	if kind, id, ok := SummarySourceEntity(string(ref.SourceID)); ok && kind == KindCardAnswer {
-		return s.privateAnswerLocked(id)
-	}
-
 	if kind, id, ok := SummarySourceEntity(string(ref.SourceID)); ok && kind == KindProject && strings.HasPrefix(string(ref.SourceRevision), "log-") {
 		mat, err := s.projectLogMaterialLocked(id, "", ref.SourceRevision)
 		// The caller verified the exact published receipt. Reuse its instant
@@ -296,11 +290,6 @@ func (s *Store) currentSummaryLocked(ref kbwire.DurableSourceRef) (kbwire.Retain
 		err := s.visitDecisionsLocked(id, func(_ string, m kbwire.RetainMaterial) error {
 			if m.Ref.SourceRevision == ref.SourceRevision {
 				current = m
-				if m.Ref.Digest != ref.Digest {
-					if old, ok := legacyAgentMaterial(m); ok && old.Ref.Equal(ref) {
-						current = old
-					}
-				}
 			}
 			return nil
 		})
@@ -394,9 +383,6 @@ func (s *Store) PublishAcceptedDecisions(slug string, in AcceptedProjectMemoryIn
 	prefix := in.settlementID() + "/"
 	return s.visitDecisionsLocked(slug, func(id string, m kbwire.RetainMaterial) error {
 		if strings.HasPrefix(id, prefix) {
-			if known, err := s.decisionPublished(m); known || err != nil {
-				return err
-			}
 			return s.publishSummaryRef(m.Ref)
 		}
 		return nil
@@ -432,7 +418,7 @@ func visitCurrentDecisions(p *Project, rows []ProjectMemoryRecord, visit func(st
 		if err != nil {
 			continue
 		}
-		text := decisionMaterialText(r)
+		text := strings.TrimSpace(r.Question + " " + r.Decision + " " + r.Reason)
 		ref := kbwire.DurableSourceRef{Kind: kbwire.SourceSummary, SourceID: kbwire.SourceID(source), SourceEpoch: kbwire.SourceEpoch(p.Created.UTC().Format(time.RFC3339Nano)), ChatID: kbwire.ArchiveChatID("kb-summary-" + sourceDigest([]byte(source))), SourceRevision: kbwire.SourceRevision("decision-" + sourceDigest([]byte(r.ID))), Digest: sourceDigest([]byte(text)), ObservedAt: stamp.UTC()}
 		if err := visit(r.ID, kbwire.RetainMaterial{Ref: ref, ArchiveSource: kbwire.SourceSummary, Content: text, Context: kbwire.RetainContext("Project decision", p.Name)}); err != nil {
 			return err
@@ -456,7 +442,7 @@ func (s *Store) HasProjectEvidence(slug string) bool {
 	found := false
 	err := s.visitDecisionsLocked(slug, func(_ string, m kbwire.RetainMaterial) error {
 		if !found {
-			known, err := s.decisionPublished(m)
+			known, err := s.hasSourceRef(m.Ref)
 			found = known && err == nil
 			return err
 		}

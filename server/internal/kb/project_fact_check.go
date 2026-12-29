@@ -45,10 +45,10 @@ func (s *Store) ProjectFactCheck(slug string) func(string) (time.Time, bool) {
 	if len(choices) == 0 {
 		return func(string) (time.Time, bool) { return time.Time{}, true }
 	}
-	current := map[string]kbwire.RetainMaterial{}
+	current := map[string]kbwire.DurableSourceRef{}
 	err = visitCurrentDecisions(p, rows, func(id string, m kbwire.RetainMaterial) error {
-		current[normalize(m.Content)] = m
-		current[choices[id]] = m
+		current[normalize(m.Content)] = m.Ref
+		current[choices[id]] = m.Ref
 		return nil
 	})
 	if err != nil {
@@ -88,9 +88,9 @@ func (s *Store) ProjectFactCheck(slug string) func(string) (time.Time, bool) {
 	summary := normalize(s.Summary(KindProject, slug))
 	return func(text string) (time.Time, bool) {
 		key := normalize(text)
-		if m, found := current[key]; found {
-			known, err := s.decisionPublished(m)
-			return m.Ref.ObservedAt, known && err == nil
+		if ref, found := current[key]; found {
+			known, err := s.hasSourceRef(ref)
+			return ref.ObservedAt, known && err == nil
 		}
 		// Legacy results carry no revision. Once a decision is revoked, only
 		// independently verifiable summary or published log text can pass.
