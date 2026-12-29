@@ -49,6 +49,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/handoffstats"
 	"github.com/nwverse/persona/server/internal/assistant/healthtell"
 	"github.com/nwverse/persona/server/internal/assistant/hometerm"
+	"github.com/nwverse/persona/server/internal/assistant/infoaccess"
 	"github.com/nwverse/persona/server/internal/assistant/infotagcap"
 	"github.com/nwverse/persona/server/internal/assistant/infotagwait"
 	"github.com/nwverse/persona/server/internal/assistant/inturn"
@@ -98,6 +99,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/secrets"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/processpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/setuproutes"
 	"github.com/nwverse/persona/server/internal/assistant/suggestnext"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
@@ -108,6 +110,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistant/toolnodewait"
+	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
 	"github.com/nwverse/persona/server/internal/assistant/topics"
 	"github.com/nwverse/persona/server/internal/assistant/traytell"
@@ -145,7 +148,8 @@ type OrcaChats interface {
 }
 
 type Options struct {
-	Hub Hub
+	Hub             Hub
+	PrepareOutbound outboundPreparation
 	// Store is read on every use: nil, or a func returning nil, means no database (unit tests); state stays in memory only.
 	Store func() Store
 	Logf  func(format string, args ...any)
@@ -304,7 +308,7 @@ type Service struct {
 	// trackKindsExt supplies declarative domain-space kinds from enabled extensions.
 	trackKindsExt domainTrackKinds
 	// extOwners keeps the extensions the user marked as their own for the profile (internal/assistant/infoaccess).
-	extOwners extensionOwnerCache
+	extOwners infoaccess.OwnerCache
 	// startDefaultsFor answers a task start's defaults from the extension layer (start_defaults.go); nil: no defaults.
 	startDefaultsFor func(ctx context.Context, facts StartFacts) (StartDefaults, bool, error)
 	// startCandidates lists the presets a start-defaults rule can pick on a machine (start_candidates.go); nil: the
@@ -321,6 +325,7 @@ type Service struct {
 		schedule         atomic.Pointer[schedule.Component]
 		memoryDream      atomic.Pointer[memorydream.Component]
 		memoryProvenance *provenance.Service
+		prepareOutbound  outboundPreparation
 		outboundCompose  atomic.Pointer[outboundcomposeadapt.Component]
 		meetingSession   atomic.Pointer[meetingsessionapp.Service]
 		recordingRuntime *meetingbook.RecordingRuntime
@@ -777,6 +782,7 @@ func New(o Options) *Service {
 		s.logf = func(string, ...any) {}
 	}
 	s.titles.Bind(titlesHost{s})
+	s.backgroundComponents.prepareOutbound = o.PrepareOutbound
 	// The A2A engine owns its wake channel and shares the canonical wake/in-turn
 	// books below by pointer, so the Service and the engine are one writer per book.
 	s.a2aHop = assembly.NewA2AHop(s, s, &s.a2aWakes, &s.a2aInTurn, newA2AHopPorts(s))
@@ -836,7 +842,7 @@ func New(o Options) *Service {
 	s.spaceCloseRoutes()
 	s.idleArchiveRoutes()
 	s.alwaysRoutes()
-	s.infoAccessRoutes()
+	s.infoAccess().Routes()
 	s.trackRoutes()
 	s.captureRoutes() // captures/captures.go: quick capture
 	s.standingAuthorizationRoutes()
@@ -855,7 +861,7 @@ func New(o Options) *Service {
 	s.dispatchGuardRoutes() // dispatch_guard.go
 	s.toolVisibilityRoutes()
 	s.capabilityRoutes()
-	settings.ToolSurfaceRoutes(s.handle, s)
+	toolscope.ToolSurfaceRoutes(s.handle, s)
 	s.models().StartPresetRoutes()
 	s.startDefaultsRoutes() // start_defaults_routes.go
 	machineresources.RegisterRoutes(s.handle, s)
@@ -1288,7 +1294,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 			p["is_main"] = id != "" && cfg.Main == id && cfg.mainRouteMachine() == device
 		}
 		sid, _ := p["session_id"].(string)
-		relaypriority.EnforceMachineCallbackInterject(p, s.interjectBackground(ctx), relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), s.a2aOwnerTurnActive(sid, time.Now()))
+		relaypriority.EnforceMachineCallbackInterject(p, s.settings(ctx).Process.On(processpolicy.InterjectKey), relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), s.a2aOwnerTurnActive(sid, time.Now()))
 	}
 	if p, ok := params.(map[string]any); ok && (method == DeviceAssistantSend || sessionSend) {
 		id, _ := p["session_id"].(string)
@@ -1306,7 +1312,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 			role = "main"
 		}
 		if role != "" {
-			p["idle_compaction"] = s.idleCompactionPolicy(ctx)
+			p["idle_compaction"] = s.settings(ctx).IdleCompact.MainPolicy()
 			if id != "" {
 				s.noteMainAutoCompactInput(device, id)
 			}
@@ -1341,8 +1347,8 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		} else {
 			delete(p, "is_leader")
 		}
-		// Interactive Claude Code (#10058) and follows_setting key the node's process (settings.PutSendProcessPolicies).
-		settings.PutSendProcessPolicies(id, s.claudeInteractive(ctx), settings.SubmitConfirmOn(s.settings(ctx).TUISubmitConfirm), s.supervisionPolicyOf().FollowsSetting(ctx, id), p)
+		// Interactive Claude Code (#10058) and follows_setting key the node's process (processpolicy.Settings.PutSend).
+		s.settings(ctx).Process.PutSend(id, s.supervisionPolicyOf().FollowsSetting(ctx, id), p)
 	}
 	if p, ok := params.(map[string]any); ok && models.StartScopeMethods[method] {
 		// A Persona-managed provider out of this computer's scope does not run there (models_launchers_scope.go).
