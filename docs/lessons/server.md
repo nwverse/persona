@@ -1,5 +1,11 @@
 # Lessons: hub / node and networking
 
+## Compare the individual execution import paths (#49082)
+
+The same architecture test can already fail on the base when a new dependency crosses the execution boundary.
+Compare the reported paths. A single forbidden import from the mode engine also appears under each model
+catalog that reaches it. Keep shared mode validation with the execution rules and launcher negotiation in the node.
+
 ## Partial outbox acknowledgments during a write pause (#45608)
 
 A hub can return a successful reply for a prefix of a batch. Use the acknowledged IDs to distinguish a missing
@@ -597,6 +603,10 @@ loopback, not virtual (`pickLANIPv4` in `server/internal/netaddr/setup_ipv4.go`)
 such an interface.
 
 ## A cancelled RPC test must acknowledge cancellation before releasing work (#10342)
+
+For launcher checks, observe cancellation on both the node and the runtime connection (#48971).
+A direct SDK call can pass even when the devices manager or node omits the method from its cancellation
+list. Keep a second probe open on the same connection to confirm that only the intended request stops.
 
 A local context cancellation only starts delivery of `rpc.cancel`; it does not prove the node has processed it. A test that releases a held file write immediately can let the operation finish as `done`, after which polling for `cancelled` times out and the original destination is not restored. Keep the write held until a following `file.operation` request on the same ordered connection has been answered, then release it. Exercise cancellation and normal completion in the same command, and keep the existing deadline, cleanup and restoration assertions.
 
@@ -3458,6 +3468,8 @@ staged fixture from the package directory, check refreshed contents, and reject 
 A node method that answers a refusal with a plain `errors.New` / `fmt.Errorf` has no code, so `apierr.Call` treats it as `internal` and the hub answers 502 with the generic `rpc-errors.failed` summary; the real reason survives only in `detail`, which no client shows. Web words every 502 as "the hub can't respond right now", iOS and Android show "The request could not be completed": a dirty worktree or a missing upstream looked like a broken hub. A refusal the user can act on goes out as `refusal(code, english message, data)`, its code goes into `rpcFailureKeys` with a summary in every `rpc-errors` locale (name `{reason}` there to keep git's or the program's own words), and the hub then answers a 409 in the client's language. Success texts follow the same rule: answer a code (`outcome`) the clients put into their own strings, and keep an English `message` for older clients.
 
 An `os` error is no different (2026-11-29, #18227): the file reads (`file.read`, `file.chunk`, thumbnails, `fs.list`, `fs.find`, `machine.files.*`) handed back `lstat …: no such file or directory` as it was, so a file a conversation linked and someone since deleted opened as "The service couldn't complete this request. Try again later. (HTTP 502)". A read of a path that is not there, or under a folder that is not, goes out as `not_found` (`readMissing`, node/files.go), which the hub answers 404 and the apps word as a file that is gone. Tag it where the asked path is looked up, not around a whole method that also runs other programs (thumbnails, conversions): their own missing temp folder or tool is not the user's file.
+
+A code does not carry the node's sentence to an app either (2026-12-28, #46122): `apierr.Call` words a coded refusal by its code and data `reason` (`rpcFailureKeys`, `reasonKeys`). A better sentence written only on the node showed up in the node's own tests while every app still read the old one. Give the case a data field, word it in `reasonKey`, and pass the node's real error through `apierr.Call` in each language. A field beside the old `reason` suits an older hub better than a new reason: it keeps the sentence it has, where an unknown reason falls back to the code's, which may describe another case (a terminal agent's, for `modes_unsupported`).
 
 ## Hot paths: a list encoded whole for each of its readers, a handler built for each request (2026-11-10, #2997)
 

@@ -621,6 +621,28 @@ function newerListRow(a: Session | undefined, b: Session | undefined): Session |
   return a;
 }
 
+/** Live session rows for Assistant trays and waiting counts: in list mode, the deduplicated union of
+ *  `sessionSummaries`, `agentSummaries` and `taskRows` (newest list row per session) so manual Agents in the Agents
+ *  window and task Agents outside the 50-row unfiltered page stay visible and fold their child sessions. */
+export function assistantSessionRows(
+  s: Pick<State, "features" | "sessions" | "sessionSummaries"> & { agentSummaries?: Session[]; taskRows?: Record<string, Session> },
+): Session[] {
+  if (!s.features.includes(SESSIONS_LIST_FEATURE)) return Object.values(s.sessions).flat();
+  const agents = s.agentSummaries ?? [];
+  const tasks = Object.values(s.taskRows ?? {});
+  if (!agents.length && !tasks.length) return s.sessionSummaries;
+  const byId = new Map<string, Session>();
+  const add = (row: Session) => {
+    if (row.deleted) return;
+    const id = runtimeIdentity(row);
+    byId.set(id, newerListRow(byId.get(id), row)!);
+  };
+  for (const row of s.sessionSummaries) add(row);
+  for (const row of agents) add(row);
+  for (const row of tasks) add(row);
+  return [...byId.values()];
+}
+
 /** How a task's agents are now, for its status, card and pill (#3274): the newest of the list's row (the unfiltered
  *  window, the Agents-only window, or `taskRows`, which the list's deltas keep current) and the chat's complete row,
  *  which stops being refreshed once its chat closes. The complete row stands while it says the same about the agent's
@@ -1815,7 +1837,17 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
     }
     case FEATURES_CHANGED:
       // a manager connected, left or changed what it offers since this connection's hello
-      if (appSocketReady()) set({ features: readFeatures(msg) });
+      if (appSocketReady()) {
+        // readFeatures resolves a pending discovery, whose queued read already re-dispatches through the new backbone.
+        // Only a change arriving after the window settled (e.g. a late manager relay) needs an explicit invalidating read.
+        const discoveryWasPending = Boolean(taskDiscovery);
+        const hadContracts = state.features.includes(TASK_CONTRACTS_FEATURE);
+        const features = readFeatures(msg);
+        set({ features });
+        if (!discoveryWasPending && !hadContracts && features.includes(TASK_CONTRACTS_FEATURE)) {
+          void refreshTodos({ invalidate: true });
+        }
+      }
       break;
     case "directions":
       // the direction tree changed (#4352): a leader made or ended anywhere, a name, a task's state. The sidebar's 常驻
@@ -2953,6 +2985,12 @@ function beginTaskDiscovery() {
       resolve(current);
     };
   });
+}
+
+/** Resolve once the startup capability window has settled (hello/roster advertisement or its bound). Writes that must
+ *  not guess the transport await this instead of creating through the legacy route while capabilities are unknown. */
+export function waitForTaskDiscovery(): Promise<void> {
+  return taskDiscovery ? taskDiscovery.then(() => undefined) : Promise.resolve();
 }
 
 async function readTodos(dedupe = false) {

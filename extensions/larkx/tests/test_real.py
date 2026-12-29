@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import tempfile
+import types
 import unittest
 import zlib
 from unittest import mock
@@ -20,7 +21,9 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 UPSTREAM = os.environ.get("LARKX_UPSTREAM", "")
 DEPS = os.environ.get("LARKX_DEPS", "")
 
-from larkx_persona.real import RealBackend, SendPreparationError, SendRejectedError, mute_state, parse_markdown_rich_text
+from larkx_persona.real import (PinPreparationError, RateLimitedError, RealBackend, SendPreparationError,
+                               SendRejectedError, mention_parts, mute_state, normalize_at_all_text,
+                               parse_markdown_rich_text)
 
 
 class OutboundMarkdownTest(unittest.TestCase):
@@ -144,6 +147,31 @@ class OutboundMarkdownTest(unittest.TestCase):
         self.assertTrue(has_rich)
         self.assertFalse(has_md)
         self.assertEqual(blocks[0][1], [("at", {"id": "7001", "name": "Alice"}), ("text", " check https://example.com/@Alice")])
+
+    def test_leading_blank_lines_do_not_merge_at_all_into_markdown_block(self):
+        for text in (
+            "\n# 公告",
+            "\n\n> 引用",
+            "\n- 列表",
+            "\n1. 列表",
+            "\n```python\nprint(1)\n```",
+            "\n| A | B |\n| --- | --- |\n| 1 | 2 |",
+            "\n---",
+        ):
+            with self.subTest(text=text):
+                normalized = normalize_at_all_text(text, True)
+                self.assertTrue(normalized.startswith("@所有人\n"), normalized)
+                first_content = next(line for line in text.splitlines() if line.strip())
+                self.assertEqual(normalized.splitlines()[1], first_content)
+                _, _, _, has_markdown = parse_markdown_rich_text(normalized, (), True)
+                self.assertTrue(has_markdown)
+
+    def test_at_all_match_does_not_hide_a_missing_named_mention(self):
+        mentions = [{"id": "7001", "name": "Alice"}]
+        with self.assertRaises(ValueError):
+            parse_markdown_rich_text("@所有人 请看", mentions, True)
+        with self.assertRaises(ValueError):
+            mention_parts("@所有人 请看", mentions, True)
 
     def test_hr_and_gfm_tables_parse_as_markdown_while_pipes_without_sep_stay_plain(self):
         md = "---\n\n| Col | Val |\n| --- | :---: |\n| a | b |"
@@ -270,12 +298,299 @@ class OwnerReactionsTest(unittest.TestCase):
         backend._client.api.assert_called_once_with(
             "reactions.PullReactionsRequest", {"messageIds": ["m1", "m2", "m3"], "fetchUsers": True})
 
+    def test_typing_pseudo_reaction_is_not_a_reaction(self):
+        backend = RealBackend(ROOT, "", "test")
+        backend._auth = mock.Mock(user_id="u")
+        backend._client = mock.Mock()
+        backend._client.api.return_value = {"messageReactions": [
+            {"messageId": "m1", "reactions": [{"type": "Typing", "count": 1, "userIds": ["u"]},
+                                              {"type": "OK", "count": 2, "userIds": ["u"]},
+                                              {"type": "DONE", "userIds": ["u"]}]},
+        ]}
+        mine = {}
+        self.assertEqual(backend.reaction_counts(["m1"], mine), {"m1": {"OK": 2}})
+        self.assertEqual(mine, {"m1": ["OK"]})
+        self.assertEqual(backend.owner_reactions(["m1"]), {"m1": ["OK", "DONE"]})
+
     def test_an_empty_answer_is_no_reactions(self):
         backend = RealBackend(ROOT, "", "test")
         backend._auth = mock.Mock(user_id="7001")
         backend._client = mock.Mock()
         backend._client.api.return_value = None
         self.assertEqual(backend.owner_reactions(["m1"]), {"m1": []})
+
+class EmojiCatalogueTest(unittest.TestCase):
+    def test_quick_reactions_dedupes_caps_and_caches_the_account_mru(self):
+        backend = RealBackend(ROOT, "", "test")
+        backend._client = mock.Mock()
+        now = [1000.0]
+        backend._clock = lambda: now[0]
+        backend._client.api.return_value = {"userMruReactions": [
+            "THUMBSUP", "OK", "THUMBSUP", "", 7, "bad key", "SMILE", "DONE",
+            "HEART", "LAUGH", "CLAP", "PARTY", "SALUTE", "SOB", "THINKING",
+            "GLANCE", "MUSCLE", "COFFEE", "ROSE", "CAKE", "FIRE",
+        ]}
+        got = backend.quick_reactions()
+        self.assertEqual(got, ["THUMBSUP", "OK", "SMILE", "DONE", "HEART", "LAUGH", "CLAP", "PARTY",
+                               "SALUTE", "SOB", "THINKING", "GLANCE"])
+        backend._client.api.assert_called_once_with("reactions.PullUserMRUReactionsRequest", {})
+        now[0] += 3601
+        backend._client.api.return_value = {"userMruReactions": ["OK"]}
+        self.assertEqual(backend.quick_reactions(), ["OK"])
+        self.assertEqual(backend._client.api.call_count, 2)
+
+    def test_quick_reactions_errors_and_empty_answers_are_empty(self):
+        backend = RealBackend(ROOT, "", "test")
+        backend._client = mock.Mock()
+        backend._client.api.side_effect = RuntimeError("offline")
+        self.assertEqual(backend.quick_reactions(), [])
+        backend._client.api.side_effect = None
+        for empty in (None, {}, {"userMruReactions": []}, {"userMruReactions": ["bad key"]}):
+            with self.subTest(empty=empty):
+                backend._client.api.return_value = empty
+                self.assertEqual(backend.quick_reactions(), [])
+
+    def test_emoji_catalogue_parses_resources_and_panel_groups(self):
+        backend = RealBackend(ROOT, "", "test")
+        backend._client = mock.Mock()
+        now = [1000.0]
+        backend._clock = lambda: now[0]
+
+        def api(name, payload):
+            if name == "reactions.PullEmojiResourcesRequest":
+                self.assertEqual(payload, {"currentVersion": 0})
+                return {"emojiResources": [
+                    {"key": "THUMBSUP", "i18nText": {"defaultText": "Thumbs Up"}, "skinKeys": ["THUMBSUP_TONE1"]},
+                    {"key": "OK", "i18nText": {}},
+                    {"key": "GONE", "i18nText": {"defaultText": "Gone"}, "isDeleted": True},
+                    {"key": "", "i18nText": {"defaultText": "Empty"}},
+                    {"key": "BAD KEY", "i18nText": {"defaultText": "Bad"}},
+                    {"key": "SMILE", "i18nText": {"defaultText": "  Smile  "}},
+                    "junk",
+                ]}
+            self.assertEqual(name, "reactions.PullEmojiPanelRequest")
+            self.assertEqual(payload, {})
+            return {"emojisOrder": [
+                {"title": {"defaultVal": "Feishu"}, "keys": [
+                    {"key": "THUMBSUP"}, {"key": "UNKNOWN"}, {"key": "SMILE"}, {"key": "THUMBSUP"}, "junk"]},
+                {"title": {"defaultVal": "Feishu"}, "keys": [{"key": "OK"}]},
+                {"title": {"defaultVal": "More"}, "keys": [{"key": "THUMBSUP_TONE1"}]},
+                {"title": {"defaultVal": ""}, "keys": [{"key": "NOPE"}]},
+                {"title": {"defaultVal": "Empty"}, "keys": []},
+            ]}
+
+        backend._client.api.side_effect = api
+        got = backend.emoji_catalogue()
+        self.assertEqual(got["emojis"], {
+            "THUMBSUP": {"label": "Thumbs Up"},
+            "OK": {"label": "OK"},
+            "SMILE": {"label": "Smile"},
+        })
+        self.assertEqual(got["groups"], [
+            {"title": "Feishu", "keys": ["THUMBSUP", "SMILE"]},
+            {"title": "Custom", "keys": ["OK"]},
+            {"title": "More", "keys": ["THUMBSUP"]},
+        ])
+        self.assertEqual(backend._client.api.call_count, 2)
+        # A second read inside the cache window finishes without another RPC.
+        self.assertIs(backend.emoji_catalogue(), got)
+        self.assertEqual(backend._client.api.call_count, 2)
+        now[0] += 3601
+        backend.emoji_catalogue()
+        self.assertEqual(backend._client.api.call_count, 4)
+
+    def test_emoji_catalogue_keeps_account_panel_titles_and_fills_blank_or_duplicate_ones(self):
+        backend = RealBackend(ROOT, "", "test")
+        backend._client = mock.Mock()
+        backend._clock = lambda: 1000.0
+
+        def api(name, payload):
+            if name == "reactions.PullEmojiResourcesRequest":
+                return {"emojiResources": [
+                    {"key": "SMILE", "i18nText": {"defaultText": "Smile"}},
+                    {"key": "OK", "i18nText": {"defaultText": "Okay"}},
+                    {"key": "DONE", "i18nText": {"defaultText": "Done"}},
+                    {"key": "HEART", "i18nText": {"defaultText": "Heart"}},
+                ]}
+            return {"emojisOrder": [
+                {"title": {"defaultVal": "Frequently Used", "i18nVals": {"zh_cn": "常用"}}, "keys": [{"key": "SMILE"}]},
+                {"title": {"defaultVal": "", "i18nVals": {"zh_cn": "收藏"}}, "keys": [{"key": "OK"}]},
+                {"title": {"defaultVal": "   "}, "keys": [{"key": "DONE"}]},
+                {"title": {"defaultVal": "Frequently Used"}, "keys": [{"key": "HEART"}]},
+            ]}
+
+        backend._client.api.side_effect = api
+        got = backend.emoji_catalogue()
+        self.assertEqual(got["groups"], [
+            {"title": "Frequently Used", "keys": ["SMILE"]},
+            {"title": "收藏", "keys": ["OK"]},
+            {"title": "Feishu", "keys": ["DONE"]},
+            {"title": "Custom", "keys": ["HEART"]},
+        ])
+
+    def test_emoji_caches_do_not_cross_accounts_or_outlive_logout(self):
+        backend = RealBackend(ROOT, "", "test")
+        client = mock.Mock()
+        backend._client = client
+        backend._clock = lambda: 1000.0
+        backend._lark = mock.Mock()
+        backend._lark.LarkClient.return_value = client
+        auth = mock.Mock(user_id="u1")
+        auth.region.label = "Feishu"
+        backend._auth = auth
+
+        def api(name, payload):
+            if name == "reactions.PullEmojiResourcesRequest":
+                return {"emojiResources": [{"key": "SMILE", "i18nText": {"defaultText": "Smile"}}]}
+            if name == "reactions.PullEmojiPanelRequest":
+                return {"emojisOrder": [{"title": {"defaultVal": "Feishu"}, "keys": [{"key": "SMILE"}]}]}
+            return {"userMruReactions": ["SMILE"]}
+
+        client.api.side_effect = api
+        backend._open()
+        self.assertEqual(backend.emoji_catalogue()["groups"][0]["title"], "Feishu")
+        self.assertEqual(backend.quick_reactions(), ["SMILE"])
+        calls = client.api.call_count
+
+        other = mock.Mock(user_id="u2")
+        other.region.label = "Feishu"
+        backend._auth = other
+        backend._open()
+        self.assertIsNone(backend._emoji_cache)
+        backend.emoji_catalogue()
+        backend.quick_reactions()
+        self.assertEqual(client.api.call_count, calls + 3)
+
+        backend._auth.user_id = "u3"
+        backend._save = lambda credentials: None
+        backend._persist()
+        self.assertIsNone(backend._emoji_cache)
+
+        backend.logout()
+        self.assertIsNone(backend._emoji_cache)
+        self.assertIsNone(backend._quick_cache)
+
+    def test_emoji_catalogue_falls_back_to_one_group_when_the_panel_is_unavailable(self):
+        for panel in ("empty", RuntimeError("panel down")):
+            with self.subTest(panel=panel):
+                backend = RealBackend(ROOT, "", "test")
+                backend._client = mock.Mock()
+                backend._clock = lambda: 1000.0
+
+                def api(name, payload, panel=panel):
+                    if name == "reactions.PullEmojiResourcesRequest":
+                        return {"emojiResources": [
+                            {"key": "THUMBSUP", "i18nText": {"defaultText": "Thumbs Up"}},
+                            {"key": "OK", "i18nText": {"defaultText": "Okay"}},
+                        ]}
+                    if isinstance(panel, Exception):
+                        raise panel
+                    return panel
+
+                backend._client.api.side_effect = api
+                got = backend.emoji_catalogue()
+                self.assertEqual(got["groups"], [{"title": "Feishu", "keys": ["THUMBSUP", "OK"]}])
+                self.assertEqual(set(got["emojis"]), {"THUMBSUP", "OK"})
+
+    def test_emoji_catalogue_errors_and_empty_answers_are_empty(self):
+        backend = RealBackend(ROOT, "", "test")
+        backend._client = mock.Mock()
+        backend._client.api.side_effect = RuntimeError("offline")
+        self.assertEqual(backend.emoji_catalogue(), {})
+        backend._client.api.assert_called_once_with("reactions.PullEmojiResourcesRequest", {"currentVersion": 0})
+        backend._client.api.side_effect = None
+        for empty in (None, {}, {"emojiResources": []}, {"emojiResources": [{"key": "GONE", "isDeleted": True}]}):
+            with self.subTest(empty=empty):
+                backend._client.api.return_value = empty
+                self.assertEqual(backend.emoji_catalogue(), {})
+
+    def test_emoji_catalogue_bounds_resources_and_groups(self):
+        backend = RealBackend(ROOT, "", "test")
+        backend._client = mock.Mock()
+        backend._clock = lambda: 1000.0
+        resources = [{"key": "K%d" % i, "i18nText": {"defaultText": "L%d" % i}} for i in range(600)]
+        groups = [{"title": {"defaultVal": "G%d" % i},
+                   "keys": [{"key": "K%d" % j} for j in range(250)]} for i in range(40)]
+
+        def api(name, payload):
+            return {"emojiResources": resources} if name == "reactions.PullEmojiResourcesRequest" else {"emojisOrder": groups}
+
+        backend._client.api.side_effect = api
+        got = backend.emoji_catalogue()
+        self.assertEqual(len(got["emojis"]), 500)
+        self.assertEqual(len(got["groups"]), 30)
+        self.assertEqual(len(got["groups"][0]["keys"]), 200)
+
+    def test_emoji_caches_reject_a_response_that_arrived_after_the_account_switched(self):
+        import threading
+
+        backend = RealBackend(ROOT, "", "test")
+        client = mock.Mock()
+        backend._client = client
+        backend._clock = lambda: 1000.0
+        backend._lark = mock.Mock()
+        backend._lark.LarkClient.return_value = client
+        auth = mock.Mock(user_id="u1")
+        auth.region.label = "Feishu"
+        backend._auth = auth
+        backend._open()
+
+        started, release = threading.Event(), threading.Event()
+        blocked = [True]
+
+        def api(name, payload):
+            if blocked[0]:
+                blocked[0] = False
+                started.set()
+                self.assertTrue(release.wait(5))
+                if name == "reactions.PullUserMRUReactionsRequest":
+                    return {"userMruReactions": ["OLD_MRU"]}
+                if name == "reactions.PullEmojiResourcesRequest":
+                    return {"emojiResources": [{"key": "SMILE", "i18nText": {"defaultText": "Old label"}}]}
+                return {"emojisOrder": [{"title": {"defaultVal": "Old group"}, "keys": [{"key": "SMILE"}]}]}
+            if name == "reactions.PullUserMRUReactionsRequest":
+                return {"userMruReactions": ["NEW_MRU"]}
+            if name == "reactions.PullEmojiResourcesRequest":
+                return {"emojiResources": [{"key": "OK", "i18nText": {"defaultText": "New label"}}]}
+            return {"emojisOrder": [{"title": {"defaultVal": "New group"}, "keys": [{"key": "OK"}]}]}
+
+        client.api.side_effect = api
+
+        # quick_reactions: a u1 fetch in flight must not populate the cache after u2 opens.
+        out = {}
+        worker = threading.Thread(target=lambda: out.__setitem__("quick", backend.quick_reactions()))
+        worker.start()
+        self.assertTrue(started.wait(5))
+        other = mock.Mock(user_id="u2")
+        other.region.label = "Feishu"
+        backend._auth = other
+        backend._open()
+        release.set()
+        worker.join(5)
+        self.assertEqual(out["quick"], ["OLD_MRU"])
+        self.assertIsNone(backend._quick_cache)
+        self.assertEqual(backend.quick_reactions(), ["NEW_MRU"])
+
+        # emoji_catalogue: the same race for a catalogue fetched for u2 while u3 opens.
+        started.clear()
+        release.clear()
+        blocked[0] = True
+        out.clear()
+        worker = threading.Thread(target=lambda: out.__setitem__("catalogue", backend.emoji_catalogue()))
+        worker.start()
+        self.assertTrue(started.wait(5))
+        third = mock.Mock(user_id="u3")
+        third.region.label = "Feishu"
+        backend._auth = third
+        backend._open()
+        release.set()
+        worker.join(5)
+        self.assertEqual(out["catalogue"]["emojis"], {"SMILE": {"label": "Old label"}})
+        self.assertIsNone(backend._emoji_cache)
+        fresh = backend.emoji_catalogue()
+        self.assertEqual(fresh["emojis"], {"OK": {"label": "New label"}})
+        self.assertIs(backend._emoji_cache, fresh)
+
 
     def test_forward_validation_raises_preparation_error_and_normalize_tracks_deleted(self):
         from larkx_persona.real import _validate_forward_cid, _validate_forward_id, normalize
@@ -289,6 +604,193 @@ class OwnerReactionsTest(unittest.TestCase):
         norm2 = normalize({"msg_id": "9002", "chat_id": "6001", "chat_type": 2, "is_no_trace_removed": True},
                           lambda *_: "")
         self.assertTrue(norm2["deleted"])
+
+
+class _PinClient:
+    """The client surface pin reads and writes use, with scripted responses and names."""
+
+    def __init__(self):
+        self.calls = []
+        self.pins_response = {}
+        self.pins_by_message = {}
+        self.names = {}
+        self.errors = {}
+
+    def api(self, name, params):
+        self.calls.append((name, params))
+        if name in self.errors:
+            raise self.errors[name]
+        if name == "pin.PullChatPinsRequest":
+            return self.pins_response
+        if name == "pin.PullPinsByMessageIDsRequest":
+            return {"pins": self.pins_by_message}
+        if name in ("pin.PutPinRequest", "pin.DeletePinRequest"):
+            return {}
+        raise AssertionError(name)
+
+    def get_user_name(self, user, chat):
+        return self.names.get(user)
+
+
+def _pin_modules():
+    decoders = types.ModuleType("larkx.proto.decoders")
+    decoders.MSG_TYPE_NAMES = {4: "TEXT"}
+    decoders.enum_to_int = lambda value: value if isinstance(value, int) else {"TEXT": 4}.get(value, 0)
+    decoders.decode_message_content = lambda kind, content: (
+        content.decode("utf-8") if isinstance(content, bytes) else str(content or ""), {})
+    proto = types.ModuleType("larkx.proto")
+    proto.decoders = decoders
+    larkx = types.ModuleType("larkx")
+    larkx.proto = proto
+    return {"larkx": larkx, "larkx.proto": proto, "larkx.proto.decoders": decoders}
+
+
+class PinsTest(unittest.TestCase):
+    def backend(self, client, user="7001"):
+        backend = RealBackend(ROOT, "", "test")
+        backend._client = client
+        backend._auth = mock.Mock(user_id=user)
+        return backend
+
+    def test_pins_payload_and_newest_first_decoded_entries(self):
+        client = _PinClient()
+        client.names = {"u1": "Ada", "7001": "Me"}
+        client.pins_response = {
+            "pins": [
+                {"id": 1, "chatId": 22, "messageId": 100, "createTime": 1700000000000},
+                {"id": 2, "chatId": 22, "messageId": 101, "createTime": 1700000300000},
+                {"id": 3, "chatId": 22, "messageId": 102, "createTime": 1700000400000, "deletedTime": 1},
+            ],
+            "pinedMessages": {
+                "100": {"id": 100, "fromId": "u1", "type": 4, "content": b"hello",
+                        "createTime": 1700000000000},
+                "101": {"id": 101, "fromId": "7001", "type": 4, "content": b"mine",
+                        "createTime": 1700000300000},
+                "102": {"id": 102, "fromId": "u1", "type": 4, "content": b"gone"},
+            },
+        }
+        backend = self.backend(client)
+        with mock.patch.dict(sys.modules, _pin_modules()):
+            out = backend.pins("22", 20)
+        self.assertEqual(client.calls, [("pin.PullChatPinsRequest", {
+            "chatId": 22, "count": 20, "isPullUserAllPin": True, "withMessages": True})])
+        self.assertEqual([p["message_id"] for p in out], ["101", "100"])
+        self.assertEqual((out[0]["sender"], out[0]["sender_name"], out[0]["text"],
+                          out[0]["create_time"], out[0]["mine"]),
+                         ("7001", "Me", "mine", 1700000300, True))
+        self.assertEqual((out[1]["pin_id"], out[1]["sender"], out[1]["sender_name"], out[1]["text"],
+                          out[1]["create_time"], out[1]["mine"]),
+                         ("1", "u1", "Ada", "hello", 1700000000, False))
+
+        client.calls.clear()
+        client.pins_response = {}
+        with mock.patch.dict(sys.modules, _pin_modules()):
+            self.assertEqual(backend.pins("22", 500), [])
+        self.assertEqual(client.calls[-1][1]["count"], 100)
+
+    def test_pin_ids_must_be_numeric_int64(self):
+        client = _PinClient()
+        backend = self.backend(client)
+        self.assertTrue(backend.pin_add("22", "100"))
+        self.assertEqual(client.calls, [("pin.PutPinRequest", {"chatId": 22, "messageId": 100})])
+        self.assertTrue(backend.pin_add(22, 100))
+        self.assertEqual(client.calls[-1], ("pin.PutPinRequest", {"chatId": 22, "messageId": 100}))
+        client.calls.clear()
+        for bad_chat in ("", "0", "abc", "9223372036854775808", True, None):
+            with self.subTest(bad_chat=bad_chat):
+                with self.assertRaises(SendPreparationError):
+                    backend.pins(bad_chat, 20)
+                with self.assertRaises(SendPreparationError):
+                    backend.pin_add(bad_chat, "100")
+                with self.assertRaises(SendPreparationError):
+                    backend.pin_remove(bad_chat, "100")
+        for bad_mid in ("", "0", "abc", "0123", "-1", "1.0", "9223372036854775808", True, None):
+            with self.subTest(bad_mid=bad_mid):
+                with self.assertRaises(SendPreparationError):
+                    backend.pin_add("22", bad_mid)
+                with self.assertRaises(SendPreparationError):
+                    backend.pin_remove("22", bad_mid)
+        self.assertEqual(client.calls, [])
+
+    def test_pin_remove_looks_up_pin_id_and_deletes_by_int_ids(self):
+        client = _PinClient()
+        client.pins_by_message = {"100": {"id": "77", "chatId": "22", "deletedTime": 0}}
+        backend = self.backend(client)
+        self.assertTrue(backend.pin_remove("22", "100"))
+        self.assertEqual(client.calls, [
+            ("pin.PullPinsByMessageIDsRequest", {"messageIds": [100]}),
+            ("pin.DeletePinRequest", {"id": 77, "chatId": 22}),
+        ])
+
+        client.calls.clear()
+        client.pins_by_message = {"100": {"id": "77"}}
+        self.assertTrue(backend.pin_remove("22", "100"))
+        self.assertEqual(client.calls, [
+            ("pin.PullPinsByMessageIDsRequest", {"messageIds": [100]}),
+            ("pin.DeletePinRequest", {"id": 77, "chatId": 22}),
+        ])
+
+        for missing in ({}, {"100": {"id": 77, "deletedTime": 1}}):
+            client.calls.clear()
+            client.pins_by_message = missing
+            with self.subTest(missing=missing), self.assertRaises(SendPreparationError):
+                backend.pin_remove("22", "100")
+            self.assertEqual(client.calls, [
+                ("pin.PullPinsByMessageIDsRequest", {"messageIds": [100]}),
+            ])
+
+    def test_pin_writes_map_4xx_to_refusal_and_leave_other_failures_unknown(self):
+        from larkx_persona.real import RateLimitedError
+
+        class Response:
+            def __init__(self, status_code):
+                self.status_code = status_code
+
+        def failure(status):
+            error = RuntimeError("failed")
+            error.response = Response(status)
+            return error
+
+        client = _PinClient()
+        backend = self.backend(client)
+        client.errors["pin.PutPinRequest"] = failure(403)
+        with self.assertRaises(SendRejectedError) as raised:
+            backend.pin_add("22", "100")
+        self.assertEqual(raised.exception.status, 403)
+        client.errors["pin.PutPinRequest"] = failure(429)
+        with self.assertRaises(RateLimitedError):
+            backend.pin_add("22", "100")
+        client.errors["pin.PutPinRequest"] = failure(500)
+        with self.assertRaises(RuntimeError) as raised:
+            backend.pin_add("22", "100")
+        self.assertNotIsInstance(raised.exception, SendRejectedError)
+
+    def test_pin_remove_lookup_failure_is_a_preparation_error_not_a_write(self):
+        class Response:
+            status_code = 429
+
+        client = _PinClient()
+        backend = self.backend(client)
+        client.errors["pin.PullPinsByMessageIDsRequest"] = RuntimeError("network failed")
+        with self.assertRaises(PinPreparationError):
+            backend.pin_remove("22", "100")
+        self.assertEqual(client.calls, [("pin.PullPinsByMessageIDsRequest", {"messageIds": [100]})])
+
+        limited = RuntimeError("too many requests")
+        limited.response = Response()
+        client.calls.clear()
+        client.errors["pin.PullPinsByMessageIDsRequest"] = limited
+        with self.assertRaises(RateLimitedError):
+            backend.pin_remove("22", "100")
+        self.assertEqual(client.calls, [("pin.PullPinsByMessageIDsRequest", {"messageIds": [100]})])
+
+        client.calls.clear()
+        client.errors.clear()
+        client.pins_by_message = {"100": {"id": 77, "chatId": 22}}
+        client.errors["pin.DeletePinRequest"] = RuntimeError("result unknown")
+        with self.assertRaises(RuntimeError) as raised:
+            backend.pin_remove("22", "100")
+        self.assertNotIsInstance(raised.exception, PinPreparationError)
 
 
 class _WsClient:
@@ -316,6 +818,79 @@ class _WsClient:
     def is_thread_chat(self, chat):
         self.thread_queries.append(str(chat))
         return bool(self.thread_chats.get(chat, False))
+
+
+class DocTitlesAndThreadCountsTest(unittest.TestCase):
+    def _backend(self):
+        backend = RealBackend(ROOT, "", "test")
+        backend._client = mock.Mock()
+        return backend
+
+    def test_doc_titles_batch_maps_urls_and_token_fallbacks(self):
+        backend = self._backend()
+        direct = "https://team.feishu.cn/docx/DirectTok1"
+        trailing = "https://team.feishu.cn/docx/ToknFallback2/"
+        titled = "https://team.feishu.cn/wiki/WikiTok3"
+        missing = "https://team.feishu.cn/docx/MissingTok4"
+        backend._client.api.return_value = {"docs": {
+            direct: {"token": "DirectTok1", "name": "Direct Doc"},
+            "https://team.feishu.cn/docx/ToknFallback2": {"token": "ToknFallback2", "title": "Fallback Doc"},
+            "other-key": {"token": "WikiTok3", "name": "  Wiki Title  "},
+            "empty": {"token": "OtherTok", "name": "   "},
+        }}
+        got = backend.doc_titles([direct, trailing, titled, missing, direct, "", None])
+        backend._client.api.assert_called_once_with(
+            "docs.PullDocByURLsRequest", {"urls": [direct, trailing, titled, missing]})
+        self.assertEqual(got, {
+            direct: "Direct Doc", trailing: "Fallback Doc", titled: "Wiki Title",
+        })
+
+        backend._client.api.reset_mock()
+        self.assertEqual(backend.doc_titles([]), {})
+        backend._client.api.assert_not_called()
+        many = ["https://team.feishu.cn/docx/T%d" % i for i in range(25)]
+        backend._client.api.return_value = {"docs": {}}
+        self.assertEqual(backend.doc_titles(many), {})
+        self.assertEqual(backend._client.api.call_args[0][1]["urls"], many[:20])
+
+    def test_doc_titles_strip_query_and_fragment_from_token_fallback(self):
+        backend = self._backend()
+        query = "https://team.feishu.cn/docx/QueryTok5?from=copy"
+        fragment = "https://team.feishu.cn/wiki/FragTok6#section-2"
+        backend._client.api.return_value = {"docs": {
+            "other-1": {"token": "QueryTok5", "name": "Query Doc"},
+            "other-2": {"token": "FragTok6", "title": "Fragment Doc"},
+        }}
+        self.assertEqual(backend.doc_titles([query, fragment]), {
+            query: "Query Doc", fragment: "Fragment Doc",
+        })
+
+    def test_doc_titles_failures_are_empty(self):
+        backend = self._backend()
+        backend._client.api.side_effect = RuntimeError("offline")
+        self.assertEqual(backend.doc_titles(["https://team.feishu.cn/docx/Tok1"]), {})
+        backend._client.api.side_effect = None
+        backend._client.api.return_value = None
+        self.assertEqual(backend.doc_titles(["https://team.feishu.cn/docx/Tok1"]), {})
+        backend._client.api.return_value = {"docs": ["bad"]}
+        self.assertEqual(backend.doc_titles(["https://team.feishu.cn/docx/Tok1"]), {})
+
+    def test_thread_reply_counts_parses_reply_count_and_skips_unknown_threads(self):
+        backend = self._backend()
+        backend._client.api.return_value = {"threads": {
+            "t1": {"id": "t1", "channelId": "c1", "rootMessageId": "r1", "replyCount": 4},
+            "root2": {"id": "t2", "rootMessageId": "root2", "replyCount": "0"},
+        }}
+        got = backend.thread_reply_counts(["t1", "t2", "t3", "t1", " "])
+        backend._client.api.assert_called_once_with(
+            "thread.PullThreadsByIDsRequest", {"threadIds": ["t1", "t2", "t3"], "lastMessageCount": 0})
+        self.assertEqual(got, {"t1": 4, "t2": 0})
+
+        backend._client.api.reset_mock()
+        self.assertEqual(backend.thread_reply_counts([]), {})
+        backend._client.api.assert_not_called()
+        backend._client.api.return_value = None
+        self.assertEqual(backend.thread_reply_counts(["t1"]), {})
 
 
 @unittest.skipUnless(UPSTREAM and DEPS, "needs LARKX_UPSTREAM and LARKX_DEPS")
@@ -746,6 +1321,138 @@ class RealTest(unittest.TestCase):
             backend.send("6001", "@Example hi", None, mentions=[{"id": "ou_not_numeric", "name": "Example"}])
         mock_client.send_msg.assert_not_called()
         mock_client._gateway_post.assert_not_called()
+
+    def test_at_all_builds_one_special_at_and_only_numeric_notifications(self):
+        from larkx.proto import lark_all_pb2 as L
+        from larkx_persona.real import RealBackend
+        response = self.P.Packet(payload=self.P.PutMessageResponse(message=self.P.entities.Message(id="9101")).SerializeToString())
+        for text, expected_inner in (
+            ("周五维护", "@所有人 周五维护"),
+            ("@All 周五维护", "@所有人 周五维护"),
+            ("@所有人 请确认，@All 不要重复", "@所有人 请确认，@All 不要重复"),
+        ):
+            with self.subTest(text=text):
+                backend = RealBackend(ROOT, self.home.name, "feishu")
+                backend._client = self.larkx.LarkClient.__new__(self.larkx.LarkClient)
+                backend._client.is_thread_chat = lambda chat: False
+                sent = []
+                backend._client._gateway_post = lambda packet: sent.append(packet) or response.SerializeToString()
+                mentions = [{"id": "7001", "name": "Example"}]
+                body = text + " @Example"
+                self.assertEqual(backend.send("6001", body, None, mentions=mentions, at_all=True), "9101")
+                req = L.messages.PutMessageRequest.FromString(sent[0].payload)
+                self.assertEqual(list(req.atUserIdList), [7001])
+                self.assertEqual(req.content.richText.innerText, expected_inner + " @Example")
+                props = [L.entities.RichTextElement.AtProperty.FromString(
+                    req.content.richText.elements.dictionary[eid].property) for eid in req.content.richText.atIds]
+                self.assertEqual([(p.userId, p.content) for p in props],
+                                 [("all", "@所有人"), ("7001", "@Example")])
+                if text.startswith("@所有人 请确认"):
+                    self.assertEqual(len(req.content.richText.atIds), 2)
+                    self.assertIn("@All", req.content.richText.innerText)
+
+    def test_at_all_false_and_code_tokens_stay_text(self):
+        from larkx_persona.real import RealBackend
+        backend = RealBackend(ROOT, self.home.name, "feishu")
+        backend._client = self.larkx.LarkClient.__new__(self.larkx.LarkClient)
+        backend._client.is_thread_chat = lambda chat: False
+        backend._client.send_msg = unittest.mock.Mock(return_value="m1")
+        text = "@所有人 请确认"
+        backend.send("6001", text, None)
+        backend._client.send_msg.assert_called_once_with(text, "6001", root_id=None)
+
+        backend._client = self.larkx.LarkClient.__new__(self.larkx.LarkClient)
+        backend._client.is_thread_chat = lambda chat: False
+        sent = []
+        ok = self.P.Packet(payload=self.P.PutMessageResponse(message=self.P.entities.Message(id="9102")).SerializeToString())
+        backend._client._gateway_post = lambda packet: sent.append(packet) or ok.SerializeToString()
+        markdown = "```\n@All\n```\n正文"
+        backend.send("6001", markdown, None, at_all=True)
+        req = self.full_lark.messages.PutMessageRequest.FromString(sent[0].payload)
+        props = [self.full_lark.entities.RichTextElement.AtProperty.FromString(
+            req.content.richText.elements.dictionary[eid].property) for eid in req.content.richText.atIds]
+        self.assertEqual([(p.userId, p.content) for p in props], [("all", "@所有人")])
+        self.assertTrue(req.content.richText.innerText.startswith("@所有人\n"))
+        self.assertIn("@All", req.content.richText.innerText)
+
+    def test_edit_at_all_builds_the_same_at_without_a_top_level_notification_list(self):
+        from larkx_persona.real import RealBackend
+        backend = RealBackend(ROOT, self.home.name, "feishu")
+        backend._client = mock.Mock()
+        ok_pkt = self.P.Packet(status=0, payload=b"").SerializeToString()
+        captured = []
+        backend._client._gateway_post = lambda packet: captured.append(packet) or ok_pkt
+        self.assertTrue(backend.edit_message("6001", "70001", "公告", at_all=True))
+        req = self.full_lark.messages.EditMessageRequest.FromString(captured[0].payload)
+        self.assertEqual(req.type, 4)
+        props = [self.full_lark.entities.RichTextElement.AtProperty.FromString(
+            req.content.richText.elements.dictionary[eid].property) for eid in req.content.richText.atIds]
+        self.assertEqual([(p.userId, p.content) for p in props], [("all", "@所有人")])
+        self.assertEqual(req.content.richText.innerText, "@所有人 公告")
+
+    def test_plain_fallback_never_ats_all_inside_code_or_links(self):
+        from larkx_persona.real import RealBackend
+        cases = (
+            "`@所有人` code\n\n@All real",
+            "[@所有人](https://example.com/docs) @All real",
+        )
+        for text in cases:
+            with self.subTest(text=text):
+                backend = RealBackend(ROOT, self.home.name, "feishu")
+                backend._client = self.larkx.LarkClient.__new__(self.larkx.LarkClient)
+                backend._client.is_thread_chat = lambda chat: False
+                sent = []
+                rejected = self.P.Packet(status=1).SerializeToString()
+                ok = self.P.Packet(payload=self.P.PutMessageResponse(
+                    message=self.P.entities.Message(id="9103")).SerializeToString()).SerializeToString()
+                responses = iter([rejected, rejected, ok])
+                backend._client._gateway_post = lambda packet: sent.append(packet) or next(responses)
+                self.assertEqual(backend.send("6001", text, None, at_all=True), "9103")
+                self.assertEqual(len(sent), 3)
+                req = self.full_lark.messages.PutMessageRequest.FromString(sent[2].payload)
+                self.assertEqual(req.type, 4)
+                rich = req.content.richText
+                props = [self.full_lark.entities.RichTextElement.AtProperty.FromString(
+                    rich.elements.dictionary[eid].property) for eid in rich.atIds]
+                self.assertEqual([(p.userId, p.content) for p in props], [("all", "@所有人")])
+                plain_text = "".join(
+                    self.full_lark.entities.RichTextElement.TextProperty.FromString(
+                        rich.elements.dictionary[eid].property).content
+                    for eid in rich.elementIds if rich.elements.dictionary[eid].tag == 1
+                )
+                protected = text.split("@All real", 1)[0]
+                self.assertIn(protected, plain_text)
+
+    def test_plain_fallback_adds_external_at_when_only_code_or_link_contains_all(self):
+        from larkx_persona.real import RealBackend
+        cases = (
+            "`@所有人` code only",
+            "[@所有人](https://example.com/docs) link only",
+        )
+        for text in cases:
+            with self.subTest(text=text):
+                backend = RealBackend(ROOT, self.home.name, "feishu")
+                backend._client = self.larkx.LarkClient.__new__(self.larkx.LarkClient)
+                backend._client.is_thread_chat = lambda chat: False
+                sent = []
+                rejected = self.P.Packet(status=1).SerializeToString()
+                ok = self.P.Packet(payload=self.P.PutMessageResponse(
+                    message=self.P.entities.Message(id="9104")).SerializeToString()).SerializeToString()
+                responses = iter([rejected, rejected, ok])
+                backend._client._gateway_post = lambda packet: sent.append(packet) or next(responses)
+                self.assertEqual(backend.send("6001", text, None, at_all=True), "9104")
+                req = self.full_lark.messages.PutMessageRequest.FromString(sent[2].payload)
+                rich = req.content.richText
+                props = [self.full_lark.entities.RichTextElement.AtProperty.FromString(
+                    rich.elements.dictionary[eid].property) for eid in rich.atIds]
+                self.assertEqual([(p.userId, p.content) for p in props], [("all", "@所有人")])
+                self.assertEqual(rich.innerText, "@所有人 " + text)
+                plain_text = "".join(
+                    self.full_lark.entities.RichTextElement.TextProperty.FromString(
+                        rich.elements.dictionary[eid].property).content
+                    for eid in rich.elementIds if rich.elements.dictionary[eid].tag == 1
+                )
+                self.assertIn(text, plain_text)
 
     def test_bold_link_packet_does_not_notify_label(self):
         from larkx.proto import ids
@@ -1609,6 +2316,8 @@ class RealTest(unittest.TestCase):
             ("messages.DeleteMessageRequest", {"id": "99999"}),
             ("messages.PullMessageReadStateRequest", {"pairs": [{"chatId": "100", "messageId": "99999"}], "needUsers": True}),
             ("thread.PullThreadsByIDsRequest", {"threadIds": ["888"], "lastMessageCount": 10}),
+            ("thread.PullThreadsByIDsRequest", {"threadIds": ["888", "889"], "lastMessageCount": 0}),
+            ("docs.PullDocByURLsRequest", {"urls": ["https://example.feishu.cn/docx/doxcnExample1"]}),
             ("thread.PullThreadMessagesByPositionsRequest",
              {"threadId": "888", "channelId": "100", "channelType": 1, "positions": [1, 2], "onlyVisibleMessages": True}),
         ]

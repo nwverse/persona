@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentpick"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/cardreport"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/decisionbrief"
@@ -33,6 +34,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
@@ -41,6 +43,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/watchstall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -80,7 +83,7 @@ func (s *Service) canReviewLedger(ctx context.Context, self string, t Todo, v *S
 	}
 	sup := v.Supervisor
 	if s.supervisionRoleOf(ctx, sup).IsLeader() {
-		if d, _, loaded := s.directionSnapshot(ctx, sup); loaded && d.Outside != nil {
+		if d, _, loaded := s.directions().Snapshot(ctx, sup); loaded && d.Outside != nil {
 			// Legacy reporting-only assignments have no reviewer conversation; their reminders already go to main.
 			return isMain
 		}
@@ -174,7 +177,7 @@ type taskReviewCall struct {
 // checkTaskReviewParkAdmission: the stricter supervisor-park gates on read evidence (never nil); a linked card the owner
 // has (verifyParkInteraction) is the wait itself. Agent wait_until and old evidence skip it; running turns are refused.
 func (s *Service) checkTaskReviewParkAdmission(ctx context.Context, t Todo, p Parked, connections taskapp.ParkConnections) error {
-	c, held := s.fleet.cardView(p.Evidence.InteractionID)
+	c, held := s.fleet.cards.View(p.Evidence.InteractionID)
 	ownerHasCard := p.Evidence.NextActor == "owner" && held && c.Told() && !c.Claimed()
 	if err := parkwatch.Admission(p.Evidence.NextActor, p.ownerDate || parkEvidenceHasExternalObject(p.Evidence), ownerHasCard); err != nil {
 		return err
@@ -1357,12 +1360,12 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	s.forgetSupervisePendingPrefix(extPrefix)
 	b.mu.Unlock()
 	if verdict == reviewAccepted || verdict == reviewCancelled {
-		s.recordTurnDirective(ctx, t.ID, reviewedAt)
-		_ = s.retractSupervisedTurnSignals(ctx, t.ID, reviewedAt, true)
+		s.recordTurnDirective(ctx, t.ID, supervisequeue.TurnAgent{}, reviewedAt) // a verdict is on the whole task
+		_ = s.retractSupervisedTurnSignals(ctx, t.ID, supervisequeue.DirectiveRetraction(supervisequeue.TurnAgent{}, reviewedAt))
 	} else if verdict == reviewRework {
 		// Retract pre-review queued/pending signals at review time without stamping a future
 		// directive cutoff until the supervisor dispatches an actual instruction via agent_send.
-		_ = s.retractSupervisedTurnSignals(ctx, t.ID, reviewedAt, true)
+		_ = s.retractSupervisedTurnSignals(ctx, t.ID, supervisequeue.DirectiveRetraction(supervisequeue.TurnAgent{}, reviewedAt))
 	}
 	dismissFor := self
 	if verdict == reviewAccepted || verdict == reviewCancelled {
@@ -1431,8 +1434,18 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 					s.dropTaskReport(t.ID)
 				case closed && ownerDelivery.messageID() != "":
 					s.dropTaskReport(t.ID) // the checked reply or the committed notice carries this task's result
+					if verdict == reviewAccepted && !withdraw {
+						cur := t
+						if latest, ok := s.todoNow(t.ID); ok {
+							cur = latest
+						}
+						s.deliverOwnerResultToOrigin(ctx, cur, ownerDelivery, conclusion, reviewedAt)
+					}
 				case closed && ledger && verdict == reviewAccepted:
-					conclusion.KeepOffChat = s.pushOwnerAccepted(ctx, self, t, note, a.Reason)
+					keepOff := s.pushOwnerAccepted(ctx, self, t, note, a.Reason)
+					if ch, _ := s.taskOriginChannel(t); ch != channel.Feishu {
+						conclusion.KeepOffChat = keepOff
+					}
 					// Keep one conclusion rather than a second line in the task report.
 					s.dropTaskReport(t.ID)
 					if cur, ok := s.todoNow(t.ID); ok {
@@ -1553,17 +1566,18 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		if !background {
 			waitBacklogHint = s.supervisorBacklogHintOnWait(ctx, self, t.ID, reviewNeedsUser)
 		}
-		briefingOn, phone := false, false
+		briefingOn, pushNotice := false, ""
 		if held {
 			briefingOn = !s.briefingDue(ctx, time.Now()).IsZero()
 		} else {
-			var err error
-			if phone, err = s.pushDecisionErr(ctx, t.ID); err != nil || phone && s.attentionMode().HoldsDecisions(ctx) {
+			receipt, err := s.pushDecisionErr(ctx, t.ID)
+			pushNotice = pushgrade.DecisionPushNotice(receipt, err)
+			if err != nil || receipt != nil && s.attentionMode().HoldsDecisions(ctx) {
 				s.accept.Unpushed(ctx, t.ID, conclusion.AskedAt)
 			}
 		}
 		return supervisepure.NeedsUserReviewReply(t.ID, deadlineStr, permconfirm.NoDefaultReason(decision.Options, decision.Recommend, decision.WhyOwner), directionwake.NoWaitReason(notHeld, decisionDeadline, !acceptance.NeverDefault(decision.WhyOwner) && grantsByPress(decision.Options, decision.Recommend)), waitBacklogHint, visualNotice,
-			reversible, grantsByPress(decision.Options, decision.Recommend), over, overSafetyCap, held, briefingOn, heldMainTold, phone, carded, conclusion.Recommend != "", background,
+			reversible, grantsByPress(decision.Options, decision.Recommend), over, overSafetyCap, held, briefingOn, heldMainTold, pushNotice, carded, conclusion.Recommend != "", background,
 			overCount, reworkCap, maxTotalReworkRounds), nil
 	case reviewParked:
 		if !ledgerChanged {
@@ -2274,7 +2288,7 @@ func settleCancelledTask(ctx context.Context, s *Service, t Todo, self, note str
 	}
 	s.todos.mu.RUnlock()
 	var pending []supervisepure.PendingCardView
-	for _, v := range s.fleet.activeCardViews() {
+	for _, v := range s.fleet.cards.Views() {
 		ix := v.Ix()
 		pending = append(pending, supervisepure.NewPendingCardView(ix.ID, s.canonical(ix.MachineID), ix.SessionID, ix.Kind, v.RouteTodo(), v.RouteWork(), v.Claimed(), ix.Private, v.Routed(), v.Told()))
 	}
@@ -2284,7 +2298,7 @@ func settleCancelledTask(ctx context.Context, s *Service, t Todo, self, note str
 		func(id string, res proto.Resolution) bool {
 			err := s.resolveRemembered(id, res, false)
 			var answered *answeredJustNow
-			if err != nil && !errors.Is(err, errNotPending) && !errors.As(err, &answered) {
+			if err != nil && !errors.Is(err, cardanswer.ErrNotPending) && !errors.As(err, &answered) {
 				s.logf("task %s: settle pending card %s on cancel: %v", t.ID, id, err)
 			}
 			return err == nil
@@ -2297,7 +2311,7 @@ func settleCancelledTask(ctx context.Context, s *Service, t Todo, self, note str
 
 // pushOwnerAccepted reports an owner's own accepted work and says whether its conclusion must stay off chat.
 func (s *Service) pushOwnerAccepted(ctx context.Context, self string, t Todo, note, reason string) bool {
-	if b, ok := s.tbriefs.OfTodo(s, t.ID); !ok || !ownerAsked(b) || strings.TrimSpace(t.ID) == "" {
+	if b, ok := s.tbriefs.OfTodo(s, t.ID); !ok || !briefs.OwnerAsked(b) || strings.TrimSpace(t.ID) == "" {
 		return false
 	}
 	first, _, _ := strings.Cut(note, "\n")

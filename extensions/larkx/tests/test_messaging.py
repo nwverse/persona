@@ -5,6 +5,7 @@ import os
 import socket
 import sys
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -12,8 +13,8 @@ from unittest.mock import Mock
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(__file__)), "src"))
 
 from larkx_persona.connector import Connector
-from larkx_persona.fixture import FixtureBackend, ME
-from larkx_persona.messaging import PREFIX, start
+from larkx_persona.fixture import FixtureBackend, ME, _message
+from larkx_persona.messaging import EMOJI, PREFIX, message, start
 from larkx_persona.store import Store
 
 
@@ -45,6 +46,16 @@ class MessagingTest(unittest.TestCase):
             self.assertEqual(res.status, status, path)
             return json.loads(res.read())
 
+    def raw(self, path, status=200):
+        conn = http.client.HTTPConnection("local")
+        conn.sock = socket.socket(socket.AF_UNIX)
+        conn.sock.connect(self.path)
+        with conn.sock:
+            conn.request("GET", PREFIX + path, headers={"X-Persona-Role": "full", "X-Persona-Device": "test"})
+            res = conn.getresponse()
+            self.assertEqual(res.status, status, path)
+            return res.read()
+
     def test_messages(self):
         self.assertTrue(self.api("status")["signed_in"])
         self.assertEqual(self.api("me")["user_id"], ME)
@@ -62,6 +73,150 @@ class MessagingTest(unittest.TestCase):
         self.api("conversations/c_dm/messages?account=other", status=409)
         self.c._signed_in = False
         self.api("conversations", status=401)
+
+    def _add_recalled(self):
+        self.c.store.mark_recalled("m4")
+        self.c.on_message({
+            "id": "m_rec", "chat": "c_group", "chat_kind": "group", "position": 10, "sender": "u_a",
+            "sender_type": "user", "type": "TEXT", "text": "retained parent text", "at": time.time(),
+            "root": "", "parent": "", "at_me": False, "recalled": True, "media": [],
+        })
+        self.c.on_message({
+            "id": "m_reply", "chat": "c_group", "chat_kind": "group", "position": 11, "sender": "u_a",
+            "sender_type": "user", "type": "TEXT", "text": "reply after recall", "at": time.time() + 1,
+            "root": "", "parent": "m_rec", "at_me": False, "recalled": False, "media": [],
+        })
+
+    def test_recalled_messages_hide_retained_content_by_default(self):
+        self.assertFalse(self.c.keep_recalled_messages)
+        self._add_recalled()
+
+        recalled = self.api("messages/m4")["message"]
+        self.assertIs(recalled["recalled"], True)
+        self.assertEqual(recalled["parts"], [])
+        self.assertEqual(recalled["text"], "")
+        self.assertNotIn("在吗", json.dumps(recalled, ensure_ascii=False))
+        page = self.api("conversations/c_dm/messages?limit=1")
+        self.assertIs(page["messages"][0]["recalled"], True)
+        self.assertEqual(page["messages"][0]["parts"], [])
+        self.assertEqual(page["messages"][0]["text"], "")
+
+        previews = {c["id"]: c for c in self.api("conversations")["conversations"]}
+        self.assertEqual(previews["c_dm"]["preview"], "消息已撤回")
+        reply = self.api("messages/m_reply")["message"]
+        self.assertEqual(reply["reply_to"], {"id": "m_rec", "sender_name": "示例联系人", "summary": "消息已撤回"})
+        self.assertNotIn("recalled", reply["reply_to"])
+        body = json.dumps(self.api("conversations/c_group/messages"), ensure_ascii=False)
+        self.assertNotIn("retained parent text", body)
+        self.assertEqual(self.api("messages/m_rec")["message"]["parts"], [])
+
+    def test_recalled_notice_follows_hub_locale(self):
+        self._add_recalled()
+        notices = {"zh-Hans": "消息已撤回", "en": "Message recalled", "ja": "メッセージは取り消されました"}
+        for locale, notice in notices.items():
+            self.c.locale = locale
+            previews = {c["id"]: c for c in self.api("conversations")["conversations"]}
+            self.assertEqual(previews["c_dm"]["preview"], notice, locale)
+            reply = self.api("messages/m_reply")["message"]
+            self.assertEqual(reply["reply_to"], {"id": "m_rec", "sender_name": "示例联系人", "summary": notice})
+            self.assertNotIn("recalled", reply["reply_to"])
+            body = json.dumps(reply, ensure_ascii=False)
+            self.assertNotIn("retained parent text", body)
+        for invalid in (None, "", "zh-Hans-CN", "fr", 1):
+            self.c.locale = invalid
+            previews = {c["id"]: c for c in self.api("conversations")["conversations"]}
+            self.assertEqual(previews["c_dm"]["preview"], "消息已撤回", repr(invalid))
+            reply = self.api("messages/m_reply")["message"]
+            self.assertEqual(reply["reply_to"]["summary"], "消息已撤回", repr(invalid))
+            self.assertNotIn("recalled", reply["reply_to"])
+
+    def test_keep_recalled_messages_exposes_retained_content_with_recalled_mark(self):
+        self._add_recalled()
+        self.c.keep_recalled_messages = True
+
+        recalled = self.api("messages/m4")["message"]
+        self.assertIs(recalled["recalled"], True)
+        self.assertEqual(recalled["text"], "在吗")
+        self.assertEqual(recalled["parts"], [{"kind": "text", "text": "在吗"}])
+
+        previews = {c["id"]: c for c in self.api("conversations")["conversations"]}
+        self.assertEqual(previews["c_dm"]["preview"], "在吗")
+        reply = self.api("messages/m_reply")["message"]["reply_to"]
+        self.assertEqual(reply, {"id": "m_rec", "sender_name": "示例联系人",
+                                 "summary": "retained parent text", "recalled": True})
+        parent = self.api("messages/m_rec")["message"]
+        self.assertIs(parent["recalled"], True)
+        self.assertEqual(parent["text"], "retained parent text")
+        self.assertEqual(parent["parts"], [{"kind": "text", "text": "retained parent text"}])
+
+    def test_recalled_media_download_is_blocked_unless_keep_recalled_messages(self):
+        self.c.store.mark_recalled("m3")
+        self.api("messages/m3/media/0", status=404)
+        self.c.keep_recalled_messages = True
+        self.assertTrue(self.raw("messages/m3/media/0").startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_emoji_catalogue_and_quick_reactions_use_the_account(self):
+        def catalogue():
+            return {
+                "emojis": {"CUSTOM": {"label": "Custom Face", "imageUrl": "https://example.invalid/x.png"},
+                           "OK": {"label": "Okay"}},
+                "groups": [{"title": "Mine", "keys": ["CUSTOM", "MISSING", "OK", "CUSTOM"], "imageUrl": "https://example.invalid/y.png"}],
+            }
+
+        self.backend.emoji_catalogue = catalogue
+        self.backend.quick_reactions = lambda: ["CUSTOM", "OK", "CUSTOM"]
+        got = self.api("emojis")
+        self.assertEqual(got, {
+            "emojis": {"CUSTOM": {"label": "Custom Face"}, "OK": {"label": "Okay"}},
+            "groups": [{"title": "Mine", "keys": ["CUSTOM", "OK"]}],
+        })
+        self.assertEqual(self.api("reactions/quick"), {"keys": ["CUSTOM", "OK"]})
+        # Localized labels stay in the picker; message text keeps the static glyph or bracketed key.
+        row = {"id": "m_emoji", "chat": "c_dm", "position": 9, "at": 0, "sender_name": "A", "sender": "u_a",
+               "type": "TEXT", "mine": False, "text": "[表情:OK] [表情:CUSTOM]",
+               "parent": "", "root": "", "media": []}
+        got = message(self.c, row, {})
+        self.assertEqual(got["text"], "👌 [CUSTOM]")
+        self.assertEqual([p["text"] for p in got["parts"] if p["kind"] == "emoji"], ["👌", "[CUSTOM]"])
+
+    def test_emoji_routes_fall_back_to_the_static_list(self):
+        def fail():
+            raise RuntimeError("offline")
+
+        for catalogue in (None, fail, lambda: None, lambda: {}, lambda: {"emojis": {}, "groups": []},
+                          lambda: {"emojis": {"X": {"label": "x"}}, "groups": []}):
+            with self.subTest(catalogue=catalogue):
+                if catalogue is None:
+                    self.backend.__dict__.pop("emoji_catalogue", None)
+                else:
+                    self.backend.emoji_catalogue = catalogue
+                got = self.api("emojis")
+                self.assertEqual(got, {"emojis": {k: {"label": v} for k, v in EMOJI.items()},
+                                       "groups": [{"title": "常用表情", "keys": list(EMOJI)}]})
+        for mru in (None, fail, lambda: None, lambda: [], lambda: ["bad key"]):
+            with self.subTest(mru=mru):
+                if mru is None:
+                    self.backend.__dict__.pop("quick_reactions", None)
+                else:
+                    self.backend.quick_reactions = mru
+                self.assertEqual(self.api("reactions/quick"), {"keys": list(EMOJI)[:6]})
+
+    def test_message_markers_keep_the_static_glyph_even_with_an_account_catalogue(self):
+        def fail(_):
+            raise AssertionError("message text must not use localized catalogue labels")
+
+        c = SimpleNamespace(backend=SimpleNamespace(
+                                cached_emoji_label=fail,
+                                emoji_catalogue=lambda: {"emojis": {"THUMBSUP": {"label": "Thumbs Up"}},
+                                                         "groups": [{"title": "Mine", "keys": ["THUMBSUP"]}]}),
+                            _same_chat_message=lambda chat, parent: None)
+        row = {"id": "m1", "chat": "c1", "position": 1, "at": 0, "sender_name": "A", "sender": "u_a",
+               "type": "TEXT", "mine": False, "text": "[表情:THUMBSUP] [表情:OK] [表情:UNKNOWN]",
+               "parent": "", "root": "", "media": []}
+        got = message(c, row, {})
+        self.assertEqual(got["text"], "👍 👌 [UNKNOWN]")
+        self.assertEqual([p["text"] for p in got["parts"] if p["kind"] == "emoji"],
+                         ["👍", "👌", "[UNKNOWN]"])
 
     def test_writes(self):
         route = "conversations/c_dm/messages"
@@ -87,3 +242,43 @@ class MessagingTest(unittest.TestCase):
         for _ in range(2):
             self.api(route, dict(args, client_id="unknown"), 502 if not self.backend.send.called else 409)
         self.backend.send.assert_called_once()
+
+    def test_attachment_reply_validation(self):
+        self.c.on_message(_message("m_sys", "c_dm", "dm", 5, "u_a", "system", msg_type="SYSTEM"))
+        upload = "conversations/c_dm/attachments?kind=file&name="
+        self.backend.upload = Mock(side_effect=AssertionError("nothing is uploaded for a rejected request"))
+        self.api(upload + "a.txt&client_id=bad-unknown&reply_to=missing", b"x", 400)
+        self.api(upload + "a.txt&client_id=bad-chat&reply_to=m5", b"x", 400)
+        self.api(upload + "a.txt&client_id=bad-system&reply_to=m_sys", b"x", 400)
+        self.api(upload + "a.txt&client_id=bad-thread&thread=true", b"x", 400)
+        self.api(upload + "a.txt&client_id=bad-thread-value&reply_to=m1&thread=maybe", b"x", 400)
+        self.backend.upload.assert_not_called()
+        self.assertEqual(self.backend.media_calls, [])
+
+    def test_attachment_replies_quote_or_use_a_thread(self):
+        upload = "conversations/c_dm/attachments?kind=file&name="
+        calls = []
+        original = self.backend.send_media
+
+        def send_media(chat, uploaded, root, *args, **kwargs):
+            calls.append((chat, uploaded, root, args, kwargs))
+            return original(chat, uploaded, root, *args, **kwargs)
+
+        self.backend.send_media = send_media
+        plain = self.api(upload + "plain.txt&client_id=attach-plain", b"plain")
+        self.assertEqual(plain["message_id"], "m_sent_1")
+        self.assertEqual((calls[-1][0], calls[-1][2], calls[-1][3], calls[-1][4]), ("c_dm", None, (), {}))
+
+        quoted = self.api(upload + "quote.txt&client_id=attach-quote&reply_to=m1", b"quote")
+        self.assertEqual((calls[-1][2], calls[-1][3], calls[-1][4]), ("m1", (), {"reply_in_thread": False}))
+        self.assertEqual(self.api(upload + "quote.txt&client_id=attach-quote&reply_to=m1", b"quote"), quoted)
+        self.assertEqual(len(calls), 2)
+
+        threaded = self.api(upload + "thread.txt&client_id=attach-thread&reply_to=m1&thread=true", b"thread")
+        self.assertEqual((calls[-1][2], calls[-1][3], calls[-1][4]), ("m1", (), {"reply_in_thread": True}))
+        self.assertNotEqual(threaded["message_id"], quoted["message_id"])
+        self.assertEqual(self.api(upload + "thread.txt&client_id=attach-thread&reply_to=m1&thread=true", b"thread"),
+                         threaded)
+        self.api(upload + "thread.txt&client_id=attach-thread-1&reply_to=m1&thread=1", b"thread")
+        self.assertEqual((calls[-1][2], calls[-1][3], calls[-1][4]), ("m1", (), {"reply_in_thread": True}))
+        self.assertEqual(len(calls), 4)

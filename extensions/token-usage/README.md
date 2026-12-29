@@ -52,6 +52,13 @@ A stable leader may be absent from a change ranking. Today's `before` field has
 the previous total but no breakdown. Use `recorded_days` to distinguish a date
 with records from an empty history.
 
+For “Which model used the most tokens since my weekly budget reset?”, call
+`usage_summary` with `{"range":"week_to_date","group_by":"model"}`. The week starts
+on Monday in the reporting time zone. A rolling `7d` can include last week's usage.
+For the three busiest days by request count last week, call `usage_top` with
+`{"range":"last_week","dim":"day","metric":"req","n":3}`. This covers the previous
+Monday through Sunday. Both ranges report how many dates have matching records.
+
 Ask the Claude assistant “Which model used the most tokens this month, and how many did I use in total?”
 One `usage_summary` call with `{"range":"month_to_date","group_by":"model"}` returns the total
 `token_count` and the ranked models with their own counts, including cache reads and writes.
@@ -75,6 +82,16 @@ For “Which model handled the most requests today?”, use `usage_top` with
 filtered breakdown by that count before limiting the list. Ties sort by name.
 An explicit `metric` is echoed in the reply. Omit it for the original total-token
 ranking and response. The change report ranks differences between periods instead.
+
+For “Which three days had the most requests in the last 30 days?”, use
+`usage_top` with `{"range":"30d","dim":"day","metric":"req","n":3}`.
+Each `name` is a date in the reporting time zone. The ranking combines matching
+records from all computers on that date and breaks ties by earlier date.
+Each row includes `token_count` even when ranking by requests.
+
+`recorded_days` counts matching dates before the limit. A day with requests and
+zero tokens still qualifies. Dates with no matching records appear as zeros in
+the daily trend and are omitted from the ranking. Today can still be in progress.
 
 For “Which model used the most tokens last month?”, use
 `usage_summary` with `{"range":"last_month","group_by":"model"}`. For the top three computers

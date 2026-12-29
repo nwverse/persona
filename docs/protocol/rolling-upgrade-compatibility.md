@@ -18,7 +18,7 @@ The current clients declare `client_protocol = 3` and `min_hub_protocol = 1`. Ch
 [Web](../../web/src/lib/early-contract.ts),
 [Android](../../android/core/contracts/src/main/kotlin/persona/core/contracts/api/HubNotice.kt),
 [HarmonyOS](../../harmony/entry/src/main/ets/core/HubCompat.ts) and
-[iOS / Apple](../../apple/Shared/RequestClientMetadata.swift) (the Electron desktop client loads Web).
+[iOS / Apple](../../apple/Packages/PersonaClientInfo/Sources/PersonaClientInfo/RequestClientMetadata.swift) (the Electron desktop client loads Web).
 
 The [recommended bridge](../../server/internal/upgrade/candidate.go) remains `v0.20.0`. That stable release
 carries protocol 2 on all five clients. The [release policy](../../server/internal/upgrade/release_policy.go)
@@ -1488,6 +1488,19 @@ With the Collaboration roles trial on, new to-do handoffs may include source and
 A new manager sends the structured handoff inline with the start and an optional `compact_handoff_id`. Older nodes use that same inline summary. A node can import it as a history item into a prepared replacement thread when the runtime supports native import. A method-not-found response keeps the inline block. An ambiguous outcome stops the start for reconciliation using its existing delivery operation, with no inline resend.
 
 The owner handoff POST also accepts optional `rerun: true` with a role. Its artifact uses `strategy: "rerun_original_request"` and `summary` holds the verified opening request. Reruns use the ordinary fresh start on both old and new nodes. Older managers reject the extra request field, and clients surface that response rather than resending as a continuation.
+
+## Extension look bundles (#49279)
+
+`assistantwire.Hello.look_bundles` is an additive Hub capability flag. When present and `true`, `extmgr` replaces
+inline `extwire.Report.looks` file maps with lightweight `extwire.Report.look_refs` descriptors (metadata, SHA-256
+content digest, and `tiered` marker). The Hub fetches a look's validated files on demand via `extwire.HubLookBundle`
+(`look.bundle`), verifies the returned digest, and caches the opened persona package in memory keyed by digest.
+
+| Pair | Behavior |
+| --- | --- |
+| New Hub and new manager | Hub advertises `Hello.look_bundles: true`. Manager sends `Report.look_refs` without inline files; Hub pulls bundles on demand over `look.bundle`, caches by digest, and persists lightweight `look_refs` in `hub.extensions_report`. |
+| New Hub and older manager | Older manager sends legacy inline `Report.looks` with `files`. Hub continues serving those looks in memory and strips `looks[].files` before writing `hub.extensions_report` to Postgres settings so large binary blobs are not persisted. |
+| Older Hub and new manager | Older Hub omits `Hello.look_bundles`. Manager keeps sending legacy inline `Report.looks` with `files` so the older Hub keeps serving extension looks without losing avatars. |
 
 ## Wire corpus
 

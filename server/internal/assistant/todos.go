@@ -922,14 +922,9 @@ func (s *Service) insertTodo(ctx context.Context, row db.TodoRow, bindings ...*r
 			}
 		}
 		out, err = s.insertPiece(ctx, row, bindings...)
-	} else if row.Responsible != nil && row.Responsible.Kind == db.ResponsibleSession && row.Responsible.SessionID != "" {
-		if err := s.lockTodoWritingWithIdleFence(ctx, row.Responsible.MachineID, row.Responsible.SessionID); err != nil {
-			return Todo{}, err
-		}
+	} else if err = s.lockTodoWritingFor(ctx, row.Responsible); err == nil {
 		out, err = s.putNewTodo(ctx, row, bindings...)
 		s.todos.writing.Unlock()
-	} else {
-		out, err = s.putNewTodo(ctx, row, bindings...)
 	}
 	if err != nil {
 		return Todo{}, err
@@ -939,18 +934,22 @@ func (s *Service) insertTodo(ctx context.Context, row db.TodoRow, bindings ...*r
 	return out, nil
 }
 
+func (s *Service) lockTodoWritingFor(ctx context.Context, r *db.TodoResponsible) error {
+	if r != nil && r.Kind == db.ResponsibleSession && r.SessionID != "" {
+		return s.lockTodoWritingWithIdleFence(ctx, r.MachineID, r.SessionID)
+	}
+	s.todos.writing.Lock()
+	return nil
+}
+
 // insertPiece is putNewTodo for a piece of a request: its links checked again and the row stored with todoBook.writing
 // held, as editTodo writes them (todo_pieces.go).
 func (s *Service) insertPiece(ctx context.Context, row db.TodoRow, bindings ...*repository.CreateBindings) (Todo, error) {
 	if f := s.pieceWriteHook; f != nil {
 		f(row.ID)
 	}
-	if row.Responsible != nil && row.Responsible.Kind == db.ResponsibleSession && row.Responsible.SessionID != "" {
-		if err := s.lockTodoWritingWithIdleFence(ctx, row.Responsible.MachineID, row.Responsible.SessionID); err != nil {
-			return Todo{}, err
-		}
-	} else {
-		s.todos.writing.Lock()
+	if err := s.lockTodoWritingFor(ctx, row.Responsible); err != nil {
+		return Todo{}, err
 	}
 	defer s.todos.writing.Unlock()
 	e, err := s.recheckPieces("", db.TodoEdit{PartOf: &row.PartOf, After: &row.After})
@@ -1267,10 +1266,21 @@ func (b *todoBook) read(ctx context.Context, ids map[string]bool, keep func(*Tod
 
 // todoNow is the in-memory projection for state and linkage checks. Use todo for full details.
 func (s *Service) todoNow(id string) (Todo, bool) {
-	if s == nil || s.todos.window.Ensure(context.Background(), id) != nil {
-		return Todo{}, false
+	todo, found, _, _ := s.todoNowResult(context.Background(), id)
+	return todo, found
+}
+
+// todoNowResult distinguishes a confirmed absence from a cold-read failure.
+// loaded is false when the projection could not establish whether id exists.
+func (s *Service) todoNowResult(ctx context.Context, id string) (todo Todo, found, loaded bool, err error) {
+	if s == nil {
+		return Todo{}, false, true, nil
 	}
-	return s.todos.resident(id)
+	if err = s.todos.window.Ensure(ctx, id); err != nil {
+		return Todo{}, false, false, err
+	}
+	todo, found = s.todos.resident(id)
+	return todo, found, true, nil
 }
 
 // resident is todoNow for a to-do already in memory. It never reads the store, so a transaction may call it.
@@ -2502,7 +2512,7 @@ func (s *Service) linkTodoAgentMembership(ctx context.Context, todoID, mid, sid,
 	}
 	// Linking an agent session to a task can change which to-do owns its cards/supervisor. Advance the ownership
 	// generation so an in-flight card migration re-resolves instead of committing a stale route.
-	s.bumpCardOwnershipGen()
+	s.fleet.cards.ChangeOwnership()
 	s.linksChanged(ctx)
 	s.todosChanged(ctx)
 	// A plan-created pipeline waits for its Agent: this is where its current stage's prompt goes out.
@@ -2732,10 +2742,16 @@ func (s *Service) failTodo(ctx context.Context, id, reason string, runs ...*db.T
 // failTodoIf checks keep under the same write lock as completion and agent linking. Startup recovery must not
 // turn a task the user just completed, or one whose agent was just linked, into a failed start.
 func (s *Service) failTodoIf(ctx context.Context, id, reason string, keep func(Todo) bool, runs ...*db.TodoRun) (bool, error) {
-	return s.failTodoWithPlan(ctx, "", id, reason, keep, nil, runs...)
+	return s.failTodoWithPlan(ctx, "", id, reason, keep, false, nil, runs...)
 }
 
-func (s *Service) failTodoWithPlan(ctx context.Context, planID, id, reason string, keep func(Todo) bool, storeFail func(time.Time) (*db.TodoRow, error), runs ...*db.TodoRun) (bool, error) {
+type noRoundFailStore interface {
+	FailTodoWithoutRound(ctx context.Context, id, startError string, at time.Time, runs ...*db.TodoRun) (*db.TodoRow, error)
+}
+
+var _ noRoundFailStore = (*db.DB)(nil)
+
+func (s *Service) failTodoWithPlan(ctx context.Context, planID, id, reason string, keep func(Todo) bool, noRound bool, storeFail func(time.Time) (*db.TodoRow, error), runs ...*db.TodoRun) (bool, error) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return false, err
 	}
@@ -2754,9 +2770,35 @@ func (s *Service) failTodoWithPlan(ctx context.Context, planID, id, reason strin
 			}
 		}
 		now := time.Now().UTC()
+		usedAtomicNoRound := false
 		if storeFail == nil {
 			if st := s.todoDB(); st != nil {
-				storeFail = func(at time.Time) (*db.TodoRow, error) { return st.FailTodo(ctx, id, reason, at, runs...) }
+				if noRound {
+					if nrs, ok := st.(noRoundFailStore); ok {
+						usedAtomicNoRound = true
+						storeFail = func(at time.Time) (*db.TodoRow, error) {
+							return nrs.FailTodoWithoutRound(ctx, id, reason, at, runs...)
+						}
+					}
+				}
+				if storeFail == nil {
+					storeFail = func(at time.Time) (*db.TodoRow, error) { return st.FailTodo(ctx, id, reason, at, runs...) }
+				}
+			}
+		}
+		if noRound && !usedAtomicNoRound {
+			if st := s.todoDB(); st != nil {
+				if cur, ok := s.todoNow(id); ok && !cur.closedForGood() {
+					for _, a := range cur.Agents {
+						if a.ReleasedAt != nil && a.DismissedAt != nil {
+							continue
+						}
+						if uerr := st.UnlinkTodoAgent(ctx, id, a.MachineID, a.SessionID); uerr != nil {
+							err = uerr
+							return
+						}
+					}
+				}
 			}
 		}
 		var row db.TodoRow
@@ -2782,7 +2824,24 @@ func (s *Service) failTodoWithPlan(ctx context.Context, planID, id, reason strin
 			return
 		}
 		before = copyTodoLocked(t)
-		priorRound = before.hasPriorAgentRound()
+		if noRound {
+			rel := row.UpdatedAt
+			for i := range t.Agents {
+				a := &t.Agents[i]
+				if a.ReleasedAt == nil || a.DismissedAt == nil {
+					if a.ReleasedAt == nil {
+						a.ReleasedAt = &rel
+					}
+					if a.DismissedAt == nil {
+						a.DismissedAt = &rel
+					}
+					if a.StartError == "" {
+						a.StartError = row.StartError
+					}
+				}
+			}
+		}
+		priorRound = t.hasPriorAgentRound()
 		becameFailed = t.DoneAt == nil && row.StartError != "" && !priorRound
 		if !priorRound {
 			closing = larkhost.ThreadClosing(t.DoneAt == nil, reason, "")

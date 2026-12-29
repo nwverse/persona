@@ -9,8 +9,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
-	"github.com/nwverse/persona/server/internal/assistant/codexq"
 	"github.com/nwverse/persona/server/internal/assistant/convattention"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/convwork/convworkapply"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
@@ -62,6 +62,7 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 
 func (s *Service) setSessionsFromNode(machine string, list []proto.Session, p logicalhistory.Projection) {
 	now, after := p.Begin(s.inOrder)
+	endCtx := s.observeEnd(context.Background(), machine, now)
 	delta := p.Delta(&s.fleet.dirty, s.devs, machine)
 	list = s.deletionRows(context.Background(), machine, list, false)
 	list = slices.DeleteFunc(list, func(row proto.Session) bool { return row.IsDeleted() })
@@ -140,7 +141,7 @@ func (s *Service) setSessionsFromNode(machine string, list []proto.Session, p lo
 			}
 			after(func() {
 				if approvalStart {
-					clarifyFlow.TurnStarted(clarifyPortFor(s), ref.MachineID, ref.SessionID)
+					s.fleet.cards.TurnStarted(ref.MachineID, ref.SessionID)
 				}
 				s.turnStartedObserved(context.Background(), ref, newTurn, row)
 			}) // after the items that came before it
@@ -150,7 +151,7 @@ func (s *Service) setSessionsFromNode(machine string, list []proto.Session, p lo
 			// After its finished push is decided against the mark; held while its background work runs.
 			defer s.meetingHooks().JustMeEnded(machine, sess.SessionID, backgroundRunning(sess))
 			s.clearDeliveryFollowupTurn(sess.SessionID)
-			s.turnEndSeen(machine, sess, now, after)
+			s.turnEndSeen(endCtx, machine, sess, now, after)
 			s.applyReplyWakes(nil, s.tasks.replyWaits.Observe(machine, sess, now, s.logf))
 		case (sess.Status == proto.StatusDone || sess.Status == proto.StatusIdle) &&
 			(sess.Status != prev || sess.Rev != was.Rev || sess.LastText != was.LastText || !sess.UpdatedAt.Equal(was.UpdatedAt)) &&
@@ -183,7 +184,7 @@ func (s *Service) setSessionsFromNode(machine string, list []proto.Session, p lo
 		if sess.Status != prev && sess.Status != proto.StatusWorking && !(wasWorking && fleetstate.TurnEnded(&sess)) {
 			// An interruption can stop the node without a done edge.
 			if wasWorking && sess.Status == proto.StatusInterrupted {
-				s.endSupervisionTurn(context.Background(), sess.SessionID, now, false)
+				s.endSupervisionTurn(endCtx, sess.SessionID, now, false)
 				s.autonomyEngine().ClearExternalDataTurnOnTurnEnded(s.canonical(machine), sess.SessionID) // its turn is over (autonomy/taint)
 			}
 			// Stopped with no end seen (a restart, an interrupt, a card): a meeting turn there is over (meeting_turns.go).
@@ -238,10 +239,10 @@ func (s *Service) setSessionsFromNode(machine string, list []proto.Session, p lo
 		}
 	}
 	for _, sess := range standalone {
-		go s.reconnectedTurnEnd(machine, sess, now)
+		go s.reconnectedTurnEnd(endCtx, machine, sess, now)
 	}
 	for todo, group := range byTask {
-		go s.reconnectedTaskEnd(machine, todo, connected, group, now)
+		go s.reconnectedTaskEnd(endCtx, machine, todo, connected, group, now)
 	}
 	s.roundsSeen(list)      // whose round each conversation is on (owner_preempt.go)
 	s.ownerRoundsSeen(list) // the owner-turn gates end with their rounds (relay_drain.go, #6394)
@@ -257,7 +258,8 @@ func (s *Service) setSessionsFromNode(machine string, list []proto.Session, p lo
 }
 
 // turnEndSeen is what a working → stopped edge of sess starts: its finished push, the next message's suggestion and the turn's end for the conversations and tasks (TurnEnded). The caller ends a "just me" mark after it (justMeEnded).
-func (s *Service) turnEndSeen(machine string, sess proto.Session, now time.Time, after func(func())) {
+func (s *Service) turnEndSeen(ctx context.Context, machine string, sess proto.Session, now time.Time, after func(func())) {
+	ctx = s.observeEnd(ctx, machine, now)
 	s.delivery().TurnSettling(sess.SessionID)
 	ref := SessionRef{MachineID: machine, SessionID: sess.SessionID}
 	s.autonomyEngine().ClearExternalDataTurnOnTurnEnded(s.canonical(ref.MachineID), ref.SessionID)
@@ -265,7 +267,6 @@ func (s *Service) turnEndSeen(machine string, sess proto.Session, now time.Time,
 		after(func() { go s.turnEnded(context.Background(), ref, true) })
 		return
 	}
-	ctx := context.Background()
 	background := backgroundRunning(sess)
 	s.autopull.OnTurnEndSeen(s.autopullCanonMachine(machine), sess.SessionID, background)
 	end := s.endSupervisionTurn(ctx, sess.SessionID, now, background || limitTakenUp(sess, now))
@@ -277,7 +278,7 @@ func (s *Service) turnEndSeen(machine string, sess proto.Session, now time.Time,
 	// A new assistant conversation is named after its first turn; a task from one may be done. After the items of the turn (a channel's answer is read from them). Advance approval clarification turn state synchronously inside inOrder so a delayed TurnEnded goroutine (for example blocked in A2AReady) cannot race out of order against a subsequent turn-start.
 	endCtx := context.WithValue(context.WithValue(ctx, supervisionEndKey{}, end), approvalEndHandledKey{}, true)
 	after(func() {
-		tells := clarifyFlow.TurnEndedSync(clarifyPortFor(s), ref.MachineID, ref.SessionID)
+		tells := s.fleet.cards.TurnEnded(ref.MachineID, ref.SessionID, s.approvalWindows())
 		go func() {
 			for _, ix := range tells {
 				s.show(ix)
@@ -288,8 +289,7 @@ func (s *Service) turnEndSeen(machine string, sess proto.Session, now time.Time,
 }
 
 // reconnectedTurnEnd is sess's stop in the first list of its node's new connection, taken as the end of its turn only once its transcript shows that turn closed (turnEndOf): a node that started again may not know yet that a turn still runs. Not closed or not read: no end. The next working → stopped edge is its end then, or the supervision sweep takes up one that ended unheard (task_turns.go).
-func (s *Service) reconnectedTurnEnd(machine string, sess proto.Session, observedAt time.Time) {
-	ctx := context.Background()
+func (s *Service) reconnectedTurnEnd(ctx context.Context, machine string, sess proto.Session, observedAt time.Time) {
 	gen, conn := s.machineProofEpoch(machine)
 	items, read := s.lastTurnItems(ctx, machine, sess.SessionID)
 	_, closed := turnEndForSession(sess, items)
@@ -303,7 +303,7 @@ func (s *Service) reconnectedTurnEnd(machine string, sess proto.Session, observe
 	if p, ok := s.fleetPrevious(machine)[sess.SessionID]; !ok || p.Status == proto.StatusWorking {
 		return // no longer listed, or working again: that is its turn now
 	}
-	s.turnEndSeen(machine, sess, time.Now(), s.inOrder)
+	s.turnEndSeen(ctx, machine, sess, observedAt, s.inOrder)
 	s.applyReplyWakes(nil, s.tasks.replyWaits.Observe(machine, sess, observedAt, s.logf))
 	s.meetingHooks().JustMeEnded(machine, sess.SessionID, backgroundRunning(sess))
 }
@@ -311,8 +311,8 @@ func (s *Service) reconnectedTurnEnd(machine string, sess proto.Session, observe
 // reconnectedTaskEnd aggregates all unsure reconnect stops for one open task, todo, on one machine connection batch so
 // a closed child cannot trigger settlement while its parent (or sibling) on the same reconnect batch is open,
 // unreadable, or interrupted.
-func (s *Service) reconnectedTaskEnd(machine, todo string, conn time.Time, group []proto.Session, observedAt time.Time) {
-	ctx, now := context.Background(), time.Now()
+func (s *Service) reconnectedTaskEnd(ctx context.Context, machine, todo string, conn time.Time, group []proto.Session, observedAt time.Time) {
+	now := time.Now()
 	for _, sess := range group {
 		if taskapp.SessionSettleVeto(sess, now) || taskapp.SessionPendingWorkVeto(sess) || s.queuedFor(sess.SessionID) > 0 {
 			return
@@ -326,7 +326,7 @@ func (s *Service) reconnectedTaskEnd(machine, todo string, conn time.Time, group
 	if p, present := s.fleetPrevious(machine)[rep.SessionID]; !present || p.Status == proto.StatusWorking {
 		return
 	}
-	s.turnEndSeen(machine, rep, time.Now(), s.inOrder)
+	s.turnEndSeen(ctx, machine, rep, observedAt, s.inOrder)
 	for _, sess := range group {
 		s.applyReplyWakes(nil, s.tasks.replyWaits.Observe(machine, sess, observedAt, s.logf))
 		s.meetingHooks().JustMeEnded(machine, sess.SessionID, backgroundRunning(sess))
@@ -426,28 +426,25 @@ func (s *Service) fleetKeep(machine string, list []proto.Session, conn time.Time
 		}
 		next[sess.SessionID] = p
 	}
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	for _, p := range s.fleet.interactions {
-		if p.codex && p.answerDelivery.IsQueued() {
-			id := p.ix.SessionID
-			codexq.RecheckOnIdle(p.answerRecheck, &p.ix, machine, before[id].Status, next[id].Status)
+	// The cards' lock is held until the list is kept, so no answer is queued between the two and misses the stop.
+	s.fleet.cards.RecheckIdle(machine, func(id string) string { return before[id].Status }, func(id string) string { return next[id].Status }, func() {
+		s.fleet.mu.Lock()
+		defer s.fleet.mu.Unlock()
+		for i := range unsure {
+			p := next[unsure[i].SessionID]
+			p.Status, p.WorkingBeforeUnknown, p.ReconnectedBeforeUnknown = proto.StatusUnknown, false, false
+			next[unsure[i].SessionID] = p
 		}
-	}
-	for i := range unsure {
-		p := next[unsure[i].SessionID]
-		p.Status, p.WorkingBeforeUnknown, p.ReconnectedBeforeUnknown = proto.StatusUnknown, false, false
-		next[unsure[i].SessionID] = p
-	}
-	if s.fleet.prev == nil {
-		s.fleet.prev = map[string]map[string]turnPrev{}
-	}
-	if s.fleet.prevConn == nil {
-		s.fleet.prevConn = map[string]time.Time{}
-	}
-	s.fleet.prev[machine] = next
-	s.fleet.prevConn[machine] = conn
-	fleetinventory.NoteSessionListArrival(&s.fleet.mu, machine)
+		if s.fleet.prev == nil {
+			s.fleet.prev = map[string]map[string]turnPrev{}
+		}
+		if s.fleet.prevConn == nil {
+			s.fleet.prevConn = map[string]time.Time{}
+		}
+		s.fleet.prev[machine] = next
+		s.fleet.prevConn[machine] = conn
+		fleetinventory.NoteSessionListArrival(&s.fleet.mu, machine)
+	})
 }
 
 // sessionsChanged: what the apps get of the machine's sessions may have changed: the hub is told, the screen and plan cards follow.
@@ -512,8 +509,9 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 	}
 	pendingBatch, admitted := f.dirty.Consume(machine), false
 	defer f.dirty.RestoreIf(machine, pendingBatch, &admitted)
+	ixHash := fleetinventory.HashPendingInteractions(f.cards.ViewsOn(machine))
 	f.mu.Lock()
-	heldHash, ixHash := fleetinventory.HashHeldRows(f.heldRows[machine]), fleetinventory.HashPendingInteractions(machine, f.interactions, func(p *pending) (proto.Interaction, proto.Interaction) { return p.ix, p.displayInteraction() })
+	heldHash := fleetinventory.HashHeldRows(f.heldRows[machine])
 	f.mu.Unlock()
 	repRev, seenRev, todosGen := f.rep.rev.Load(), f.seenRev.Load(), s.todos.gen.Load()
 	generation := logicalhistory.PublicationGeneration(s.devs, machine)
@@ -694,17 +692,14 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	}
 	cutoffs := s.supersededCutoffs(opts...)
 	cutoffMachine := s.canonical(machine)
-	s.fleet.mu.Lock()
 	counts, toRead, freshCounts, waiting, asking := fleetinventory.CollectPendingCards(
-		machine, mainMachine, mainSession, cutoffMachine, cutoffs, s.fleet.interactions,
+		machine, mainMachine, mainSession, cutoffMachine, cutoffs, s.fleet.cards.ViewsOn(machine),
 		cardpolicy.DirectUserInteraction,
 		func(cutoff, createdAt, receivedAt time.Time) bool {
 			return fleetstate.StaleWait(cutoff, fleetstate.EffectiveWaitAt(createdAt, receivedAt))
 		},
-		func(p *pending) (proto.Interaction, proto.Interaction, time.Time) {
-			return p.ix, p.displayInteraction(), p.receivedAt
-		},
 	)
+	s.fleet.mu.Lock()
 	seen := make(map[string]time.Time, min(len(list), len(s.fleet.seen)))
 	for _, sess := range list {
 		if t, ok := s.fleet.seen[[2]string{machine, sess.SessionID}]; ok {
@@ -1090,4 +1085,51 @@ func (s *Service) supervisedSessionDigested(machine, session string) bool {
 
 func clearStoppedAgentFromAssistant(row *proto.Session) {
 	fleetstate.ClearStoppedAgentFromAssistant(row)
+}
+
+// cardSessions is the session list as the cards read it under their own lock (cardbook.Sessions): fleet.mu is taken
+// inside that lock, never the other way round.
+type cardSessions struct{ s *Service }
+
+func (c cardSessions) Read(fn func(cardbook.SessionStates)) {
+	c.s.fleet.mu.Lock()
+	defer c.s.fleet.mu.Unlock()
+	fn(cardSessionStates(c))
+}
+
+// cardSessionStates answers while fleet.mu is held.
+type cardSessionStates struct{ s *Service }
+
+func (c cardSessionStates) Published(machine, session string) (string, time.Time, bool) {
+	mark, ok := c.s.fleet.stateMarks.Get(machine, session)
+	return mark.State(), mark.At(), ok
+}
+
+func (c cardSessionStates) OnTurn(machine, session string) bool {
+	prev := c.s.fleet.prev[machine][session]
+	return prev.Status == proto.StatusWorking || prev.WorkingBeforeUnknown
+}
+
+func (c cardSessionStates) PlanState(machine, session string) (bool, string) {
+	return c.s.sessionPlanStateLocked(machine, session)
+}
+
+// cardWaits is what the schedules ask of the pending cards (schedule.CardWaits).
+type cardWaits struct{ s *Service }
+
+func (w cardWaits) WaitFacts(machine, session string) (cards []string, state string, at time.Time, published bool) {
+	return w.s.fleet.cards.WaitingOf(machine, session, cardSessions(w))
+}
+
+func (w cardWaits) ManagerCardsOf(machine, id string) (n int, only bool) {
+	for _, v := range w.s.fleet.cards.ViewsOn(machine) {
+		if v.SessionID() != id {
+			continue
+		}
+		if !managerOwnedQuestion(v.Ix()) {
+			return 0, false
+		}
+		n++
+	}
+	return n, true
 }

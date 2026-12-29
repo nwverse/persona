@@ -307,9 +307,18 @@
   Put an unrelated cell inside an XML extension between a real error and the next implicit address.
   Verify that both error locations survive and that a text lookalike adds no warning.
 
+- A rolling seven-day leader can have no usage since Monday's budget reset
+  (#49235). Share the start of the week with the budget and check the total
+  against its recorded usage. Test both sides of Monday midnight after a
+  daylight saving change.
+
 - A model with unchanged usage can still lead yesterday's ranking (#48705).
   Select the previous local date before counting. Check a query just after
   a 23-hour day and one late on a 25-hour day.
+
+- A day with a request and zero tokens can tie a gap in the daily chart
+  (#48963). Keep the presence of matching records when summing each day.
+  Test the ranking with a missing date and a date excluded by a filter.
 
 - Subtracting one month from March 31 can land in March again (#45147). Find the last
   date of the previous month using day zero in the reporting time zone. Test both sides

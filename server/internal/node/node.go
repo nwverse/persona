@@ -61,6 +61,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	previewlocal "github.com/nwverse/persona/server/internal/node/preview/local"
 	"github.com/nwverse/persona/server/internal/node/resident"
+	"github.com/nwverse/persona/server/internal/node/resident/update"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/screenport"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
@@ -92,7 +93,7 @@ import (
 
 type Node struct {
 	logical         *sessionexec.Binding[context.Context]
-	readonlyReports *readonlyreport.Registry
+	readonlyReports readonlyreport.Holder
 	answerOnly      steerrest.AnswerOnlyGuards // answer-again turns must not execute/write tools (#33624 R2-Q5)
 
 	pollExists               pollExistsCache
@@ -209,7 +210,7 @@ type Node struct {
 
 	personaStartedSessionsOnly atomic.Bool
 	sessionListingPending      atomic.Bool
-	switching                  nodekit.SwitchAdmission
+	updateSvc                  update.Service // node.update.* owner; its admission is this connection's
 	listIncomplete             atomic.Bool
 	sessionConfigReady         chan struct{} // closed once this connection receives its initial session policy
 	assistantConfigReady       chan struct{} // closed by the first full node.configure
@@ -298,10 +299,7 @@ type Node struct {
 	agyMetas        *lru[string, *agyMetaEntry]
 	agyScreenErrs   transcriptindex.AgyScreenErrorBook // conversation -> errors agy showed only on its screen (agyscreenerror.go)
 	agyParentSubs   *lru[string, agyParentSubagentInfo]
-	agyReports      map[string]agyHookReport      // pane -> what its agy hook last said (agyhooks.go)
 	agyStarting     runtimeextras.AgyStartPanes   // panes with an in-flight Persona-started interactive agy launch (workagent.go)
-	agyBound        map[string]agyPaneBinding     // herdr pane -> last accepted non-subagent agy conversation (agypane.go)
-	agyCleared      map[string]map[string]bool    // pane -> previous conversations excluded after session.clear
 	agyRoots        agyRootsState                 // agy data directories besides the default (agyroots.go)
 	agyTitles       map[string]*agyTitleBook      // metadata path -> agy's own conversation titles, as last read (agytitle.go)
 	agyHerdrTitles  panebind.AgyHerdrTitleTracker // herdr pane -> last resolved title synced via agent.rename (agytitle.go)
@@ -312,8 +310,7 @@ type Node struct {
 	traexLive map[string]bool         // traex session ids live on the previous sessionList pass (stopped-thread history refresh)
 	launches  map[string]claudeLaunch // herdr pane -> how Persona started its Claude, for herdr's restore (herdrresume.go)
 	resumes   resumeLocks             // one resume report at a time per herdr pane (herdrresume.go reportResume)
-	panes     panes.PaneBook          // which session runs in which pane; written only through its operations
-	hostBook  panes.HostBook          // host observations, layouts and the snapshot/engine/merge generations
+	panes     panes.PaneBook          // which session runs in which pane and what the hosts said; it has its own lock
 	processes assistant.Processes[*assistantProc]
 	// assistantState is the single handle for assistant-Chat fields that no root
 	// white-box test pins by a bare Node selector; see assistantState.
@@ -413,8 +410,9 @@ type Node struct {
 	uncertainResumes resumeStarts
 	// freshForks: branches nothing has started yet, which a message may start (stopped.go); a stopped agent may not.
 	freshForks     map[string]bool
-	starts         startLog           // sessions starting in the background (starting.go)
-	ups            uploads            // files arriving from the phone (upload.go)
+	starts         startLog // sessions starting in the background (starting.go)
+	uploadsOnce    sync.Once
+	uploads        *filelocal.Uploads // files arriving from the phone (machineops/local)
 	fileOps        fileOperations     // copy / zip progress polled by the phone and web (fileoperation.go)
 	archiveStreams archiveStreamCache // bounded in-memory cursors for file.archive_entry (file_archive.go)
 	sysOnce        sync.Once          // system: read once (metrics.go)
@@ -662,6 +660,18 @@ func nodeRPC[P, R any](name methodName, fn func(*Node, context.Context, P) (R, e
 	})
 }
 
+// nodeRequest binds a handler that runs after the shared admission chain. The
+// handler decodes its own params with the legacy json.Unmarshal semantics.
+func nodeRequest(name string, fn func(*Node, context.Context, json.RawMessage) (any, error)) {
+	m := methodName(name)
+	m.mustAllow(false, fn != nil)
+	register(&nodeBindings, m, func(n *Node, methods *Methods) {
+		methods.bindRequest(name, func(ctx context.Context, raw json.RawMessage) (any, error) {
+			return fn(n, ctx, raw)
+		})
+	})
+}
+
 func (n *Node) methods() *Methods {
 	n.methodsOnce.Do(func() {
 		for _, bind := range nodeBindings {
@@ -759,6 +769,7 @@ func New(version string, args ...any) (*Node, error) {
 		}
 	}
 	n.sessionScope = scope
+	n.bindUpdateService()
 	n.codices.index.logf = n.logf
 	// The write boundary last recorded on this computer, until a fetch succeeds (write_boundary_seed.go): a main
 	// conversation started before the manager answers does not start without it.
@@ -860,7 +871,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	ctx, cancel := context.WithCancel(tuisubmit.WithInputReportWake(ctx))
 	defer cancel()
 	n.serveCtx = hooks.WithNodeLife(ctx, ctx)
-	defer n.releaseReadonlyReports() // standalone ends grants; resident shares them through carry
+	defer func() { n.readonlyReports.Get().RevokeAllOwned() }() // standalone ends grants; resident shares them through carry
 	if n.keeper() != nil {
 		defer n.handOverAssistants() // last, once nothing of this connection runs (assistant_keep.go)
 	}
@@ -1154,9 +1165,7 @@ func (n *Node) fetchState(ctx context.Context) bool {
 	n.clearStoppedTasks()
 	go n.recoverAssistantTasksAfterConfig(ctx, func(id, text string) error { return n.recoverAssistantSend(ctx, id, text) })
 	panes := n.state.panes()
-	n.mu.Lock()
 	n.panes.RestoreMissing(panes)
-	n.mu.Unlock()
 	n.cursor.roots.SetAuthorityReady(true)
 	n.cursor.roots.Restore(n.cursorBridgeHost())
 	if n.execution().NoteKeepsRewinds(res.KeepsRewinds) {
@@ -1241,7 +1250,7 @@ func (n *Node) recoveryExecution(ctx context.Context, id string) (string, modelE
 
 func (n *Node) handle(ctx context.Context, method string, params json.RawMessage) (result any, resultErr error) {
 	if resident.NeedsSwitchAdmission(method) {
-		done, err := n.switching.Enter()
+		done, err := n.updateSvc.Enter()
 		if err != nil {
 			return nil, err
 		}
@@ -1330,7 +1339,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return n.localWorkspace().Execute(ctx, method, envelope.Workspace, params)
 	}
 	if strings.HasPrefix(method, "node.update.") {
-		return n.handleUpdate(ctx, method, params)
+		return n.updateSvc.Handle(ctx, method, params)
 	}
 	if method == "task.workspace.capabilities" {
 		return taskworkspace.Capabilities{
@@ -1385,8 +1394,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		})
 		return map[string]string{"status": status}, nil
 	}
-	if strings.HasPrefix(method, "plugin.node.") { // plugins' programs on this computer (plugins.go)
-		return n.handlePlugins(ctx, method, params)
+	if r, err, ok := n.methods().DispatchPrefix(ctx, method, params); ok {
+		return r, err
 	}
 	switch method { // the machine page's diagnosis and cache cleanup (machdiag/)
 	case proto.MethodMachineDiagnose:
@@ -1609,9 +1618,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	if isCodexWaitID(p.SessionID) && (strings.HasPrefix(method, "session.") || strings.HasPrefix(method, "terminal.")) {
 		// A Codex opened with no first message (codex_waiting.go): the thread it became since the client looked, or
 		// what its row answers while it waits.
-		if t := n.codexAttachedThread(p.SessionID); t != "" {
+		if t := n.panes.View().Attached(p.SessionID); t != "" {
 			p.SessionID, params = t, codexask.WithSessionID(params, t)
-		} else if w := n.codexWaitByID(p.SessionID); w != nil {
+		} else if w := n.panes.View().WaitByID(p.SessionID); w != nil {
 			if method == "session.send" {
 				if hasSelectedSkills {
 					return nil, skillSelectionError(assistantskills.ErrReference)
@@ -2035,6 +2044,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err := n.ensureManaged(ctx, name); err != nil {
 			return nil, err
 		}
+	}
+	// Domain handlers registered through bindRequest own their method after the
+	// shared admission chain; they never fall through to the legacy switch.
+	if h, ok := n.methods().request(method); ok {
+		return h(ctx, params)
 	}
 	switch method {
 	case "session.attach":
@@ -2516,8 +2530,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 		return n.launcherHTTP(ctx, p.Name, p.HTTP)
-	case "dirs.list":
-		return n.dirs(p.Path)
 	case "workspaces.list":
 		n.configured()
 		n.useBotmux(true, true)
@@ -3558,8 +3570,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		list, err := n.getClaudeSettings(i18n.Resolve(a.Locale))
 		return map[string]any{"settings": list}, err
-	case methodFileUploadBegin, methodFileUploadChunk, methodFileUploadEnd, methodFileUploadAbort:
-		return n.uploadCall(method, params)
 	case methodFileRename, methodFileMove, methodFileTrash, methodFileRestore:
 		return n.fileEditCall(method, params)
 	case methodFileMkdir, methodFileWrite, methodFileZip, methodFileCopy, methodFileChmod, methodFileOperation: // new folders, text files, zips, copies, permissions and their progress (filemake.go, filecopy.go)
@@ -3572,13 +3582,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 		return n.readFileChunk(chunk)
-	case proto.MethodMachineFilesRoots, proto.MethodMachineFilesList, proto.MethodMachineFilesPreview,
-		proto.MethodMachineFilesTail, proto.MethodMachineFilesChunk,
-		proto.MethodMachineFilesWrite, proto.MethodMachineFilesCreate,
-		proto.MethodMachineFilesRename, proto.MethodMachineFilesDelete,
-		proto.MethodMachineFilesUploadBegin, proto.MethodMachineFilesUploadChunk,
-		proto.MethodMachineFilesUploadEnd, proto.MethodMachineFilesUploadAbort:
-		return n.handleMachineFiles(ctx, method, params)
 	case methodGitBlob:
 		var b proto.GitBlobRequest
 		if err := json.Unmarshal(params, &b); err != nil {

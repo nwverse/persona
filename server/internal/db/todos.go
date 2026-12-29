@@ -1077,10 +1077,10 @@ func (d *DB) SetTodoSomeday(ctx context.Context, id string, until *time.Time) (r
 	return row, err
 }
 
-// clearTodoQueuedPlansTx removes the queued start of a put-off to-do from its started task plans in the same
-// transaction as the mark: the plan queue and the mark change together or not at all (#39660). The affected
-// plans are locked in id order before they are read and rewritten, so a sibling task another transaction edits
-// and commits while this one waits on the row lock is kept rather than overwritten by a stale snapshot.
+// clearTodoQueuedPlansTx removes a to-do's queued start from its started task plans in the same transaction as
+// the state change: the plan queue and the to-do change together or not at all (#39660). The affected plans are
+// locked in id order before they are read and rewritten, so a sibling task another transaction edits and commits
+// while this one waits on the row lock is kept rather than overwritten by a stale snapshot.
 func clearTodoQueuedPlansTx(ctx context.Context, tx pgx.Tx, todoID string) error {
 	rows, err := tx.Query(ctx, `SELECT id FROM task_plans
 		WHERE state = 'started' AND has_queue IS NOT FALSE AND jsonb_typeof(tasks) = 'array'
@@ -1160,6 +1160,27 @@ type planTaskSettlement struct {
 func (d *DB) FailTodo(ctx context.Context, id, startError string, at time.Time, runs ...*TodoRun) (row *TodoRow, err error) {
 	err = d.Transaction(ctx, func(tx pgx.Tx) error {
 		row, err = d.failTodoTx(ctx, tx, id, startError, at, nil, runs...)
+		return err
+	})
+	return row, err
+}
+
+// FailTodoWithoutRound records a launch failure for a to-do on which no agent round ever ran (such as an adoption
+// whose initial send was refused and whose delete also failed), atomically releasing/dismissing its todo_agents links
+// with startError so restart recovery never treats the task as having a prior round or re-attaches session ownership.
+func (d *DB) FailTodoWithoutRound(ctx context.Context, id, startError string, at time.Time, runs ...*TodoRun) (row *TodoRow, err error) {
+	err = d.Transaction(ctx, func(tx pgx.Tx) error {
+		row, err = d.failTodoTx(ctx, tx, id, startError, at, nil, runs...)
+		if err != nil || row == nil || row.Kind == KindConcern {
+			return err
+		}
+		atUTC := at.UTC().Truncate(time.Microsecond)
+		_, err = tx.Exec(ctx, `UPDATE todo_agents
+			SET released_at = COALESCE(released_at, $2),
+				dismissed_at = COALESCE(dismissed_at, $2),
+				start_error = CASE WHEN start_error = '' THEN $3 ELSE start_error END
+			WHERE todo_id = $1 AND (released_at IS NULL OR dismissed_at IS NULL)`,
+			id, atUTC, startError)
 		return err
 	})
 	return row, err
@@ -1645,6 +1666,7 @@ func (r *TodoRow) ProjectMerged(target string, at time.Time) {
 
 // ProjectCancelled records a direct cancellation in store-less memory mode matching CancelTodoTx (#39867).
 func (r *TodoRow) ProjectCancelled(reason string, at time.Time) {
+	at = at.UTC().Truncate(time.Microsecond)
 	r.projectCompletion(&at, DoneByCancelled, strings.TrimSpace(reason), "")
 	r.UpdatedAt = at
 	r.StateRevision++
@@ -1690,6 +1712,18 @@ func (d *DB) deleteTodoTx(ctx context.Context, tx pgx.Tx, id string) error {
 		}
 	}
 	if err := cancelTodoAppointmentTx(ctx, tx, id); err != nil {
+		return err
+	}
+	// Keep the appointment -> todo -> plan order used by state transitions and
+	// queue claims. Lock the row before queue cleanup; deleting it only after
+	// locking plans would otherwise form a plan -> todo cycle.
+	var lockedID string
+	if err := tx.QueryRow(ctx, `SELECT id FROM `+todosTable+` WHERE id = $1 FOR UPDATE`, id).Scan(&lockedID); errors.Is(err, pgx.ErrNoRows) {
+		return ErrTodoNotFound
+	} else if err != nil {
+		return err
+	}
+	if err := clearTodoQueuedPlansTx(ctx, tx, id); err != nil {
 		return err
 	}
 	if err := d.closeTrackedTodoTx(ctx, tx, id); err != nil {

@@ -58,7 +58,7 @@ func (s *Service) recoverOutsideDirectionDigests(ctx context.Context) {
 	}
 	moved := false
 	for _, from := range s.queuedConversations(ctx) {
-		d, _, _ := s.directionSnapshot(ctx, from)
+		d, _, _ := s.directions().Snapshot(ctx, from)
 		if d.Outside != nil && from != here.Main && s.moveOutsideDirectionDigests(ctx, from, here.Main) {
 			moved = true
 		}
@@ -430,7 +430,7 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 				}
 			}
 			e, ok, retry = s.digestEntryRecheck(ctx, g, web, tried) // retry: an Inbox item or wake whose task's PR roles are unread now
-			retry = retry || !ok && g.Kind == sigAsk && s.hasInFlightWakeAsk(g.Todo, g.To)
+			retry = retry || !ok && g.Kind == sigAsk && s.fleet.cards.WakeInFlight(g.Todo, g.To)
 		}
 		if retry {
 			return msg, false, true, false
@@ -542,7 +542,8 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 		for i, g := range list {
 			gm := g
 			gm.To = target
-			if gm.Kind == sigReview && gm.Recipient != "" && gm.Recipient != target {
+			if gm.Recipient != "" && gm.Recipient != target && (gm.Kind == sigReview ||
+				gm.Kind == sigFailed && target == here.BackgroundSupervisor && s.independentFollowup(here, g)) {
 				gm.Recipient = target
 			}
 			if _, already := deliveredSnap[supervisequeue.SignalKey(gm.id(), gm.Key)]; already ||
@@ -665,9 +666,14 @@ func (s *Service) noteToldSignals(ctx context.Context, to string, msg relayMsg, 
 	relayID := relayMsgID(to, msg)
 	for _, g := range signals {
 		if g.Kind == sigFailed && !g.Remedying && s.isBackground(ctx, to) && s.independentFollowup(s.settings(ctx), g) {
-			s.supervise.mu.Lock()
-			s.supervise.retryReceipts.Record(to, relayID, g.Todo, g.failedGeneration())
-			s.supervise.mu.Unlock()
+			if t, ok := s.todoNow(g.Todo); ok && t.failedStart() && !t.DoneAt.After(g.failedGeneration()) {
+				if g.To == to {
+					s.rememberLegacyBackground(to, []superviseSignal{g})
+				}
+				s.supervise.mu.Lock()
+				s.supervise.retryReceipts.Record(to, relayID, g.Todo, *t.DoneAt)
+				s.supervise.mu.Unlock()
+			}
 		}
 		g.Detail, g.Ask, g.DriftCheck, g.ExternalSource, g.BreakerNote, g.TaskResultID = "", "", "", "", "", ""
 		g.Evidence, g.Cards, g.Decision, g.Breaker, g.Deliveries, g.Rewound, g.Untold = nil, nil, nil, nil, nil, time.Time{}, false
