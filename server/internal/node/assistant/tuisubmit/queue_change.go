@@ -10,9 +10,9 @@ import (
 // StageQueueChange saves a non-replayable copy before the first destructive
 // request. The existing reporter sees it only after both locks are released,
 // including when a process dies without calling finish.
-func StageQueueChange(ctx context.Context, path string, lines []json.RawMessage) (finish func([]string, bool) error, err error) {
+func StageQueueChange(ctx context.Context, path string, lines []json.RawMessage) (finish func([]string) error, err error) {
 	if path == "" {
-		return func([]string, bool) error { return nil }, nil
+		return func([]string) error { return nil }, nil
 	}
 	j, err := OpenInputJournalContext(ctx, path)
 	if err != nil {
@@ -45,21 +45,28 @@ func StageQueueChange(ctx context.Context, path string, lines []json.RawMessage)
 			return nil, errors.New("missing original queue identity")
 		}
 		in.Status = tuiInputUnconfirmed
-		in.QueuePosition = i + 1
 		pending[i] = in
 	}
 	if err = j.save(append(slices.Clone(original), pending...)); err != nil {
 		return nil, err
 	}
-	return func(unresolved []string, accepted bool) error {
+	return func(unresolved []string) error {
 		defer j.Close()
 		defer lock.Close()
 		for _, in := range pending {
 			if slices.Contains(unresolved, in.ID) {
-				in.UrgentAccepted = accepted
 				original = append(original, in)
 			}
 		}
 		return j.save(original)
 	}, nil
+}
+
+// QueuePath keeps print-mode rewrites out of the interactive bridge's
+// lifetime lock, replay scan and acknowledgement history.
+func QueuePath(path string) string {
+	if path == "" {
+		return ""
+	}
+	return path + ".queue"
 }

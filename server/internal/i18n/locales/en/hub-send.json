@@ -1,7 +1,4 @@
 {
-  "queue_photo": "[Image]",
-  "queue_urgent_accepted": "The urgent message reached Claude. Do not resend it. Check these queued messages: {items}",
-  "queue_unconfirmed": "Check whether these queued messages reached Claude: {items}",
   "model_input_unconfirmed": "Message receipt unconfirmed. Check the conversation and send it again if needed.",
   "model_input_recovery_unavailable": "Some queued messages could not be confirmed. Check the conversation and send them again if needed.",
   "guard_need_id": "Sending to this session needs a message ID, so it isn’t sent twice after a dropped connection",

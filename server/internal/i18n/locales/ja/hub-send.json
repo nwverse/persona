@@ -1,7 +1,4 @@
 {
-  "queue_photo": "[画像]",
-  "queue_urgent_accepted": "緊急メッセージは Claude に届きました。再送せず、次の待機中のメッセージが届いたか確認してください：{items}",
-  "queue_unconfirmed": "次の待機中のメッセージが Claude に届いたか確認してください：{items}",
   "model_input_unconfirmed": "メッセージが会話に届いたか確認できません。会話を確認し、必要なら再送してください。",
   "model_input_recovery_unavailable": "待機中だった一部のメッセージが届いたか確認できません。会話を確認し、必要なら再送してください。",
   "guard_need_id": "このセッションへの送信にはメッセージIDが必要です（接続が切れたあとに二重送信しないため）",
