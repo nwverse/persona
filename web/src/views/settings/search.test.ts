@@ -215,20 +215,22 @@ describe("the settings search's index", () => {
     finds(t("lib-shortcuts.cmd_jump"), "shortcuts", "shortcut-jump");
     finds(t("settings.device_tokens"), "devices", "devices");
     finds("API Key", "models", "settings-providers");
+    finds(t("execution.channels_title"), "models", "settings-providers");
+    finds(t("execution.rollback"), "models", "settings-providers");
     if (lang !== "ja") finds("token", "devices", "devices");
   });
 
-  it.each(languages)("finds the assistant compaction chapter and its four groups in $lang", ({ t, searchSettings }) => {
+  it.each(languages)("finds the assistant compaction chapter and its three groups in $lang", ({ t, searchSettings }) => {
     for (const [key, anchor] of [
       ["title", "main-compact-window"],
       ["main_title", "main-compact-window"],
       ["idle_title", "idle-auto-compact"],
-      ["agy_title", "agy-idle-auto-compact"],
       ["release_title", "idle-release"],
     ]) {
       const label = t(`settings-autocompact.${key}`);
       expect(searchSettings(label).groups, label).toContainEqual(expect.objectContaining({ tab: "persona", anchor }));
     }
+    expect(searchSettings("Antigravity").groups.some((g) => g.anchor === "agy-idle-auto-compact")).toBe(false);
   });
 
   it.each(languages)("finds the AI twin by name and related words in $lang", ({ lang, t, searchSettings }) => {

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/startops"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
@@ -155,7 +156,7 @@ func (s *busHeaderTestStore) startOpCaller(opID proto.StartOpID) string {
 func seededLarkInboxItemJSON(t *testing.T, id string) []byte {
 	t.Helper()
 	now := time.Now().UTC()
-	raw, err := json.Marshal(assistant.InboxItem{
+	raw, err := json.Marshal(record.InboxItem{
 		ID:        id,
 		Source:    "lark",
 		Kind:      assistant.KindGroup,
@@ -166,9 +167,9 @@ func seededLarkInboxItemJSON(t *testing.T, id string) []byte {
 			FeedID:    "700123456",
 			ReplyTo:   "700999",
 		},
-		Suggestion: &assistant.InboxSuggestion{
+		Suggestion: &record.InboxSuggestion{
 			Version: 1,
-			Kind:    assistant.SuggestReply,
+			Kind:    record.SuggestReply,
 			Text:    "Draft reply",
 		},
 	})
@@ -422,8 +423,8 @@ func TestBusHeaderCanonicalEndToEnd(t *testing.T) {
 		args := json.RawMessage(`{"why_owner":"visible_to_others","prior_decision":"none","new_context":"a new message","questions":[{"question":"Send?","recommend":"Yes","options":[{"label":"Yes"},{"label":"No"}]}]}`)
 		done := make(chan proto.ToolResult, 1)
 		go func() { done <- h.callAssistantTool(ctx, m, "conv-quiet", "ask_user", args) }()
-		eventually(t, 10*time.Second, "pending interaction", func() bool { return len(h.pendingInteractions()) > 0 })
-		ix := h.pendingInteractions()[0]
+		eventually(t, 10*time.Second, "pending interaction", func() bool { return len(pendingCardsOf(h)) > 0 })
+		ix := pendingCardsOf(h)[0]
 
 		rw := send(http.MethodPost, "/api/v1/interactions/"+ix.ID+"/resolve", "jd_phone_1", `{"answers":{"Send?":"Yes"}}`, true, nil)
 		if rw.Code != http.StatusOK {
