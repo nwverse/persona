@@ -9,7 +9,6 @@ import (
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
-	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -61,14 +60,4 @@ func ReviewConflict(lang i18n.Lang, url, repo, title, head, base string, at time
 // ReviewConflictPublishable reports whether an observed PR is the owner's open, conflicting one with both commits known.
 func ReviewConflictPublishable(own bool, state string, conflicts bool, headOID, baseOID string) bool {
 	return own && state == "open" && conflicts && headOID != "" && baseOID != ""
-}
-
-// ProcessingSource marks unattended Inbox input independently of its language or content.
-func ProcessingSource() *proto.MessageSource {
-	return &proto.MessageSource{Kind: proto.SourceNotice, Title: "Inbox"}
-}
-
-// ForwardParams preserves the same provenance on first delivery, retry and resume.
-func ForwardParams(session, text, id string) map[string]any {
-	return map[string]any{"session_id": session, "text": text, "client_msg_id": id, "message_source": ProcessingSource()}
 }
