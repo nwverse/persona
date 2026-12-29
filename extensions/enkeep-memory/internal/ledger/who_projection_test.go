@@ -10,6 +10,9 @@ import (
 
 func TestResidentExportCarriesExecutorAllowlist(t *testing.T) {
 	r := dispLedgerRule("rule-who", StatusHard)
+	r.Origin = OriginUserAuthored
+	r.ConfirmedBy = "user"
+	r.HardReason = HardUserConfirmed
 	r.Executors = []string{"leader", "main"}
 	s := dispLedgerState(r)
 	items := s.ExportResidentWithOptions(&store.State{Entries: map[string]*entry.Entry{}}, "2026-12-30", DefaultPolicy(), ExportOptions{UnifiedLine: true})

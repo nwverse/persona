@@ -28,6 +28,7 @@ type supInvSnapshot struct {
 	MergedInto          string
 	UserEdited          bool
 	SupervisorDecidedAt string
+	Executors           []string
 }
 
 func supInvSnap(r *LedgerRule) supInvSnapshot {
@@ -35,6 +36,7 @@ func supInvSnap(r *LedgerRule) supInvSnapshot {
 		Text: r.Text, CompactText: r.CompactText, Status: r.Status,
 		ConfirmedBy: r.ConfirmedBy, HardReason: r.HardReason, Scope: r.Scope,
 		MergedInto: r.MergedInto, UserEdited: r.UserEdited, SupervisorDecidedAt: r.SupervisorDecidedAt,
+		Executors: slices.Clone(r.Executors),
 	}
 }
 
@@ -97,6 +99,14 @@ func supInvOutcomes() []supInvOutcome {
 				if !s.EditRuleText(r.ID, r.Text+" after supervisor review", supInvDecisionDay, ConfirmedBySupervisor) {
 					t.Fatal("supervisor rewrite failed")
 				}
+			},
+		},
+		{
+			name: "who", expectConflict: true,
+			apply: func(t *testing.T, s *State, r *LedgerRule) {
+				t.Helper()
+				r.Executors = []string{"main", "leader"}
+				r.Revision++
 			},
 		},
 		{
