@@ -48,6 +48,8 @@ func TestScheduledOwnerAnswerReceipt(t *testing.T) {
 						t.Fatal("another dispatch claimed the card")
 					}
 					wrapped.ClientMsgID = proto.SegmentOnceIDPrefix + scheduledrun.DispatchOnceID(r.task.ID, r.run.Due, r.run.Of)
+					wrapped.Source = TaskMessageSource(r.task)
+					r.prompt = wrapped
 					r.host.setItems(wrapped)
 					if id, _ := r.c.QuestionCheckRun(ctx, "mac", lateChat); id != "" {
 						t.Fatal("receipt binding changed report authorization")
@@ -55,7 +57,6 @@ func TestScheduledOwnerAnswerReceipt(t *testing.T) {
 				}
 				r.c.TrackScheduledQuestion(ctx, ix)
 				r.c.TrackScheduledQuestion(ctx, ix)
-				r.host.setItems(r.prompt)
 				if path != "late state" {
 					if _, err := r.set(lateChat, "cursor-1"); err != nil {
 						t.Fatal(err)
@@ -152,7 +153,7 @@ func TestScheduledOwnerAnswerEvidence(t *testing.T) {
 	for _, tc := range []string{
 		"current", "native prior", "reply only runtime", "wrong end", "wrong relay", "owner paste",
 		"later question", "other session", "refusal", "denied", "interrupted", "read only", "orphan result",
-		"exit only", "no tool", "duplicate result", "missing credentials", "missing receipt", "stale", "offline",
+		"exit only", "empty command", "negative receipt", "structured error", "no tool", "duplicate result", "missing credentials", "missing receipt", "stale", "offline",
 		"deleted task", "newer task", "cancelled", "ambiguous", "waiting", "duplicate input", "old input",
 		"model error", "partial", "fallback", "withdrawn", "closed card", "different segment", "mismatched logical relay",
 	} {
@@ -215,6 +216,13 @@ func TestScheduledOwnerAnswerEvidence(t *testing.T) {
 				items[1].ToolName = "Bash"
 				items[2].Text = ""
 				items[2].Outcome = &proto.ToolOutcome{Status: proto.OutcomeOK, ExitCode: new(int)}
+			case "empty command":
+				items[1].ToolName = "exec_command"
+				items[2].Text = "Chunk ID: abc\nWall time: 1 seconds\nProcess exited with code 0\nOutput:\n"
+			case "negative receipt":
+				items[2].Text = `{"success":false}`
+			case "structured error":
+				items[2].Text = `{"error":{"code":"credentials_missing"}}`
 			case "no tool":
 				items = append(items[:1], items[3:]...)
 			case "duplicate result":

@@ -2,6 +2,7 @@ package schedule
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"strings"
 	"time"
@@ -155,13 +156,46 @@ func answerWorkRecorded(turn []proto.Item) bool {
 			}
 		case proto.KindToolResult:
 			results++
-			if strings.TrimSpace(transcript.StripToolResultTimestampHeaders(it.Text)) == "" || transcript.IsAntigravityExternalOutputNotice(it.Text) {
-				return false
-			}
-			if o := it.Outcome; o != nil && (o.Status != "" && o.Status != proto.OutcomeOK || o.ExitCode != nil && *o.ExitCode != 0) {
+			if !answerResultRecorded(it) {
 				return false
 			}
 		}
 	}
 	return results == len(paired)
+}
+
+// Some runtimes include the process status in the output, others keep it
+// separately. An empty output or a negative tool receipt cannot confirm work.
+func answerResultRecorded(it proto.Item) bool {
+	if o := it.Outcome; o != nil && (o.Status != "" && o.Status != proto.OutcomeOK || o.ExitCode != nil && *o.ExitCode != 0) {
+		return false
+	}
+	body := strings.TrimSpace(transcript.StripToolResultTimestampHeaders(it.Text))
+	if strings.HasPrefix(body, "Chunk ID: ") {
+		_, body, _ = strings.Cut(body, "\nOutput:")
+		body = strings.TrimSpace(body)
+	}
+	switch body {
+	case "", "Exit code 0", "Command exited with code 0.", "Process exited with code 0":
+		return false
+	}
+	if transcript.IsAntigravityExternalOutputNotice(body) {
+		return false
+	}
+	var receipt struct {
+		OK      *bool           `json:"ok"`
+		Success *bool           `json:"success"`
+		Error   json.RawMessage `json:"error"`
+	}
+	if strings.HasPrefix(body, "{") && json.Unmarshal([]byte(body), &receipt) == nil {
+		if receipt.OK != nil && !*receipt.OK || receipt.Success != nil && !*receipt.Success {
+			return false
+		}
+		switch string(receipt.Error) {
+		case "", "null", "false", `""`:
+		default:
+			return false
+		}
+	}
+	return true
 }
