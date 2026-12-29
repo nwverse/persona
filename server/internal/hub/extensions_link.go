@@ -75,6 +75,8 @@ type extLink struct {
 	// relays are the relay streams kept open to each manager between requests (extensions_relays.go).
 	relays               relayPools
 	webBundleOwnerProofs sync.Map // proof -> webBundleOwnerAdmission
+	// Hub.mu serializes this event with phone registration and disconnect.
+	phoneReady taskcaps.PhoneReadiness[*client]
 }
 type keptAnswer struct {
 	header http.Header
@@ -451,7 +453,7 @@ func callExtensionManager(ctx context.Context, c buswire.Caller, method string, 
 // socket matters here. Storage and manager writes stay off the socket reader.
 func (h *Hub) phoneReadyLocked(c *client, platform string) {
 	physical := c.phonePhysical && !clientClosed(c) && !h.socketUnavailableLocked(c)
-	if event := h.phoneReady.Register(c, c.device, c.osName(), platform, physical, c.phoneToolNames, time.Now(), randomHex); event != nil {
+	if event := h.ext.phoneReady.Register(c, c.device, c.osName(), platform, physical, c.phoneToolNames, time.Now(), randomHex); event != nil {
 		go h.emitPhoneToolsReady(event)
 	}
 }

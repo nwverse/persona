@@ -1,8 +1,10 @@
-package extwire
+package livefeaturestest
 
 import (
 	"encoding/json"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/extwire"
 )
 
 func TestPhoneToolsReadyReportOptIn(t *testing.T) {
@@ -13,7 +15,7 @@ func TestPhoneToolsReadyReportOptIn(t *testing.T) {
 		{`{}`, false},
 		{`{"phone_tools_ready":true}`, true},
 	} {
-		var r Report
+		var r extwire.Report
 		if err := json.Unmarshal([]byte(tc.wire), &r); err != nil || r.PhoneToolsReady != tc.enabled {
 			t.Fatalf("report %s: enabled = %v, err = %v", tc.wire, r.PhoneToolsReady, err)
 		}

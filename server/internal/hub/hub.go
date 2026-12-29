@@ -179,7 +179,6 @@ type Hub struct {
 	deltas              map[[2]string]string
 	ttft                hubttft.Tracker
 	sessionCache        sessioncache.Cache
-	phoneReady          taskcaps.PhoneReadiness[*client]
 	phoneTools          map[string]db.PhoneToolRegistration
 	clientOS            map[string]string // credential -> latest client_hello.os.name ("iOS", "iPadOS", …); guarded by mu
 	calls               map[string]chan proto.ToolResult

@@ -1,14 +1,16 @@
-package taskcaps
+package livefeaturestest
 
 import (
 	"maps"
 	"strconv"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 )
 
 func TestPhoneReadinessEpisodes(t *testing.T) {
-	var r PhoneReadiness[int]
+	var r taskcaps.PhoneReadiness[int]
 	start := time.Date(2026, 1, 1, 12, 0, 0, 123, time.FixedZone("test", 3600))
 	at := func(seconds int) time.Time { return start.Add(time.Duration(seconds) * time.Second) }
 	events := 0
@@ -71,7 +73,7 @@ func TestPhoneReadinessClassification(t *testing.T) {
 		{"unrelated", "dev_a", "iOS", "ios", "example", true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var r PhoneReadiness[int]
+			var r taskcaps.PhoneReadiness[int]
 			event := r.Register(1, tc.device, tc.os, tc.platform, tc.physical, map[string]bool{tc.tool: true}, time.Unix(0, 0), func(int) string { return "event" })
 			if event["device_type"] != tc.want || (event == nil) != (tc.want == "") {
 				t.Fatalf("event = %v", event)

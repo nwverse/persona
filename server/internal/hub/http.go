@@ -2758,7 +2758,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 			h.mu.Lock()
 			c.runtimeCLI, c.sim, c.name, c.since = true, simulator, msg.DeviceName, time.Now()
 			c.phone, c.phonePhysical, c.phoneToolNames = false, false, nil
-			h.phoneReady.Drop(c, c.device, c.since)
+			h.ext.phoneReady.Drop(c, c.device, c.since)
 			h.mu.Unlock()
 			h.noteClientAppSimulator(c, simulator)
 			return
@@ -2767,7 +2767,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		h.mu.Lock()
 		c.phone, c.sim, c.name, c.since, c.pushDevice = true, simulator, msg.DeviceName, time.Now(), msg.DeviceID
 		c.runtimeCLI, c.phoneID = cli, deviceID
-		c.phonePhysical = msg.Simulator != nil && !simulator
+		c.phonePhysical = msg.Simulator != nil && !simulator && userDeviceWrite(principalOf(ctx))
 		c.phoneToolNames = map[string]bool{}
 		for _, tool := range tools {
 			c.phoneToolNames[tool.Name] = true

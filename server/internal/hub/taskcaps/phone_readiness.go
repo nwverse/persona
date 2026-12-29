@@ -49,7 +49,7 @@ func offersPhoneTool(names map[string]bool, kind string) bool {
 // Only the first eligible socket of an episode allocates an event ID.
 func (r *PhoneReadiness[K]) Register(socket K, device, os, platform string, physical bool, names map[string]bool, now time.Time, newID func(int) string) map[string]string {
 	kind := phoneType(os, platform)
-	if !physical || !strings.HasPrefix(device, "dev_") || kind == "" || !offersPhoneTool(names, kind) {
+	if !physical || device == "" || strings.HasPrefix(device, "pair_") || kind == "" || !offersPhoneTool(names, kind) {
 		r.Drop(socket, device, now)
 		return nil
 	}
