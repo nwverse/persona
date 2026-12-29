@@ -7,6 +7,33 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+func TestInboxReplyFormattingByChannel(t *testing.T) {
+	for _, tc := range []struct {
+		locale, language string
+		want             []string
+	}{
+		{"zh-Hans", "", []string{"飞书", "微信", "短信", "公司圈", "纯文本", "换行", "简单编号", "不要使用 Markdown", "邮件用自然正文", "GitHub 评论可以使用 Markdown"}},
+		{"en", "English", []string{"Lark", "WeChat", "SMS", "Moments", "plain text", "line breaks", "simple numbering", "Do not use Markdown", "natural prose for email", "GitHub comments may use Markdown"}},
+		{"ja", "日本語", []string{"Lark", "WeChat", "SMS", "Moments", "プレーンテキスト", "改行", "簡単な番号", "Markdown は使わない", "メールは自然な文章", "GitHub のコメントでは Markdown を使ってよい"}},
+	} {
+		t.Run(tc.locale, func(t *testing.T) {
+			item := InboxItem{Language: tc.language, Kind: "dm"}
+			for name, text := range map[string]string{
+				"draft":       RenderInboxDraft(InboxDraft{Language: tc.language}),
+				"draft_agent": RenderInboxDraftAgent(InboxDraftAgent{Language: tc.language, Item: item}),
+				"agent":       RenderInboxAgent(InboxAgent{Language: tc.language, Item: item}),
+				"handoff":     RenderInboxHandoff(InboxHandoff{Language: tc.language}),
+			} {
+				for _, want := range append(tc.want, "iMessage", "WhatsApp", "**bold**", "*italic*", "`code`", "# ", "```", "[text](url)") {
+					if !strings.Contains(text, want) {
+						t.Errorf("%s: missing reply formatting guidance %q", name, want)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestInboxDirectMailPutsContextOnItsOwnLine(t *testing.T) {
 	for _, tc := range []struct{ language, label string }{
 		{"English", "Type: email sent directly to the user"},
