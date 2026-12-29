@@ -27,6 +27,7 @@ export function SettingsSelect<T extends string = string>({
   options,
   onChange,
   disabled,
+  title,
   ariaLabel,
   className,
   fullWidth,
@@ -34,12 +35,15 @@ export function SettingsSelect<T extends string = string>({
   align = "right",
   menuWidth,
   testId,
+  ariaDescribedBy,
+  ariaLabelledBy,
 }: {
   id?: string;
   value: T;
   options: readonly SettingsSelectOption<T>[];
   onChange: (value: T) => void;
   disabled?: boolean;
+  title?: string;
   ariaLabel: string;
   className?: string;
   fullWidth?: boolean;
@@ -47,6 +51,8 @@ export function SettingsSelect<T extends string = string>({
   align?: "left" | "right";
   menuWidth?: number;
   testId?: string;
+  ariaDescribedBy?: string;
+  ariaLabelledBy?: string;
 }) {
   const menu = useMenu();
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -80,10 +86,13 @@ export function SettingsSelect<T extends string = string>({
         type="button"
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label={ariaLabel}
+        aria-label={ariaLabelledBy ? undefined : ariaLabel}
+        aria-labelledby={ariaLabelledBy}
+        aria-describedby={ariaDescribedBy}
         data-testid={testId}
         data-settings-select=""
         data-value={value}
+        title={title}
         disabled={isDisabled}
         onClick={(e) => {
           if (isDisabled) return;
