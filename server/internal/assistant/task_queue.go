@@ -253,7 +253,7 @@ func (s *Service) recoverAdmissionQueueClaimsIn(ctx context.Context, plans []*Ta
 				pt.planID, pt.planIndex = p.ID, i
 				snapshot, _ := json.Marshal([3]any{q, pt.run, pt.StartOpID})
 				visit(p.ID, i, pt.TodoID, string(snapshot), func() bool {
-					if todo, ok := s.todoNow(pt.TodoID); !ok || todo.DoneAt != nil || todo.Cancelled() || db.TodoPutOff(todo.SomedayUntil) || pt.hasOtherAgent(todo) || s.planRequestGate(pt) != "" {
+					if todo, ok := s.todoNow(pt.TodoID); !ok || todo.DoneAt != nil || todo.Cancelled() || db.TodoPutOff(todo.SomedayUntil) || pt.hasOtherAgent(todo) && !pt.sentAdmission() || s.planRequestGate(pt) != "" {
 						return s.replaceTaskQueue(ctx, pt, nil, queueCAS)
 					}
 					if pt.startAttempt == nil && (pt.reconnectQueued() || pt.StartOpID != "" || q.ReconnectMachine != "") {
@@ -536,7 +536,7 @@ func (s *Service) failQueuedStart(ctx context.Context, p *TaskPlan, i int, pt Pl
 	if observed == nil {
 		err = s.queuePlanTodo(ctx, &pt)
 	}
-	if todo, _ := s.todoNow(pt.TodoID); err == nil && pt.hasOtherAgent(todo) {
+	if todo, _ := s.todoNow(pt.TodoID); err == nil && pt.hasOtherAgent(todo) && !pt.sentAdmission() {
 		err = db.ErrTodoStateConflict // linked meanwhile: not a failed start
 	} else if err == nil && pt.ordinaryAdmissionClaim() {
 		var superseded bool
@@ -558,10 +558,12 @@ func (s *Service) failQueuedStart(ctx context.Context, p *TaskPlan, i int, pt Pl
 	}
 	s.rejectPlannedHandoff(ctx, &pt, errors.New(reason))
 	var failedPlacement *placement
+	applied := false
 	if err := s.patchPlanTask(ctx, p.ID, i, func(t *PlanTask) {
 		if !sameStartSettlement(*t, pt) {
 			return
 		}
+		applied = true
 		t.Queue = nil
 		t.Error = reason
 		if t.Placement != nil {
@@ -576,6 +578,10 @@ func (s *Service) failQueuedStart(ctx context.Context, p *TaskPlan, i int, pt Pl
 		}
 	}); err != nil {
 		s.logf("plan %s: task %d's queue timeout: %v", p.ID, i, err)
+		return false
+	}
+	if !applied {
+		return true
 	}
 	if failedPlacement != nil {
 		s.savePlacement(ctx, failedPlacement)
@@ -659,13 +665,39 @@ func sameAdmissionClaim(current, attempt PlanTask) bool {
 	return !attempt.ordinaryAdmissionClaim() || current.TodoID == attempt.TodoID && (attempt.Queue.ReconnectMachine == "" || current.StartOpID == attempt.StartOpID) && startfailure.SameQueue(current.Queue, attempt.Queue)
 }
 
-func (t PlanTask) guardAdmission(ctx context.Context) context.Context {
+func (t PlanTask) sentAdmission() bool {
+	return t.ordinaryAdmissionClaim() && t.startAttempt == nil && t.StartOpID != ""
+}
+
+// A successful late reply can resolve an interruption after its queue was
+// cleared. A new claim, operation, or run still fences the reply out.
+func (t PlanTask) resolvesInterruption(current PlanTask) bool {
+	return t.sentAdmission() && current.Queue == nil && current.Error != "" &&
+		current.StartOpID == t.StartOpID && current.run != nil && t.run != nil &&
+		*current.run == *t.run && current.TodoID == t.TodoID && current.startAttempt == nil
+}
+
+func (t PlanTask) guardAdmission(ctx context.Context, linking bool) context.Context {
 	if !t.ordinaryAdmissionClaim() {
 		return ctx
 	}
-	return db.WithPlanClaimCheck(ctx, func(raw json.RawMessage) bool {
-		var current PlanTask
-		return json.Unmarshal(raw, &current) == nil && current.StartOpID == t.StartOpID && sameAdmissionClaim(current, t)
+	var machine string
+	since := t.Queue.NextAt
+	if t.sentAdmission() {
+		machine = cmp.Or(t.Queue.ReconnectMachine, t.Machine)
+		// Legacy claims may still carry a future retry deadline.
+		if since.IsZero() || since.After(time.Now()) {
+			since = t.Queue.QueuedAt
+		}
+	}
+	return db.WithPlanClaimCheck(ctx, machine, since, func(raw json.RawMessage) bool {
+		var stored storedPlanTask
+		if json.Unmarshal(raw, &stored) != nil {
+			return false
+		}
+		current := stored.PlanTask
+		current.run, current.startAttempt = stored.Run, stored.StartAttempt
+		return current.StartOpID == t.StartOpID && (sameAdmissionClaim(current, t) || linking && t.resolvesInterruption(current))
 	})
 }
 

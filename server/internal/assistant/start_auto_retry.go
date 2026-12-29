@@ -283,7 +283,7 @@ func (s *Service) failStartAttempt(ctx context.Context, planID string, i int, t 
 	var storeFail func(time.Time) (*db.TodoRow, error)
 	if fs, ok := s.store().(planTaskSettlementStore); ok && planID != "" {
 		storeFail = func(now time.Time) (*db.TodoRow, error) {
-			return fs.FailTodoForPlanTask(t.guardAdmission(ctx), t.TodoID, reason, now, planID, i, t.startAttempt.KeyString(), t.run)
+			return fs.FailTodoForPlanTask(t.guardAdmission(ctx, false), t.TodoID, reason, now, planID, i, t.startAttempt.KeyString(), t.run)
 		}
 	}
 	_, err := s.failTodoWithPlan(ctx, planID, t.TodoID, reason, func(Todo) bool {
@@ -321,10 +321,10 @@ func sameStartSettlement(pt, t PlanTask) bool {
 }
 
 func (s *Service) startAttemptSuperseded(ctx context.Context, planID string, i int, t PlanTask) bool {
-	return s.checkStartSettlement(ctx, planID, i, t) != nil
+	return s.checkStartSettlement(ctx, planID, i, t, false) != nil
 }
 
-func (s *Service) checkStartSettlement(ctx context.Context, planID string, i int, t PlanTask) error {
+func (s *Service) checkStartSettlement(ctx context.Context, planID string, i int, t PlanTask, linking bool) error {
 	if planID == "" {
 		return nil
 	}
@@ -338,7 +338,7 @@ func (s *Service) checkStartSettlement(ctx context.Context, planID string, i int
 		}
 		return nil
 	}
-	if i < 0 || i >= len(p.Tasks) || !sameStartSettlement(p.Tasks[i], t) {
+	if i < 0 || i >= len(p.Tasks) || !sameStartSettlement(p.Tasks[i], t) && !(linking && t.resolvesInterruption(p.Tasks[i])) {
 		return db.ErrStartAttemptSuperseded
 	}
 	return nil

@@ -1578,7 +1578,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		return
 	}
 	if taskapp.SettleAdmission(ctx, s.runCtx(), t.ordinaryAdmissionClaim(), taskFailTimeout, errPlanNotFound, s.logf, func(check context.Context) error {
-		return s.checkStartSettlement(check, planID, i, t)
+		return s.checkStartSettlement(check, planID, i, t, err == nil)
 	}) != nil {
 		return
 	}

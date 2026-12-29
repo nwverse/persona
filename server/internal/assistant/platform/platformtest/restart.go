@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
@@ -173,6 +174,8 @@ type SettlementFaults struct {
 	*db.DB
 	Reads, Writes atomic.Int32
 	BeforeFail    func()
+	AfterLink     func()
+	Receipts      atomic.Int32
 }
 
 func (s *SettlementFaults) TaskPlan(ctx context.Context, id string) (*db.TaskPlanRow, error) {
@@ -210,4 +213,59 @@ type RestartPlans interface {
 	TaskPlansByID(context.Context, []string) ([]db.TaskPlanRow, error)
 	UpdateTaskPlan(context.Context, string, string, string, json.RawMessage, time.Time) (bool, error)
 	TaskPlansQueued(context.Context, time.Time) ([]db.TaskPlanRow, error)
+}
+
+func (s *SettlementFaults) AppendFeed(ctx context.Context, row db.FeedRow) error {
+	if row.Kind == "receipt" {
+		s.Receipts.Add(1)
+	}
+	return s.DB.AppendFeed(ctx, row)
+}
+
+func (s *SettlementFaults) LinkTodoAgentForPlanTask(ctx context.Context, id, machine, session, title, cwd, agent, failure, source, via string, done bool, at time.Time, plan string, index int, key string, runs ...*db.TodoRun) ([]string, error) {
+	ids, err := s.DB.LinkTodoAgentForPlanTask(ctx, id, machine, session, title, cwd, agent, failure, source, via, done, at, plan, index, key, runs...)
+	if err == nil && s.AfterLink != nil {
+		s.AfterLink()
+	}
+	return ids, err
+}
+
+// QueueRunFault fails one preflight write before a launch reaches the node.
+type QueueRunFault struct{ FailQueueOnce atomic.Bool }
+
+func (st *QueueRunFault) ReadTodoRun(_ context.Context, _ string) (db.TodoRun, error) {
+	return db.TodoRun{}, nil
+}
+
+func (st *QueueRunFault) QueueTodoRun(_ context.Context, _ string, _ bool, expected *db.TodoRun) (db.TodoRun, error) {
+	if st.FailQueueOnce.CompareAndSwap(true, false) {
+		return db.TodoRun{}, errors.New("transient dispatch store error")
+	}
+	if expected != nil {
+		return *expected, nil
+	}
+	return db.TodoRun{}, nil
+}
+
+// WaitForStarts waits until every async start a sweep launched has finished its queue bookkeeping, using a ticker so
+// high-load CI runs do not spin in a hot yield loop while keeping zero fixed sleeps.
+func WaitForStarts(t testing.TB, pending func() bool) {
+	t.Helper()
+	if !pending() {
+		return
+	}
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	for {
+		select {
+		case <-tick.C:
+			if !pending() {
+				return
+			}
+		case <-timeout.C:
+			t.Fatal("timed out waiting for queued starts to settle")
+		}
+	}
 }
