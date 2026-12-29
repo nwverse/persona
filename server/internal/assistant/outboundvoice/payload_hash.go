@@ -793,12 +793,27 @@ func FilterMessageSendOptions(
 				}
 			}
 		}
-		hasNativeReply := false
+		hasNativeReply, hasPlainReply := false, false
 		for _, opt := range prepOptions {
 			if OptionSupportsNativeReply(opt, channel, target, replyTo) {
 				hasNativeReply = true
 				break
 			}
+			if !replyInThread && !opt.Disabled && opt.VerifiedPlainReplyTo == replyTo {
+				hasPlainReply = true
+			}
+		}
+		if !hasNativeReply && hasPlainReply {
+			// Source proof belongs to one route. It must not make unrelated
+			// fallbacks selectable or give a plain post a native quote preview.
+			for i := range prepOptions {
+				o := &prepOptions[i]
+				if !o.Disabled && o.VerifiedPlainReplyTo != replyTo {
+					o.Disabled, o.Hint = true, ""
+					o.UnavailableReason = i18n.T(lang, "assistant-outbound.reply_target_unverified")
+				}
+			}
+			return true, nil
 		}
 		if !hasNativeReply {
 			if reason := FirstDisabledReason(prepOptions, channel, outboundtext.SanitizeDisplay); reason != "" {

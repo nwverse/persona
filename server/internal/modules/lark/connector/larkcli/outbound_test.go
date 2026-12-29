@@ -28,7 +28,7 @@ if [ "${1:-}" = "--profile" ] && [ "${3:-}" = "api" ]; then
   [ "$*" = "--as bot --data - --format ndjson" ] || exit 2
   body=$(cat)
   case "$endpoint:$body" in
-    '/open-apis/exchange/v3/ocid2cid/:{"open_chat_id":"oc_example_owner_dm"}'|'/open-apis/exchange/v3/ocid2cid/:{"open_chat_id":"oc_example_nobot_group"}')
+    '/open-apis/exchange/v3/ocid2cid/:{"open_chat_id":"oc_example_group"}'|'/open-apis/exchange/v3/ocid2cid/:{"open_chat_id":"oc_example_owner_dm"}'|'/open-apis/exchange/v3/ocid2cid/:{"open_chat_id":"oc_example_nobot_group"}')
       printf '%s\n' "$EXAMPLE_FORWARD" ;;
     '/open-apis/exchange/v3/cid2ocid/:{"chat_id":"7001"}')
       printf '%s\n' "$EXAMPLE_REVERSE" ;;
@@ -3070,6 +3070,20 @@ func TestVerifiedInboxChatExchange(t *testing.T) {
 	c.inboxThings = map[string]connectorwire.InboxThing{"larkcli:chat:oc_example_nobot_group": {Last: group.ReplyTo, Kind: "group"}}
 	t.Setenv("EXAMPLE_REVERSE", `{"code":0,"open_chat_id":"oc_example_nobot_group"}`)
 	prepare(group, "7001")
+	t.Run("bot can verify without a user session", func(t *testing.T) {
+		t.Setenv("LARKCLI_OUTBOUND_AUTH", "not_logged_in")
+		t.Setenv("EXAMPLE_REVERSE", `{"code":0,"open_chat_id":"oc_example_group"}`)
+		bot := NewWithRunner(adapter.New(adapter.Config{Bin: writeFakeOutboundCLI(t, logPath), Profile: "example", Timeout: 2 * time.Second}))
+		in := connectorwire.OutboundPrepare{Channel: "lark", Target: "oc_example_group", ReplyTo: "om_example_parent_1"}
+		result, err := bot.PrepareOutbound(ctx, in)
+		if err != nil || result.CanonicalTarget != "7001" || len(result.Options) != 1 || result.Options[0].Disabled {
+			t.Fatalf("bot verified group: %+v, %v", result, err)
+		}
+		in.ReplyTo = "om_example_other_chat"
+		if bad, err := bot.PrepareOutbound(ctx, in); err != nil || bad.CanonicalTarget != "" {
+			t.Fatalf("foreign reply produced an alias: %+v, %v", bad, err)
+		}
+	})
 	logBefore, err := os.ReadFile(logPath)
 	if err != nil {
 		t.Fatal(err)

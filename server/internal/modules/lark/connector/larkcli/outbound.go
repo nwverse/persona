@@ -353,11 +353,11 @@ func (c *Connector) PrepareOutbound(ctx context.Context, req connectorwire.Outbo
 	// absent. Never publish an alias on a name match or an unverified quote.
 	var canonical string
 	if !req.ReplyInThread && req.SourceAccount == "" && validLarkReplyMessageID(replyTo) &&
-		authErr == nil && auth.LoggedIn && !auth.Expired &&
 		(userScope == connectorwire.OutboundChatScopeOwnerDM || userScope == connectorwire.OutboundChatScopeGroup) {
 		lookup, cancel := context.WithTimeout(ctx, 3*time.Second)
-		if !checkedReply {
-			// With no enabled native option the loop above made no lookup.
+		if !checkedReply && authErr == nil && auth.LoggedIn && !auth.Expired {
+			// A user session is needed only for this fallback read. A verified
+			// bot lookup already established the source message's chat.
 			chat, found, err := c.MessageChat(lookup, "user", replyTo)
 			confirmedSameChat = err == nil && found && chat == target
 		}
