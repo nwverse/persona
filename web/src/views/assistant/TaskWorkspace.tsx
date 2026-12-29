@@ -55,11 +55,17 @@ export interface TaskWorkspaceEditorProps {
   plan: TaskPlan; index: number; disabled?: boolean; onChange: (workspace: TaskWorkspace) => void;
 }
 
+function isEditableWorkspaceMode(mode: TaskWorkspaceMode): mode is "new" | "existing" | "none" {
+  return mode === "new" || mode === "existing" || mode === "none";
+}
+
 /** Only a plan with workspace policy needs the editor; the first screen keeps just its summary. */
 export function TaskWorkspaceEditor(props: TaskWorkspaceEditorProps) {
   const task = props.plan.tasks[props.index];
   if (!task.workspace) return null; // Older hubs retain their original card.
+  const mode = knownWorkspaceMode(task.workspace);
+  if (!mode || !isEditableWorkspaceMode(mode)) return <TaskWorkspaceLine task={task} />;
   return <Suspense fallback={<TaskWorkspaceLine task={task} />}>
-    <WorkspaceControls {...props} mode={workspaceMode(task.workspace)} />
+    <WorkspaceControls {...props} mode={mode} />
   </Suspense>;
 }

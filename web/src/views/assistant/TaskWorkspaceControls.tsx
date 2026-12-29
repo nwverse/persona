@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
 import { api, credentialOwner, enc, errorText, isAbort, subscribeCredentialOwner } from "../../lib/api";
-import { conversationHeaders, type TaskPlan, type TaskWorkspaceMode } from "../../lib/feed";
+import { conversationHeaders, type TaskPlan } from "../../lib/feed";
 import type { WorkspaceList } from "../../lib/workspace-board";
 import { fieldClass } from "./parts";
 import type { TaskWorkspaceEditorProps } from "./TaskWorkspace";
@@ -11,7 +11,7 @@ const EMPTY_WORKSPACES: WorkspaceList = { workspaces: [] };
 /** No paths are synthesized in the browser: machine/cwd/branch changes ask the
  * engine-backed preview, and Start sends only the editable policy. */
 export function TaskWorkspaceControls({ plan, index, disabled, onChange, mode }: TaskWorkspaceEditorProps & {
-  mode: TaskWorkspaceMode;
+  mode: "new" | "existing" | "none";
 }) {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const task = plan.tasks[index];
@@ -123,18 +123,10 @@ export function TaskWorkspaceControls({ plan, index, disabled, onChange, mode }:
   return <fieldset disabled={disabled} className="flex min-w-0 flex-col gap-1.5" data-task-workspace-editor>
     <div className="flex flex-wrap items-center gap-2">
       <label htmlFor={`${id}-policy`} className="text-[12px] text-ink-2">{t("assistant-tasks.workspace")}</label>
-      <select id={`${id}-policy`} value={mode} className={field} onChange={(e) => {
-        const value = e.target.value;
-        if (value === "existing") onChange({ existing: task.cwd });
-        else if (value === "new" || value === "none" || value === "scratch") onChange(value);
-      }}>
+      <select id={`${id}-policy`} value={mode} className={field} onChange={(e) => onChange(e.target.value === "existing" ? { existing: task.cwd } : e.target.value as "new" | "none")}>
         <option value="new">{t("assistant-tasks.workspace_new")}</option>
         <option value="existing">{t("assistant-tasks.workspace_existing")}</option>
         <option value="none">{t("assistant-tasks.workspace_none")}</option>
-        {mode === "scratch" && <option value="scratch">{t("assistant-tasks.workspace_scratch")}</option>}
-        {mode === "backend" && <option value="backend">{t("assistant-tasks.workspace_backend")}</option>}
-        {mode === "container" && <option value="container">{t("assistant-tasks.workspace_container")}</option>}
-        {mode === "space" && <option value="space">{t("assistant-tasks.workspace_space")}</option>}
       </select>
       {mode === "existing" && <select aria-label={t("assistant-tasks.workspace_select")} value={list.workspaces.some((w) => w.id === existing) ? existing : ""} className={`${field} flex-1`}
         onChange={(e) => { if (e.target.value) onChange({ existing: e.target.value }); }}>

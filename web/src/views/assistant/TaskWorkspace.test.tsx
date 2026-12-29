@@ -180,22 +180,22 @@ it("renders localized labels for all workspace modes across en, zh-Hans, and ja 
   }
 });
 
-it("displays localized select options for scratch, backend, container, and space without adding branch controls", async () => {
-  const modeCases: { workspace: TaskWorkspace; mode: string; key: string; path: string }[] = [
-    { workspace: "scratch", mode: "scratch", key: "assistant-tasks.workspace_scratch", path: "/tmp/scratch-example" },
-    { workspace: { backend: { operation_id: "op-example" } }, mode: "backend", key: "assistant-tasks.workspace_backend", path: "/managed/op-example" },
-    { workspace: { container: { selected_repo_ids: ["repo-a"] } }, mode: "container", key: "assistant-tasks.workspace_container", path: "/managed/multi-repo" },
-    { workspace: { mode: "space", space: "demo" }, mode: "space", key: "assistant-tasks.workspace_space", path: "/spaces/demo/work" },
+it("renders localized read-only workspace summaries for scratch, backend, container, and space on open plans without editable controls", async () => {
+  const modeCases: { workspace: TaskWorkspace; key: string; path: string }[] = [
+    { workspace: "scratch", key: "assistant-tasks.workspace_scratch", path: "/tmp/scratch-example" },
+    { workspace: { backend: { operation_id: "op-example" } }, key: "assistant-tasks.workspace_backend", path: "/managed/op-example" },
+    { workspace: { container: { selected_repo_ids: ["repo-a"] } }, key: "assistant-tasks.workspace_container", path: "/managed/multi-repo" },
+    { workspace: { mode: "space", space: "demo" }, key: "assistant-tasks.workspace_space", path: "/spaces/demo/work" },
   ];
-  for (const { workspace, mode, key, path } of modeCases) {
+  for (const { workspace, key, path } of modeCases) {
     await render({
       ...plan,
       tasks: [{ ...task, cwd: "", workspace, workspace_resolved: { machine: "box", path } }],
     });
-    const select = host.querySelector<HTMLSelectElement>("[data-task-workspace-editor] select")!;
-    expect(select.value).toBe(mode);
-    const selectedOption = [...select.options].find((o) => o.value === mode);
-    expect(selectedOption?.textContent).toBe(t(key));
-    expect(host.querySelector(`input[aria-label="${t("assistant-tasks.workspace_branch")}"]`)).toBeNull();
+    const text = host.querySelector("[data-task-workspace]")?.textContent ?? "";
+    expect(text).toBe(`${t("assistant-tasks.workspace")} · ${t(key)} · ${path}`);
+    expect(text).not.toContain("assistant-tasks.");
+    expect(host.querySelector("[data-task-workspace-editor]")).toBeNull();
+    expect(host.querySelector("select")).toBeNull();
   }
 });
