@@ -9,7 +9,7 @@ import { noteSignInRecovered } from "./sign-in-preservation";
 // Views read it with useStore(selector); per-session item streams go to listeners (ChatView subscribes).
 
 import { chosenManager, defaultKnown, defaultManager, fromShownManager, MANAGER_HEADER, managerHeaderFor, messageManager, noteConversation, noteItemManager, onDefaultManager, onManagerChoice, sameManager, shownManager, stampedHeaders } from "./manager-choice";
-import { BASE } from "./base";
+import { BASE, stripBase } from "./base";
 import { todoReadsChanged } from "./todo-read-changes";
 import { forgetScopedTaskMembership } from "./task-conversation-memberships";
 import { mainConversationMachine, clearMemoryPages, discardFeedCache, feedCacheScope, readFeedCache } from "./feed-cache";
@@ -1506,16 +1506,10 @@ export function connect() {
     retryTimer = window.setTimeout(connect, wait);
   };
   if (cold && socketToken) {
-    // A tunnel hello takes several round trips and arrives too late for a 250 ms head start to help.
-    // Start the assistant immediately. On the main screen, avoid a speculative legacy list before hello.
-    // That read uses the ETag saved by a successful startup read when available and fetches the full list otherwise.
+    // A tunnel hello can take several round trips. Start the assistant immediately.
     const current = () => ws === sock && sockOwner === credentialOwner();
-    const main = isMainFirstScreenPending();
-    if (main) beginTaskDiscovery();
     const readAssistant = afterStartupRead(refreshAssistant({ coalesce: true }), refreshAssistant, current);
-    const readTodos = main
-      ? startupSidebarRead(current, () => refreshTodos({ coalesce: true }))
-      : afterStartupRead(refreshTodos({ coalesce: true }), refreshTodos, current);
+    const readTodos = coldSidebarTodos(current);
     refreshOnHello = () => current() ? refreshState(readAssistant, readTodos) : refresh();
   }
 }
@@ -2975,6 +2969,28 @@ function beginTaskDiscovery() {
       resolve(current);
     };
   });
+  return taskDiscovery;
+}
+
+function coldSidebarTodos(current: () => boolean) {
+  const read = () => refreshTodos({ coalesce: true });
+  if (isMainFirstScreenPending()) {
+    beginTaskDiscovery();
+    return startupSidebarRead(current, read);
+  }
+  if (!/^\/(?:tasks|todos|personal-todos)(?:\/|$)/.test(stripBase(location.pathname))) {
+    return afterStartupRead(read(), refreshTodos, current);
+  }
+  // Direct task links have no transcript to wait for. Let hello own the first read
+  // unless discovery times out before it arrives. A late hello still reconciles.
+  let greeted = false;
+  void beginTaskDiscovery().then((valid) => {
+    if (valid && !greeted && current()) void read();
+  });
+  return () => {
+    greeted = true;
+    return read();
+  };
 }
 
 async function readTodos(dedupe = false) {

@@ -491,6 +491,63 @@ describe("a slow refresh() does not put back an older snapshot", () => {
     .map(([, init]) => new Headers(init?.headers).get("If-None-Match"));
   const todoValidators = () => validators("/todos");
 
+  it.each(["/tasks", "/tasks/a", "/todos", "/personal-todos"])(
+    "discovers the task contract before choosing the sidebar transport on a cold %s link",
+    async (pathname) => {
+      vi.stubGlobal("location", { protocol: "http:", host: "hub", pathname });
+      const held = holdFetch(["/assistant", "/tasks", "/todos"]);
+      connect();
+      const pending = refreshTodos({ coalesce: true });
+      await settle();
+      expect(held["/assistant"]).toHaveLength(1);
+      expect(held["/todos"]).toHaveLength(0);
+      expect(held["/tasks"]).toHaveLength(0);
+      last().open();
+      last().push({ type: "hello", features: ["tasks_contracts_v1"] });
+      await settle();
+      expect(held["/tasks"]).toHaveLength(1);
+      const headers = { "X-Persona-Tasks-Owner-Rows": "1" };
+      held["/tasks"][0]({ tasks: [] }, { headers });
+      await settle();
+      held["/tasks"][1]({ tasks: [] }, { headers });
+      await pending;
+      await settle();
+      expect(held["/tasks"]).toHaveLength(2);
+      expect(held["/todos"]).toHaveLength(0);
+    },
+  );
+
+  it("bounds the wait on a cold task link and reconciles a late task-capable hello", async () => {
+    vi.stubGlobal("location", { protocol: "http:", host: "hub", pathname: "/tasks" });
+    const held = holdFetch(["/todos", "/tasks"]);
+    connect();
+    await vi.advanceTimersByTimeAsync(3999);
+    expect(held["/todos"]).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(held["/todos"]).toHaveLength(1);
+    last().open();
+    last().push({ type: "hello", features: ["tasks_contracts_v1"] });
+    await settle();
+    expect(held["/tasks"]).toHaveLength(1);
+  });
+
+  it("waits for a task advertisement after hello and drops a direct link read at logout", async () => {
+    vi.stubGlobal("location", { protocol: "http:", host: "hub", pathname: "/personal-todos" });
+    const held = holdFetch(["/todos", "/tasks"]);
+    online([]);
+    await settle();
+    expect(held["/todos"]).toHaveLength(0);
+    last().push({ type: "features_changed", features: ["tasks_contracts_v1"] });
+    await settle();
+    expect(held["/tasks"]).toHaveLength(1);
+    reset();
+    connect();
+    reset();
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(held["/tasks"]).toHaveLength(1);
+    expect(held["/todos"]).toHaveLength(0);
+  });
+
   it("waits for task discovery even when another sidebar caller reads before hello", async () => {
     mainPending = true;
     const held = holdFetch(["/assistant", "/tasks"]);
