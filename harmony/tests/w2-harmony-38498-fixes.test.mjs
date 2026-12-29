@@ -376,20 +376,12 @@ async function openFeed(model) {
   return feed;
 }
 
-test('P1-2 AssistantFeed restores origin/rich fields via the wide ledger merge instead of emptying todos', async () => {
-  const rich = {
-    id: 't1', manager: MGR, origin: CID, title: 'Chat task',
-    ask: { asked_at: '2026-12-22T09:00:00Z' },
-    agents: [{ machine_id: 'm1', session_id: 's1' }],
-    plan_id: 'plan-1', start_error: 'boom'
-  };
+test('P1-2 AssistantFeed keeps returned tasks without reading the legacy ledger for missing origin', async () => {
   const fx = feedFixture(async ({ path }) => {
     if (path.startsWith('/api/v1/tasks')) {
-      // Sparse TaskSummary: no origin/ask/agents/plan_id/start_error.
+      // Sparse TaskSummary without origin: a task started outside a conversation is allowed to lack it.
       return { tasks: [{ id: 't1', manager: MGR, title: 'Chat task', phase: 'working' }] };
     }
-    if (path.includes('related_conversation_id=' + CID)) return { todos: [rich] };
-    if (path.startsWith('/api/v1/todos')) return { todos: [rich] };
     if (path.startsWith('/api/v1/modules/personal-todos/items')) return { items: [] };
     if (path.includes('/feed')) return { items: [], plans: {} };
     return {};
@@ -398,16 +390,16 @@ test('P1-2 AssistantFeed restores origin/rich fields via the wide ledger merge i
   await feed.open(fx.model, fx.model.selected, false);
   await feed.refresh();
   assert.equal(feed.todosReady, true);
-  assert.equal(feed.todos.length, 1, 'the conversation task must survive the sparse summary');
-  const row = feed.todos[0];
-  assert.equal(row.id, 't1');
-  assert.equal(row.origin, CID);
-  assert.equal(row.plan_id, 'plan-1');
-  assert.equal(row.start_error, 'boom');
-  assert.ok(row.ask && row.ask.asked_at);
-  assert.equal(row.agents.length, 1);
-  // openTodo ownership attribution must accept the enriched row.
-  assert.ok(feed.openTodo('t1'));
+  // The Core task stays in the directory; with no origin it is not attributed to this conversation.
+  assert.equal(feed.directoryTodos.some((t) => t.id === 't1'), true);
+  assert.equal(feed.todos.length, 0);
+  // No request to the retiring wide ledger, including the related_conversation_id recovery read.
+  assert.deepEqual(
+    fx.repository.calls.filter((c) => c.path.startsWith('/api/v1/todos')).map((c) => c.path),
+    []
+  );
+  // Without conversation attribution the row is not claimed as this conversation's todo.
+  assert.equal(feed.openTodo('t1'), undefined);
 });
 
 test('P2-4 a non-absence personal module failure keeps the successfully read Core directory', async () => {
@@ -446,11 +438,9 @@ test('P2-3 AssistantFeed pages all /tasks rows before the origin filter', async 
   assert.deepEqual(feed.todos.map((t) => t.id).sort(), ['t1', 't2']);
 });
 
-test('P1-2 without rich attribution reachable the sparse directory is still retained and never throws', async () => {
+test('P1-2 without rich attribution the sparse directory is retained without any legacy ledger read', async () => {
   const fx = feedFixture(async ({ path }) => {
     if (path.startsWith('/api/v1/tasks')) return { tasks: [{ id: 't1', manager: MGR, title: 'Sparse' }] };
-    if (path.includes('related_conversation_id')) return { todos: [] };
-    if (path.startsWith('/api/v1/todos')) return { todos: [] };
     return {};
   }, { features: ['tasks_contracts_v1'] });
   const feed = new AssistantFeedModel();
@@ -460,4 +450,8 @@ test('P1-2 without rich attribution reachable the sparse directory is still reta
   assert.equal(feed.directoryTodos.some((t) => t.id === 't1'), true);
   // No origin → not in the conversation filter, but the directory is not lost.
   assert.equal(feed.todos.length, 0);
+  assert.deepEqual(
+    fx.repository.calls.filter((c) => c.path.startsWith('/api/v1/todos')).map((c) => c.path),
+    []
+  );
 });

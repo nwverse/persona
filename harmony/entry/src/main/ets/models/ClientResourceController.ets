@@ -88,29 +88,33 @@ export class ClientResourceController {
   /**
    * The personal to-do route of the target manager (#34278). Its roster module_features list is
    * authoritative when present; otherwise hub features speak for the default manager only. A roster
-   * entry that names no modules is an older manager, which the hub's own list cannot declare off.
+   * entry that names no modules, an offline target, a non-default manager without an entry, or
+   * capabilities not yet received is `unknown`: the caller verifies the route instead of assuming
+   * the legacy collection.
    */
   private personalTodosRoute(): PersonalTodosRoute {
     const manager = this.model.profile.manager || this.model.rosterDefaultId || '';
     const roster = this.model.managers || [];
     const entry = roster.find((row: ResourceRow): boolean => row.id === manager);
     const own = personalTodosRoute(entry ? Wire.strings(entry.data(), 'module_features') : []);
-    if (own !== 'legacy') return own;
+    if (own !== 'unknown') return own;
     const isDefault = !manager || manager === this.model.rosterDefaultId || roster.length === 0;
-    const hub = isDefault ? personalTodosRoute(this.model.features || []) : 'legacy';
-    return entry && hub === 'disabled' ? 'legacy' : hub;
+    const hub = isDefault ? personalTodosRoute(this.model.features || []) : 'unknown';
+    // An existing target entry without module_features cannot be ruled off by the hub's own list.
+    return entry && hub === 'disabled' ? 'unknown' : hub;
   }
 
   /**
-   * Create one owner personal reminder. The repository's strict pre-handler fallback retries the
-   * module POST once at /todos with the same op when the route is absent. A module that is switched
-   * off refuses before any request: /todos is retiring, and a task would be a different kind of item.
+   * Create one owner personal reminder. The canonical module route is tried whenever the module is
+   * advertised or the target's capabilities are unknown; the repository's strict pre-handler fallback
+   * retries the module POST once at /todos with the same op when the route is verifiably absent on an
+   * older hub. An explicitly switched-off module refuses before any request: /todos is retiring, and
+   * a task would be a different kind of item.
    */
   private async createPersonalTodo(repo: HubRepository, body: Record<string, Object>, admit: () => boolean): Promise<void> {
     const route = this.personalTodosRoute();
     if (route === 'disabled') throw new Error(PERSONAL_TODOS_MODULE_OFF);
-    const path = route === 'module' ? '/api/v1/modules/personal-todos/items' : '/api/v1/todos';
-    await repo.call(path, 'POST', body, '', admit, false, undefined, false, undefined, managerHeaderFor(this.model.profile.manager));
+    await repo.call('/api/v1/modules/personal-todos/items', 'POST', body, '', admit, false, undefined, false, undefined, managerHeaderFor(this.model.profile.manager));
   }
 
   // A replacement repository may own the same profile and generation during a reconnect.
@@ -317,17 +321,19 @@ export class ClientResourceController {
       if (expectedVersion >= 0) {
         body['expected_version'] = expectedVersion;
       } else if (expectedUpdatedAt) {
-        // TaskSummary and the Core detail share updated_at but omit state_revision.
-        // Only the wide ledger can bind this rendered clock to the conditional PATCH.
-        const ledger = '/api/v1/todos/' + segment(cleanId) + (cleanManager ? '?manager=' + segment(cleanManager) : '');
-        const live = domainDetailRow(await repo.call(ledger, 'GET', {}, '', current));
+        // The card carries only updated_at (state_revision is omitted when zero). Read the canonical
+        // task detail to bind that clock to the conditional PATCH. The repository retries the legacy
+        // /todos/{id} twin once only on a verifiable pre-handler absence on an older hub.
+        const detailPath = '/api/v1/tasks/' + segment(cleanId) + (cleanManager ? '?manager=' + segment(cleanManager) : '');
+        const live = domainDetailRow(await repo.call(detailPath, 'GET', {}, '', current));
         if (!current()) return 'retry';
         if (!live || Wire.text(live, 'id') !== cleanId || Wire.text(live, 'manager', cleanManager) !== cleanManager ||
           Wire.text(live, 'updated_at') !== expectedUpdatedAt) return 'drop';
-        const status = Wire.text(live, 'state', Wire.text(live, 'status')).toLowerCase();
-        const completed = !!Wire.text(live, 'done_at') || Wire.bool(live, 'done') || status === 'done' || status === 'completed';
+        const status = Wire.text(live, 'phase', Wire.text(live, 'status', Wire.text(live, 'state'))).toLowerCase();
+        const completed = !!Wire.text(live, 'done_at') || Wire.bool(live, 'done') ||
+          ['done', 'completed'].includes(status);
         if (completed === done) return 'drop';
-        // The wide ledger omits zero. A malformed revision is never an unconditional write.
+        // The server omits zero revisions; a malformed revision is never an unconditional write.
         const version = Wire.has(live, 'state_revision') ? Wire.number(live, 'state_revision', -1) : 0;
         if (!Number.isSafeInteger(version) || version < 0) return 'drop';
         body['expected_version'] = version;

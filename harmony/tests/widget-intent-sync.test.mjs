@@ -119,6 +119,19 @@ async function fixture(initial = false) {
     async request(path, method, body) {
       if (method === 'GET') {
         state.reads++;
+        if (path.startsWith('/api/v1/tasks/')) {
+          state.details.push(path);
+          if (state.detailAbsent) {
+            const absent = new HttpFailure(404, 'route_not_found');
+            absent.rawBody = '404 page not found\n';
+            throw absent;
+          }
+          if (state.detailGate) {
+            state.detailGate.entered.resolve();
+            await state.detailGate.release.promise;
+          }
+          return JSON.stringify({ task: state.detail });
+        }
         if (path.startsWith('/api/v1/todos/')) {
           state.details.push(path);
           if (state.detailGate) {
@@ -327,12 +340,28 @@ for (const change of ['unchanged', 'already done', 'edited', 'invalid revision',
     if (change === 'invalid revision') state.detail.state_revision = '6';
     await drainPendingWidgetTodoToggles({}, model);
     assert.deepEqual({ details: state.details, writes: state.patches.map(r => r.patch), pending: queued() }, {
-      details: ['/api/v1/todos/T?manager=m'],
+      details: ['/api/v1/tasks/T?manager=m'],
       writes: change === 'unchanged' ? [{ done: true, expected_version: 6 }] : [],
       pending: []
     });
   });
 }
+
+test('R19 sparse card detail uses the task route and never requests the legacy ledger on a new hub', async () => {
+  const { model } = await sparseFixture();
+  await drainPendingWidgetTodoToggles({}, model);
+  assert.deepEqual(state.details, ['/api/v1/tasks/T?manager=m']);
+  assert.equal(state.details.some(p => p.startsWith('/api/v1/todos')), false);
+  assert.deepEqual(state.patches.map(r => r.patch), [{ done: true, expected_version: 6 }]);
+});
+
+test('R19 sparse card detail falls back to /todos only when the task route is absent on an old hub', async () => {
+  const { model } = await sparseFixture();
+  state.detailAbsent = true;
+  await drainPendingWidgetTodoToggles({}, model);
+  assert.deepEqual(state.details, ['/api/v1/tasks/T?manager=m', '/api/v1/todos/T?manager=m']);
+  assert.deepEqual(state.patches.map(r => r.patch), [{ done: true, expected_version: 6 }]);
+});
 
 test('R19 a replacement tap while validating a sparse row supersedes the earlier click before PATCH', async () => {
   const { model, event } = await sparseFixture();

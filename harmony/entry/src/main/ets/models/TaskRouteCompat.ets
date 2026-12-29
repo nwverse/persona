@@ -23,10 +23,13 @@ export const PERSONAL_ITEMS_PREFIX: string = '/api/v1/modules/personal-todos/ite
 
 /**
  * Which route a personal to-do write uses, as `TaskRouteFallback.swift` decides it on Apple:
- * the module when it is advertised, the wide `/todos` collection when the target never heard of
- * modules, and neither when the target reports its modules without Personal To-dos (switched off).
+ * the module when it is advertised, `disabled` when the target reports its modules without
+ * Personal To-dos, and `unknown` when the target never declared its modules (offline peer,
+ * non-default manager without a roster entry, capabilities not yet received). Unknown must not
+ * be guessed as a legacy server: callers attempt the canonical module route first and only the
+ * strict pre-handler absence retry reaches `/todos` on a server that lacks the module route.
  */
-export type PersonalTodosRoute = 'module' | 'disabled' | 'legacy';
+export type PersonalTodosRoute = 'module' | 'disabled' | 'unknown';
 
 /** Error code and string key of a personal to-do write refused because the module is off. */
 export const PERSONAL_TODOS_MODULE_OFF: string = 'personal_todos_module_off';
@@ -34,7 +37,7 @@ export const PERSONAL_TODOS_MODULE_OFF: string = 'personal_todos_module_off';
 /** Classify one target's advertised features (a manager's `module_features` or the hub hello). */
 export function personalTodosRoute(features: readonly string[]): PersonalTodosRoute {
   if (features.includes('module.personal-todos')) return 'module';
-  return features.includes('modules') ? 'disabled' : 'legacy';
+  return features.includes('modules') ? 'disabled' : 'unknown';
 }
 
 /**
