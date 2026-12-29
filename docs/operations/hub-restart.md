@@ -248,7 +248,11 @@ Machines without a resident node (where the hub starts `node --stdio` directly o
 On the hub computer a standalone node can keep the built-in Antigravity companion running across a blue-green switch.
 The checked standby offers its process identity before announcing readiness. The outgoing slot confirms only on an
 explicit release while the edge still holds traffic for that slot. The control listener closes before service shutdown.
-The node verifies both slot processes and the offer again at shutdown. Offers expire after one minute.
+The node captures the outgoing slot identity at startup. The slot verifies both processes at confirmation.
+Its manager can finish draining after slot exit or successor activation, so the confirmation survives exit and
+activation keeps the standby proof. At shutdown the node requires the same confirmed offer, its original slot
+identity and the live successor. Abandonment or successor shutdown withdraws the proof. A new offer supersedes
+the old one. Offers expire one minute after publication, even during a slow drain.
 
 The next standalone node owns the local sockets before it attaches at the recorded output cursor. It recovers the
 original package hash and executable identity, and waits for the companion's session list before checking for upgrades.

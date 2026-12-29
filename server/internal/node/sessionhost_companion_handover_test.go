@@ -441,7 +441,9 @@ func TestLocalAgySlotSwitch(t *testing.T) {
 						t.Fatalf("parallel launch: %v", starts(co.marks))
 					}
 					finish()
-					waitFor(t, "automatic recovery", func() bool { return next.builtinAgyPID() > 1 && len(starts(co.marks)) == 2 })
+					waitFor(t, "automatic recovery", func() bool {
+						return next.builtinAgyPID() > 1 && slices.Equal(starts(co.marks), []string{"start", "start"})
+					})
 					return
 				case "queued":
 					if i == 0 {
@@ -463,9 +465,7 @@ func TestLocalAgySlotSwitch(t *testing.T) {
 					}
 					continue
 				case "rollback":
-					if next.builtinAgyPID() != co.childPID {
-						t.Fatal("rollback missed the old child")
-					}
+					co.takenOverBy(t, next)
 					next.setAgyBridge(false)
 					waitFor(t, "rollback companion stopped", stopped)
 					return
@@ -487,9 +487,7 @@ func TestLocalAgySlotSwitch(t *testing.T) {
 						})
 					}
 					time.Sleep(5 * agyBridgeProbeEvery) // sleep-ok: observe upgrade probes during the active turn
-					if len(starts(co.marks)) != 1 {
-						t.Fatal("upgrade interrupted a busy turn")
-					}
+					co.takenOverBy(t, next)
 					if probe != nil {
 						return
 					}
