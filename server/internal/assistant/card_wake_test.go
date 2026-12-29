@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -256,10 +257,8 @@ func TestCardWakeSupervisorRetriesThenReleasesPendingCard(t *testing.T) {
 			}
 			e.leaveCardUnhandled(ix, "conv1", "interaction_id="+ix.ID)
 			waitFor(t, "original card visible and answerable", func() bool {
-				e.s.fleet.mu.Lock()
-				defer e.s.fleet.mu.Unlock()
-				p := e.s.fleet.interactions[ix.ID]
-				return p != nil && p.route == nil && p.told && !p.ix.Delegating
+				v, ok := e.s.fleet.cards.View(ix.ID)
+				return ok && !v.Routed() && v.Told() && !v.Ix().Delegating
 			})
 			if e.pushesOf(ix.ID) != 0 || e.lastShown(ix.ID).Delegating {
 				t.Fatal("the original card must be answerable in the app without an external push")
@@ -312,13 +311,9 @@ func TestCardWakeSupervisionDigestEscalatesToNextRung(t *testing.T) {
 		t.Fatal("retry did not reissue the exact pending card")
 	}
 	e.noticeWith("conv1", ix.ID)
-	e.s.fleet.mu.Lock()
-	p := e.s.fleet.interactions[ix.ID]
-	if p == nil || p.route == nil || !p.route.IsRung("conv1") || p.told {
-		e.s.fleet.mu.Unlock()
+	if v, ok := e.s.fleet.cards.View(ix.ID); !ok || cardbooktest.RungOf(&e.s.fleet.cards, ix.ID) != "conv1" || v.Told() {
 		t.Fatal("the card did not advance to the next reviewer")
 	}
-	e.s.fleet.mu.Unlock()
 }
 
 func TestCardWakeResolvedCardDoesNotRetry(t *testing.T) {

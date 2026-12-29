@@ -344,11 +344,12 @@ func (s *Service) quietNoticeRefused(ctx context.Context, msg relayMsg) {
 		}
 		if !s.pushQuietPlan(s.withTask(ix)) && !s.muted(ix.MachineID, ix.SessionID) {
 			if esc, wasEsc := s.escalatedCardOf(ctx, ix); wasEsc {
-				if esc.inApp {
+				if esc.InApp() {
 					return
 				}
-				if esc.explicit {
-					s.notifyInteractionWithEscalation(s.withTask(ix), s.machineName(ix.MachineID), s.fleetLive().LinkCovers(ix), true, esc.level, esc.key, esc.whyOwner)
+				if esc.Explicit() {
+					level, key, why := esc.Push()
+					s.notifyInteractionWithEscalation(s.withTask(ix), s.machineName(ix.MachineID), s.fleetLive().LinkCovers(ix), true, level, key, why)
 					return
 				}
 			}
@@ -377,7 +378,7 @@ func (s *Service) pendingUnroutedIx(id string) (proto.Interaction, bool) {
 	if id == "" {
 		return proto.Interaction{}, false
 	}
-	v, ok := s.fleet.cardView(id)
+	v, ok := s.fleet.cards.View(id)
 	if !ok || !unroutedCard(v) {
 		return proto.Interaction{}, false
 	}
@@ -398,7 +399,7 @@ func (s *Service) newestUnroutedTaskCard(t Todo) (proto.Interaction, bool) {
 	}
 	var newest proto.Interaction
 	found := false
-	for _, v := range s.fleet.activeCardViews() {
+	for _, v := range s.fleet.cards.Views() {
 		if !want[v.MachineID()][v.SessionID()] || !unroutedCard(v) {
 			continue
 		}

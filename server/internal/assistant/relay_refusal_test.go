@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -561,13 +562,8 @@ func TestQuietNoticeRefusedForGoodSendsItsPush(t *testing.T) {
 				Questions: []proto.Question{{Question: "要不要合并？"}}}
 			if strings.HasPrefix(tc, "needs") {
 				agentTurn(s, f, proto.StatusBlocked, "", 2)
-				s.fleet.mu.Lock()
-				if s.fleet.interactions == nil {
-					s.fleet.interactions = map[string]*pending{}
-				}
-				s.fleet.interactions[asked.ID] = &pending{ix: asked}
-				s.fleet.interactions[newer.ID] = &pending{ix: newer}
-				s.fleet.mu.Unlock()
+				pendCard(s, cardbooktest.Card{Ix: asked})
+				pendCard(s, cardbooktest.Card{Ix: newer})
 			}
 			switch tc {
 			case "needs":
