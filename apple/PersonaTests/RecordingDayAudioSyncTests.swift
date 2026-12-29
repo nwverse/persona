@@ -684,6 +684,37 @@ private final class FakeDayAudioHub: Sendable {
         #expect(h.hub.completeCalls.isEmpty)
     }
 
+    @Test func waitingSpeechRequiresAnOpenCreatedPartAndBlocksCompletion() throws {
+        let id = UUID()
+        let chunk = RecordingDayChunk(seq: 0, startedAt: audioAnchor, duration: 60, level: -25,
+                                      receivedAt: audioAnchor, state: .waiting, hasAudio: true)
+        let ready = RecordingDayPart(hubID: id, part: 1, startedAt: audioAnchor, created: true, audioStartedAt: audioAnchor)
+        var record = RecordingDayRecord(id: id, day: "2027-01-15", timeZone: "UTC", startedAt: audioAnchor,
+                                         chunks: [0: chunk], closedAt: audioAnchor.addingTimeInterval(60), seqCount: 1,
+                                         parts: [ready])
+        let blockers: [(inout RecordingDayPart) -> Void] = [
+            { $0.created = false }, { $0.needsRepair = true }, { $0.pendingPut = 1 },
+            { $0.audioSealed = true }, { $0.audioClosed = true }, { $0.expired = true },
+            { $0.deleted = true }, { $0.problem = "rejected" }
+        ]
+        for block in blockers {
+            var part = ready
+            block(&part)
+            record.parts = [part]
+            #expect(RecordingDayAudioPlan.partPlans(for: record).isEmpty)
+        }
+        record.parts = [ready]
+        let plan = try #require(RecordingDayAudioPlan.partPlans(for: record).first)
+        #expect(plan.pendingSlices.map(\.seq) == [0])
+        #expect(!plan.shouldSeal)
+        record.chunks[0]?.audioUploadedParts = [1]
+        record.chunks[0]?.wholeAudioHubID = id
+        let confirmed = try #require(RecordingDayAudioPlan.partPlans(for: record).first)
+        #expect(confirmed.pendingSlices.isEmpty && !confirmed.shouldSeal)
+        record.chunks[0]?.hasAudio = false
+        #expect(RecordingDayAudioPlan.partPlans(for: record).first?.shouldSeal == false)
+    }
+
     @Test func pendingAudioKeepsItsPlacementThroughRestartAndLateTextInAnotherPart() async throws {
         let h = DayAudioHarness()
         let first = h.dayID, second = UUID()
@@ -756,6 +787,25 @@ private final class FakeDayAudioHub: Sendable {
         h.clock.advance(8 * RecordingDayRecord.secondsPerDay)
         #expect(await sync.syncNow(id) == .done)
         #expect(h.hub.putCalls.count == 1)
+    }
+
+    @Test func pendingAudioAcknowledgedBeforeALaterBatchFailsIsNotSentAgain() async throws {
+        let h = DayAudioHarness()
+        let id = h.dayID
+        try await h.addChunk(seq: 0, offsetSeconds: 0, duration: 10, state: .waiting)
+        try await h.addChunk(seq: 1, offsetSeconds: 10, duration: 60, state: .waiting)
+        await h.store.update(id) { record in
+            record.parts = [RecordingDayPart(hubID: id, part: 1, startedAt: audioAnchor, created: true)]
+        }
+        h.hub.queuePutResults([nil, audioRefusal(503)])
+        let sync = h.makeSync()
+        #expect(await sync.syncNow(id) == .failed)
+        let disk = try #require(RecordingDayStore.readDurableOnDisk(root: h.root, id: id))
+        #expect(disk.chunks[0]?.wholeAudioHubID == id)
+        #expect(disk.chunks[1]?.wholeAudioHubID == nil)
+        #expect(await sync.syncNow(id) == .done)
+        #expect(h.hub.putCalls.map(\.fromSample) == [0, 160_000])
+        #expect(h.hub.completeCalls.isEmpty)
     }
 
     @Test func pendingAudioErasedDuringDecodeNeverLeavesThePhone() async throws {

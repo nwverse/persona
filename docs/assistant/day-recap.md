@@ -581,13 +581,15 @@ the user either way.
   version, and a new version asks again. The watch shows a short version and points to the phone.
 - **Indication.** The watch's microphone indicator, the app's state and the complication show it is on; pause and
   "Erase the last 10 minutes" are one tap away.
-- **Audio** never reaches the hub. On the phone it is deleted at the earliest of: 3 days after the day's first final
+- **Audio** stays local unless the user enables staging. The phone normally deletes it at the earliest of 3 days after the day's first final
   recap (`recap_final_at` in reconciliation), 7 days after its `day`,
   and `recording_audio_days` after its `day`. On the watch an acknowledged chunk is deleted at once, and an unacknowledged
   one `recordingDayKeepDays` after its `day` (reported `lost`): the only age-based loss. A chunk that arrives
   after the phone's own deadline for that day's audio (the earliest of the three above) is acknowledged, discarded
   and settled as `lost`; one that arrives before it is transcribed and appended even after a final recap (the next
-  final recap includes it).
+  final recap includes it). Only unfinished opt-in uploads of eligible audio already on the phone get up to
+  24 extra hours after the recap deadline. This grace never extends intake, the seven-day limit or the
+  configured audio retention window.
 - **Transcript** (`segments.json`, `transcript.md`, `recap_notes.json`) follows `recording_text_days` on the hub and
   the audio window (reconciliation's `audio_days`, `recording_audio_days`) on the phone, counted from `started_at` as for every
   recording; the text of a day
