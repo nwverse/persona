@@ -150,7 +150,7 @@ func deleteQueueEntry(ctx context.Context, call CodexQueueCallFunc, thread, id s
 // identities needed to recognize it on later queue refreshes.
 type QueueMove struct {
 	thread, original, client, copyID string
-	target                           moveTarget
+	target                           uint8
 }
 
 func moveQueueEntry(ctx context.Context, call CodexQueueCallFunc, thread string, e CodexQueueEntry, ids map[string]bool) *QueueMove {

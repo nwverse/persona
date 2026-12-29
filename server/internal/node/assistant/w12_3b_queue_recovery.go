@@ -39,10 +39,8 @@ func (r *QueueRecovery) Track(m *QueueMove) {
 // Once a delete may be in flight, never issue a delete against the
 // opposite member of the pair. An explicit request to remove both is the
 // exception. A rejected withdrawal does not pin its target.
-type moveTarget uint8
-
 const (
-	rollbackMove moveTarget = iota
+	rollbackMove uint8 = iota
 	removeOriginal
 	removeCopy
 )
