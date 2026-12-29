@@ -90,6 +90,7 @@ func TestStandingWireNoSendCrossPathParityAndAuditStats(t *testing.T) {
 	a := newApp()
 	a.dataDir = dir
 	a.c = &curate.Curator{St: stH, Cfg: cfg, Loc: time.UTC, Live: &curate.Live{}, Lang: "en"}
+	a.c.OnPublish = func(*store.State) {}
 	a.setHubCapabilities([]string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded})
 	t.Cleanup(a.Close)
 

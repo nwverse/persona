@@ -755,6 +755,7 @@ func TestMemoryRecallAsyncWarmup_ColdEntriesCatalogNotifiesOnceAndCacheUpdates(t
 	a.dataDir = dir
 	a.asOfDay = day
 	a.c = c
+	c.OnPublish = func(*store.State) {}
 
 	var notifyMu sync.Mutex
 	var notifyEvents []memoryChangedParams
