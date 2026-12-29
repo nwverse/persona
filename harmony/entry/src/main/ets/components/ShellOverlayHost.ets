@@ -5,6 +5,9 @@
  * transparent pass-through hit testing, and all child UI identifiers.
  */
 
+import { UIObserver, window } from '@kit.ArkUI';
+import { ActiveRecordingsStore, activeRecordingsStore } from '../models/ActiveRecordingsStore';
+import { KnowledgeRecording } from '../models/KnowledgeRecording';
 import { ClientModel } from '../models/ClientModel';
 import { DeviceFeatures } from '../models/DeviceFeatures';
 import { DeviceLook } from '../models/DeviceLook';
@@ -23,8 +26,13 @@ import { FloatingToastOverlay } from './FloatingToastOverlay';
 import { ComputerScreenPipOverlay } from './ComputerScreenPipOverlay';
 import { PhoneMessageLiftHost, PhoneMessageLiftHostLayer } from './PhoneMessageLift';
 import { CallReturnPill } from './CallReturnPill';
+import { isCallReturnPillVisible } from '../core/ShellBannerLayout';
+import { FoldOverlayFrame } from '../core/FoldPostureStress';
+import type { FoldOverlayClearance } from '../core/FoldPostureStress';
+import { ShellBannerMetrics, shellBannerMetrics } from '../models/ShellBannerMetrics';
 import { ShortcutCheatSheetHud } from './ShortcutCheatSheetHud';
 import { UrgentCallScreen } from './UrgentCallScreen';
+import type { AgentConsoleTab } from '../core/NativeTemplates';
 
 @ComponentV2
 export struct ShellOverlayHost {
@@ -42,6 +50,9 @@ export struct ShellOverlayHost {
   @Param viewingActiveVoiceChat: boolean = false;
   @Param shortcutHudOpen: boolean = false;
   @Param hideHubCompatBanner: boolean = false;
+  @Param consoleMainBadge: number = 0;
+  @Param consoleAgentsBadge: number = 0;
+  @Event onSelectConsoleTab: (tab: AgentConsoleTab) => void = () => {};
   @Event onClipboardSend: () => void = () => {};
   @Event onClipboardInsert: () => void = () => {};
   @Event onRestorePip: (row: ResourceRow) => void = () => {};
@@ -49,6 +60,145 @@ export struct ShellOverlayHost {
   @Event onReturnWeeklyReview: (reviewId: string, callId: string) => void = () => {};
   @Event onCloseShortcutHud: () => void = () => {};
   @Event onOpenHubUpdate: () => void = () => {};
+  @Local private bannerMetrics: ShellBannerMetrics = shellBannerMetrics;
+
+  @Local private recordings: ActiveRecordingsStore = activeRecordingsStore;
+  private recordingObserver: UIObserver | undefined = undefined;
+  private recordingMounted: boolean = false;
+  @Local private windowTopPx: number = 0;
+  private hostWindow: window.Window | undefined = undefined;
+  private rectChanged: (change: window.RectChangeOptions) => void = (change: window.RectChangeOptions): void => {
+    if (this.hostWindow) this.windowTopPx = change.rect.top;
+  };
+
+  private isCallPillActive(): boolean {
+    return isCallReturnPillVisible({
+      hasProfile: !!this.model.profile.id,
+      overlayVisible: this.urgentCalls.overlayVisible,
+      voiceActive: this.deviceState.voiceActive,
+      viewingActiveVoiceChat: this.viewingActiveVoiceChat,
+      hasMinimizedCall: this.urgentCalls.hasMinimizedCall(),
+      remoteLiveCallCount: this.urgentCalls.remoteLiveCalls().length,
+      starterCallPhase: this.deviceState.starterCallPhase
+    });
+  }
+
+  @Computed private get hasOtherRecording(): boolean {
+    return !!this.model.profile.id && this.recordings.otherThan(KnowledgeRecording.activeCaptureId()).length > 0;
+  }
+
+  // Index owns phoneTop privately. Its banner is mounted only off the recordings
+  // route. Observe that exact gate, including route-only changes in this window.
+  private readRecordingBanner: () => void = (): void => {
+    if (!this.recordingObserver) return;
+    try {
+      const mounted = this.getUIContext().getFrameNodeById('shell.active_recording.banner')?.isAttached() === true;
+      if (mounted !== this.recordingMounted) {
+        this.recordingMounted = mounted;
+        this.syncBannerOverlay();
+      }
+    } catch (_) {
+      // The window can detach before the last layout callback.
+    }
+  };
+
+  private stopRecordingObserver(): void {
+    try { this.recordingObserver?.off('didLayout', this.readRecordingBanner); } catch (_) {}
+    this.recordingObserver = undefined;
+    this.recordingMounted = false;
+  }
+
+  @Monitor(
+    'model.profile',
+    'model.demo',
+    'urgentCalls.overlayVisible',
+    'urgentCalls.minimized',
+    'urgentCalls.activeCall',
+    'urgentCalls.liveCalls',
+    'deviceState.voiceActive',
+    'deviceState.starterCallPhase',
+    'viewingActiveVoiceChat',
+    'isWide',
+    'compactNavInset',
+    'hasOtherRecording', 'windowTopPx', 'environment.keyboardHeightPx',
+    'environment.foldStatus', 'environment.foldDisplayMode',
+    'environment.windowWidthVp', 'environment.windowHeightPx', 'environment.fontScale',
+    'environment.creaseTopPx', 'environment.creaseHeightPx', 'environment.nativeHoverAvailable'
+  )
+  private syncBannerOverlay(): void {
+    const frame = new FoldOverlayFrame();
+    try {
+      const ui = this.getUIContext();
+      if (this.hasOtherRecording && !this.recordingObserver) {
+        const observer = ui.getUIObserver();
+        observer.on('didLayout', this.readRecordingBanner);
+        this.recordingObserver = observer;
+        this.recordingMounted = ui.getFrameNodeById('shell.active_recording.banner')?.isAttached() === true;
+      } else if (!this.hasOtherRecording && this.recordingObserver) {
+        this.stopRecordingObserver();
+      }
+      frame.widthVp = this.environment.windowWidthVp;
+      frame.windowTopVp = ui.px2vp(this.windowTopPx);
+      frame.keyboardHeightVp = ui.px2vp(this.environment.keyboardHeightPx);
+      frame.recordingVisible = this.hasOtherRecording && this.recordingMounted;
+      frame.heightVp = ui.px2vp(this.environment.windowHeightPx);
+      frame.foldStatus = this.environment.foldStatus;
+      frame.foldDisplayMode = this.environment.foldDisplayMode;
+      frame.fontScale = this.environment.fontScale;
+      if (this.environment.nativeHoverAvailable) {
+        frame.creaseTopVp = ui.px2vp(this.environment.creaseTopPx);
+        frame.creaseHeightVp = ui.px2vp(this.environment.creaseHeightPx);
+      }
+    } catch (_) {
+      // Keep the last valid frame until this host has a UI context again.
+      return;
+    }
+    const voice = this.deviceState.voiceActive && !this.viewingActiveVoiceChat;
+    const starter = !this.deviceState.voiceActive && ['opening', 'still_opening', 'binding'].includes(this.deviceState.starterCallPhase);
+    const other = this.urgentCalls.hasMinimizedCall() || (!this.deviceState.voiceActive && this.urgentCalls.remoteLiveCalls().length > 0);
+    frame.callRows = (voice || starter) && other ? 2 : 1;
+    this.bannerMetrics.syncFoldFrame(frame);
+    this.bannerMetrics.syncCallOverlay(
+      this.isCallPillActive(),
+      this.isWide,
+      this.model.demo && !!this.model.profile.id,
+      this.compactNavInset
+    );
+  }
+
+  @Computed private get callClearance(): FoldOverlayClearance {
+    return this.bannerMetrics.clearance(Tokens.spaceXs);
+  }
+
+  private computeCallReturnPillTopPadding(): Padding {
+    const layout = this.callClearance;
+    const below = layout.creaseBottomVp > layout.creaseTopVp && layout.callTopVp >= layout.creaseBottomVp &&
+      layout.inspectorHeightVp <= layout.callTopVp;
+    return { left: Tokens.page, right: Tokens.page + (below ? 0 : layout.inspectorWidthVp), top: layout.callTopVp };
+  }
+
+  aboutToAppear(): void {
+    try {
+      const name = this.getUIContext().getWindowName();
+      if (name) {
+        this.hostWindow = window.findWindow(name);
+        this.windowTopPx = this.hostWindow.getWindowProperties().windowRect.top;
+        this.hostWindow.on('windowRectChange', this.rectChanged);
+      }
+    } catch (_) {
+      // Full-screen hosts may not expose a named window during startup.
+      this.hostWindow = undefined;
+    }
+    this.syncBannerOverlay();
+  }
+
+  aboutToDisappear(): void {
+    this.stopRecordingObserver();
+    try { this.hostWindow?.off('windowRectChange', this.rectChanged); } catch (_) {}
+    this.hostWindow = undefined;
+    // Leave inspector ownership to FoldInspectorPanel's owner-checked releaseInspector().
+    this.bannerMetrics.resetOverlay();
+  }
 
   private showAppTooOldGuidance(): void {
     const detail = this.model.hubCompatDetail || tr('hub_compat_app_too_old');
@@ -81,7 +231,30 @@ export struct ShellOverlayHost {
     this.model.dismissHubCompatNotice();
   }
 
+  @Builder private hubCompatMessage(appTooOld: boolean) {
+    Text(this.model.hubCompatDetail || tr(appTooOld ? 'hub_compat_app_too_old' : 'hub_compat_hub_too_old'))
+      .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+      .minFontScale(Tokens.typeMinScale('secondary'))
+      .maxFontScale(Tokens.typeMaxScale('secondary'))
+      .fontColor(Colors.ink)
+      .width('100%')
+      .id('shell.hub_compat.message')
+  }
+
+  @Builder private hubCompatRecheckButton() {
+    Button(tr('hub_compat_recheck'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+      .constraintSize({ minHeight: Tokens.controlBar })
+      .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+      .minFontScale(Tokens.typeMinScale('label'))
+      .maxFontScale(Tokens.typeMaxScale('label'))
+      .fontColor(Colors.link)
+      .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+      .onClick(() => this.retry())
+      .id('shell.hub_compat.recheck')
+  }
+
   @Builder private hubCompatBanner() {
+    Column() {
     if (this.model.hubCompat === 'appTooOld') {
       Column({ space: Tokens.spaceXs }) {
         Row({ space: Tokens.spaceS }) {
@@ -102,13 +275,7 @@ export struct ShellOverlayHost {
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
-        Text(this.model.hubCompatDetail || tr('hub_compat_app_too_old'))
-          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('secondary'))
-          .maxFontScale(Tokens.typeMaxScale('secondary'))
-          .fontColor(Colors.ink)
-          .width('100%')
-          .id('shell.hub_compat.message')
+        this.hubCompatMessage(true)
         Text(tr('hub_compat_app_too_old_guidance'))
           .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('caption'))
@@ -126,15 +293,7 @@ export struct ShellOverlayHost {
             .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
             .onClick(() => this.recover())
             .id('shell.hub_compat.guide')
-          Button(tr('hub_compat_recheck'), { buttonStyle: ButtonStyleMode.TEXTUAL })
-            .constraintSize({ minHeight: Tokens.controlBar })
-            .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('label'))
-            .maxFontScale(Tokens.typeMaxScale('label'))
-            .fontColor(Colors.link)
-            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-            .onClick(() => this.retry())
-            .id('shell.hub_compat.recheck')
+          this.hubCompatRecheckButton()
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
@@ -146,7 +305,6 @@ export struct ShellOverlayHost {
       .borderRadius(Tokens.radiusCard)
       .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.danger, radius: Tokens.radiusCard })
       .shadow(PhoneStyle.floatingElevation(this.environment.dark))
-      .id('shell.hub_compat.banner')
     } else {
       Column({ space: Tokens.spaceXxs }) {
         Row({ space: Tokens.spaceS }) {
@@ -154,13 +312,9 @@ export struct ShellOverlayHost {
             .fontSize('15vp')
             .fontColor([Colors.working])
             .accessibilityLevel('no')
-          Text(this.model.hubCompatDetail || tr('hub_compat_hub_too_old'))
-            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('secondary'))
-            .maxFontScale(Tokens.typeMaxScale('secondary'))
-            .fontColor(Colors.ink)
-            .layoutWeight(1)
-            .id('shell.hub_compat.message')
+          Row() {
+            this.hubCompatMessage(false)
+          }.layoutWeight(1)
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
@@ -174,15 +328,7 @@ export struct ShellOverlayHost {
             .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
             .onClick(() => this.openSettings())
             .id('shell.hub_compat.update')
-          Button(tr('hub_compat_recheck'), { buttonStyle: ButtonStyleMode.TEXTUAL })
-            .constraintSize({ minHeight: Tokens.controlBar })
-            .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('label'))
-            .maxFontScale(Tokens.typeMaxScale('label'))
-            .fontColor(Colors.link)
-            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-            .onClick(() => this.retry())
-            .id('shell.hub_compat.recheck')
+          this.hubCompatRecheckButton()
           Button(tr('hub_compat_dismiss'), { buttonStyle: ButtonStyleMode.TEXTUAL })
             .constraintSize({ minHeight: Tokens.controlBar })
             .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
@@ -203,8 +349,8 @@ export struct ShellOverlayHost {
       .borderRadius(Tokens.radiusCard)
       .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.working, radius: Tokens.radiusCard })
       .shadow(PhoneStyle.floatingElevation(this.environment.dark))
-      .id('shell.hub_compat.banner')
     }
+    }.width('100%').id('shell.hub_compat.banner')
   }
 
   build() {
@@ -229,7 +375,12 @@ export struct ShellOverlayHost {
           reconnecting: !!this.model.profile.id && !this.model.demo && !this.model.connected && this.model.hubCompat === 'ok',
           topOffset: this.isWide ? 14 : Math.max(58, this.compactNavInset + 56),
           dockedBottom: !this.isWide,
-          bottomOffset: this.toastBottomOffset
+          bottomOffset: this.toastBottomOffset,
+          consoleActive: !!this.model.profile.id && !this.hideHubCompatBanner,
+          consoleSection: this.model.section,
+          consoleMainBadge: this.consoleMainBadge,
+          consoleAgentsBadge: this.consoleAgentsBadge,
+          onSelectConsoleTab: (tab: AgentConsoleTab) => this.onSelectConsoleTab(tab)
         })
       }
       .width('100%')
@@ -267,29 +418,30 @@ export struct ShellOverlayHost {
         .zIndex(40)
       }
 
-      if (this.model.profile.id && !this.urgentCalls.overlayVisible &&
-        ((this.deviceState.voiceActive && !this.viewingActiveVoiceChat) ||
-          this.urgentCalls.hasMinimizedCall() ||
-          this.urgentCalls.remoteLiveCalls().length > 0 ||
-          (['opening', 'still_opening', 'binding'].includes(this.deviceState.starterCallPhase) && !this.deviceState.voiceActive))) {
+      if (this.isCallPillActive()) {
         Column() {
-          CallReturnPill({
-            showVoicePill: this.deviceState.voiceActive && !this.viewingActiveVoiceChat,
-            onReturnVoice: () => this.onReturnVoice(),
-            onReturnUrgent: () => {
-              if (this.urgentCalls.activeReviewId) {
-                this.onReturnWeeklyReview(this.urgentCalls.activeReviewId, this.urgentCalls.activeReviewCallId);
-              } else {
-                this.urgentCalls.restore();
+          Scroll() {
+            CallReturnPill({
+              showVoicePill: this.deviceState.voiceActive && !this.viewingActiveVoiceChat,
+              onReturnVoice: () => this.onReturnVoice(),
+              onReturnUrgent: () => {
+                if (this.urgentCalls.activeReviewId) {
+                  this.onReturnWeeklyReview(this.urgentCalls.activeReviewId, this.urgentCalls.activeReviewCallId);
+                } else {
+                  this.urgentCalls.restore();
+                }
+              },
+              onEndRemoteLiveCall: (callId: string) => {
+                this.urgentCalls.endLiveCall(this.model, callId).catch(() => {});
               }
-            },
-            onEndRemoteLiveCall: (callId: string) => {
-              this.urgentCalls.endLiveCall(this.model, callId).catch(() => {});
-            }
-          })
+            })
+          }
+          .constraintSize({ maxHeight: this.environment.windowHeightPx > 0 ? this.callClearance.callHeightVp : '100%' })
+          .scrollBar(BarState.Off)
+          .clip(true)
         }
         .width('100%')
-        .padding({ left: Tokens.page, right: Tokens.page, top: this.isWide ? (this.model.demo ? 46 : 12) : Math.max(52, this.compactNavInset + 50) })
+        .padding(this.computeCallReturnPillTopPadding())
         .alignItems(HorizontalAlign.Center)
         .position({ x: 0, y: 0 })
         .hitTestBehavior(HitTestMode.Transparent)

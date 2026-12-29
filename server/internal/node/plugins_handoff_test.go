@@ -6,19 +6,16 @@ import (
 	"errors"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/imessagewire"
+	"github.com/nwverse/persona/server/internal/node/localext/program"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// handoffPackage is testPackage built under the imessage id: testPackage fixes the package id to "notes", while the
-// hand-off takes the built-in program's id (#16271). The tarball's embedded manifest id is not what the node starts
-// (the start names id and command), so only the program id changes.
+// handoffPackage builds testPackage under the imessage id; the start names id and command, so only the program id changes.
 func handoffPackage(t *testing.T, version string) (proto.PluginNodeProgram, []byte) {
 	t.Helper()
 	prog, pkg := testPackage(t, version)
@@ -26,7 +23,7 @@ func handoffPackage(t *testing.T, version string) (proto.PluginNodeProgram, []by
 	return prog, pkg
 }
 
-// handoffStart is startParams for the imessage id running the fake connector mode (runTestPlugin's "imessage").
+// handoffStart is startParams for the imessage id running the fake connector mode.
 func handoffStart(version, mode string) proto.PluginNodeStart {
 	s := startParams(version, mode)
 	s.ID = imessagewire.ID
@@ -34,7 +31,7 @@ func handoffStart(version, mode string) proto.PluginNodeStart {
 	return s
 }
 
-// handoffCall invokes plugin.node.call {id: imessage, method} and returns the answer's raw JSON.
+// handoffCall invokes plugin.node.call for imessage and returns the answer's raw JSON.
 func handoffCall(t *testing.T, n *Node, method string, params json.RawMessage) (json.RawMessage, error) {
 	t.Helper()
 	res, err := pluginCall(t, n, "plugin.node.call", proto.PluginNodeCall{
@@ -53,7 +50,7 @@ func handoffCall(t *testing.T, n *Node, method string, params json.RawMessage) (
 	return raw, nil
 }
 
-// packageConnectorList is the fake package's connector.list answer (plugins_test.go's runTestPlugin "imessage" mode).
+// packageConnectorList asserts the fake package's one running Messages connector and returns its row.
 func packageConnectorList(t *testing.T, raw json.RawMessage) map[string]any {
 	t.Helper()
 	var got struct {
@@ -72,12 +69,12 @@ func packageConnectorList(t *testing.T, raw json.RawMessage) map[string]any {
 	return c
 }
 
-// TestPluginIMessageHandoff covers T16271-3: an installed package of id imessage takes over the built-in program while
-// its lease is live; the built-in answers otherwise; RPC codes pass through; the legacy connector.* names route too.
+// TestPluginIMessageHandoff covers package takeover while its lease is live, built-in fallback, RPC codes and legacy routing.
 func TestPluginIMessageHandoff(t *testing.T) {
 	n, events := pluginTestNode(t)
-	ph := n.plugins()
-	t.Cleanup(func() { ph.stop(imessagewire.ID) })
+	t.Cleanup(func() {
+		_, _ = pluginCall(t, n, "plugin.node.stop", map[string]string{"id": imessagewire.ID})
+	})
 
 	// A trimmed node can accept a lease without advertising a local reader.
 	info := n.info(context.Background())
@@ -180,7 +177,8 @@ func TestPluginIMessageHandoff(t *testing.T) {
 	if err := put(t, n, prog, pkg); err != nil {
 		t.Fatal(err)
 	}
-	if startRes, err := pluginCall(t, n, "plugin.node.start", handoffStart("1.0.0", "imessage")); err != nil {
+	restart := handoffStart("1.0.0", "imessage") // keep the default long lease while the process comes up
+	if startRes, err := pluginCall(t, n, "plugin.node.start", restart); err != nil {
 		t.Fatal(err)
 	} else if st := startRes.(proto.PluginNodeState); st.State != "running" {
 		t.Fatalf("imessage package restart: %+v", st)
@@ -190,12 +188,16 @@ func TestPluginIMessageHandoff(t *testing.T) {
 	} else {
 		packageConnectorList(t, raw)
 	}
-	ph.now = func() time.Time { return time.Now().Add(2 * time.Hour) }
-	ph.expireLeases()
-	ph.now = time.Now
-	if st := ph.status().Programs; len(st) != 1 || st[0].State != pluginLeaseExpired {
-		t.Fatalf("lease expiry status: %+v", st)
+	// Only shorten the lease after takeover is confirmed, so a loaded host cannot expire the run during startup.
+	if _, err := pluginCall(t, n, "plugin.node.renew", proto.PluginNodeRenew{
+		IDs: []proto.PluginNodeExtensionID{imessagewire.ID}, LeaseSeconds: 2,
+	}); err != nil {
+		t.Fatal(err)
 	}
+	waitFor(t, "the package lease to expire", func() bool {
+		st := pluginStatus(t, n)
+		return len(st.Programs) == 1 && st.Programs[0].State == program.StateLeaseExpired
+	})
 	raw, err = handoffCall(t, n, "connector.list", nil)
 	if err != nil {
 		t.Fatalf("built-in after lease expiry: %v", err)
@@ -203,103 +205,4 @@ func TestPluginIMessageHandoff(t *testing.T) {
 	if string(raw) != `{"connectors":[]}` {
 		t.Fatalf("built-in answer after lease expiry: %s", raw)
 	}
-}
-
-// TestNodePrivacyEnv is the pure table behind the node programs' macOS privacy attribution (#16271).
-func TestNodePrivacyEnv(t *testing.T) {
-	for _, c := range []struct {
-		name               string
-		goos, via, program string
-		want               []string
-	}{
-		{name: "linux nothing", goos: "linux", via: "launchd", program: "/usr/local/bin/persona-node", want: nil},
-		{name: "windows nothing", goos: "windows", via: "", program: `C:\persona\persona-node.exe`, want: nil},
-		{name: "darwin ssh both", goos: "darwin", via: "ssh", program: "/usr/local/bin/persona-node",
-			want: []string{"PERSONA_NODE_VIA=ssh", "PERSONA_NODE_PRIVACY_PROGRAM=/usr/local/bin/persona-node"}},
-		{name: "darwin launchd both", goos: "darwin", via: "launchd", program: "/Users/me/Library/LaunchAgents/com.persona.node.plist",
-			want: []string{"PERSONA_NODE_VIA=launchd", "PERSONA_NODE_PRIVACY_PROGRAM=/Users/me/Library/LaunchAgents/com.persona.node.plist"}},
-		{name: "darwin unknown via program only", goos: "darwin", via: "", program: "/usr/local/bin/persona-node",
-			want: []string{"PERSONA_NODE_PRIVACY_PROGRAM=/usr/local/bin/persona-node"}},
-		{name: "darwin known via empty program", goos: "darwin", via: "ssh", program: "",
-			want: []string{"PERSONA_NODE_VIA=ssh"}},
-		{name: "darwin both unknown", goos: "darwin", via: "", program: "", want: nil},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			got := nodePrivacyEnv(c.goos, c.via, c.program)
-			if !slices.Equal(got, c.want) {
-				t.Fatalf("nodePrivacyEnv(%q, %q, %q) = %v, want %v", c.goos, c.via, c.program, got, c.want)
-			}
-		})
-	}
-}
-
-// TestPluginHandoffCallHandoffLockedExpiry is the regression for the data race found after #22643 (Refs #16271):
-// callHandoff read pluginRun.expired without ph.mu while expireLeases writes it under ph.mu, so a stale read could
-// call a package that is being stopped instead of falling back to the built-in reader. The run and the flag must be
-// snapshotted under ph.mu. Run with `go test -race`: readers call callHandoff in a tight loop while the expirer
-// re-arms the flag under ph.mu and runs the real expireLeases writer. On the unlocked code the race detector reports
-// the read at plugins_run.go's callHandoff against the locked expiry writes; the locked snapshot is clean.
-func TestPluginHandoffCallHandoffLockedExpiry(t *testing.T) {
-	n, events := pluginTestNode(t)
-	ph := n.plugins()
-	t.Cleanup(func() { ph.stop(imessagewire.ID) })
-
-	prog, pkg := handoffPackage(t, "1.0.0")
-	if err := put(t, n, prog, pkg); err != nil {
-		t.Fatal(err)
-	}
-	st, err := ph.start(context.Background(), handoffStart("1.0.0", "imessage"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st.State != "running" {
-		t.Fatalf("imessage package start: %+v", st)
-	}
-	waitWithin(t, 30*time.Second, "the hand-off package's ready event", func() bool {
-		return strings.Contains(events(), `plugin.node.event {"id":"imessage","event":"imessage.ready"`)
-	})
-
-	const readers = 8
-	const expiryRounds = 1000
-	stop := make(chan struct{})
-	rctx, rcancel := context.WithCancel(context.Background())
-	defer rcancel()
-	var readerWG sync.WaitGroup
-	for range readers {
-		readerWG.Add(1)
-		go func() {
-			defer readerWG.Done()
-			for {
-				select {
-				case <-stop:
-					return
-				default:
-				}
-				// Errors are expected while the lease expires and the package is stopped; the race is the target.
-				_, _, _ = ph.callHandoff(rctx, proto.PluginNodeCall{ID: proto.PluginNodeExtensionID(imessagewire.ID), Method: "connector.list"})
-			}
-		}()
-	}
-
-	expirerDone := make(chan struct{})
-	go func() {
-		defer close(expirerDone)
-		// A clock two hours ahead makes the run due on every expireLeases pass; the flag is re-armed under ph.mu so
-		// the production writer performs the locked expired=true write repeatedly against the readers.
-		future := time.Now().Add(2 * time.Hour)
-		ph.now = func() time.Time { return future }
-		for range expiryRounds {
-			ph.mu.Lock()
-			if r := ph.running[imessagewire.ID]; r != nil {
-				r.expired = false
-			}
-			ph.mu.Unlock()
-			ph.expireLeases()
-		}
-		ph.now = time.Now
-		close(stop)
-	}()
-	<-expirerDone
-	rcancel()
-	readerWG.Wait()
 }

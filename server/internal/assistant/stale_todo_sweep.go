@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
 	"github.com/nwverse/persona/server/internal/assistant/todo/radar"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -62,11 +62,11 @@ func (s *Service) sweepStaleTodos(ctx context.Context, now time.Time) {
 		if _, waitingOwner := ownerAsks[t.ID]; waitingOwner {
 			continue
 		}
-		if minutes >= int(thresholds.Owner/time.Minute) {
+		if minutes >= int(thresholds.Owner/time.Minute) && !strings.HasPrefix(key, radar.OpenWaitKeyPrefix) {
 			s.escalateStaleTodoOwner(ctx, t, key)
 			continue
 		}
-		if _, readable, _ := s.askCopyReadable(t.ID); !readable {
+		if _, readable, _ := s.accept.Read(t.ID); !readable {
 			s.logf("stale todo: acceptance ledger is unreadable; defer scan")
 			return
 		}
@@ -104,7 +104,7 @@ func (s *Service) staleScheduledTodoIDs(ctx context.Context, now time.Time) (map
 	if err != nil {
 		return nil, err
 	}
-	return schedule.OwnedTodoIDs(tasks, runs, now, s.location(ctx)), nil
+	return livesnapshot.OwnedTodoIDs(tasks, runs, now, s.location(ctx)), nil
 }
 
 // staleQueuedTodoIDs returns plan tasks with a live queue record. A queued start already has a concrete next attempt
@@ -149,7 +149,7 @@ func (s *Service) staleTodoSignalCurrent(ctx context.Context, g superviseSignal,
 	if _, waitingOwner := s.todoAsks(ctx)[t.ID]; waitingOwner {
 		return false, nil
 	}
-	if _, readable, _ := s.askCopyReadable(t.ID); !readable {
+	if _, readable, _ := s.accept.Read(t.ID); !readable {
 		return false, errStaleAcceptanceUnreadable
 	}
 	queued, err := s.staleQueuedTodoIDs(ctx)

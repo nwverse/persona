@@ -1,7 +1,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { t } from "../i18n";
 import { credentialOwner, onCredentialChange, subscribeCredentialOwner } from "./api";
-import { base64File, releaseAttachments } from "./attachments";
+import { base64File, releaseAttachments } from "./attachment-reads";
 import { forgetImageDraftMarker, hasImageDraft, imageDraftMarkers, imageDraftOwner, imageDraftPrefix } from "./composer-images-index";
 import { conversationDeletionScope, conversationKeyDeleted, onConversationDeleted } from "./conversation-deleted";
 import type { DraftImage } from "./drafts";
@@ -9,6 +9,7 @@ import { uuid } from "./format";
 import type { EditedImage } from "./image-edit";
 import type { PictureSlice } from "./image-slices";
 import { MountReferences } from "./mount-references";
+import { registerSignInPreserver } from "./sign-in-preservation";
 
 export interface Attachment extends DraftImage {
   id: string;
@@ -16,6 +17,8 @@ export interface Attachment extends DraftImage {
   edited?: EditedImage;
   /** A picked file can have a full-size original and a smaller send payload. */
   original?: Blob;
+  /** Full-resolution rendered markup blob when edited (uploaded as the preserved original). */
+  editedOriginal?: Blob;
   /** A long picture cut into slices (#35106): the pictures sent, in reading order (`data` is the first). */
   slices?: PictureSlice[];
   /** How many slices it was cut into; more than `slices` when only the first ones fit the message. */
@@ -108,6 +111,8 @@ interface ImageMemoryLimits {
 let memoryLimits: ImageMemoryLimits = { maxDrafts: 30, maxBytes: 64 * 1024 * 1024 };
 const drafts = new Map<string, ImageDraft>();
 const preparingDrafts = new Map<string, PreparingDraft>();
+const diskWrites = new Set<Promise<unknown>>();
+const dirty = new Set<string>();
 const preparingKeys = new Map<string, string>();
 const tileOrder = new Map<string, number>();
 let tileSeq = 0;
@@ -274,19 +279,30 @@ function putDraft(key: string, images: Attachment[]): ImageDraft {
 }
 
 // A later mutation supersedes both reads and writes, even if the draft is empty again by the time the read returns.
-async function withDisk(key: string, draft: ImageDraft, work: (store: Awaited<ReturnType<typeof loadDisk>>, current: () => boolean) => Promise<void>) {
-  const current = () => drafts.get(key)?.generation === draft.generation && scope() === draft.scope;
-  draft.pending++;
-  try {
-    const store = await loadDisk();
-    if (current()) await work(store, current);
-  } catch {
-    // Storage is optional. The live draft is still usable.
-  } finally {
-    draft.pending--;
-    if (!draft.images.length && drafts.get(key) === draft) drafts.delete(key);
-    trimComposerImageMemory();
-  }
+function withDisk(key: string, draft: ImageDraft, work: (store: Awaited<ReturnType<typeof loadDisk>>, current: () => boolean) => Promise<boolean | void>): Promise<boolean> {
+  const run = (async () => {
+    const current = () => drafts.get(key)?.generation === draft.generation && scope() === draft.scope;
+    draft.pending++;
+    let ok = true;
+    try {
+      const store = await loadDisk();
+      if (current()) {
+        const saved = await work(store, current);
+        if (saved === false) ok = false;
+      }
+    } catch {
+      ok = false;
+      // Storage is optional. The live draft is still usable.
+    } finally {
+      draft.pending--;
+      if (!draft.images.length && drafts.get(key) === draft) drafts.delete(key);
+      trimComposerImageMemory();
+    }
+    return ok;
+  })();
+  diskWrites.add(run);
+  void run.finally(() => diskWrites.delete(run));
+  return run;
 }
 
 export function hydrateComposerImages(key: string) {
@@ -306,8 +322,8 @@ export function hydrateComposerImages(key: string) {
     draft.images = images;
     emit();
   });
-  draft.hydration = hydration;
-  return hydration;
+  draft.hydration = hydration.then(() => undefined);
+  return draft.hydration;
 }
 
 export function useComposerImages(key: string | null): Attachment[] {
@@ -325,7 +341,10 @@ function put(key: string, images: Attachment[]) {
   if (!images.length && !drafts.has(key) && !hasImageDraft(key)) return;
   if (!images.length) forgetImageDraftMarker(key);
   const draft = putDraft(key, images);
-  void withDisk(key, draft, (store, current) => store.writeImageDraft(key, images, current));
+  dirty.add(key);
+  void withDisk(key, draft, (store, current) => store.writeImageDraft(key, images, current)).then((ok) => {
+    if (ok && drafts.get(key)?.generation === draft.generation) dirty.delete(key);
+  });
   trimComposerImageMemory();
   emit();
 }
@@ -339,9 +358,24 @@ export function setComposerImages(key: string, images: Attachment[]) {
   if (preparingDrafts.has(key)) {
     for (const image of images) if (!tileOrder.has(image.id)) tileOrder.set(image.id, ++tileSeq);
   }
+  const keepIds = new Set(images.map((image) => image.id));
   releaseAttachments(previous, new Set(images.flatMap(({ url, edited }) => edited ? [url, edited.source] : [url])));
-  pruneTileOrder(previous, new Set(images.map((image) => image.id)));
+  pruneTileOrder(previous, keepIds);
+  for (const old of previous) if (!keepIds.has(old.id)) onImageRemoved?.(old.id);
   put(key, images);
+}
+
+let onImageRemoved: ((id: string) => void) | undefined;
+/** Registers a cleanup hook called when an attachment leaves a draft (used by lazy image-originals). */
+export function setComposerImageRemovedHook(fn: (id: string) => void) {
+  onImageRemoved = fn;
+}
+
+/** Ensure the current attachment snapshot is on its way to disk before a page-hide or deferred reload. */
+export function flushComposerImages(key: string) {
+  const images = getComposerImages(key);
+  // A hide event is frequent; rewrite IndexedDB only when this draft has a mutation that has not been committed.
+  if (images.length && dirty.has(key)) put(key, images);
 }
 
 export function moveComposerImages(from: string, to: string) {
@@ -434,12 +468,26 @@ function clearOwner() {
   preparingKeys.clear();
   tileOrder.clear();
   sending.clear();
+  dirty.clear();
   if (disk || imageDraftMarkers().length) {
     const owner = imageDraftOwner();
     void loadDisk().then((store) => store.removeOtherImageOwners(owner)).catch(() => {});
   }
   if (changed) emit();
 }
+
+registerSignInPreserver({
+  flush() {
+    for (const key of [...drafts.keys()]) flushComposerImages(key);
+  },
+  hasWork() {
+    return preparingDrafts.size > 0 || [...drafts.values()].some((draft) => draft.images.length > 0) || imageDraftMarkers().length > 0;
+  },
+  pending: async () => {
+    const results = await Promise.allSettled([...diskWrites]);
+    return results.some((result) => result.status === "rejected" || result.value === false) ? false : true;
+  },
+});
 
 if (typeof window === "undefined") onCredentialChange(clearOwner);
 else {
@@ -483,6 +531,6 @@ else {
       nextDraft.images = hydrated;
       emit();
     });
-    nextDraft.hydration = hydration;
+    nextDraft.hydration = hydration.then(() => undefined);
   });
 }

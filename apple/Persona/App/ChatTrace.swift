@@ -1,6 +1,9 @@
 import Foundation
 import PersonaKit
 import PersonaWire
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// What a chat last went through, in its structure only (#3783): the batches that came in (how many, which lines, what
 /// the store did with them), when the streamed text started and was cleared, and how the end of the chat was drawn
@@ -10,21 +13,53 @@ import PersonaWire
 /// Kept on disk (a few chats, the newest lines of each), so it outlives the app being closed.
 @MainActor
 final class ChatTrace {
-    static let shared = ChatTrace()
+    static let shared = ChatTrace(observeLifecycle: true)
     static let limit = 240
     private static let chats = 4
     private static let file = "chat-trace"
 
     private var trace: [String: [String]]
     private var order: [String]
-    private let saver = Debouncer(.seconds(2))
+    private let saver: Throttle
+    private let folder: URL?
     private let clock: () -> Date
+    private var dirty = false
+    nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
 
-    init(load: Bool = true, clock: @escaping () -> Date = { .now }) {
-        let saved = load ? StateCache.load(Self.file, as: Saved.self) : nil
+    init(load: Bool = true, folder: URL? = nil, saveGap: Duration = .seconds(30),
+         observeLifecycle: Bool = false, clock: @escaping () -> Date = { .now }) {
+        let saved = load ? StateCache.load(Self.file, as: Saved.self, in: folder) : nil
         trace = saved?.trace ?? [:]
         order = saved?.order ?? []
+        self.folder = folder
+        self.saver = Throttle(gap: saveGap)
         self.clock = clock
+        #if canImport(UIKit)
+        if observeLifecycle {
+            let asyncNames: [Notification.Name] = [
+                UIApplication.willResignActiveNotification,
+                UIApplication.didEnterBackgroundNotification,
+            ]
+            for name in asyncNames {
+                let token = NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { @Sendable [weak self] _ in
+                    MainActor.assumeIsolated { self?.flush() }
+                }
+                observers.append(token)
+            }
+            let terminateToken = NotificationCenter.default.addObserver(
+                forName: UIApplication.willTerminateNotification, object: nil, queue: .main
+            ) { @Sendable [weak self] _ in
+                MainActor.assumeIsolated { self?.flushSync() }
+            }
+            observers.append(terminateToken)
+        }
+        #endif
+    }
+
+    deinit {
+        for token in observers {
+            NotificationCenter.default.removeObserver(token)
+        }
     }
 
     nonisolated private struct Saved: Codable, Sendable {
@@ -43,8 +78,27 @@ final class ChatTrace {
         order.removeAll { $0 == path }
         order.append(path)
         while order.count > Self.chats { trace[order.removeFirst()] = nil }
+        dirty = true
+        saver.run { [weak self] in
+            guard let self else { return }
+            self.dirty = false
+            let saved = Saved(trace: self.trace, order: self.order)
+            StateCache.saveIfChanged(Self.file, saved, in: self.folder)
+        }
+    }
+
+    /// Writes any pending throttled trace update to disk immediately (leaving identical JSON untouched).
+    func flush() {
+        saver.flush()
+    }
+
+    /// Synchronous last-chance flush on process termination when unpersisted trace edits exist.
+    func flushSync() {
+        saver.cancel()
+        guard dirty else { return }
+        dirty = false
         let saved = Saved(trace: trace, order: order)
-        saver.run { StateCache.save(Self.file, saved) }
+        StateCache.saveNow(Self.file, saved, in: folder)
     }
 
     /// The trace of `key`'s chat, oldest first.
@@ -68,6 +122,7 @@ final class ChatTrace {
         let range = seqs.min().map { lo in "\(lo)-\(seqs.max() ?? lo)" } ?? "-"
         let kinds = Dictionary(grouping: items, by: { kindCode($0) }).map { "\($0.key)\($0.value.count)" }.sorted().joined(separator: ",")
         return "items n=\(items.count) seq=\(range) [\(kinds)] span=\(span.from.map(String.init) ?? "end")..\(span.to.map(String.init) ?? "?")"
+            + (span.committedToSeq.map { " committed=\($0)" } ?? "")
             + (backlog ? " backlog" : "") + " gap=\(gap) covered=\(covered) resets=\(resets)"
     }
 
@@ -100,6 +155,9 @@ final class ChatTrace {
     static func code(_ line: ChatLine) -> String {
         switch line.content {
         case .supervision(_, let trace, let live, let source): "\(source == nil ? "supervision" : "background")(\(trace.count)\(live ? ",live" : ""))"
+        case .backgroundGroup(_, let members, let live, let summary): "bg-group(\(summary.total),\(members.count)\(live ? ",live" : ""))"
+        case .backgroundFold(let item): "bg-fold(\(item.fold?.roundCount ?? 1))"
+        case .backgroundFoldStatus: "bg-fold-status"
         case .supervisionInput(let item): "supervision-input\(item.seq)"
         case .collaboration(let activity): "collaboration\(activity.call.use.seq)"
         case .row(let r):
@@ -110,7 +168,9 @@ final class ChatTrace {
             case .tools(let steps): "tools\(steps.count)"
             case .notice(let i): (i.wake == true ? "wake" : "n") + "\(i.seq)"
             case .image(let i): "img\(i.seq)"
+            case .page(let i): "page\(i.seq)"
             case .recap(let i): "recap\(i.seq)"
+            case .backgroundFold(let i): "bg\(i.seq)"
             }
         case .work(_, let items, let live, _, _): "work(\(items.count)\(live ? ",live" : ""))"
         case .userImages(_, let items): "photos\(items.count)"

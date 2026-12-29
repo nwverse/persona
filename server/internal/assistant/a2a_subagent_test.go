@@ -13,16 +13,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+func subagentChecked(s *Service, machine, sid string) bool {
+	return len(s.fleet.subagents.MissingChecked(machine, []string{sid})) == 0
+}
+
 // Verifies default-enabled cross-machine & same-machine cross-harness A2A subagent launches,
 // config opt-outs, permission_mode capping, durable subagent provenance across restarts,
-// peer preservation, and relaypriority.A2ADiscoverable vs a2aTaskEndpointAllowed decoupling without Postgres.
+// peer preservation, and relaypriority.A2ADiscoverable vs A2ATaskEndpointAllowed decoupling without Postgres.
 func TestA2ADefaultSubagentFlowWithoutPostgres(t *testing.T) {
 	s, h, st, parent, peer := memA2AFixture(t)
 	ctx := t.Context()
@@ -85,21 +88,8 @@ func TestA2ADefaultSubagentFlowWithoutPostgres(t *testing.T) {
 		t.Fatalf("same-machine launch permission_mode not honored: %+v", h.starts)
 	}
 
-	// 3. Permission policy: every proto.PermissionModes member is explicitly ranked; "auto" is never
-	// treated as "plan", unknown modes fail closed, and prompting attestation caps at "default".
-	for _, m := range proto.PermissionModes {
-		rank, ok := dispatchcap.PermissionModeRank(m)
-		if !ok {
-			t.Fatalf("proto.PermissionModes entry %q missing from a2aPermissionRank", m)
-		}
-		if (m == "plan") != (rank == 0) {
-			t.Fatalf("mode %q rank=%d, only plan may have rank 0", m, rank)
-		}
-	}
-	if _, ok := dispatchcap.PermissionModeRank("unknown_mode"); ok {
-		t.Fatal("unknown permission mode must fail closed")
-	}
-	// Prompting attestation allows "default" but rejects "acceptEdits", "auto", and "bypassPermissions".
+	// 3. Permission policy (each mode's rank: dispatchcap's TestPermissionModeRank): prompting attestation caps at
+	// "default", allowing it but rejecting "acceptEdits", "auto", and "bypassPermissions".
 	for _, mode := range []string{"acceptEdits", "auto", "bypassPermissions", "dontAsk"} {
 		rawMode, _ := json.Marshal(map[string]any{
 			"machine_id": "box", "cwd": "/code/app", "permission_mode": mode,
@@ -145,7 +135,7 @@ func TestA2ADefaultSubagentFlowWithoutPostgres(t *testing.T) {
 	st.rows[tk.ID] = oldRow
 	st.mu.Unlock()
 	restarted := New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)})
-	subRef := tk.target()
+	subRef := tk.Target()
 	boxRows := []proto.Session{
 		{MachineID: peer.Machine, SessionID: peer.Session, Status: proto.StatusIdle, Agent: "pi",
 			SourceKind: "runtime", Capabilities: &proto.SessionCapabilities{Send: true, Read: true}},
@@ -424,13 +414,11 @@ func TestSubagentCheckedWarmRefreshZeroQueriesAndPerMachinePrune(t *testing.T) {
 
 	// Pass 3: removing live-2 from mac prunes only mac/live-2 while keeping mac/arch-1, mac/sub-1, and box/box-live-1.
 	_ = buildComplete([]string{"live-1", "sub-1"}, []string{"arch-1"})
-	s.fleet.subagentsMu.RLock()
-	_, macLive1 := s.fleet.subagentsChecked["mac"]["live-1"]
-	_, macLive2 := s.fleet.subagentsChecked["mac"]["live-2"]
-	_, macArch1 := s.fleet.subagentsChecked["mac"]["arch-1"]
-	_, macSub1 := s.fleet.subagentsChecked["mac"]["sub-1"]
-	_, boxLive1 := s.fleet.subagentsChecked["box"]["box-live-1"]
-	s.fleet.subagentsMu.RUnlock()
+	macLive1 := subagentChecked(s, "mac", "live-1")
+	macLive2 := subagentChecked(s, "mac", "live-2")
+	macArch1 := subagentChecked(s, "mac", "arch-1")
+	macSub1 := subagentChecked(s, "mac", "sub-1")
+	boxLive1 := subagentChecked(s, "box", "box-live-1")
 	if !macLive1 || macLive2 || !macArch1 || !macSub1 || !boxLive1 {
 		t.Fatalf("per-machine prune state wrong: macLive1=%v macLive2=%v macArch1=%v macSub1=%v boxLive1=%v",
 			macLive1, macLive2, macArch1, macSub1, boxLive1)
@@ -505,9 +493,7 @@ func TestLegacySpawnedSubagentLoadsWithoutInitializingTodos(t *testing.T) {
 	if rows[0].IsSubagent {
 		t.Fatalf("expected transient error to leave link unloaded, got %+v", rows[0].Hierarchy)
 	}
-	s.fleet.subagentsMu.RLock()
-	loadedAfterErr := s.fleet.subagentsLegacyLoaded
-	s.fleet.subagentsMu.RUnlock()
+	loadedAfterErr := s.fleet.subagents.LegacyLoaded()
 	if loadedAfterErr {
 		t.Fatal("subagentsLegacyLoaded became true despite ListAllTodoAgents error")
 	}
@@ -746,15 +732,13 @@ func TestSubagentCheckedRetainsArchivedAcrossPublishAndRefresh(t *testing.T) {
 	d.setSessions("mac", prunedRows)
 	s.publishList("mac")
 
-	s.fleet.subagentsMu.RLock()
-	_, hasLive0 := s.fleet.subagentsChecked["mac"]["live-000"]
-	_, hasLive1 := s.fleet.subagentsChecked["mac"]["live-001"]
-	_, hasSub1 := s.fleet.subagentsChecked["mac"]["sub-1"]
-	_, hasListedArch := s.fleet.subagentsChecked["mac"]["listed-arch-000"]
-	_, hasTailArch := s.fleet.subagentsChecked["mac"]["tail-arch-000"]
-	_, hasTailRestored := s.fleet.subagentsChecked["mac"]["tail-restored-1"]
-	_, hasBoxLive := s.fleet.subagentsChecked["box"]["box-live-1"]
-	s.fleet.subagentsMu.RUnlock()
+	hasLive0 := subagentChecked(s, "mac", "live-000")
+	hasLive1 := subagentChecked(s, "mac", "live-001")
+	hasSub1 := subagentChecked(s, "mac", "sub-1")
+	hasListedArch := subagentChecked(s, "mac", "listed-arch-000")
+	hasTailArch := subagentChecked(s, "mac", "tail-arch-000")
+	hasTailRestored := subagentChecked(s, "mac", "tail-restored-1")
+	hasBoxLive := subagentChecked(s, "box", "box-live-1")
 	if !hasLive0 || hasLive1 || !hasSub1 || !hasListedArch || !hasTailArch || !hasTailRestored || !hasBoxLive {
 		t.Fatalf("prune state mismatch after live removal: live0=%v live1=%v sub1=%v listedArch=%v tailArch=%v tailRestored=%v boxLive=%v",
 			hasLive0, hasLive1, hasSub1, hasListedArch, hasTailArch, hasTailRestored, hasBoxLive)
@@ -773,10 +757,8 @@ func TestSubagentCheckedRetainsArchivedAcrossPublishAndRefresh(t *testing.T) {
 	s.agentArchives.unlock()
 	s.publishList("mac")
 
-	s.fleet.subagentsMu.RLock()
-	_, hasRemovedTailArch := s.fleet.subagentsChecked["mac"]["tail-arch-002"]
-	_, stillHasTailArch := s.fleet.subagentsChecked["mac"]["tail-arch-000"]
-	s.fleet.subagentsMu.RUnlock()
+	hasRemovedTailArch := subagentChecked(s, "mac", "tail-arch-002")
+	stillHasTailArch := subagentChecked(s, "mac", "tail-arch-000")
 	if hasRemovedTailArch || !stillHasTailArch {
 		t.Fatalf("removed archive tail entry prune mismatch: removed=%v kept=%v", hasRemovedTailArch, stillHasTailArch)
 	}
@@ -814,12 +796,12 @@ func TestInterruptConvergesWaitingA2ATask(t *testing.T) {
 	s, h, st, parent, peer := memA2AFixture(t)
 	ctx := t.Context()
 	task := &a2aTask{
-		A2ARow:  db.A2ARow{ID: randomHex(16), Owner: parent.Owner, Request: "req-interrupt-converge", Context: randomHex(16), TargetMachine: peer.Machine, TargetSession: peer.Session, SourceMachine: parent.Ref.Machine, SourceSession: parent.Ref.Session},
-		a2aBody: a2aBody{Wake: true, Launch: &a2aLaunch{CWD: "/code/app", Subagent: true, Pending: false}},
+		A2ARow:   db.A2ARow{ID: randomHex(16), Owner: parent.Owner, Request: "req-interrupt-converge", Context: randomHex(16), TargetMachine: peer.Machine, TargetSession: peer.Session, SourceMachine: parent.Ref.Machine, SourceSession: parent.Ref.Session},
+		TaskBody: a2aBody{Wake: true, Launch: &a2aLaunch{CWD: "/code/app", Subagent: true, Pending: false}},
 	}
-	task.append(a2aEvent{ID: "m1", Kind: "message", Text: "do the work", State: a2aSubmitted, Delivery: a2aDelivered})
-	task.append(a2aEvent{ID: "auth1", Kind: "status", State: a2aAuth, Text: "waiting for an interaction in Persona", Delivery: a2aQueued})
-	body, err := json.Marshal(task.a2aBody)
+	task.Append(a2aEvent{ID: "m1", Kind: "message", Text: "do the work", State: a2aSubmitted, Delivery: a2aDelivered})
+	task.Append(a2aEvent{ID: "auth1", Kind: "status", State: a2aAuth, Text: "waiting for an interaction in Persona", Delivery: a2aQueued})
+	body, err := json.Marshal(task.TaskBody)
 	if err != nil {
 		t.Fatal(err)
 	}

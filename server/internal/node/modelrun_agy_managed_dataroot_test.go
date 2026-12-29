@@ -1,3 +1,5 @@
+//go:build !node_shard || node_runtime
+
 package node
 
 import (
@@ -10,8 +12,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/agentexec/agy"
-	"github.com/nwverse/persona/server/internal/node/agygeminidir"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agygeminidir"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -202,15 +205,15 @@ func TestModelRunAgyWarmManagedConfigDirAndHome(t *testing.T) {
 		}
 
 		// Verify file-token storage env is enabled because acct2Data has antigravity-oauth-token even though default has none.
-		key, launch, req, ok, err := fx.node.agyWarmKeyFor(context.Background(), proto.ModelRunParams{Launcher: "agy-home"}, false)
+		key, launch, req, ok, err := fx.node.agyRuns().agyWarmKeyFor(context.Background(), proto.ModelRunParams{Launcher: "agy-home"}, false)
 		if err != nil || !ok {
 			t.Fatalf("agyWarmKeyFor failed: ok=%v err=%v", ok, err)
 		}
-		if key.realDataRoot != acct2Data {
-			t.Fatalf("key.realDataRoot = %q, want %q", key.realDataRoot, acct2Data)
+		if key.RealDataRoot() != acct2Data {
+			t.Fatalf("key.realDataRoot = %q, want %q", key.RealDataRoot(), acct2Data)
 		}
 		iso, _ := agygeminidir.Prepare(t.TempDir(), acct2Data, "", agy.SignInFiles, true)
-		cmd, err := fx.node.buildAgyWarmCmd(req, false, launch, t.TempDir(), iso)
+		cmd, err := fx.node.agyRuns().buildAgyWarmCmd(req, false, launch, t.TempDir(), iso)
 		if err != nil {
 			t.Fatalf("buildAgyWarmCmd failed: %v", err)
 		}
@@ -260,9 +263,9 @@ func TestModelRunAgyWarmManagedConfigDirAndHome(t *testing.T) {
 		}
 
 		workDir := t.TempDir()
-		settingsPath, err := n.writeAgyModelRunFilesFrom(workDir, gotData, "sys", "", nil, nil)
+		settingsPath, err := modelpool.WriteAgyModelRunFiles(workDir, gotData, "sys", "", nil, nil)
 		if err != nil {
-			t.Fatalf("writeAgyModelRunFilesFrom: %v", err)
+			t.Fatalf("WriteAgyModelRunFiles: %v", err)
 		}
 		raw, err := os.ReadFile(settingsPath)
 		if err != nil {

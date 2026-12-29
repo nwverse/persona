@@ -92,3 +92,60 @@ func (b Bindings) Apply(items []proto.Item) []proto.Item {
 	}
 	return out
 }
+
+// ApplyReadOnlySources attaches known message sources onto user items carrying explicit ClientMsgIDs without
+// mutating existing slices when nothing changes.
+func ApplyReadOnlySources(items []proto.Item, byClientMsgID map[string]*proto.MessageSource) []proto.Item {
+	if len(items) == 0 || len(byClientMsgID) == 0 {
+		return items
+	}
+	var out []proto.Item
+	for i, it := range items {
+		if it.Role != "user" || it.ClientMsgID == "" {
+			continue
+		}
+		src := byClientMsgID[it.ClientMsgID]
+		if src == nil || (it.Source != nil && *it.Source == *src) {
+			continue
+		}
+		if out == nil {
+			out = slices.Clone(items)
+		}
+		out[i].Source = src
+	}
+	if out == nil {
+		return items
+	}
+	return out
+}
+
+// ApplyMemoryInjections attaches per-turn reference memories onto the first eligible user text item
+// carrying a matching ClientMsgID without mutating existing slices when nothing changes.
+func ApplyMemoryInjections(items []proto.Item, byClientMsgID map[string][]proto.TurnMemoryInjection) []proto.Item {
+	if len(items) == 0 || len(byClientMsgID) == 0 {
+		return items
+	}
+	var out []proto.Item
+	var attached map[string]bool
+	for i, it := range items {
+		if !eligibleMemoryItem(it) {
+			continue
+		}
+		mem := byClientMsgID[it.ClientMsgID]
+		if len(mem) == 0 || attached[it.ClientMsgID] {
+			continue
+		}
+		if attached == nil {
+			attached = make(map[string]bool)
+		}
+		attached[it.ClientMsgID] = true
+		if out == nil {
+			out = slices.Clone(items)
+		}
+		out[i].MemoryInjections = mem
+	}
+	if out == nil {
+		return items
+	}
+	return out
+}

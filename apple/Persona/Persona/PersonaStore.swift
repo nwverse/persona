@@ -209,7 +209,7 @@ final class PersonaStore {
         _ = NativeStateMigration.defaults(defaults)
         frameCache.countLimit = 6
         imageCache.countLimit = 32 // avatars: a few personas, each at a few sizes
-        if let data = try? Data(contentsOf: indexURL), let list = try? JSONDecoder().decode([PersonaInfo].self, from: data) {
+        if let data = try? Data(contentsOf: indexURL), let list = try? JSON.plainDecoder.decode([PersonaInfo].self, from: data) {
             offered = Persona.builtins + list.filter(Self.supportedPackage).map(Persona.init(info:))
         }
         var saved = PersonaSelection.resolve(NativeStateMigration.readPersonaID(from: defaults))
@@ -220,7 +220,7 @@ final class PersonaStore {
             launchChoice = saved
         }
         #endif
-        if let data = try? Data(contentsOf: shownURL), let info = try? JSONDecoder().decode(PersonaInfo.self, from: data),
+        if let data = try? Data(contentsOf: shownURL), let info = try? JSON.plainDecoder.decode(PersonaInfo.self, from: data),
            info.id == saved, Self.supportedPackage(info), isOnPhone(Persona(info: info)) {
             current = Persona(info: info)
         } else if let p = offered.first(where: { $0.id == saved }), isOnPhone(p) {
@@ -242,7 +242,7 @@ final class PersonaStore {
     private func remember(_ p: Persona) {
         guard let m = p.manifest else { try? FileManager.default.removeItem(at: shownURL); return }
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        try? JSONEncoder().encode(PersonaInfo(id: p.id, rev: p.rev, bytes: 0, manifest: m)).write(to: shownURL, options: .atomic)
+        try? JSON.plainEncoder.encode(PersonaInfo(id: p.id, rev: p.rev, bytes: 0, manifest: m)).write(to: shownURL, options: .atomic)
     }
 
     func directory(_ p: Persona) -> URL { root.appending(path: p.id).appending(path: p.rev, directoryHint: .isDirectory) }
@@ -476,7 +476,7 @@ final class PersonaStore {
                 }
                 offered = Persona.builtins + list.packages.map(Persona.init(info:))
                 try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-                try? JSONEncoder().encode(list.packages).write(to: indexURL, options: .atomic)
+                try? JSON.plainEncoder.encode(list.packages).write(to: indexURL, options: .atomic)
                 return apply(.listChoice(request, api, list.current))
             }
 
@@ -747,14 +747,56 @@ final class PersonaStore {
 
     // MARK: Pictures
 
+    private func avatarCacheKey(_ p: Persona, file: String) -> NSString {
+        "\(p.id)|\(p.rev)|\(file)|\(pictures)" as NSString
+    }
+
+    private func frameCacheKey(_ p: Persona, file: String) -> NSString {
+        "\(p.id)|\(p.rev)|\(file)|\(pictures)" as NSString
+    }
+
+    /// Returns an already-decoded face from memory without disk I/O or main-thread decoding.
+    func cachedAvatar(_ p: Persona, points: CGFloat, scale: CGFloat) -> UIImage? {
+        _ = pictures
+        guard let file = p.manifest?.avatarFile(points: points, scale: scale) else { return nil }
+        return imageCache.object(forKey: avatarCacheKey(p, file: file))
+    }
+
+    /// Returns the cached face immediately, or decodes and prepares it off `@MainActor` via `decodedFace` and caches it.
+    func loadAvatar(_ p: Persona, points: CGFloat, scale: CGFloat) async -> UIImage? {
+        guard let file = p.manifest?.avatarFile(points: points, scale: scale) else { return nil }
+        let key = avatarCacheKey(p, file: file)
+        if let img = imageCache.object(forKey: key) { return img }
+        guard let img = await decodedFace(p, points: points, scale: scale) else { return nil }
+        imageCache.setObject(img, forKey: key)
+        return img
+    }
+
+    /// Returns already-decoded dot frames from memory without disk I/O or main-thread decoding.
+    func cachedFrames(_ p: Persona, _ state: PersonaState) -> PersonaFrames? {
+        _ = pictures
+        guard let spec = p.manifest?.dotState(state) else { return nil }
+        return frameCache.object(forKey: frameCacheKey(p, file: spec.file))
+    }
+
+    /// Returns cached dot frames immediately, or decodes them off `@MainActor` via `decodedFrames` and caches them.
+    func loadFrames(_ p: Persona, _ state: PersonaState) async -> PersonaFrames? {
+        guard let spec = p.manifest?.dotState(state) else { return nil }
+        let key = frameCacheKey(p, file: spec.file)
+        if let f = frameCache.object(forKey: key) { return f }
+        guard let loaded = await decodedFrames(p, [state])[state] else { return nil }
+        frameCache.setObject(loaded, forKey: key)
+        return loaded
+    }
+
     /// The face `points` wide, from the package, or its thumbnail while the package is not on the phone (nil for the
     /// built-in, or when there is neither).
     func avatar(_ p: Persona, points: CGFloat, scale: CGFloat) -> UIImage? {
         _ = pictures
         guard let file = p.manifest?.avatarFile(points: points, scale: scale) else { return nil }
-        let url = isOnPhone(p) ? directory(p).appending(path: file) : thumbnail(p)
-        let key = url.path(percentEncoded: false) as NSString
+        let key = avatarCacheKey(p, file: file)
         if let img = imageCache.object(forKey: key) { return img }
+        let url = isOnPhone(p) ? directory(p).appending(path: file) : thumbnail(p)
         guard let raw = UIImage(contentsOfFile: url.path(percentEncoded: false)) else { return nil }
         let img = raw.preparingForDisplay() ?? raw
         imageCache.setObject(img, forKey: key)
@@ -765,16 +807,15 @@ final class PersonaStore {
     func frames(_ p: Persona, _ state: PersonaState) -> PersonaFrames? {
         _ = pictures
         guard let spec = p.manifest?.dotState(state), isOnPhone(p) else { return nil }
-        let url = directory(p).appending(path: spec.file)
-        let key = url.path(percentEncoded: false) as NSString
+        let key = frameCacheKey(p, file: spec.file)
         if let f = frameCache.object(forKey: key) { return f }
+        let url = directory(p).appending(path: spec.file)
         guard let f = PersonaFrames(url: url, fps: spec.fps) else { return nil }
         frameCache.setObject(f, forKey: key)
         return f
     }
 }
 
-#if os(iOS)
 extension PersonaStore {
     /// A package's dot frames for `states`, read and decoded off the main actor, each file once (the call's pages keep
     /// them: `CallAssistant`); a state whose file is missing is left out. Nothing for a built-in or a package not on the
@@ -819,7 +860,6 @@ private nonisolated struct CallFramesFile: Sendable {
     var url: URL
     var fps: Double?
 }
-#endif
 
 /// A dot state's frames and the time one loop takes.
 final class PersonaFrames: Sendable {
@@ -898,7 +938,7 @@ nonisolated extension APIClient {
     /// it lists its packages at /api/v1/personas, and the choice stays the device's.
     func looks() async throws -> LookList? {
         do {
-            return try JSONDecoder().decode(LookList.self, from: try await request("GET", "/api/v1/looks"))
+            return try JSON.plainDecoder.decode(LookList.self, from: try await request("GET", "/api/v1/looks"))
         } catch let e as APIError where e.status == 404 {
             return nil
         }
@@ -916,13 +956,13 @@ nonisolated extension APIClient {
             }
         }
         let data = try await request("PUT", "/api/v1/looks/current", body: Body(id: id, ifUnset: ifUnset ? true : nil))
-        return (try? JSONDecoder().decode(LookCurrent.self, from: data)) ?? LookCurrent(id: id, effective: id)
+        return (try? JSON.plainDecoder.decode(LookCurrent.self, from: data)) ?? LookCurrent(id: id, effective: id)
     }
 
     /// GET /api/v1/personas: the packages on the hub that check out (docs/protocol/protocol.md「REST (App → hub)」).
     func personas() async throws -> [PersonaInfo] {
         struct List: Decodable { var personas: [PersonaInfo] }
-        return try JSONDecoder().decode(List.self, from: try await request("GET", "/api/v1/personas")).personas
+        return try JSON.plainDecoder.decode(List.self, from: try await request("GET", "/api/v1/personas")).personas
     }
 
     /// A file of a package (`PersonaManifest.files`), past the system's URL cache: the store keeps it on disk.
@@ -932,7 +972,8 @@ nonisolated extension APIClient {
         var req = URLRequest(url: url(path), timeoutInterval: 60)
         authorize(&req)
         req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
-        let (data, resp) = try await Self.uncachedSession.data(for: req)
+        let (data, resp) = try await config.session(for: req, otherwise: Self.uncachedSession)
+            .data(for: req, delegate: config.spkiPin != nil ? HubOriginRedirects.strict : HubRedirects.shared)
         try CloudflareAccessError.check(resp, body: data, access: config.access)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {

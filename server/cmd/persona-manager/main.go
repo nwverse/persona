@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/managercli"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/nodecmd"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/selfprofile"
@@ -54,6 +55,8 @@ const usage = `usage:
                            read the interruption and availability north star from the databases, read-only
   persona-manager assistant search-reindex
                            empty the built-in manager's chat search index: it reads its chats again from the start
+  persona-manager assistant todo-ownership [--summary]
+                           count which to-dos the storage split keeps as tasks, with reasons and ids, read-only
   persona-manager assistant owner-utterances backfill --since RFC3339 --until RFC3339 [--dry-run] [--sample N]
                            fill the queue of the owner's own words for a window from what the manager stores;
                            --dry-run: read-only, print the counts (docs/assistant/owner-utterances.md)
@@ -176,8 +179,16 @@ func main() {
 				break
 			}
 			if len(args) > 1 {
-				err = clitext.UsageError("persona-manager " + args[0] + " takes no arguments")
-				break
+				if len(args) == 2 && args[1] == "manifest" {
+					if manifest, ok := standardBuiltinManifest(args[0]); ok {
+						_, _ = os.Stdout.Write(append(append([]byte(nil), manifest...), '\n'))
+						break
+					}
+					os.Args = []string{os.Args[0], "manifest"}
+				} else {
+					err = clitext.UsageError("persona-manager " + args[0] + " takes no arguments")
+					break
+				}
 			}
 			err = run(ctx, version)
 			break
@@ -185,6 +196,15 @@ func main() {
 		err = managercli.Manager(ctx, buildInfo(), args)
 	}
 	finish(err)
+}
+
+func standardBuiltinManifest(name string) ([]byte, bool) {
+	for _, desc := range builtinext.StandardExtensions(moduleswitch.Set{}) {
+		if desc.Subcommand == name && len(desc.Manifest) > 0 {
+			return desc.Manifest, true
+		}
+	}
+	return nil, false
 }
 
 // finish reports how a command ended: a usage mistake with exit 2, -h with 0, any other error fatally.

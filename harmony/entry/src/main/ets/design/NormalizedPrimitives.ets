@@ -19,6 +19,7 @@ export struct PersonaSheetHeader {
   @Param subtitle: string = '';
   @Param closeIdentity: string = '';
   @Param closeLabel: string = '';
+  @Param closeEnabled: boolean = true;
   @Param leadingMark: NavigationMark = 'navigationClose';
   @Param trailingLabel: string = '';
   @Param trailingIdentity: string = '';
@@ -36,6 +37,8 @@ export struct PersonaSheetHeader {
           label: this.closeLabel || tr('close'),
           identity: this.closeIdentity,
           controlDiameter: Tokens.controlBar,
+          tint: this.closeEnabled ? Colors.ink : Colors.tertiary,
+          active: this.closeEnabled,
           action: () => this.onClose()
         })
 
@@ -124,6 +127,8 @@ export struct PersonaStatusPill {
   @Require @Param label: string;
   @Param symbol?: Resource = undefined;
   @Param showDot: boolean = false;
+  @Param expansionLabel: string = '';
+  @Event onExpand: () => void = () => {};
   @Param identity: string = '';
   @Local private env: NativeEnvironment = nativeEnvironment;
 
@@ -147,7 +152,7 @@ export struct PersonaStatusPill {
     return Colors.control;
   }
 
-  build() {
+  @Builder content() {
     Row({ space: Tokens.spaceXs }) {
       if (this.symbol) {
         SymbolGlyph(this.symbol)
@@ -175,6 +180,18 @@ export struct PersonaStatusPill {
     .alignItems(VerticalAlign.Center)
     .flexShrink(0)
     .id(this.identity)
+  }
+
+  build() {
+    if (this.expansionLabel) {
+      Button({ type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+        this.content()
+      }.padding(0).backgroundColor(Color.Transparent)
+        .constraintSize({ minWidth: Tokens.touch, minHeight: Tokens.touch })
+        .accessibilityText(this.expansionLabel).onClick(() => this.onExpand())
+    } else {
+      this.content()
+    }
   }
 }
 

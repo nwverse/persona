@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"slices"
+	"strings"
+	"sync"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
@@ -21,6 +24,21 @@ var publishedHubPolicy []byte
 func PublishedHubPolicy() (json.RawMessage, error) {
 	return compiledHubPolicy(publishedHubPolicy, HubMigrationRegistry())
 }
+
+var runningHubPolicy = sync.OnceValue(func() HubPolicy {
+	raw, err := PublishedHubPolicy()
+	if err != nil {
+		panic("compiled Hub policy: " + err.Error()) // the declaration is embedded, and release verify reads the same one
+	}
+	policy, err := ParseHubPolicy(raw)
+	if err != nil {
+		panic("compiled Hub policy: " + err.Error())
+	}
+	return policy
+})
+
+// RunningHubPolicy is the policy compiled into this program: the rules a running Hub admits clients by.
+func RunningHubPolicy() HubPolicy { return runningHubPolicy() }
 
 func VerifyPublishedHubPolicy(declaration []byte) error {
 	policy, err := ParseHubPolicy(declaration)
@@ -47,13 +65,21 @@ func (rules hubPolicyWire) verifyCompiled(source []byte, registry Registry) erro
 
 func compiledHubPolicy(source []byte, registry Registry) (json.RawMessage, error) {
 	var rules hubPolicyWire
-	if err := decodeDeclaration(source, &rules.hubRequirements); err != nil {
+	if err := decodeDeclaration(source, &rules); err != nil {
 		return nil, err
 	}
 	if rules.Format != preflightFormat {
 		return nil, errors.New("missing or unsupported compiled Hub preflight declaration")
 	}
-	rules.Client = clientRule{MinAppBuild: proto.MinAppBuild, MinClientProtocol: proto.MinClientProtocol}
+	// The release-owned integer minima come from proto and are projected over any declaration
+	// values, while release-declared client policy flags and the per-unit floor table must survive
+	// compilation so verifyCompiled can compare them byte for byte.
+	rules.Client = clientRule{
+		MinAppBuild:       proto.MinAppBuild,
+		MinClientProtocol: proto.MinClientProtocol,
+		CheckClientFloor:  rules.Client.CheckClientFloor,
+		BuildFloors:       rules.Client.BuildFloors,
+	}
 	policy, err := rules.validate()
 	if err != nil {
 		return nil, err
@@ -89,6 +115,11 @@ type clientRule struct {
 	MinAppBuild       int  `json:"min_app_build,omitempty"`
 	MinClientProtocol int  `json:"min_client_protocol,omitempty"`
 	CheckClientFloor  bool `json:"check_client_hub_floor,omitempty"`
+	// BuildFloors declares independent int64 build floors keyed by "platform"
+	// or "platform/channel". It complements the legacy single MinAppBuild
+	// projection, which stays zero and is still the fallback for units that
+	// declare no floor.
+	BuildFloors map[string]int64 `json:"build_floors,omitempty"`
 }
 
 type retiredRule struct {
@@ -153,6 +184,14 @@ func (rules hubPolicyWire) validate() (HubPolicy, error) {
 			return HubPolicy{}, errors.New("invalid configuration requirement")
 		}
 	}
+	for key, floor := range rules.Client.BuildFloors {
+		platform, channel, _ := strings.Cut(key, "/")
+		// Keys must already be canonical. "ios/stable" and "ios/release" normalize to the default
+		// "ios" unit, so accepting them would silently create a floor that lookup never reaches.
+		if floor < 0 || !validBuildFloorKey(key) || BuildUnitKey(platform, channel) != key {
+			return HubPolicy{}, errors.New("invalid per-unit build floor")
+		}
+	}
 	for id, capabilities := range rules.RequiredCapability {
 		if !extension.ValidID(id) || len(capabilities) == 0 {
 			return HubPolicy{}, errors.New("invalid extension capability requirement")
@@ -192,7 +231,28 @@ func (p HubPolicy) checkMigrations(registry Registry) error {
 	return nil
 }
 
-func (p HubPolicy) ReadsClients() bool { return p.rules.Client != (clientRule{}) }
+func (p HubPolicy) ReadsClients() bool {
+	c := p.rules.Client
+	return c.MinAppBuild != 0 || c.MinClientProtocol != 0 || c.CheckClientFloor || len(c.BuildFloors) != 0
+}
+
+// WithBuildFloors returns a policy carrying the given per-(platform,channel)
+// int64 floors, merged over any existing table. Keys are normalized through
+// BuildUnitKey so callers may pass "Android"/"Beta" and canonical forms.
+func (p HubPolicy) WithBuildFloors(floors map[string]int64) HubPolicy {
+	if len(p.rules.Client.BuildFloors) == 0 && len(floors) == 0 {
+		p.rules.Client.BuildFloors = nil
+		return p
+	}
+	merged := make(map[string]int64, len(p.rules.Client.BuildFloors)+len(floors))
+	maps.Copy(merged, p.rules.Client.BuildFloors)
+	for key, floor := range floors {
+		platform, channel, _ := strings.Cut(key, "/")
+		merged[BuildUnitKey(platform, channel)] = floor
+	}
+	p.rules.Client.BuildFloors = merged
+	return p
+}
 
 func (p HubPolicy) ReadsExtensions() bool {
 	if p.rules.Extensions || len(p.rules.RequiredCapability) != 0 {

@@ -292,17 +292,17 @@ nonisolated protocol PreviewStreamSocket: AnyObject, Sendable {
     func close()
 }
 
-/// Observes handshake open and HTTP refusal status while keeping `HubRedirects` (Cloudflare Access + DevMode metrics).
-private nonisolated final class PreviewStreamWSDelegate: HubRedirects, URLSessionWebSocketDelegate, @unchecked Sendable {
+/// Observes handshake open and HTTP refusal status while keeping `HubOriginRedirects` (same-origin pin guard + Cloudflare Access + DevMode metrics).
+private nonisolated final class PreviewStreamWSDelegate: HubOriginRedirects, URLSessionWebSocketDelegate, @unchecked Sendable {
     private let onOpened: @Sendable () -> Void
     private let onCompleted: @Sendable (Int?, Error?) -> Void
     private let lock = NSLock()
     private var didOpen = false
 
-    init(onOpened: @escaping @Sendable () -> Void, onCompleted: @escaping @Sendable (Int?, Error?) -> Void) {
+    init(sameOriginOnly: Bool = false, onOpened: @escaping @Sendable () -> Void, onCompleted: @escaping @Sendable (Int?, Error?) -> Void) {
         self.onOpened = onOpened
         self.onCompleted = onCompleted
-        super.init()
+        super.init(sameOriginOnly: sameOriginOnly)
     }
 
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
@@ -327,29 +327,38 @@ nonisolated final class HubPreviewStreamSocket: PreviewStreamSocket, @unchecked 
     /// 16 MB covers 2x PNG still frames and full-page PNG screenshots up to 12,000 px tall.
     static let maxMessageSize = 16 << 20
 
-    private let session: URLSession
+    private let ownedSession: URLSession?
     private let task: URLSessionWebSocketTask
+    private let sameOriginOnly: Bool
     private let lock = NSLock()
     private var handler: (@MainActor @Sendable (PreviewStreamSocketEvent) -> Void)?
     private var delegate: PreviewStreamWSDelegate?
     private var done = false
     private var opened = false
-    private var awaitingPong = false
     private var reader: Task<Void, Never>?
     private var pinger: Task<Void, Never>?
 
-    init(request: URLRequest) {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.urlCache = nil
-        cfg.timeoutIntervalForRequest = 40
-        cfg.timeoutIntervalForResource = 0
-        session = URLSession(configuration: cfg)
-        task = session.webSocketTask(with: request)
+    init(request: URLRequest, config: ServerConfig? = nil) {
+        let pinned = config?.spkiPinSet != nil && CloudflareAccess.sameOrigin(request.url, config?.url)
+        sameOriginOnly = pinned
+        if let config, pinned {
+            ownedSession = nil
+            task = config.session(for: request, otherwise: .shared).webSocketTask(with: request)
+        } else {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.urlCache = nil
+            cfg.timeoutIntervalForRequest = 40
+            cfg.timeoutIntervalForResource = 0
+            let session = URLSession(configuration: cfg)
+            ownedSession = session
+            task = session.webSocketTask(with: request)
+        }
         task.maximumMessageSize = Self.maxMessageSize
     }
 
     func open(_ handler: @escaping @MainActor @Sendable (PreviewStreamSocketEvent) -> Void) {
         let del = PreviewStreamWSDelegate(
+            sameOriginOnly: sameOriginOnly,
             onOpened: { [weak self] in self?.handleOpened() },
             onCompleted: { [weak self] status, error in
                 guard let self else { return }
@@ -367,27 +376,14 @@ nonisolated final class HubPreviewStreamSocket: PreviewStreamSocket, @unchecked 
             guard let self else { return }
             await self.readLoop()
         }
-        let pinger = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: Self.pingEvery)
-                guard let self, !Task.isCancelled, !self.isDone else { return }
-                guard self.lock.withLock({ () -> Bool in
-                    defer { self.awaitingPong = true }
-                    return !self.awaitingPong
-                }) else {
-                    self.finish(status: nil, reason: "no pong")
-                    return
-                }
-                self.task.sendPing { @Sendable [weak self] error in
-                    guard let self else { return }
-                    if let error {
-                        self.finish(status: nil, reason: error.localizedDescription)
-                    } else {
-                        self.lock.withLock { self.awaitingPong = false }
-                    }
-                }
+        let pinger = WebSocketKeepAlive.start(
+            task: task,
+            interval: Self.pingEvery,
+            isClosed: { [weak self] in self?.isDone ?? true },
+            onFailure: { [weak self] reason in
+                self?.finish(status: nil, reason: reason)
             }
-        }
+        )
         lock.withLock {
             self.reader = reader
             self.pinger = pinger
@@ -406,7 +402,7 @@ nonisolated final class HubPreviewStreamSocket: PreviewStreamSocket, @unchecked 
         guard let tasks = stop() else { return }
         tasks.forEach { $0?.cancel() }
         task.cancel(with: .normalClosure, reason: nil)
-        session.invalidateAndCancel()
+        ownedSession?.invalidateAndCancel()
     }
 
     private func handleOpened() {
@@ -476,7 +472,7 @@ nonisolated final class HubPreviewStreamSocket: PreviewStreamSocket, @unchecked 
         guard let tasks = stop() else { return }
         tasks.forEach { $0?.cancel() }
         task.cancel(with: .goingAway, reason: nil)
-        session.invalidateAndCancel()
+        ownedSession?.invalidateAndCancel()
         guard let h else { return }
         Task { @MainActor in h(.closed(status: resolvedStatus, reason: resolvedReason)) }
     }
@@ -622,12 +618,7 @@ nonisolated enum PreviewStreamLogic {
         viewport: PreviewViewport,
         config: ServerConfig
     ) -> URLRequest {
-        var comps = URLComponents(url: config.url, resolvingAgainstBaseURL: false)!
-        var base = comps.percentEncodedPath
-        if base.hasSuffix("/") { base.removeLast() }
-        let encMachine = machine.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? machine
-        comps.percentEncodedPath = base + "/api/v1/machines/\(encMachine)/preview/connect"
-        comps.scheme = config.url.scheme == "https" ? "wss" : "ws"
+        let encMachine = HubPath.segment(machine)
         let dprString = viewport.dpr.rounded() == viewport.dpr ? String(Int(viewport.dpr)) : String(viewport.dpr)
         var items = [
             URLQueryItem(name: "port", value: String(port)),
@@ -639,8 +630,12 @@ nonisolated enum PreviewStreamLogic {
         if viewport.mobile {
             items.append(URLQueryItem(name: "mobile", value: "1"))
         }
-        comps.queryItems = items
-        var req = URLRequest(url: HubTransport.resolve(comps.url!, hub: config.url), timeoutInterval: 40)
+        let wsURL = WebSocketKeepAlive.webSocketURL(
+            from: config.url,
+            percentEncodedPathSuffix: "/api/v1/machines/\(encMachine)/preview/connect",
+            queryItems: items
+        )!
+        var req = URLRequest(url: HubTransport.resolve(wsURL, hub: config.url), timeoutInterval: 40)
         config.authorize(&req)
         req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
         return req
@@ -763,7 +758,7 @@ final class PreviewStreamModel {
                     }
                     _ = try await api.openPort(machine: machine, port: port)
                 },
-                makeSocket: { HubPreviewStreamSocket(request: $0) },
+                makeSocket: { HubPreviewStreamSocket(request: $0, config: AppModel.shared.api(group)?.config) },
                 decodeFrame: { data, format, w, h in
                     await Task.detached(priority: .userInitiated) {
                         PreviewStreamLogic.decodeImageOffMain(data: data, format: format, cssWidth: w, cssHeight: h)
@@ -1043,7 +1038,7 @@ final class PreviewStreamModel {
         let gen = generation
         connectTask = Task { @MainActor [weak self] in
             guard let self, self.running, self.generation == gen else { return }
-            guard let cfg = self.deps.config(), let vp = self.viewport else {
+            guard self.deps.config() != nil, let vp = self.viewport else {
                 self.setTerminalError(code: "offline", message: String(localized: "Not connected to a hub [Port Presence c03cfc]"))
                 return
             }
@@ -1078,6 +1073,10 @@ final class PreviewStreamModel {
             }
 
             guard self.running, self.generation == gen else { return }
+            guard let cfg = self.deps.config() else {
+                self.setTerminalError(code: "offline", message: String(localized: "Not connected to a hub [Port Presence c03cfc]"))
+                return
+            }
             self.lastDrawnSeq = 0
             self.lastSentViewport = vp
             let req = PreviewStreamLogic.connectRequest(
@@ -1136,7 +1135,8 @@ final class PreviewStreamModel {
             }
             reconnectAttempt += 1
             connection = .reconnecting(attempt: reconnectAttempt)
-            let delaySeconds = min(15, 1 << min(reconnectAttempt - 1, 4))
+            let delaySeconds = ExponentialBackoff(base: 1, cap: 15, factor: 2, jitter: 0.2)
+                .delay(forAttempt: reconnectAttempt - 1)
             connectTask?.cancel()
             connectTask = Task { @MainActor [weak self] in
                 do { try await self?.deps.sleep(.seconds(delaySeconds)) } catch { return }

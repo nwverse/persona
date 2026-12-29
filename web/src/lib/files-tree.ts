@@ -91,9 +91,15 @@ export function listingCache(mid: string, cwd: string): ListingCache {
   return c;
 }
 
+function isUncPath(p: string): boolean {
+  if (!p.startsWith("\\\\") && !p.startsWith("//")) return false;
+  const parts = p.slice(2).replace(/\\/g, "/").split("/");
+  return parts.length >= 2 && Boolean(parts[0] && parts[1]) && parts[0] !== "." && parts[0] !== ".." && parts[1] !== "." && parts[1] !== "..";
+}
+
 /** Canonical comparison key for a tree path: forward slashes, collapsed separators, no trailing slash (except "/"), lowercase Windows drive letter. */
 export function treePathKey(p: string): string {
-  const unc = p.startsWith("\\\\");
+  const unc = isUncPath(p);
   let s = p.replace(/\\/g, "/").replace(/\/+/g, "/");
   if (unc) s = "/" + s;
   if (/^[A-Za-z]:(?:\/|$)/.test(s)) s = s[0].toLowerCase() + s.slice(1);
@@ -146,6 +152,41 @@ export function revealDirs(root: string, target?: string): string[] {
 export function sameTreePath(a?: string, b?: string): boolean {
   if (!a || !b) return false;
   return a === b || treePathKey(a) === treePathKey(b);
+}
+
+/** Every canonical ancestor-directory key of a path or canonical path key (POSIX, Windows drive, UNC, or relative). */
+export function ancestorKeysOfKey(key: string): string[] {
+  const canonical = treePathKey(key);
+  const parts = canonical.split("/").filter(Boolean);
+  const unc = isUncPath(canonical);
+  if (parts.length <= (unc ? 2 : 1)) return [];
+  const absolute = !unc && canonical.startsWith("/");
+  const keys: string[] = [];
+  let cur = unc ? `//${parts[0]}/${parts[1]}` : absolute ? "/" : "";
+  if (unc) keys.push(cur);
+  for (const part of parts.slice(unc ? 2 : 0, -1)) {
+    if (!cur) cur = part;
+    else if (cur === "/") cur = `/${part}`;
+    else cur = `${cur}/${part}`;
+    keys.push(cur);
+  }
+  return keys;
+}
+
+/**
+ * Keep only rows reachable from files in `touched` (canonical path keys): touched file rows and the ancestor folders
+ * that contain them. Root status rows and status rows for retained folders are kept; nested status rows of pruned
+ * folders are dropped. Pure/tested.
+ */
+export function pruneRowsToTouched(rows: readonly TreeRow[], touched: ReadonlySet<string>): TreeRow[] {
+  if (!touched.size) return [];
+  const keepDirs = new Set<string>();
+  for (const key of touched) for (const ancestor of ancestorKeysOfKey(key)) keepDirs.add(ancestor);
+  return rows.filter((r) => {
+    const key = treePathKey(r.path);
+    if (r.kind !== "entry") return r.depth === 0 || keepDirs.has(key);
+    return r.entry.dir ? keepDirs.has(key) : touched.has(key);
+  });
 }
 
 /** `open` plus `more`, without repeats (matched by canonical tree path key), order kept. */

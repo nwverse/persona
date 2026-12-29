@@ -18,10 +18,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/closeout"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/repositorywire"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // PRHost is the existing read-only code-host contract.
@@ -488,7 +490,7 @@ func commitChecks(c claims, observations []commitObservation, prs []assistantwir
 			check.Status = assistantwire.DeliveryUnverified
 			check.Reason = ob.reason
 			if check.Reason == "" {
-				check.Reason = nodeFailureReason(ob.err, "commit_unavailable")
+				check.Reason = commitFailureReason(ob.err)
 			}
 			check.Summary = "Claimed commit " + short(ob.claim) + " could not be checked: " + clipError(ob.err.Error())
 			out = append(out, check)
@@ -567,7 +569,9 @@ func verifyGate(ctx context.Context, call NodeCall, c claims, commits []commitOb
 		err := call(callCtx, session.MachineID, repositorywire.MethodDeliveryGateStatus, params, &result)
 		cancel()
 		if err != nil {
-			lastErr = err
+			if !isGateNotConfigured(err) {
+				lastErr = err
+			}
 			continue
 		}
 		check.Source = "node:" + session.MachineID
@@ -594,9 +598,14 @@ func verifyGate(ctx context.Context, call NodeCall, c claims, commits []commitOb
 		return check
 	}
 	check.Status = assistantwire.DeliveryUnverified
+	if lastErr == nil {
+		check.Reason = missingGateReason
+		check.Summary = "Gate status was not checked: " + missingGateMessage
+		return check
+	}
 	check.Reason = nodeFailureReason(lastErr, "gate_unavailable")
 	check.Summary = "Gate status was not checked: " + clipError(errorString(lastErr))
-	if check.Reason == "verifier_not_configured" {
+	if check.Reason == missingGateReason {
 		check.Reason = repository.PRFollowupReasonHostNotConnected
 	}
 	return check
@@ -677,6 +686,9 @@ func RenderSummary(report *assistantwire.DeliveryVerification, lang string) stri
 		}
 		if check.Kind == assistantwire.DeliveryCheckPR && check.URL != "" {
 			evidence.HasPR = true
+		}
+		if check.Kind == assistantwire.DeliveryCheckGate && check.Reason == missingGateReason {
+			check.Summary = i18n.T(i18n.Lang(lang).Or(i18n.Default), "assistant-tasks.delivery_verifier_missing")
 		}
 		evidence.Checks = append(evidence.Checks, prompts.DeliveryEvidenceCheck{
 			Kind: string(check.Kind), Status: string(check.Status), Reason: check.Reason,
@@ -919,13 +931,32 @@ func repoForPR(pr *assistantwire.DeliveryCheck, repos []repoIdentity) repoIdenti
 	return repoIdentity{}
 }
 
+// commitFailureReason is why the node could not check a claimed commit. A node that refuses the task checkout says
+// which way (delivery.commit_exists); one from before those codes answers each of them invalid_params, which keeps
+// the catch-all commit_unavailable.
+func commitFailureReason(err error) string {
+	if refusal, ok := errors.AsType[*rpc.Error](err); ok {
+		switch refusal.Code {
+		case repositorywire.DeliveryCheckoutNotAbsolute:
+			return "checkout_not_absolute"
+		case proto.CodeNoFolder:
+			return "checkout_missing"
+		case repositorywire.DeliveryCheckoutOffLimits:
+			return "checkout_off_limits"
+		case proto.CodeNotGit:
+			return "checkout_not_git"
+		}
+	}
+	return nodeFailureReason(err, "commit_unavailable")
+}
+
 func nodeFailureReason(err error, fallback string) string {
 	text := strings.ToLower(errorString(err))
 	switch {
 	case strings.Contains(text, "unknown method"), strings.Contains(text, "method_not_found"), strings.Contains(text, "unknown json field"):
 		return "node_unsupported"
-	case strings.Contains(text, "not configured"), strings.Contains(text, "not_configured"), strings.Contains(text, "no delivery gate verifier"):
-		return "verifier_not_configured"
+	case strings.Contains(text, "no delivery gate verifier"):
+		return missingGateReason
 	case strings.Contains(text, "repository_mismatch"), strings.Contains(text, "different repository"):
 		return "repository_mismatch"
 	case strings.Contains(text, "deadline"), strings.Contains(text, "timeout"), strings.Contains(text, "timed out"):

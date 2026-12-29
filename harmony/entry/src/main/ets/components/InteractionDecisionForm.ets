@@ -10,6 +10,8 @@ import { BeautifulApprovalCard } from './BeautifulUI';
 import { Disclosure } from './Disclosure';
 import { CardDetailsFormat, CardDetailsSheet } from './CardDetailsSheet';
 import { HeldMessageCard } from './HeldMessageCard';
+import { ScreenNoticeBody } from './ScreenNoticeBody';
+import type { ScreenNotice } from '../core/ScreenNotice';
 import { ActionBatchApprovalCard } from './ActionBatchApprovalCard';
 import { QuestionContextCard } from './QuestionContextCard';
 import { LengthMetrics } from '@kit.ArkUI';
@@ -83,7 +85,7 @@ import {
   interactionElicitationDefaults, interactionElicitationMessage,
   interactionElicitationMode, interactionElicitationSupported, interactionElicitationUrl, interactionHistoryResolution,
   interactionPermissionFieldPlaceholder, interactionPlanTitle, interactionQuestionOptions, interactionQuestionPresentation,
-  interactionSchemaFields, interactionSkipReason, interactionScreenCanCancel, interactionScreenMulti, interactionScreenOptions,
+  interactionSchemaFields, interactionSkipReason, interactionScreenCanCancel, interactionScreenMulti, interactionScreenNotice, interactionScreenOptions,
   interactionScreenQuestion, interactionScreenSubmitLabel, validateInteractionElicitation,
   interactionSenderOptions, interactionHasSenderOptions, interactionHasEditableText, interactionEditableText,
   interactionVoiceLintReport, interactionHasVoiceLintHardBlocks,
@@ -98,6 +100,7 @@ import { Colors } from '../design/Colors';
 import { Motion } from '../design/Motion';
 import { MotionTokens } from '../core/MotionTokens';
 import { ButtonStyles } from '../design/Controls';
+import { formatCount } from '../core/LocalePluralize';
 import { tr, trError } from '../design/Strings';
 import { Haptics } from '../platform/Haptics';
 
@@ -293,6 +296,7 @@ export struct InteractionDecisionForm {
       rawLabel: this.detailsRawLabel,
       rawText: this.detailsRawText,
       hideOriginal: this.detailsHideOriginal,
+      screenNotice: this.request.kind === 'screen' && !this.heldMessageData() ? this.screenNotice() : null,
       requestKey: this.request.id + ':' + this.request.raw,
       onLink: (address: string) => this.openDeliverableLink(address),
       onClose: () => { this.detailsOpen = false; }
@@ -502,6 +506,8 @@ export struct InteractionDecisionForm {
   private aiExplanationSeq: number = 0;
   private cachedDiffKey: string = '';
   private cachedDiffValue: PermissionDiff | undefined = undefined;
+  private cachedScreenNoticeKey: string = '';
+  private cachedScreenNoticeValue: ScreenNotice | null = null;
   private cachedStepperKey: string = '';
   private cachedStepperQuestions: ApprovalStepperQuestion[] = [];
 
@@ -954,6 +960,16 @@ export struct InteractionDecisionForm {
   private isRawScreen(): boolean {
     return this.request.kind === 'screen' && !interactionScreenOptions(this.request).length &&
       (!!interactionRawScreenText(this.request) || interactionScreenSecret(this.request) || !!this.request.prompt);
+  }
+
+  private screenNotice(): ScreenNotice | null {
+    if (this.request.kind !== 'screen') return null;
+    const key = this.request.id + '|' + this.request.raw;
+    if (this.cachedScreenNoticeKey !== key) {
+      this.cachedScreenNoticeKey = key;
+      this.cachedScreenNoticeValue = interactionScreenNotice(this.request);
+    }
+    return this.cachedScreenNoticeValue;
   }
 
   private permissionDiff(): PermissionDiff | undefined {
@@ -1572,7 +1588,7 @@ export struct InteractionDecisionForm {
       reviewerLauncher: interactionReviewerLauncher(this.request),
       reviewerModel: interactionReviewerModel(this.request),
       kindLabel: this.sessionReviewKindLabel(kind),
-      findingsText: count !== undefined ? tr('session_review_findings').replace('{count}', String(count)) : '',
+      findingsText: count !== undefined ? formatCount(tr, 'session_review_findings_one', 'session_review_findings', count) : '',
       blockingText: blocking !== undefined && blocking > 0 ? tr('session_review_blocking').replace('{count}', String(blocking)) : '',
       question,
       header,
@@ -1866,10 +1882,19 @@ export struct InteractionDecisionForm {
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
+  private shouldShowPlainApprovalSummary(): boolean {
+    const plain = this.plainApprovalSummaryText().trim();
+    if (!plain) return false;
+    if (this.permissionDiff()) return true;
+    const subject = (this.isOutwardApproval() ? this.renderOutwardPlain(this.permissionSubject) : this.permissionSubject).trim();
+    if (subject && (plain === subject || subject.startsWith(plain))) return false;
+    return true;
+  }
+
   @Builder permissionPlainExplanationSection() {
-    if (this.plainApprovalSummaryText() || this.currentAiExplanationText()) {
+    if (this.shouldShowPlainApprovalSummary() || this.currentAiExplanationText()) {
       Column({ space: Tokens.spaceXs }) {
-        if (this.plainApprovalSummaryText()) {
+        if (this.shouldShowPlainApprovalSummary()) {
           Text(foldCardText(this.plainApprovalSummaryText(), { maxLines: 4 }).text)
             .fontSize(Tokens.typeSize('secondary', this.headerEnvironment.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('secondary'))
@@ -1952,6 +1977,7 @@ export struct InteractionDecisionForm {
           request: this.request,
           readOnly: this.readOnly,
           interactive: this.canRespond(),
+          maxBodyHeight: this.docked && this.heightLimit > 0 ? Math.max(96, Math.min(180, this.dockBodyLimit() - 180)) : 0,
           errorText: this.taskQueue ? this.taskQueue.error : this.model.error,
           onApprove: () => this.submitFromCard('allow'),
           onApproveAlways: () => this.submitFromCard('allow_always'),
@@ -2069,26 +2095,35 @@ export struct InteractionDecisionForm {
             }
           }
         })
-      } else if (this.isRawScreen()) {
-        this.rawScreenContent()
       } else {
-        ForEach(interactionScreenOptions(this.request), (choice: InteractionChoice) => this.screenChoice(choice), (choice: InteractionChoice) => choice.key)
-        if (interactionScreenMulti(this.request) && this.screenFreeText()) TextInput({ text: this.screenText, placeholder: tr('other') })
-          .width('100%').constraintSize({ minHeight: Tokens.touch })
-          .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('bodyReading'))
-          .maxFontScale(Tokens.typeMaxScale('bodyReading'))
-          .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab) })
-          .fontColor(Colors.ink).placeholderColor(Colors.secondary).caretColor(Colors.action)
-          .enabled(this.canRespond()).onChange((value: string) => this.screenText = value).id('interaction.screen.other')
-        else if (!interactionScreenMulti(this.request) && this.selectedScreenChoice()?.kind === 'type_something') TextInput({ text: this.screenText, placeholder: tr('other') })
-          .width('100%').constraintSize({ minHeight: Tokens.touch })
-          .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('bodyReading'))
-          .maxFontScale(Tokens.typeMaxScale('bodyReading'))
-          .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab) })
-          .fontColor(Colors.ink).placeholderColor(Colors.secondary).caretColor(Colors.action)
-          .enabled(this.canRespond()).onChange((value: string) => this.screenText = value).id('interaction.screen.other.single')
+        if (this.screenNotice()) {
+          ScreenNoticeBody({
+            notice: this.screenNotice(),
+            compact: this.docked || this.headerEnvironment.isCompactSlab,
+            requestKey: this.request.id + ':' + this.request.raw
+          })
+        }
+        if (this.isRawScreen()) {
+          this.rawScreenContent()
+        } else {
+          ForEach(interactionScreenOptions(this.request), (choice: InteractionChoice) => this.screenChoice(choice), (choice: InteractionChoice) => choice.key)
+          if (interactionScreenMulti(this.request) && this.screenFreeText()) TextInput({ text: this.screenText, placeholder: tr('other') })
+            .width('100%').constraintSize({ minHeight: Tokens.touch })
+            .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyReading'))
+            .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+            .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab) })
+            .fontColor(Colors.ink).placeholderColor(Colors.secondary).caretColor(Colors.action)
+            .enabled(this.canRespond()).onChange((value: string) => this.screenText = value).id('interaction.screen.other')
+          else if (!interactionScreenMulti(this.request) && this.selectedScreenChoice()?.kind === 'type_something') TextInput({ text: this.screenText, placeholder: tr('other') })
+            .width('100%').constraintSize({ minHeight: Tokens.touch })
+            .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyReading'))
+            .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+            .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab) })
+            .fontColor(Colors.ink).placeholderColor(Colors.secondary).caretColor(Colors.action)
+            .enabled(this.canRespond()).onChange((value: string) => this.screenText = value).id('interaction.screen.other.single')
+        }
       }
     } else if (this.request.kind === 'elicitation') {
       if (interactionElicitationMode(this.request) === 'url' && interactionElicitationUrl(this.request)) {
@@ -2145,7 +2180,8 @@ export struct InteractionDecisionForm {
           .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.headerEnvironment.dark), radius: Tokens.radiusCard - 2 })
       } else if (this.headerPrompt() &&
         !(this.isSessionReviewCard() && !this.readOnly && this.request.status !== 'resolved') &&
-        !(this.heldMessageData() && !this.readOnly && this.request.status !== 'resolved')) {
+        !(this.heldMessageData() && !this.readOnly && this.request.status !== 'resolved') &&
+        !(this.isSecretCard() && !this.readOnly && this.request.status !== 'resolved')) {
         Text(this.isOutwardApproval() ? this.renderOutwardPlain(this.headerPrompt()) : this.headerPrompt())
           .fontSize(Tokens.typeSize('cardTitle', this.headerEnvironment.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('cardTitle'))
@@ -3375,32 +3411,34 @@ export struct InteractionDecisionForm {
       .fontColor(Colors.danger)
   }
   @Builder agentDecisionCard() {
-    Column({space:12}) {
-      this.taskHeader()
-      if (!this.cardFolded) {
-        Column() { this.agentBody() }.width('100%').alignItems(HorizontalAlign.Start)
-          .onAreaChange((_before:Area,after:Area) => {
-            const h=Number(after.height); if (h>0 && Math.abs(this.inlineBodyHeight-h)>0.5) this.inlineBodyHeight=h;
-          }).id('interaction.body.agent')
-        if (this.agentHasFooter()) Column() { this.agentFooter() }.width('100%')
-          .onAreaChange((_before:Area,after:Area) => {
-            const h=Number(after.height); if (h>0 && Math.abs(this.inlineFooterHeight-h)>0.5) this.inlineFooterHeight=h;
-          })
-        if (Object.keys(this.ruleSuggestionObject()).length > 0) {
-          RuleSuggestionBar({
-            model: this.model,
-            rawSuggestion: this.ruleSuggestionObject(),
-            cardKey: 'card|' + this.request.id,
-            manager: this.ruleSuggestionManager(),
-            onSettled: () => { this.model.refresh().catch(() => undefined); }
-          })
+    Stack({ alignContent: Alignment.Top }) {
+      Column({space:12}) {
+        this.taskHeader()
+        if (!this.cardFolded) {
+          Column() { this.agentBody() }.width('100%').alignItems(HorizontalAlign.Start)
+            .onAreaChange((_before:Area,after:Area) => {
+              const h=Number(after.height); if (h>0 && Math.abs(this.inlineBodyHeight-h)>0.5) this.inlineBodyHeight=h;
+            }).id('interaction.body.agent')
+          if (this.agentHasFooter()) Column() { this.agentFooter() }.width('100%')
+            .onAreaChange((_before:Area,after:Area) => {
+              const h=Number(after.height); if (h>0 && Math.abs(this.inlineFooterHeight-h)>0.5) this.inlineFooterHeight=h;
+            })
+          if (Object.keys(this.ruleSuggestionObject()).length > 0) {
+            RuleSuggestionBar({
+              model: this.model,
+              rawSuggestion: this.ruleSuggestionObject(),
+              cardKey: 'card|' + this.request.id,
+              manager: this.ruleSuggestionManager(),
+              onSettled: () => { this.model.refresh().catch(() => undefined); }
+            })
+          }
         }
-      }
-    }.width('100%').alignItems(HorizontalAlign.Start).padding({left:16,right:16,top:12,bottom:16})
+      }.width('100%').alignItems(HorizontalAlign.Start).padding({left:16,right:16,top:12,bottom:16})
+      this.cardSpecularRim()
+    }.width('100%')
       .backgroundColor(this.panelSurface())
       .backgroundBlurStyle(PhoneStyle.usesBlurMaterial() ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
       .background(this.dockBacklight)
-      .overlay(this.cardSpecularRim(), { align: Alignment.Top })
       .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.floatingBorder(this.headerEnvironment.dark),radius:22}).borderRadius(22)
       .shadow(PhoneStyle.floatingElevation(this.headerEnvironment.dark))
       .id('interaction.card.agent')
@@ -3600,8 +3638,9 @@ export struct InteractionDecisionForm {
   }
 
   @Builder dockPanel() {
-    Column() {
-      if (this.resizeDock && !this.cardFolded) this.dockGrip()
+    Stack({ alignContent: Alignment.Top }) {
+      Column() {
+        if (this.resizeDock && !this.cardFolded) this.dockGrip()
       if (!this.dockHeadingAway()) Column({space:2}) {
         this.taskHeader()
         if (!this.cardFolded && this.dockSource) Text(this.dockSource).fontSize(Tokens.typeCaption).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
@@ -3652,12 +3691,14 @@ export struct InteractionDecisionForm {
           const h=Number(area.height);if (h>=0 && Math.abs(h-this.inlineFooterHeight)>0.5) this.inlineFooterHeight=h;
         })
       }.width('100%').padding({top:this.dockHeadingAway() ? 0 : 12})
-    }.width('100%').padding({left:16,right:16,top:this.resizeDock && !this.cardFolded ? 0 : 12,bottom:16})
-      .alignItems(HorizontalAlign.Start).backgroundColor(this.panelSurface())
+      }.width('100%').padding({left:16,right:16,top:this.resizeDock && !this.cardFolded ? 0 : 12,bottom:16})
+        .alignItems(HorizontalAlign.Start)
+      this.cardSpecularRim()
+    }.width('100%')
+      .backgroundColor(this.panelSurface())
       .backgroundBlurStyle(PhoneStyle.usesBlurMaterial() ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
       .borderRadius(22)
       .background(this.dockBacklight)
-      .overlay(this.cardSpecularRim(), { align: Alignment.Top })
       .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.floatingBorder(this.headerEnvironment.dark),radius:22})
       .shadow(PhoneStyle.floatingElevation(this.headerEnvironment.dark)).id('interaction.card')
       .bindSheet($$this.fullPlan,this.planReader(),{height:SheetSize.LARGE,showClose:false,dragBar:false,preferType:SheetType.BOTTOM})
@@ -3668,55 +3709,59 @@ export struct InteractionDecisionForm {
   }
   build() {
     Column({ space: 0 }) {
-      if (this.supervisorHeld) Column({space:12}) {
-        this.taskHeader()
-        if (!this.cardFolded) this.supervisorNote()
-      }.width('100%').padding({left:16,right:16,top:12,bottom:16}).alignItems(HorizontalAlign.Start)
+      if (this.supervisorHeld) Stack({ alignContent: Alignment.Top }) {
+        Column({space:12}) {
+          this.taskHeader()
+          if (!this.cardFolded) this.supervisorNote()
+        }.width('100%').padding({left:16,right:16,top:12,bottom:16}).alignItems(HorizontalAlign.Start)
+        this.cardSpecularRim()
+      }.width('100%')
         .backgroundColor(this.panelSurface())
         .backgroundBlurStyle(PhoneStyle.usesBlurMaterial() ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
         .background(this.dockBacklight)
-        .overlay(this.cardSpecularRim(), { align: Alignment.Top })
         .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.floatingBorder(this.headerEnvironment.dark),radius:22}).borderRadius(22)
         .shadow(PhoneStyle.floatingElevation(this.headerEnvironment.dark)).id('interaction.card.supervisor')
         .bindSheet($$this.fullPlan,this.planReader(),{height:SheetSize.LARGE,showClose:false,dragBar:false,preferType:SheetType.BOTTOM})
       else if (this.agentCard) this.agentDecisionCard()
       else if (this.docked) this.dockPanel()
-      else if (this.heightLimit > 0) Column({space: 6}) {
-        if (this.docked || this.taskQueue) this.taskHeader()
-        if (!this.cardFolded) Column({space: Tokens.gap}) {
-          if (!this.docked && !this.taskQueue) Row({space: 6}) {
-            Circle().width(7).height(7).fill(this.headerSemanticColor())
-            Text(this.cardHeading())
-              .fontSize(Tokens.typeCaption).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontWeight(600).fontColor(this.headerTitleColor())
-          }
-          if (!this.docked && !this.taskQueue) this.fromLine()
-          if (this.taskQueue && this.request.kind==='plan') this.dockPlanWords()
-          else this.formBody()
-        }.width('100%').alignItems(HorizontalAlign.Start).onAreaChange((_before: Area, area: Area) => {
-          const h = Number(area.height);
-          if (Number.isFinite(h) && h > 0 && Math.abs(this.inlineBodyHeight - h) > 0.5) this.inlineBodyHeight = h;
-        }).id('interaction.body.limited')
-        if (!this.cardFolded) Column() {
-          if (this.taskQueue && this.request.kind==='plan') this.taskPlanActions()
-          else if (!this.usesBeautifulQuestionStepper()) this.responseFooter()
-          if (Object.keys(this.ruleSuggestionObject()).length > 0) {
-            RuleSuggestionBar({
-              model: this.model,
-              rawSuggestion: this.ruleSuggestionObject(),
-              cardKey: 'card|' + this.request.id,
-              manager: this.ruleSuggestionManager(),
-              onSettled: () => { this.model.refresh().catch(() => undefined); }
-            })
-          }
-        }.width('100%').onAreaChange((_before: Area, area: Area) => {
-          const h = Number(area.height);
-          if (Number.isFinite(h) && h > 0 && Math.abs(this.inlineFooterHeight - h) > 0.5) this.inlineFooterHeight = h;
-        })
-      }.width('100%').padding({left:this.docked ? 16 : 14,right:this.docked ? 16 : 14,top:10,bottom:12}).alignItems(HorizontalAlign.Start)
+      else if (this.heightLimit > 0) Stack({ alignContent: Alignment.Top }) {
+        Column({space: 6}) {
+          if (this.docked || this.taskQueue) this.taskHeader()
+          if (!this.cardFolded) Column({space: Tokens.gap}) {
+            if (!this.docked && !this.taskQueue) Row({space: 6}) {
+              Circle().width(7).height(7).fill(this.headerSemanticColor())
+              Text(this.cardHeading())
+                .fontSize(Tokens.typeCaption).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontWeight(600).fontColor(this.headerTitleColor())
+            }
+            if (!this.docked && !this.taskQueue) this.fromLine()
+            if (this.taskQueue && this.request.kind==='plan') this.dockPlanWords()
+            else this.formBody()
+          }.width('100%').alignItems(HorizontalAlign.Start).onAreaChange((_before: Area, area: Area) => {
+            const h = Number(area.height);
+            if (Number.isFinite(h) && h > 0 && Math.abs(this.inlineBodyHeight - h) > 0.5) this.inlineBodyHeight = h;
+          }).id('interaction.body.limited')
+          if (!this.cardFolded) Column() {
+            if (this.taskQueue && this.request.kind==='plan') this.taskPlanActions()
+            else if (!this.usesBeautifulQuestionStepper()) this.responseFooter()
+            if (Object.keys(this.ruleSuggestionObject()).length > 0) {
+              RuleSuggestionBar({
+                model: this.model,
+                rawSuggestion: this.ruleSuggestionObject(),
+                cardKey: 'card|' + this.request.id,
+                manager: this.ruleSuggestionManager(),
+                onSettled: () => { this.model.refresh().catch(() => undefined); }
+              })
+            }
+          }.width('100%').onAreaChange((_before: Area, area: Area) => {
+            const h = Number(area.height);
+            if (Number.isFinite(h) && h > 0 && Math.abs(this.inlineFooterHeight - h) > 0.5) this.inlineFooterHeight = h;
+          })
+        }.width('100%').padding({left:this.docked ? 16 : 14,right:this.docked ? 16 : 14,top:10,bottom:12}).alignItems(HorizontalAlign.Start)
+        this.cardSpecularRim()
+      }.width('100%')
         .backgroundColor(this.panelSurface())
         .backgroundBlurStyle(PhoneStyle.usesBlurMaterial() ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
         .background(this.dockBacklight)
-        .overlay(this.cardSpecularRim(), { align: Alignment.Top })
         .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.floatingBorder(this.headerEnvironment.dark),radius:22}).borderRadius(22)
         .shadow(PhoneStyle.floatingElevation(this.headerEnvironment.dark)).id('interaction.card.limited')
         .bindSheet($$this.fullPlan,this.planReader(),{height:SheetSize.LARGE,showClose:false,dragBar:false,preferType:SheetType.BOTTOM})

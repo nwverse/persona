@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -58,7 +59,7 @@ func TestCardLinksReviewPropagation(t *testing.T) {
 				}
 				// Reload the JSON persistence shape, including the durable review used for recovery.
 				raw, _ := json.Marshal(a)
-				var restored acceptAsk
+				var restored acceptance.Ask
 				_ = json.Unmarshal(raw, &restored)
 				if !reflect.DeepEqual(restored.Links, want) {
 					t.Fatalf("persistence lost links: %s", raw)
@@ -101,16 +102,6 @@ func TestCardLinksEscalatePropagation(t *testing.T) {
 				t.Fatalf("wire lost links: %s", raw)
 			}
 		})
-	}
-}
-
-func TestCardLinksReuseVisualPolicy(t *testing.T) {
-	links := normalizedCardLinks("https://example.com/old", []visualLink{{Label: " Labeled ", URL: "https://example.com/new"}, {Label: "Duplicate", URL: "https://example.com/new"}, {Label: "Bad", URL: "javascript:alert(1)"}})
-	if len(links) != 2 || links[0].Label != "Labeled" || links[1].URL != "https://example.com/old" {
-		t.Fatalf("unsafe or duplicate links: %+v", links)
-	}
-	if len(normalizedCardLinks("", nil)) != 0 {
-		t.Fatal("empty legacy card gained links")
 	}
 }
 

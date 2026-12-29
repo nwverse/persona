@@ -7,7 +7,7 @@
 // 5. Active CLI Capabilities (anchor="cli-skills"): per-CLI engine tabs with Skills / Built-in Tools / Local MCP sub-views & bounded scroll.
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
-import { api, credentialOwner, errorText, isAbort, subscribeCredentialOwner } from "../../lib/api";
+import { api, credentialOwner, isAbort, subscribeCredentialOwner } from "../../lib/api";
 import { runsAssistant } from "../../lib/assistant-chat";
 import { canonicalLauncher } from "../../lib/assistant-models";
 import { machineLaunchers } from "../../lib/launcher-models";
@@ -21,6 +21,7 @@ import { Icon } from "../../ui/icons";
 import { SearchField } from "../../ui/SearchField";
 import { TabPanel, Tabs } from "../../ui/Tabs";
 import { ConfigurationManager } from "../settings/ConfigurationManager";
+import { useInstalledExtensionsForManager, type OpenIntegrationHandler } from "../settings/extension-detail-jump";
 import { SavedPrompts } from "../settings/SavedPrompts";
 import { Group, Pill, Row, RowFailed, SettingsHint } from "../settings/SettingsParts";
 import { SkillsGroup } from "../settings/Skills";
@@ -54,6 +55,7 @@ import {
   type PinnedSkillSummaries,
 } from "./capabilities-api";
 import { PersonaToolsMcpSection } from "./PersonaToolsMcpSection";
+import { plainErrorText } from "./plain-error-text";
 
 interface SkillsAssistantInfo {
   manager?: string;
@@ -167,18 +169,34 @@ function configStatusLabel(status: CLIConfigStatus): string {
 export interface SkillsPageProps {
   manager?: string;
   onOpenWriteBoundary: () => void;
+  onOpenIntegration?: OpenIntegrationHandler;
 }
 
-export function SkillsPage({ manager, onOpenWriteBoundary }: SkillsPageProps) {
+export function SkillsPage({ manager, onOpenWriteBoundary, onOpenIntegration }: SkillsPageProps) {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner);
   return (
     <ConfigurationManager manager={manager}>
-      {(target) => <SkillsPageInner key={JSON.stringify([target, owner])} manager={target} onOpenWriteBoundary={onOpenWriteBoundary} />}
+      {(target) => (
+        <SkillsPageInner
+          key={JSON.stringify([target, owner])}
+          manager={target}
+          onOpenWriteBoundary={onOpenWriteBoundary}
+          onOpenIntegration={onOpenIntegration}
+        />
+      )}
     </ConfigurationManager>
   );
 }
 
-function SkillsPageInner({ manager, onOpenWriteBoundary }: { manager: string; onOpenWriteBoundary: () => void }) {
+function SkillsPageInner({
+  manager,
+  onOpenWriteBoundary,
+  onOpenIntegration,
+}: {
+  manager: string;
+  onOpenWriteBoundary: () => void;
+  onOpenIntegration?: OpenIntegrationHandler;
+}) {
   const [windowRange, setWindowRange] = useState<CapabilityWindow>("7d");
   const [scene, setScene] = useState<CapabilityScene>("main");
 
@@ -193,7 +211,7 @@ function SkillsPageInner({ manager, onOpenWriteBoundary }: { manager: string; on
   const [mcpError, setMcpError] = useState("");
   const [mcpUnsupported, setMcpUnsupported] = useState(false);
 
-  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [resetting, setResetting] = useState(false);
   const [usageTick, setUsageTick] = useState(0);
   const [mcpTick, setMcpTick] = useState(0);
@@ -203,6 +221,41 @@ function SkillsPageInner({ manager, onOpenWriteBoundary }: { manager: string; on
 
   const usageAbort = useRef<AbortController | null>(null);
   const mcpAbort = useRef<AbortController | null>(null);
+  const mounted = useRef(true);
+  const mcpWriteVersion = useRef(0);
+  const mcpLoadSeq = useRef(0);
+  const writeChain = useRef<Promise<void>>(Promise.resolve());
+  const writeInflight = useRef(new Map<string, { signature: string; task: Promise<void> }>());
+  const resetInflight = useRef<Promise<void> | null>(null);
+  const markBusy = useCallback((key: string, busy: boolean) => {
+    setBusyKeys((prev) => {
+      if (prev.has(key) === busy) return prev;
+      const next = new Set(prev);
+      if (busy) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  }, []);
+  const runWrite = useCallback((key: string, signature: string, task: () => Promise<void>): Promise<void> => {
+    const existing = writeInflight.current.get(key);
+    if (existing && existing.signature === signature) return existing.task;
+    markBusy(key, true);
+    const run = writeChain.current.catch(() => undefined).then(task);
+    writeChain.current = run.catch(() => undefined);
+    const entry = { signature, task: run };
+    writeInflight.current.set(key, entry);
+    void run.finally(() => {
+      if (writeInflight.current.get(key) === entry) {
+        writeInflight.current.delete(key);
+        if (mounted.current) markBusy(key, false);
+      }
+    }).catch(() => undefined);
+    return run;
+  }, [markBusy]);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   // Load usage report + pinning overrides
   useEffect(() => {
@@ -233,7 +286,7 @@ function SkillsPageInner({ manager, onOpenWriteBoundary }: { manager: string; on
           setUsage(null);
           setOverrides([]);
         } else {
-          setUsageError(errorText(e));
+          setUsageError(plainErrorText(e));
         }
         setUsageLoading(false);
       },
@@ -247,30 +300,46 @@ function SkillsPageInner({ manager, onOpenWriteBoundary }: { manager: string; on
     mcpAbort.current?.abort();
     const ac = new AbortController();
     mcpAbort.current = ac;
+    const writeVersion = mcpWriteVersion.current;
+    const loadId = ++mcpLoadSeq.current;
     setMcpLoading(true);
     setMcpError("");
 
     getManagedMCPServers(manager, ac.signal).then(
       (res) => {
         if (ac.signal.aborted) return;
+        if (loadId === mcpLoadSeq.current) setMcpLoading(false);
+        if (writeVersion !== mcpWriteVersion.current || loadId !== mcpLoadSeq.current) return;
         setMcpState(res);
         setMcpUnsupported(false);
-        setMcpLoading(false);
       },
       (e) => {
         if (ac.signal.aborted || isAbort(e)) return;
+        if (loadId === mcpLoadSeq.current) setMcpLoading(false);
+        if (writeVersion !== mcpWriteVersion.current || loadId !== mcpLoadSeq.current) return;
         if (isUnsupportedCapabilityError(e)) {
           setMcpUnsupported(true);
           setMcpState(null);
         } else {
-          setMcpError(errorText(e));
+          setMcpError(plainErrorText(e));
         }
-        setMcpLoading(false);
       },
     );
 
     return () => ac.abort();
   }, [manager, mcpTick]);
+
+  const hasEnabledExtensionMcp = useMemo(
+    () =>
+      Boolean(
+        onOpenIntegration &&
+          mcpState?.mcp_servers.some(
+            (srv) => srv.source === "extension" && srv.enabled && Boolean(srv.extension_id?.trim()),
+          ),
+      ),
+    [mcpState, onOpenIntegration],
+  );
+  const installedExtensions = useInstalledExtensionsForManager(manager, hasEnabledExtensionMcp, mcpTick);
 
   const toolEntries = useMemo(
     () => (usage?.items ?? []).filter((it) => it.kind === "tool"),
@@ -328,43 +397,54 @@ function SkillsPageInner({ manager, onOpenWriteBoundary }: { manager: string; on
     setUsage(null);
   }, []);
 
-  const handleResetAll = useCallback(async () => {
+  const handleResetAll = useCallback((): Promise<void> => {
+    if (resetInflight.current) return resetInflight.current;
     setResetting(true);
-    try {
-      const updated = await putCapabilityPinning(manager, { reset_all: true });
-      setOverrides(updated.overrides);
-      setUsageTick((n) => n + 1);
-      setMcpTick((n) => n + 1);
-      setCliCapsTick((n) => n + 1);
-      toast(t("settings-v2.cap_reset_done"));
-    } catch (e) {
-      toast(errorText(e), "error");
-    } finally {
-      setResetting(false);
-    }
-  }, [manager]);
+    const task = (async () => {
+      try {
+        await runWrite("reset:all", "reset:all", async () => {
+          const updated = await putCapabilityPinning(manager, { reset_all: true });
+          if (!mounted.current) return;
+          setOverrides(updated.overrides);
+          setUsageTick((n) => n + 1);
+          setMcpTick((n) => n + 1);
+          setCliCapsTick((n) => n + 1);
+        });
+        if (mounted.current) toast(t("settings-v2.cap_reset_done"));
+      } catch (e) {
+        if (mounted.current) toast(plainErrorText(e), "error");
+      } finally {
+        resetInflight.current = null;
+        if (mounted.current) setResetting(false);
+      }
+    })();
+    resetInflight.current = task;
+    return task;
+  }, [manager, runWrite]);
 
   const handleSetToolPin = useCallback(
     async (toolName: string, mode: CapabilityPinMode) => {
       if (scene === "all") return; // the all-scenes overview is read-only
       const key = `pin:tool:${toolName}`;
-      setBusyKey(key);
       try {
-        const payload = buildPinUpdatePayload("tool", toolName, scene, mode, overrides);
-        const updated = await putCapabilityPinning(manager, payload);
-        setOverrides(updated.overrides);
-        setUsageTick((n) => n + 1);
+        await runWrite(key, JSON.stringify([scene, mode]), async () => {
+          const payload = buildPinUpdatePayload("tool", toolName, scene, mode, overrides);
+          const updated = await putCapabilityPinning(manager, payload);
+          if (!mounted.current) return;
+          setOverrides(updated.overrides);
+          setUsageTick((n) => n + 1);
+        });
       } catch (e) {
-        if (isSensitiveLockedError(e)) {
-          toast(t("settings-v2.cap_sensitive_locked_hint"), "error");
-        } else {
-          toast(errorText(e), "error");
+        if (mounted.current) {
+          if (isSensitiveLockedError(e)) {
+            toast(t("settings-v2.cap_sensitive_locked_hint"), "error");
+          } else {
+            toast(plainErrorText(e), "error");
+          }
         }
-      } finally {
-        setBusyKey(null);
       }
     },
-    [manager, overrides, scene],
+    [manager, overrides, scene, runWrite],
   );
 
   const handleToggleToolVisibility = useCallback(
@@ -372,64 +452,74 @@ function SkillsPageInner({ manager, onOpenWriteBoundary }: { manager: string; on
       const role = sceneToVisibilityRole(scene);
       if (!role) return; // the all-scenes overview has no visibility role and never writes
       const key = `vis:${toolName}`;
-      setBusyKey(key);
       try {
-        const current = await getToolVisibility(manager);
-        const next = applyToolVisibilityToggle(current, role, toolName, enabled);
-        await putToolVisibility(manager, next);
-        setUsageTick((n) => n + 1);
+        await runWrite(key, JSON.stringify([role, enabled]), async () => {
+          const current = await getToolVisibility(manager);
+          const next = applyToolVisibilityToggle(current, role, toolName, enabled);
+          await putToolVisibility(manager, next);
+          if (mounted.current) setUsageTick((n) => n + 1);
+        });
       } catch (e) {
-        toast(errorText(e), "error");
-      } finally {
-        setBusyKey(null);
+        if (mounted.current) toast(plainErrorText(e), "error");
       }
     },
-    [manager, scene],
+    [manager, scene, runWrite],
   );
 
   const handleSaveMCPServer = useCallback(
-    async (update: MCPServerUpdate, clearOverride?: boolean) => {
+    (update: MCPServerUpdate, clearOverride?: boolean, options?: { silent?: boolean }): Promise<void> => {
       const key = `mcp:${update.source}:${update.name}`;
-      setBusyKey(key);
-      try {
-        const nextState = await putManagedMCPServer(manager, update);
-        setMcpState(nextState);
-        if (clearOverride) {
-          await putCapabilityPinning(manager, { kind: "mcp_server", name: update.name, mode: "default" });
+      const signature = JSON.stringify([update, Boolean(clearOverride), Boolean(options?.silent)]);
+      return runWrite(key, signature, async () => {
+        try {
+          const nextState = await putManagedMCPServer(manager, update);
+          // A completed write is authoritative for the list it returned: stale reads started
+          // before this version cannot overwrite it.
+          mcpWriteVersion.current += 1;
+          if (mounted.current) setMcpState(nextState);
+          if (clearOverride) {
+            await putCapabilityPinning(manager, { kind: "mcp_server", name: update.name, mode: "default" });
+          }
+          if (mounted.current) setUsageTick((n) => n + 1);
+        } catch (e) {
+          if (mounted.current && !options?.silent) toast(plainErrorText(e), "error");
+          if (mounted.current) setMcpTick((n) => n + 1);
+          throw e;
         }
-        setUsageTick((n) => n + 1);
-      } catch (e) {
-        toast(errorText(e), "error");
-        throw e;
-      } finally {
-        setBusyKey(null);
-      }
+      });
     },
-    [manager],
+    [manager, runWrite],
   );
 
   const handleToggleSkillPin = useCallback(
     async (skillName: string, nextPinned: boolean) => {
       const key = `pin:skill:${skillName}`;
-      setBusyKey(key);
       try {
-        const payload = nextPinned
-          ? { kind: "skill" as const, name: skillName, mode: "pinned" as const }
-          : buildPinUpdatePayload("skill", skillName, "all", "default", overrides);
-        const updated = await putCapabilityPinning(manager, payload);
-        setOverrides(updated.overrides);
-        setUsageTick((n) => n + 1);
-        setCliCapsTick((n) => n + 1);
+        await runWrite(key, JSON.stringify(nextPinned), async () => {
+          const payload = nextPinned
+            ? { kind: "skill" as const, name: skillName, mode: "pinned" as const }
+            : buildPinUpdatePayload("skill", skillName, "all", "default", overrides);
+          const updated = await putCapabilityPinning(manager, payload);
+          if (!mounted.current) return;
+          setOverrides(updated.overrides);
+          setUsageTick((n) => n + 1);
+          setCliCapsTick((n) => n + 1);
+        });
       } catch (e) {
-        toast(errorText(e), "error");
-      } finally {
-        setBusyKey(null);
+        if (mounted.current) toast(plainErrorText(e), "error");
       }
     },
-    [manager, overrides],
+    [manager, overrides, runWrite],
   );
 
-  const pinBusySkill = busyKey?.startsWith("pin:skill:") ? busyKey.slice("pin:skill:".length) : null;
+  const pinBusySkills = useMemo(() => {
+    const names = new Set<string>();
+    for (const key of busyKeys) {
+      if (key.startsWith("pin:skill:")) names.add(key.slice("pin:skill:".length));
+    }
+    return names;
+  }, [busyKeys]);
+  const pinBusySkill = pinBusySkills.size === 1 ? [...pinBusySkills][0]! : null;
 
   const handleInspectTool = useCallback(
     (toolName: string) => {
@@ -469,6 +559,7 @@ function SkillsPageInner({ manager, onOpenWriteBoundary }: { manager: string; on
       />
 
       <PersonaToolsMcpSection
+        manager={manager}
         scene={scene}
         usageLoading={usageLoading}
         usageError={usageError}
@@ -479,10 +570,13 @@ function SkillsPageInner({ manager, onOpenWriteBoundary }: { manager: string; on
         mcpLoading={mcpLoading}
         mcpError={mcpError}
         mcpUnsupported={mcpUnsupported}
-        busyKey={busyKey}
+        installedExtensions={installedExtensions}
+        busyKey={null}
+        busyKeys={busyKeys}
         onSetToolPin={handleSetToolPin}
         onToggleToolVisibility={handleToggleToolVisibility}
         onSaveMCPServer={handleSaveMCPServer}
+        onOpenIntegration={onOpenIntegration}
         onInspectTool={handleInspectTool}
         onRetryUsage={() => setUsageTick((n) => n + 1)}
         onRetryMcp={() => setMcpTick((n) => n + 1)}
@@ -498,6 +592,7 @@ function SkillsPageInner({ manager, onOpenWriteBoundary }: { manager: string; on
         pinnedSkillNames={pinnedSkillNames}
         onToggleSkillPin={usageUnsupported ? undefined : handleToggleSkillPin}
         pinBusySkill={pinBusySkill}
+        pinBusySkills={pinBusySkills}
         pinnedSummaries={pinnedSummaries}
         onInspectSkill={handleInspectSharedSkill}
         scrollable
@@ -566,6 +661,7 @@ function CliCapabilitiesCard({
   const [cliCapsLoading, setCliCapsLoading] = useState(false);
   const [cliCapsError, setCliCapsError] = useState("");
   const [cliCapsUnsupported, setCliCapsUnsupported] = useState(false);
+  const [hasCustomWriteBoundary, setHasCustomWriteBoundary] = useState(false);
 
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [launcherReloadTick, setLauncherReloadTick] = useState(0);
@@ -575,6 +671,7 @@ function CliCapabilitiesCard({
   const launchersAbort = useRef<AbortController | null>(null);
   const skillsAbort = useRef<AbortController | null>(null);
   const cliCapsAbort = useRef<AbortController | null>(null);
+  const handledWriteBoundaryHash = useRef("");
 
   const scopedApi: typeof api = useCallback(
     (path, init) =>
@@ -585,23 +682,37 @@ function CliCapabilitiesCard({
     [manager],
   );
 
+  // The write-boundary row lives in the Tools sub-view. Handle each deep link once so Group can find
+  // its child anchor without preventing a later manual sub-view switch.
+  useEffect(() => {
+    const target = window.location.hash.slice(1);
+    if (target !== "cli-write-boundary") {
+      handledWriteBoundaryHash.current = "";
+      return;
+    }
+    if (handledWriteBoundaryHash.current === target) return;
+    handledWriteBoundaryHash.current = target;
+    setSubView("tools");
+  });
+
   // 1. Load assistant execution metadata (machine_id, default launcher, cwd).
   const loadInfo = useCallback(() => {
     infoAbort.current?.abort();
     const ac = new AbortController();
     infoAbort.current = ac;
     setInfoLoading(true);
-    setInfoError("");
+    // Keep the previous info error row mounted during a retry; its Retry button shows busy state.
     scopedApi<SkillsAssistantInfo>("/assistant", { signal: ac.signal }).then(
       (r) => {
         if (ac.signal.aborted) return;
         setInfo(r);
+        setInfoError("");
         setInfoLoaded(true);
         setInfoLoading(false);
       },
       (e) => {
         if (ac.signal.aborted || isAbort(e)) return;
-        setInfoError(errorText(e));
+        setInfoError(plainErrorText(e));
         setInfoLoaded(true);
         setInfoLoading(false);
       },
@@ -710,7 +821,7 @@ function CliCapabilitiesCard({
       (e) => {
         if (ac.signal.aborted || isAbort(e)) return;
         setCatalog(null);
-        setSkillsError(errorText(e));
+        setSkillsError(plainErrorText(e));
         setSkillsLoading(false);
       },
     );
@@ -743,6 +854,9 @@ function CliCapabilitiesCard({
       (res) => {
         if (ac.signal.aborted) return;
         setCliCaps(res);
+        // Keep the last confirmed value while a refresh is in flight: a manual fold must not reopen
+        // merely because the same customized policy disappeared temporarily and then returned.
+        setHasCustomWriteBoundary(Boolean(res.write_boundary && (res.write_boundary.mode !== "off" || res.write_boundary.os_sandbox)));
         onPinnedSummariesChange(res.pinned_skill_summaries ?? null);
         setCliCapsLoading(false);
       },
@@ -753,7 +867,7 @@ function CliCapabilitiesCard({
           setCliCaps(null);
           onPinnedSummariesChange(null);
         } else {
-          setCliCapsError(errorText(e));
+          setCliCapsError(plainErrorText(e));
           setCliCaps(null);
         }
         setCliCapsLoading(false);
@@ -833,6 +947,8 @@ function CliCapabilitiesCard({
     <Group
       anchor="cli-skills"
       tocTitle={t("settings-v2.skills_cli_title")}
+      collapsible
+      reveal={hasCustomWriteBoundary}
       title={
         <span className="flex items-center gap-2">
           {t("settings-v2.skills_cli_title")}
@@ -890,18 +1006,24 @@ function CliCapabilitiesCard({
         aria-labelledby={activeLauncher ? `skills-cli-tab-${activeLauncher}` : undefined}
         data-skills-cli-panel={activeLauncher || undefined}
       >
-        {!infoLoaded || infoLoading ? (
+        {!infoLoaded ? (
           <div className="px-4 py-4">
             <Loading />
           </div>
         ) : infoError && !machineId ? (
-          <RowFailed text={infoError} retry={t("settings-skills.retry")} onRetry={loadInfo} />
+          <RowFailed
+            text={infoError}
+            retry={t("settings-skills.retry")}
+            busy={infoLoading}
+            onRetry={loadInfo}
+          />
         ) : !machineId ? (
           <SettingsHint>{t("settings-v2.skills_cli_no_machine")}</SettingsHint>
         ) : machineOffline ? (
           <RowFailed
             text={t("settings-v2.skills_cli_offline", { machine: machineName })}
             retry={t("settings-skills.retry")}
+            busy={infoLoading}
             onRetry={loadInfo}
           />
         ) : launchersLoading || !activeLauncher ? (
@@ -958,6 +1080,7 @@ function CliCapabilitiesCard({
                   <RowFailed
                     text={t("settings-v2.skills_cli_failed", { engine: activeLabel, error: skillsError })}
                     retry={t("settings-skills.retry")}
+                    busy={skillsLoading}
                     onRetry={() => setReloadTick((n) => n + 1)}
                   />
                 ) : groupedSkills.length === 0 ? (
@@ -1103,6 +1226,7 @@ function CliCapabilitiesCard({
                   <RowFailed
                     text={t("settings-v2.cli_caps_failed", { engine: activeLabel, error: cliCapsError })}
                     retry={t("settings-skills.retry")}
+                    busy={cliCapsLoading}
                     onRetry={() => setReloadTick((n) => n + 1)}
                   />
                 ) : filteredBuiltinTools.length === 0 ? (
@@ -1151,6 +1275,7 @@ function CliCapabilitiesCard({
                   <RowFailed
                     text={t("settings-v2.cli_caps_failed", { engine: activeLabel, error: cliCapsError })}
                     retry={t("settings-skills.retry")}
+                    busy={cliCapsLoading}
                     onRetry={() => setReloadTick((n) => n + 1)}
                   />
                 ) : (

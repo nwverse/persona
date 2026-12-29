@@ -58,9 +58,12 @@ func MachineIntent(source ConversationSwitchItem, backups []string, now time.Tim
 	return q
 }
 
-// FreshIntent keeps the exact execution and requires a new segment without synthetic input.
+// FreshIntent keeps the exact execution (or an explicit Target when provided) and requires a new segment without synthetic input.
 func FreshIntent(source ConversationSwitchItem, now time.Time, rotation ConversationSwitchAutoFresh) Intent {
-	target := source.Before
+	target := source.Target
+	if target == (models.ConversationExecution{}) {
+		target = source.Before
+	}
 	target.PermissionMode = cmp.Or(target.PermissionMode, "default")
 	return Intent{scope: source.operation().ref, expected: source.Before, epoch: source.ExpectedEpoch,
 		createdAt: now.UTC(), candidates: []models.ConversationExecution{target}, rotation: &rotation}
@@ -71,6 +74,21 @@ func FreshIntent(source ConversationSwitchItem, now time.Time, rotation Conversa
 func (c *Component) SubmitIntent(ctx context.Context, state *ConversationSwitchState, q Intent, resolve func(*models.ConversationExecution) error) error {
 	if Pending(*state, q.scope.MachineID, q.scope.SessionID) {
 		return db.ErrConversationSwitchBusy
+	}
+	if q.machine != nil {
+		limit, window := c.conversationSwitches.machineFallbackRate.limits()
+		recent := countRecentMachineFallbacks(*state, q.createdAt, window)
+		reserved, total := c.conversationSwitches.machineFallbackRate.tryReserve(recent, limit)
+		if !reserved {
+			if machineFallbackRateObserve() {
+				c.host.Logf("machine fallback rate limit (observe): %d/%d in %s; allowing %s/%s", total, limit, window, q.scope.MachineID, q.scope.SessionID)
+			} else {
+				c.host.Logf("machine fallback rate limit (enforce): %d/%d in %s; deferring %s/%s", total, limit, window, q.scope.MachineID, q.scope.SessionID)
+				return ErrMachineFallbackRateLimited
+			}
+		} else {
+			defer c.conversationSwitches.machineFallbackRate.release()
+		}
 	}
 	var skipped []CandidateSkip
 	for _, target := range q.candidates {
@@ -235,15 +253,16 @@ type ConversationSwitchMachineFallback struct {
 
 // ConversationSwitchAutoFresh marks a rotation initiated by idle policy or a failed compaction.
 type ConversationSwitchAutoFresh struct {
-	SourceSession string     `json:"source_session,omitempty"`
-	Revision      int64      `json:"revision,omitempty"`
-	ActivityAt    time.Time  `json:"activity_at,omitzero"`
-	Compactions   int        `json:"compactions,omitempty"`
-	Items         int        `json:"items,omitempty"`
-	SettledAt     time.Time  `json:"settled_at,omitzero"`
-	Reason        string     `json:"reason,omitempty"`
-	Settled       bool       `json:"settled,omitempty"`
-	CompactionAt  *time.Time `json:"compaction_at,omitempty"`
+	SourceSession  string     `json:"source_session,omitempty"`
+	Revision       int64      `json:"revision,omitempty"`
+	ActivityAt     time.Time  `json:"activity_at,omitzero"`
+	Compactions    int        `json:"compactions,omitempty"`
+	Items          int        `json:"items,omitempty"`
+	SettledAt      time.Time  `json:"settled_at,omitzero"`
+	Reason         string     `json:"reason,omitempty"`
+	Settled        bool       `json:"settled,omitempty"`
+	FollowsDefault bool       `json:"follows_default,omitempty"`
+	CompactionAt   *time.Time `json:"compaction_at,omitempty"`
 }
 
 // A return must still own the successful forward choice, including when a

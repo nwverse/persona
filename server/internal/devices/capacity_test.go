@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -122,6 +123,57 @@ func TestRegisteredFileUsageIsVisibleWithoutInfluencingScheduler(t *testing.T) {
 	}
 	if calls := asked(); !slices.Equal(calls, []string{"usage.windows"}) {
 		t.Fatalf("scheduler and public reads should use one shared poll, got %v", calls)
+	}
+}
+
+// The panel and the assistant's live snapshot show an Antigravity allowance read on a computer and by an external source
+// as one row (DisplayUsageAccounts); scheduling keeps reading both rows, and the shared cache keeps both (#44062).
+func TestDisplayUsageAccountsLeavesSchedulingUnfolded(t *testing.T) {
+	d := newTestDevices(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	build := func() []proto.UsageAccount {
+		window := func(model string, used float64) []proto.UsageWindow {
+			w := uw("7d", 10080, used, now.Add(100*time.Hour))
+			w.Model = model
+			return []proto.UsageWindow{w}
+		}
+		return []proto.UsageAccount{
+			{ID: "native", Provider: "antigravity", Name: "Antigravity", Local: true, Machines: []string{"devbox"},
+				SampledAt: now, Windows: window("Gemini Models", 40)},
+			{ID: "external", Provider: "antigravity", Name: "Antigravity · Gemini", Pass: true, Sources: []string{"External"},
+				SampledAt: now.Add(-time.Minute), Windows: window("", 30)},
+		}
+	}
+	d.usageWin.mu.Lock()
+	d.usageWin.merged, d.usageWin.at = build(), now
+	d.usageWin.mu.Unlock()
+	capacity := d.CapacitySnapshot(t.Context()).Providers
+
+	recorder := httptest.NewRecorder()
+	d.Handler(http.NotFoundHandler()).ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/v1/usage/windows", nil))
+	var panel struct{ Accounts []proto.UsageAccount }
+	if err := json.Unmarshal(recorder.Body.Bytes(), &panel); err != nil {
+		t.Fatal(err)
+	}
+	for name, shown := range map[string][]proto.UsageAccount{
+		"panel": panel.Accounts, "snapshot": DisplayUsageAccounts(d.UsageAccounts(t.Context()), now),
+	} {
+		if len(shown) != 1 || shown[0].ID != "external" || !slices.Equal(shown[0].Machines, []string{"devbox"}) ||
+			len(shown[0].Windows) != 1 || shown[0].Windows[0].UsedPercent != 40 {
+			t.Errorf("%s: want one folded row with the newer reading: %+v", name, shown)
+		}
+	}
+
+	if got := d.UsageAccounts(t.Context()); !reflect.DeepEqual(got, build()) {
+		t.Errorf("scheduling should still read both rows as they were: %+v", got)
+	}
+	if got := d.CapacitySnapshot(t.Context()).Providers; !reflect.DeepEqual(got, capacity) {
+		t.Errorf("capacity changed after the rows were shown: %+v, want %+v", got, capacity)
+	}
+	d.usageWin.mu.Lock()
+	defer d.usageWin.mu.Unlock()
+	if !reflect.DeepEqual(d.usageWin.merged, build()) {
+		t.Errorf("the shared cache was changed: %+v", d.usageWin.merged)
 	}
 }
 
@@ -295,5 +347,25 @@ func TestBuildCapacityDisabledAccountsDoNotContributeRecovery(t *testing.T) {
 	}
 	if claude.EarliestRecovery != nil {
 		t.Fatalf("disabled-only provider EarliestRecovery = %v, want nil", claude.EarliestRecovery)
+	}
+}
+
+func TestBuildCapacityTreatsExhaustedWindowWithCreditsAsAvailable(t *testing.T) {
+	now := time.Now().UTC()
+	weekReset := now.Add(48 * time.Hour)
+
+	withCredits := localAccount("codex", "Codex Pro", false, uw("7d", 10080, 100, weekReset))
+	withCredits.CreditsAvailable = true
+	got := buildCapacitySnapshot(proto.GatewayAccounts{}, []proto.UsageAccount{withCredits}, now)
+	p, ok := got.Provider("codex")
+	if !ok || p.Accounts != 1 || p.Available != 1 || p.Saturated() || p.EarliestRecovery != nil {
+		t.Fatalf("account with available credits should not be saturated: %+v", p)
+	}
+
+	withoutCredits := localAccount("codex", "Codex Pro", false, uw("7d", 10080, 100, weekReset))
+	gotBlocked := buildCapacitySnapshot(proto.GatewayAccounts{}, []proto.UsageAccount{withoutCredits}, now)
+	p2, ok := gotBlocked.Provider("codex")
+	if !ok || p2.Accounts != 1 || p2.Available != 0 || !p2.Saturated() || p2.EarliestRecovery == nil || !p2.EarliestRecovery.Equal(weekReset) {
+		t.Fatalf("account without credits must remain saturated until reset: %+v", p2)
 	}
 }

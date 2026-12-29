@@ -28,7 +28,16 @@ var mcpEnglish = sync.OnceValue(func() map[string]MCPTool { return loadMCP("en")
 var mcpJapanese = sync.OnceValue(func() map[string]MCPTool { return loadMCP("ja") })
 
 // MCPData carries the owner language, never request text or source content.
+func AgentSearchTool(lang string) proto.Tool {
+	t, err := renderMCPTool("kb_agent_search", "mcp/kb/kb_agent_search", MCPData{Lang: lang, AgentMemorySearch: true})
+	if err != nil {
+		panic(err)
+	}
+	return proto.Tool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema}
+}
+
 type MCPData struct {
+	AgentMemorySearch    bool
 	Lang                 string
 	InheritSpawnDefaults bool
 	CollaborationRoles   bool
@@ -36,20 +45,30 @@ type MCPData struct {
 	Sota                 bool
 	// CoveredByTask renders the covered_by_todo_id argument into task_review (#31238). Default false keeps the
 	// historical schema byte-for-byte; the assistant passes the owner's covered_by_task setting.
-	CoveredByTask bool
+	CoveredByTask           bool
+	ExternalDeploymentWaits bool
+	// ActiveMemoryRecall renders the optional query argument and guidance into decisions_query only when active
+	// memory recall is enabled. Default false hides query so models search the knowledge base instead.
+	ActiveMemoryRecall bool
 }
 
 // SOTATool returns the compact Assistant version of a tool with a distinct SOTA surface.
 func SOTATool(name, lang string) MCPTool {
+	return SOTAToolWithRoles(name, lang, false)
+}
+
+// SOTAToolWithRoles returns the compact Assistant version of a tool, enabling collaboration-role fields when roles is true.
+func SOTAToolWithRoles(name, lang string, roles bool) MCPTool {
 	path := map[string]string{
 		"agent_send": "mcp/agents/agent_send", "schedule_followup": "mcp/schedule/schedule_followup",
-		"task_dispatch":    "mcp/agents/task_dispatch",
-		"schedule_routine": "mcp/schedule/schedule_routine", "persona_tools_search": "mcp/fold/persona_tools_search",
+		"task_dispatch": "mcp/agents/task_dispatch", "schedule_routine": "mcp/schedule/schedule_routine",
+		"persona_tools_search": "mcp/fold/persona_tools_search", "persona_tool_call": "mcp/fold/persona_tool_call",
 		"ask_user": "mcp/assistant/ask_user", "notify_user": "mcp/assistant/notify_user",
 		"supervision_finish": "mcp/assistant/supervision_finish", "conversations_list": "mcp/assistant/conversations_list",
 		"kb_search": "mcp/kb/kb_search", "kb_get": "mcp/kb/kb_get",
 		"agents_list": "mcp/agents/agents_list", "interaction_answer": "mcp/agents/interaction_answer",
-		"agent_read": "mcp/agents/agent_read", "conversation_send": "mcp/assistant/conversation_send",
+		"ask_escalate": "mcp/agents/ask_escalate",
+		"agent_read":   "mcp/agents/agent_read", "conversation_send": "mcp/assistant/conversation_send",
 		"task_list": "mcp/task/task_list", "task_get": "mcp/task/task_get", "task_create": "mcp/task/task_create",
 		"task_update":    "mcp/task/task_update",
 		"list_followups": "mcp/schedule/list_followups", "leader_progress": "mcp/agents/leader_progress",
@@ -57,7 +76,7 @@ func SOTATool(name, lang string) MCPTool {
 	if path == "" {
 		return Tool(name, lang)
 	}
-	tool, err := renderMCPTool(name, path, MCPData{Lang: lang, Sota: true})
+	tool, err := renderMCPTool(name, path, MCPData{Lang: lang, Sota: true, CollaborationRoles: roles})
 	if err != nil {
 		panic(err)
 	}
@@ -74,6 +93,9 @@ func MCPBrowserGroupGuidance() string {
 	return render("shared/mcp_browser_group_hint", nil)
 }
 
+// MCPToolGone tells the model why a tool its fixed list still names cannot be called.
+func MCPToolGone(name string) string { return render("shared/mcp_tool_gone", name) }
+
 func mcpForLanguage(lang string) map[string]MCPTool {
 	switch lang {
 	case "", "zh-Hans":
@@ -87,6 +109,7 @@ func mcpForLanguage(lang string) map[string]MCPTool {
 
 var roleTools = map[string]string{
 	"task_plan":        "mcp/agents/task_plan",
+	"task_dispatch":    "mcp/agents/task_dispatch",
 	"agent_start":      "mcp/agents/agent_start",
 	"leader_task_plan": "mcp/leader/leader_task_plan",
 }
@@ -232,8 +255,47 @@ func LocalizeTool(t MCPTool, lang string) MCPTool {
 				localized.Name = t.Name
 				return localized
 			}
+			if name == "decisions_query" && sameMCPDefinition(t, mcpDecisionsQueryActive()[source]) {
+				localized := DecisionsQueryTool(lang, true)
+				localized.Name = t.Name
+				return localized
+			}
 		}
 	}
+	return t
+}
+
+var mcpDecisionsQueryActive = sync.OnceValue(func() map[string]MCPTool {
+	out := make(map[string]MCPTool, 3)
+	for _, lang := range []string{"", "en", "ja"} {
+		tool, err := renderMCPTool("decisions_query", "mcp/entries/decisions_query", MCPData{Lang: lang, ActiveMemoryRecall: true})
+		if err != nil {
+			panic(err)
+		}
+		out[lang] = tool
+	}
+	return out
+})
+
+func canonicalMCPLang(lang string) string {
+	switch lang {
+	case "", "zh-Hans":
+		return ""
+	case "ja":
+		return "ja"
+	default:
+		return "en"
+	}
+}
+
+// DecisionsQueryTool renders the decisions_query definition with the optional query parameter
+// and active-recall guidance included only when activeRecall is true.
+func DecisionsQueryTool(lang string, activeRecall bool) MCPTool {
+	if !activeRecall {
+		return Tool("decisions_query", lang)
+	}
+	t := mcpDecisionsQueryActive()[canonicalMCPLang(lang)]
+	t.InputSchema = bytes.Clone(t.InputSchema)
 	return t
 }
 
@@ -251,6 +313,20 @@ func TaskPlanWithPools(lang string, roles bool) MCPTool {
 		panic(err)
 	}
 	return tool
+}
+
+// WaitUntilTool exposes external deployment targets only while the Assistant's verifier setting is on.
+func WaitUntilTool(lang string, externalDeploy bool) proto.Tool {
+	name := "wait_until"
+	tool := Tool(name, lang)
+	if externalDeploy {
+		var err error
+		tool, err = renderMCPTool(name, "mcp/supervisor/wait_until", MCPData{Lang: lang, ExternalDeploymentWaits: true})
+		if err != nil {
+			panic(err)
+		}
+	}
+	return proto.Tool{Name: tool.Name, Description: tool.Description, InputSchema: tool.InputSchema}
 }
 
 // TaskReviewTool renders the task_review definition with the covered_by_todo_id argument included only when the
@@ -303,6 +379,35 @@ func WireToolsWithWorkspaceFork(names []string, roles, workspaceFork bool) []pro
 		out = append(out, proto.Tool{Name: tool.Name, Description: tool.Description, InputSchema: tool.InputSchema})
 	}
 	return out
+}
+
+// AssistantWireToolOptions carries the runtime switches that shape built-in assistant MCP tool schemas.
+type AssistantWireToolOptions struct {
+	Lang               string
+	CollaborationRoles bool
+	WorkspaceFork      bool
+	ExecutionPools     bool
+	CoveredByTask      bool
+	ActiveMemoryRecall bool
+}
+
+// WireAssistantTools renders the assistant's built-in MCP tool list with runtime-gated tool variants applied.
+func WireAssistantTools(names []string, opts AssistantWireToolOptions) []proto.Tool {
+	tools := WireToolsWithWorkspaceFork(names, opts.CollaborationRoles, opts.WorkspaceFork)
+	for i := range tools {
+		switch {
+		case tools[i].Name == "task_plan" && opts.ExecutionPools:
+			plan := TaskPlanWithPools(opts.Lang, opts.CollaborationRoles)
+			tools[i].Description, tools[i].InputSchema = plan.Description, plan.InputSchema
+		case tools[i].Name == "task_review" && opts.CoveredByTask:
+			tr := TaskReviewTool(opts.Lang, true)
+			tools[i].Description, tools[i].InputSchema = tr.Description, tr.InputSchema
+		case tools[i].Name == "decisions_query" && opts.ActiveMemoryRecall:
+			dq := DecisionsQueryTool(opts.Lang, true)
+			tools[i].Description, tools[i].InputSchema = dq.Description, dq.InputSchema
+		}
+	}
+	return tools
 }
 
 // LeaderWireTools exposes the restricted leader tools under the names used in conversation.

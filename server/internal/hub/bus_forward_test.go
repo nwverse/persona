@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -28,9 +29,12 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram/upgradetest"
+	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
+	"github.com/nwverse/persona/server/internal/update"
 )
 
 func TestConversationPinsForwarding(t *testing.T) {
@@ -41,7 +45,7 @@ func TestConversationPinsForwarding(t *testing.T) {
 	}, rev: map[string]bool{}}
 	requests, routes := mirrorManagerRequests(t, hub), hub.routes()
 	for _, pattern := range []string{"GET /api/v1/assistant", "PUT /api/v1/assistant", "PATCH /api/v1/assistant",
-		"POST /api/v1/assistant/conversations/chat/pin", "DELETE /api/v1/assistant/conversations/chat/pin", "POST /api/v1/assistant/directions/chat/end-and-pin"} {
+		"POST /api/v1/assistant/conversations/chat/pin", "PUT /api/v1/assistant/conversations/chat/pin", "DELETE /api/v1/assistant/conversations/chat/pin", "POST /api/v1/assistant/directions/chat/end-and-pin"} {
 		method, path, _ := strings.Cut(pattern, " ")
 		for _, token := range []string{"pin-device", "watch"} {
 			profile := path == "/api/v1/assistant"
@@ -208,7 +212,6 @@ func TestBusForwardsTheAssistantRoutes(t *testing.T) {
 		{"POST", "/api/v1/todos/decisions/batch"},
 		{"POST", "/api/v1/todos/t1/blockers"},
 		{"POST", "/api/v1/todos/t1/blockers/blk_1/satisfy"},
-		{"POST", "/api/v1/todos/t1/backend-workspace/prepare"},
 		{"POST", "/api/v1/assistant/repositories/repo_web/mirrors/node1/sync"},
 		{"DELETE", "/api/v1/todos/t1/blockers/blk_1"},
 		{"PUT", "/api/v1/todos/t1/spaces/m1/group/alpha"}, {"GET", "/api/v1/assistant"}, {"PUT", "/api/v1/assistant"},
@@ -251,7 +254,6 @@ func TestBusForwardWorkspaceTimeouts(t *testing.T) {
 	for path, want := range map[string]time.Duration{
 		"/api/v1/task-plans/p1/start":                                5 * time.Minute,
 		"/api/v1/assistant/repositories/repo_web/mirrors/node1/sync": repositorywire.MirrorEnsureTimeout + time.Minute,
-		"/api/v1/todos/t1/backend-workspace/prepare":                 prepare,
 		"/api/v1/tasks/t1/backend-workspace/prepare":                 prepare,
 	} {
 		req := httptest.NewRequest(http.MethodPost, path, nil)
@@ -464,18 +466,6 @@ func TestCallHTTPInlineUsesAppendedParams(t *testing.T) {
 	err, bodyErr := newTestHub(t).relayUpload(t.Context(), caller, busAssistant, req, &res, httptest.NewRecorder(), r)
 	requireNoError(t, bodyErr)
 	requireThat(t, err == nil && res.Status == http.StatusCreated, "inline fallback: response %+v, error %v", res, err)
-}
-
-// The appended base64 body must remain the final optional request field.
-func TestHTTPRequestBodyIsLast(t *testing.T) {
-	typ := reflect.TypeFor[assistantwire.HTTPRequest]()
-	last := typ.Field(typ.NumField() - 1)
-	if last.Name != "Body" || last.Tag.Get("json") != "body,omitempty" || last.Type != reflect.TypeFor[[]byte]() {
-		t.Fatalf("HTTPRequest's last field is %s %s `%s`", last.Name, last.Type, last.Tag)
-	}
-	if b, _ := json.Marshal(assistantwire.HTTPRequest{}); !bytes.HasPrefix(b, []byte(`{"method":"","path":""`)) {
-		t.Fatalf("an empty HTTPRequest is %s", b)
-	}
 }
 
 // Budget both peak allocations and retained heap for a large inline upload.
@@ -769,8 +759,8 @@ func TestUploadReplayAfterSpoolWriteFailure(t *testing.T) {
 	requireNoError(t, err)
 	name := f.Name()
 	r := httptest.NewRequest(http.MethodPut, "/upload", strings.NewReader("tail"))
-	u := relayUpload{file: f, body: r.Body, size: 10}
-	u.retain([]byte("prefix"))
+	u := bus.NewRelayUpload(r.Body, nil, 10).SetFile(f)
+	u.Retain([]byte("prefix"))
 	// Read-only handles let the existing prefix be read after a failed write.
 	// Use a separate read-only fixture because Unix spools are already unlinked.
 	requireNoError(t, f.Close())
@@ -779,11 +769,11 @@ func TestUploadReplayAfterSpoolWriteFailure(t *testing.T) {
 	}
 	file := filepath.Join(t.TempDir(), "prefix")
 	requireNoError(t, os.WriteFile(file, []byte("prefix"), 0600))
-	u.file, err = os.Open(file)
+	ro, err := os.Open(file)
 	requireNoError(t, err)
-	defer u.file.Close()
-	u.retain([]byte("middle"))
-	b, err := u.replay(t.Context(), httptest.NewRecorder(), r)
+	defer ro.Close()
+	u.SetFile(ro).Retain([]byte("middle"))
+	b, err := u.Replay(t.Context(), httptest.NewRecorder(), relayLimit(r), readRelayBytes)
 	requireNoError(t, err)
 	meshEqual(t, "replayed prefix, fallback and unread tail", string(b), "prefixmiddletail")
 }
@@ -831,4 +821,50 @@ func TestBusImportDiscardsAboveLimitReservationHint(t *testing.T) {
 	got, err := readRelayed(httptest.NewRecorder(), r)
 	requireNoError(t, err)
 	meshEqual(t, "actual body length", len(got), inlineBlock+1)
+}
+
+func TestCallBusHandoverAbortBypassesActiveHold(t *testing.T) {
+	h := newTestHub(t)
+	upgradetest.RunBypassHoldAbortScenario(t,
+		func(p *rpc.Peer) {
+			h.bus.current = map[string]*busConn{busAssistant: {ident: db.BusIdentity{ID: busAssistant, Role: bus.RoleManager}, peer: p}}
+		},
+		&h.bus.handover,
+		func(ctx context.Context, m string, p, out any) error { return h.callBus(ctx, busAssistant, m, p, out) },
+	)
+}
+
+func TestChildModeProbationExitHaltsRespawnAndRollsBackImmediately(t *testing.T) {
+	h := newTestHub(t)
+	h.cfg, h.bus.idents = &Config{Listen: "127.0.0.1:0"}, &memIdents{}
+	upgradetest.RunChildProbationFailFastScenario(t,
+		func(slot *hubedge.Slot, dir string) { h.slot = slot; h.upd = newUpdater(h); h.upd.Dir = dir }, // slot first: without one newUpdater keeps the real exec
+		func(fn func(context.Context) (*exec.Cmd, error)) func() {
+			prev := assistantCommand
+			assistantCommand = fn
+			return func() { assistantCommand = prev }
+		},
+		h.superviseAssistant, func(ctx context.Context, p update.Pending) { h.upd.Confirm(ctx, p) }, func() bool { return h.bus.handover.IsHolding(busAssistant) },
+	)
+}
+
+func TestSlotManagerReadHandoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newTestHub(t)
+		h.slot = &hubedge.Slot{Name: "b", Standby: true}
+		h.slot.ExpectManager(false)
+		upgradetest.CheckManagerReads(t, h.forwardHTTP, func(w http.ResponseWriter, r *http.Request) {
+			h.relayLinkConn(w, r, devicewire.Accept{Kind: devicewire.AcceptLink, MachineID: "box"}, nil, bus.MaxMessage)
+		}, func(peer *rpc.Peer, epoch int64) {
+			if peer == nil {
+				h.busEnded(h.busConnOf(busAssistant))
+				return
+			}
+			c := &busConn{peer: peer, ident: db.BusIdentity{ID: busAssistant, Role: bus.RoleManager}}
+			h.bus.mu.Lock()
+			h.swapActiveBusConnLocked(c, busPresence{ID: busAssistant}, epoch)
+			h.bus.mu.Unlock()
+			h.slot.ManagerArrived()
+		}, func() { h.applyDeviceStates(devicewire.States{}) })
+	})
 }

@@ -24,11 +24,8 @@ const ready = (overrides: Partial<StartBlockerInput> = {}): StartBlockerInput =>
   directoryBlocked: false,
   waitingForDefaultFolder: false,
   resolvingFolder: false,
-  documentBlocked: false,
-  documentContextCurrent: true,
   needsFirst: false,
   hasPrompt: false,
-  hasProjectDocument: false,
   ...overrides,
 });
 
@@ -73,6 +70,7 @@ describe("recentSessionFolder", () => {
     const picked = recentSessionFolder([
       session({ machine_id: "other", session_id: "o", cwd: "/other/repo", updated_at: "2026-12-02T12:00:00Z" }),
       session({ session_id: "a", cwd: "/home/me/.persona/assistant", assistant: true, updated_at: "2026-12-02T12:00:00Z" }),
+      session({ session_id: "archived", cwd: "/home/me/closed", archived: true, updated_at: "2026-12-02T12:00:00Z" }),
       session({ session_id: "d", cwd: "/home/me/deleted", deleted: true, updated_at: "2026-12-02T12:00:00Z" }),
       session({ session_id: "w", cwd: "/home/me/app_worktrees/wt1", updated_at: "2026-12-02T11:00:00Z" }),
       session({ session_id: "old", cwd: "/home/me/old-app", updated_at: "2026-12-01T08:00:00Z" }),
@@ -96,7 +94,6 @@ describe("firstStartBlocker", () => {
     expect(firstStartBlocker(ready())).toBeNull();
     expect(firstStartBlocker(ready({ cwd: "", directoryBlocked: false, desktopScratch: true }))).toBeNull();
     expect(firstStartBlocker(ready({ needsFirst: true, hasPrompt: true }))).toBeNull();
-    expect(firstStartBlocker(ready({ needsFirst: true, hasProjectDocument: true }))).toBeNull();
   });
 
   it("maps every disabling condition to a concrete reason and marks Advanced fields", () => {
@@ -113,13 +110,18 @@ describe("firstStartBlocker", () => {
     expect(firstStartBlocker(ready({ cwd: "", directoryBlocked: true, waitingForDefaultFolder: false }))).toMatchObject({ code: "folder_missing", advancedField: "folder" });
     expect(firstStartBlocker(ready({ cwd: "~/code", directoryBlocked: true, resolvingFolder: true }))).toMatchObject({ code: "resolving_folder", advancedField: "folder", transient: true });
     expect(firstStartBlocker(ready({ cwd: "sample-project", directoryBlocked: true, resolvingFolder: false }))).toMatchObject({ code: "folder_invalid", advancedField: "folder" });
-    expect(firstStartBlocker(ready({ documentBlocked: true, documentContextCurrent: false }))?.code).toBe("document_changed");
-    expect(firstStartBlocker(ready({ documentBlocked: true, documentContextCurrent: true }))?.code).toBe("document_unsupported");
-    expect(firstStartBlocker(ready({ needsFirst: true, hasPrompt: false, hasProjectDocument: false }))?.code).toBe("prompt_required");
+    expect(firstStartBlocker(ready({ needsFirst: true, hasPrompt: false }))?.code).toBe("prompt_required");
   });
 
   it("prioritizes offline computer and loading models ahead of folder blockers", () => {
     expect(firstStartBlocker(ready({ targetOnline: false, cwd: "", directoryBlocked: true }))?.code).toBe("machine_offline");
     expect(firstStartBlocker(ready({ loadingModels: true, cwd: "", directoryBlocked: true }))?.code).toBe("loading_models");
   });
+});
+
+it("skips cache directories for automatic suggestions but permits an explicit path", () => {
+  const cached = "/home/me/.cache/tool/run";
+  expect(validAbsoluteFolder(cached)).toBe(cached);
+  expect(recentDirFolder([{ path: cached, name: "run" }, { path: "/home/me/.cache-tools", name: "tools" }])).toBe("/home/me/.cache-tools");
+  expect(recentSessionFolder([{ machine_id: "box", cwd: cached } as Session], "box")).toBe("");
 });

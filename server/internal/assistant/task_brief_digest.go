@@ -2,11 +2,13 @@ package assistant
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -30,12 +32,12 @@ const (
 
 // briefAsked is what a prompt says of who asked for brief's work: the owner's words (clipped to n runes) and their
 // day in loc, or who started it and why when it was not the owner ("" by: nothing is known, nothing is said).
-func briefAsked(brief TaskBrief, loc *time.Location, n int) (words, date, by, why string) {
+func briefAsked(brief briefs.TaskBrief, loc *time.Location, n int) (words, date, by, why string) {
 	if brief.Request != nil {
 		return clip(oneLine(brief.Request.Text), n), brief.Request.At.In(loc).Format("2006-01-02"), "", ""
 	}
 	date = brief.CreatedAt.In(loc).Format("2006-01-02")
-	if brief.StartedBy == briefByUnknown || brief.StartedBy == briefByOwner || brief.StartedBy == "" {
+	if brief.StartedBy == briefs.ByUnknown || brief.StartedBy == briefs.ByOwner || brief.StartedBy == "" {
 		return "", date, "", ""
 	}
 	return "", date, brief.StartedBy, firstNonEmpty(brief.Reason, brief.TriggerTitle)
@@ -44,7 +46,7 @@ func briefAsked(brief TaskBrief, loc *time.Location, n int) (words, date, by, wh
 // briefEntry adds what task id's brief says to its entry in a supervision message: the owner's words, or who started
 // the work, and the criteria scope changes dropped.
 func (s *Service) briefEntry(ctx context.Context, id string, e *prompts.SuperviseEntry) {
-	brief, ok := s.briefOfTodo(id)
+	brief, ok := s.tbriefs.OfTodo(s, id)
 	if !ok {
 		return
 	}
@@ -56,7 +58,7 @@ func (s *Service) briefEntry(ctx context.Context, id string, e *prompts.Supervis
 	// the whole of it is.
 	e.AskedCut = brief.Request != nil && utf8.RuneCountInString(oneLine(brief.Request.Text)) > superviseAskedRunes
 	e.StartedWhy = clip(oneLine(e.StartedWhy), superviseAskedRunes)
-	for _, c := range (&taskBrief{rec: brief.briefRecord, st: briefState{Log: brief.Log}}).dropped() {
+	for _, c := range brief.Dropped() {
 		e.Dropped = append(e.Dropped, c.Criterion)
 	}
 }
@@ -69,9 +71,7 @@ func (s *Service) briefDigestSince(ctx context.Context, now time.Time) time.Time
 			at = time.Time{}
 		}
 	} else {
-		s.tbriefs.mu.Lock()
-		at = s.tbriefs.digestAt
-		s.tbriefs.mu.Unlock()
+		at = s.tbriefs.DigestAt()
 	}
 	if at.IsZero() || at.After(now) {
 		return now.Add(-briefDigestFirst)
@@ -87,9 +87,7 @@ func (s *Service) briefDigestTold(ctx context.Context, now time.Time) {
 		}
 		return
 	}
-	s.tbriefs.mu.Lock()
-	s.tbriefs.digestAt = now.UTC()
-	s.tbriefs.mu.Unlock()
+	s.tbriefs.SetDigestAt(now)
 }
 
 // briefDigest is what a briefing that starts at now says of the pieces of work handed out, from their briefs. open:
@@ -101,27 +99,8 @@ func (s *Service) briefDigest(ctx context.Context, now, since time.Time, loc *ti
 	if s.ensureTodosLoaded(ctx) != nil {
 		return nil, nil
 	}
-	b := &s.tbriefs
-	b.mu.Lock()
-	b.init()
-	ids := make([]string, 0, len(b.briefs))
-	for id := range b.briefs {
-		ids = append(ids, id)
-	}
-	todos := map[string][]string{} // brief → its to-dos, oldest link first
-	for todo, l := range b.links {
-		todos[l.Brief] = append(todos[l.Brief], todo)
-	}
-	for _, list := range todos {
-		slices.SortFunc(list, func(x, y string) int {
-			if c := b.links[x].At.Compare(b.links[y].At); c != 0 {
-				return c
-			}
-			return strings.Compare(x, y)
-		})
-	}
-	b.mu.Unlock()
-	slices.Sort(ids)
+	todos := s.tbriefs.LinkGroups() // brief → its to-dos, oldest link first
+	ids := slices.Sorted(maps.Keys(todos))
 	asks := s.todoAsks(ctx)
 	type row struct {
 		task prompts.BriefTask
@@ -131,35 +110,31 @@ func (s *Service) briefDigest(ctx context.Context, now, since time.Time, loc *ti
 	var opens, dones []row
 	for _, id := range ids {
 		// The to-do that joined last carries the work (briefTip): open, the work goes on; done, it ended with it.
-		var carrier, last *Todo
-		var brief TaskBrief
-		for _, todo := range todos[id] {
-			t, ok := s.todoNow(todo)
-			if !ok {
-				continue
-			}
-			if v, ok := s.briefOfTodo(todo); ok {
-				brief = v
-			}
-			carrier, last = &t, nil
-			if t.DoneAt != nil {
-				carrier, last = nil, &t
+		var carrier *Todo
+		for _, todo := range slices.Backward(todos[id]) {
+			if t, ok := s.todoNow(todo); ok {
+				carrier = &t
+				break
 			}
 		}
-		if brief.ID == "" || carrier == nil && last == nil {
+		if carrier == nil || carrier.DoneAt != nil && carrier.DoneAt.Before(since) {
+			continue
+		}
+		brief, ok := s.tbriefs.OfTodo(s, carrier.ID)
+		if !ok {
 			continue
 		}
 		task := prompts.BriefTask{Goal: clip(oneLine(brief.Goal), 60)}
 		task.Words, task.Date, task.By, _ = briefAsked(brief, loc, briefDigestWords)
 		if task.Words == "" && task.By == "" {
-			task.By = briefByUnknown
+			task.By = briefs.ByUnknown
 		}
-		if carrier == nil {
-			if last.DoneAt.Before(since) || last.StartError != "" && brief.Result == nil {
+		if carrier.DoneAt != nil {
+			if carrier.StartError != "" && brief.Result == nil {
 				continue
 			}
-			task.Now = clip(oneLine(firstNonEmpty(last.CancelledReason, last.DoneReason)), 60)
-			task.Cancelled = last.Cancelled()
+			task.Now = clip(oneLine(firstNonEmpty(carrier.CancelledReason, carrier.DoneReason)), 60)
+			task.Cancelled = carrier.Cancelled()
 			if r := brief.Result; r != nil {
 				for _, c := range r.Criteria {
 					task.Result = append(task.Result, prompts.BriefCriterion{Criterion: clip(c.Criterion, 60), State: c.State, Change: clip(c.Change, 60)})
@@ -168,7 +143,7 @@ func (s *Service) briefDigest(ctx context.Context, now, since time.Time, loc *ti
 					task.AlsoDone = append(task.AlsoDone, clip(x, 60))
 				}
 			}
-			dones = append(dones, row{task: task, at: *last.DoneAt})
+			dones = append(dones, row{task: task, at: *carrier.DoneAt})
 			continue
 		}
 		rank := 3
@@ -186,7 +161,7 @@ func (s *Service) briefDigest(ctx context.Context, now, since time.Time, loc *ti
 		for _, e := range brief.Log {
 			// A scope change, or an estimate change with its sentence for the owner (task_scope's change): task_scope
 			// tells the supervisor the owner sees either in the next digest.
-			if (e.Kind == briefEventScope || e.Kind == briefEventEstimate && e.Change != "") && e.At.After(since) && len(task.Scope) < 3 {
+			if (e.Kind == briefs.EventScope || e.Kind == briefs.EventEstimate && e.Change != "") && e.At.After(since) && len(task.Scope) < 3 {
 				task.Scope = append(task.Scope, scopeDigestEntry(e))
 				rank = min(rank, 2)
 			}
@@ -218,7 +193,7 @@ func (s *Service) briefDigest(ctx context.Context, now, since time.Time, loc *ti
 }
 
 // scopeDigestEntry formats one logged scope or estimate change for the owner's digest, preserving title transitions.
-func scopeDigestEntry(e BriefEvent) string {
+func scopeDigestEntry(e briefs.BriefEvent) string {
 	if e.TitleFrom == "" || e.TitleTo == "" {
 		return clip(e.Change, 80)
 	}

@@ -9,25 +9,25 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/extensions/lark/syncread"
+	"github.com/nwverse/persona/server/extensions/lark/syncrun"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
 )
 
 func docRun(w *serviceWorld, rev int64, fail error) syncRunFn {
-	return func(ctx context.Context, b larksyncwire.Binding, token func(context.Context) (string, error), _ map[string]string, idx larksyncwire.Index) (larksyncwire.Result, error) {
+	return func(ctx context.Context, b syncread.Binding, token func(context.Context) (string, error), _ map[string]string, idx syncread.Index) (syncread.Result, error) {
 		if _, err := token(ctx); err != nil {
-			return larksyncwire.Result{}, err
+			return syncread.Result{}, err
 		}
-		key := larksyncwire.KeyDoc + "dox1"
-		if st, ok := idx.(interface {
-			Stage([]larksyncwire.IndexRecord)
-		}); ok {
-			st.Stage([]larksyncwire.IndexRecord{{Key: key, Kind: "doc", Revision: rev}})
+		key := larksyncwire.KeyDoc + "dox000000000001xxxxxxxxxxxx"
+		if err := idx.Put(ctx, []syncread.IndexRecord{{Key: key, Kind: "doc", Revision: rev}}); err != nil {
+			return syncread.Result{}, err
 		}
 		at := w.now().Add(-time.Minute)
-		return larksyncwire.Result{
-			Messages: []larksyncwire.Message{{ID: "om_" + string(rune('a'+rev)), ChatID: "oc_1", ChatName: "Team", ChatType: "group", Text: "hi", At: at}},
-			Docs:     []larksyncwire.Doc{{Key: key, Kind: "docs", ObjToken: "dox1", Title: "Plan", Revision: rev, Body: "rev", At: at}},
+		return syncread.Result{
+			Messages: []syncread.Message{{ID: syncread.MessageID("om_" + string(rune('a'+rev))), ChatID: "oc_1", ChatName: "Team", ChatType: "group", Text: "hi", At: at}},
+			Docs:     []syncread.Doc{{Key: key, Kind: "docs", ObjToken: "dox000000000001xxxxxxxxxxxx", Title: "Plan", Revision: rev, Body: "rev", At: at}},
 			Cursors:  map[string]string{"drive": "c"},
 		}, fail
 	}
@@ -72,7 +72,7 @@ func TestLarkSyncFailedRunCommitsNothing(t *testing.T) {
 	if err := w.svc.runSync(ctx, key); err != nil {
 		t.Fatal(err)
 	}
-	if w.store.commits != 1 || len(w.store.outbox) != 2 || w.store.index[larksyncwire.KeyDoc+"dox1"].Revision != 1 || w.store.cursorsOf(key)["drive"] != "c" {
+	if w.store.commits != 1 || len(w.store.outbox) != 2 || w.store.index[larksyncwire.KeyDoc+"dox000000000001xxxxxxxxxxxx"].Revision != 1 || w.store.cursorsOf(key)["drive"] != "c" {
 		t.Fatalf("committed: %d %v %v %v", w.store.commits, w.store.outbox, w.store.index, w.store.cursorsOf(key))
 	}
 	if kicks := w.kicks(); len(kicks) != 2 || !strings.Contains(kicks[0], larksyncwire.ConnectorID) {
@@ -112,7 +112,7 @@ func TestLarkSyncConnectorChangesAndItems(t *testing.T) {
 	}
 	// One item per document: its newest revision.
 	items, err := syncItems(c).Items(ctx)
-	if err != nil || len(items) != 1 || items[0].Revision != 3 || items[0].ID != "dox1" || items[0].Kind != "docs" || items[0].Source != larksyncwire.ConnectorID {
+	if err != nil || len(items) != 1 || items[0].Revision != 3 || items[0].ID != "dox000000000001xxxxxxxxxxxx" || items[0].Kind != "docs" || items[0].Source != larksyncwire.ConnectorID {
 		t.Fatalf("items: %+v %v", items, err)
 	}
 	// After a week the connector's items reach no further; after 30 days the outbox is pruned.
@@ -165,7 +165,7 @@ func TestSourceSyncLarkBindingOutage(t *testing.T) {
 	bad, _ := w.adopt(t, larksyncwire.PrimaryBot, "ou_bad", "acc", "ref", time.Hour)
 	if _, err := w.svc.change(ctx, func(st *syncState) error {
 		st.binding(bad).Health = larksyncwire.HealthNeedsReauth
-		st.binding(bad).LastError = "private provider detail"
+		st.binding(bad).LastError = syncrun.NewFailure("private provider detail")
 		return nil
 	}); err != nil {
 		t.Fatal(err)

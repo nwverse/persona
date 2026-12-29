@@ -1,0 +1,138 @@
+{
+  "cases": [
+    {
+      "name": "ready task with full target metadata",
+      "expected": {
+        "review": {
+          "permissions": [
+            {
+              "requested": "auto",
+              "effective": "bypassPermissions",
+              "source": "agent",
+              "revision": "rev-ready-1",
+              "allowed_modes": ["default", "auto", "bypassPermissions"],
+              "machine": "m-studio",
+              "role_id": "builder",
+              "role": "Builder",
+              "workspace": "/Users/me/app",
+              "launcher": "claude",
+              "host": "herdr",
+              "agent": "claude",
+              "model": "claude-sonnet"
+            }
+          ],
+          "ready_count": 1,
+          "blocked_count": 0
+        }
+      }
+    },
+    {
+      "name": "blocked task awaiting fallback override",
+      "expected": {
+        "review": {
+          "permissions": [
+            {
+              "requested": "bypassPermissions",
+              "effective": "",
+              "source": "agent",
+              "reason": "unsupported",
+              "revision": "rev-blocked-1",
+              "allowed_modes": ["default"],
+              "machine": "m-linux",
+              "workspace": "/code/service",
+              "launcher": "codex",
+              "agent": "codex"
+            }
+          ],
+          "ready_count": 0,
+          "blocked_count": 1
+        }
+      }
+    },
+    {
+      "name": "row whose launcher nothing proves, which the owner may confirm",
+      "expected": {
+        "review": {
+          "permissions": [
+            {
+              "requested": "bypassPermissions",
+              "effective": "",
+              "source": "launcher",
+              "reason": "unverified",
+              "unverified_cause": "agent_unknown",
+              "owner_confirmable": true,
+              "revision": "rev-unproven-1",
+              "allowed_modes": [],
+              "machine": "m-linux",
+              "workspace": "/code/service",
+              "launcher": "cc-wrap",
+              "host": "herdr",
+              "agent": "claude"
+            }
+          ],
+          "ready_count": 0,
+          "blocked_count": 1
+        }
+      }
+    },
+    {
+      "name": "row whose launch resolution failed on an online computer",
+      "expected": {
+        "review": {
+          "permissions": [
+            {
+              "requested": "bypassPermissions",
+              "effective": "",
+              "source": "device",
+              "reason": "unverified",
+              "unverified_cause": "launch_failed",
+              "unverified_detail": "Launch settings drifted from preflight choices.",
+              "revision": "rev-launch-failed-1",
+              "allowed_modes": [],
+              "machine": "m-linux",
+              "workspace": "/code/service",
+              "launcher": "",
+              "agent": ""
+            }
+          ],
+          "ready_count": 0,
+          "blocked_count": 1
+        }
+      }
+    },
+    {
+      "name": "partial resume with empty slot for started task",
+      "expected": {
+        "review": {
+          "permissions": [
+            {
+              "requested": "",
+              "effective": "",
+              "source": "",
+              "revision": "",
+              "allowed_modes": [],
+              "machine": "",
+              "workspace": "",
+              "launcher": "",
+              "agent": ""
+            },
+            {
+              "requested": "default",
+              "effective": "default",
+              "source": "once",
+              "revision": "rev-resume-2",
+              "allowed_modes": ["default", "auto"],
+              "machine": "m-linux",
+              "workspace": "/code/service",
+              "launcher": "claude",
+              "host": "herdr",
+              "agent": "claude"
+            }
+          ],
+          "ready_count": 1,
+          "blocked_count": 0
+        }
+      }
+    }
+  ]
+}

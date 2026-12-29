@@ -19,6 +19,7 @@ registerHooks({
     if (specifier.startsWith('@kit.')) return { url: `persona-pr10:kit:${specifier}`, shortCircuit: true };
     if (context.parentURL?.endsWith('.ets')) {
       if (specifier === '../platform/HubTransport') return { url: 'persona-pr10:transport', shortCircuit: true };
+      if (specifier === '../platform/BundleInfoCache') return { url: 'persona-pr10:bundlecache', shortCircuit: true };
       if (specifier === '../platform/LocalStore') return { url: 'persona-pr10:localstore', shortCircuit: true };
       if (specifier === '../platform/Pairing') return { url: 'persona-pr10:pairing', shortCircuit: true };
       if (specifier === '../platform/CredentialVault') return { url: 'persona-pr10:vault', shortCircuit: true };
@@ -92,6 +93,13 @@ registerHooks({
     }
     if (url.startsWith('persona-pr10:kit:')) {
       return { format: 'module', source: 'export default {};', shortCircuit: true };
+    }
+    if (url === 'persona-pr10:bundlecache') {
+      return {
+        format: 'module',
+        source: `export function getCachedVersionCode() { return globalThis.pr10AppBuild ?? 170; }`,
+        shortCircuit: true
+      };
     }
     if (url === 'persona-pr10:transport') {
       return {
@@ -224,7 +232,7 @@ function makeAdminFixture(onCall) {
 }
 
 test('PR10: evaluateHubCompat enforces min_client_protocol, min_app_build, and min_hub_protocol=1 (N-1 compatible)', () => {
-  assert.equal(hubCompat.CLIENT_PROTOCOL, 2);
+  assert.equal(hubCompat.CLIENT_PROTOCOL, 3);
   assert.equal(hubCompat.MIN_HUB_PROTOCOL, 1);
 
   // Absent hello or zero floors => compatible
@@ -234,8 +242,14 @@ test('PR10: evaluateHubCompat enforces min_client_protocol, min_app_build, and m
   // N-1 Hub (protocol 1, omitting min_client_protocol) stays compatible
   assert.equal(hubCompat.evaluateHubCompat({ protocol: 1 }, 170), 'ok');
 
-  // New Hub raising min_client_protocol=2 rejects client_protocol=1 as appTooOld
+  // Current client protocol 3 meets a Hub floor of 3; the next floor rejects it.
+  assert.equal(hubCompat.evaluateHubCompat({ protocol: 3, min_client_protocol: 3, min_app_build: 0 }, 170), 'ok');
+  assert.equal(hubCompat.evaluateHubCompat({ protocol: 3, min_client_protocol: 4, min_app_build: 0 }, 170), 'appTooOld');
+
+  // Explicit old clients keep their independent admission behavior: floor 2 rejects protocol 1,
+  // and floor 3 rejects protocol 2.
   assert.equal(hubCompat.evaluateHubCompat({ protocol: 2, min_client_protocol: 2, min_app_build: 0 }, 170, 1, 1), 'appTooOld');
+  assert.equal(hubCompat.evaluateHubCompat({ protocol: 3, min_client_protocol: 3, min_app_build: 0 }, 170, 2, 1), 'appTooOld');
   assert.equal(hubCompat.evaluateHubCompat({ protocol: 1, min_client_protocol: 2, min_app_build: 0 }, 170), 'ok');
 
   // Precedence: min_client_protocol / min_app_build takes priority over hubTooOld
@@ -256,12 +270,12 @@ test('PR10: evaluateHubCompat enforces min_client_protocol, min_app_build, and m
 
   // Admission headers & close/error code mappers
   assert.deepEqual(hubCompat.hubCompatHeaders(170), {
-    'X-Persona-Client-Protocol': '2',
+    'X-Persona-Client-Protocol': '3',
     'X-Persona-Min-Hub-Protocol': '1',
     'X-Persona-App-Build': '170'
   });
   assert.deepEqual(hubCompat.hubCompatHeaders('0'), {
-    'X-Persona-Client-Protocol': '2',
+    'X-Persona-Client-Protocol': '3',
     'X-Persona-Min-Hub-Protocol': '1'
   });
   assert.equal(hubCompat.hubCompatFromErrorCode('app_too_old'), 'appTooOld');
@@ -293,7 +307,7 @@ test('PR10: ClientModel preserves app_too_old banner after WS rejection/disconne
   let selectProfileCalls = 0;
   model.selectProfile = async () => { selectProfileCalls++; };
 
-  // 1) Simulate WS rejection sequence: diagnostic hello (no hub_id, min_client_protocol: 3) -> error frame -> close 1008
+  // 1) Simulate WS rejection sequence: diagnostic hello (no hub_id, min_client_protocol: 4) -> error frame -> close 1008
   let sentClientHello = 0;
   model.repository = {
     transport: {
@@ -306,8 +320,8 @@ test('PR10: ClientModel preserves app_too_old banner after WS rejection/disconne
     type: 'hello',
     server_version: '0.18.0',
     build: 180,
-    protocol: 2,
-    min_client_protocol: 3,
+    protocol: 3,
+    min_client_protocol: 4,
     min_app_build: 0
   }));
   assert.equal(model.hubCompat, 'appTooOld');
@@ -337,7 +351,7 @@ test('PR10: ClientModel preserves app_too_old banner after WS rejection/disconne
     getCloseCode() { return this.closeCode; },
     getCloseReason() { return this.closeReason; },
     async connect(onMsg, onState) {
-      onMsg(JSON.stringify({ type: 'hello', protocol: 2, min_client_protocol: 3, min_app_build: 0 }));
+      onMsg(JSON.stringify({ type: 'hello', protocol: 3, min_client_protocol: 4, min_app_build: 0 }));
       onMsg(JSON.stringify({ type: 'error', code: 'app_too_old', error: 'App is too old for this Hub.' }));
       onState('offline', new Error('app_too_old'));
     },

@@ -4,6 +4,7 @@ package kb
 // section 1; docs/architecture/core-and-modules.md "Recording").
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"time"
@@ -52,16 +53,19 @@ func (e *Engine) DeleteRecording(rawID string, now time.Time) (bool, error) {
 	}
 	st.recFilesMu.Lock()
 	st.recordingAudio().AudioDropped(recordingwire.ID(id), ErrRecordingDeleted)
+	st.audioRangeDropped(id, ErrRecordingDeleted)
 	err := os.RemoveAll(st.path(KindRecording, id))
 	st.recFilesMu.Unlock()
 	st.recordingAudio().AudioClosed(recordingwire.ID(id))
+	st.audioRangeClosed(id)
 	if err != nil {
 		return false, err
 	}
 	e.unlinkRecording(id, r.Projects)
 	e.unindex(KindRecording, []string{id})
+	st.bumpCountsVersion()
 	st.notify(KindRecording, id, "metadata")
-	return true, nil
+	return true, st.publishPrivateSummary(KindRecording, id)
 }
 
 // unlinkRecording takes a gone recording off its projects.
@@ -142,13 +146,19 @@ func (e *Engine) pruneRecordings(now time.Time) int {
 		}
 		st.recFilesMu.Lock()
 		st.recordingAudio().AudioDropped(recordingwire.ID(r.ID), ErrNotFound)
+		st.audioRangeDropped(string(r.ID), ErrNotFound)
 		err := os.RemoveAll(st.path(KindRecording, string(r.ID)))
 		st.recFilesMu.Unlock()
 		st.recordingAudio().AudioClosed(recordingwire.ID(r.ID))
+		st.audioRangeClosed(string(r.ID))
 		if err == nil {
 			e.unlinkRecording(string(r.ID), r.Projects)
+			st.bumpCountsVersion()
 			st.notify(KindRecording, string(r.ID), "metadata")
 			gone = append(gone, string(r.ID))
+			if err := st.publishPrivateSummary(KindRecording, string(r.ID)); err != nil {
+				e.logf("kb: failed to withdraw pruned recording: %v", err)
+			}
 		}
 	}
 	e.unindex(KindRecording, gone)
@@ -180,7 +190,9 @@ func (e *Engine) trimPruned(r *Recording, now time.Time) (parts []string) {
 	trimmed, photos, artifacts, err := st.trimRecording(r, now)
 	if err != nil {
 		e.logf("recording %s: trim: %v", r.ID, err)
-	} else if trimmed {
+	}
+	done := err == nil || errors.Is(err, errImagesLeft)
+	if done && trimmed {
 		st.notify(KindRecording, string(r.ID), "metadata")
 		st.notify(KindRecording, string(r.ID), "messages")
 		st.notify(KindRecording, string(r.ID), "summary")
@@ -192,7 +204,7 @@ func (e *Engine) trimPruned(r *Recording, now time.Time) (parts []string) {
 	if artifacts {
 		parts = append(parts, PartArtifacts)
 	}
-	if err == nil {
+	if done {
 		parts = append(parts, e.trimTranscription(string(r.ID), now)...)
 	}
 	return parts

@@ -5,10 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inboxtranslate"
+	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -25,6 +30,7 @@ const purposeTriageRecheck, purposeTriageTitle = assistantwire.PurposeInboxTriag
 // inboxModelJSON asks purpose's model (the assistant's model configuration, models.go) for a JSON object into out;
 // maxTokens is the room the answer needs (0: the model's default). ctx's deadline bounds the call.
 func (s *Service) inboxModelJSON(ctx context.Context, purpose, system, input string, maxTokens int, out any) error {
+	ctx = models.WithInboxTriageCall(ctx)
 	if maxTokens > 0 {
 		return s.models().PurposeModel(purpose).JSONMax(ctx, system, input, maxTokens, out)
 	}
@@ -33,19 +39,14 @@ func (s *Service) inboxModelJSON(ctx context.Context, purpose, system, input str
 
 // inboxModelComplete asks purpose's model for text (ctx with a deadline, like inboxModelJSON).
 func (s *Service) inboxModelComplete(ctx context.Context, purpose, system, input string, maxTokens int) (string, error) {
+	ctx = models.WithInboxTriageCall(ctx)
 	return s.models().PurposeModel(purpose).Complete(ctx, system, input, maxTokens)
 }
 
 func modelUnconfigured(err error) bool { return ai.IsNotConfigured(err) }
 
 // modelPaused: the model's connection is held; quota: its quota is used up (rather than busy).
-func modelPaused(err error) (paused, quota bool) {
-	var p *ai.PausedError
-	if !errors.As(err, &p) {
-		return false, false
-	}
-	return true, p.Reason == ai.ReasonQuota
-}
+func modelPaused(err error) (paused, quota bool) { return models.ModelPaused(err) }
 
 // The hub's inbox methods (the sources'), by their wire names.
 const (
@@ -61,15 +62,15 @@ const (
 const inboxConfigFor = 30 * time.Second
 
 func (s *Service) queryInboxConfig(ctx context.Context) (assistantwire.InboxConfig, error) {
-	return s.fetchInboxConfig(ctx, false)
+	return s.fetchInboxConfig(ctx, assistantwire.InboxConfigParams{})
 }
 
 // Authorization requires an actual object, even when empty.
-func (s *Service) fetchInboxConfig(ctx context.Context, cached bool) (assistantwire.InboxConfig, error) {
+func (s *Service) fetchInboxConfig(ctx context.Context, options assistantwire.InboxConfigParams) (assistantwire.InboxConfig, error) {
 	if err := ctx.Err(); err != nil {
 		return assistantwire.InboxConfig{}, err
 	}
-	params, _ := json.Marshal(map[string]bool{"cached": cached})
+	params, _ := json.Marshal(options)
 	p := AppCall{AppID: AppInbox, Method: assistantwire.InboxConfigMethod, Params: params}
 	res, ok, err := s.localFleetAppCall(ctx, p)
 	if !ok {
@@ -107,7 +108,7 @@ func (s *Service) readInboxConfig(ctx context.Context, cached bool) (assistantwi
 	if cached && (ctx.Err() != nil || time.Since(at) < inboxConfigFor) {
 		return last, nil
 	}
-	cfg, err := s.fetchInboxConfig(ctx, cached)
+	cfg, err := s.fetchInboxConfig(ctx, assistantwire.InboxConfigParams{Cached: cached})
 	if err != nil && (!cached || !errors.Is(ctx.Err(), context.Canceled)) {
 		s.logf("inbox: configuration read failed (fresh=%t): %v", !cached, err)
 	}
@@ -129,6 +130,45 @@ func (s *Service) inboxMailBody(ctx context.Context, ref assistantwire.InboxMail
 	return m, err
 }
 
+// inboxtranslate makes the translation component on first use, sharing its cache through the inbox book. The
+// constructor ports adapt the inbox's locked book reads and the model component without a root Host type.
+func (s *Service) inboxtranslate() *inboxtranslate.Component {
+	if c := s.inbox.translation.Load(); c != nil {
+		return c
+	}
+	s.inbox.translation.CompareAndSwap(nil, assembly.NewInboxTranslate(s, s, assembly.InboxTranslatePorts{
+		MailBody:  s.inboxMailBody,
+		ModelJSON: s.inboxModelJSON,
+		Models:    s.models,
+		MailGeneration: func(folder string) uint32 {
+			s.inbox.Hold()
+			defer s.inbox.Release()
+			return s.inbox.mailBaselines[folder+"#e"]
+		},
+		StoredMailTranslation: s.storedMailTranslation,
+	}))
+	return s.inbox.translation.Load()
+}
+
+// storedMailTranslation returns the translation the matching inbox item keeps for this mail UID, made by the model
+// fingerprint names ("": any). It reads the inbox book under its lock.
+func (s *Service) storedMailTranslation(ctx context.Context, ref assistantwire.InboxMailRef, target, fingerprint string) (inboxtranslate.MailTranslation, bool) {
+	if s.inboxReady(ctx) != nil {
+		return inboxtranslate.MailTranslation{}, false
+	}
+	b := &s.inbox
+	b.Hold()
+	defer b.Release()
+	for _, it := range b.Held().Items() {
+		m := it.Mail
+		if t := it.Translations[target]; m != nil && m.FolderKey() == assistantwire.MailFolderKey(ref.AccountID, ref.Mailbox) && len(m.UIDs) > 0 &&
+			m.UIDs[len(m.UIDs)-1] == ref.UID && t != nil && t.Of == it.Last && t.Text != "" && (fingerprint == "" || t.ModelFingerprint == fingerprint) {
+			return inboxtranslate.MailTranslation{Subject: t.Subject, Text: t.Text, Clipped: t.Clipped, ModelFingerprint: t.ModelFingerprint}, true
+		}
+	}
+	return inboxtranslate.MailTranslation{}, false
+}
+
 type inboxExpectedSenderKey struct{}
 
 var (
@@ -141,7 +181,8 @@ var (
 func (s *Service) connectorReply(ctx context.Context, source string, r connector.InboxReply, sendID string) (bool, error) {
 	var sent assistantwire.InboxSent
 	params := map[string]any{"source": source, "reply": r, "send_id": sendID, "draft": inboxDraftSent(ctx)}
-	if source == "larkcli" {
+	// Old reply records carry the source and native chat in the thread.
+	if strings.HasPrefix(r.Thread, source+":") && messageTarget(r.Thread) != "" {
 		identity, err := s.outboundIdentity(ctx)
 		if err != nil {
 			return false, err
@@ -166,7 +207,7 @@ func (s *Service) connectorReply(ctx context.Context, source string, r connector
 			return false, i18n.Err("assistant-outbound.scope_changed")
 		}
 	}
-	if automatic && approval.Kind == outboundApprovalCompositeOneShot {
+	if automatic && approval.Kind == outboundvoice.KindCompositeOneShot {
 		// Composite one-shot approvals require verified group ChatScope through
 		// InboxOutboundSend and must never travel over legacy connectorReply.
 		return false, i18n.Err("assistant-outbound.scope_changed")
@@ -204,7 +245,7 @@ func (s *Service) connectorReply(ctx context.Context, source string, r connector
 		}
 		already, err = s.auditedMessage(ctx, source, messageTarget(r.Thread), r.Text, sendID, approval, send)
 		if errors.Is(err, errOutboundAuditUnrecorded) {
-			return false, unrecordedSuggestionReply()
+			return false, record.ErrReplyUnrecorded()
 		}
 	} else {
 		already, _, err = send()
@@ -220,4 +261,37 @@ func (s *Service) inboxSent(sent assistantwire.InboxSent, sendID string) {
 	if sent.Already {
 		s.logf("inbox: reply %s had gone out before: not sent again", sendID)
 	}
+}
+
+// The inbox on the bus: what the inbox tells the hub. The hub's calls about it are bus methods the Inbox module
+// registers through the kernel (inbox_module.go).
+
+// InboxChanged tells the hub inbox items changed (inbox.changed, one way).
+func (b *BusHub) InboxChanged(_ context.Context, c assistantwire.InboxChanged) {
+	if err := b.notifyHub(assistantwire.EventInboxChanged, c); err != nil {
+		b.opts.Logf("assistant: %s: %v", assistantwire.EventInboxChanged, err)
+	}
+}
+
+// sendFromCard is "Send" on a message card (POST /api/v1/inbox/{id}/reply with card): the reply goes out once per
+// card however many taps, devices or retries ask — a card already sent answers with the item as it is (already).
+func (s *Service) sendFromCard(ctx context.Context, cardID, itemID string, send func() (InboxItem, error)) (it InboxItem, already bool, err error) {
+	b := &s.inbox
+	b.cardSends.acquire(cardID)
+	defer b.cardSends.release(cardID)
+	sent, err := s.cardSent(ctx, cardID, itemID)
+	if err != nil {
+		return InboxItem{}, false, err
+	}
+	if sent {
+		it, _ = b.SnapshotItemListed(itemID)
+		return it, true, nil
+	}
+	// A card put in before its item was filed ("Done", "Ignore", read elsewhere, archived) is not a way to reply to it:
+	// the reply would go out unasked and the item's mark would become "Replied". Moved back to the inbox, it sends.
+	if b.Filed(itemID) {
+		return InboxItem{}, false, record.ErrItemDone
+	}
+	it, err = send()
+	return it, false, err
 }

@@ -17,12 +17,17 @@ import (
 
 func rr5Restart(t *testing.T, hub *rrHub, database *db.DB, fleet bool) *assistant.Service {
 	t.Helper()
-	opts := assistant.Options{Hub: hub, Store: func() assistant.Store { return database }, Logf: safeTestLogf(t)}
+	return rr5RestartWithLog(t, hub, database, fleet, safeTestLogf(t))
+}
+
+func rr5RestartWithLog(t *testing.T, hub *rrHub, database *db.DB, fleet bool, logf func(string, ...any)) *assistant.Service {
+	t.Helper()
+	opts := assistant.Options{Hub: hub, Store: func() assistant.Store { return database }, Logf: logf}
 	if fleet {
 		base := &settleIntegrationDevices{Devices: devices.New(devices.Options{}), hub: hub.settleIntegrationHub}
 		opts.Devices = &rrDevices{settleIntegrationDevices: base, rr: hub}
 	}
-	s := assistant.New(opts)
+	s := newService(opts)
 	t.Cleanup(s.Close)
 	return s
 }
@@ -445,8 +450,13 @@ func TestRR5AbortDuringReviewThenRework(t *testing.T) {
 				t.Fatalf("stale abort taken as rework round end before it ran: interrupted %d->%d", i0, iRework)
 			}
 
-			// Real rework turn runs and closes cleanly.
+			// Real rework turn runs and closes cleanly. Its start is heard before its items reach the transcript, so a
+			// look then still finds the review-time abort last: that abort is not the heard turn's end.
 			svc.TurnStarted(ctx, assistant.SessionRef{MachineID: "box", SessionID: parentID})
+			runSupervisionSweeps(t, svc, hub.settleIntegrationHub, 2)
+			if _, iStarted := rr4CountReceipts(t, database, todoID); iStarted != i0 {
+				t.Fatalf("stale abort taken as the heard rework turn's end: interrupted %d->%d", i0, iStarted)
+			}
 			t4 := time.Now().UTC().Add(3 * time.Second)
 			hub.setItems(parentID, closedCodexItems(t4, "r3", "Rework done; edge cases covered.")...)
 			row.UpdatedAt, row.Rev, row.Status = t4, 40, proto.StatusDone

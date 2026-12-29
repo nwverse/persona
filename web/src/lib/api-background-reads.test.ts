@@ -44,6 +44,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 it("runs five background reads in FIFO order with two slots while interactive requests bypass the queue", async () => {
@@ -186,6 +187,8 @@ it("evicts a shared queued read when its last waiter aborts and honors dedupe: f
 it.each([true, false])("holds a slot through retries and releases it on final failure (dedupe: %s)", async (dedupe) => {
   vi.useFakeTimers();
   vi.stubEnv("MODE", "production");
+  // A retry waits a jittered delay of at most its base (jitteredDelay, #38877); random 1 is that whole base.
+  vi.spyOn(Math, "random").mockReturnValue(1);
   const hub = holdFetch();
   const path = "/background/retrying";
   const failed = api(path, { lane, dedupe }).catch((error: unknown) => error);
@@ -269,4 +272,51 @@ it("uses the caller's auth context fence at dequeue", async () => {
   await Promise.all([first, second]);
   expect(await fenced).toHaveProperty("name", "AbortError");
   expect(hub.paths()).toEqual(["/background/first", "/background/second"]);
+});
+
+it("reserves main-screen connections for the live transcript and owner task windows", async () => {
+  const gate = await import("./first-screen-gate");
+  gate.openFirstScreenGateForRoute({ name: "persona" });
+  const hub = holdFetch();
+  const paths = [
+    "/agents/prefs", "/channels", "/assistant/directions/tree", "/launchers?same_name=1",
+    "/extensions/-/ui?pages_overview=1&platform=web", "/machines/box/launchers", "/plugins/-/ui?platform=web",
+  ];
+  const discovery = paths.map((path, i) => api(path, { dedupe: i !== 0 }));
+  const cancel = new AbortController();
+  const canceled = api("/execution/channels", { signal: cancel.signal }).catch((e: Error) => e.name);
+  cancel.abort();
+  const send = api("/agents/prefs", { method: "PUT", json: {} });
+  const explicit = api("/launchers", { priority: "high" });
+  expect(hub.paths()).toEqual(["/agents/prefs", "/launchers"]);
+  const list = { filter: "active", include: "owner_rows", limit: "200" };
+  const live = [
+    api("/sessions/box/chat/items?turns=2&lazy_images=1"),
+    api("/sessions/box/chat/items?after_seq=42&lazy_images=1"),
+    api("/sessions/box/chat/items?user_inputs=1&meta_only=1"),
+    api("/tasks", { query: list }),
+    api("/tasks", { query: { ...list, filter: "closed" } }),
+  ];
+  gate.openFirstScreenGate();
+  const other = [
+    api("/tasks", { query: { ...list, cursor: "next" } }),
+    api("/sessions/box/chat/items?turns=2&before_seq=10"),
+    api("/sessions/box/chat/items?after_seq=10", { priority: "low" }),
+    api("/execution/channels"),
+  ];
+  expect(hub.calls.map((r) => r.init?.priority)).toEqual([
+    undefined, "high", "high", "high", "high", "high", "high", undefined, undefined, "low", undefined,
+  ]);
+  expect(hub.paths()).not.toContain("/assistant/directions/tree");
+  hub.calls.forEach((_, i) => hub.answer(i));
+  await Promise.all([...live, ...other, send, explicit]);
+  expect(await canceled).toBe("AbortError");
+  await vi.waitFor(() => expect(hub.paths().slice(-2)).toEqual(paths.slice(0, 2)));
+  expect(hub.paths()).not.toContain("/assistant/directions/tree");
+  for (let i = 0; i < discovery.length; i++) {
+    const index = hub.paths().lastIndexOf(paths[i]!);
+    expect(hub.calls[index]?.init?.priority).toBe("low");
+    hub.answer(index);
+    await discovery[i];
+  }
 });

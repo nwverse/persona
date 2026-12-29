@@ -8,21 +8,34 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/net/idna"
+
+	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/linkwire"
 )
 
-var sharedCarrierPrefix = netip.MustParsePrefix("100.64.0.0/10")
+var (
+	sharedCarrierPrefix = netip.MustParsePrefix("100.64.0.0/10")
+	thisNetworkPrefix   = netip.MustParsePrefix("0.0.0.0/8")
+)
 
-// PairViaMember describes one online mesh member eligible for app pairing `via` / `via_fp` selection.
+// PairViaMember describes one online mesh member eligible for app pairing `via` / `via_fp` / `via_fp_next` selection.
 type PairViaMember struct {
 	endpoints []string
 	tlsPort   int
 	fp        string
+	fpNext    string
 }
 
 // NewPairViaMember constructs a member descriptor for SelectPairVia.
 func NewPairViaMember(endpoints []string, tlsPort int, fp string) PairViaMember {
 	return PairViaMember{endpoints: endpoints, tlsPort: tlsPort, fp: fp}
+}
+
+// WithFPNext attaches the member's optional staged next SPKI pin.
+func (m PairViaMember) WithFPNext(fpNext string) PairViaMember {
+	m.fpNext = fpNext
+	return m
 }
 
 type rankedVia struct {
@@ -34,10 +47,32 @@ type rankedVia struct {
 // ordered mesh members, capping each member at perMember and the combined list at maxTotal.
 // viaFP is omitted (nil) unless at least one selected endpoint carries a direct-TLS pin.
 func SelectPairVia(members []PairViaMember, perMember, maxTotal int) (via []string, viaFP []string) {
+	via, viaFP, _ = SelectPairViaWithNext(members, perMember, maxTotal)
+	return via, viaFP
+}
+
+// SelectPairViaWithNext also returns aligned `via_fp_next` slots (omitted/nil unless any selected endpoint has one).
+func SelectPairViaWithNext(members []PairViaMember, perMember, maxTotal int) (via, viaFP, viaFPNext []string) {
+	if perMember <= 0 || maxTotal <= 0 {
+		return nil, nil, nil
+	}
 	seen := map[string]bool{}
-	hasPin := false
+	hasPin, hasPinNext := false, false
+	finish := func() ([]string, []string, []string) {
+		if !hasPin {
+			return via, nil, nil
+		}
+		if !hasPinNext {
+			return via, viaFP, nil
+		}
+		return via, viaFP, viaFPNext
+	}
 	for _, member := range members {
 		memberFP := strings.TrimSpace(member.fp)
+		memberFPNext := strings.TrimSpace(member.fpNext)
+		if memberFP == "" || memberFPNext == memberFP || !link.ValidPin(memberFPNext) {
+			memberFPNext = ""
+		}
 		added := 0
 		for _, raw := range MemberViaCandidates(member.endpoints) {
 			if seen[raw] {
@@ -45,27 +80,29 @@ func SelectPairVia(members []PairViaMember, perMember, maxTotal int) (via []stri
 			}
 			seen[raw] = true
 			pin := MemberViaPin(raw, member.tlsPort, memberFP)
+			pinNext := ""
+			if pin != "" && memberFPNext != "" {
+				pinNext = MemberViaPin(raw, member.tlsPort, memberFPNext)
+			}
 			if pin != "" {
 				hasPin = true
 			}
+			if pinNext != "" {
+				hasPinNext = true
+			}
 			via = append(via, raw)
 			viaFP = append(viaFP, pin)
+			viaFPNext = append(viaFPNext, pinNext)
 			added++
 			if len(via) >= maxTotal {
-				if !hasPin {
-					return via, nil
-				}
-				return via, viaFP
+				return finish()
 			}
 			if added >= perMember {
 				break
 			}
 		}
 	}
-	if !hasPin {
-		return via, nil
-	}
-	return via, viaFP
+	return finish()
 }
 
 // MemberViaCandidates filters and orders a single member's public HTTPS endpoints (domain, IPv6, IPv4).
@@ -113,37 +150,106 @@ func PublicHTTPSVia(raw string) (string, int, bool) {
 		}
 	}
 	host := strings.ToLower(u.Hostname())
-	rank := 0
-	if ip, err := netip.ParseAddr(host); err == nil {
-		ip = ip.Unmap()
-		if !ip.IsGlobalUnicast() || ip.Zone() != "" || ip.IsPrivate() || sharedCarrierPrefix.Contains(ip) {
+	wireHost := host
+	if !isASCIIHost(host) || strings.Contains(host, "xn--") {
+		ascii, err := idna.Lookup.ToASCII(host)
+		if err != nil {
 			return "", 0, false
 		}
-		host = ip.String()
+		wireHost = strings.ToLower(ascii)
+		host = wireHost
+		if decoded, err := idna.Lookup.ToUnicode(ascii); err == nil {
+			host = strings.ToLower(decoded)
+		}
+	}
+	if strings.Contains(host, "..") {
+		return "", 0, false
+	}
+	trimmed := strings.TrimSuffix(host, ".")
+	if trimmed == "" {
+		return "", 0, false
+	}
+	rank := 0
+	if ip, err := netip.ParseAddr(trimmed); err == nil {
+		ip = ip.Unmap()
+		if !ip.IsGlobalUnicast() || ip.Zone() != "" || ip.IsPrivate() || sharedCarrierPrefix.Contains(ip) || thisNetworkPrefix.Contains(ip) {
+			return "", 0, false
+		}
+		wireHost = ip.String()
 		if ip.Is6() {
 			rank = 1
 		} else {
 			rank = 2
 		}
 	} else {
-		trimmed := strings.TrimSuffix(host, ".")
-		if trimmed == "" || trimmed == "localhost" || !strings.Contains(trimmed, ".") ||
+		if isAmbiguousIPv4Literal(trimmed) ||
+			trimmed == "localhost" || !strings.Contains(trimmed, ".") ||
 			strings.HasPrefix(trimmed, ".") || strings.Contains(trimmed, "..") ||
 			strings.HasSuffix(trimmed, ".localhost") || strings.HasSuffix(trimmed, ".local") ||
-			strings.HasSuffix(trimmed, ".home.arpa") || strings.HasSuffix(trimmed, ".internal") {
+			strings.HasSuffix(trimmed, ".home.arpa") || strings.HasSuffix(trimmed, ".internal") ||
+			strings.HasSuffix(trimmed, ".lan") || strings.HasSuffix(trimmed, ".localdomain") ||
+			strings.HasSuffix(trimmed, ".invalid") {
 			return "", 0, false
 		}
 	}
 	u.Scheme = "https"
 	if rawPort != "" {
-		u.Host = net.JoinHostPort(host, rawPort)
-	} else if strings.Contains(host, ":") {
-		u.Host = "[" + host + "]"
+		u.Host = net.JoinHostPort(wireHost, rawPort)
+	} else if strings.Contains(wireHost, ":") {
+		u.Host = "[" + wireHost + "]"
 	} else {
-		u.Host = host
+		u.Host = wireHost
 	}
 	u.Path = strings.TrimRight(u.Path, "/")
 	return u.String(), rank, true
+}
+
+func isASCIIHost(host string) bool {
+	for i := 0; i < len(host); i++ {
+		if host[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// isAmbiguousIPv4Literal reports whether host is a dotted all-numeric literal
+// (decimal shorthand, octal, or hexadecimal) that netip.ParseAddr rejects but
+// URL parsers and resolvers may still interpret as an IPv4 address.
+func isAmbiguousIPv4Literal(host string) bool {
+	labels := strings.Split(host, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, label := range labels {
+		if !isNumericIPv4Label(label) {
+			return false
+		}
+	}
+	return true
+}
+
+func isNumericIPv4Label(label string) bool {
+	if label == "" {
+		return false
+	}
+	if hex, ok := strings.CutPrefix(strings.ToLower(label), "0x"); ok {
+		if hex == "" {
+			return false
+		}
+		for _, c := range hex {
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, c := range label {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // MemberViaPin returns the member's SPKI pin for IP literals and hostnames on the member's direct TLS port,
@@ -181,12 +287,42 @@ func MemberViaPin(rawURL string, tlsPort int, fp string) string {
 // LinkEntries are SelectPairVia's via and viaFP as the entry hubs a hub tells Persona Link of (linkwire.Entry): the
 // same members, in the same order, each with its pin or none.
 func LinkEntries(via, viaFP []string) []linkwire.Entry {
+	return LinkEntriesWithNext(via, viaFP, nil)
+}
+
+// LinkEntriesWithNext builds linkwire.Entry values carrying both active and optional staged next pins.
+func LinkEntriesWithNext(via, viaFP, viaFPNext []string) []linkwire.Entry {
 	out := make([]linkwire.Entry, len(via))
 	for i, u := range via {
 		out[i].URL = u
 		if i < len(viaFP) {
 			out[i].FP = viaFP[i]
 		}
+		if i < len(viaFPNext) && out[i].FP != "" && viaFPNext[i] != out[i].FP && link.ValidPin(viaFPNext[i]) {
+			out[i].FPNext = viaFPNext[i]
+		}
 	}
 	return out
+}
+
+// AppendPairViaQuery writes via, via_fp, and via_fp_next onto a pairing link query.
+// For persona://pair (isLink == false), Android N-1/current HubPairingLink rejects >=2 occurrences of any
+// query key outside {alt, via, via_fp}; emit via_fp_next only when len(via) == 1 and that single entry has
+// a valid staged pin (<=1 occurrence, never empty placeholders). persona://link (isLink == true) carries all slots.
+func AppendPairViaQuery(values url.Values, via, viaFP, viaFPNext []string, isLink bool) {
+	for _, u := range via {
+		values.Add("via", u)
+	}
+	for _, fp := range viaFP {
+		values.Add("via_fp", fp)
+	}
+	if isLink {
+		for _, fp := range viaFPNext {
+			values.Add("via_fp_next", fp)
+		}
+		return
+	}
+	if len(via) == 1 && len(viaFPNext) == 1 && viaFPNext[0] != "" && link.ValidPin(viaFPNext[0]) {
+		values.Set("via_fp_next", viaFPNext[0])
+	}
 }

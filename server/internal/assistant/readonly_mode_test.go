@@ -6,8 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http"
-	"reflect"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -18,93 +16,17 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-func TestReadonlyModeSettingsHTTP(t *testing.T) {
-	ctx := context.Background()
-	st := &memStore{}
-	f := newFakeHub().withMachine()
-	f.settings = nil
-	s := newServiceOn(t, f, st)
-	w, view := permissionSettingsRequest(t, s, "GET", "/api/v1/assistant", "assistant", "full", "")
-	if w.Code != http.StatusOK || view.ReadonlyMode != readonlySandbox {
-		t.Fatalf("default: %d %+v", w.Code, view)
-	}
-	before, _ := s.savedSettings(ctx)
-	for _, bad := range []string{`""`, `null`, `true`, `17`, `{}`, `"unknown"`, `"PROMPT"`} {
-		w, _ := permissionSettingsRequest(t, s, "PUT", "/api/v1/assistant", "assistant", "full",
-			`{"readonly_mode":`+bad+`,"notes":"must not be saved"}`)
-		if got, _ := s.savedSettings(ctx); w.Code != http.StatusBadRequest || !reflect.DeepEqual(got, before) {
-			t.Fatalf("invalid %s: %d %+v", bad, w.Code, got)
-		}
-	}
-	for _, tc := range []struct {
-		path, target, role string
-		status             int
-	}{
-		{"/api/v1/assistant", "", "full", http.StatusBadRequest},
-		{"/api/v1/assistant", "m-other", "full", http.StatusForbidden},
-		{"/api/v1/assistant?manager=m-other", "assistant", "full", http.StatusBadRequest},
-		{"/api/v1/assistant", "assistant", "answer", http.StatusForbidden},
-		{"/api/v1/assistant", "assistant", "extension", http.StatusForbidden},
-	} {
-		w, _ := permissionSettingsRequest(t, s, "PUT", tc.path, tc.target, tc.role, `{"readonly_mode":"prompt"}`)
-		if got, _ := s.savedSettings(ctx); w.Code != tc.status || !reflect.DeepEqual(got, before) {
-			t.Fatalf("scope %+v: %d %+v", tc, w.Code, got)
-		}
-	}
-	for _, mode := range []string{readonlyPrompt, readonlySandbox} {
-		w, view := permissionSettingsRequest(t, s, "PUT", "/api/v1/assistant", "assistant", "full",
-			`{"readonly_mode":"`+mode+`"}`)
-		if w.Code != http.StatusOK || view.ReadonlyMode != mode {
-			t.Fatalf("save %s: %d %+v", mode, w.Code, view)
-		}
-		s = newServiceOn(t, f, st)
-		if got := s.view(ctx, false).ReadonlyMode; got != mode {
-			t.Fatalf("reload = %q, want %q", got, mode)
-		}
-	}
-	setSettings(t, s, func(v *Settings) { v.ReadonlyMode = "unknown" })
-	if got := s.view(ctx, false).ReadonlyMode; got != readonlySandbox {
-		t.Fatalf("unknown saved mode did not fail safe: %q", got)
-	}
-}
-
-func TestReadonlyModeManagersKeepIndependentSettings(t *testing.T) {
-	f := newFakeHub().withMachine()
-	f.settings = nil
-	stores := []*memStore{{}, {}}
-	ids := []string{"assistant", "m-example"}
-	for pass := 0; pass < 2; pass++ {
-		for i, id := range ids {
-			store := stores[i]
-			s := withSettings(t, f, New(Options{ID: id, Hub: f, Store: func() Store { return store }, Logf: testLogf(t)}))
-			if pass == 0 && i == 0 {
-				w, _ := permissionSettingsRequest(t, s, "PUT", "/api/v1/assistant", id, "full", `{"readonly_mode":"prompt"}`)
-				if w.Code != http.StatusOK {
-					t.Fatalf("save: %d %s", w.Code, w.Body)
-				}
-			}
-			want := readonlySandbox
-			if i == 0 {
-				want = readonlyPrompt
-			}
-			if got := s.view(context.Background(), false).ReadonlyMode; got != want {
-				t.Fatalf("pass %d manager %s: %q, want %q", pass, id, got, want)
-			}
-		}
-	}
-}
-
 func TestReadonlyModeToolConfirmation(t *testing.T) {
 	yes, no := true, false
 	for _, tc := range []struct {
-		name    string
-		answer  proto.Resolution
-		applied bool
+		name   string
+		answer proto.Resolution
+		want   string
 	}{
-		{"allow", proto.Resolution{Allow: &yes}, true},
-		{"deny", proto.Resolution{Allow: &no}, false},
-		{"assistant cannot approve", proto.Resolution{Allow: &yes, AnsweredBy: proto.AnsweredByAssistant}, false},
-		{"dismiss", proto.Resolution{Dismiss: true}, false},
+		{"allow", proto.Resolution{Allow: &yes}, readonlyPrompt},
+		{"deny", proto.Resolution{Allow: &no}, readonlySandbox},
+		{"assistant cannot approve", proto.Resolution{Allow: &yes, AnsweredBy: proto.AnsweredByAssistant}, readonlySandbox},
+		{"dismiss", proto.Resolution{Dismiss: true}, readonlySandbox},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -148,13 +70,9 @@ func TestReadonlyModeToolConfirmation(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("settings tool did not return")
 			}
-			want := readonlySandbox
-			if tc.applied {
-				want = readonlyPrompt
-			}
 			r := tool(`{"action":"get","key":"assistant.readonly_mode"}`)
-			if r.IsError || r.Content[0].Text != want {
-				t.Fatalf("confirmed setting = %+v, want %q", r, want)
+			if r.IsError || r.Content[0].Text != tc.want {
+				t.Fatalf("confirmed setting = %+v, want %q", r, tc.want)
 			}
 		})
 	}
@@ -179,16 +97,19 @@ func TestReadonlyModeTaskPlan(t *testing.T) {
 							t.Fatal(err)
 						}
 						synctest.Wait()
-						want := "plan"
+						want, wantEnforcement := "plan", mode != readonlyPrompt || launcher.Agent == "paseo"
 						if launcher.Agent == "claude" || launcher.AutoAccept {
 							want = "bypassPermissions"
 						} else if mode == readonlyPrompt {
 							want = "default"
 						}
 						p := readonlyFeedPlan(t, s, "readonly-chat")
-						if p.State != planStarted || !p.Tasks[0].Readonly || p.Tasks[0].Permission != want ||
-							len(f.starts) != 1 || f.starts[0]["permission_mode"] != want {
-							t.Fatalf("plan=%+v starts=%v, want mode %s", p.Tasks, f.starts, want)
+						if p.State != planStarted || !p.Tasks[0].Readonly || p.Tasks[0].Permission != want || p.Tasks[0].Resolved == nil ||
+							p.Tasks[0].Resolved.EnforcesReadonly() != wantEnforcement || len(f.starts) != 1 || f.starts[0]["permission_mode"] != want {
+							t.Fatalf("plan=%+v starts=%v, want mode %s and hard enforcement %t", p.Tasks, f.starts, want, wantEnforcement)
+						}
+						if flag, sent := f.starts[0]["enforce_readonly"]; sent != wantEnforcement || (sent && flag != true) {
+							t.Fatalf("enforce_readonly = %v (present: %t), want enforcement %t", flag, sent, wantEnforcement)
 						}
 						prompt, _ := f.starts[0]["prompt"].(string)
 						if strings.Count(prompt, prompts.RenderReadonlyTaskConstraint("")) != 1 {
@@ -269,8 +190,9 @@ func TestReadonlyModeStartAndRetryRecheckSetting(t *testing.T) {
 						t.Fatal(err)
 					}
 					synctest.Wait()
-					if len(f.starts) != 1 || f.starts[0]["permission_mode"] != want {
-						t.Fatalf("starts=%v, want mode %s", f.starts, want)
+					if len(f.starts) != 1 || f.starts[0]["permission_mode"] != want ||
+						(f.starts[0]["enforce_readonly"] == true) != (mode == readonlySandbox) {
+						t.Fatalf("starts=%v, want mode %s and hard enforcement %t", f.starts, want, mode == readonlySandbox)
 					}
 					prompt, _ := f.starts[0]["prompt"].(string)
 					if strings.Count(prompt, prompts.RenderReadonlyTaskConstraint("")) != 1 {

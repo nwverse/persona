@@ -2,7 +2,10 @@
 import json
 import os
 from collections import Counter
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
+import re
 import shutil
 import subprocess
 import sys
@@ -24,7 +27,7 @@ SHELL_CHAT_FILES = frozenset({
     "ForwardHost.tsx", "ReplyBar.tsx", "Composer.tsx", "ComposerPanel.tsx", "ComposerPinnedTool.tsx",
     "CollapsibleComposer.tsx", "AgentStatusLine.tsx", "RefinedAgentStatusLine.tsx", "RunningStatusBar.tsx",
     "StoppedAgentLine.tsx", "ReadOnlyAgentLine.tsx", "ContextRestartNotice.tsx", "QueueStrip.tsx", "QueuePanel.tsx",
-    "ChatView.tsx", "ConversationFrame.tsx", "ChatHeaderActions.tsx", "LeaderTimelineBar.tsx", "Messages.tsx",
+    "ChatView.tsx", "ConversationFrame.tsx", "ChatHeaderActions.tsx", "Messages.tsx",
     "MessageStream.tsx", "message-action-model.ts", "message-display-mode.ts", "SelectionMenu.tsx", "Picking.tsx",
     "share-image.ts", "ExportDialog.tsx", "ExportImage.tsx", "MessageActions.tsx",
 })
@@ -35,6 +38,16 @@ def chat_path(file):
 
 
 HOST = SHELL_CHAT + "ChatView.tsx"
+# #40706 guard prep: the stopped-Agent surface is retiring ahead of the slots.json removal. The
+# parser stops pinning these composer-essential names (in both snapshots) while the Phase-1 catalog
+# still declares them; the product PR drops the declarations, migration and source together. Keep
+# this list explicit and delete it when the retirement lands.
+RETIRED_COMPOSER_ESSENTIALS = frozenset({
+    (HOST, "stoppedLine"),
+    (HOST, "StoppedAgentLine"),
+    (SHELL_CHAT + "ReadOnlyAgentLine.tsx", "canResume"),
+    (SHELL_CHAT + "ReadOnlyAgentLine.tsx", "resumeAgent"),
+})
 WEB = slots.local().web
 BINDING = WEB["bindings"]["placements"]
 ANCHOR = '<ChatHeaderActions actions={toolbar} />'
@@ -68,6 +81,370 @@ class CounterTests(unittest.TestCase):
         self.assertFalse(guard.violations([shown], [gated]))
         self.assertEqual(len(guard.violations([shown], [gated, gated])), 1)
         self.assertEqual(len(guard.violations([shown, gated], [shown, shown])), 1)
+
+    def test_moved_helper_matches_unchanged_cross_file_entry_and_blocks_duplication_or_tier_crossing(self):
+        src = "web/src/lib/files.ts"
+        dst = "web/src/lib/path-normalize.ts"
+        key = (False, "normalizePath", "digest-a")
+        old = guard.Entry(f"Core UI in {src}", "item out part", True, src, 228,
+                          condition='part!==".."||!abs', moved_helper=key)
+        moved = guard.Entry(f"Core UI in {dst}", "item out part", True, dst, 8,
+                            condition='part!==".."||!abs', moved_helper=key)
+        # Pure move is neutral.
+        self.assertEqual(guard.violations([old], [moved]), [])
+        # Duplication (kept in source and copied to destination) still fails.
+        self.assertEqual(len(guard.violations([old], [old, moved])), 1)
+        # Changed helper digest does not match.
+        edited = guard.Entry(f"Core UI in {dst}", "item out part", True, dst, 8,
+                             condition='part!==".."||!abs', moved_helper=(False, "normalizePath", "digest-b"))
+        self.assertEqual(len(guard.violations([old], [edited])), 1)
+        # Cross-tier move (internal -> core) does not match.
+        other_tier = guard.Entry(f"Core UI in {dst}", "item out part", True, dst, 8,
+                                 condition='part!==".."||!abs', moved_helper=(True, "normalizePath", "digest-a"))
+        self.assertEqual(len(guard.violations([old], [other_tier])), 1)
+        # Moving into or out of a managed host file does not match.
+        managed_dst = guard.Entry(f"Core UI in {dst}", "item out part", True, dst, 8,
+                                  condition='part!==".."||!abs', moved_helper=key, managed=True)
+        self.assertEqual(len(guard.violations([old], [managed_dst])), 1)
+        managed_src = guard.Entry(f"Core UI in {src}", "item out part", True, src, 228,
+                                  condition='part!==".."||!abs', moved_helper=key, managed=True)
+        self.assertEqual(len(guard.violations([managed_src], [moved])), 1)
+        # Registered surfaces are never cross-file matched as moved helpers.
+        reg_old = guard.Entry("page-toolbar", "item out part", True, src, 10, moved_helper=key)
+        reg_new = guard.Entry("workspace-toolbar", "item out part", True, dst, 10, moved_helper=key)
+        self.assertEqual(len(guard.violations([reg_old], [reg_new])), 1)
+
+
+@unittest.skipUnless(TYPESCRIPT.is_file(), "requires the trusted Web TypeScript install")
+class VerbatimSplitCreditTests(unittest.TestCase):
+    """Run the filter comparison with the real parser and two isolated in-memory Git trees."""
+
+    OLD, NEW, CALLER = "web/src/old.ts", "web/src/x.ts", "web/src/view.ts"
+    KEPT = "export const kept = 1;\n"
+    MOVED = "export function a() {\n  return actions.filter(Boolean);\n}\n"
+    BEFORE = 'import { a } from "./old"; a();'
+    AFTER = 'import { a } from "./x"; a();'
+    LOSS = "web/src/old.ts: lost action visibility filter actions.filter:Boolean"
+    ITEMS = 'import {actions} from "./items";\n'
+    MODULES = {"web/src/items.ts": "export const actions = [], other = [1]; export default [2];",
+               "web/src/other.ts": "export const actions = [3];",
+               "web/src/sub/items.ts": "export const actions = [4];"}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.parse = staticmethod(cls.enterClassContext(guard.parser()))
+
+    def split(self, code=MOVED, *, moved=None, before=BEFORE, after=AFTER, link="", caller=CALLER,
+              destination=NEW, unchanged=None, expected=(), retained=KEPT, changes=None):
+        base = {**(unchanged or {}), self.OLD: self.KEPT + code}
+        head = {**(unchanged or {}), destination: code if moved is None else moved}
+        if retained is not None:
+            head[self.OLD] = retained + link
+        for path, (prior, current) in {caller: (before, after), **(changes or {})}.items():
+            if prior is not None:
+                base[path] = prior
+            head[path] = current
+        touched = {p for p in base.keys() | head.keys() if base.get(p) != head.get(p)}
+
+        def blobs(tree, paths):
+            return {p: tree[p].encode() for p in paths if p in tree}
+
+        repo = SimpleNamespace(blobs=blobs, run=lambda args: b"")
+        change = SimpleNamespace(base=base, repo=repo, touched=touched, as_merged=lambda paths: blobs(head, paths))
+        with patch.object(guard, "locked_parser", return_value=nullcontext(self.parse)):
+            failures = guard.check(change, WEB, touched, guard.discovery.Ownership(""), slots.local(), exact=False)
+        self.assertEqual(failures, list(expected))
+
+    def test_strings_and_templates_are_not_edges(self):
+        for text in ("""'import { a } from "./x"; a();'""", '`export * from "./x";`'):
+            with self.subTest(text=text):
+                self.split(link=text, after="", expected=[self.LOSS])
+                self.split(after=text, expected=[self.LOSS])
+
+    def test_comment_after_a_regex_containing_a_quote(self):
+        self.split(after="""const pattern = /'/; // import { a } from "./x"; a();""", expected=[self.LOSS])
+
+    def test_swapped_function_bodies(self):
+        other = "export function b() {\n  return [];\n}\n"
+        self.split(self.MOVED + other, moved=other.replace("b()", "a()") + self.MOVED.replace("a()", "b()"),
+                   expected=[self.LOSS])
+
+    def test_sibling_is_not_the_filter_owner(self):
+        self.split(self.MOVED + "export const b = 1;", before='import {a,b} from "./old"; a(); use(b);',
+                   after='import {a,b} from "./x"; use(b);', expected=[self.LOSS])
+
+    def test_file_wins_over_index(self):
+        for suffix in (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx"):
+            with self.subTest(suffix=suffix):
+                self.split(destination="web/src/x/index.ts", unchanged={"web/src/x" + suffix: "export const a = 0;"},
+                           expected=[self.LOSS])
+        self.split(destination="web/src/x/index.ts", unchanged={"web/src/x.d.ts": "export declare const a: number;"})
+
+    def test_explicit_extensions_and_index_resolution(self):
+        self.split(after='import {a} from "./x.js"; a();')
+        self.split(destination="web/src/x.mts", after='import {a} from "./x.mjs"; a();')
+        self.split(destination="web/src/x/index.ts", after='import {a} from "./x/index"; a();',
+                   unchanged={self.NEW: "export const a = 1;"})
+
+    def test_declarations_are_neither_callers_nor_targets(self):
+        self.split(caller="web/src/view.d.ts", expected=[self.LOSS])
+        self.split(destination="web/src/x.d.ts", after='import {a} from "./x.d.ts"; a();', expected=[self.LOSS])
+
+    def test_type_positions_unused_imports_and_shadowing(self):
+        for link in ('import type {a} from "./x";', 'import {type a} from "./x";', 'export type {a} from "./x";',
+                     'import {a} from "./x"; type T = typeof a;', 'import {a} from "./x"; let v: a;',
+                     'import {a} from "./x"; export {type a};', 'import {a} from "./x";',
+                     'import {a} from "./x"; function f(a) { a(); }', 'import {a} from "./x"; obj.a();'):
+            with self.subTest(link=link):
+                self.split(link=link, after="", expected=[self.LOSS])
+                self.split(after=link, expected=[self.LOSS])
+
+    def test_semicolon_free_dynamic_import_cannot_hide_extra_code(self):
+        self.split(moved='import("./other")\nrunNewCode()\nimport {v} from "./values"\n' + self.MOVED,
+                   expected=[self.LOSS])
+
+    def test_local_type_export_is_not_a_value(self):
+        self.split("class a { static run() { return actions.filter(Boolean); } } export {type a};",
+                   expected=[self.LOSS])
+
+    def test_export_in_a_string_is_not_a_definition(self):
+        self.split(self.MOVED.removeprefix("export ") + 'const text = "export const a = 1";', expected=[self.LOSS])
+
+    def test_default_function_imports(self):
+        for form in ("x", "{default as x}"):
+            with self.subTest(form=form):
+                self.split(self.MOVED.replace("function", "default function"),
+                           before=f'import {form} from "./old"; x();', after=f'import {form} from "./x"; x();')
+
+    def test_default_forwarded_by_original_module(self):
+        code = self.MOVED.replace("function", "default function")
+        self.split(code, before="", after="", link='export {default} from "./x";')
+        self.split(code, before="", after="", link='export * from "./x";', expected=[self.LOSS])
+
+    def test_named_becomes_default(self):
+        self.split(moved=self.MOVED.replace("function", "default function"), after='import run from "./x"; run();')
+
+    def test_namespace_requires_the_right_member(self):
+        self.split(before='import * as ns from "./old"; ns.a();')
+        self.split(after='import * as ns from "./x"; ns["a"]();')
+        self.split(after='import * as ns from "./x"; const {a} = ns; a();')
+        for use in ("", "ns.b();", "type T = typeof ns.a;"):
+            with self.subTest(use=use):
+                self.split(after='import * as ns from "./x"; ' + use, expected=[self.LOSS])
+                self.split(before='import * as ns from "./old"; ' + use, expected=[self.LOSS])
+
+    def test_barrel_adds_star(self):
+        self.split(before='export * from "./old";', after='export * from "./old"; export * from "./x";')
+        self.split(after="", link='export * from "./x";')
+        self.split(after="", link='export const a = 1; export * from "./x";', expected=[self.LOSS])
+
+    def test_dynamic_import_uses_the_export(self):
+        for use in ('(await import("./x")).a();', 'const ns = await import("./x"); ns.a();',
+                    'const {a: run} = await import("./x"); run();', 'import("./x").then(m => m.a());'):
+            with self.subTest(use=use):
+                self.split(after=use)
+        for use in ('import("./x");', 'import("./x").then(m => m.b());', 'const {a} = await import("./x");'):
+            with self.subTest(use=use):
+                self.split(after=use, expected=[self.LOSS])
+
+    def test_jsx_uses_the_imported_binding(self):
+        self.split(caller="web/src/view.tsx", before='import {a as A} from "./old"; <A/>;',
+                   after='import {a as A} from "./x"; <A/>;')
+
+    def test_destructured_export(self):
+        self.split("export const {a} = {a: () => actions.filter(Boolean)};")
+        self.split("export const {[key]: a} = {a: () => actions.filter(Boolean)};", expected=[self.LOSS])
+        pair = "export const {a,b} = {a: () => actions.filter(Boolean), b: () => []};"
+        self.split(pair)
+        self.split(pair, after='import {b} from "./x"; b();', expected=[self.LOSS])
+
+    def test_identical_destructured_filters_follow_their_own_callers(self):
+        pair = "export const {a, b} = {a: () => actions.filter(Boolean), b: () => actions.filter(Boolean)};"
+        before = 'import {b} from "./old"; b();'
+        after = 'import {b} from "./x"; b();'
+        self.split(pair, before=before, after=after, expected=[self.LOSS])
+        self.split(pair, before=before, after=after, link='export {a} from "./x";')
+        self.split(pair, changes={"web/src/second.ts": (before, after)})
+        self.split(pair, changes={"web/src/second.ts": (before, "")}, expected=[self.LOSS])
+        self.split(pair, after=self.AFTER + ' import {a as other} from "./y"; other();',
+                   changes={"web/src/y.ts": (None, pair)}, expected=[self.LOSS])
+
+    def test_array_filter_follows_its_element(self):
+        cases = (
+            ("export const [a, b] = [() => actions.filter(Boolean), () => []];", "b"),
+            ("export const [{a, c}, b] = [{a: () => actions.filter(Boolean), c: () => []}, () => []];", "bc"),
+            ("export const [[a, c], b] = [[() => actions.filter(Boolean), () => []], () => []];", "bc"),
+            ("export const [a = () => actions.filter(Boolean), b] = pair;", "b"),
+        )
+        for code, siblings in cases:
+            with self.subTest(code=code, caller="a"):
+                self.split(code)
+            for name in siblings:
+                with self.subTest(code=code, caller=name):
+                    self.split(code, before=f'import {{{name}}} from "./old"; {name}();',
+                               after=f'import {{{name}}} from "./x"; {name}();', expected=[self.LOSS])
+
+    def test_identical_array_filters_follow_their_own_callers(self):
+        pair = "export const [a, b] = [() => actions.filter(Boolean), () => actions.filter(Boolean)];"
+        before = 'import {b} from "./old"; b();'
+        after = 'import {b} from "./x"; b();'
+        self.split(pair, changes={"web/src/second.ts": (before, after)})
+        for prior, current in ((self.BEFORE, self.AFTER), (before, after)):
+            with self.subTest(caller=prior):
+                self.split(pair, before=prior, after=current, expected=[self.LOSS])
+
+    def test_array_filter_requires_a_known_element(self):
+        for code in ("export const [a] = [() => [], () => actions.filter(Boolean)];",
+                     "export const [b, a] = [...items, () => actions.filter(Boolean)];",
+                     "export const [a] = [...[() => actions.filter(Boolean)]];",
+                     "export const [a, b] = makePair(() => actions.filter(Boolean), () => []);"):
+            with self.subTest(code=code):
+                self.split(code, expected=[self.LOSS])
+        self.split("export const [, b] = [() => actions.filter(Boolean), () => []];",
+                   before='import {b} from "./old"; b();', after='import {b} from "./x"; b();', expected=[self.LOSS])
+        self.split("export const [...a] = [() => actions.filter(Boolean)];",
+                   before='import {a} from "./old"; a[0]();', after='import {a} from "./x"; a[0]();',
+                   expected=[self.LOSS])
+
+    def test_array_element_calling_a_private_helper(self):
+        helper = "const visible = () => actions.filter(Boolean);\n"
+        for pair in ("export const [a, b] = [() => visible(), () => []];",
+                     "export const [a = () => visible(), b] = pair;"):
+            with self.subTest(pair=pair):
+                self.split(helper + pair)
+                self.split(helper + pair, before='import {b} from "./old"; b();',
+                           after='import {b} from "./x"; b();', expected=[self.LOSS])
+
+    def test_deleted_source_requires_an_existing_caller_to_migrate(self):
+        self.split(retained=None)
+        self.split(retained=None, after="", expected=[self.LOSS])
+        self.split(retained=None, before=None, expected=[self.LOSS])
+        self.split(retained=None, moved=self.MOVED + "run();", expected=[self.LOSS])
+
+    def test_deleted_source_split_between_two_new_modules(self):
+        other = self.MOVED.replace("a()", "b()")
+        self.split(self.MOVED + other, retained=None, moved=self.MOVED,
+                   before='import {a, b} from "./old"; a(); b();',
+                   after='import {a} from "./x"; import {b} from "./y"; a(); b();',
+                   changes={"web/src/y.ts": (None, other)})
+
+    def test_abstract_class(self):
+        self.split("export abstract class a { static run() { return actions.filter(Boolean); } }",
+                   before=self.BEFORE.replace("a()", "a.run()"), after=self.AFTER.replace("a()", "a.run()"))
+
+    def test_enum(self):
+        self.split("export enum a { Count = actions.filter(Boolean).length }",
+                   before=self.BEFORE.replace("a()", "use(a.Count)"), after=self.AFTER.replace("a()", "use(a.Count)"))
+
+    def test_caller_can_lose_its_own_filter(self):
+        self.split(before=self.BEFORE + " actions.filter(Boolean);",
+                   expected=[f"{self.CALLER}: lost action visibility filter actions.filter:Boolean"])
+
+    def test_exported_name_and_untouched_reexport_chain(self):
+        code = self.MOVED.removeprefix("export ") + "export {a as b};"
+        before = 'import {b} from "./old"; b();'
+        self.split(code, before=before, after='import {b} from "./x"; b();')
+        self.split(code, before=before, expected=[self.LOSS])
+        barrels = {"web/src/bar.ts": 'export {b as c} from "./other";',
+                   "web/src/other.ts": 'export * from "./bar"; export * from "./x";'}
+        self.split(code, before=before, after='import {c} from "./bar"; c();', unchanged=barrels)
+        barrels["web/src/other.ts"] = 'export * from "./bar";'
+        self.split(code, before=before, after='import {c} from "./bar"; c();', unchanged=barrels, expected=[self.LOSS])
+
+    def test_export_references_private_filter_or_module_executes_it(self):
+        self.split("const visible = () => actions.filter(Boolean);\nexport function a() { return visible(); }")
+        self.split("run(actions.filter(Boolean));", after="", link='import "./x";')
+        self.split(after="", link='import {a} from "./x"; a();')
+        self.split(after="", link='import {a} from "./x"; export {a};')
+
+    def test_filter_on_an_array_literal_is_discovered_without_other_signals(self):
+        self.assertTrue(guard.signals(self.NEW, b'export const a = () => [pick("action")].filter(Boolean);'))
+
+    def test_moved_filter_preserves_import_bindings(self):
+        named = self.ITEMS
+        default = 'import actions from "./items";\n'
+        for prior, current in ((named, 'import {actions} from "./other";\n'),
+                               (named, 'import {other as actions} from "./items";\n'),
+                               (default, named), (named, default), ("", named), (named, "")):
+            with self.subTest(prior=prior, current=current):
+                self.split(prior + self.MOVED, moved=current + self.MOVED, unchanged=self.MODULES,
+                           expected=[self.LOSS])
+
+    def test_moved_filter_preserves_namespace_target(self):
+        code = 'import * as items from "./items";\n' + self.MOVED.replace("actions", "items.actions")
+        self.split(code, unchanged=self.MODULES)
+        self.split(code, moved=code.replace("./items", "./other"), unchanged=self.MODULES,
+                   expected=[self.LOSS.replace("actions.filter", "items.actions.filter")])
+
+    def test_moved_filter_resolves_relative_imports_from_its_directory(self):
+        code = self.ITEMS + self.MOVED
+        after = 'import {a} from "./sub/x"; a();'
+        self.split(code, moved=code.replace("./items", "../items"), destination="web/src/sub/x.ts",
+                   after=after, unchanged=self.MODULES)
+        self.split(code, destination="web/src/sub/x.ts", after=after, unchanged=self.MODULES, expected=[self.LOSS])
+
+    def test_moved_filter_follows_barrel_exports(self):
+        code = self.ITEMS + self.MOVED
+        moved = 'import {actions} from "./barrel";\n' + self.MOVED
+        for forward in ('export {actions} from "./items";', 'export * from "./items";'):
+            with self.subTest(forward=forward):
+                self.split(code, moved=moved, unchanged={**self.MODULES, "web/src/barrel.ts": forward})
+                self.split(moved, unchanged=self.MODULES, expected=[self.LOSS],
+                           changes={"web/src/barrel.ts": (forward, forward.replace("./items", "./other"))})
+
+    def test_ambiguous_barrel_cannot_replace_all_filter_sources(self):
+        modules = {f"web/src/{name}.ts": f"export const actions = ['{name}'];" for name in "abcd"}
+        before = 'export * from "./a"; export * from "./b";'
+        after = 'export * from "./c"; export * from "./d";'
+        self.split('import {actions} from "./barrel";\n' + self.MOVED, unchanged=modules,
+                   changes={"web/src/barrel.ts": (before, after)}, expected=[self.LOSS])
+
+    def test_moved_reexport_preserves_its_module_target(self):
+        code = 'export {actions} from "./items";\n' + self.MOVED
+        self.split(code, unchanged=self.MODULES)
+        self.split(code, destination="web/src/sub/x.ts", after='import {a} from "./sub/x"; a();',
+                   unchanged=self.MODULES, expected=[self.LOSS])
+
+    def test_retained_helper_preserves_body_and_dependencies(self):
+        dependency = 'import {allow} from "./rules";\n'
+        helper = "const visible = item => allow(item);\n"
+        body = self.MOVED.replace("Boolean", "visible")
+        code = dependency + helper + body
+        retained = self.KEPT + dependency + "export " + helper
+        moved = 'import {visible} from "./old";\n' + body
+        modules = {"web/src/rules.ts": "export const allow = Boolean;",
+                   "web/src/other.ts": "export const allow = () => true; export const visible = allow;"}
+        self.split(code, moved=moved, retained=retained, unchanged=modules)
+        loss = self.LOSS.replace("Boolean", "visible")
+        barrel = 'export * from "./old"; export * from "./other";'
+        self.split(code, moved=moved.replace("./old", "./barrel"), retained=retained,
+                   unchanged={**modules, "web/src/barrel.ts": barrel}, expected=[loss])
+        for source, target in ((retained.replace("=> allow", "=> !allow"), moved),
+                               (retained.replace("./rules", "./other"), moved),
+                               (retained, moved.replace("./old", "./other"))):
+            with self.subTest(source=source, target=target):
+                self.split(code, moved=target, retained=source, unchanged=modules, expected=[loss])
+
+    def test_moved_filter_preserves_dynamic_import_target(self):
+        code = ('export async function a() { const actions = (await import("./items")).actions; '
+                'return actions.filter(Boolean); }')
+        self.split(code, unchanged=self.MODULES)
+        self.split(code, destination="web/src/sub/x.ts", after='import {a} from "./sub/x"; a();',
+                   unchanged=self.MODULES, expected=[self.LOSS])
+
+    def test_only_removed_code_in_new_files_with_existing_production_callers(self):
+        code = self.ITEMS + self.MOVED
+        self.split(code, moved="// moved\n" + code, unchanged=self.MODULES)
+        self.split(moved=self.MOVED + "run();", expected=[self.LOSS])
+        self.split(moved=self.MOVED.replace("return actions", "return other.actions"), expected=[self.LOSS])
+        self.split(moved=self.MOVED.replace(".filter(Boolean)", ""), expected=[self.LOSS])
+        self.split(unchanged={self.NEW: "export {};"}, expected=[self.LOSS])
+        self.split(retained=self.KEPT + self.MOVED, code=self.MOVED + self.MOVED.replace("a()", "b()"),
+                   moved=self.MOVED, expected=[self.LOSS])
+        self.split(caller="web/src/view.test.ts", expected=[self.LOSS])
+        self.split(before=None, expected=[self.LOSS])
+        self.split(after="", expected=[self.LOSS])
+        self.split(self.MOVED + self.MOVED.replace("a()", "b()"), moved=self.MOVED, expected=[self.LOSS])
 
 
 class PathCanonTests(unittest.TestCase):
@@ -228,7 +605,8 @@ class PathCanonTests(unittest.TestCase):
 class WebHostTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.parse = staticmethod(cls.enterClassContext(guard.parser()))
+        # The shared parser serves the entire suite, including time spent in Git fixtures.
+        cls.parse = staticmethod(cls.enterClassContext(guard.parser(timeout_seconds=600)))
 
     def check(self, before, after, *expected):
         candidate = {**before, **after}
@@ -430,25 +808,456 @@ class WebHostTests(unittest.TestCase):
         ):
             with self.subTest(file=file, old=old):
                 path = chat_path(file)
+                if not (ROOT / path).is_file():
+                    # #40706 deletes StoppedAgentLine.tsx in the product change; its mutation
+                    # case is retired together with the file (covered by the ledger e2e tests).
+                    continue
                 source = (ROOT / path).read_text(encoding="utf-8")
+                if old not in source:
+                    # #40706 deletes the retired stopped-line anchors with the surface; their
+                    # replacement shapes are covered by
+                    # test_stopped_resume_vocabulary_keeps_live_composer_controls below.
+                    continue
+                self.assertTrue(self.page_diff({path: source}, {path: source.replace(old, new, 1)}))
+
+    def test_stopped_resume_vocabulary_keeps_live_composer_controls(self):
+        # #40706 guard prep: a stopped resumable Agent renders the standard Composer and resumes on
+        # send. The evolved parser treats the old stopped-line gates and the new canCompose /
+        # takeover-controller spellings as the same tokens, but every live control stays pinned.
+        chat = chat_path("ChatView.tsx")
+        readonly = chat_path("ReadOnlyAgentLine.tsx")
+        old_chat = header() + '''
+export default function ChatView(session) {
+  const canCompose = sessionCan(session, "send");
+  const stoppedLine = composerSlot(session) === "stopped";
+  const stoppedTakeover = Boolean(stoppedLine && takeover);
+  const footerTakeover = readOnlyTakeover || stoppedTakeover;
+  const composerDisabled = Boolean(offlineLine) || (!noRow && !hydrating && !sessionCan(session, "send"));
+  const readOnlyContinue = !childChat && !footerTakeover && (!stoppedLine || terminalAvailable === false);
+  return (
+    <div>
+      {foregroundWorking && canStopForeground ? <StopButton stopping={stopping} onStop={interrupt} /> : undefined}
+      {(commandQueueHeld || docked) && !stoppedLine && canCompose && (
+        <CommandWaitingNotice interactions={docked} onAnswer={answer} />
+      )}
+      {session && (footerTakeover || takeoverPending) && <CodexReadOnlyLine />}
+      {readOnlyContinue && session ? <ReadOnlyAgentLine /> : stoppedLine && !stoppedTakeover ? (
+        <StoppedAgentLine onTerminal={openTerminal} />
+      ) : !readOnlyTakeover && !stoppedTakeover && (
+        <CollapsibleComposer disabled={composerDisabled}>
+          <Composer onSend={send} onStop={interrupt} disabled={composerDisabled} />
+        </CollapsibleComposer>
+      )}
+    </div>
+  );
+}
+'''
+        new_chat = header() + '''
+export default function ChatView(session) {
+  const canDirectSend = sessionCan(session, "send");
+  const resumeOnSend = canResumeOnSend(session);
+  const canCompose = canDirectSend || resumeOnSend;
+  const footerTakeover = readOnlyTakeover || Boolean(claudeTakeover && !resumeOnSend);
+  const menuTakeoverOnly = Boolean(resumeOnSend && takeover);
+  const hasTakeoverController = footerTakeover || menuTakeoverOnly;
+  const composerDisabled = Boolean(offlineLine) || (!noRow && !hydrating && !canCompose);
+  const readOnlyContinue = !childChat && !footerTakeover && !resumeOnSend;
+  return (
+    <div>
+      {foregroundWorking && canStopForeground ? <StopButton stopping={stopping} onStop={interrupt} /> : undefined}
+      {(commandQueueHeld || docked) && canDirectSend && (
+        <CommandWaitingNotice interactions={docked} onAnswer={answer} />
+      )}
+      {session && (hasTakeoverController || takeoverPending) && <CodexReadOnlyLine />}
+      {readOnlyContinue && session ? <ReadOnlyAgentLine /> : !readOnlyTakeover && (
+        <CollapsibleComposer disabled={composerDisabled}>
+          <Composer onSend={send} onStop={interrupt} disabled={composerDisabled} />
+        </CollapsibleComposer>
+      )}
+    </div>
+  );
+}
+'''
+        old_readonly = '''
+export default function ReadOnlyAgentLine({ session, onResumed }) {
+  const canResume = machine?.online && terminalResume(session) === "available";
+  const resuming = resume.phase === "resuming";
+  const startNew = () => { openNewAgent({}); };
+  return (
+    <div>
+      {canResume && <Button busy={resuming} onClick={() => void resumeAgent(mid, sid)}>Resume</Button>}
+      <Button disabled={resuming} onClick={startNew}>Start new</Button>
+    </div>
+  );
+}
+'''
+        new_readonly = '''
+export default function ReadOnlyAgentLine({ session, onResumed }) {
+  const startNew = () => { openNewAgent({}); };
+  return (
+    <div>
+      <Button onClick={startNew}>Start new</Button>
+    </div>
+  );
+}
+'''
+        # The refactor must not look like a gate/control change to the governance comparison.
+        self.assertFalse(self.page_diff({chat: old_chat}, {chat: new_chat}))
+        self.assertFalse(self.page_diff({readonly: old_readonly}, {readonly: new_readonly}))
+
+        # The retired vocabulary emits no essential token, even while the Phase-1 source still has it.
+        catalog = slots.local()
+        owners = guard.discovery.Ownership((ROOT / guard.discovery.CLASSIFICATION).read_text(encoding="utf-8"))
+        with guard.parser(timeout_seconds=600) as parse:
+            _, chat_filters = guard.page_entries({chat: old_chat}, parse, owners, catalog)
+            _, readonly_filters = guard.page_entries({readonly: old_readonly}, parse, owners, catalog)
+        chat_tokens = {value.split(":", 1)[0] for _, value in chat_filters}
+        readonly_tokens = {value.split(":", 1)[0] for _, value in readonly_filters}
+        self.assertNotIn("stoppedLine", chat_tokens)
+        self.assertNotIn("StoppedAgentLine", chat_tokens)
+        self.assertNotIn("canResume", readonly_tokens)
+        self.assertNotIn("resumeAgent", readonly_tokens)
+
+        # Live controls keep their handlers and gates in the new stopped-resume shape.
+        mutations = (
+            ("Composer onSend removed", chat, new_chat, "onSend={send}", "onSend={undefined}"),
+            ("Composer onStop removed", chat, new_chat, "onStop={interrupt}", "onStop={undefined}"),
+            ("StopButton onStop removed", chat, new_chat,
+             "<StopButton stopping={stopping} onStop={interrupt} />",
+             "<StopButton stopping={stopping} onStop={undefined} />"),
+            ("CommandWaitingNotice removed", chat, new_chat,
+             "{(commandQueueHeld || docked) && canDirectSend && (", "{false && ("),
+            ("startNew onClick removed", readonly, new_readonly, "onClick={startNew}", ""),
+        )
+        for label, path, source, old, new in mutations:
+            with self.subTest(label=label):
                 self.assertIn(old, source)
                 self.assertTrue(self.page_diff({path: source}, {path: source.replace(old, new, 1)}))
+        # A new unregistered conditional control is still rejected even inside the resumed Composer branch.
+        injected = new_chat.replace(
+            "</div>", "{extraGate && <BrandNewControl onClick={runExtra} />}\n    </div>", 1)
+        self.assertTrue(self.page_diff({chat: new_chat}, {chat: injected}))
+
+    def test_context_restart_notice_survives_prompt_cache_notice_retirement(self):
+        # #41029: removing PromptCacheNotice promotes ContextRestartNotice out of the ternary else-branch
+        # without changing ContextRestartNotice's own session?.context_restart_recommended && !archivedHere gate.
+        chat = chat_path("ChatView.tsx")
+        old_chat = header() + '''
+function ActiveChatView() {
+  return (
+    <div hidden={Boolean(picker) || composerLockedByHistory}>
+      {session && promptCache && promptCacheCold && !archivedHere && !session.archived && !session.is_subagent &&
+        !session.read_only_reason && !compacting ? (
+        <Suspense fallback={null}>
+          <PromptCacheNotice session={session} cache={promptCache} />
+        </Suspense>
+      ) : session?.context_restart_recommended && !archivedHere && (
+        <Suspense fallback={null}>
+          <ContextRestartNotice session={session} />
+        </Suspense>
+      )}
+    </div>
+  );
+}
+'''
+        new_chat = header() + '''
+function ActiveChatView() {
+  return (
+    <div hidden={Boolean(picker) || composerLockedByHistory}>
+      {session?.context_restart_recommended && !archivedHere && (
+        <Suspense fallback={null}>
+          <ContextRestartNotice session={session} />
+        </Suspense>
+      )}
+    </div>
+  );
+}
+'''
+        self.assertFalse(self.page_diff({chat: old_chat}, {chat: new_chat}))
+        # Dropping ContextRestartNotice's own gate is still rejected.
+        self.assertTrue(self.page_diff(
+            {chat: new_chat},
+            {chat: new_chat.replace("session?.context_restart_recommended && !archivedHere", "false")},
+        ))
 
     def test_display_projection_cannot_be_replaced_with_an_unconditional_mode(self):
         for path, old, new in (
-            (chat_path("message-display-mode.ts"), "chrome.showLeaderTimeline", "true"),
+            # The unified fold decision must stay derived from the hub policy plus the session full-log
+            # override, not hard-coded. Replace the whole initializer so it becomes a literal/constant.
+            (chat_path("message-display-mode.ts"),
+             "const foldBackground = !fullLog && (assistantInfo ? foldsBackgroundRounds(sid, assistantInfo) : isMain);",
+             "const foldBackground = true;"),
+            # `undefined`/`void 0` disable folding just as surely as `false`; they are constants too.
+            (chat_path("message-display-mode.ts"),
+             "const foldBackground = !fullLog && (assistantInfo ? foldsBackgroundRounds(sid, assistantInfo) : isMain);",
+             "const foldBackground = undefined;"),
+            (chat_path("message-display-mode.ts"),
+             "const foldBackground = !fullLog && (assistantInfo ? foldsBackgroundRounds(sid, assistantInfo) : isMain);",
+             "const foldBackground = void 0;"),
             (chat_path("message-display-mode.ts"), 'placements.visibility[id] === "pinned"', "true"),
-            (chat_path("ChatView.tsx"), "main: isMain, leaderTimelineMode,", 'main: isMain, leaderTimelineMode: "full",'),
+            # The chat lines projection keeps receiving the derived main flag; pinning it to a literal is a bypass.
+            (chat_path("ChatView.tsx"),
+             "background: foldBackground, main: isMain, fullLog,",
+             "background: foldBackground, main: true, fullLog,"),
             (CHAT + "SegmentView.tsx", "useMessageProcessBlocks()", "DEFAULT_MESSAGE_PROCESS_BLOCKS"),
             (chat_path("MessageActions.tsx"), "showsTurnUsage(footerPlacements)", "true"),
             (SHELL_CHAT + "ReplyBar.tsx", "showsTurnUsage(placements)", "override || showsTurnUsage(placements)"),
-            (chat_path("LeaderTimelineBar.tsx"), "</Button>", "</Button><Button onClick={expand}>Extra</Button>"),
-            ("web/src/lib/turns.ts", "mainFullFold || leaderFold", "true"),
+            ("web/src/lib/turns.ts",
+             "fullFold: !fullLog && (mainFullFold || directionFold)", "fullFold: true"),
+            # `undefined`/`void 0` and a negated constant are constants too; the derived expression is required.
+            ("web/src/lib/turns.ts",
+             "fullFold: !fullLog && (mainFullFold || directionFold)", "fullFold: undefined"),
+            ("web/src/lib/turns.ts",
+             "fullFold: !fullLog && (mainFullFold || directionFold)", "fullFold: !true"),
         ):
             with self.subTest(path=path, old=old):
                 source = (ROOT / path).read_text(encoding="utf-8")
                 self.assertIn(old, source)
                 self.assertTrue(self.page_diff({path: source}, {path: source.replace(old, new, 1)}))
+
+    def test_fold_convergence_can_retire_legacy_switches_and_timeline_bar(self):
+        # Phase 3B (#35466): the heterogeneous leader/relay switches and the top timeline bar retire
+        # into the single derived foldBackground/fullFold model. The guard must accept that vocabulary
+        # removal (retired options are base-only identities) while still rejecting a hard-coded fold.
+        # Fixtures are self-contained so the test no longer depends on the deleted LeaderTimelineBar.
+        model = chat_path("message-display-mode.ts")
+        turns = "web/src/lib/turns.ts"
+        old_model = '''
+export function projectMessageDisplayMode(
+  { chrome, assistantInfo, sid, isMain, isDirectionLeader, notFound }, preferredFullLog,
+) {
+  const foldBackground = assistantInfo ? foldsBackgroundRounds(sid, assistantInfo) : isMain;
+  const foldRoutineRelayReplies = isMain && assistantInfo.fold_routine_relay_replies;
+  const hidden = assistantInfo?.hide_leader_view_bar === true;
+  const leaderTimelineMode = resolveLeaderTimelineMode({
+    enabled: chrome.showLeaderTimeline, isDirectionLeader, preferredFullLog: preferredFullLog && !hidden,
+  });
+  const leaderControls = leaderTimelineMode !== "legacy" && foldBackground && !notFound && !hidden
+    ? leaderTimelineMode : undefined;
+  return { foldBackground, foldRoutineRelayReplies, leaderTimelineMode, leaderControls };
+}
+export function useMessageDisplayMode(conversation, fullLog) {
+  return projectMessageDisplayMode(conversation, fullLog);
+}
+'''
+        new_model = '''
+export function projectMessageDisplayMode({ assistantInfo, sid, isMain }, fullLog) {
+  const foldBackground = !fullLog && (assistantInfo ? foldsBackgroundRounds(sid, assistantInfo) : isMain);
+  return { foldBackground };
+}
+export function useMessageDisplayMode(conversation, fullLog) {
+  return projectMessageDisplayMode(conversation, fullLog);
+}
+'''
+        old_turns = '''
+function foldsMainChatBackground(o) { return false; }
+function foldsLeaderChatBackground(o) { return false; }
+function projectTurnDisplay(opts) {
+  const background = opts.background === true;
+  const leaderMode = opts.main ? "legacy" : opts.leaderTimelineMode ?? "legacy";
+  const mainFullFold = foldsMainChatBackground({ isMain: opts.main, foldBackground: background, pushGrading: opts.pushGrading });
+  const leaderFold = foldsLeaderChatBackground({ mode: leaderMode, foldBackground: background });
+  return { background, leaderMode, leaderFold, fullFold: mainFullFold || leaderFold };
+}
+'''
+        new_turns = '''
+function foldsMainChatBackground(o) { return false; }
+function projectTurnDisplay(opts) {
+  const background = opts.background === true;
+  const fullLog = opts.fullLog === true;
+  const mainFullFold = foldsMainChatBackground({ isMain: opts.main, foldBackground: background, pushGrading: opts.pushGrading });
+  const directionFold = background && opts.main !== true;
+  const leaderFold = !fullLog && directionFold;
+  return { background, fullLog, leaderFold, fullFold: !fullLog && (mainFullFold || directionFold) };
+}
+'''
+        # Retiring the dual-track vocabulary and the bar is accepted: the derived token survives.
+        self.assertFalse(self.page_diff({model: old_model, turns: old_turns},
+                                        {model: new_model, turns: new_turns}))
+        # But hard-coding the converged fold is a regression the guard still catches.
+        literal_model = new_model.replace(
+            "const foldBackground = !fullLog && (assistantInfo ? foldsBackgroundRounds(sid, assistantInfo) : isMain);",
+            "const foldBackground = true;")
+        self.assertTrue(self.page_diff({model: new_model}, {model: literal_model}))
+        literal_turns = new_turns.replace(
+            "fullFold: !fullLog && (mainFullFold || directionFold)", "fullFold: true")
+        self.assertTrue(self.page_diff({turns: new_turns}, {turns: literal_turns}))
+
+    def test_display_projection_rejects_bypass_override_and_dropped_fold_return(self):
+        model = chat_path("message-display-mode.ts")
+        view = chat_path("ChatView.tsx")
+        model_source = (ROOT / model).read_text(encoding="utf-8")
+        view_source = (ROOT / view).read_text(encoding="utf-8")
+
+        # Removing the ChatView projection call and hard-coding the fold is a bypass.
+        direct_call = "  const { foldBackground } = useMessageDisplayMode({ assistantInfo, sid, isMain }, fullLog);"
+        bypass = view_source.replace(direct_call, "  const foldBackground = true;", 1)
+        self.assertNotEqual(bypass, view_source)
+        self.assertTrue(self.page_diff({view: view_source}, {view: bypass}))
+
+        # Retaining the call behind a logical override is still a bypass.
+        override = view_source.replace(
+            direct_call,
+            "  const { foldBackground } = (override ?? useMessageDisplayMode({ assistantInfo, sid, isMain }, fullLog));", 1)
+        self.assertNotEqual(override, view_source)
+        self.assertTrue(self.page_diff({view: view_source}, {view: override}))
+
+        # The projector must keep exposing foldBackground in its return.
+        dropped_return = model_source.replace("  return { foldBackground };", "  return {};", 1)
+        self.assertNotEqual(dropped_return, model_source)
+        self.assertTrue(self.page_diff({model: model_source}, {model: dropped_return}))
+
+    def test_retained_chat_options_cannot_be_dropped_but_retired_ones_can(self):
+        view = chat_path("ChatView.tsx")
+        source = (ROOT / view).read_text(encoding="utf-8")
+        # Phase 3B (#35466): the projection call keeps the retained background/main/pushGrading inputs and adds the
+        # session fullLog override plus the #24004 detach flag; the retired leaderTimelineMode/foldRoutineRelayReplies
+        # options are gone from the real call.
+        first = "background: foldBackground, main: isMain, fullLog,"
+        second = "collaborationRoles, detachBackground, pushGrading,"
+        self.assertIn(first, source)
+        self.assertIn(second, source)
+        self.assertNotIn("leaderTimelineMode", source)
+        self.assertNotIn("foldRoutineRelayReplies", source)
+
+        # Dropping any retained fold input silently disables folding: each loses its presence filter.
+        for label, old, new in (
+            ("background", first, "main: isMain, fullLog,"),
+            ("main", first, "background: foldBackground, fullLog,"),
+            ("pushGrading", second, "collaborationRoles, detachBackground,"),
+        ):
+            with self.subTest(dropped=label):
+                edited = source.replace(old, new, 1)
+                self.assertNotEqual(edited, source)
+                diff = self.page_diff({view: source}, {view: edited})
+                self.assertTrue(diff, f"removing {label} must fail the guard")
+                # Lost-filter failures surface as (path, filter) Counter keys; entries failures as strings.
+                self.assertIn("chat-option:" + label, " ".join(str(item) for item in diff))
+
+        # A derived complement of a reference is still a derived fold decision, not a hard-coded one.
+        model = chat_path("message-display-mode.ts")
+        model_source = (ROOT / model).read_text(encoding="utf-8")
+        derived = model_source.replace(
+            "assistantInfo ? foldsBackgroundRounds(sid, assistantInfo) : isMain", "!isMain", 1)
+        self.assertNotEqual(derived, model_source)
+        self.assertFalse(self.page_diff({model: model_source}, {model: derived}))
+
+    def test_fold_classifier_pins_constant_shapes_against_derived_references(self):
+        # Precise foldClass() contract (#35466 follow-up): the named hard-coded forms — the global
+        # `undefined`, `void …`, and parenthesized/negated literals — classify as `literal`, and
+        # so do one-sided short-circuit/nullish expressions whose boolean outcome is forced by a
+        # constant side. A runtime reference, even negated or wrapped, stays `derived`.
+        catalog = slots.local()
+        owners = guard.discovery.Ownership((ROOT / guard.discovery.CLASSIFICATION).read_text(encoding="utf-8"))
+        path = chat_path("message-display-mode.ts")
+
+        def fold_token(expr):
+            source = (
+                "export function projectMessageDisplayMode({ assistantInfo, sid, isMain }, fullLog) {\n"
+                f"  const foldBackground = {expr};\n"
+                "  return { foldBackground };\n"
+                "}\n"
+                "export function useMessageDisplayMode(conversation, fullLog) {\n"
+                "  return projectMessageDisplayMode(conversation, fullLog);\n"
+                "}\n"
+            )
+            _, filters = guard.page_entries({path: source}, self.parse, owners, catalog)
+            prefix = "projectMessageDisplayMode:foldBackground="
+            for key in filters:
+                filter_path, value = key if isinstance(key, tuple) else ("", key)
+                if filter_path == path and value.startswith(prefix):
+                    return value[len(prefix):]
+            return None
+
+        literal_shapes = (
+            "undefined", "void 0", "void undefined", "null", "true", "false", "0", "1",
+            "NaN", "Infinity",
+            # Parenthesized and negated literals must not slip back to derived.
+            "(undefined)", "((undefined))", "(void 0)", "(true)", "(false)",
+            "(!false)", "!(false)", "!true", "!false", "!!true", "!0", "(!(!true))",
+            "-1", "+1", "~0",
+            "true || false", "false && true", "0 ?? false",
+            # One-sided constants force the result even though a reference sits on the other side.
+            "true || isMain", "isMain || true", "!isMain || true",
+            "false && isMain", "isMain && false",
+            "0 ?? isMain", "false ?? isMain",
+            # Assertion/non-null wrappers are stripped before classification.
+            "undefined as boolean", "undefined!",
+        )
+        for expr in literal_shapes:
+            with self.subTest(kind="literal", expr=expr):
+                self.assertEqual(fold_token(expr), "literal", expr)
+
+        derived_shapes = (
+            "isMain", "!isMain", "(isMain)", "!!isMain",
+            "assistantInfo ? foldsBackgroundRounds(sid, assistantInfo) : isMain",
+            "isMain || other", "isMain && other", "cond ? a : b",
+            # These reduce to the reference, so they remain runtime-dependent.
+            "true && isMain", "false || isMain", "1 && isMain", "'' || isMain",
+            "null ?? isMain", "undefined ?? isMain", "undefined || isMain",
+        )
+        for expr in derived_shapes:
+            with self.subTest(kind="derived", expr=expr):
+                self.assertEqual(fold_token(expr), "derived", expr)
+
+    def test_full_fold_classifier_rejects_parenthesized_and_forced_constants(self):
+        # The same classifier guards the projected `fullFold` decision in turns.ts; pin the
+        # bypass shapes the follow-up review called out end to end.
+        turns = "web/src/lib/turns.ts"
+        base = (
+            "function foldsMainChatBackground(o) { return false; }\n"
+            "function projectTurnDisplay(opts) {\n"
+            "  const mainFullFold = foldsMainChatBackground({ isMain: opts.main });\n"
+            "  const directionFold = opts.main !== true;\n"
+            "  return { fullFold: !fullLog && (mainFullFold || directionFold) };\n"
+            "}\n"
+        )
+        for expr in ("undefined", "void 0", "(undefined)", "(!false)", "!!true",
+                     "true || isMain", "isMain && false", "0 ?? isMain"):
+            with self.subTest(expr=expr):
+                edited = base.replace(
+                    "fullFold: !fullLog && (mainFullFold || directionFold)", f"fullFold: {expr}")
+                self.assertTrue(self.page_diff({turns: base}, {turns: edited}), expr)
+        for expr in ("isMain", "!isMain", "(isMain)", "true && isMain", "null ?? isMain"):
+            with self.subTest(expr=expr):
+                edited = base.replace(
+                    "fullFold: !fullLog && (mainFullFold || directionFold)", f"fullFold: {expr}")
+                self.assertFalse(self.page_diff({turns: base}, {turns: edited}), expr)
+
+    def test_chat_option_presence_filters_pin_retained_inputs_only(self):
+        # Filter-level contract for the deletion guard: the three retained fold inputs each emit a
+        # presence filter, while the two retired legacy options emit none. Removing a retained
+        # option loses its filter; removing a retired one leaves the filter set unchanged.
+        catalog = slots.local()
+        owners = guard.discovery.Ownership((ROOT / guard.discovery.CLASSIFICATION).read_text(encoding="utf-8"))
+        source = (ROOT / chat_path("ChatView.tsx")).read_text(encoding="utf-8")
+        first = "background: foldBackground, main: isMain, fullLog,"
+        second = "collaborationRoles, detachBackground, pushGrading,"
+        self.assertIn(first, source)
+        self.assertIn(second, source)
+
+        def option_filters(text):
+            _, filters = guard.page_entries({chat_path("ChatView.tsx"): text}, self.parse, owners, catalog)
+            return {value for path, value in filters if ":chat-option:" in value}
+
+        def has_option(values, option):
+            return any(value.endswith(":chat-option:" + option) for value in values)
+
+        base_filters = option_filters(source)
+        for option in ("background", "main", "pushGrading"):
+            self.assertTrue(has_option(base_filters, option), option)
+        for retired in ("leaderTimelineMode", "foldRoutineRelayReplies"):
+            self.assertFalse(has_option(base_filters, retired), retired)
+
+        # Dropping each retained input removes exactly its presence filter.
+        for old, new, option in (
+            (first, "main: isMain, fullLog,", "background"),
+            (first, "background: foldBackground, fullLog,", "main"),
+            (second, "collaborationRoles, detachBackground,", "pushGrading"),
+        ):
+            edited = source.replace(old, new, 1)
+            self.assertNotEqual(edited, source)
+            self.assertFalse(has_option(option_filters(edited), option), option)
 
     def test_message_hosts_reject_extra_buttons_even_with_a_borrowed_id(self):
         button = '<button data-ui-placement="core/message.share-image" onClick={share} />'
@@ -484,20 +1293,54 @@ class WebHostTests(unittest.TestCase):
                 self.assertIn(old, source)
                 self.assertTrue(self.page_diff({path: source}, {path: source.replace(old, new, 1)}))
 
+    def _hidden_banner_fixture(self):
+        # Build a chrome/registry pair that advertises one synthetic hidden-default passive banner.
+        # The retired LeaderTimelineBar was the last real hidden chrome entry; the guard rule is generic,
+        # so exercise it with a fixture rather than resurrecting the deleted leaf (#35466).
+        chrome_p, web_p = guard.CHROME, guard.parity.WEB
+        chrome = (ROOT / chrome_p).read_text(encoding="utf-8")
+        web = (ROOT / web_p).read_text(encoding="utf-8")
+
+        def insert(text, anchor, replacement):
+            # Every anchor must still match the real file, so the fixture never silently stops adding the banner.
+            self.assertEqual(text.count(anchor), 1, anchor)
+            return text.replace(anchor, replacement)
+
+        chrome = insert(chrome,
+            'export const CONVERSATION_QUEUE_STRIP = "core/conversation.queue-strip" satisfies Banner["id"];',
+            'export const CONVERSATION_QUEUE_STRIP = "core/conversation.queue-strip" satisfies Banner["id"];\n'
+            'export const CONVERSATION_DEMO_BANNER = "core/conversation.demo-banner" satisfies Banner["id"];')
+        chrome = insert(chrome,
+            '[CONVERSATION_QUEUE_STRIP]: { defaultVisibility: "pinned" as UIPlacementVisibility },',
+            '[CONVERSATION_QUEUE_STRIP]: { defaultVisibility: "pinned" as UIPlacementVisibility },\n'
+            '    [CONVERSATION_DEMO_BANNER]: { defaultVisibility: "hidden" as UIPlacementVisibility },')
+        chrome = insert(chrome, "  showQueueStrip: boolean;",
+                        "  showQueueStrip: boolean;\n  showDemoBanner: boolean;")
+        chrome = insert(chrome, "  showQueueStrip: true,\n}",
+                        "  showQueueStrip: true,\n  showDemoBanner: false,\n}")
+        chrome = insert(chrome, "    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),",
+                        "    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),\n"
+                        "    showDemoBanner: shown(CONVERSATION_DEMO_BANNER),")
+        # The chrome region's entry list, at whatever indentation its declaration has.
+        queue = re.search(r'\n( +)"core/conversation\.queue-strip",\n', web)
+        self.assertIsNotNone(queue)
+        web = insert(web, queue.group(0), queue.group(0) + queue.group(1) + '"core/conversation.demo-banner",\n')
+        return {chrome_p: chrome, web_p: web}
+
     def test_banner_registration_needs_the_registry_and_both_hidden_defaults(self):
-        files = {path: (ROOT / path).read_text(encoding="utf-8") for path in (guard.CHROME, guard.parity.WEB)}
-        entry = "core/conversation.leader-timeline"
-        self.assertEqual(guard.banner_placements(lambda paths: files, self.parse).get("showLeaderTimeline"),
-                         (entry, "CONVERSATION_LEADER_TIMELINE"))
+        files = self._hidden_banner_fixture()
+        entry = "core/conversation.demo-banner"
+        self.assertEqual(guard.banner_placements(lambda paths: files, self.parse).get("showDemoBanner"),
+                         (entry, "CONVERSATION_DEMO_BANNER"))
         for path, old, new in (
             (guard.parity.WEB, entry, "core/conversation.other"),
-            (guard.CHROME, "showLeaderTimeline: false", "showLeaderTimeline: true"),
+            (guard.CHROME, "showDemoBanner: false,", "showDemoBanner: true,"),
             (guard.CHROME, 'defaultVisibility: "hidden"', 'defaultVisibility: "pinned"'),
-            (guard.CHROME, "shown(CONVERSATION_LEADER_TIMELINE)", "shown(CONVERSATION_GOAL_BAR)"),
+            (guard.CHROME, "shown(CONVERSATION_DEMO_BANNER)", "shown(CONVERSATION_GOAL_BAR)"),
         ):
             with self.subTest(old=old):
                 changed = {**files, path: files[path].replace(old, new)}
-                self.assertNotIn("showLeaderTimeline", guard.banner_placements(lambda paths: changed, self.parse))
+                self.assertNotIn("showDemoBanner", guard.banner_placements(lambda paths: changed, self.parse))
 
     def test_banner_slots_count_passive_strips_and_keep_the_transcript_separate(self):
         frame = chat_path("ConversationFrame.tsx")
@@ -506,7 +1349,7 @@ class WebHostTests(unittest.TestCase):
             with self.subTest(replacement=replacement):
                 changed = source.replace("{children}", "{children}" + replacement)
                 self.assertIn("conversation-banners", str(self.page_diff({frame: source}, {frame: changed})))
-        for removed in ("leaderView && ", "(embedded || !leaderView.barHidden) && ", "chromePlacements.showRelationBar && "):
+        for removed in ("derivedNav && ", "!embedded && ", "chromePlacements.showRelationBar && "):
             with self.subTest(removed=removed):
                 self.assertTrue(self.page_diff({frame: source}, {frame: source.replace(removed, "")}))
         page = header() + 'const page = <div><Header />%s<div data-chat-pane>%s</div></div>'
@@ -542,7 +1385,9 @@ class WebHostTests(unittest.TestCase):
         catalog = slots.local()
         owners = guard.discovery.Ownership("")
         source = (ROOT / path).read_text(encoding="utf-8")
-        start = source.index("{shown(chromeLeaderTimeline) &&")
+        # The leader-timeline chip retired with its bar (#35466); queue-strip is the same registered
+        # passive chrome preview shape, so the workbench scene guard is exercised on a live chip.
+        start = source.index("{shown(chromeQueueStrip) &&")
         end = source.index("</button>", start) + len("</button>")
         end = source.index(")}", end) + 2
         choice = source[start:end]
@@ -556,15 +1401,194 @@ class WebHostTests(unittest.TestCase):
 
         before = source.replace(choice, "")
         self.assertEqual(compare(before, source), [])
-        self.assertTrue(compare(before, source, registry.replace("core/conversation.leader-timeline", "unknown")))
+        self.assertTrue(compare(before, source, registry.replace("core/conversation.queue-strip", "unknown")))
         self.assertTrue(compare(source, source.replace(choice, choice * 2)))
-        for edit in (choice.replace("pickItem(", "launch("), choice.replace("shown(chromeLeaderTimeline)", "true"),
-                     choice.replace("shown(chromeLeaderTimeline)", "shown(chromeGoalBar)"),
+        for edit in (choice.replace("pickItem(", "launch("), choice.replace("shown(chromeQueueStrip)", "true"),
+                     choice.replace("shown(chromeQueueStrip)", "shown(chromeGoalBar)"),
                      choice.replace('type="button"', 'type="button" onMouseDown={launch}'),
-                     choice.replace('chrome", "core/conversation.leader-timeline', 'chrome", "other'),
+                     choice.replace('chrome", "core/conversation.queue-strip', 'chrome", "other'),
                      choice + "<button onClick={publish} />"):
             with self.subTest(edit=edit[:90]):
                 self.assertTrue(compare(before, source.replace(choice, edit)))
+
+    def test_workbench_catalog_credits_registered_new_region_only(self):
+        path = guard.WORKBENCH_CATALOG
+        registry = (ROOT / guard.parity.WEB).read_text(encoding="utf-8")
+        catalog = slots.local()
+        owners = guard.discovery.Ownership("")
+        source = (ROOT / path).read_text(encoding="utf-8")
+        # The catalog lists core/agents.launch-bar itself since #38962, so the region added here takes a name nothing
+        # uses, registered under that name in a copy of the live registry, in launch-bar's place.
+        registry = registry.replace('"core/agents.launch-bar"', '"core/agents.fixture-launch-bar"')
+        new_region = """  {
+    id: "core/agents.fixture-launch-bar",
+    domain: "agents",
+    scene: "agents",
+    containerKind: "ordered_with_more",
+    owner: "ui_placements",
+    titleKey: "settings-ui-layout.slot_agents_launch_bar",
+    descKey: "settings-ui-layout.slot_agents_launch_bar_desc",
+    icon: "plus",
+    clients: ["web"],
+    variants: [],
+    items: [
+      { id: "core/agents.launch-machine", titleKey: "k", descKey: "d", icon: "machine", defaultVisibility: "pinned" },
+      { id: "core/agents.launch-workspace", titleKey: "k", descKey: "d", icon: "folder", defaultVisibility: "pinned" },
+    ],
+  },
+"""
+        tail = source.rindex("];")
+        added = source[:tail] + new_region + source[tail:]
+
+        def compare(old, new, file_path=path, live=registry):
+            prior = {file_path: old}
+            base, _ = guard.page_entries(prior, self.parse, owners, catalog)
+            head, _ = guard.page_entries(
+                {file_path: new}, self.parse, owners, catalog,
+                lambda paths: {guard.parity.WEB: live} if guard.parity.WEB in paths else {}, prior,
+            )
+            return guard.violations(base, head)
+
+        self.assertEqual(compare(source, added), [])
+        self.assertTrue(compare(source, added, live=registry.replace("core/agents.fixture-launch-bar", "core/agents.other")))
+        for name, bad in (
+            ("unregistered-item", new_region.replace("core/agents.launch-workspace", "core/agents.unknown")),
+            ("host-protected-item", new_region.replace('defaultVisibility: "pinned"', 'hostProtected: true, defaultVisibility: "pinned"', 1)),
+            ("invalid-client", new_region.replace('clients: ["web"]', 'clients: ["desktop"]')),
+            ("duplicate-client", new_region.replace('clients: ["web"]', 'clients: ["web", "web"]')),
+            ("empty-items", new_region.replace(
+                '      { id: "core/agents.launch-machine", titleKey: "k", descKey: "d", icon: "machine", defaultVisibility: "pinned" },\n'
+                '      { id: "core/agents.launch-workspace", titleKey: "k", descKey: "d", icon: "folder", defaultVisibility: "pinned" },\n',
+                "",
+            )),
+            ("handler-on-item", new_region.replace('defaultVisibility: "pinned"', 'onClick: launch, defaultVisibility: "pinned"', 1)),
+            ("duplicate-new-region", new_region * 2),
+            ("duplicate-existing-region", new_region.replace("core/agents.fixture-launch-bar", "core/navigation.sidebar-header")
+             .replace("core/agents.launch-machine", "core/navigation.search-chats")
+             .replace("core/agents.launch-workspace", "core/navigation.theme")),
+        ):
+            with self.subTest(case=name):
+                self.assertTrue(compare(source, source[:tail] + bad + source[tail:]))
+
+        other_path = "web/src/views/settings-v2/other-catalog.ts"
+        self.assertTrue(compare("export const WORKBENCH_REGIONS = [];\n",
+                                f"export const WORKBENCH_REGIONS = [\n{new_region}];\n", file_path=other_path))
+
+    def test_workbench_secondary_scene_credits_registered_preview_zone_without_exempting_scene(self):
+        path = "web/src/views/settings-v2/layout-workbench/preview/scenes/FilesScene.tsx"
+        registry = (ROOT / guard.parity.WEB).read_text(encoding="utf-8")
+        catalog = slots.local()
+        owners = guard.discovery.Ownership("")
+        source = (ROOT / path).read_text(encoding="utf-8")
+        zone = """        {sideWorkspaceRegion && (
+          <PreviewZone
+            regionId="core/shell.side-workspace"
+            activeRegionId={activeRegionId}
+            focusedItemId={focusedItemId}
+            onSelectZone={onSelectZone}
+          >
+            {sideWorkspaceSplit.exposed.map((entry) => (
+              <div
+                key={entry.item.id}
+                data-ui-placement={entry.item.id}
+                onClick={pickItem("core/shell.side-workspace", entry.item.id)}
+              >
+                <IconButton icon={entry.item.icon} label={t(entry.item.titleKey)} size={24} iconSize={12} onClick={() => {}} />
+              </div>
+            ))}
+          </PreviewZone>
+        )}
+"""
+        decl = (
+            'const filePreviewRegion = regionsById.get("core/files.preview")!;\n'
+            '  const sideWorkspaceRegion = regionsById.get("core/shell.side-workspace");\n'
+            '  const sideWorkspaceSplit = visibleForBar(sideWorkspaceRegion?.items ?? [], showHidden);'
+        )
+        added = source.replace(
+            'const filePreviewRegion = regionsById.get("core/files.preview")!;', decl,
+        ).replace(
+            '        <PreviewZone\n          regionId="core/files.workspace-tabs"',
+            zone + '        <PreviewZone\n          regionId="core/files.workspace-tabs"',
+        )
+
+        def compare(old, new, file_path=path, live=registry):
+            prior = {file_path: old}
+            base, _ = guard.page_entries(prior, self.parse, owners, catalog)
+            head, _ = guard.page_entries(
+                {file_path: new}, self.parse, owners, catalog,
+                lambda paths: {guard.parity.WEB: live} if guard.parity.WEB in paths else {}, prior,
+            )
+            return guard.violations(base, head)
+
+        self.assertEqual(compare(source, added), [])
+        self.assertTrue(compare(source, added, live=registry.replace("core/shell.side-workspace", "core/shell.other")))
+        for name, bad_zone in (
+            ("unregistered-region", zone.replace("core/shell.side-workspace", "core/shell.unknown")),
+            ("non-noop-icon-button", zone.replace("onClick={() => {}}", "onClick={() => launch()}")),
+            ("hijacked-select-zone", zone.replace("onSelectZone={onSelectZone}", "onSelectZone={launch}")),
+            ("mismatched-pick-region", zone.replace('pickItem("core/shell.side-workspace"', 'pickItem("core/files.workspace-tabs"')),
+            ("extra-action-button", zone.replace("</PreviewZone>", '<button type="button" onClick={publish} /></PreviewZone>')),
+            ("duplicate-new-zone", zone * 2),
+            ("duplicate-existing-zone", zone.replace("core/shell.side-workspace", "core/files.workspace-tabs")),
+        ):
+            with self.subTest(case=name):
+                mutated = added.replace(zone, bad_zone)
+                if name == "duplicate-existing-zone":
+                    mutated = mutated.replace('regionsById.get("core/shell.side-workspace")',
+                                              'regionsById.get("core/files.workspace-tabs")')
+                self.assertTrue(compare(source, mutated))
+
+        non_scene = "web/src/views/files/NotAScene.tsx"
+        self.assertTrue(compare(source, added, file_path=non_scene))
+
+        # Newly added scene file (no base file in prior) still credits its registered zone,
+        # while rejecting unregistered zones and cross-scene duplicates.
+        shared_path = "web/src/views/settings-v2/layout-workbench/preview/previewShared.tsx"
+        shared_src = (ROOT / shared_path).read_text(encoding="utf-8")
+        new_scene_path = "web/src/views/settings-v2/layout-workbench/preview/scenes/SideWorkspaceScene.tsx"
+        new_scene = """import { t } from "../../../../../i18n";
+import { IconButton } from "../../../../../ui/atoms";
+import { createPickItem, PreviewZone, visibleForBar, type PreviewSceneCommonProps } from "../previewShared";
+
+export function SideWorkspaceScene({ regionsById, activeRegionId, focusedItemId, showHidden, onSelectZone, onSelectItem }: PreviewSceneCommonProps) {
+  const pickItem = createPickItem(onSelectItem);
+  const sideWorkspaceRegion = regionsById.get("core/shell.side-workspace");
+  const sideWorkspaceSplit = visibleForBar(sideWorkspaceRegion?.items ?? [], showHidden);
+  return (
+    <PreviewZone regionId="core/shell.side-workspace" activeRegionId={activeRegionId} focusedItemId={focusedItemId} onSelectZone={onSelectZone}>
+      {sideWorkspaceSplit.exposed.map((entry) => (
+        <div key={entry.item.id} data-ui-placement={entry.item.id} onClick={pickItem("core/shell.side-workspace", entry.item.id)}>
+          <IconButton icon={entry.item.icon} label={t(entry.item.titleKey)} size={24} iconSize={12} onClick={() => {}} />
+        </div>
+      ))}
+    </PreviewZone>
+  );
+}
+"""
+        def read_with_shared(paths):
+            out = {}
+            if guard.parity.WEB in paths:
+                out[guard.parity.WEB] = registry
+            if shared_path in paths:
+                out[shared_path] = shared_src
+            return out
+
+        base_empty, _ = guard.page_entries({}, self.parse, owners, catalog)
+        head_new, _ = guard.page_entries({new_scene_path: new_scene}, self.parse, owners, catalog, read_with_shared, {})
+        self.assertEqual(guard.violations(base_empty, head_new), [])
+
+        head_new_bad, _ = guard.page_entries(
+            {new_scene_path: new_scene.replace("core/shell.side-workspace", "core/shell.unknown")},
+            self.parse, owners, catalog, read_with_shared, {},
+        )
+        self.assertTrue(guard.violations(base_empty, head_new_bad))
+
+        # Adding the same registered zone in two scene files in one PR must fail snapshot-wide deduplication.
+        base_pair, _ = guard.page_entries({path: source}, self.parse, owners, catalog)
+        head_dup_across, _ = guard.page_entries(
+            {path: added, new_scene_path: new_scene}, self.parse, owners, catalog, read_with_shared, {path: source},
+        )
+        self.assertTrue(guard.violations(base_pair, head_dup_across))
 
     PROJECTION_HOST = "web/src/views/assistant/TaskOutcomesProbe.tsx"
     PROJECTION_BINDING = "web/src/views/assistant/task-outcomes-placements.ts"
@@ -684,6 +1708,120 @@ export function TaskOutcomesProbe({{ p, setFilter }}) {{
         old, _ = guard.page_entries({}, self.parse, owners, catalog, projection_facts=facts)
         new, _ = guard.page_entries(files, self.parse, owners, catalog, projection_facts=facts)
         self.assertTrue(guard.violations(old, new))
+
+    def test_projection_credit_takes_a_trusted_parent_gate_default_when_both_sides_declare_it(self):
+        catalog = slots.local()
+        owners = guard.discovery.Ownership("")
+        button = ('<button type="button" data-ui-placement={TASK_OUTCOMES_FILTERS} '
+                  'onClick={() => setFilter("all")}>All</button>')
+        # The gate fact is only populated for a binding resolved off by the trusted base.
+        for binding, default, gate, credited in (
+            ("pinned", "pinned", "feature:gate_lab", True),
+            ("more", "more", "feature:gate_lab", True),
+            ("pinned", "pinned", None, False),          # no trusted-off gate behind the entry
+            ("pinned", "more", "feature:gate_lab", False),  # Go catalog and binding disagree
+            ("hidden", "pinned", "feature:gate_lab", False),  # typed binding disagrees
+        ):
+            with self.subTest(binding=binding, default=default, gate=gate):
+                facts = {self.PROJECTION_ENTRY: {"hidden": default == "hidden", "default": default,
+                                                 "gate": gate,
+                                                 "hosts": frozenset({self.PROJECTION_HOST}),
+                                                 "region": "core/usage.task-outcomes"}}
+                files = self._projection_files(button, binding_default=binding)
+                old, _ = guard.page_entries({}, self.parse, owners, catalog, projection_facts=facts)
+                new, _ = guard.page_entries(files, self.parse, owners, catalog, projection_facts=facts)
+                self.assertEqual(not guard.violations(old, new), credited)
+
+    def test_projection_credit_takes_a_trusted_base_budget_default_when_both_sides_declare_it(self):
+        catalog = slots.local()
+        owners = guard.discovery.Ownership("")
+        button = ('<button type="button" data-ui-placement={TASK_OUTCOMES_FILTERS} '
+                  'onClick={() => setFilter("all")}>All</button>')
+        # A budget-covered pinned entry is credited exactly like a gated one; an uncovered pinned fact is not.
+        for binding, default, budget, credited in (
+            ("pinned", "pinned", True, True),
+            ("pinned", "pinned", False, False),       # no trusted-base budget covers it
+            ("pinned", "more", True, False),           # Go catalog declares another value
+            ("hidden", "pinned", True, False),         # typed binding disagrees
+        ):
+            with self.subTest(binding=binding, default=default, budget=budget):
+                facts = {self.PROJECTION_ENTRY: {"hidden": default == "hidden", "default": default,
+                                                 "gate": None, "budget": budget,
+                                                 "hosts": frozenset({self.PROJECTION_HOST}),
+                                                 "region": "core/usage.task-outcomes"}}
+                files = self._projection_files(button, binding_default=binding)
+                old, _ = guard.page_entries({}, self.parse, owners, catalog, projection_facts=facts)
+                new, _ = guard.page_entries(files, self.parse, owners, catalog, projection_facts=facts)
+                self.assertEqual(not guard.violations(old, new), credited)
+
+    def test_projection_facts_label_budget_coverage_from_trusted_base_entries(self):
+        from ui_governance.parity import Key, Default
+        registry = '''export const WEB_UI_PLACEMENT_REGISTRY = {
+  "core/usage.task-outcomes": [
+    {
+      ...items("core/usage.task-outcomes",
+        "core/usage.task-outcomes.filters"),
+      migratedHosts: ["web/src/views/assistant/TaskOutcomesProbe.tsx"],
+    },
+  ],
+} as const;'''
+        go = {("core/usage.task-outcomes", "core/usage.task-outcomes.filters"): Default(True, "pinned")}
+        budget_entries = frozenset({("core/usage.task-outcomes", "core/usage.task-outcomes.filters")})
+        facts = guard.projection_facts(registry, go, budget_entries=budget_entries)
+        self.assertTrue(facts[self.PROJECTION_ENTRY]["budget"])
+        self.assertEqual(facts[self.PROJECTION_ENTRY]["default"], "pinned")
+        # Without the covered-pair set the fact carries no budget credit.
+        self.assertFalse(guard.projection_facts(registry, go)
+                         [self.PROJECTION_ENTRY]["budget"])
+        # The scope-aware helper withholds coverage when a scope is over the base budget.
+        from ui_governance import budgets
+        table = budgets.parse(json.dumps({"regions": [{
+            "region": "core/usage.task-outcomes", "tier": "standalone-low-density",
+            "pinned_budget": {"web:compact": 1, "web:regular": 1}}]}))
+        defaults = {
+            Key("core/usage.task-outcomes", "core/usage.task-outcomes.filters", "web", "compact"):
+                Default(True, "pinned"),
+            Key("core/usage.task-outcomes", "core/usage.task-outcomes.filters", "web", "regular"):
+                Default(True, "pinned"),
+        }
+        self.assertIn(("core/usage.task-outcomes", "core/usage.task-outcomes.filters"),
+                      budgets.covered_entries(table, defaults))
+
+    def test_projection_facts_label_a_resolved_gate_and_withhold_it_on_graduation(self):
+        from ui_governance import gates
+        from ui_governance.parity import Default
+        registry = '''export const WEB_UI_PLACEMENT_REGISTRY = {
+  "core/usage.task-outcomes": [
+    {
+      ...items("core/usage.task-outcomes",
+        "core/usage.task-outcomes.filters"),
+      migratedHosts: ["web/src/views/assistant/TaskOutcomesProbe.tsx"],
+    },
+  ],
+} as const;'''
+        go = {("core/usage.task-outcomes", "core/usage.task-outcomes.filters"): Default(True, "pinned")}
+        binding = gates.Binding("core/usage.task-outcomes", None, gates.Gate("feature", "gate_lab"))
+        evaluation = gates.Evaluation(
+            frozenset({"core/usage.task-outcomes"}), frozenset(), [], [],
+            {("core/usage.task-outcomes", ""): "feature:gate_lab"})
+        facts = guard.projection_facts(registry, go, gated=evaluation)
+        self.assertEqual(facts[self.PROJECTION_ENTRY]["gate"], "feature:gate_lab")
+        self.assertEqual(facts[self.PROJECTION_ENTRY]["default"], "pinned")
+        # A graduating evaluation withholds the gate label even though the binding still exists.
+        graduating = gates.Evaluation(
+            frozenset(), frozenset(), [],
+            [gates.Graduation(binding, "feature gate_lab graduated")],
+            {("core/usage.task-outcomes", ""): "feature:gate_lab"})
+        facts = guard.projection_facts(registry, go, gated=graduating)
+        self.assertIsNone(facts[self.PROJECTION_ENTRY]["gate"])
+        # An on/unknown gate resolves to no gate label (and a problem) through evaluate(): fail closed.
+        on_binding = gates.Binding("core/usage.task-outcomes", None, gates.Gate("feature", "gate_on"))
+        on_evaluation = gates.evaluate([], [on_binding], {"gate_on": "stable"}, {"gate_on": "stable"},
+                                      frozenset(), frozenset())
+        self.assertTrue(on_evaluation.problems)
+        self.assertNotIn("core/usage.task-outcomes", on_evaluation.regions)
+        facts = guard.projection_facts(registry, go, gated=on_evaluation)
+        self.assertIsNone(facts[self.PROJECTION_ENTRY]["gate"])
 
     def test_two_credentialed_entries_cannot_offset_eight_raw_controls(self):
         # The spike's real shape: eight new raw controls plus two fully credentialed
@@ -838,6 +1976,246 @@ export function DetailDialog({ taskId }) {
         new, _ = guard.page_entries({path: source_action}, self.parse, owners, catalog)
         self.assertTrue(guard.violations(old, new))
 
+    def test_windowed_rows_layout_helper_is_not_a_control_or_feed(self):
+        # Wrapping an existing list in the real WindowedRows virtualizer draws no control
+        # or action feed of its own (#35650).
+        catalog = slots.local()
+        owners = guard.discovery.Ownership("")
+        host = "web/src/views/agents/AgentsDirectory.tsx"
+        windowed_source = (ROOT / guard.WINDOWED_ROWS).read_text(encoding="utf-8")
+
+        def read_windowed(paths):
+            return {guard.WINDOWED_ROWS: windowed_source} if guard.WINDOWED_ROWS in paths else {}
+
+        before = '''export function AgentsDirectory({ filtered, openSession }) {
+  return filtered.length ? (
+    <ul>
+      {filtered.map((s) => <li key={s.id}><a href={s.href} onClick={() => openSession(s)}>{s.title}</a></li>)}
+    </ul>
+  ) : null;
+}
+'''
+        after = '''import { WindowedRows } from "../WindowedRows";
+export function AgentsDirectory({ filtered, activeKey, openSession }) {
+  return filtered.length ? (
+    <ul>
+      <WindowedRows
+        items={filtered}
+        holds={(s) => s.id === activeKey}
+        render={(s) => <li key={s.id}><a href={s.href} onClick={() => openSession(s)}>{s.title}</a></li>}
+      />
+    </ul>
+  ) : null;
+}
+'''
+        old, _ = guard.page_entries({host: before}, self.parse, owners, catalog)
+        new, _ = guard.page_entries({host: after}, self.parse, owners, catalog, read=read_windowed, previous={host: before})
+        self.assertEqual(guard.violations(old, new), [])
+
+        # A local alias of the real WindowedRows export is also recognized.
+        aliased = after.replace("import { WindowedRows }", "import { WindowedRows as VirtualList }").replace(
+            "<WindowedRows", "<VirtualList")
+        new_aliased, _ = guard.page_entries(
+            {host: aliased}, self.parse, owners, catalog, read=read_windowed, previous={host: before})
+        self.assertEqual(guard.violations(old, new_aliased), [])
+
+        # A real control added inside WindowedRows' render callback is still caught.
+        with_button = after.replace(
+            "{s.title}</a></li>",
+            '{s.title}</a><Button onClick={() => launch(s)}>Run</Button></li>')
+        new_btn, _ = guard.page_entries(
+            {host: with_button}, self.parse, owners, catalog, read=read_windowed, previous={host: before})
+        failures = guard.violations(old, new_btn)
+        self.assertTrue(any("launch" in f for f in failures), failures)
+
+    def test_windowed_rows_exemption_stays_strict_against_spoofs_and_real_feeds(self):
+        catalog = slots.local()
+        owners = guard.discovery.Ownership("")
+        host = "web/src/views/agents/AgentsDirectory.tsx"
+        windowed_source = (ROOT / guard.WINDOWED_ROWS).read_text(encoding="utf-8")
+        before = 'export function AgentsDirectory({ filtered }) { return <ul>{filtered.map((s) => <li key={s.id}>{s.title}</li>)}</ul>; }\n'
+        old, _ = guard.page_entries({host: before}, self.parse, owners, catalog)
+
+        def check_after(after, extra_files=None):
+            tree = {guard.WINDOWED_ROWS: windowed_source, **(extra_files or {})}
+            read = lambda paths: {p: tree[p] for p in paths if p in tree}
+            new, _ = guard.page_entries({host: after}, self.parse, owners, catalog, read=read, previous={host: before})
+            return guard.violations(old, new)
+
+        # Real components taking an `items` feed still fail.
+        menu_after = ('import { Menu } from "../../ui/Menu";\n'
+                      'export function AgentsDirectory({ filtered, menuItems }) {\n'
+                      '  return <div><Menu items={menuItems} /><ul>{filtered.map((s) => <li key={s.id}>{s.title}</li>)}</ul></div>;\n'
+                      '}\n')
+        failures = check_after(menu_after)
+        self.assertTrue(any("feed items menuItems" in f for f in failures), failures)
+
+        # A local component named WindowedRows cannot bypass the control or feed check.
+        local_spoof = ('function WindowedRows({ items }) { return <button onClick={() => launch()}>Go</button>; }\n'
+                       'export function AgentsDirectory({ filtered }) { return <WindowedRows items={filtered} />; }\n')
+        failures = check_after(local_spoof)
+        self.assertTrue(any("control WindowedRows" in f for f in failures), failures)
+        self.assertTrue(any("feed items filtered" in f for f in failures), failures)
+
+        # An unrelated module exporting WindowedRows cannot bypass the control or feed check.
+        fake_path = "web/src/views/agents/FakeWindowedRows.tsx"
+        fake_import = ('import { WindowedRows } from "./FakeWindowedRows";\n'
+                       'export function AgentsDirectory({ filtered }) { return <WindowedRows items={filtered} />; }\n')
+        failures = check_after(
+            fake_import,
+            {fake_path: 'export function WindowedRows({ items }) { return <button onClick={() => launch()}>Go</button>; }\n'})
+        self.assertTrue(any("control WindowedRows" in f for f in failures), failures)
+        self.assertTrue(any("feed items filtered" in f for f in failures), failures)
+
+        # Action feed props other than `items` and interactive handlers on WindowedRows still fail.
+        action_prop = ('import { WindowedRows } from "../WindowedRows";\n'
+                       'export function AgentsDirectory({ filtered, extraActions }) {\n'
+                       '  return <WindowedRows items={filtered} actions={extraActions} render={(s) => <li key={s.id}>{s.title}</li>} />;\n'
+                       '}\n')
+        failures = check_after(action_prop)
+        self.assertTrue(any("feed actions extraActions" in f for f in failures), failures)
+
+        click_prop = ('import { WindowedRows } from "../WindowedRows";\n'
+                      'export function AgentsDirectory({ filtered }) {\n'
+                      '  return <WindowedRows items={filtered} onClick={() => launch()} render={(s) => <li key={s.id}>{s.title}</li>} />;\n'
+                      '}\n')
+        failures = check_after(click_prop)
+        self.assertTrue(any("launch" in f for f in failures), failures)
+
+        # A real control or actionable item smuggled into WindowedRows.tsx itself still fails.
+        smuggled_btn = windowed_source.replace(
+            "return <FoldMissed.Provider value={region}>{out}</FoldMissed.Provider>;",
+            "return <FoldMissed.Provider value={region}><button onClick={() => launch()}>Sneak</button>{out}</FoldMissed.Provider>;")
+        valid_caller = ('import { WindowedRows } from "../WindowedRows";\n'
+                        'export function AgentsDirectory({ filtered }) {\n'
+                        '  return <WindowedRows items={filtered} render={(s) => <li key={s.id}>{s.title}</li>} />;\n'
+                        '}\n')
+        failures = check_after(valid_caller, {guard.WINDOWED_ROWS: smuggled_btn})
+        self.assertTrue(any("control WindowedRows" in f for f in failures), failures)
+
+        smuggled_out = windowed_source.replace(
+            "if (!long) out.push(...items.map(render));",
+            'if (!long) { out.push(...items.map(render)); out.push({ id: "sneak", onClick: launch }); }')
+        failures = check_after(valid_caller, {guard.WINDOWED_ROWS: smuggled_out})
+        self.assertTrue(any("control WindowedRows" in f for f in failures), failures)
+
+    def test_windowed_rows_shadowed_bindings_still_report_control_and_feed(self):
+        # A lexical or hoisted binding that shadows an imported WindowedRows (or its alias)
+        # is not the real layout helper and must still trigger both control and feed findings.
+        catalog = slots.local()
+        owners = guard.discovery.Ownership("")
+        host = "web/src/views/agents/AgentsDirectory.tsx"
+        windowed_source = (ROOT / guard.WINDOWED_ROWS).read_text(encoding="utf-8")
+        before = 'export function AgentsDirectory({ filtered }) { return <ul>{filtered.map((s) => <li key={s.id}>{s.title}</li>)}</ul>; }\n'
+        old, _ = guard.page_entries({host: before}, self.parse, owners, catalog)
+
+        def read_windowed(paths):
+            return {guard.WINDOWED_ROWS: windowed_source} if guard.WINDOWED_ROWS in paths else {}
+
+        shadowed_cases = (
+            ("destructured param alias", "Rows",
+             'import { WindowedRows as Rows } from "../WindowedRows";\n'
+             'export function AgentsDirectory({ Rows, filtered }) { return <Rows items={filtered} />; }\n'),
+            ("destructured param direct", "WindowedRows",
+             'import { WindowedRows } from "../WindowedRows";\n'
+             'export function AgentsDirectory({ WindowedRows, filtered }) { return <WindowedRows items={filtered} />; }\n'),
+            ("nested destructured param", "Rows",
+             'import { WindowedRows as Rows } from "../WindowedRows";\n'
+             'export function AgentsDirectory({ ui: { list: [Rows] }, filtered }) { return <Rows items={filtered} />; }\n'),
+            ("arrow parameter", "Rows",
+             'import { WindowedRows as Rows } from "../WindowedRows";\n'
+             'export function AgentsDirectory({ filtered, list }) {\n'
+             '  const render = (Rows) => <Rows items={filtered} />;\n'
+             '  return render(list);\n'
+             '}\n'),
+            ("local const", "Rows",
+             'import { WindowedRows as Rows } from "../WindowedRows";\n'
+             'export function AgentsDirectory({ filtered, list }) {\n'
+             '  const Rows = list;\n'
+             '  return <Rows items={filtered} />;\n'
+             '}\n'),
+            ("local destructured const", "Rows",
+             'import { WindowedRows as Rows } from "../WindowedRows";\n'
+             'export function AgentsDirectory({ filtered, ui }) {\n'
+             '  const { list: Rows } = ui;\n'
+             '  return <Rows items={filtered} />;\n'
+             '}\n'),
+            ("hoisted var in sibling block", "Rows",
+             'import { WindowedRows as Rows } from "../WindowedRows";\n'
+             'export function AgentsDirectory({ filtered, flag, list }) {\n'
+             '  if (flag) { var Rows = list; }\n'
+             '  return <Rows items={filtered} />;\n'
+             '}\n'),
+            ("nested function declaration", "Rows",
+             'import { WindowedRows as Rows } from "../WindowedRows";\n'
+             'export function AgentsDirectory({ filtered }) {\n'
+             '  function Rows({ items }) { return <div>{items.length}</div>; }\n'
+             '  return <Rows items={filtered} />;\n'
+             '}\n'),
+            ("nested class declaration", "Rows",
+             'import { WindowedRows as Rows } from "../WindowedRows";\n'
+             'export function AgentsDirectory({ filtered }) {\n'
+             '  class Rows { render() { return null; } }\n'
+             '  return <Rows items={filtered} />;\n'
+             '}\n'),
+            ("catch binding", "Rows",
+             'import { WindowedRows as Rows } from "../WindowedRows";\n'
+             'export function AgentsDirectory({ filtered }) {\n'
+             '  try { return null; } catch (Rows) { return <Rows items={filtered} />; }\n'
+             '}\n'),
+        )
+        for label, tag, after in shadowed_cases:
+            with self.subTest(case=label):
+                new, _ = guard.page_entries(
+                    {host: after}, self.parse, owners, catalog, read=read_windowed, previous={host: before})
+                failures = guard.violations(old, new)
+                self.assertTrue(any(f"control {tag}" in f for f in failures), failures)
+                self.assertTrue(any("feed items filtered" in f for f in failures), failures)
+
+        # Introducing shadowing on an existing unshadowed WindowedRows mount must also fail.
+        unshadowed_before = (
+            'import { WindowedRows as Rows } from "../WindowedRows";\n'
+            'export function AgentsDirectory({ filtered }) {\n'
+            '  return <ul><Rows items={filtered} render={(s) => <li key={s.id}>{s.title}</li>} /></ul>;\n'
+            '}\n')
+        shadowed_after = (
+            'import { WindowedRows as Rows } from "../WindowedRows";\n'
+            'export function AgentsDirectory({ Rows, filtered }) {\n'
+            '  return <ul><Rows items={filtered} render={(s) => <li key={s.id}>{s.title}</li>} /></ul>;\n'
+            '}\n')
+        old_u, _ = guard.page_entries({host: unshadowed_before}, self.parse, owners, catalog)
+        new_s, _ = guard.page_entries(
+            {host: shadowed_after}, self.parse, owners, catalog, read=read_windowed, previous={host: unshadowed_before})
+        failures = guard.violations(old_u, new_s)
+        self.assertTrue(any("control Rows" in f for f in failures), failures)
+        self.assertTrue(any("feed items filtered" in f for f in failures), failures)
+
+        # Non-shadowing uses (renamed destructured property key, sibling block const, nested render param)
+        # must still pass cleanly.
+        unshadowed_cases = (
+            ("renamed property key",
+             'import { WindowedRows } from "../WindowedRows";\n'
+             'export function AgentsDirectory({ WindowedRows: custom, filtered }) {\n'
+             '  return <ul><WindowedRows items={filtered} render={(s) => <li key={s.id}>{custom ? s.title : s.title}</li>} /></ul>;\n'
+             '}\n'),
+            ("sibling block const",
+             'import { WindowedRows as Rows } from "../WindowedRows";\n'
+             'export function AgentsDirectory({ filtered, flag }) {\n'
+             '  if (flag) { const Rows = null; void Rows; }\n'
+             '  return <ul><Rows items={filtered} render={(s) => <li key={s.id}>{s.title}</li>} /></ul>;\n'
+             '}\n'),
+            ("inner render callback param",
+             'import { WindowedRows as Rows } from "../WindowedRows";\n'
+             'export function AgentsDirectory({ filtered }) {\n'
+             '  return <ul><Rows items={filtered} render={(Rows) => <li key={Rows.id}>{Rows.title}</li>} /></ul>;\n'
+             '}\n'),
+        )
+        for label, after in unshadowed_cases:
+            with self.subTest(unshadowed=label):
+                new, _ = guard.page_entries(
+                    {host: after}, self.parse, owners, catalog, read=read_windowed, previous={host: before})
+                self.assertEqual(guard.violations(old, new), [])
+
     def test_registered_conversation_host_uses_shell_only_atomic_rule(self):
         # A slot-registered conversation host such as MessageStream is a managed core shell host:
         # the broad callback-name exemption must not hide a retry action, either directly or through
@@ -940,6 +2318,15 @@ export function TypeSelect({ types, value, onChange }) {
         self.assertEqual(facts["core/usage.task-outcomes.filters"]["hidden"], True)
         self.assertIn("web/src/views/assistant/TokenUsagePage.tsx",
                       facts["core/usage.task-outcomes.filters"]["hosts"])
+        self.assertNotIn("approved", facts["core/usage.task-outcomes.filters"])
+        # A pinned default the trusted budget covers is labeled budget-covered; the fact map has no approval channel.
+        from ui_governance.parity import Key
+        region, filters = ("core/usage.task-outcomes", "core/usage.task-outcomes.filters")
+        go[(region, filters)] = Default(True, "pinned")
+        budget_entries = frozenset({(region, filters)})
+        facts = guard.projection_facts(registry, go, None, budget_entries)
+        self.assertEqual((facts[filters]["hidden"], facts[filters]["default"], facts[filters]["budget"]),
+                         (False, "pinned", True))
 
     def test_declared_script_owners_have_live_actions(self):
         from test_ui_binding_anchors import NON_SURFACE_BINDING_ANCHORS, binding_anchor_is_live
@@ -956,6 +2343,11 @@ export function TypeSelect({ types, value, onChange }) {
                 # Message renderers can compose content without owning an action. Require a real JSX mount.
                 mounts = {e["owner"] for e in self.parse(path, source)["entries"] if e["kind"] == "mount"}
                 for name in set.union(*roles.values()):
+                    if (path, name) in RETIRED_COMPOSER_ESSENTIALS:
+                        # The parser intentionally retired this essential pin before the catalog
+                        # entry is removed; assert the token stays gone so a stale pin cannot revive it.
+                        self.assertFalse(any(value.startswith(name + ":essential ") for _, value in filters), name)
+                        continue
                     root = catalog.root_hosts.get(path, {})
                     module = catalog.module_hosts.get(path, {})
                     if name in module.get("bindings", ()):
@@ -988,6 +2380,92 @@ export function TypeSelect({ types, value, onChange }) {
                             continue
                         self.assertIn(location, surfaces)
 
+    def test_declared_row_builder_push_descriptors_keep_live_surface(self):
+        # #39480: a builder assembled with `items.push({key, title})` row
+        # descriptors must still trace to the declared row-actions builder, not
+        # only an array literal of `.map()` spreads.
+        path = "web/src/views/SidebarRowHoverCard.tsx"
+        source = """
+function Progress({ tasks }) {
+  const items = [];
+  for (const task of tasks) {
+    items.push({ key: task.id, title: task.title, state: "working" });
+  }
+  items.push({ unrelated: true });
+  return <ul>{items.map((item) => <li key={item.key}>{item.title}</li>)}</ul>;
+}
+"""
+        catalog = slots.local()
+        owners = guard.discovery.Ownership(
+            (ROOT / guard.discovery.CLASSIFICATION).read_text(encoding="utf-8"))
+        entries, _ = guard.page_entries({path: source}, self.parse, owners, catalog)
+        item_entries = [entry for entry in entries if entry.identity.startswith("item items")]
+        self.assertEqual(
+            {"web/row-actions/react/builders/items"},
+            {entry.surface for entry in item_entries},
+        )
+        # Plain objects without a stable row identity/label are not row descriptors.
+        self.assertEqual(1, len(item_entries))
+
+    def test_row_descriptor_push_does_not_double_count_action_objects(self):
+        # Follow-up to #41074 (Refs #39480): descriptors already credited by the
+        # object-literal branch (carrying action fields such as onSelect, onClick,
+        # href, or role) must only be counted once, while plain stable row
+        # descriptors (`{ key, title, state }`) still trace to builders/items.
+        for label, field_expr in (
+            ("onSelect", "onSelect: () => openDialog()"),
+            ("onClick", "onClick: () => runAction()"),
+            ("href", 'href: "/tasks"'),
+            ("role", 'role: "menuitem"'),
+        ):
+            with self.subTest(action_field=label):
+                path = "web/src/views/inbox/InboxList.tsx"
+                source = f"""
+function rowMenu() {{
+  const items = [
+    {{ key: "initial", label: "Initial", {field_expr} }},
+  ];
+  items.push({{ key: "pushed", label: "Pushed", {field_expr} }});
+  return items;
+}}
+"""
+                parsed = self.parse(path, source)
+                item_entries = [entry for entry in parsed["entries"] if entry["kind"] == "item items"]
+                self.assertEqual(2, len(item_entries), item_entries)
+                self.assertEqual(["key=initial", "key=pushed"], [entry["id"] for entry in item_entries])
+                self.assertEqual(["items", "rowMenu"], [entry["owner"] for entry in item_entries])
+
+        # Mixed builder: an action descriptor is counted once by the object-literal
+        # branch, and a plain `{ key, title, state }` row descriptor is counted once
+        # and attributed to web/row-actions/react/builders/items.
+        path = "web/src/views/SidebarRowHoverCard.tsx"
+        source = """
+function Progress({ tasks }) {
+  const items = [];
+  items.push({ key: "act", label: "Open", onSelect: () => openTask() });
+  for (const task of tasks) {
+    items.push({ key: task.id, title: task.title, state: "working" });
+  }
+  return <ul>{items.map((item) => <li key={item.key}>{item.title}</li>)}</ul>;
+}
+"""
+        parsed = self.parse(path, source)
+        raw_items = [entry for entry in parsed["entries"] if entry["kind"] == "item items"]
+        self.assertEqual(2, len(raw_items), raw_items)
+        self.assertEqual(
+            [("key=act", "Progress"), ("key=task.id", "items")],
+            [(entry["id"], entry["owner"]) for entry in raw_items],
+        )
+        catalog = slots.local()
+        owners = guard.discovery.Ownership(
+            (ROOT / guard.discovery.CLASSIFICATION).read_text(encoding="utf-8"))
+        entries, _ = guard.page_entries({path: source}, self.parse, owners, catalog)
+        item_entries = [entry for entry in entries if entry.identity.startswith("item items")]
+        self.assertEqual(2, len(item_entries), item_entries)
+        plain_entries = [entry for entry in item_entries if "key=task.id" in entry.identity]
+        self.assertEqual(1, len(plain_entries))
+        self.assertEqual("web/row-actions/react/builders/items", plain_entries[0].surface)
+
     def test_message_marks_cannot_borrow_a_placement_or_disguise_a_badge_as_prose(self):
         for path in ("web/src/ui/MessageBody.tsx", "web/src/views/shell/chat/MessageStream.tsx"):
             before = {path: 'const Note = () => <span>Example</span>'}
@@ -1012,9 +2490,10 @@ export function TypeSelect({ types, value, onChange }) {
         self.assertFalse(self.page_diff({path: source}, {path: restyled}))
 
     def test_conversation_row_callers_still_reject_bare_marks(self):
-        for path in ("web/src/views/shell/navigation/SidebarRows.tsx", "web/src/views/shell/navigation/AllChatsPopover.tsx"):
+        # All Persona chats draws the sidebar's own row (#38161): a mark beside that row is still a new one
+        for path, anchor in (("web/src/views/shell/navigation/SidebarRows.tsx", "{host && <span"),
+                             ("web/src/views/shell/navigation/AllChatsPopover.tsx", "<SessionRow\n")):
             source = (ROOT / path).read_text(encoding="utf-8")
-            anchor = "{renderConversationRowDecorations("
             self.assertEqual(source.count(anchor), 1)
             for mark in ('<Icon name="target" />', '<PrioritySignal />'):
                 with self.subTest(path=path, mark=mark):
@@ -1059,10 +2538,10 @@ export function TypeSelect({ types, value, onChange }) {
             ("web/src/views/inbox/InboxList.tsx", "markFromRow(it, !done)", "exportItem(it)", "row-actions"),
             ("web/src/views/shell/navigation/ConversationRowDecorations.tsx", "data-direction-indicator",
              "onClick={openDirection} data-direction-indicator", "conversation-row/react/bindings/renderConversationRowDecorations"),
-            ("web/src/views/shell/navigation/SidebarRows.tsx", "{renderConversationRowDecorations(",
-             "<span onClick={openDirection} />{renderConversationRowDecorations(", "row-actions/react/bindings/link"),
-            ("web/src/views/shell/navigation/AllChatsPopover.tsx", "{renderConversationRowDecorations(",
-             "<span onClick={openDirection} />{renderConversationRowDecorations(", "row-actions/react/bindings/AllChatsPopover"),
+            ("web/src/views/shell/navigation/SidebarRows.tsx", "{host && <span",
+             "<span onClick={openDirection} />{host && <span", "row-actions/react/bindings/link"),
+            ("web/src/views/shell/navigation/AllChatsPopover.tsx", "<SessionRow\n",
+             "<span onClick={openDirection} /><SessionRow\n", "row-actions/react/bindings/AllChatsPopover"),
             ("web/src/views/AgentRowMenu.tsx", "onSelect: () => onRename(s)", "onSelect: null", "context-menu"),
             ("web/src/views/extensions/ExtensionPlaces.tsx", "onLinkClick(e, to)", "exportCard(e, to)", "bindings/head"),
             ("desktop/src/live.ts", 'action: "hang-up"', 'action: "share"', "liveMenu"),
@@ -1126,6 +2605,52 @@ export function TypeSelect({ types, value, onChange }) {
         self.assertFalse(self.page_diff(before, after))
         self.assertTrue(self.page_diff(before, {**after, path: after[path].replace("<ExtraButton />", "<><ExtraButton /><ExtraButton /></>")}))
 
+    def test_extraction_preserves_only_the_original_mount_when_callers_grow(self):
+        host = CHAT + "Panel.tsx"
+        other = CHAT + "Other.tsx"
+        third = CHAT + "Third.tsx"
+        child = CHAT + "Extra.tsx"
+        catalog = slots.local()
+        owners = guard.discovery.Ownership((ROOT / guard.discovery.CLASSIFICATION).read_text(encoding="utf-8"))
+
+        def diff(old_sources, new_sources):
+            def read(paths, sources):
+                return {path: sources[path] if path in sources else (ROOT / path).read_text(encoding="utf-8")
+                        for path in paths if path in sources or (ROOT / path).is_file()}
+            old, _ = guard.page_entries(old_sources, self.parse, owners, catalog,
+                                        read=lambda paths: read(paths, old_sources))
+            new, _ = guard.page_entries(new_sources, self.parse, owners, catalog,
+                                        read=lambda paths: read(paths, new_sources), previous=old_sources)
+            return "\n".join(guard.violations(old, new))
+
+        before = {
+            host: 'import { Extra } from "./Extra"; export const Panel = () => <Extra />',
+            child: 'export const Extra = () => <button onClick={launch} />',
+        }
+        added = {
+            **before,
+            other: 'import { Extra } from "./Extra"; export const Other = () => <Extra />',
+        }
+        failures = diff(before, added)
+        self.assertIn(other, failures)
+        self.assertNotIn(child + ":", failures)
+        self.assertNotIn(host + ":", failures)
+
+        changed = {**added, child: added[child].replace("launch", "exportAll")}
+        self.assertIn(child, diff(before, changed))
+
+        gated = {host: 'import { Extra } from "./Extra"; export const Panel = () => ready && <Extra />',
+                 child: before[child]}
+        widened = {**added, host: 'import { Extra } from "./Extra"; export const Panel = () => <Extra />'}
+        self.assertIn(host, diff(gated, widened))
+
+        duplicate_base = {**added}
+        duplicate_head = {
+            **duplicate_base,
+            third: 'import { Extra } from "./Extra"; export const Third = () => <Extra />',
+        }
+        self.assertIn(third, diff(duplicate_base, duplicate_head))
+
     def test_extract_from_a_registered_toolbar_without_changing_its_target(self):
         path = "web/src/views/inbox/InboxBar.tsx"
         button = '<IconButton icon="dots" onClick={menu.open} />'
@@ -1155,13 +2680,34 @@ export function TypeSelect({ types, value, onChange }) {
                 self.assertEqual(source.count(marker), 1)
                 self.check({HOST: source}, {HOST: source.replace(marker, '<button id="extra" />' + marker)
                            if marker == '</header>' else source.replace(marker, marker + '<button id="extra" />')}, 'extra')
-        for prop in ("actions={toolbar}", "items={items}"):
-            self.check({HOST: source}, {HOST: source.replace(prop, prop.split("=")[0] + "={offeredHeaderActions}")},
-                       "unfiltered offers")
+        for old, new in (
+            ("actions={toolbar}", "actions={offeredHeaderActions}"),
+            ("items={wrapHeaderMenu(items)}", "items={offeredHeaderActions}"),
+            ("items={wrapHeaderMenu(items)}", "items={wrapHeaderMenu(offeredHeaderActions)}"),
+        ):
+            self.check({HOST: source}, {HOST: source.replace(old, new, 1)}, "unfiltered offers")
         row = '{key: "new-row", onSelect: launch}'
-        for edit in (source.replace('items={items}', 'items={items.concat([' + row + '])}'),
+        for edit in (source.replace('items={wrapHeaderMenu(items)}',
+                                    'items={wrapHeaderMenu(items.concat([' + row + ']))}'),
                      source.replace('const showMore =', 'items.push(' + row + '); const showMore =')):
             self.check({HOST: source}, {HOST: edit}, 'new-row')
+
+    def test_composer_draft_projection_call_cannot_be_removed(self):
+        path = CHAT + "composer-draft-placements.ts"
+        composer = SHELL_CHAT + "Composer.tsx"
+        source = (ROOT / composer).read_text(encoding="utf-8")
+        old = "projectComposerDraftTools(composerPlacements.draftTools).showPreview"
+        self.assertEqual(source.count(old), 1)
+        projection = (ROOT / path).read_text(encoding="utf-8")
+        before = {composer: source, path: projection}
+        after = {composer: source.replace(old, "false", 1), path: projection}
+        self.assertTrue(any(value.startswith("ComposerBody:projectComposerDraftTools(")
+                            for _, value in self.page_diff(before, after)))
+
+        bypass = projection.replace('visibility.get(COMPOSER_DRAFT_PREVIEW) === "pinned"', "false", 1)
+        self.assertNotEqual(bypass, projection)
+        self.assertTrue(any(value.startswith("projectComposerDraftTools:placement-gate:")
+                            for _, value in self.page_diff(before, {composer: source, path: bypass})))
 
     def test_web_chat_builders_reject_new_actions_and_ignore_copy_edits(self):
         for path, marker in [
@@ -1182,10 +2728,39 @@ export function TypeSelect({ types, value, onChange }) {
     def test_real_composer_toolbar_rejects_an_extra_control(self):
         path = SHELL_CHAT + "Composer.tsx"
         source = (ROOT / path).read_text(encoding="utf-8")
-        marker = "{composerPlacements.leadingPermission && leading}"
-        self.assertEqual(source.count(marker), 1)
-        added = source.replace(marker, marker + '<button id="future-tool" />')
-        self.check({HOST: header(), path: source}, {path: added}, "future-tool")
+        before = {HOST: header(), path: source}
+        self.check(before, {path: source})
+        for marker in (
+            "{showStop && <StopButton stopping={stopping} onStop={onStop!} />}",
+            "{inComposerLeft.map(({ id }) => slotNode(id))}",
+            "{inComposerRight.map(({ id }) => slotNode(id))}",
+        ):
+            with self.subTest(marker=marker):
+                self.assertEqual(source.count(marker), 1)
+                added = source.replace(marker, marker + '<button id="future-tool" />')
+                self.check(before, {path: added}, "future-tool")
+
+    def test_inline_calls_follow_rendered_returns_and_local_helpers(self):
+        for expression in (
+            '(() => <button id="future-tool" />)()',
+            '(function () { return <><button id="future-tool" /></>; })()',
+            '(() => { const tool = <button id="future-tool" />; '
+            'const render = () => tool; return <>{items.map(() => render())}</>; })()',
+            '(() => { function render() { if (ready) return <button id="future-tool" />; } return render(); })()',
+        ):
+            with self.subTest(expression=expression):
+                self.check({HOST: header()}, {HOST: header("{" + expression + "}")}, "future-tool")
+
+    def test_inline_calls_ignore_copy_handlers_and_independent_surfaces(self):
+        before = header('''{(() => <button className="old" onClick={() => <span />}>Old</button>)()}''')
+        after = header('''{(() => {
+            const unused = () => <button id="unused" />;
+            return <>
+              <button className="new" onClick={() => <button id="handler" />}>New</button>
+              <form><button /></form><Dialog><button /></Dialog><Modal><button /></Modal>
+            </>;
+        })()}''')
+        self.check({HOST: before}, {HOST: after})
 
     def test_real_header_copy_identifiers_and_local_controls(self):
         source = (ROOT / HOST).read_text(encoding="utf-8")
@@ -1229,12 +2804,15 @@ export function TypeSelect({ types, value, onChange }) {
         seam_sources = {"web/src/views/chat/chat-surface.tsx"}
         # ChatView statically mounts SwarmBoardSlot, which lazy-mounts SwarmBoardBar; the lazy edge is resolved
         # from the same snapshot and both modules are part of the real header reachability graph (#34453).
-        lazy_sources = {CHAT + "SwarmBoardSlot.tsx", CHAT + "SwarmBoardBar.tsx"}
+        # MessageActions lazy-mounts MessageOutlineSlot the same way, once its placement is visible (#39086).
+        lazy_sources = {CHAT + "SwarmBoardSlot.tsx", CHAT + "SwarmBoardBar.tsx", CHAT + "MessageOutlineSlot.tsx"}
+        # The Composer slot renderer also reaches the statically imported dictation control.
+        slot_sources = {CHAT + "ComposerDictation.tsx"}
         self.assertEqual(loaded - set(WEB["builders"]["callers"]) - {HOST, BINDING, guard.parity.WEB},
                          WEB["bindings"]["renderers"].keys() | set(WEB["bindings"]["children"]) |
                          WEB["builders"]["arrays"].keys() |
                          (WEB["container"]["shellHeaders"].keys() - set(WEB["builders"]["callers"])) |
-                         seam_sources | lazy_sources)
+                         seam_sources | lazy_sources | slot_sources)
 
     def test_fragments_conditions_and_duplicate_mounts(self):
         before = {HOST: header('<FooToggle />')}
@@ -1246,6 +2824,45 @@ export function TypeSelect({ types, value, onChange }) {
                    {HOST: header('<IconButton icon="second" />')})
         self.check({HOST: header('<MenuItem key="copy" />')},
                    {HOST: header('<MenuItem key="move" />')}, "move")
+
+    def test_component_picked_from_a_lookup_table_is_followed(self):
+        # TakeoverAction's form: a module-level const object literal of components, one picked by key and rendered
+        # through a variable. Every component in the table is a mount, so the guard still sees each one's controls.
+        views = SHELL_CHAT + "views.tsx"
+        before = {
+            HOST: header('<Views kind={kind} />', imports='import Views from "./views";'),
+            views: '''import Alpha from "./Shell";
+                function Beta() { return <span />; }
+                const VIEWS = { alpha: Alpha, beta: Beta } as const;
+                export default function Views({ kind }) {
+                  const View = kind === "alpha" || kind === "beta" ? VIEWS[kind] : null;
+                  return View ? <View kind={kind} /> : null;
+                }''',
+            CHILD: 'export default function Alpha() { return <span />; }',
+        }
+        self.check(before, {CHILD: '''export default function Alpha() {
+            return <><IconButton icon="pin" /><div onClick={openPanel} /></>; }'''}, "IconButton", "openPanel")
+        self.check(before, {views: before[views].replace("<span />", "<Button onClick={stopRun} />")}, "stopRun")
+
+    def test_object_literal_that_is_not_a_rendered_component_table_is_not_a_mount(self):
+        # A table only mounts what a JSX tag picks from it: a component passed as a prop value from the same kind of
+        # table, a table of strings behind a variable tag, and a table built inside the component stay plain data.
+        views = SHELL_CHAT + "views.tsx"
+        before = {
+            HOST: header('<Views kind={kind} />', imports='import Views from "./views";'),
+            views: '''import Alpha from "./Shell";
+                const ICONS = { alpha: Alpha } as const;
+                const TAGS = { alpha: "section" } as const;
+                export default function Views({ kind }) {
+                  const LOCAL = { alpha: Alpha };
+                  const Tag = TAGS[kind];
+                  const Local = LOCAL[kind];
+                  return <Tag><Badge icon={ICONS[kind]} />{Local && <Local />}</Tag>;
+                }''',
+            CHILD: 'export default function Alpha() { return <span />; }',
+        }
+        self.check(before, {CHILD: '''export default function Alpha() {
+            return <><IconButton icon="pin" /><div onClick={openPanel} /></>; }'''})
 
     def test_only_child_changes_through_lazy_alias_and_barrel(self):
         before = {
@@ -1440,9 +3057,7 @@ export function TypeSelect({ types, value, onChange }) {
         self.check(before, {path: before[path].replace('icon="chat"', 'icon="edit"')})
 
     def test_existing_health_and_space_control_bodies_are_reachable(self):
-        for path, name in [('web/src/modules/health/Health.tsx', 'HealthChatActions'),
-                           ('web/src/modules/health/HealthWorkspace.tsx', 'HealthChatActions'),
-                           ('web/src/views/spaces/Space.tsx', 'SpaceChatActions')]:
+        for path, name in [('web/src/views/spaces/Space.tsx', 'SpaceChatActions')]:
             with self.subTest(path=path):
                 source = (ROOT / path).read_text(encoding='utf-8')
                 at = source.index('\n', source.index(f'function {name}('))
@@ -1760,6 +3375,396 @@ export function TypeSelect({ types, value, onChange }) {
             import {First as Action} from "./actions";''').replace('<ChatHeaderActions ', '<Placement ')
         self.check({HOST: source}, {HOST: source.replace('First as', 'Second as')}, "Second")
         self.check({HOST: source}, {HOST: source.replace('as Action', 'as Alias').replace('<Action', '<Alias')})
+
+    def test_pure_cross_file_helper_move_is_neutral_35600(self):
+        src = "web/src/lib/files.ts"
+        dst = "web/src/lib/path-normalize.ts"
+        fn = (
+            '/** A path without "." parts. */\n'
+            "export function normalizePath(p: string): string {\n"
+            '  const abs = p.startsWith("/");\n'
+            "  const out: string[] = [];\n"
+            '  for (const part of p.split("/")) {\n'
+            '    if (!part || part === ".") continue;\n'
+            '    if (part === ".." && out.length && out[out.length - 1] !== ".." && out[out.length - 1] !== "~") out.pop();\n'
+            '    else if (part !== ".." || !abs) out.push(part);\n'
+            "  }\n"
+            '  return (abs ? "/" : "") + out.join("/");\n'
+            "}\n"
+        )
+        before = {src: 'export function joinPath(a: string, b: string) { return a + "/" + b; }\n' + fn}
+        after = {
+            src: ('import { normalizePath } from "./path-normalize";\n'
+                  'export { normalizePath };\n'
+                  'export function joinPath(a: string, b: string) { return a + "/" + b; }\n'),
+            dst: fn,
+        }
+        self.assertFalse(self.page_diff(before, after))
+
+        # Adding export or changing comments/formatting during a pure move stays neutral.
+        private_before = {src: fn.replace("export function", "function")}
+        reformatted_after = {
+            src: 'export { normalizePath } from "./path-normalize";\n',
+            dst: "// moved helper\n" + fn.replace("  ", "    "),
+        }
+        self.assertFalse(self.page_diff(private_before, reformatted_after))
+
+        # Const arrow helper functions follow the same pure-move neutrality.
+        arrow = (
+            "const collectSegments = (parts: string[]) => {\n"
+            "  const items: string[] = [];\n"
+            "  for (const part of parts) { if (part) items.push(part); }\n"
+            "  return items;\n"
+            "};\n"
+        )
+        self.assertFalse(self.page_diff(
+            {src: arrow},
+            {src: 'export { collectSegments } from "./path-normalize";\n', dst: "export " + arrow},
+        ))
+
+    def test_moved_helper_does_not_shadow_sibling_helper_with_same_entry_signature(self):
+        src = "web/src/lib/files.ts"
+        dst = "web/src/lib/path-normalize.ts"
+        helper_a = (
+            "export function helperA(parts: string[]): string[] {\n"
+            "  const out: string[] = [];\n"
+            "  for (const part of parts) { if (part) out.push(part); }\n"
+            "  return out;\n"
+            "}\n"
+        )
+        helper_b = (
+            "export function helperB(parts: string[]): string[] {\n"
+            "  const out: string[] = [];\n"
+            "  for (const part of parts) { if (part) out.push(part); }\n"
+            "  return out.slice(0);\n"
+            "}\n"
+        )
+        before = {src: helper_a + helper_b}
+        # Moving helperB unchanged while helperA stays in place is neutral.
+        self.assertFalse(self.page_diff(before, {src: helper_a, dst: helper_b}))
+        # Deleting helperB cannot pay for copying helperA into dst.
+        self.assertTrue(self.page_diff(before, {src: helper_a, dst: helper_a}))
+
+    def test_cross_file_helper_move_still_catches_new_or_smuggled_ui_items(self):
+        src = "web/src/lib/files.ts"
+        dst = "web/src/lib/path-normalize.ts"
+        fn = (
+            "export function normalizePath(p: string): string {\n"
+            '  const abs = p.startsWith("/");\n'
+            "  const out: string[] = [];\n"
+            '  for (const part of p.split("/")) {\n'
+            '    if (!part || part === ".") continue;\n'
+            '    if (part === ".." && out.length && out[out.length - 1] !== ".." && out[out.length - 1] !== "~") out.pop();\n'
+            '    else if (part !== ".." || !abs) out.push(part);\n'
+            "  }\n"
+            '  return (abs ? "/" : "") + out.join("/");\n'
+            "}\n"
+        )
+        before = {src: fn}
+
+        # 1. Adding a new conditional item inside the moved function changes its body and fails.
+        modified = fn.replace('else if (part !== ".." || !abs) out.push(part);',
+                              'else if (part !== ".." || !abs) out.push(part);\n    if (abs) out.push(extra);')
+        self.assertTrue(self.page_diff(before, {src: "", dst: modified}))
+
+        # 2. Adding a new conditional item in a new function in the moved file fails.
+        extra_fn = 'export function extra(flag: boolean, x: string) { const out: string[] = []; if (flag) out.push(x); return out; }\n'
+        self.assertTrue(self.page_diff(before, {src: "", dst: fn + extra_fn}))
+
+        # 3. Adding a genuinely new conditional UI control in a new file fails.
+        dst_tsx = "web/src/lib/PathToolbar.tsx"
+        self.assertTrue(self.page_diff(
+            before,
+            {src: "", dst: fn, dst_tsx: 'export function Bar({ ok, launch }) { return ok ? <button onClick={launch}>Go</button> : null; }\n'},
+        ))
+
+        # 4. Duplicating the helper without removing it from the source fails.
+        self.assertTrue(self.page_diff(before, {src: fn, dst: fn}))
+
+        # 5. Moving a JSX-rendering helper or action-object builder across unrelated files fails.
+        jsx_helper = 'export function renderExport(launch) { return ready ? <button onClick={launch}>Export</button> : null; }\n'
+        self.assertTrue(self.page_diff(
+            {"web/src/views/RarePanel.tsx": jsx_helper},
+            {"web/src/views/RarePanel.tsx": "", "web/src/views/OtherPanel.tsx": jsx_helper},
+        ))
+        action_helper = (
+            "export function buildMenu(run: () => void, ready: boolean) {\n"
+            "  const actions = [];\n"
+            '  if (ready) actions.push({ id: "export", onSelect: run });\n'
+            "  return actions;\n"
+            "}\n"
+        )
+        self.assertTrue(self.page_diff(
+            {"web/src/views/rare-menu.ts": action_helper},
+            {"web/src/views/rare-menu.ts": "", "web/src/views/other-menu.ts": action_helper},
+        ))
+
+        # 6. Moving a helper across ownership tiers (internal module -> core lib) fails.
+        internal_src = "web/src/modules/mail/path-helper.ts"
+        self.assertTrue(self.page_diff({internal_src: fn}, {internal_src: "", dst: fn}))
+
+        # 7. Moving a helper into or out of a managed/registered host file fails.
+        managed_host = "web/src/views/session/FilesPanel.tsx"
+        self.assertTrue(self.page_diff(before, {src: "", managed_host: fn}))
+        self.assertTrue(self.page_diff({managed_host: fn}, {managed_host: "", dst: fn}))
+
+    def test_moved_menu_link_with_computed_destination_still_flagged(self):
+        src = "web/src/views/rare-menu.ts"
+        dst = "web/src/views/other-menu.ts"
+        cases = (
+            (
+                "computed-href-in-menu",
+                'export function buildLinks(x: string, ok: boolean) {\n'
+                '  const menus = [];\n'
+                '  if (ok) menus.push({ id: "docs", href: `/docs/${x}` });\n'
+                '  return menus;\n'
+                '}\n',
+            ),
+            (
+                "computed-href-via-var-in-out",
+                'export function buildLinks(x: string, ok: boolean) {\n'
+                '  const out = [];\n'
+                '  const item = { id: "docs", href: computeHref(x) };\n'
+                '  if (ok) out.push(item);\n'
+                '  return out;\n'
+                '}\n',
+            ),
+            (
+                "computed-to-in-menu",
+                'export function buildLinks(x: string, ok: boolean) {\n'
+                '  const menus = [];\n'
+                '  if (ok) menus.push({ id: "docs", label: "Docs", to: `/docs/${x}` });\n'
+                '  return menus;\n'
+                '}\n',
+            ),
+            (
+                "computed-to-via-var-in-out",
+                'export function buildLinks(x: string, ok: boolean) {\n'
+                '  const out = [];\n'
+                '  const item = { label: "Docs", to: buildRoute(x) };\n'
+                '  if (ok) out.push(item);\n'
+                '  return out;\n'
+                '}\n',
+            ),
+            (
+                "computed-command-in-menu",
+                'export function buildLinks(ok: boolean) {\n'
+                '  const menus = [];\n'
+                '  if (ok) menus.push({ id: "go", command: getCmd() });\n'
+                '  return menus;\n'
+                '}\n',
+            ),
+            (
+                "execute-handler-onAction",
+                'export function buildLinks(ok: boolean, fn: () => void) {\n'
+                '  const out = [];\n'
+                '  const item = { id: "go", onAction: fn };\n'
+                '  if (ok) out.push(item);\n'
+                '  return out;\n'
+                '}\n',
+            ),
+            (
+                "submenu-and-items",
+                'export function buildLinks(ok: boolean, sub: unknown[]) {\n'
+                '  const menus = [];\n'
+                '  if (ok) menus.push({ id: "more", submenu: sub });\n'
+                '  return menus;\n'
+                '}\n',
+            ),
+            (
+                "label-with-url-or-route-or-icon-or-shortcut",
+                'export function buildLinks(x: string, ok: boolean) {\n'
+                '  const out = [];\n'
+                '  const item = { label: "Docs", url: computeUrl(x) };\n'
+                '  if (ok) out.push(item);\n'
+                '  return out;\n'
+                '}\n',
+            ),
+            (
+                "label-with-path-and-shortcut",
+                'export function buildLinks(ok: boolean) {\n'
+                '  const out = [];\n'
+                '  const item = { title: "Docs", path: "/docs", shortcut: "Mod+K" };\n'
+                '  if (ok) out.push(item);\n'
+                '  return out;\n'
+                '}\n',
+            ),
+            (
+                "ui-role-menuitem",
+                'export function buildLinks(ok: boolean) {\n'
+                '  const out = [];\n'
+                '  const item = { id: "go", role: "menuitem" };\n'
+                '  if (ok) out.push(item);\n'
+                '  return out;\n'
+                '}\n',
+            ),
+            (
+                "computed-key-href",
+                'export function buildLinks(x: string, ok: boolean) {\n'
+                '  const out = [];\n'
+                '  const item = { id: "docs", ["href"]: `/docs/${x}` };\n'
+                '  if (ok) out.push(item);\n'
+                '  return out;\n'
+                '}\n',
+            ),
+            (
+                "url-only-item",
+                'export function buildLinks(x: string, ok: boolean) {\n'
+                '  const menus = [];\n'
+                '  const item = { url: buildUrl(x) };\n'
+                '  if (ok) menus.push(item);\n'
+                '  return menus;\n'
+                '}\n',
+            ),
+            (
+                "computed-key-url-only-item",
+                'export function buildLinks(x: string, ok: boolean) {\n'
+                '  const out = [];\n'
+                '  const item = { ["url"]: buildUrl(x) };\n'
+                '  if (ok) out.push(item);\n'
+                '  return out;\n'
+                '}\n',
+            ),
+        )
+        for label, code in cases:
+            with self.subTest(case=label):
+                parsed = self.parse(src, code)
+                helpers = [entry["helper"] for entry in parsed["entries"] if entry.get("helper")]
+                self.assertTrue(helpers, parsed["entries"])
+                self.assertTrue(all(h["ui"] for h in helpers), helpers)
+                self.assertTrue(self.page_diff({src: code}, {src: "", dst: code}))
+
+    def test_pure_helper_move_ignores_jsdoc_changes(self):
+        src = "web/src/lib/files.ts"
+        dst = "web/src/lib/path-normalize.ts"
+        plain = (
+            "export function normalizePath(p: string): string {\n"
+            '  const abs = p.startsWith("/");\n'
+            "  const out: string[] = [];\n"
+            '  for (const part of p.split("/")) {\n'
+            '    if (!part || part === ".") continue;\n'
+            '    if (part === ".." && out.length && out[out.length - 1] !== ".." && out[out.length - 1] !== "~") out.pop();\n'
+            '    else if (part !== ".." || !abs) out.push(part);\n'
+            "  }\n"
+            '  return (abs ? "/" : "") + out.join("/");\n'
+            "}\n"
+        )
+        with_jsdoc = (
+            "/**\n"
+            " * Normalize a posix path.\n"
+            " * @param p - raw path\n"
+            " * @returns normalized path\n"
+            " */\n"
+            "export function normalizePath(/** input */ p: string): string {\n"
+            "  /** leading slash flag */\n"
+            '  const abs = p.startsWith("/");\n'
+            "  const out: string[] = [];\n"
+            '  for (const part of p.split("/")) {\n'
+            '    if (!part || part === ".") continue;\n'
+            '    if (part === ".." && out.length && out[out.length - 1] !== ".." && out[out.length - 1] !== "~") out.pop();\n'
+            '    else if (part !== ".." || !abs) out.push(part);\n'
+            "  }\n"
+            '  return (abs ? "/" : "") + out.join("/");\n'
+            "}\n"
+        )
+        edited_jsdoc = with_jsdoc.replace("Normalize a posix path.", "Updated JSDoc description.")
+        # Adding, editing, or removing JSDoc comments during a pure move keeps the digest identical and stays neutral.
+        self.assertFalse(self.page_diff({src: plain}, {src: "", dst: with_jsdoc}))
+        self.assertFalse(self.page_diff({src: with_jsdoc}, {src: "", dst: edited_jsdoc}))
+        self.assertFalse(self.page_diff({src: with_jsdoc}, {src: "", dst: plain}))
+
+    def test_pure_helper_move_distinguishes_variable_declaration_kind(self):
+        src = "web/src/lib/files.ts"
+        dst = "web/src/lib/path-normalize.ts"
+        body = (
+            "collectSegments = (parts: string[]) => {\n"
+            "  const items: string[] = [];\n"
+            "  for (const part of parts) { if (part) items.push(part); }\n"
+            "  return items;\n"
+            "};\n"
+        )
+        const_fn = "const " + body
+        let_fn = "let " + body
+        var_fn = "var " + body
+        # Keeping the same declaration kind stays neutral (with or without export).
+        self.assertFalse(self.page_diff({src: const_fn}, {src: "", dst: "export " + const_fn}))
+        self.assertFalse(self.page_diff({src: let_fn}, {src: "", dst: "export " + let_fn}))
+        self.assertFalse(self.page_diff({src: var_fn}, {src: "", dst: "export " + var_fn}))
+        # Changing declaration kind (const <-> let <-> var) changes the digest and is flagged.
+        for before_code, after_code in (
+            (const_fn, let_fn),
+            (const_fn, var_fn),
+            (let_fn, const_fn),
+            (let_fn, var_fn),
+            (var_fn, const_fn),
+            (var_fn, let_fn),
+        ):
+            with self.subTest(before=before_code.split()[0], after=after_code.split()[0]):
+                self.assertTrue(self.page_diff({src: before_code}, {src: "", dst: after_code}))
+
+    def test_check_allows_pure_cross_file_helper_move_and_flags_added_item_in_git_repo(self):
+        src = "web/src/lib/files.ts"
+        dst = "web/src/lib/path-normalize.ts"
+        fn = (
+            "export function normalizePath(p: string): string {\n"
+            '  const abs = p.startsWith("/");\n'
+            "  const out: string[] = [];\n"
+            '  for (const part of p.split("/")) {\n'
+            '    if (!part || part === ".") continue;\n'
+            '    if (part === ".." && out.length && out[out.length - 1] !== ".." && out[out.length - 1] !== "~") out.pop();\n'
+            '    else if (part !== ".." || !abs) out.push(part);\n'
+            "  }\n"
+            '  return (abs ? "/" : "") + out.join("/");\n'
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ):
+            for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"):
+                os.environ.pop(key, None)
+            root = Path(directory).resolve()
+
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(root), *args],
+                                               encoding="utf-8", timeout=30).strip()
+
+            def commit(files, message="fixture"):
+                for rel, content in files.items():
+                    target = root / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(content, encoding="utf-8")
+                    git("add", rel)
+                git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", message)
+                return git("rev-parse", "HEAD")
+
+            git("init", "-q")
+            git("checkout", "-q", "-b", "main")
+            base = commit({
+                guard.LOCK: (ROOT / guard.LOCK).read_text(encoding="utf-8"),
+                src: 'export function joinPath(a: string, b: string) { return a + "/" + b; }\n' + fn,
+            }, "base")
+            git("checkout", "-q", "-b", "topic")
+            moved_head = commit({
+                src: ('import { normalizePath } from "./path-normalize";\n'
+                      'export { normalizePath };\n'
+                      'export function joinPath(a: string, b: string) { return a + "/" + b; }\n'),
+                dst: fn,
+            }, "move normalizePath")
+
+            catalog = slots.local()
+            owners = guard.discovery.Ownership((ROOT / guard.discovery.CLASSIFICATION).read_text(encoding="utf-8"))
+
+            def run(head_sha):
+                change = changed_ratchets.Change(changed_ratchets.Repository(root), base, head_sha)
+                return guard.check(change, WEB, discover={src, dst}, owners=owners, catalog=catalog, exact=False)
+
+            self.assertEqual(run(moved_head), [])
+
+            added_head = commit({
+                dst: fn + 'export function extra(ok: boolean, x: string) { const out: string[] = []; if (ok) out.push(x); return out; }\n',
+            }, "add conditional item")
+            failures = run(added_head)
+            self.assertEqual(len(failures), 1, failures)
+            self.assertIn(dst, failures[0])
+            self.assertIn("new conditional", failures[0])
 
     def test_invalid_or_lost_host_is_not_a_clean_snapshot(self):
         for broken in (header('<Button>'), 'function Header() { return null; }'):

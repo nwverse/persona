@@ -1,14 +1,17 @@
 package integration_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -69,14 +72,14 @@ func TestMCPDiscoverySettingsInvalidation(t *testing.T) {
 	}
 	// MCP tool folding defaults on (#23568): an unset tool_folding reads as on via
 	// toolfold.ToolFoldingEnabled; explicit false is the byte-identical rollback path.
-	if !s.ToolFoldingOn(t.Context()) {
+	if !s.ToolSettings(t.Context()).Folds() {
 		t.Fatal("folding must default to on")
 	}
 	// Stateful sequence on the same service: with the unset default now on, saving explicit false first changes
 	// the advertised catalog and advances the revision; the remaining transitions are off->on, same value, on->off.
 	for _, tc := range []struct{ on, changes bool }{{false, true}, {true, true}, {true, false}, {false, true}} {
 		before := list(t)
-		if err := s.SaveToolFolding(t.Context(), tc.on); err != nil {
+		if err := s.UpdateToolSettings(t.Context(), func(v *toolscope.Settings) error { v.Fold(tc.on); return nil }); err != nil {
 			t.Fatal(err)
 		}
 		if after := list(t); (after.Revision != before.Revision) != tc.changes {
@@ -94,6 +97,60 @@ func TestMCPDiscoverySettingsInvalidation(t *testing.T) {
 	s.ProfileChanged(t.Context())
 	if after := list(t); after.Revision == before.Revision || after.ToolLanguage != "ja" {
 		t.Fatalf("locale refresh: revision changed = %t, language = %q", after.Revision != before.Revision, after.ToolLanguage)
+	}
+}
+
+func TestMCPDiscoveryDowngradedAssistantUsesAgentFold(t *testing.T) {
+	hub := newBatchTestHub("en", false)
+	store := &platformtest.MemStore{}
+	s := assistant.New(assistant.Options{Hub: hub, Devices: devices.New(devices.Options{}), Store: func() assistant.Store { return store }, Modules: []modapi.Module{}})
+	req := json.RawMessage(`{"assistant":true,"session_id":"ordinary","with_sota_surface":true,"with_sota_surface_scene":true}`)
+	decode := func() (folding bool, sota any, tools []struct {
+		Name         string `json:"name"`
+		DeferLoading bool   `json:"defer_loading"`
+	}) {
+		t.Helper()
+		out, handled, err := s.NodeRequest(t.Context(), "other-machine", assistantwire.NodeMCPTools, req)
+		if err != nil || !handled {
+			t.Fatalf("downgraded discovery: handled=%v, %v", handled, err)
+		}
+		body, err := json.Marshal(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var reply struct {
+			Folding     bool `json:"folding"`
+			SOTASurface any  `json:"sota_surface"`
+			Tools       []struct {
+				Name         string `json:"name"`
+				DeferLoading bool   `json:"defer_loading"`
+			} `json:"tools"`
+		}
+		if err := json.Unmarshal(body, &reply); err != nil {
+			t.Fatalf("decode reply: %v", err)
+		}
+		return reply.Folding, reply.SOTASurface, reply.Tools
+	}
+	folding, sota, tools := decode()
+	if !folding || sota != nil || len(tools) == 0 {
+		t.Fatalf("downgraded folded reply: folding=%v sota=%v tools=%d", folding, sota, len(tools))
+	}
+	for _, tool := range tools {
+		if tool.Name == "ask_user" || tool.Name == "task_plan" {
+			t.Fatalf("downgraded agent list exposed assistant tool %s", tool.Name)
+		}
+	}
+	if err := s.UpdateToolSettings(t.Context(), func(v *toolscope.Settings) error { v.Fold(false); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	folding, sota, tools = decode()
+	if folding || sota != nil {
+		t.Fatalf("downgraded unfolded reply: folding=%v sota=%v", folding, sota)
+	}
+	for _, tool := range tools {
+		if tool.DeferLoading {
+			t.Fatalf("downgraded unfolded agent tool %s should not have defer_loading", tool.Name)
+		}
 	}
 }
 
@@ -135,6 +192,49 @@ func TestSettingsV2ShellWriteGuards(t *testing.T) {
 					t.Fatalf("a rejected patch saved settings: %s", raw)
 				}
 			})
+		}
+	}
+}
+
+// Changing assistant.load_all_tools reaches a running conversation at once: the watch its personad mcp keeps (the
+// revision it last listed with) is answered with the new list.
+func TestLoadAllToolsReachesRunningConversations(t *testing.T) {
+	store := &platformtest.MemStore{}
+	store.SetRaw("assistant", []byte(`{"machine_id":"server","main":"m1","tool_folding":false}`))
+	s := assistant.New(assistant.Options{Hub: newBatchTestHub("en", false), Devices: devices.New(devices.Options{}), Store: func() assistant.Store { return store }})
+	t.Cleanup(s.Close)
+	poll := func(revision string) (listed, deferred int, next string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		raw, _ := json.Marshal(assistantwire.MCPToolsQuery{Assistant: true, SessionID: "m1", Revision: revision})
+		out, handled, err := s.NodeRequest(ctx, "server", assistantwire.NodeMCPTools, raw)
+		if err != nil || !handled {
+			t.Fatal(err, handled)
+		}
+		var res assistantwire.MCPToolsReply
+		body, _ := json.Marshal(out)
+		if err := json.Unmarshal(body, &res); err != nil {
+			t.Fatal(err)
+		}
+		for _, tool := range res.Tools {
+			if tool.DeferLoading {
+				deferred++
+			}
+		}
+		return len(res.Tools), deferred, res.Revision
+	}
+	listed, deferred, revision := poll("")
+	if listed == 0 || deferred == 0 {
+		t.Fatalf("first list: %d tools, %d deferred", listed, deferred)
+	}
+	for _, all := range []bool{true, false} {
+		if err := s.UpdateToolSettings(t.Context(), func(v *toolscope.Settings) error { v.LoadAll(all); return nil }); err != nil {
+			t.Fatal(err)
+		}
+		// No tools: the call ran out of time and the running conversation was not told.
+		if listed, deferred, revision = poll(revision); listed == 0 || (deferred == 0) != all {
+			t.Fatalf("load all = %t: %d tools, %d deferred", all, listed, deferred)
 		}
 	}
 }

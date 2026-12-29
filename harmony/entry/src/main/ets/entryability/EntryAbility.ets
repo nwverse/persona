@@ -1,10 +1,12 @@
 import { phoneTextSize } from '../platform/PhoneTextSizePreference';
+import { nativeTemplateStore } from '../platform/NativeTemplateStore';
+import { extractTemplateLinkParameter } from '../core/NativeTemplates';
 import { nativeMeetingServices } from '../platform/NativeMeetingServices';
 import { phonePasswordLogin } from '../platform/PhonePasswordLogin';
 import { isPairingLink } from '../core/WireCompatibility';
 import { encodeContinuationState } from '../core/ContinuationState';
 import { parseXiaoYiWant } from '../core/XiaoYiRoutes';
-import { DeviceFeatures, deviceFeatures } from '../models/DeviceFeatures';
+import { DeviceFeatures, deviceFeatures, shouldSuspendBackgroundTransportAfterVoicePermission } from '../models/DeviceFeatures';
 import { UrgentCallCenter, urgentCallCenter } from '../models/UrgentCallCenter';
 import { nativeVoipCall } from '../platform/NativeVoipCall';
 import { XiaoYiRuntimeContext } from '../xiaoyi/XiaoYiRuntimeContext';
@@ -16,11 +18,13 @@ import { rpc } from '@kit.IPCKit';
 import { window } from '@kit.ArkUI';
 import { Strings, tr } from '../design/Strings';
 import { ClientModel, client } from '../models/ClientModel';
+import { NavigationContext } from '../models/NavigationContext';
 import { TranscriptModel } from '../models/TranscriptModel';
 import { nativeNotifications, NOTIFICATION_ACTION } from '../platform/NativeNotifications';
 import { LIVE_VIEW_ACTION, nativeLiveView } from '../platform/NativeLiveView';
-import { LIVE_VIEW_BACKGROUND_GRACE_MS } from '../core/FleetLiveState';
+import { LIVE_VIEW_BACKGROUND_GRACE_MS, parseLiveViewOpenRoute } from '../core/FleetLiveState';
 import { Wire } from '../models/Wire';
+import { sessionRouteOwner } from '../core/SessionRouteOwner';
 import { AgentViewCore } from '../models/AgentViews';
 import { clearAgentListSortCaches, nativeAgentViews } from '../core/AgentListAdapter';
 import {
@@ -29,12 +33,14 @@ import {
   registerNativeCoreProjections
 } from '../platform/NativeCore';
 import { registerNativeScreenVideoDecoder } from '../platform/NativeScreenVideoAdapter';
+import * as perf from '../platform/HarmonyPerfMonitor';
 import { nativeMemoryOptimizer } from '../platform/NativeMemoryOptimizer';
 import { KnowledgeRecording } from '../models/KnowledgeRecording';
 import { activeRecordingsStore } from '../models/ActiveRecordingsStore';
 import { toastCenter } from '../models/ToastCenter';
 import { NativeRecording } from '../platform/NativeRecording';
 import { HttpFailure, HubTransport } from '../platform/HubTransport';
+import { parseDebugMockHubLaunch } from '../platform/DebugMockHubLaunch';
 import {
   meetingGuardEndFailureKey,
   meetingGuardOpenRouteJson,
@@ -42,16 +48,18 @@ import {
   parseMeetingGuardOpenRequest
 } from '../core/MeetingGuard';
 import { packTranscriptSnapshot } from '../platform/TranscriptSnapshotWorker';
+import { harmonyNetworkTelemetry } from '../platform/HarmonyNetworkTelemetry';
 import { nativeNetResilience } from '../platform/NativeNetResilience';
 import type { NetResilienceEvent } from '../platform/NativeNetResilience';
 import { nativeBackgroundContinuity } from '../platform/NativeBackgroundContinuity';
 import type { ContinuousTaskKind } from '../platform/NativeBackgroundContinuity';
 import { nativePushKit } from '../platform/NativePushKit';
 import type { ParsedPushMessage } from '../platform/NativePushKit';
+import { PushInvalidationCoordinator } from '../core/PushNotificationPolicy';
+import type { PushInvalidationHost, PushInvalidationOwner, PushInvalidationScope } from '../core/PushNotificationPolicy';
 import { deviceLook } from '../models/DeviceLook';
 import { NativeDictation } from '../platform/NativeDictation';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
-import { parseShortcutWant, resolveShortcutRoute } from '../core/NativeShortcuts';
 import {
   SHORTCUT_ACTION_OPEN_CHAT,
   encodeHomeShortcutRoute,
@@ -78,7 +86,7 @@ import { nativeDesktopStatusBar } from '../platform/NativeDesktopStatusBar';
 import { nativeFloatWindow } from '../platform/NativeFloatWindow';
 import type { DesktopQuickMenuActionId } from '../core/MultiWindowState';
 import { extractShareHandoffTokenFromWant } from '../core/ShareExtensionFlow';
-import { consumePendingShareHandoff, purgeShareHandoffsForHub } from '../platform/ShareHandoffStore';
+import { claimPendingShareHandoff, purgeShareHandoffsForHub } from '../platform/ShareHandoffStore';
 
 class WidgetCallParcelable implements rpc.Parcelable {
   marshalling(_dataOut: rpc.MessageSequence): boolean { return true; }
@@ -105,20 +113,75 @@ export default class EntryAbility extends UIAbility {
   private destroyed: boolean = false;
   private visible: boolean = true;
   private pendingNotification: Record<string, Object> | undefined;
+  private deferredStartupNotification: Record<string, Object> | undefined;
   private pendingMeetingGuardEnd: PendingMeetingGuardEnd | undefined;
   private meetingGuardDispatching: boolean = false;
   private meetingGuardSwitchedProfile: boolean = false;
   private pendingXiaoYiRoute: string = '';
   private pendingShareHandoffToken: string = '';
   private consumingShareHandoff: boolean = false;
+  private shareLeaseTimer: number = -1;
   private pendingShareHandoffRecheck: boolean = false;
-  private drainingWidgetToggles: boolean = false;
-  private reconcilingBackgroundFlag: boolean = false;
+  private drainingWidgetOwner: string = '';
+  private reconcilingOwner: string = '';
+  private pushInvalidationCoordinator: PushInvalidationCoordinator = new PushInvalidationCoordinator();
   private lastColdStartMs: number = 0;
   private unsubscribeNet: (() => void) | undefined;
   private unsubscribeTaskCancel: (() => void) | undefined;
+  private stage: window.WindowStage | undefined;
+  private contentLoadToken: number = 0;
+  private mockWindow: ClientModel | undefined;
+  private normalStarted: boolean = false;
+  private normalActivationDeferred: boolean = false;
+
+  private launchMockHub(want: Want): boolean {
+    if (!want.parameters?.['mockHubUrl']) return false;
+    const spec = parseDebugMockHubLaunch(want.parameters);
+    if (!spec) return false;
+    try {
+      this.mockWindow = client.connectDebugMockHub(this.context, spec);
+    } catch (_) { return false; }
+    this.lifecycle++;
+    this.shareGeneration++;
+    if (this.normalStarted && this.visible) {
+      this.suspendNormalInputs();
+      deviceFeatures.background(false).catch(() => {});
+      client.background(false).catch(() => {});
+    }
+    this.visible = false;
+    nativeEnvironment.update(this.context.config);
+    // Override only this window's strings, not the user's saved app language.
+    const resources = this.context.resourceManager;
+    const config = resources.getOverrideConfiguration();
+    if (spec.language) config.locale = spec.language;
+    Strings.bind(spec.language ? resources.getOverrideResourceManager(config) : resources);
+    Strings.refresh();
+    // Recreate navigation and feed owners too: two runs may serve different data at the same URL.
+    if (this.stage) this.loadIndex(this.stage);
+    return true;
+  }
+
+  private loadIndex(stage: window.WindowStage): void {
+    this.stage = stage;
+    const model = this.mockWindow;
+    const token = ++this.contentLoadToken;
+    let generation: number | undefined;
+    try { generation = perf.harmonyPerfMonitor.markContentLoading(); } catch (_) {}
+    try {
+      stage.loadContent('pages/Index', (error) => {
+        if (this.destroyed || this.contentLoadToken !== token || model !== this.mockWindow) return;
+        if (error.code) { (model || client).error = 'failed'; return; }
+        if (model) this.applyAppearance(model);
+        try {
+          perf.harmonyPerfMonitor.onContentLoaded(stage.getMainWindowSync().getUIContext(), !!model || client.ready, generation);
+        } catch (_) {}
+      });
+    } catch (_) { (model || client).error = 'failed'; }
+  }
+
   coldStartElapsedMs(): number { return this.lastColdStartMs; }
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    try { perf.harmonyPerfMonitor.markAbilityCreate(); } catch (_) {}
     // Sessions from an older manager get their five-phase view from the shared core (#15397).
     AgentViewCore.fallback = nativeAgentViews;
     registerNativeCoreProjections();
@@ -129,6 +192,14 @@ export default class EntryAbility extends UIAbility {
       clearAgentListSortCaches();
       clearNativeCoreCaches();
     });
+    if (typeof ClientModel.registerActivePaneCountProvider === 'function') {
+      ClientModel.registerActivePaneCountProvider((): number => nativeEnvironment.activePaneCount);
+    }
+    if (this.launchMockHub(want)) return;
+    this.startNormal(want, launchParam);
+  }
+  private startNormal(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    this.normalStarted = true;
     nativeBackgroundContinuity.initialize(this.context);
     this.unsubscribeTaskCancel = nativeBackgroundContinuity.onTaskCancelled((_reason: number, activeKinds: ContinuousTaskKind[]): void => {
       if (activeKinds.includes('audio_recording')) {
@@ -173,11 +244,13 @@ export default class EntryAbility extends UIAbility {
       await cancelWorkSchedulerOnForget(hubId, context, shouldCancelWork);
       await nativeDesktopStatusBar.forgetProfile(hubId, activeId);
       await nativeFloatWindow.forgetProfile(hubId);
+      this.pushInvalidationCoordinator.clearOwner(hubId);
       if (typeof purgeShareHandoffsForHub === 'function') {
         await purgeShareHandoffsForHub(context, hubId, shouldCancelWork);
       }
     });
     ClientModel.registerModelSyncHook((model: ClientModel, context: common.Context): void => {
+      if (this.destroyed || this.mockWindow) return;
       syncHomeShortcutsFromModel(model, context);
       nativeDesktopStatusBar.syncFromModel(model, context).catch(() => {});
       nativeFloatWindow.syncFromModel(model);
@@ -187,6 +260,7 @@ export default class EntryAbility extends UIAbility {
       }
       if (model.ready && (model.connected || model.demo)) {
         this.reconcileBackgroundWorkOnResume();
+        this.pushInvalidationCoordinator.flush(this.pushInvalidationHost());
         this.dispatchMeetingGuardEnd();
       }
     });
@@ -203,6 +277,19 @@ export default class EntryAbility extends UIAbility {
     nativeDesktopStatusBar.initialize(this.context).catch(() => {});
     nativeHomeShortcuts.loadRecentChats(this.context).catch(() => {});
     phoneTextSize.attach(this.context);
+    if (typeof nativeTemplateStore.loadAsync === 'function') {
+      nativeTemplateStore.loadAsync(this.context).catch(() => {});
+    } else {
+      nativeTemplateStore.load(this.context);
+    }
+    if (typeof client.archiveStore?.bindContext === 'function') {
+      client.archiveStore.bindContext(this.context);
+    }
+    if (typeof NavigationContext.setTransitionWindowHandler === 'function') {
+      NavigationContext.setTransitionWindowHandler((idleMs: number): void => {
+        perf.harmonyPerfMonitor.beginWindow(idleMs);
+      });
+    }
     nativeHandPreference.attach(this.context).catch(() => {});
     try {
       this.callee.on('refreshWidget', (_data: rpc.MessageSequence): rpc.Parcelable => {
@@ -217,48 +304,95 @@ export default class EntryAbility extends UIAbility {
     this.receiveContinuation(want, launchParam);
     if ((want.action === NOTIFICATION_ACTION || want.action === LIVE_VIEW_ACTION) &&
       !this.pendingMeetingGuardEnd && !parseMeetingGuardOpenRequest(Wire.record(want.parameters))) {
-      this.pendingNotification = Wire.record(want.parameters);
+      const wantParams = Wire.record(want.parameters);
+      if (want.action === LIVE_VIEW_ACTION) {
+        const decision = parseLiveViewOpenRoute(wantParams, want.uri);
+        if (decision.kind === 'route') {
+          this.pendingNotification = undefined;
+          this.pendingXiaoYiRoute = decision.routeJson;
+        } else if (decision.kind === 'notification') {
+          this.pendingNotification = wantParams;
+        }
+      } else {
+        this.pendingNotification = wantParams;
+      }
     }
     client.initialize(this.context).then(() => {
-      if (client.bootstrapMetrics) {
-        this.lastColdStartMs = client.bootstrapMetrics.totalMs;
+      if (this.destroyed) return;
+      if (this.mockWindow) {
+        this.normalActivationDeferred = true;
+        return;
       }
-      if (client.demo) {
-        nativeWorkScheduler.cancelPeriodicRefresh(this.context);
-      } else if (client.profile.id) {
+      this.activateNormalWindow();
+    }).catch(() => {
+      client.error = 'failed'; client.ready = true;
+      if (!this.destroyed) {
+        try { perf.harmonyPerfMonitor.onModelReady(this.stage); } catch (_) {}
+      }
+    });
+  }
+  private activateNormalWindow(): void {
+    try { perf.harmonyPerfMonitor.onModelReady(this.stage); } catch (_) {}
+    // Closing a mock window has already restored the normal color mode.
+    if (this.visible && !this.normalActivationDeferred) this.applyAppearance(client);
+    this.normalActivationDeferred = false;
+    if (client.bootstrapMetrics) {
+      this.lastColdStartMs = client.bootstrapMetrics.totalMs;
+    }
+    if (client.demo) {
+      nativeWorkScheduler.cancelPeriodicRefresh(this.context);
+    } else if (client.profile.id) {
+      if (typeof nativeWorkScheduler.scheduleAdaptiveRefresh === 'function') {
+        nativeWorkScheduler.scheduleAdaptiveRefresh(this.context).catch(() => {});
+      } else {
         nativeWorkScheduler.schedulePeriodicRefresh(this.context);
       }
-      this.reconcileBackgroundWorkOnResume();
-      syncHomeShortcutsFromModel(client, this.context);
-      nativeDesktopStatusBar.syncFromModel(client, this.context).catch(() => {});
-      nativeFloatWindow.syncFromModel(client);
-      this.syncFloatWindowPulse(client);
-      if (!this.visible) return;
-      this.context.getApplicationContext().setColorMode(client.appearance === 1 ? ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT :
-        client.appearance === 2 ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK : ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
-      this.dispatchNotification();
-      this.dispatchMeetingGuardEnd();
-      this.dispatchXiaoYiRoute();
-      this.consumeShareHandoffOnResume();
-    }).catch(() => { client.error = 'failed'; client.ready = true; });
+    }
+    this.reconcileBackgroundWorkOnResume();
+    syncHomeShortcutsFromModel(client, this.context);
+    nativeDesktopStatusBar.syncFromModel(client, this.context).catch(() => {});
+    nativeFloatWindow.syncFromModel(client);
+    this.syncFloatWindowPulse(client);
+    if (this.visible) this.dispatchNormalWants();
+  }
+  private dispatchNormalWants(checkHandoff: boolean = true): void {
+    this.dispatchNotification();
+    this.dispatchMeetingGuardEnd();
+    this.dispatchXiaoYiRoute();
+    if (checkHandoff || this.pendingShareHandoffToken) this.consumeShareHandoffOnResume();
   }
   private reconcileBackgroundWorkOnResume(): void {
-    if (!client.ready) return;
-    if (client.connected && !this.reconcilingBackgroundFlag) {
-      this.reconcilingBackgroundFlag = true;
+    if (this.destroyed || this.mockWindow || !client.ready) return;
+    const owner = (): string => JSON.stringify([
+      this.lifecycle,
+      typeof client.connectionGeneration === 'function' ? client.connectionGeneration() : 0,
+      client.profile?.id || '',
+      client.profile?.manager || '',
+      client.demo
+    ]);
+    const captured = owner();
+    if (client.connected && !client.demo && this.reconcilingOwner !== captured) {
+      this.reconcilingOwner = captured;
+      const current = (): boolean => !this.destroyed && !this.mockWindow && client.ready && client.connected &&
+        this.reconcilingOwner === captured && owner() === captured;
       nativeWorkScheduler.peekReconcileNeededOnResume(this.context).then(async (flag): Promise<void> => {
-        if (flag && flag.pendingCount > 0 && client.ready && client.connected) {
+        if (flag && flag.pendingCount > 0 && current()) {
           await client.reconcileWrites();
-          await nativeWorkScheduler.clearReconcileNeededOnResume(this.context);
+          if (current()) await nativeWorkScheduler.clearReconcileNeededOnResume(this.context, flag, current);
         }
-      }).catch(() => {}).finally((): void => {
-        this.reconcilingBackgroundFlag = false;
+      }).catch((error: Error): void => {
+        // An unacknowledged flag is retried on the next resume.
+        if (current() && typeof client.reportError === 'function') client.reportError(error);
+      }).finally((): void => {
+        if (this.reconcilingOwner === captured) this.reconcilingOwner = '';
       });
     }
-    if ((client.connected || client.demo) && !this.drainingWidgetToggles) {
-      this.drainingWidgetToggles = true;
-      drainPendingWidgetTodoToggles(this.context, client).catch(() => {}).finally((): void => {
-        this.drainingWidgetToggles = false;
+    if ((client.connected || client.demo) && this.drainingWidgetOwner !== captured) {
+      this.drainingWidgetOwner = captured;
+      drainPendingWidgetTodoToggles(this.context, client).catch((error: Error): void => {
+        if (!this.destroyed && owner() === captured && typeof client.reportError === 'function') client.reportError(error);
+      }).finally((): void => {
+        if (this.drainingWidgetOwner === captured) this.drainingWidgetOwner = '';
       });
     }
   }
@@ -284,6 +418,11 @@ export default class EntryAbility extends UIAbility {
     const uri = want.uri || '';
     if (phonePasswordLogin.receive(uri)) return;
     if (uri.length <= 16384 && isPairingLink(uri)) { client.pairingLink = uri; return; }
+    const templateParam = extractTemplateLinkParameter(uri);
+    if (templateParam) {
+      nativeTemplateStore.openPendingLink(templateParam);
+      return;
+    }
     if (want.action !== NOTIFICATION_ACTION) {
       const handoffToken = extractShareHandoffTokenFromWant(uri, params);
       if (handoffToken) {
@@ -302,14 +441,13 @@ export default class EntryAbility extends UIAbility {
         return;
       }
       this.shareGeneration++;
-      const shortcutId = parseShortcutWant(params);
-      if (shortcutId) {
-        const decided = resolveShortcutRoute(shortcutId);
-        this.pendingXiaoYiRoute = JSON.stringify(Wire.payload(['dest'], [decided.dest]));
-        return;
-      }
-      const cachedRecents = readCachedRecentChatShortcutsSync(this.context);
+      // Legacy shortcuts also go through the shared card alias checks in parseHomeLaunchWant.
+      // Only read cached recent shortcuts synchronously when the incoming Want is actually an
+      // OPEN_CHAT shortcut missing explicit machine/session routing; skip disk IPC on normal launch.
       const rawShortcutAction = Wire.text(params, 'personaShortcutAction') || (want.action || '');
+      const needsCachedRecents = rawShortcutAction === SHORTCUT_ACTION_OPEN_CHAT &&
+        (!Wire.text(params, 'machine') || !Wire.text(params, 'session'));
+      const cachedRecents = needsCachedRecents ? readCachedRecentChatShortcutsSync(this.context) : [];
       if (
         rawShortcutAction === SHORTCUT_ACTION_OPEN_CHAT &&
         !Wire.text(params, 'machine') &&
@@ -318,7 +456,7 @@ export default class EntryAbility extends UIAbility {
         const gen = ++this.shareGeneration;
         nativeHomeShortcuts.loadRecentChats(this.context).then((loaded) => {
           if (gen !== this.shareGeneration || this.destroyed) return;
-          const resolved = parseHomeLaunchWant(want.action, params, loaded);
+          const resolved = parseHomeLaunchWant(want.action, params, loaded, undefined, uri);
           if (resolved) {
             this.pendingXiaoYiRoute = encodeHomeShortcutRoute(resolved);
             this.dispatchXiaoYiRoute();
@@ -326,7 +464,8 @@ export default class EntryAbility extends UIAbility {
         }).catch(() => {});
         return;
       }
-      const homeRoute = parseHomeLaunchWant(want.action, params, cachedRecents);
+      const homeRoute = parseHomeLaunchWant(want.action, params, cachedRecents,
+        (): boolean => nativeHomeShortcuts.verifiedQuickRecordLaunch(this.context, uri, params), uri);
       if (homeRoute) {
         this.pendingXiaoYiRoute = encodeHomeShortcutRoute(homeRoute);
         return;
@@ -345,50 +484,116 @@ export default class EntryAbility extends UIAbility {
       client.queueContinuation(params['personaContinuation']);
     }
   }
+  private closeMockWindow(): void {
+    client.closeDebugMockHub();
+    this.mockWindow = undefined;
+    Strings.bind(this.context.resourceManager);
+    Strings.refresh();
+    this.applyAppearance(client);
+  }
+  private applyAppearance(model: ClientModel): void {
+    try {
+      this.context.getApplicationContext().setColorMode(model.appearance === 1 ? ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT :
+        model.appearance === 2 ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK : ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
+    } catch (_) { model.error = 'failed'; }
+  }
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    if (this.launchMockHub(want)) return;
+    const replay = this.normalActivationDeferred;
+    if (this.mockWindow) {
+      if (want.parameters?.['mockHubUrl'] !== undefined) return;
+      this.closeMockWindow();
+      this.visible = nativeEnvironment.foreground;
+      const cold = !this.normalStarted;
+      if (cold) this.startNormal(want, launchParam);
+      if (this.stage) this.loadIndex(this.stage);
+      if (cold) return;
+      if (this.visible) {
+        this.resumeNormalInputs();
+        client.activateForeground();
+        if (client.ready) {
+          client.foregrounded().catch(() => { client.error = 'failed'; });
+          deviceFeatures.foreground().catch(() => {});
+          clipboardOfferWatcher.onForeground(this.context, client).catch(() => {});
+        }
+      }
+      // Drain pending startup routes before the exiting Want can replace them.
+      if (replay) {
+        if (!this.visible && this.pendingNotification) {
+          this.deferredStartupNotification = this.pendingNotification;
+          this.pendingNotification = undefined;
+        }
+        this.activateNormalWindow();
+      }
+    }
     nativeEnvironment.update(this.context.config);
     this.receiveWant(want);
     this.receiveContinuation(want, launchParam);
     if ((want.action === NOTIFICATION_ACTION || want.action === LIVE_VIEW_ACTION) &&
       !this.pendingMeetingGuardEnd && !parseMeetingGuardOpenRequest(Wire.record(want.parameters))) {
-      this.pendingNotification = Wire.record(want.parameters);
-      this.dispatchNotification();
+      const wantParams = Wire.record(want.parameters);
+      if (want.action === LIVE_VIEW_ACTION) {
+        const decision = parseLiveViewOpenRoute(wantParams, want.uri);
+        if (decision.kind === 'route') {
+          this.pendingNotification = undefined;
+          this.pendingXiaoYiRoute = decision.routeJson;
+        } else if (decision.kind === 'notification') {
+          this.pendingXiaoYiRoute = '';
+          this.pendingNotification = wantParams;
+        }
+      } else {
+        this.pendingNotification = wantParams;
+      }
     }
-    this.dispatchMeetingGuardEnd();
-    this.dispatchXiaoYiRoute();
-    this.consumeShareHandoffOnResume();
+    this.dispatchNormalWants(!replay);
   }
   onContinue(wantParam: Record<string, Object>): AbilityConstant.OnContinueResult {
-    if (!client.ready || (!client.demo && !client.connected && !client.profile.id)) {
+    if (this.mockWindow) return AbilityConstant.OnContinueResult.REJECT;
+    const profileId = client.profile ? (client.profile.id || '') : '';
+    const managerId = client.demo ? '' : (client.profile ? (client.profile.manager || '') : '');
+    if (!client.ready || (!client.demo && !profileId)) {
       return AbilityConstant.OnContinueResult.REJECT;
     }
+    const selectedKind = client.selected ? (client.selected.kind || '') : '';
+    const inferredKind = selectedKind ||
+      (client.section === 10 ? 'recordings' : client.section === 12 ? 'overview' : client.section === 13 ? 'resources' : '');
     const encoded = encodeContinuationState({
       section: client.section,
-      routeKind: client.selected.kind,
-      machineId: client.selected.machine,
-      sessionId: client.selected.session || client.selected.id,
+      routeKind: inferredKind,
+      machineId: client.selected ? (client.selected.machine || '') : '',
+      sessionId: client.selected ? (client.selected.session || client.selected.id || '') : '',
       draftPreview: client.draft,
       workbenchTab: client.continuationWorkbenchTab,
+      inspectorOpen: client.continuationInspectorOpen === true,
       demoMode: client.demo,
-      profileScope: client.demo ? 'demo' : client.profile.id
+      profileScope: client.demo ? 'demo' : profileId,
+      managerId: managerId
     });
     if (!encoded) return AbilityConstant.OnContinueResult.REJECT;
     wantParam['personaContinuation'] = encoded;
     return AbilityConstant.OnContinueResult.AGREE;
   }
   onWindowStageRestore(stage: window.WindowStage): void {
+    try { perf.harmonyPerfMonitor.markWindowStageCreate(); } catch (_) {}
     nativeEnvironment.bindWindow(stage.getMainWindowSync());
     nativeFloatWindow.bindWindowStage(stage, this.context);
-    stage.loadContent('pages/Index', (error) => { if (error.code) client.error = 'failed'; });
+    this.loadIndex(stage);
   }
   onConfigurationUpdate(_configuration: Configuration): void {
     phoneTextSize.refresh(_configuration.fontSizeScale || 0);
     nativeEnvironment.update(_configuration);
-    if (client.language === 'default') { Strings.refresh(); client.announceLanguage(); }
+    const active = this.mockWindow || client;
+    if (active.language === 'default') { Strings.refresh(); active.announceLanguage(); }
     nativeDesktopStatusBar.refreshForLocaleOrLock().catch(() => {});
   }
   private dispatchNotification(): void {
-    if (!this.visible || !client.ready || !this.pendingNotification) return;
+    if (!this.visible || !client.ready) return;
+    if (this.deferredStartupNotification) {
+      const startup = this.deferredStartupNotification;
+      this.deferredStartupNotification = undefined;
+      client.openNotification(startup).catch(() => {});
+    }
+    if (!this.pendingNotification) return;
     const target = this.pendingNotification; this.pendingNotification = undefined;
     client.openNotification(target).catch(() => {});
   }
@@ -472,15 +677,27 @@ export default class EntryAbility extends UIAbility {
       this.pendingShareHandoffRecheck = true;
       return;
     }
-    if (typeof consumePendingShareHandoff !== 'function') return;
+    if (typeof claimPendingShareHandoff !== 'function') return;
     this.consumingShareHandoff = true;
     const expected = this.pendingShareHandoffToken;
     this.pendingShareHandoffToken = '';
-    consumePendingShareHandoff(this.context, expected).then((envelope): void => {
-      if (this.destroyed) return;
-      if (envelope && typeof client.receiveShareHandoff === 'function') {
-        client.receiveShareHandoff(envelope);
+    const paired = !client.demo && !client.profile.debugMock && !!client.profile.id &&
+      client.profiles.some(profile => profile.id === client.profile.id) &&
+      client.workspaceStatus(client.profile) !== 'workspace_pair_again';
+    claimPendingShareHandoff(this.context, expected, {
+      profileId: paired ? client.profile.id : '',
+      managerId: client.profile.manager,
+      retryAt: (deadline: number): void => {
+        if (this.destroyed || !this.visible) return;
+        clearTimeout(this.shareLeaseTimer);
+        this.shareLeaseTimer = setTimeout((): void => {
+          this.shareLeaseTimer = -1;
+          this.consumeShareHandoffOnResume();
+        }, Math.max(1, deadline - Date.now()));
       }
+    }).then(async (claim): Promise<void> => {
+      if (!claim) return;
+      if (this.destroyed || !client.receiveShareHandoff(claim)) await claim.release();
     }).catch(() => {}).finally((): void => {
       this.consumingShareHandoff = false;
       if (this.pendingShareHandoffRecheck) {
@@ -490,9 +707,10 @@ export default class EntryAbility extends UIAbility {
     });
   }
   onWindowStageCreate(stage: window.WindowStage): void {
+    try { perf.harmonyPerfMonitor.markWindowStageCreate(); } catch (_) {}
     nativeEnvironment.bindWindow(stage.getMainWindowSync());
     nativeFloatWindow.bindWindowStage(stage, this.context);
-    stage.loadContent('pages/Index', (error) => { if (error.code) client.error = 'failed'; });
+    this.loadIndex(stage);
   }
   private syncFloatWindowPulse(model: ClientModel): void {
     const dirRows = model.directoryReady && Array.isArray(model.directorySessions) ? model.directorySessions : [];
@@ -502,21 +720,33 @@ export default class EntryAbility extends UIAbility {
     let working = 0;
     let unread = 0;
     let topTitle = '';
+    let topProfile = '';
     let topManager = '';
     let topMachine = '';
     let topSession = '';
+    const profileId = model.profile?.id || '';
+    const profileManager = model.profile?.manager || '';
     for (const row of rows) {
       if (row.kind !== 'session') continue;
-      const data = row.data();
+      const data = row.readData();
       if (Wire.bool(data, 'archived') || Wire.bool(data, 'assistant') || Wire.bool(data, 'hidden_by_directory')) continue;
       const rawState = row.state || Wire.text(data, 'status');
       if (Wire.bool(data, 'needs_you') || rawState === 'needs_you' || rawState === 'blocked') {
         needsYou++;
         if (!topTitle) {
           topTitle = row.title || Wire.text(data, 'title') || row.id;
-          topManager = row.manager || model.profile?.manager || '';
-          topMachine = row.machine;
-          topSession = row.session || row.id;
+          const target = sessionRouteOwner(
+            row.group,
+            row.manager || Wire.text(data, 'manager', Wire.text(data, 'manager_id')),
+            profileId,
+            profileManager
+          );
+          topProfile = target.profile;
+          topManager = target.manager;
+          if (target.profile === profileId || target.manager) {
+            topMachine = row.machine;
+            topSession = row.session || row.id;
+          }
         }
       } else if (Wire.bool(data, 'working') || rawState === 'working' || rawState === 'running') {
         working++;
@@ -525,13 +755,14 @@ export default class EntryAbility extends UIAbility {
       }
     }
     nativeFloatWindow.updatePulseSummary({
-      hubId: model.profile?.id || (model.demo ? 'demo' : ''),
+      hubId: profileId || (model.demo ? 'demo' : ''),
       scope: typeof model.scope === 'function' ? model.scope() : '',
       connected: model.connected || model.demo,
       needsYou: needsYou,
       working: working,
       unread: unread,
       topPendingTitle: topTitle,
+      topPendingProfile: topProfile,
       topPendingManager: topManager,
       topPendingMachine: topMachine,
       topPendingSession: topSession
@@ -548,16 +779,28 @@ export default class EntryAbility extends UIAbility {
       const rows = client.directoryReady && client.directorySessions.length ? client.directorySessions : client.sessions;
       const urgent = rows.find((row) => {
         if (row.kind !== 'session') return false;
-        const data = row.data();
+        const data = row.readData();
         if (Wire.bool(data, 'archived') || Wire.bool(data, 'assistant') || Wire.bool(data, 'hidden_by_directory')) return false;
         const rawState = row.state || Wire.text(data, 'status');
         return Wire.bool(data, 'needs_you') || rawState === 'needs_you' || rawState === 'blocked';
       });
       if (urgent && urgent.machine) {
-        const owner = client.directoryOwnerFor(urgent) || client;
+        const urgentData = urgent.readData();
+        const profileId = client.profile?.id || '';
+        const profileManager = client.profile?.manager || '';
+        const owner = sessionRouteOwner(
+          urgent.group,
+          urgent.manager || Wire.text(urgentData, 'manager', Wire.text(urgentData, 'manager_id')),
+          profileId,
+          profileManager
+        );
+        if (owner.profile !== profileId && !owner.manager) {
+          client.openXiaoYiRoute(JSON.stringify(Wire.payload(['dest'], ['agents'])));
+          return;
+        }
         this.pendingNotification = Wire.payload(
           ['profile', 'manager', 'machine', 'session'],
-          [owner.profile.id || client.profile.id, owner.profile.manager || client.profile.manager, urgent.machine, urgent.session || urgent.id]
+          [owner.profile, owner.manager, urgent.machine, urgent.session || urgent.id]
         );
         this.dispatchNotification();
       } else {
@@ -621,6 +864,16 @@ export default class EntryAbility extends UIAbility {
         if (!this.visible && !urgentCallCenter.hasActiveCall()) client.suspendBackgroundTransport();
       }
     };
+    DeviceFeatures.onPermissionBackgroundCleanup = (): void => {
+      if (shouldSuspendBackgroundTransportAfterVoicePermission(
+        this.visible,
+        deviceFeatures.isRequestingVoicePermission(),
+        deviceFeatures.voiceActive,
+        urgentCallCenter.hasActiveCall()
+      )) {
+        client.suspendBackgroundTransport();
+      }
+    };
     UrgentCallCenter.onUrgentCallLifecycle = (active: boolean, title?: string): void => {
       if (active) {
         nativeBackgroundContinuity.acquireContinuousTask('urgent_call:active', 'voip', title || tr('background_task_voice_title')).catch(() => {});
@@ -630,21 +883,69 @@ export default class EntryAbility extends UIAbility {
       }
     };
   }
+  private pushInvalidationHost(): PushInvalidationHost {
+    return {
+      isActive: (): boolean => !this.destroyed && this.visible && !client.demo,
+      isReady: (): boolean => client.ready && client.connected && typeof client.refresh === 'function',
+      currentOwner: (): PushInvalidationOwner => {
+        const owner: PushInvalidationOwner = {
+          profile: client.profile?.id || '',
+          manager: client.profile?.manager || ''
+        };
+        return owner;
+      },
+      runRefresh: async (_scope: PushInvalidationScope, owner: PushInvalidationOwner): Promise<boolean> => {
+        if ((client.profile?.id || '') !== owner.profile || (client.profile?.manager || '') !== owner.manager) {
+          return false;
+        }
+        try {
+          await client.refresh(true);
+          return true;
+        } catch (_) {
+          return false;
+        }
+      }
+    };
+  }
+
   private handlePushMessage(message: ParsedPushMessage): void {
-    if (this.destroyed) return;
+    if (this.destroyed || client.demo) return;
+    // Fail-closed Hub scope fencing: require non-empty matching profile for all Hub-scoped actions.
+    if (!message.profile || !client.profile?.id || message.profile !== client.profile.id) {
+      return;
+    }
+    const activeManager = client.profile?.manager || '';
+    if (message.manager && message.manager !== activeManager) {
+      return;
+    }
     if (message.fleet) {
       nativeLiveView.receiveFleetEvent(client, message.fleet).catch(() => {});
+      return;
+    }
+    if (message.actionKind === 'silent_invalidate') {
+      const scope = message.invalidationScope || 'all';
+      if (!this.visible) {
+        if (typeof nativeWorkScheduler.flagReconcileNeededOnResume === 'function') {
+          nativeWorkScheduler.flagReconcileNeededOnResume(this.context, 1, `push_invalidate:${scope}`).catch(() => {});
+        }
+      }
+      // Record pending refresh durably per owner (survives offline, profile switch, throttling, or failures).
+      this.pushInvalidationCoordinator.enqueue(scope, this.pushInvalidationHost(), {
+        profile: message.profile,
+        manager: message.manager || client.profile?.manager || ''
+      });
       return;
     }
     if (message.machine && message.session && this.visible && client.ready) {
       this.pendingNotification = Wire.payload(
         ['profile', 'manager', 'machine', 'session'],
-        [message.profile || client.profile.id, message.manager || client.profile.manager, message.machine, message.session]
+        [message.profile, message.manager || client.profile.manager, message.machine, message.session]
       );
       this.dispatchNotification();
     }
   }
   onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
+    try { perf.harmonyPerfMonitor.onMemoryLevel(level); } catch (_) {}
     // client.trimMemory(level) invokes the registered memory trim hook (clearAgentListSortCaches + clearNativeCoreCaches).
     client.trimMemory(level);
     nativeMemoryOptimizer.handleMemoryLevel(
@@ -658,40 +959,70 @@ export default class EntryAbility extends UIAbility {
     );
   }
   onWindowStageDestroy(): void {
+    NavigationContext.flushPendingSaves();
+    this.contentLoadToken++;
+    try { perf.harmonyPerfMonitor.markContentLoading(); } catch (_) {}
+    this.stage = undefined;
     nativeFloatWindow.closeAllSubWindows().catch(() => {});
     nativeFloatWindow.unbindWindowStage();
     nativeEnvironment.unbindWindow();
   }
-  onBackground(): void {
+  private suspendNormalInputs(): void {
     clipboardOfferWatcher.onBackground();
     documentScanBridge.cancelActive();
-    nativeEnvironment.foreground = false;
     nativeHandPreference.onBackground();
     nativeHarmonyShare.suspend();
     NativeDictation.cancelActive();
+    deviceLook.bind(undefined).catch(() => {});
+  }
+  private resumeNormalInputs(): void {
+    phoneTextSize.refresh(this.context.config.fontSizeScale || 0);
+    nativeHandPreference.onForeground();
+    nativeHarmonyShare.resume();
+  }
+  onBackground(): void {
+    NavigationContext.flushPendingSaves();
+    try { perf.harmonyPerfMonitor.onBackground(); } catch (_) {}
+    if (typeof activeRecordingsStore.setForeground === 'function') {
+      activeRecordingsStore.setForeground(false);
+    }
+    nativeEnvironment.foreground = false;
+    if (this.mockWindow) return;
+    try { harmonyNetworkTelemetry.onBackground(); } catch (_) {}
+    this.suspendNormalInputs();
     if (client.ready && !client.demo && client.profile.id) {
-      nativeWorkScheduler.schedulePeriodicRefresh(this.context);
+      if (typeof nativeWorkScheduler.scheduleAdaptiveRefresh === 'function') {
+        nativeWorkScheduler.scheduleAdaptiveRefresh(this.context).catch(() => {});
+      } else {
+        nativeWorkScheduler.schedulePeriodicRefresh(this.context);
+      }
     }
     this.visible = false;
+    clearTimeout(this.shareLeaseTimer);
+    this.shareLeaseTimer = -1;
     this.lifecycle++;
-    deviceLook.bind(undefined).catch(() => {});
     const keepRecordingAlive = KnowledgeRecording.hasActiveCapture() && nativeBackgroundContinuity.hasActiveMode('audio_recording');
     const keepVoiceAlive = (deviceFeatures.voiceActive || urgentCallCenter.hasActiveCall()) && nativeBackgroundContinuity.hasActiveMode('voip');
+    const preserveForVoicePermission = deviceFeatures.isRequestingVoicePermission();
     nativeBackgroundContinuity.runWithSuspendDelay('persona_background_flush', async (): Promise<void> => {
       await Promise.all([
         KnowledgeRecording.backgroundAll(keepRecordingAlive).then(() => {
           if (!keepRecordingAlive) nativeMeetingServices.setRecordingEvent('');
         }),
         deviceFeatures.background(keepVoiceAlive),
-        client.background(keepVoiceAlive)
+        client.background(keepVoiceAlive || preserveForVoicePermission)
       ]);
     }).catch(() => {});
   }
   onForeground(): void {
-    phoneTextSize.refresh(this.context.config.fontSizeScale || 0);
-    nativeHandPreference.onForeground();
-    nativeHarmonyShare.resume();
+    try { perf.harmonyPerfMonitor.onForeground(this.stage); } catch (_) {}
+    if (typeof activeRecordingsStore.setForeground === 'function') {
+      activeRecordingsStore.setForeground(true);
+    }
     nativeEnvironment.foreground = true;
+    if (this.mockWindow) return;
+    try { harmonyNetworkTelemetry.onForeground(); } catch (_) {}
+    this.resumeNormalInputs();
     nativeMeetingServices.initialize(this.context).catch(() => {});
     nativeEnvironment.update(this.context.config);
     const epoch = ++this.lifecycle; this.visible = true; client.activateForeground();
@@ -699,12 +1030,11 @@ export default class EntryAbility extends UIAbility {
     nativeNotifications.refresh().then(async (): Promise<void> => {
       if (!this.visible || epoch !== this.lifecycle) return;
       await client.foregrounded();
+      deviceFeatures.notifyConnectionReady();
       if (this.visible && epoch === this.lifecycle) {
-        this.dispatchNotification();
-        this.dispatchMeetingGuardEnd();
-        this.dispatchXiaoYiRoute();
-        this.consumeShareHandoffOnResume();
+        this.dispatchNormalWants();
         this.reconcileBackgroundWorkOnResume();
+        this.pushInvalidationCoordinator.flush(this.pushInvalidationHost(), true);
         clipboardOfferWatcher.onForeground(this.context, client).catch(() => {});
         nativeDesktopStatusBar.syncFromModel(client, this.context).catch(() => {});
         this.syncFloatWindowPulse(client);
@@ -713,11 +1043,18 @@ export default class EntryAbility extends UIAbility {
     deviceFeatures.foreground().catch(() => {});
   }
   onDestroy(): void {
+    NavigationContext.flushPendingSaves();
+    if (typeof NavigationContext.setTransitionWindowHandler === 'function') {
+      NavigationContext.setTransitionWindowHandler(undefined);
+    }
+    try { perf.harmonyPerfMonitor.dispose(); } catch (_) {}
     this.destroyed = true;
+    if (this.mockWindow) this.closeMockWindow();
     this.shareGeneration++;
     if (this.unsubscribeNet) { this.unsubscribeNet(); this.unsubscribeNet = undefined; }
     if (this.unsubscribeTaskCancel) { this.unsubscribeTaskCancel(); this.unsubscribeTaskCancel = undefined; }
     nativeNetResilience.stop();
+    this.pushInvalidationCoordinator.dispose(this.pushInvalidationHost());
     nativePushKit.shutdown();
     NativeRecording.onCaptureLifecycle = undefined;
     NativeRecording.onPlaybackLifecycle = undefined;
@@ -725,6 +1062,7 @@ export default class EntryAbility extends UIAbility {
     KnowledgeRecording.onUploadLifecycle = undefined;
     KnowledgeRecording.onEndedElsewhereNotice = undefined;
     DeviceFeatures.onVoiceLifecycle = undefined;
+    DeviceFeatures.onPermissionBackgroundCleanup = undefined;
     UrgentCallCenter.onUrgentCallLifecycle = undefined;
     try { this.callee.off('refreshWidget'); } catch (_) {}
     IntentSuggestionsService.resetSchedule();
@@ -745,6 +1083,8 @@ export default class EntryAbility extends UIAbility {
     nativeDesktopStatusBar.shutdown().catch(() => {});
     nativeFloatWindow.shutdown().catch(() => {});
     this.visible = false;
+    clearTimeout(this.shareLeaseTimer);
+    this.shareLeaseTimer = -1;
     this.lifecycle++;
     this.pendingNotification = undefined;
     this.pendingMeetingGuardEnd = undefined;

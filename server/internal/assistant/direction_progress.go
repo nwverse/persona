@@ -3,9 +3,9 @@ package assistant
 import (
 	"cmp"
 	"context"
-
 	"encoding/json"
 	"errors"
+	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
 	"maps"
 	"time"
 
@@ -82,7 +82,9 @@ func normalizeLeaderProgress(a directionProgressInput, at time.Time) (leaderProg
 
 func (s *Service) toolLeaderProgress(ctx context.Context, self string, args json.RawMessage) (string, error) {
 	return convpins.ToolLeaderProgress(ctx, self, args,
-		func(ctx context.Context, id string) bool { return s.supervisionRoleOf(ctx, id).IsLeader() },
+		func(ctx context.Context, id string) bool {
+			return convpins.CanReportProgress(ctx, id, func(ctx context.Context, id string) bool { return s.supervisionRoleOf(ctx, id).IsLeader() }, s.ordinarySideEligible)
+		},
 		normalizeLeaderProgress, s.leaderProgressReport,
 	)
 }
@@ -101,18 +103,16 @@ func (s *Service) leaderProgressReport(ctx context.Context, lead string, p leade
 		if b.told.Progress == nil {
 			b.told.Progress = map[string]leaderProgress{}
 		}
-		s.directionTreeSoon()
 		b.told.Progress[seat.Space+"/"+lead] = p
-		err := s.saveLeaderReportsLocked(ctx)
-		if err != nil {
+		if err := s.saveLeaderReportsLocked(ctx); err != nil {
 			b.loaded = false
-		}
-		b.mu.Unlock()
-		if err != nil {
+			b.mu.Unlock()
 			return false, err
 		}
+		b.mu.Unlock()
 	} else {
-		leadMachine := s.directionMachine(ctx, s.settings(ctx), lead)
+		cfg := s.settings(ctx)
+		leadMachine := s.directionMachine(ctx, cfg, lead)
 		b := &s.directions
 		b.mu.Lock()
 		if !s.directionsLocked(ctx) {
@@ -121,8 +121,8 @@ func (s *Service) leaderProgressReport(ctx context.Context, lead string, p leade
 		}
 		d := b.m[lead]
 		created := d == nil
-		if created { // a leader the sync has not recorded yet
-			d = &direction{MachineID: leadMachine, By: directionByAssistant, At: p.At}
+		if created { // a leader the sync has not recorded yet, or an ordinary conversation reporting progress
+			d = &direction{MachineID: leadMachine, By: directionByAssistant, At: p.At, ConversationOnly: !seat.IsDirection()}
 			b.m[lead] = d
 		} else if d.Outside == nil && d.MachineID == "" && leadMachine != "" {
 			d.MachineID = leadMachine
@@ -141,6 +141,7 @@ func (s *Service) leaderProgressReport(ctx context.Context, lead string, p leade
 		}
 		b.mu.Unlock()
 	}
+	s.refreshDirectionTree(false)
 	if !s.todoEventsOn() {
 		return false, nil
 	}
@@ -162,26 +163,22 @@ func (s *Service) directionNameRoutes() {
 
 // directionOf is a copy of direction id's record, nil when it has none or the records cannot be read.
 func (s *Service) directionOf(id string) *direction {
-	b := &s.directions
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.directionsLocked(context.Background()) || b.m[id] == nil {
-		return nil
+	if d, ok, loaded := s.directionSnapshot(context.Background(), id); loaded && ok {
+		return &d
 	}
-	cp := *b.m[id]
-	return &cp
+	return nil
 }
 
 // directionSessionNames uses the same canonical resolver as the tree without opening
 // the knowledge base while publish holds pubMu. directionsSync publishes refreshed
 // project fallbacks once the knowledge base is available; explicit names are immediate.
-func (s *Service) directionSessionNames(ctx context.Context, cfg Settings, titles map[string]shownTitle) map[string]string {
+func (s *Service) directionSessionNames(ctx context.Context, cfg Settings, titles map[string]titlebook.View) map[string]string {
 	return s.directionNames(ctx, cfg, titles, false)
 }
 
 // todoDirectionLabels includes recorded directions even after they stop receiving new work.
 func (s *Service) todoDirectionLabels(ctx context.Context, cfg Settings) map[string]string {
-	titles, ok := s.conversationTitles()
+	titles, ok := s.titles.Snapshot()
 	if !ok {
 		rejectTodoListCache(ctx)
 	}
@@ -189,7 +186,7 @@ func (s *Service) todoDirectionLabels(ctx context.Context, cfg Settings) map[str
 }
 
 // directionNames can include ended directions for to-do attribution. Only cfg.Leaders are current leaders.
-func (s *Service) directionNames(ctx context.Context, cfg Settings, titles map[string]shownTitle, includeEnded bool) map[string]string {
+func (s *Service) directionNames(ctx context.Context, cfg Settings, titles map[string]titlebook.View, includeEnded bool) map[string]string {
 	leaders := cfg.Leaders
 	if !includeEnded && len(leaders) == 0 {
 		return nil
@@ -236,7 +233,7 @@ func (s *Service) directionNames(ctx context.Context, cfg Settings, titles map[s
 				projects[d.Project] = project.Name
 			}
 		}
-		names[id] = nameOf(&d, titles[id].title, projects, available)
+		names[id] = nameOf(&d, titles[id].Title(), projects, available)
 	}
 	return names
 }
@@ -244,12 +241,19 @@ func (s *Service) directionNames(ctx context.Context, cfg Settings, titles map[s
 // leaderNames are what the directions of leaders ids are called now (directionName), read once for all of them; a
 // leader with no name at all is called by its id.
 func (s *Service) leaderNames(ctx context.Context, ids []string) map[string]string {
-	titles, _ := s.conversationTitles()
+	titles, _ := s.titles.Snapshot()
 	ds := make(map[string]*direction, len(ids))
 	slugs := make([]string, 0, len(ids))
 	for _, id := range ids {
+		var project string
 		if d := s.directionOf(id); d != nil {
-			ds[id], slugs = d, append(slugs, d.Project)
+			ds[id], project = d, d.Project
+		}
+		if project == "" {
+			project = s.directions.projects.Project(ctx, s.store(), id)
+		}
+		if project != "" {
+			slugs = append(slugs, project)
 		}
 	}
 	pn, ok := s.projectNames(ctx, slugs...)
@@ -257,9 +261,15 @@ func (s *Service) leaderNames(ctx context.Context, ids []string) map[string]stri
 	for _, id := range ids {
 		var name string
 		if d := ds[id]; d != nil {
-			name = nameOf(d, titles[id].title, pn, ok)
+			if d.Project == "" {
+				cp := *d
+				cp.Project = s.directions.projects.Project(ctx, s.store(), id)
+				name = nameOf(&cp, titles[id].Title(), pn, ok)
+			} else {
+				name = nameOf(d, titles[id].Title(), pn, ok)
+			}
 		} else {
-			name = directionName(nil, titles[id].title, "")
+			name = directionName(nil, titles[id].Title(), pn[s.directions.projects.Project(ctx, s.store(), id)])
 		}
 		if seat, _ := s.activeSupervisor(ctx, id); seat.IsSpace() {
 			name = cmp.Or(name, seat.Name, id) + " [space:" + seat.Space + "]"
@@ -282,18 +292,44 @@ func (s *Service) briefLeaders(ctx context.Context, now time.Time) []prompts.Bri
 	return s.supervisorSummaries(ctx, now, false)
 }
 
+func (s *Service) activeConversationLineIDs(ctx context.Context, cfg Settings, base []string, hidden map[string]bool, maxExtra int) []string {
+	var taskSups []string
+	s.todos.mu.RLock()
+	for _, t := range s.todos.todos {
+		if t.DoneAt == nil && t.Supervision != nil && t.Supervision.Supervisor != "" {
+			taskSups = append(taskSups, t.Supervision.Supervisor)
+		}
+	}
+	s.todos.mu.RUnlock()
+	return convpins.ActiveConversationIDs(cfg.Main, cfg.BackgroundSupervisor, base, cfg.PinnedConversations, taskSups, hidden, func(id string) bool {
+		if s.archive().Has(id) {
+			return false
+		}
+		if sp, known := s.conversationSpace(ctx, id); !known || s.privateSupervisor(ctx, sp) || s.trackPolicy(ctx, sp).DeniesMainRead() {
+			return false
+		}
+		return true
+	}, maxExtra)
+}
+
 func (s *Service) supervisorSummaries(ctx context.Context, now time.Time, spacesOnly bool) []prompts.BriefLeader {
+	cfg := s.settings(ctx)
 	seats, _ := s.supervisors(ctx).ActiveSupervisors(ctx)
 	var ids []string
-	todos := make(map[string][]Todo, len(seats))
 	for _, seat := range seats {
 		if !spacesOnly || seat.IsSpace() {
 			ids = append(ids, seat.ID)
-			todos[seat.ID] = nil
 		}
+	}
+	if !spacesOnly {
+		ids = s.activeConversationLineIDs(ctx, cfg, ids, s.privateSeats(ctx, cfg.Main), convpins.SnapshotActiveConversationCap)
 	}
 	if len(ids) == 0 {
 		return nil
+	}
+	todos := make(map[string][]Todo, len(ids))
+	for _, id := range ids {
+		todos[id] = nil
 	}
 	progress := map[string]leaderProgress{}
 	l, loc := s.lang(ctx), s.location(ctx)
@@ -319,7 +355,7 @@ func (s *Service) supervisorSummaries(ctx context.Context, now time.Time, spaces
 	s.todos.mu.RUnlock()
 	names := s.leaderNames(ctx, ids)
 	for _, id := range ids {
-		seat, _ := s.activeSupervisor(ctx, id)
+		seat, hasSeat := s.activeSupervisor(ctx, id)
 		bl := prompts.BriefLeader{ID: wireids.ConversationID(id), SpaceSlug: seat.Space, Name: names[id]}
 		var stuckOldest, parkOldest time.Time
 		for _, t := range todos[id] {
@@ -350,8 +386,11 @@ func (s *Service) supervisorSummaries(ctx context.Context, now time.Time, spaces
 			bl.ParkedWait = boardWait(l, boardWaited(now, parkOldest))
 		}
 		p := progress[seat.Space+"/"+id]
-		if d := s.directionOf(id); seat.IsDirection() && d != nil && d.Progress != nil {
+		if d := s.directionOf(id); (seat.IsDirection() || !hasSeat) && d != nil && d.Progress != nil {
 			p = *d.Progress
+		}
+		if !hasSeat && bl.Open == 0 && p.At.IsZero() {
+			continue
 		}
 		private := s.privateSupervisor(ctx, seat.Space)
 		supervisequeue.BriefProgress(p, &bl, now, loc, private)

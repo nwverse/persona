@@ -24,7 +24,7 @@ func TestInboxTaskOwnerBotHandoffPolicy(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			it := &InboxItem{Source: tc.source, Kind: tc.kind, Connector: taskNotification("ou_example")}
-			if got := inboxTaskLinkEligible(it); got != tc.want {
+			if got := it.TaskLinkEligible(); got != tc.want {
 				t.Fatalf("eligibility = %v, want %v", got, tc.want)
 			}
 		})
@@ -74,7 +74,7 @@ func TestInboxTaskOwnerBotHandoffClearsStoredLinkOnly(t *testing.T) {
 		string(rawJSON(before)) != string(rawJSON(it.Agent)) {
 		t.Fatalf("correction: %d %+v; agent %+v", code, out, it.Agent)
 	}
-	if !it.open() || it.Handling.State != HandlingDone || it.Suggestion.Version != 3 ||
+	if !it.Open() || it.Handling.State != HandlingDone || it.Suggestion.Version != 3 ||
 		string(rawJSON(it.Handoffs)) != handoffs || string(rawJSON(it.Chain)) != chain ||
 		len(calls()) != 0 || len(h.f.notices()) != 0 {
 		t.Fatal("link correction changed handling or the handoff, called the model, or sent a message")
@@ -100,7 +100,7 @@ func TestInboxTaskOwnerBotHandoffStaleLinkDoesNotSignal(t *testing.T) {
 	if signal, ok := pendingInbox(s, todo.ID); ok {
 		t.Fatalf("the owner's request raised a third-party task signal: %+v", signal)
 	}
-	if it.Agent.signaled != 0 || it.Agent.signaledOf != "" || len(f.notices()) != 0 {
+	if count, last := it.Agent.Signaled(); count != 0 || last != "" || len(f.notices()) != 0 {
 		t.Fatal("the owner request was counted or announced as task activity")
 	}
 }
@@ -110,11 +110,11 @@ func TestInboxTaskOwnerBotHandoffDoesNotFollowContinuation(t *testing.T) {
 	previous := supervisedTodo(t, s, "Old work")
 	next := supervisedTodo(t, s, "Continuing work")
 	closeTodo(t, s, previous.ID)
-	continuesTask(s, next.ID, previous.ID)
+	continuesTask(t, s, next.ID, previous.ID)
 	it := heldItem(s, previous.ID)
-	s.inbox.mu.Lock()
+	s.inbox.Hold()
 	it.Source, it.Kind, it.Connector = "larkcli", "bot_handoff", taskNotification("ou_example")
-	s.inbox.mu.Unlock()
+	s.inbox.Release()
 
 	s.superviseInbox(context.Background(), []*InboxItem{it}, nil)
 	if got := linkOf(s, it); got != previous.ID {

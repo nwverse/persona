@@ -32,8 +32,8 @@ func checkTodoImageViews(t *testing.T, got []todoImageView, want []map[string]an
 		if img.ID != want[i]["id"] || img.Mime != want[i]["mime"] || img.Width != width || img.Height != height {
 			t.Errorf("image %d = %+v", i, img)
 		}
-		if img.URL == "" || !strings.HasPrefix(img.URL, "/api/v1/todos/") || strings.HasPrefix(img.URL, "//") {
-			t.Errorf("image %d URL %q is not a manager-relative to-do media URL", i, img.URL)
+		if img.URL == "" || !strings.HasPrefix(img.URL, "/api/v1/tasks/") || strings.HasPrefix(img.URL, "//") {
+			t.Errorf("image %d URL %q is not a manager-relative task media URL", i, img.URL)
 		}
 		if img.Data != "" || img.Path != "" {
 			t.Errorf("image %d list metadata leaks bytes or a local path: %+v", i, img)
@@ -200,11 +200,7 @@ func TestTodoImageCreateReadOnlyCreatesNothing(t *testing.T) {
 func TestTodoRepositoryImagesCreateAtomically(t *testing.T) {
 	database := managerDB(t)
 	s, _ := repositoryService(t, database)
-	w := placeDo(s, "", http.MethodPost, repoBase, `{"url":"https://github.com/example/web"}`)
-	var saved struct{ Repository RepositoryBinding }
-	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &saved) != nil {
-		t.Fatalf("save repository: %d %s", w.Code, w.Body)
-	}
+	saved := savedRepository(t, s, `{"url":"https://github.com/example/web"}`)
 	image := todoImageInput("d0000000-0000-4000-8000-000000000001", "image/png", pngData(t, 2, 3))
 	create := func(repoID string) *httptest.ResponseRecorder {
 		raw, _ := json.Marshal(map[string]any{
@@ -219,7 +215,7 @@ func TestTodoRepositoryImagesCreateAtomically(t *testing.T) {
 	if rows, err := database.ListTodos(t.Context()); err != nil || len(rows) != 0 {
 		t.Fatalf("bad repository left a partial to-do/image association: %+v, %v", rows, err)
 	}
-	w = create(saved.Repository.ID)
+	w := create(saved.ID)
 	if w.Code != http.StatusOK {
 		t.Fatalf("repository create with image: %d %s", w.Code, w.Body)
 	}

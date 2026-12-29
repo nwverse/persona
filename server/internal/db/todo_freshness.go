@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/db/settingmap"
 )
 
 const (
@@ -88,7 +89,7 @@ func (d *DB) RecordTodoFreshnessSignal(ctx context.Context, signal TodoFreshness
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE todos SET last_reviewed_at = GREATEST(COALESCE(last_reviewed_at, $2), $2)
+		if _, err := tx.Exec(ctx, `UPDATE `+todosTable+` SET last_reviewed_at = GREATEST(COALESCE(last_reviewed_at, $2), $2)
 			WHERE id = $1 AND done_at IS NULL`, signal.TodoID, signal.ObservedAt); err != nil {
 			return err
 		}
@@ -167,7 +168,7 @@ func listTodoFreshnessSignals(ctx context.Context, q rowQuerier, todoID string, 
 // TodoStageSnapshot reads only the cached PR projection for one to-do; it never contacts a code host.
 func (d *DB) TodoStageSnapshot(ctx context.Context, todoID string) (json.RawMessage, error) {
 	var raw json.RawMessage
-	err := d.pool.QueryRow(ctx, `SELECT COALESCE(value->$2::text, '{}'::jsonb) FROM `+d.settingsTable()+
+	err := d.pool.QueryRow(ctx, `SELECT COALESCE(`+settingmap.Entry("$2::text")+`, '{}'::jsonb) FROM `+d.settingsTable()+
 		` WHERE key = $1`, TodoStagesKey, todoID).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return json.RawMessage(`{}`), nil
@@ -177,7 +178,7 @@ func (d *DB) TodoStageSnapshot(ctx context.Context, todoID string) (json.RawMess
 
 // ListOpenTodoIDsForResponsibleMachine selects the durable responsible.machine_id projection used by reconnect events.
 func (d *DB) ListOpenTodoIDsForResponsibleMachine(ctx context.Context, machineID string) ([]string, error) {
-	rows, err := d.pool.Query(ctx, `SELECT id FROM todos
+	rows, err := d.pool.Query(ctx, `SELECT id FROM `+todosTable+`
 		WHERE done_at IS NULL AND responsible->>'machine_id' = $1 ORDER BY id`, machineID)
 	if err != nil {
 		return nil, err

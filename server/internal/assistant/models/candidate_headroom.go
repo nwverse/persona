@@ -265,7 +265,7 @@ func (c *Component) candidateHeadroom(ctx context.Context, accounts []proto.Usag
 	accounts, provider, pool, pooled := sel.accounts, sel.provider, sel.pool, sel.pooled
 	h := headroomOfFor(accounts, provider, sel.model, now, policy)
 	if !h.exhaustedUntil.IsZero() && (!sel.attributed || pooled && c.host.DeviceLayer() != nil &&
-		!poolWindowsCoverInventory(accounts, c.host.DeviceLayer().UsageGatewayAccounts(), pool)) {
+		(!poolWindowsCoverInventory(accounts, c.host.DeviceLayer().UsageGatewayAccounts(), pool) || c.poolAccountsAgedOut(pool, now))) {
 		h.exhaustedUntil = time.Time{}
 	}
 	if h.Known || h.Stale || c.host.DeviceLayer() == nil {
@@ -402,11 +402,19 @@ func (s *Component) GatewayPoolFor(ctx context.Context, machine, launcher string
 	if pool, ok := s.host.GatewayPool(ctx, launcher); ok {
 		return pool, true
 	}
-	baseURL := s.launcherBaseURL(ctx, machine, launcher)
+	view, _ := s.managedLaunchersView(ctx)
+	var zshrc zshrcLookupCache
+	baseURL, endpoint := s.launcherBaseURLWith(ctx, view, &zshrc, machine, launcher)
+	return s.gatewayPoolForBaseURL(ctx, view, &zshrc, machine, baseURL, endpoint)
+}
+
+func (s *Component) gatewayPoolForBaseURL(ctx context.Context, view managedLaunchersView, zshrc *zshrcLookupCache, machine, baseURL, want string) (GatewayQuotaPool, bool) {
 	if baseURL == "" || proto.AnthropicAPI(baseURL) {
 		return GatewayQuotaPool{}, false
 	}
-	want := NormalGatewayEndpoint(baseURL)
+	if want == "" {
+		want = NormalGatewayEndpoint(baseURL)
+	}
 	if want == "" {
 		return GatewayQuotaPool{}, false
 	}
@@ -431,7 +439,12 @@ func (s *Component) GatewayPoolFor(ctx context.Context, machine, launcher string
 			matched.Provider = "auto"
 		}
 	}
-	catalog, _ := s.channelCatalog(ctx)
+	var catalog []StoredChannel
+	if view.hasChans {
+		catalog = view.channels
+	} else {
+		catalog, _ = s.channelCatalog(ctx)
+	}
 	for _, c := range catalog {
 		if c.Quota == nil {
 			continue
@@ -456,9 +469,14 @@ func (s *Component) GatewayPoolFor(ctx context.Context, machine, launcher string
 				continue
 			}
 			for _, member := range g.Launchers {
-				if u := s.launcherBaseURL(ctx, machine, member); u != "" && NormalGatewayEndpoint(u) == want {
-					record(*g.QuotaPool)
-					break
+				if u, ep := s.launcherBaseURLWith(ctx, view, zshrc, machine, member); u != "" {
+					if ep == "" {
+						ep = NormalGatewayEndpoint(u)
+					}
+					if ep == want {
+						record(*g.QuotaPool)
+						break
+					}
 				}
 			}
 		}
@@ -522,6 +540,15 @@ func (c *Component) resolvePoolProvider(ctx context.Context, machine, launcher, 
 
 func poolWindowsCoverInventory(accounts []proto.UsageAccount, inventory proto.GatewayAccounts, pool GatewayQuotaPool) bool {
 	return headroom.PoolWindowsCoverInventory(accounts, inventory, pool.Source, pool.Provider)
+}
+
+// poolAccountsAgedOut reports whether an extension pool has an account whose reading is too old to be among the usage
+// accounts. The read is optional and asked of the physical devices, as quotaSnapshots' is.
+func (c *Component) poolAccountsAgedOut(pool GatewayQuotaPool, now time.Time) bool {
+	reader, ok := c.host.PhysicalDeviceLayer().(interface {
+		UsageAccountsAgedOut(source, provider string, now time.Time) bool
+	})
+	return ok && reader.UsageAccountsAgedOut(pool.Source, pool.Provider, now)
 }
 
 var noReadingHeadroom = headroom.NoReadingHeadroom

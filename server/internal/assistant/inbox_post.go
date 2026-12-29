@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/notifylog"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -87,7 +88,7 @@ func (s *Service) toolInboxPost(ctx context.Context, machine, self string, args 
 	default:
 		return "", fmt.Errorf("tier %q: use \"action\" (needs the user) or \"fyi\" (worth knowing)", a.Tier)
 	}
-	if pol := s.selfPolicy(ctx, self); s.justMeNow(machine, self) || pol.Redact || pol.HideFromExtensions {
+	if pol := s.selfPolicy(ctx, self); s.meetingHooks().JustMeNow(machine, self) || pol.Redacts() || pol.HidesFromExtensions() {
 		// Like notify_user: a meeting's side turn and a conversation of a private space put nothing where the lists
 		// (and the extensions that read them) can show it.
 		return "", errors.New("this conversation can't be put into the Inbox")
@@ -118,10 +119,6 @@ type inboxPosted struct {
 	updated bool
 }
 
-// inboxPostConversation stamps only a post's save: ordinary edits of previously
-// derived Inbox rows remain independent of their source conversation.
-type inboxPostConversation struct{}
-
 // postToInbox puts machine's conversation session into the Inbox. Under the hood it is a generic connector row of the
 // source "assistant", thread = the conversation. A post within inboxPostWindow of the conversation's row updates that
 // row, reopened when it was handled; any other makes a new one. The user's own policy for the source still applies.
@@ -129,8 +126,7 @@ func (s *Service) postToInbox(ctx context.Context, machine, session string, a in
 	// A delayed tool call or scheduled completion must not copy a deleted
 	// transcript into a new or existing Inbox row. Keep the check and save
 	// together with respect to deletion, while preserving already saved rows.
-	s.conversationWrites.RLock()
-	defer s.conversationWrites.RUnlock()
+	defer s.conversationGuard.HoldRead()()
 	if err := s.conversationAvailable(ctx, machine, session); err != nil {
 		return inboxPosted{}, err
 	}
@@ -143,7 +139,7 @@ func (s *Service) postToInbox(ctx context.Context, machine, session string, a in
 	if tier == "" {
 		tier = TierFYI
 	}
-	l := s.inbox.userLang()
+	l := s.inbox.UserLang()
 	label := i18n.T(l, "assistant-inbox_post.label")
 	link := ""
 	if web := s.webBase(ctx); web != "" { // an older app opens the row's url in its link card; without an address it has none
@@ -176,23 +172,22 @@ func (s *Service) postToInbox(ctx context.Context, machine, session string, a in
 			row.Folder, row.FolderBy, row.FolderOf = a.folder, FolderByUser, ""
 		}
 		if row.DoneAt != nil {
-			row.detachTurn()
-			row.retireTurn(false)
+			row.DetachTurn()
+			row.RetireTurn(false)
 		}
 		row.DoneAt, row.DoneBy, row.Read = nil, "", false
 		b.noteReceived(row, prev, said)
 		row.Summary, row.Body, row.TriagedBy, row.Urgent = summary, body, "rules", false
-		b.noteTriaged(row)
-		b.applyPolicyTier(row)
+		b.NoteTierLocked(row)
+		b.ApplyPolicyTierLocked(row)
 	}
-	syncExtRuleVis(ctx, s)
-	writeCtx := context.WithValue(ctx, inboxPostConversation{}, [2]string{machine, session})
-	failed := s.saveInboxPrepared(writeCtx, []*InboxItem{it}, func(row *InboxItem) *InboxItem {
+	s.inbox.SyncRuleVisibility(ctx)
+	failed := b.SavePost(ctx, machine, session, it, func(row *InboxItem) *InboxItem {
 		// Saving is serialized before selecting the target, so concurrent posts
 		// still coalesce into the latest committed row for this conversation.
-		for _, current := range b.items {
+		for _, current := range b.Held().Items() {
 			if current.Source == inboxPostSource && current.Connector != nil && current.Connector.Thread == thread &&
-				(live == nil || newerItem(current, live)) {
+				(live == nil || ledger.NewerItem(current, live)) {
 				live = current
 			}
 		}
@@ -212,13 +207,14 @@ func (s *Service) postToInbox(ctx context.Context, machine, session string, a in
 			return // nothing private entered the shared Book; there is nothing to roll back
 		}
 		if live == nil {
-			if b.items[it.ID] != nil {
+			if b.Held().Items()[it.ID] != nil {
 				return
 			}
-			b.publishItem(it.ID, it)
-		} else if b.items[it.ID] == live && reflect.DeepEqual(*live, before) {
+			b.Publish(it.ID, it)
+		} else if b.Held().Items()[it.ID] == live && *live.Timing() == *before.Timing() && reflect.DeepEqual(*live, before) {
+			// The identity check above keeps reflection out of distinct live timers.
 			*live = *it // publish the exact committed snapshot when no concurrent edit needs rebasing
-		} else if b.items[it.ID] == live {
+		} else if b.Held().Items()[it.ID] == live {
 			// Rebase the committed post on the live item: notes added while IO
 			// was pending keep their chain entries, and concurrent user fields
 			// (for example Read or DoneAt) remain the user's newer values.
@@ -230,7 +226,7 @@ func (s *Service) postToInbox(ctx context.Context, machine, session string, a in
 			for i := range value.NumField() {
 				field := value.Type().Field(i)
 				if !field.IsExported() {
-					continue // reflect can neither read nor set it: rebaseInboxBookkeeping does, below
+					continue // reflect can neither read nor set it: RebaseRuntime does, below
 				}
 				if field.Name == "Chain" || field.Name == "ChainSeq" {
 					continue // apply appended the post to the chain that already holds the concurrent notes
@@ -239,37 +235,17 @@ func (s *Service) postToInbox(ctx context.Context, machine, session string, a in
 					value.Field(i).Set(current.Field(i))
 				}
 			}
-			rebaseInboxBookkeeping(live, &before, &latest)
+			live.RebaseRuntime(&before, &latest)
 		} else {
 			return // a concurrent removal/replacement owns the live row now
 		}
-		b.touched(it.ID)
+		b.Touched(it.ID)
 		published = true
 	})
 	if failed[it.ID] || !published {
 		return inboxPosted{}, errInboxNotPersisted
 	}
 	return inboxPosted{id: it.ID, updated: updated}, nil
-}
-
-// rebaseInboxBookkeeping is postToInbox's rebase for InboxItem's unexported fields, which the reflect loop there
-// cannot read (reflect.Value.Interface panics on them): as for the exported ones, a value that changed on the live row
-// while the post's IO was pending (latest differs from before) stays the live row's; otherwise live keeps what the
-// post's apply gave it. A new unexported field of InboxItem belongs here (TestInboxPostRebaseCoversUnexportedFields).
-func rebaseInboxBookkeeping(live, before, latest *InboxItem) {
-	if !reflect.DeepEqual(latest.externalMoves, before.externalMoves) {
-		live.externalMoves = latest.externalMoves
-	}
-	if latest.externalChecking != before.externalChecking {
-		live.externalChecking = latest.externalChecking
-	}
-	// lastText and lastTextOf need nothing: a fill sets them and noteReceived drops them in one step under b.mu.
-	if latest.replyClassifySerial != before.replyClassifySerial {
-		live.replyClassifySerial = latest.replyClassifySerial
-	}
-	if latest.receivedInCollection != before.receivedInCollection {
-		live.receivedInCollection = latest.receivedInCollection
-	}
 }
 
 // inboxPostText is a post's text as the row keeps it: body, the Markdown as written (cut past inboxPostBodyMax), and
@@ -327,8 +303,8 @@ func (s *Service) inboxPostEvery(ctx context.Context, machine, session string) {
 	if _, answer := s.lastTurn(ctx, machine, session); answer != "" {
 		text = wire.AssistantCardText(answer) // a view block as the words it falls back to, as last_text has it
 	}
-	reason := i18n.T(s.inbox.userLang(), "assistant-inbox_post.every_reason")
-	a := inboxPostArgs{Title: task.LabelIn(s.inbox.userLang()), Summary: text, Tier: TierFYI, Reason: reason}
+	reason := i18n.T(s.inbox.UserLang(), "assistant-inbox_post.every_reason")
+	a := inboxPostArgs{Title: task.LabelIn(s.inbox.UserLang()), Summary: text, Tier: TierFYI, Reason: reason}
 	a.applyTaskDestination(task)
 	if _, err := s.postToInbox(ctx, machine, session, a, time.Now()); err != nil {
 		s.logf("task %s: Inbox row: %v", task.ID, err)

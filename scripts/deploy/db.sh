@@ -110,14 +110,17 @@ else
   # the volume (and a container it got as far as making), else the next run reads that volume as a hub's database.
   if ! docker run -d --name "$NAME" --restart unless-stopped -p 127.0.0.1:$PORT:5432 \
     -v "$VOLUME":/var/lib/postgresql -e POSTGRES_USER=persona -e POSTGRES_PASSWORD="$PW" -e POSTGRES_DB=persona \
-    postgres:18-alpine postgres -c wal_compression=lz4 -c checkpoint_timeout=15min >/dev/null; then
+    postgres:18-alpine postgres -c wal_compression=lz4 -c checkpoint_timeout=15min \
+    -c checkpoint_completion_target=0.9 -c max_wal_size=1GB \
+    -c max_connections=200 -c superuser_reserved_connections=5 \
+    -c client_connection_check_interval=1s >/dev/null; then
     docker rm -f "$NAME" >/dev/null 2>&1 || true
     docker volume rm "$VOLUME" >/dev/null 2>&1 || true
     echo "docker run failed: $NAME was not started; its volume was removed, so running this again starts clean" >&2
     exit 1
   fi
   umask 077
-  NEW_DATABASE_URL="postgres://persona:$PW@127.0.0.1:$PORT/persona?sslmode=disable" python3 - "$CFG" <<'PY'
+  if NEW_DATABASE_URL="postgres://persona:$PW@127.0.0.1:$PORT/persona?sslmode=disable" python3 - "$CFG" <<'PY'
 import json, os, sys, tempfile
 path = sys.argv[1]
 url = os.environ["NEW_DATABASE_URL"]
@@ -127,7 +130,7 @@ if os.path.exists(path):
 else:
     cfg = {}
 if cfg.get("database_url"):
-    sys.exit("hub.json got a database_url meanwhile; it is not rewritten")
+    sys.exit(3)
 cfg["database_url"] = url
 directory = os.path.dirname(os.path.abspath(path))
 fd, temporary = tempfile.mkstemp(prefix=".hub.json.", dir=directory)
@@ -148,8 +151,20 @@ finally:
     if os.path.exists(temporary):
         os.unlink(temporary)
 PY
-  chmod 600 "$CFG"
-  echo "created $NAME"
+  then
+    chmod 600 "$CFG"
+    echo "created $NAME"
+  else
+    write_status=$?
+    if [ "$write_status" -eq 3 ]; then
+      echo "hub.json got a database_url meanwhile; it is not rewritten" >&2
+      exit 1
+    fi
+    docker rm -f "$NAME" >/dev/null 2>&1 || true
+    docker volume rm "$VOLUME" >/dev/null 2>&1 || true
+    echo "failed to write database_url to hub.json: $NAME and its volume were removed, so running this again starts clean" >&2
+    exit 1
+  fi
 fi
 docker start "$NAME" >/dev/null
 # The user and database to ask as: database_url's (jarvis on a hub set up before the rename, persona on a new one).

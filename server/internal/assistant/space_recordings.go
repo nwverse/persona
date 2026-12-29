@@ -118,7 +118,7 @@ func (s *Service) putSpaceRecordingRoute(w http.ResponseWriter, r *http.Request,
 
 // trackRecordingsNode: machine's node writes a track's recordings (nodeproto.TrackRecordings).
 func (s *Service) trackRecordingsNode(machine string) bool {
-	nodes, ok := s.physicalDevices().(nodeAnnouncer)
+	nodes, ok := s.logicalHistory().PhysicalDevices().(nodeAnnouncer)
 	return ok && nodes.NodeAnnounced(machine, nodeproto.TrackRecordings)
 }
 
@@ -271,6 +271,9 @@ func (s *Service) spaceRecordingStates(ctx context.Context) (kept []recordingwir
 // again, and tombstones past the audio window (recording_audio_days, the phone's, as in the knowledge base) whose file
 // is gone are forgotten. At most once a spaceRecordingSweepEvery.
 func (s *Service) spaceRecordingsSweep(ctx context.Context) {
+	if !s.recordingOn() {
+		return
+	}
 	st, ok := s.spaceRecordingStore()
 	if !ok {
 		return

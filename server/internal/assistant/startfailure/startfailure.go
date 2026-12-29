@@ -10,12 +10,13 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/modelretry/httpstatus"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // DirectoryMissing: the start's directory is not on that computer (node/control.go "directory %s does not exist").
 // Choosing another directory or computer helps; a plain retry starts in the same one and fails again.
-const DirectoryMissing = "directory_missing"
+const DirectoryMissing = proto.CodeDirectoryMissing
 
 // directoryMissingWords is the node's words for a missing start directory; its group is the directory.
 var directoryMissingWords = lazyre.New(`^directory (.+?) does not exist(?::|$)`)
@@ -90,7 +91,8 @@ func WordsText(l i18n.Lang, machine, launcher, text string) string {
 // hub suggests instead (retry_with) is a different start.
 func RetryCannotHelp(code string) bool {
 	switch code {
-	case DirectoryMissing, proto.CodeDirectoryUntypable, proto.CodeClaudeNotLoggedIn, proto.CodeCodexNotLoggedIn, proto.CodeAgyNotLoggedIn,
+	case DirectoryMissing, proto.CodeDirectoryUnavailable, proto.CodeDirectoryUntypable,
+		proto.CodeClaudeNotLoggedIn, proto.CodeCodexNotLoggedIn, proto.CodeAgyNotLoggedIn,
 		proto.CodeClaudeMissing, proto.CodeLauncherMissing, proto.CodeLauncherIncompatible:
 		return true
 	}
@@ -101,6 +103,36 @@ func RetryCannotHelp(code string) bool {
 // retry can get past. Not the Needs you ask's 48-hour window: the page is where the owner starts an older one again.
 func RetryHelps(failed, fromConversation bool, code string) bool {
 	return failed && fromConversation && !RetryCannotHelp(code)
+}
+
+// AdmissionWaitKey formats the durable supervision fingerprint for a queued admission stretch.
+func AdmissionWaitKey(planID string, queuedAt time.Time) string {
+	return planID + "@" + queuedAt.UTC().Format(time.RFC3339Nano)
+}
+
+// NextAdmissionQueue computes the next attempt counter, stretch timestamps, retry flag,
+// and gateway-wait preservation flag when parking an admission refusal.
+func NextAdmissionQueue(now time.Time, interval time.Duration, retry bool, continueStretch, resetStretch bool, beforeAttempt int, beforeQueuedAt time.Time, beforeRetry bool) (attempt int, queuedAt, nextAt time.Time, outRetry, keepGateway bool) {
+	attempt, queuedAt, nextAt, outRetry = 1, now, now.Add(interval), retry
+	if !continueStretch {
+		return attempt, queuedAt, nextAt, outRetry, false
+	}
+	queuedAt, attempt, outRetry, keepGateway = beforeQueuedAt, beforeAttempt+1, beforeRetry, true
+	if resetStretch {
+		queuedAt, attempt = now, 1
+	}
+	return attempt, queuedAt, nextAt, outRetry, keepGateway
+}
+
+// AdmissionQueueClaimRecoverable reports whether a persisted Claimed=true queue entry
+// is an ordinary admission-queue retry that startup recovery may unclaim.
+func AdmissionQueueClaimRecoverable(claimed, special, noReplay bool) bool {
+	return claimed && !special && !noReplay
+}
+
+// AdmissionQueueExpired reports whether a bounded admission-queue entry exceeded its attempt or duration cap.
+func AdmissionQueueExpired(bounded bool, attempt, maxAttempts int, queuedAt, now time.Time, maxWait time.Duration) bool {
+	return bounded && (attempt >= maxAttempts || now.Sub(queuedAt) >= maxWait)
 }
 
 // Failure is why a task's Agent did not start, for the task page: its code and details (Coded), the computer's name,
@@ -159,7 +191,9 @@ func (f Failure) MarshalJSON() ([]byte, error) {
 var transientWords = lazyre.New(`(?i)deadline exceeded|timed? ?out|i/o timeout|connection (?:reset|refused|closed|aborted)|` +
 	`broken pipe|unexpected eof|\beof\b|temporar(?:y|ily) (?:unavailable|failure)|try again|\bbusy\b|overloaded|` +
 	`too many (?:requests|concurrent|starts|sessions)|concurrency limit|rate[- ]limit|no route to host|network is unreachable|` +
-	`bad gateway|service unavailable|gateway time-?out|\b(?:http|status|upstream|code)\W{0,3}(?:404|429|5\d\d)\b|\b(?:502|503|504)\b`)
+	`bad gateway|service unavailable|gateway time-?out`)
+
+var statusPrefix = lazyre.New(`(?i)\b(?:http|status|upstream|code)\W{0,3}$`)
 
 // permanentWords are failures that say something definite about the request: retrying them changes nothing.
 var permanentWords = lazyre.New(`(?i)does not exist|no such file|not a directory|permission denied|not permitted|` +
@@ -173,7 +207,15 @@ func ReadsPermanent(text string) bool {
 
 // ReadsPassing: text reads as a failure that passes (transientWords) and says nothing definite (permanentWords).
 func ReadsPassing(text string) bool {
-	return !ReadsPermanent(text) && transientWords.MatchString(text)
+	if ReadsPermanent(text) {
+		return false
+	}
+	for i, code := range httpstatus.Codes(text) {
+		if code == "502" || code == "503" || code == "504" || ((code == "404" || code == "429" || code[0] == '5') && statusPrefix.MatchString(text[:i])) {
+			return true
+		}
+	}
+	return transientWords.MatchString(text)
 }
 
 // WaitWords is how long a start waited in its queue, for people: "30 minutes", "2 hours", "1 hour 30 minutes";

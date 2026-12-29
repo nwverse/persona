@@ -140,7 +140,7 @@ func (c *Component) recordTurn(ctx context.Context, machine, physicalSession, in
 			}
 		}
 		if !known || !c.host.IsAssistantRow(row) || row.Origin == "meeting" ||
-			proto.AssistantExecutionIdentity(SessionEngineAgent(row), row.SourceKind, row.SourceInstanceID, row.Launcher) == "" {
+			proto.AssistantExecutionIdentity(proto.SessionEngineAgent(row), row.SourceKind, row.SourceInstanceID, row.Launcher) == "" {
 			return
 		}
 		conv, err = c.host.AdoptOrdinary(ctx, machine, physicalSession, row)
@@ -167,6 +167,28 @@ func (c *Component) recordTurn(ctx context.Context, machine, physicalSession, in
 	if err := ledger.RecordOwnerTurnInput(ctx, conv.MachineID, conv.SessionID, input, conv.Epoch, digest[:], turnConfigFingerprint(conv)); err != nil {
 		c.host.Logf("turn recovery %s: record owner input: %v", shortID(physicalSession), err)
 	}
+}
+
+// ResumedForOwner reports whether continuation id, sent into session after a restart, carries on a turn the owner
+// started. The ledger row its token claimed keeps the interrupted input's own id, which says so; a continuation no row
+// claims, or a ledger that cannot be read, is not the owner's.
+func (c *Component) ResumedForOwner(ctx context.Context, session, id string) bool {
+	token, ok := strings.CutPrefix(id, transcript.AutoResumeClientIDPrefix)
+	ledger := c.ledger()
+	if !ok || token == "" || session == "" || ledger == nil {
+		return false
+	}
+	rows, err := ledger.RecoverableTurns(ctx, "", session, 0) // the token is unique, whatever the machine is called
+	if err != nil {
+		c.host.Logf("turn recovery %s: who started the resumed turn: %v", shortID(session), err)
+		return false
+	}
+	for _, t := range rows {
+		if t.ClaimToken == token {
+			return !transcript.IsSystemTurnID(t.ClientMsgID)
+		}
+	}
+	return false
 }
 
 func systemTurnID(params map[string]any, text string) string {

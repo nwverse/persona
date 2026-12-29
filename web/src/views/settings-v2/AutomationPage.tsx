@@ -2,22 +2,52 @@
 // Organizes proactive runs (routines, watches, lazy AI twin), consolidated conversation/follow-up flow,
 // task dispatch & trust rules, agent follow-up, flat supervision & orchestration, session triage,
 // and consolidated session compaction & idle release.
-import { Suspense, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
+import { placementAction } from "../../lib/ui-placement-menu";
+import { Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import { moduleById, moduleOn, useModuleStates } from "../../core/module-host";
 import { moduleSwitchedOff } from "../../core/module-switch";
 import { currentLanguage, t } from "../../i18n";
-import { api, credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
+import { api, ApiError, credentialOwner, subscribeCredentialOwner } from "../../lib/api";
+import {
+  beginCompactionSave,
+  clearCompactionDraft,
+  clearCompactionWriteRefused,
+  COMPACT_IDLE_FIELDS,
+  COMPACT_NUMBER_FIELDS,
+  COMPACT_NUMBERS,
+  COMPACT_TOGGLE_FIELDS,
+  equalCompactionDrafts,
+  evaluateCompactionDraft,
+  extractConfirmedCompactionFields,
+  finishCompactionSave,
+  isCompactionDraftDirty,
+  isCompactionSaveInFlight,
+  isCompactionWriteRefused,
+  readCompactionDraft,
+  subscribeCompactionConfirmed,
+  subscribeCompactionDrafts,
+  writeCompactionDraft,
+  type CompactDraft,
+  type CompactNumberField,
+  type CompactToggleField,
+} from "../../lib/settings/compaction-drafts";
 import { ASSISTANT_PAGES_FEATURE } from "../../lib/extension-ui";
 import { lazyPage } from "../../lib/lazy-page";
 import { MANAGER_HEADER, useKnownDefault } from "../../lib/manager-choice";
 import { navigate } from "../../lib/router";
 import { momentLabel, upcoming, type Task } from "../../lib/routines";
-import { integrationHref } from "../../lib/settings-href";
+import { agentApprovalModeTitle, CODING_AGENT_PERMISSION_ANCHOR } from "../../lib/agent-permission-copy";
+import { integrationHref, settingsHref } from "../../lib/settings-href";
 import { githubAuthSettingsHref } from "../../lib/delivery-verification";
 import { useDeliveryGateAuthStatus } from "../../lib/useDeliveryGateAuthStatus";
 import { refreshAssistant, useStore } from "../../lib/store";
+import { useManagerTaskContracts } from "../../lib/todos-split";
 import { useInboxSourcesShown } from "../../lib/subscriptions";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { usePublicUIPlacementsCapabilities } from "../../lib/ui-placements-plan";
+import { useMedia } from "../../lib/viewport";
 import { WORKSPACE_NAMING_VERSION } from "../../lib/workspace-naming";
+import { SHEET_QUERY } from "../../ui/overlay";
 import { Button, cx, Loading, toast } from "../../ui/atoms";
 import { PageBoundary } from "../PageBoundary";
 import { AgentAutoNaming, supportsAgentAutoNaming, type AgentAutoNamingState } from "../settings/AgentAutoNaming";
@@ -27,21 +57,41 @@ import type { AutoFreshSegmentSettings, GitHubAuthStatus, TodosV2AttentionPrefs 
 import { ConfigurationManager } from "../settings/ConfigurationManager";
 import { DeliveryGateAuthStatus } from "../../ui/DeliveryGateAuthStatus";
 import { Group, Row, settingsFieldClass, SettingsHint, settingsInputClass, Switch } from "../settings/SettingsParts";
+import { MainBackgroundDetachPreview } from "../settings/MainBackgroundDetachPreview";
 import { TaskAttentionSettingsCard } from "../settings/TaskAttentionSettingsCard";
 import { TaskTrust } from "../settings/TaskTrust";
 import { TriageSettings } from "../settings/TriageSettings";
 import { AutonomousConfirmDialog, OrchestrationPolicyRow, type OrchestrationPolicy } from "../settings/OrchestrationPolicyControl";
 import { hasPromptSlim, PromptSlimRows, type PromptSlimInfo } from "../settings/PromptSlimSwitches";
-import { resolveWorkspaceCleanupRetention, WorkspaceCleanupRetentionRow } from "../settings/WorkspaceCleanupRetention";
+import { resolveWorkspaceCleanupRetention, WorkspaceCleanupRetentionRow, type WorkspaceCleanupPolicyPatch } from "../settings/WorkspaceCleanupRetention";
 import { ParkWatchAutoApprove } from "../settings/ParkWatchAutoApprove";
+import { useWriteFence } from "../settings/inbox-twin";
 import { WatchStallSettings } from "../settings/WatchStallSettings";
 import { ReworkEscalationCard } from "../settings/ReworkEscalationCard";
+import {
+  projectUsageTaskOutcomesRow,
+  SCHEDULES_USAGE_TASK_OUTCOMES,
+} from "../assistant/schedules-automation-placements";
 import {
   SupervisionDigestRows,
   supportsSupervisionDigest,
   type SupervisionDigestPatch,
   type SupervisionDigestState,
 } from "../settings/SupervisionDigestRows";
+import { plainErrorText } from "./plain-error-text";
+
+/** A profile read may apply only while mounted, not aborted, and no /assistant mutation landed after it started. */
+export function automationProfileReadAllowed(
+  readSeq: number,
+  mutationSeq: number,
+  state: { aborted: boolean; mounted: boolean; ownerMatches?: boolean; managerMatches?: boolean },
+): boolean {
+  return state.mounted
+    && !state.aborted
+    && readSeq === mutationSeq
+    && (state.ownerMatches ?? true)
+    && (state.managerMatches ?? true);
+}
 
 const InboxTwinSettings = lazyPage(() => import("../settings/InboxTwinSettings").then((m) => m.InboxTwinSettings));
 const WorkspaceNaming = lazyPage(() => import("../../ui/WorkspaceNaming").then((m) => m.WorkspaceNamingSettingsGroup));
@@ -50,8 +100,8 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile, To
   manager?: string;
   main_tasks_quiet?: boolean;
   main_background_folded?: boolean;
+  main_background_to_notifications?: boolean;
   interject_background?: boolean;
-  fold_routine_relay_replies?: boolean;
   recent_task_chats?: boolean;
   next_suggestions?: boolean;
   dashboards?: boolean;
@@ -63,8 +113,10 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile, To
   start_requested_tasks?: boolean;
   workspace_naming_version?: string;
   task_workspace_preference?: "prefer-existing" | "prefer-new";
+  agent_reply_wake_default?: "immediate" | "deferred" | "none";
   workspace_cleanup_retention?: string;
-  tasks_kernel?: boolean;
+  workspace_reclaim_on_pr_merged?: boolean;
+  workspace_reclaim_on_archive?: boolean;
   agent_tasks?: boolean;
   close_ended_terminals?: boolean;
   agent_cards_to_owner?: boolean;
@@ -74,6 +126,8 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile, To
   idle_close_hours?: number;
   done_close_minutes?: number;
   archive_closed_days?: number;
+  keep_open_pr_sessions?: boolean;
+  archive_merged_pr_hours?: number;
   main_supervises_own_tasks?: boolean;
   auto_supervision_messages?: boolean;
   auto_supervision_mode?: string;
@@ -87,6 +141,13 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile, To
   orchestration_policy?: string;
   /** "model_led_retired" when the hub moved the retired model_led tier to guided. */
   orchestration_policy_notice?: string;
+  /** Unified three-tier permission level ("default" | "auto" | "bypassPermissions"). Present on unified managers. */
+  permission_tier?: string;
+  park_watch_auto_approve?: boolean;
+  watch_stall_guard?: boolean;
+  watch_max_wait_minutes?: number;
+  watch_stall_after_minutes?: number;
+  watch_stall_escalate_minutes?: number;
   task_lessons?: boolean;
   wait_until?: boolean;
   accept_goal_landing_check?: boolean;
@@ -99,16 +160,17 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile, To
   cache_keepalive_minutes?: number;
   cache_keepalive_max?: number;
   work_guide?: boolean;
+  /** Task outcomes entry in usage details (#33451); absent from older hubs (row hidden). */
+  usage_task_outcomes?: boolean;
 }
 
 const MAX_ARCHIVE_DAYS = 3650;
+const MAX_MERGED_PR_HOURS = 8760;
 const MAX_IDLE_HOURS = 8760;
 const MAX_DONE_MINUTES = 525600;
 const DELIVERY_GATES = ["off", "merged", "live"] as const;
 const SUPERVISION_MODES = ["all", "outcomes", "off"] as const;
 const LEGACY_SUPERVISION_MODES = ["all", "off"] as const;
-const AGENT_CARD_SUPERVISION_SCOPES = ["main_only", "supervised", "all", "off"] as const;
-const LEGACY_AGENT_CARD_SUPERVISION_SCOPES = ["all", "off"] as const;
 const CACHE_KEEPALIVE_DEFAULTS = { cache_keepalive: false, cache_keepalive_minutes: 55, cache_keepalive_max: 24 } as const;
 const ROTATION_LIMITS = [
   { field: "idle_auto_rotate_minutes", max: 10080 },
@@ -117,25 +179,26 @@ const ROTATION_LIMITS = [
 ] as const;
 type RotationField = "idle_auto_rotate" | (typeof ROTATION_LIMITS)[number]["field"];
 
-// Compaction bounds match assistant/{profile,profile_write,idle_compact_settings,main_compact_window}.go.
-const IDLE_MINUTES = { min: 1, max: 1_440 };
-const IDLE_TOKENS = { min: 10_000, max: 10_000_000 };
-const COMPACT_NUMBERS = {
-  main_compact_window: { defaultValue: 400_000, min: 100_000, max: 10_000_000, range: "range_main" },
-  idle_auto_compact_minutes: { defaultValue: 30, ...IDLE_MINUTES, range: "range_minutes" },
-  idle_auto_compact_tokens: { defaultValue: 300_000, ...IDLE_TOKENS, range: "range_tokens" },
-  agy_idle_auto_compact_minutes: { defaultValue: 10, ...IDLE_MINUTES, range: "range_minutes" },
-  agy_idle_auto_compact_tokens: { defaultValue: 200_000, ...IDLE_TOKENS, range: "range_tokens" },
-  idle_release_minutes: { defaultValue: 20, min: 5, max: 55, range: "range_minutes" },
-} as const;
-type CompactNumberField = keyof typeof COMPACT_NUMBERS;
-const COMPACT_NUMBER_FIELDS = Object.keys(COMPACT_NUMBERS) as CompactNumberField[];
-const COMPACT_IDLE_FIELDS = {
-  idle_auto_compact: { minutes: "idle_auto_compact_minutes", tokens: "idle_auto_compact_tokens" },
-  agy_idle_auto_compact: { minutes: "agy_idle_auto_compact_minutes", tokens: "agy_idle_auto_compact_tokens" },
-} as const;
-type CompactToggleField = keyof typeof COMPACT_IDLE_FIELDS;
-const COMPACT_TOGGLE_FIELDS = Object.keys(COMPACT_IDLE_FIELDS) as CompactToggleField[];
+function pickProfileFields(source: object, fields: readonly string[]): Partial<AutomationProfile> {
+  const record = source as Record<string, unknown>;
+  const picked: Record<string, unknown> = {};
+  for (const field of fields) {
+    if (Object.prototype.hasOwnProperty.call(record, field) && record[field] !== undefined) {
+      picked[field] = record[field];
+    }
+  }
+  return picked as Partial<AutomationProfile>;
+}
+
+function mergeAcceptedProfileFields(
+  current: AutomationProfile | null,
+  response: AutomationProfile,
+  fields: readonly string[],
+): AutomationProfile | null {
+  if (!current) return response;
+  const patch = pickProfileFields(response, fields);
+  return Object.keys(patch).length > 0 ? { ...current, ...patch } : current;
+}
 
 function supervisionModeOf(info: Pick<AutomationProfile, "auto_supervision_mode" | "auto_supervision_messages"> | null | undefined): string | undefined {
   if (typeof info?.auto_supervision_mode === "string") return info.auto_supervision_mode;
@@ -143,19 +206,14 @@ function supervisionModeOf(info: Pick<AutomationProfile, "auto_supervision_mode"
   return undefined;
 }
 
-function agentCardSupervisionOf(info: Pick<AutomationProfile, "agent_card_supervision" | "agent_cards_to_owner"> | null | undefined): string | undefined {
-  if (typeof info?.agent_card_supervision === "string") return info.agent_card_supervision;
-  if (typeof info?.agent_cards_to_owner === "boolean") return info.agent_cards_to_owner ? "off" : "all";
-  return undefined;
-}
-
 export interface AutomationPageProps {
   manager?: string;
   onTriageModel: () => void;
   onOpenAdmission?: () => void;
+  onAssistantProfile?: (manager: string, profile: Record<string, unknown>) => void;
 }
 
-export function AutomationPage({ manager, onTriageModel, onOpenAdmission }: AutomationPageProps) {
+export function AutomationPage({ manager, onTriageModel, onOpenAdmission, onAssistantProfile }: AutomationPageProps) {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner);
   return (
     <ConfigurationManager manager={manager}>
@@ -166,6 +224,7 @@ export function AutomationPage({ manager, onTriageModel, onOpenAdmission }: Auto
           owner={owner}
           onTriageModel={onTriageModel}
           onOpenAdmission={onOpenAdmission}
+          onAssistantProfile={onAssistantProfile}
         />
       )}
     </ConfigurationManager>
@@ -177,11 +236,13 @@ function AutomationPageInner({
   owner,
   onTriageModel,
   onOpenAdmission,
+  onAssistantProfile,
 }: {
   manager: string;
   owner: string;
   onTriageModel: () => void;
   onOpenAdmission?: () => void;
+  onAssistantProfile?: (manager: string, profile: Record<string, unknown>) => void;
 }) {
   useModuleStates();
   const defaultId = useKnownDefault();
@@ -189,14 +250,28 @@ function AutomationPageInner({
   const pagesAnnounced = useStore((s) => s.features.includes(ASSISTANT_PAGES_FEATURE));
   const machines = useStore((s) => s.machines);
   const readOnlySession = useStore((s) => s.readOnlySession);
+  const publicPlacements = usePublicUIPlacements();
+  const placementCapabilities = usePublicUIPlacementsCapabilities();
+  const timelineTakenOver = placementCapabilities.timelineV2 && Boolean(publicPlacements?.layout.timeline?.adopted);
+  const phoneLayout = useMedia(SHEET_QUERY);
+  const automationPlacements = projectUsageTaskOutcomesRow(publicPlacements, phoneLayout ? "compact" : "regular");
 
+  const taskContracts = useManagerTaskContracts(manager);
   const [info, setInfo] = useState<AutomationProfile | null>(null);
   const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
   const [tasks, setTasks] = useState<Task[] | null>(null);
   const [busyField, setBusyField] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
+  // Monotonic fence for /assistant reads: a GET captured before a newer mutation must not overwrite it.
+  const profileMutationSeqRef = useRef(0);
+  const bumpProfileMutation = useCallback(() => {
+    profileMutationSeqRef.current += 1;
+  }, []);
   const [inboxTwinEnabled, setInboxTwinEnabled] = useState<boolean>();
-  const relayHintId = useId();
+  const fence = useWriteFence(manager);
+  const activeManagerRef = useRef(manager);
+  activeManagerRef.current = manager;
   const inboxSignalsHintId = useId();
   const triageHintId = useId();
 
@@ -208,17 +283,46 @@ function AutomationPageInner({
 
   useEffect(() => {
     const controller = new AbortController();
-    setError("");
+    const readSeq = profileMutationSeqRef.current;
+    const readTicket = fence.stamp();
+    const readSnapshot = fence.snapshotAuthorities();
+    const readAllowed = () => automationProfileReadAllowed(readSeq, profileMutationSeqRef.current, {
+      aborted: controller.signal.aborted,
+      mounted: mountedRef.current,
+      ownerMatches: readTicket.owner === credentialOwner(),
+      managerMatches: readTicket.manager === manager,
+    }) && fence.accepts(readTicket);
+    setLoading(true);
+    // Keep a previous error banner mounted while a retry is in flight; the Retry button shows busy state.
     scopedApi<AutomationProfile>("/assistant", { signal: controller.signal }).then(
-      (r) => { if (!controller.signal.aborted) setInfo(r); },
-      (e) => { if (!controller.signal.aborted) setError(errorText(e)); },
+      (r) => {
+        if (!readAllowed()) {
+          if (!controller.signal.aborted && mountedRef.current
+            && readTicket.owner === credentialOwner() && readTicket.manager === manager) setLoading(false);
+          return;
+        }
+        const accepted = fence.filterAuthoritativeFields(readSnapshot, Object.keys(r));
+        fence.confirmFields(accepted);
+        setInfo((cur) => mergeAcceptedProfileFields(cur, r, accepted));
+        setError("");
+        setLoading(false);
+      },
+      (e) => {
+        if (!readAllowed()) {
+          if (!controller.signal.aborted && mountedRef.current
+            && readTicket.owner === credentialOwner() && readTicket.manager === manager) setLoading(false);
+          return;
+        }
+        setError(plainErrorText(e));
+        setLoading(false);
+      },
     );
     scopedApi<{ tasks: Task[] }>("/assistant/tasks", { signal: controller.signal }).then(
-      (r) => { if (!controller.signal.aborted) setTasks(r.tasks ?? []); },
-      () => { if (!controller.signal.aborted) setTasks([]); },
+      (r) => { if (!controller.signal.aborted && fence.accepts(readTicket)) setTasks(r.tasks ?? []); },
+      () => { if (!controller.signal.aborted && fence.accepts(readTicket)) setTasks([]); },
     );
     return () => controller.abort();
-  }, [scopedApi, reload]);
+  }, [scopedApi, reload, fence, manager]);
 
   const patchOptimistic = useCallback(
     async (
@@ -227,27 +331,56 @@ function AutomationPageInner({
       opts?: { refresh?: boolean; confirmKey?: keyof AutomationProfile; unconfirmedKey?: string },
     ) => {
       if (busyField) return;
+      const snapshot = fence.snapshotAuthorities();
+      const fields = Object.keys(body);
+      const ticket = fence.begin("automation", fields);
+      if (!ticket) return;
       const before = info;
       setBusyField(field);
+      bumpProfileMutation();
       setInfo((cur) => (cur ? { ...cur, ...body } : cur));
       try {
         const r = await scopedApi<AutomationProfile>("/assistant", { method: "PUT", json: body });
+        if (!fence.accepts(ticket)) return;
         if (opts?.confirmKey) {
           const expected = body[opts.confirmKey];
-          if ((r.manager && r.manager !== manager) || r[opts.confirmKey] !== expected) {
+          if ((r.manager && r.manager !== ticket.manager) || r[opts.confirmKey] !== expected) {
             throw new Error(t(opts.unconfirmedKey ?? "settings-assistantsettings.save_failed", { error: "" }));
           }
         }
-        setInfo((cur) => (cur ? { ...cur, ...r } : r));
+        if (owner === credentialOwner()) clearCompactionWriteRefused(ticket.manager);
+        const accepted = fence.filterAuthoritativeFields(snapshot, Object.keys(r), ticket);
+        fence.confirmFields(accepted);
+        setInfo((cur) => mergeAcceptedProfileFields(cur, r, accepted));
         if (opts?.refresh) void Promise.resolve(refreshAssistant()).catch(() => {});
       } catch (e) {
-        setInfo(before);
-        toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+        if (!fence.accepts(ticket)) return;
+        if (before) {
+          setInfo((cur) => {
+            if (!cur) return before;
+            let next = cur;
+            let changed = false;
+            for (const [key, optimisticValue] of Object.entries(body)) {
+              const profileKey = key as keyof AutomationProfile;
+              if (fence.shouldRollback(next[profileKey], optimisticValue, ticket, key)) {
+                if (!changed) next = { ...cur };
+                (next as Record<string, unknown>)[key] = before[profileKey];
+                changed = true;
+              }
+            }
+            return changed ? next : cur;
+          });
+        } else {
+          setInfo(before);
+        }
+        toast(t("settings-assistantsettings.save_failed", { error: plainErrorText(e) }), "error");
       } finally {
-        setBusyField(null);
+        bumpProfileMutation();
+        if (fence.accepts(ticket)) setBusyField(null);
+        fence.finish(ticket);
       }
     },
-    [busyField, info, manager, scopedApi],
+    [busyField, info, manager, owner, scopedApi, fence],
   );
 
   const patchConfirmed = useCallback(
@@ -257,21 +390,35 @@ function AutomationPageInner({
       isConfirmed: (r: AutomationProfile) => boolean,
       unconfirmedKey: string,
       opts?: { refresh?: boolean },
-    ) => {
-      if (busyField) return;
+    ): Promise<boolean> => {
+      if (busyField) return false;
+      const snapshot = fence.snapshotAuthorities();
+      const fields = Object.keys(body);
+      const ticket = fence.begin("automation", fields);
+      if (!ticket) return false;
       setBusyField(field);
+      bumpProfileMutation();
       try {
         const r = await scopedApi<AutomationProfile>("/assistant", { method: "PUT", json: body });
-        if (r.manager !== manager || !isConfirmed(r)) throw new Error(t(unconfirmedKey));
-        setInfo((cur) => (cur ? { ...cur, ...r } : r));
+        if (!fence.accepts(ticket)) return false;
+        if (r.manager !== ticket.manager || !isConfirmed(r)) throw new Error(t(unconfirmedKey));
+        if (owner === credentialOwner()) clearCompactionWriteRefused(ticket.manager);
+        const accepted = fence.filterAuthoritativeFields(snapshot, Object.keys(r), ticket);
+        fence.confirmFields(accepted);
+        setInfo((cur) => mergeAcceptedProfileFields(cur, r, accepted));
         if (opts?.refresh) void Promise.resolve(refreshAssistant()).catch(() => {});
+        return true;
       } catch (e) {
-        toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+        if (!fence.accepts(ticket)) return false;
+        toast(t("settings-assistantsettings.save_failed", { error: plainErrorText(e) }), "error");
+        return false;
       } finally {
-        setBusyField(null);
+        bumpProfileMutation();
+        if (fence.accepts(ticket)) setBusyField(null);
+        fence.finish(ticket);
       }
     },
-    [busyField, manager, scopedApi],
+    [busyField, manager, owner, scopedApi, fence],
   );
 
   const saveRotation = async (field: RotationField, value: boolean | number) => {
@@ -284,66 +431,191 @@ function AutomationPageInner({
   };
 
   const saveAutoCompact = async (patch: AutoCompactProfile) => {
-    const saved = await scopedApi<AutomationProfile>("/assistant", { method: "PUT", json: patch });
-    if (saved.manager !== manager) throw new Error(t("settings-autocompact.wrong_assistant"));
-    const fields = Object.keys(patch) as (keyof AutoCompactProfile)[];
-    const confirmed = Object.fromEntries(fields.map((f) => [f, saved[f]]));
-    setInfo((cur) => (cur ? { ...cur, ...confirmed } : cur));
-    return saved;
+    const snapshot = fence.snapshotAuthorities();
+    const ticket = fence.begin("automation", Object.keys(patch));
+    if (!ticket) return null as unknown as AutoCompactProfile;
+    bumpProfileMutation();
+    try {
+      const saved = await scopedApi<AutomationProfile>("/assistant", { method: "PUT", json: patch });
+      if (!saved || typeof saved !== "object" || Array.isArray(saved)) {
+        return saved as unknown as AutoCompactProfile;
+      }
+      if (saved.manager !== ticket.manager) throw new Error(t("settings-autocompact.wrong_assistant"));
+      const confirmed = extractConfirmedCompactionFields(patch, saved);
+      const accepted = fence.filterAuthoritativeFields(snapshot, Object.keys(confirmed), ticket);
+      if (fence.accepts(ticket) && accepted.length > 0) {
+        const acceptedPatch = pickProfileFields(confirmed, accepted);
+        fence.confirmFields(accepted);
+        setInfo((cur) => (cur ? { ...cur, ...acceptedPatch } : cur));
+      }
+      return saved;
+    } finally {
+      bumpProfileMutation();
+      fence.finish(ticket);
+    }
   };
 
   const saveWorkspaceCleanupRetention = async (value: string) => {
     if (readOnly || busyField || !info) return;
     if (value === resolveWorkspaceCleanupRetention(info.workspace_cleanup_retention)) return;
+    const field = "workspace_cleanup_retention";
+    const snapshot = fence.snapshotAuthorities();
+    const ticket = fence.begin("automation", [field]);
+    if (!ticket) return;
     const previous = info.workspace_cleanup_retention;
-    setBusyField("workspace_cleanup_retention");
+    setBusyField(field);
+    bumpProfileMutation();
     setInfo((cur) => (cur ? { ...cur, workspace_cleanup_retention: value } : cur));
     try {
       const r = await scopedApi<AutomationProfile>("/assistant", {
         method: "PUT",
         json: { workspace_cleanup_retention: value },
       });
-      if (!mountedRef.current) return;
-      if (r.manager !== manager || r.workspace_cleanup_retention !== value) {
+      if (!fence.accepts(ticket)) return;
+      if (r.manager !== ticket.manager || r.workspace_cleanup_retention !== value) {
         throw new Error(t("settings-assistantsettings.workspace_cleanup_retention_unconfirmed"));
       }
-      setInfo((cur) => (cur ? { ...cur, workspace_cleanup_retention: r.workspace_cleanup_retention } : cur));
+      const accepted = fence.filterAuthoritativeFields(snapshot, [field], ticket);
+      if (accepted.includes(field)) {
+        fence.confirmFields(accepted);
+        setInfo((cur) => (cur ? { ...cur, workspace_cleanup_retention: r.workspace_cleanup_retention } : cur));
+      }
     } catch (e) {
-      if (!mountedRef.current) return;
-      setInfo((cur) => (cur ? { ...cur, workspace_cleanup_retention: previous } : cur));
-      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+      if (!fence.accepts(ticket)) return;
+      setInfo((cur) => (cur && fence.shouldRollback(cur.workspace_cleanup_retention, value, ticket, field)
+        ? { ...cur, workspace_cleanup_retention: previous }
+        : cur));
+      toast(t("settings-assistantsettings.save_failed", { error: plainErrorText(e) }), "error");
     } finally {
-      if (mountedRef.current) setBusyField(null);
+      bumpProfileMutation();
+      if (fence.accepts(ticket)) setBusyField(null);
+      fence.finish(ticket);
+    }
+  };
+
+  const saveWorkspaceCleanupPolicy = async (patch: WorkspaceCleanupPolicyPatch) => {
+    if (readOnly || busyField || !info) return;
+    const key = "workspace_reclaim_on_pr_merged" in patch ? "workspace_reclaim_on_pr_merged" : "workspace_reclaim_on_archive";
+    const value = patch[key as keyof WorkspaceCleanupPolicyPatch];
+    const snapshot = fence.snapshotAuthorities();
+    const ticket = fence.begin("automation", [key]);
+    if (!ticket) return;
+    const previous = info[key];
+    setBusyField(key);
+    bumpProfileMutation();
+    setInfo((cur) => (cur ? { ...cur, ...patch } : cur));
+    try {
+      const r = await scopedApi<AutomationProfile>("/assistant", {
+        method: "PUT",
+        json: patch,
+      });
+      if (!fence.accepts(ticket)) return;
+      if (r.manager !== ticket.manager || r[key] !== value) {
+        throw new Error(t("settings-assistantsettings.workspace_reclaim_policy_unconfirmed"));
+      }
+      const accepted = fence.filterAuthoritativeFields(snapshot, [key], ticket);
+      if (accepted.includes(key)) {
+        fence.confirmFields(accepted);
+        setInfo((cur) => (cur ? { ...cur, [key]: r[key] } : cur));
+      }
+    } catch (e) {
+      if (!fence.accepts(ticket)) return;
+      setInfo((cur) => (cur && fence.shouldRollback(cur[key], value, ticket, key) ? { ...cur, [key]: previous } : cur));
+      toast(t("settings-assistantsettings.save_failed", { error: plainErrorText(e) }), "error");
+    } finally {
+      bumpProfileMutation();
+      if (fence.accepts(ticket)) setBusyField(null);
+      fence.finish(ticket);
     }
   };
 
   const saveDigest = async (patch: SupervisionDigestPatch) => {
     if (readOnly || busyField || !info) return;
+    const snapshot = fence.snapshotAuthorities();
+    const fields = Object.keys(patch);
+    const ticket = fence.begin("automation", fields);
+    if (!ticket) return;
     const previous = info;
     setBusyField("supervision_digest");
+    bumpProfileMutation();
     setInfo((cur) => (cur ? { ...cur, ...patch } : cur));
     try {
       const r = await scopedApi<AutomationProfile>("/assistant", { method: "PUT", json: patch });
-      if (!mountedRef.current) return;
-      if (r.manager !== manager || Object.entries(patch).some(([key, value]) => r[key as keyof AutomationProfile] !== value)) {
+      if (!fence.accepts(ticket)) return;
+      if (r.manager !== ticket.manager || Object.entries(patch).some(([key, value]) => r[key as keyof AutomationProfile] !== value)) {
         throw new Error(t("settings-assistantsettings.supervision_digest_unconfirmed"));
       }
-      setInfo((cur) => (cur ? { ...cur, ...r } : r));
+      const accepted = fence.filterAuthoritativeFields(snapshot, Object.keys(r), ticket);
+      fence.confirmFields(accepted);
+      setInfo((cur) => mergeAcceptedProfileFields(cur, r, accepted));
     } catch (e) {
-      if (!mountedRef.current) return;
-      setInfo(previous);
-      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+      if (!fence.accepts(ticket)) return;
+      setInfo((cur) => {
+        if (!cur) return previous;
+        let next = cur;
+        let changed = false;
+        for (const [key, optimisticValue] of Object.entries(patch)) {
+          const profileKey = key as keyof AutomationProfile;
+          if (fence.shouldRollback(next[profileKey], optimisticValue, ticket, key)) {
+            if (!changed) next = { ...cur };
+            (next as Record<string, unknown>)[key] = previous[profileKey];
+            changed = true;
+          }
+        }
+        return changed ? next : cur;
+      });
+      toast(t("settings-assistantsettings.save_failed", { error: plainErrorText(e) }), "error");
     } finally {
-      if (mountedRef.current) setBusyField(null);
+      bumpProfileMutation();
+      if (fence.accepts(ticket)) setBusyField(null);
+      fence.finish(ticket);
     }
   };
 
   const [autonomousConfirmOpen, setAutonomousConfirmOpen] = useState(false);
   const mountedRef = useRef(true);
-  useEffect(() => {
+  useLayoutEffect(() => {
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
   }, []);
+
+  const applyChildSaved = useCallback((
+    targetManager: string,
+    targetOwner: string,
+    fields: readonly string[],
+    saved: Record<string, unknown>,
+  ) => {
+    if (!mountedRef.current) return;
+    if (targetOwner !== credentialOwner()) return;
+    if (targetManager !== activeManagerRef.current || targetManager !== manager) return;
+    if (typeof saved.manager === "string" && saved.manager !== targetManager) return;
+    const patch = pickProfileFields(saved, fields);
+    const written = Object.keys(patch);
+    if (written.length === 0) return;
+    fence.confirmFields(written);
+    bumpProfileMutation();
+    setInfo((current) => (current && (current.manager === undefined || current.manager === targetManager)
+      ? { ...current, ...patch }
+      : current));
+  }, [bumpProfileMutation, fence, manager]);
+
+  // Apply confirmed compaction writes settled by a previous unmounted instance for the same credential + assistant.
+  useEffect(() => {
+    return subscribeCompactionConfirmed(manager, (confirmed) => {
+      applyChildSaved(manager, owner, Object.keys(confirmed), confirmed as unknown as Record<string, unknown>);
+    });
+  }, [manager, owner, applyChildSaved]);
+
+  // Share the verified target-assistant profile with SettingsV2Shell ("Modified only" filter) and clear stale 403s
+  // only when the Hub explicitly reports writable again.
+  useEffect(() => {
+    if (!info || info.manager !== manager || owner !== credentialOwner()) return;
+    const caps = info as { writable?: boolean; read_only?: boolean };
+    if (caps.writable === true || caps.read_only === false) {
+      clearCompactionWriteRefused(manager);
+    }
+    onAssistantProfile?.(manager, info as unknown as Record<string, unknown>);
+  }, [info, manager, owner, onAssistantProfile]);
 
   const chooseOrchestrationPolicy = async (policy: OrchestrationPolicy) => {
     if (busyField || policy === info?.orchestration_policy) return;
@@ -361,13 +633,13 @@ function AutomationPageInner({
 
   const confirmAutonomousPolicy = async () => {
     if (busyField) return;
-    await patchConfirmed(
+    const saved = await patchConfirmed(
       "orchestration_policy",
       { orchestration_policy: "autonomous", confirm_autonomous: true },
       (r) => r.orchestration_policy === "autonomous",
       "settings-assistantsettings.orchestration_policy_unconfirmed",
     );
-    if (mountedRef.current) setAutonomousConfirmOpen(false);
+    if (saved && mountedRef.current && owner === credentialOwner()) setAutonomousConfirmOpen(false);
   };
 
   const onCount = tasks?.filter((tk) => tk.enabled).length ?? 0;
@@ -375,10 +647,7 @@ function AutomationPageInner({
   const inboxForwardHref = `${integrationHref({ kind: "data-flow", tab: "rules" }, manager)}#inbox-todo-forward`;
   const openTaskWorkspace = () => navigate(integrationHref({ kind: "builtin_module", id: "task-workspace" }, manager));
 
-  const agentCardSupervision = agentCardSupervisionOf(info);
-  const agentCardChoices: readonly string[] = typeof info?.agent_card_supervision === "string"
-    ? AGENT_CARD_SUPERVISION_SCOPES
-    : LEGACY_AGENT_CARD_SUPERVISION_SCOPES;
+  const hasAgentRouting = typeof info?.agent_card_supervision === "string" || typeof info?.agent_cards_to_owner === "boolean";
   const supervisionMode = supervisionModeOf(info);
   const routineMessagesOff = supervisionMode !== undefined && supervisionMode !== "all";
   const supervisionChoices: readonly string[] = typeof info?.auto_supervision_mode === "string"
@@ -389,18 +658,22 @@ function AutomationPageInner({
     || (typeof info?.cache_keepalive_minutes === "number" && info.cache_keepalive_minutes !== CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_minutes)
     || (typeof info?.cache_keepalive_max === "number" && info.cache_keepalive_max !== CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_max);
   const workGuideCustomized = info?.work_guide === false;
+  const deliveryAuthNeedsAttention = info?.delivery_gate !== undefined && info.delivery_gate !== "off"
+    && (githubAuthStatus?.state === "missing" || githubAuthStatus?.state === "error");
 
   const hasAgentFollowUp = Boolean(
     info && (
       supportsAgentAutoNaming(info)
       || typeof info.agent_tasks === "boolean"
       || typeof info.close_ended_terminals === "boolean"
-      || agentCardSupervision !== undefined
+      || hasAgentRouting
       || typeof info.inbox_signals === "boolean"
       || typeof info.inbox_todo_forward === "boolean"
       || typeof info.idle_close_hours === "number"
       || typeof info.done_close_minutes === "number"
       || typeof info.archive_closed_days === "number"
+      || typeof info.keep_open_pr_sessions === "boolean"
+      || typeof info.archive_merged_pr_hours === "number"
     ),
   );
 
@@ -421,7 +694,6 @@ function AutomationPageInner({
   );
 
   const readOnly = !info || info.manager !== manager;
-  const relayNeedsBackground = info?.main_background_folded === false;
   const inboxSignalsNeedTwin = inboxTwinEnabled === false;
 
   return (
@@ -429,7 +701,7 @@ function AutomationPageInner({
       {error && (
         <div className="mb-4 flex items-center gap-3 rounded-card bg-surface px-4 py-3 shadow-card">
           <p role="alert" className="min-w-0 flex-1 break-words text-meta text-red">{error}</p>
-          <Button tone="secondary" icon="retry" onClick={() => setReload((n) => n + 1)}>
+          <Button tone="secondary" icon="retry" busy={loading} onClick={() => setReload((n) => n + 1)}>
             {t("settings-assistantsettings.retry")}
           </Button>
         </div>
@@ -465,16 +737,43 @@ function AutomationPageInner({
         />
         <PageBoundary page="inbox-twin">
           <Suspense fallback={<div className="px-4 py-3"><Loading /></div>}>
-            <InboxTwinSettings manager={manager} bare onEnabledChange={setInboxTwinEnabled} />
+            <InboxTwinSettings manager={manager} bare onEnabledChange={(enabled) => {
+              if (!mountedRef.current || owner !== credentialOwner() || manager !== activeManagerRef.current) return;
+              setInboxTwinEnabled(enabled);
+            }} />
           </Suspense>
         </PageBoundary>
       </Group>
 
-      <ParkWatchAutoApprove manager={manager} profile={info} onSaved={(saved) => setInfo((current) => current ? { ...current, ...saved } : current)} />
-      <WatchStallSettings manager={manager} profile={info} onSaved={(saved) => setInfo((current) => current ? { ...current, ...saved } : current)} />
+      {typeof info?.permission_tier === "string" && info.permission_tier !== "" ? (
+        <Group title={t("settings-park-watch.title")}>
+          <Row
+            anchor="park-watch-auto-approve"
+            label={t("settings-park-watch.auto_approve")}
+            hint={t("settings-agent-permissions.unified_managed_hint")}
+            wrapHint
+            wrapLabel
+            onClick={() => navigate(`${settingsHref("safety", null, false, manager)}#${CODING_AGENT_PERMISSION_ANCHOR}`)}
+          >
+            <span className="text-submeta text-ink-2">{agentApprovalModeTitle(info.permission_tier)}</span>
+          </Row>
+        </Group>
+      ) : (
+        <ParkWatchAutoApprove manager={manager} profile={info} onSaved={(saved) => {
+          applyChildSaved(manager, owner, ["park_watch_auto_approve"], saved as unknown as Record<string, unknown>);
+        }} />
+      )}
+      <WatchStallSettings manager={manager} profile={info} onSaved={(saved) => {
+        applyChildSaved(manager, owner, [
+          "watch_stall_guard",
+          "watch_max_wait_minutes",
+          "watch_stall_after_minutes",
+          "watch_stall_escalate_minutes",
+        ], saved as unknown as Record<string, unknown>);
+      }} />
 
       {/* 2. Conversation & follow-up flow: consolidates legacy single-switch cards & footers */}
-      {!info && !error ? (
+      {loading && !info && !error ? (
         <Group title={t("settings-v2.section_conversation_flow")} anchor="quiet-tasks">
           <div className="px-4 py-3"><Loading /></div>
         </Group>
@@ -493,46 +792,51 @@ function AutomationPageInner({
               label={t("settings-assistantsettings.quiet_tasks")}
             />
           </Row>
-          <Row
-            anchor="background-folded"
-            label={t("settings-assistantsettings.background_folded")}
-            hint={t("settings-assistantsettings.background_folded_footer")}
-            wrapHint
-            wrapLabel
-          >
-            <Switch
-              on={info.main_background_folded ?? true}
-              disabled={busyField === "main_background_folded"}
-              onChange={(on) => void patchOptimistic("main_background_folded", { main_background_folded: on }, { refresh: true })}
-              label={t("settings-assistantsettings.background_folded")}
-            />
-          </Row>
-          {typeof info.fold_routine_relay_replies === "boolean" && (
+          {!timelineTakenOver && (
             <Row
-              anchor="relay-replies"
-              label={t("settings-assistantsettings.relay_replies")}
-              hint={t(relayNeedsBackground ? "settings-assistantsettings.relay_replies_inactive_hint" : "settings-assistantsettings.relay_replies_footer")}
-              hintId={relayHintId}
-              indented
-              muted={relayNeedsBackground}
+              anchor="background-folded"
+              label={t("settings-assistantsettings.background_folded")}
+              hint={t("settings-assistantsettings.background_folded_footer")}
               wrapHint
               wrapLabel
             >
               <Switch
-                on={info.fold_routine_relay_replies}
-                disabled={busyField === "fold_routine_relay_replies"}
-                className={relayNeedsBackground ? "opacity-60" : undefined}
-                describedBy={relayHintId}
-                onChange={(on) => void patchConfirmed(
-                  "fold_routine_relay_replies",
-                  { fold_routine_relay_replies: on },
-                  (r) => r.fold_routine_relay_replies === on,
-                  "settings-assistantsettings.relay_unconfirmed",
-                  { refresh: true },
-                )}
-                label={t("settings-assistantsettings.relay_replies")}
+                on={info.main_background_folded ?? true}
+                disabled={busyField === "main_background_folded"}
+                onChange={(on) => void patchOptimistic("main_background_folded", { main_background_folded: on }, { refresh: true })}
+                label={t("settings-assistantsettings.background_folded")}
               />
             </Row>
+          )}
+          {typeof info.main_background_to_notifications === "boolean" && (
+            <div>
+              <Row
+                anchor="main-background-to-notifications"
+                label={t("settings-assistantsettings.main_background_to_notifications")}
+                hint={t("settings-assistantsettings.main_background_to_notifications_footer")}
+                wrapHint
+                wrapLabel
+              >
+                <Switch
+                  on={info.main_background_to_notifications}
+                  disabled={readOnlySession || readOnly || busyField === "main_background_to_notifications"}
+                  onChange={(on) => {
+                    if (readOnlySession || readOnly) return;
+                    void patchConfirmed(
+                      "main_background_to_notifications",
+                      { main_background_to_notifications: on },
+                      (r) => r.main_background_to_notifications === on,
+                      "settings-assistantsettings.main_background_to_notifications_unconfirmed",
+                      { refresh: true },
+                    );
+                  }}
+                  label={t("settings-assistantsettings.main_background_to_notifications")}
+                />
+              </Row>
+              <div className="px-4 pb-3 pt-0.5">
+                <MainBackgroundDetachPreview enabled={info.main_background_to_notifications} />
+              </div>
+            </div>
           )}
           {/* Unified follow-up delivery mode across Assistant and Agents (#32511): false = Queue (default), true = Steer. */}
           {typeof info.interject_background === "boolean" && (
@@ -646,7 +950,9 @@ function AutomationPageInner({
           )}
           {info.auto_fresh_segment && (
             <AutoFreshSegmentControl key={manager} manager={manager} value={info.auto_fresh_segment} disabled={readOnlySession || readOnly}
-              onSaved={(setting) => setInfo((current) => current && { ...current, auto_fresh_segment: setting })} />
+              onSaved={(setting) => {
+                applyChildSaved(manager, owner, ["auto_fresh_segment"], { auto_fresh_segment: setting });
+              }} />
           )}
         </Group>
       )}
@@ -693,10 +999,45 @@ function AutomationPageInner({
               <option value="prefer-new">{t("settings-assistantsettings.workspace_prefer_new")}</option>
             </select>
           </Row>
+          {info.agent_reply_wake_default && (
+            <Row
+              anchor="reply-wake-default"
+              label={t("settings-assistantsettings.reply_wake_default")}
+              hint={t("settings-assistantsettings.reply_wake_default_hint")}
+              wrapHint
+              stackOnNarrow
+            >
+              <select
+                aria-label={t("settings-assistantsettings.reply_wake_default")}
+                value={info.agent_reply_wake_default}
+                disabled={readOnly || busyField === "agent_reply_wake_default"}
+                className={cx(settingsFieldClass, "w-full sm:w-auto")}
+                onChange={(e) => {
+                  const val = e.target.value as "immediate" | "deferred" | "none";
+                  void patchConfirmed(
+                    "agent_reply_wake_default",
+                    { agent_reply_wake_default: val },
+                    (r) => r.agent_reply_wake_default === val,
+                    "settings-assistantsettings.reply_wake_unconfirmed",
+                  );
+                }}
+              >
+                <option value="immediate">{t("settings-assistantsettings.reply_wake_immediate")}</option>
+                <option value="deferred">{t("settings-assistantsettings.reply_wake_deferred")}</option>
+                <option value="none">{t("settings-assistantsettings.reply_wake_none")}</option>
+              </select>
+            </Row>
+          )}
           <WorkspaceCleanupRetentionRow
             value={info.workspace_cleanup_retention}
+            reclaimOnPRMerged={info.workspace_reclaim_on_pr_merged}
+            reclaimOnArchive={info.workspace_reclaim_on_archive}
             disabled={readOnly || busyField === "workspace_cleanup_retention"}
+            policyDisabled={readOnly || busyField === "workspace_reclaim_on_pr_merged" || busyField === "workspace_reclaim_on_archive"}
+            manager={manager}
+            machines={machines}
             onChange={(val) => void saveWorkspaceCleanupRetention(val)}
+            onPolicyChange={(patch) => void saveWorkspaceCleanupPolicy(patch)}
           />
           <TaskTrust manager={manager} machineName={(id) => machines.find((m) => m.id === id)?.name || id} />
           {onOpenAdmission && (
@@ -710,7 +1051,7 @@ function AutomationPageInner({
             />
           )}
           {moduleById("task-workspace") && !moduleSwitchedOff("task-workspace") && (
-            info.tasks_kernel === true && moduleOn("task-workspace", undefined, manager) ? (
+            taskContracts && moduleOn("task-workspace", undefined, manager) ? (
               <Row
                 anchor="task-workspace-moved"
                 label={t("settings-assistantsettings.task_workspace_moved_label")}
@@ -718,7 +1059,7 @@ function AutomationPageInner({
                 wrapHint
                 onClick={openTaskWorkspace}
               />
-            ) : typeof info.tasks_kernel === "boolean" && !readOnly ? (
+            ) : taskContracts && !readOnly ? (
               <Row
                 anchor="task-workspace-enable"
                 label={t("settings-assistantsettings.task_workspace_enable_label")}
@@ -735,7 +1076,7 @@ function AutomationPageInner({
         <PageBoundary page="workspace-naming">
           <Suspense
             fallback={(
-              <Group anchor="workspace-naming" title={t("workspace-naming.title")}>
+              <Group anchor="workspace-naming" title={t("workspace-naming.title")} collapsible>
                 <div className="px-4 py-3"><Loading /></div>
               </Group>
             )}
@@ -746,6 +1087,7 @@ function AutomationPageInner({
               version={info.workspace_naming_version}
               title={t("workspace-naming.title")}
               anchor="workspace-naming"
+              collapsible
             />
           </Suspense>
         </PageBoundary>
@@ -755,19 +1097,27 @@ function AutomationPageInner({
         <TaskAttentionSettingsCard
           manager={manager}
           initialSettings={info}
-          onPrefsSaved={(patch) => setInfo((cur) => (cur ? { ...cur, ...patch } : cur))}
+          onPrefsSaved={(patch) => {
+            applyChildSaved(manager, owner, Object.keys(patch), patch as unknown as Record<string, unknown>);
+          }}
         />
       )}
 
       {/* 4. Agent follow-up & lifecycle */}
       {hasAgentFollowUp && info && (
-        <Group anchor="agents" title={t("settings-assistantsettings.agents_title")}>
+        <Group anchor="agents" title={t("settings-assistantsettings.agents_title")} collapsible>
           {supportsAgentAutoNaming(info) && (
             <AgentAutoNaming
               info={info}
               manager={manager}
               owner={owner}
-              onSaved={(p) => setInfo((cur) => (cur ? { ...cur, ...p } : cur))}
+              onSaved={(p) => {
+                applyChildSaved(manager, owner, [
+                  "agent_auto_naming",
+                  "agent_auto_naming_max",
+                  "agent_auto_naming_interval_hours",
+                ], p as unknown as Record<string, unknown>);
+              }}
             />
           )}
           {typeof info.agent_tasks === "boolean" && (
@@ -813,42 +1163,15 @@ function AutomationPageInner({
               />
             </Row>
           )}
-          {agentCardSupervision !== undefined && (
+          {hasAgentRouting && (
             <Row
               anchor="agent-card-supervision"
-              label={t("settings-assistantsettings.agent_card_supervision")}
-              hint={t("settings-assistantsettings.agent_card_supervision_hint")}
+              label={t("settings-agent-approval-routing.title")}
+              hint={t("settings-agent-approval-routing.open_permissions")}
               wrapHint
-              stackOnNarrow
-            >
-              <select
-                aria-label={t("settings-assistantsettings.agent_card_supervision")}
-                value={agentCardSupervision}
-                disabled={readOnly || busyField === "agent_card_supervision"}
-                className={settingsFieldClass}
-                onChange={(e) => {
-                  const scope = e.target.value;
-                  const body = typeof info.agent_card_supervision === "string"
-                    ? { agent_card_supervision: scope }
-                    : { agent_cards_to_owner: scope === "off" };
-                  void patchConfirmed(
-                    "agent_card_supervision",
-                    body,
-                    (r) => agentCardSupervisionOf(r) === scope,
-                    "settings-assistantsettings.agent_card_supervision_unconfirmed",
-                  );
-                }}
-              >
-                {!agentCardChoices.includes(agentCardSupervision) && (
-                  <option value={agentCardSupervision} disabled>{agentCardSupervision}</option>
-                )}
-                {agentCardChoices.map((scope) => (
-                  <option key={scope} value={scope}>
-                    {t(`settings-assistantsettings.agent_card_supervision_${scope}`)}
-                  </option>
-                ))}
-              </select>
-            </Row>
+              wrapLabel
+              onClick={() => navigate(settingsHref("safety", null, false, manager) + "#agent-approval-routing")}
+            />
           )}
           {typeof info.inbox_signals === "boolean" && (
             <Row
@@ -946,12 +1269,42 @@ function AutomationPageInner({
               <span className="whitespace-nowrap">{t("settings-assistantsettings.archive_closed_unit")}</span>
             </Row>
           )}
+          {typeof info.keep_open_pr_sessions === "boolean" && (
+            <Row
+              label={t("settings-assistantsettings.keep_open_pr_sessions")}
+              hint={t("settings-assistantsettings.keep_open_pr_sessions_hint")}
+              wrapHint
+            >
+              <Switch
+                on={info.keep_open_pr_sessions}
+                disabled={busyField === "keep_open_pr_sessions"}
+                onChange={(on) => void patchOptimistic("keep_open_pr_sessions", { keep_open_pr_sessions: on })}
+                label={t("settings-assistantsettings.keep_open_pr_sessions")}
+              />
+            </Row>
+          )}
+          {typeof info.archive_merged_pr_hours === "number" && (
+            <Row
+              label={t("settings-assistantsettings.archive_merged_pr")}
+              hint={t("settings-assistantsettings.archive_merged_pr_hint")}
+              wrapHint
+            >
+              <IntegerField
+                value={info.archive_merged_pr_hours}
+                max={MAX_MERGED_PR_HOURS}
+                label={t("settings-assistantsettings.archive_merged_pr")}
+                disabled={busyField === "archive_merged_pr_hours"}
+                onCommit={(hours) => void patchOptimistic("archive_merged_pr_hours", { archive_merged_pr_hours: hours })}
+              />
+              <span className="whitespace-nowrap">{t("settings-assistantsettings.archive_merged_pr_unit")}</span>
+            </Row>
+          )}
         </Group>
       )}
 
       {/* 5. Flat supervision & orchestration (no nested Advanced Disclosure wrapper) */}
       {hasSupervision && info && (
-        <Group anchor="advanced-automation" title={t("settings-v2.section_supervision")}>
+        <Group anchor="advanced-automation" title={t("settings-v2.section_supervision")} collapsible reveal={deliveryAuthNeedsAttention}>
           {typeof info.main_supervises_own_tasks === "boolean" && (
             <Row
               anchor="main-supervises"
@@ -1172,7 +1525,18 @@ function AutomationPageInner({
               />
             </Row>
           )}
-          {typeof info.orchestration_policy === "string" && (
+          {typeof info.permission_tier === "string" && info.permission_tier !== "" ? (
+            <Row
+              anchor="orchestration-policy"
+              label={t("settings-assistantsettings.orchestration_policy")}
+              hint={t("settings-agent-permissions.unified_managed_hint")}
+              wrapHint
+              wrapLabel
+              onClick={() => navigate(`${settingsHref("safety", null, false, manager)}#${CODING_AGENT_PERMISSION_ANCHOR}`)}
+            >
+              <span className="text-submeta text-ink-2">{agentApprovalModeTitle(info.permission_tier)}</span>
+            </Row>
+          ) : typeof info.orchestration_policy === "string" && (
             <OrchestrationPolicyRow
               value={info.orchestration_policy}
               notice={info.orchestration_policy_notice}
@@ -1193,6 +1557,32 @@ function AutomationPageInner({
           />
           {/* Opt-in per-tier rework escalation ladder: its own manager-scoped JSON document and save lifecycle (#31963). */}
           <ReworkEscalationCard disabled={readOnly} requester={scopedApi} />
+          {/* Task outcomes in Resources → Token usage: independent of dispatch_mode, off by default (#33451/#33440).
+              The row is itself a hidden-by-default placement entry; the owner reveals it in the Interface Layout
+              editor. The typeof guard keeps old hubs (no field) from rendering it; confirm + rollback stay intact. */}
+          {typeof info.usage_task_outcomes === "boolean" && automationPlacements.usageTaskOutcomesRowVisible && (
+            <Row
+              anchor="usage-task-outcomes"
+              data-ui-placement={SCHEDULES_USAGE_TASK_OUTCOMES}
+              label={t("settings-assistantsettings.usage_task_outcomes")}
+              hint={t("settings-assistantsettings.usage_task_outcomes_hint")}
+              wrapHint
+            >
+              <Switch
+                data-ui-placement={SCHEDULES_USAGE_TASK_OUTCOMES}
+                on={info.usage_task_outcomes}
+                disabled={readOnly || busyField === "usage_task_outcomes"}
+                onChange={placementAction(
+                  phoneLayout ? "compact" : "regular", "core/schedules.automation-toolbar", SCHEDULES_USAGE_TASK_OUTCOMES, "direct",
+                  (on: boolean) => void patchOptimistic("usage_task_outcomes", { usage_task_outcomes: on }, {
+                    confirmKey: "usage_task_outcomes",
+                    unconfirmedKey: "settings-assistantsettings.save_failed",
+                  }),
+                )}
+                label={t("settings-assistantsettings.usage_task_outcomes")}
+              />
+            </Row>
+          )}
           {typeof info.claude_interactive === "boolean" && (
             <Row
               anchor="claude-interactive"
@@ -1276,8 +1666,11 @@ function AutomationPageInner({
       {/* 7. Consolidated session compaction & idle release */}
       {info && (
         <SessionCompactionGroup
+          key={manager}
+          manager={manager}
           profile={info}
-          readOnly={readOnly}
+          readOnly={readOnly || readOnlySession}
+          readOnlySession={readOnlySession}
           onSave={saveAutoCompact}
         />
       )}
@@ -1292,89 +1685,266 @@ function AutomationPageInner({
   );
 }
 
-type CompactDraft = Partial<Record<CompactNumberField, string> & Record<CompactToggleField, boolean>>;
 type CompactFeedback = { kind: "idle" | "saving" | "saved" } | { kind: "error"; text: string };
 
 function SessionCompactionGroup({
+  manager,
   profile,
   readOnly,
+  readOnlySession,
   onSave,
 }: {
+  manager: string;
   profile: AutoCompactProfile;
   readOnly: boolean;
+  readOnlySession: boolean;
   onSave: (patch: AutoCompactProfile) => Promise<AutoCompactProfile>;
 }) {
-  const [draft, setDraft] = useState<CompactDraft>({});
+  const [initialDraft] = useState(() => {
+    const stored = readCompactionDraft(manager);
+    if (!stored) return { draft: {} as CompactDraft, recovered: false };
+    if (!isCompactionSaveInFlight(manager) && !isCompactionDraftDirty(stored.draft, profile, false)) {
+      clearCompactionDraft(manager);
+      return { draft: {} as CompactDraft, recovered: false };
+    }
+    return { draft: stored.draft, recovered: true };
+  });
+  const [draft, setDraft] = useState<CompactDraft>(initialDraft.draft);
+  const [recovered, setRecovered] = useState(initialDraft.recovered);
   const [feedback, setFeedback] = useState<CompactFeedback>({ kind: "idle" });
   const [mainUnsupported, setMainUnsupported] = useState(false);
-  const saving = feedback.kind === "saving";
+  const [writeRefused, setWriteRefused] = useState(() => isCompactionWriteRefused(manager));
+  const [remoteInFlight, setRemoteInFlight] = useState(() => isCompactionSaveInFlight(manager));
+  const draftRef = useRef<CompactDraft>(initialDraft.draft);
+  const profileRef = useRef(profile);
+  profileRef.current = profile;
+  const mainUnsupportedRef = useRef(mainUnsupported);
+  mainUnsupportedRef.current = mainUnsupported;
+  const mountedRef = useRef(true);
+  const savingRef = useRef(false);
+  const selfWritingRef = useRef(false);
+  const formRef = useRef<HTMLFormElement>(null);
+  const localSaving = feedback.kind === "saving";
+  const anySaving = localSaving || remoteInFlight;
+  const effectiveReadOnly = readOnly || writeRefused;
+  const showDraftValues = !readOnly || writeRefused;
 
-  const toggleOn = (field: CompactToggleField) => draft[field] ?? profile[field] ?? true;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Stay synced with cross-instance draft updates, in-flight save leases, and persisted 403 refusal markers.
+  useEffect(() => {
+    return subscribeCompactionDrafts(() => {
+      if (!mountedRef.current) return;
+      setWriteRefused(isCompactionWriteRefused(manager));
+      const inFlight = isCompactionSaveInFlight(manager);
+      setRemoteInFlight(!savingRef.current && inFlight);
+      if (selfWritingRef.current || savingRef.current) return;
+      const latest = readCompactionDraft(manager);
+      if (!latest) {
+        draftRef.current = {};
+        setDraft({});
+        setRecovered(false);
+      } else {
+        const prev = draftRef.current;
+        const changed = !equalCompactionDrafts(prev, latest.draft);
+        draftRef.current = latest.draft;
+        setDraft(latest.draft);
+        if (changed) {
+          const addedOrEdited = Object.entries(latest.draft).some(([k, v]) => prev[k as keyof CompactDraft] !== v);
+          if (addedOrEdited) setRecovered(true);
+        }
+      }
+    });
+  }, [manager]);
+
+  const toggleOn = (field: CompactToggleField) => (showDraftValues ? draft[field] : undefined) ?? profile[field] ?? true;
   const hasToggle = (field: CompactToggleField) => typeof profile[field] === "boolean";
   const hasNumber = (field: CompactNumberField) => field === "main_compact_window" ? !mainUnsupported : typeof profile[field] === "number";
   const canEditNumber = (field: CompactNumberField) => {
     const toggle = COMPACT_TOGGLE_FIELDS.find((key) => field === COMPACT_IDLE_FIELDS[key].minutes || field === COMPACT_IDLE_FIELDS[key].tokens);
-    return !readOnly && hasNumber(field) && (!toggle || toggleOn(toggle));
+    return !effectiveReadOnly && hasNumber(field) && (!toggle || toggleOn(toggle));
   };
   const savedNumber = (field: CompactNumberField) => profile[field] ?? COMPACT_NUMBERS[field].defaultValue;
+  const displayedNumber = (field: CompactNumberField) => {
+    const toggle = COMPACT_TOGGLE_FIELDS.find((key) => field === COMPACT_IDLE_FIELDS[key].minutes || field === COMPACT_IDLE_FIELDS[key].tokens);
+    const keepDraftValue = hasNumber(field) && (!toggle || toggleOn(toggle)) && showDraftValues;
+    return keepDraftValue ? (draft[field] ?? String(savedNumber(field))) : String(savedNumber(field));
+  };
 
-  const invalid = new Set<CompactNumberField>();
-  const patch: AutoCompactProfile = {};
-  for (const toggle of COMPACT_TOGGLE_FIELDS) {
-    if (!readOnly && hasToggle(toggle) && draft[toggle] !== undefined && draft[toggle] !== profile[toggle]) {
-      patch[toggle] = draft[toggle];
+  const { patch, invalid, fields, hasUnsavedInputs } = evaluateCompactionDraft(draft, profile, {
+    readOnly: effectiveReadOnly,
+    mainUnsupported,
+  });
+  const hasRetainedDraft = hasUnsavedInputs;
+  const canSave = !effectiveReadOnly && !anySaving && fields.length > 0 && invalid.size === 0;
+  const permissionLocked = readOnlySession || writeRefused;
+  const legacy = !permissionLocked && (readOnly || COMPACT_NUMBER_FIELDS.some((f) => !hasNumber(f)) || COMPACT_TOGGLE_FIELDS.some((tg) => !hasToggle(tg)));
+
+  const persistDraftStore = (next: CompactDraft, nextProfile = profile, nextUnsupported = mainUnsupported): CompactDraft => {
+    selfWritingRef.current = true;
+    try {
+      if (isCompactionSaveInFlight(manager) || isCompactionDraftDirty(next, nextProfile, nextUnsupported)) {
+        writeCompactionDraft(manager, next, "automation");
+        return next;
+      }
+      clearCompactionDraft(manager);
+      return {};
+    } finally {
+      selfWritingRef.current = false;
     }
-  }
-  for (const field of COMPACT_NUMBER_FIELDS) {
-    const value = draft[field];
-    if (value === undefined || !canEditNumber(field)) continue;
-    const parsed = Number(value);
-    const { min, max } = COMPACT_NUMBERS[field];
-    const valid = value !== "" && Number.isInteger(parsed)
-      && ((parsed >= min && parsed <= max) || (field === "main_compact_window" && parsed === 0));
-    if (!valid) invalid.add(field);
-    else if (parsed !== savedNumber(field)) patch[field] = parsed;
-  }
-
-  const fields = Object.keys(patch) as (keyof AutoCompactProfile)[];
-  const canSave = !saving && fields.length > 0 && invalid.size === 0;
-  const legacy = readOnly || COMPACT_NUMBER_FIELDS.some((f) => !hasNumber(f)) || COMPACT_TOGGLE_FIELDS.some((tg) => !hasToggle(tg));
+  };
 
   const edit = (change: CompactDraft) => {
-    setDraft((cur) => ({ ...cur, ...change }));
+    if (effectiveReadOnly || savingRef.current) return;
+    const merged = { ...draftRef.current, ...change };
+    const stored = persistDraftStore(merged);
+    draftRef.current = stored;
+    setDraft(stored);
+    if (!Object.keys(stored).length) setRecovered(false);
     setFeedback({ kind: "idle" });
+  };
+
+  const discardDraft = () => {
+    if (savingRef.current || isCompactionSaveInFlight(manager)) return;
+    draftRef.current = {};
+    setDraft({});
+    setRecovered(false);
+    setFeedback({ kind: "idle" });
+    selfWritingRef.current = true;
+    try {
+      clearCompactionDraft(manager);
+    } finally {
+      selfWritingRef.current = false;
+    }
   };
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!canSave) return;
+    if (effectiveReadOnly || !canSave || savingRef.current) return;
+    const submittedPatch = { ...patch };
+    const submittedFields = [...fields];
+    const lease = beginCompactionSave(manager, submittedFields, "automation");
+    if (!lease) {
+      setRemoteInFlight(true);
+      return;
+    }
+    savingRef.current = true;
+    setRemoteInFlight(false);
     setFeedback({ kind: "saving" });
+    let settled = false;
     try {
-      const result = await onSave(patch);
-      if (fields.some((f) => result[f] !== patch[f])) {
-        if (patch.main_compact_window !== undefined && result.main_compact_window == null) setMainUnsupported(true);
+      const result = await onSave(submittedPatch);
+      const validReply = !!result && typeof result === "object" && !Array.isArray(result);
+      const confirmed = validReply ? extractConfirmedCompactionFields(submittedPatch, result) : {};
+      const allConfirmed = validReply && submittedFields.every((f) => Object.prototype.hasOwnProperty.call(confirmed, f));
+      const nextUnsupported = mainUnsupportedRef.current
+        || (validReply
+          && typeof profileRef.current.main_compact_window !== "number"
+          && submittedPatch.main_compact_window !== undefined
+          && result.main_compact_window == null);
+      selfWritingRef.current = true;
+      let remaining: CompactDraft;
+      try {
+        ({ remaining } = finishCompactionSave(lease, {
+          confirmed,
+          profile: profileRef.current,
+          mainUnsupported: nextUnsupported,
+        }));
+        settled = true;
+      } finally {
+        selfWritingRef.current = false;
+      }
+      if (!mountedRef.current) return;
+      if (nextUnsupported && !mainUnsupportedRef.current) setMainUnsupported(true);
+      draftRef.current = remaining;
+      setDraft(remaining);
+      if (!Object.keys(remaining).length) setRecovered(false);
+      if (!allConfirmed) {
         setFeedback({ kind: "error", text: t("settings-autocompact.unconfirmed") });
         return;
       }
-      setDraft({});
       setFeedback({ kind: "saved" });
     } catch (error) {
-      setFeedback({ kind: "error", text: t("settings-autocompact.save_error", { error: errorText(error) }) });
+      const forbidden = error instanceof ApiError && error.status === 403;
+      selfWritingRef.current = true;
+      try {
+        finishCompactionSave(lease, { writeRefused: forbidden });
+        settled = true;
+      } finally {
+        selfWritingRef.current = false;
+      }
+      if (!mountedRef.current) return;
+      if (forbidden) setWriteRefused(true);
+      setFeedback({ kind: "error", text: t("settings-autocompact.save_error", { error: plainErrorText(error) }) });
+    } finally {
+      if (!settled) {
+        selfWritingRef.current = true;
+        try {
+          finishCompactionSave(lease, {});
+        } finally {
+          selfWritingRef.current = false;
+        }
+      }
+      savingRef.current = false;
+      if (mountedRef.current) setRemoteInFlight(isCompactionSaveInFlight(manager));
     }
   }
 
   return (
-    <form noValidate onSubmit={(event) => void submit(event)}>
-      <Group anchor="auto-compaction" title={t("settings-autocompact.title")}>
+    <form ref={formRef} noValidate onSubmit={(event) => void submit(event)}>
+      <Group anchor="auto-compaction" title={t("settings-autocompact.title")} collapsible reveal={recovered && hasRetainedDraft}>
+        {recovered && hasRetainedDraft && (
+          <div
+            data-compaction-draft-recovered=""
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-inset px-4 py-2.5 text-submeta text-ink-2"
+          >
+            <span>{t("settings-autocompact.draft_recovered")}</span>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {!effectiveReadOnly && (
+                <Button
+                  size="sm"
+                  tone="secondary"
+                  className="pointer-coarse:min-h-11"
+                  data-compaction-draft-continue=""
+                  disabled={localSaving}
+                  onClick={() => {
+                    setRecovered(false);
+                    formRef.current
+                      ?.querySelector<HTMLElement>('[aria-invalid="true"], input:not([disabled]), [role="switch"]:not([disabled])')
+                      ?.focus();
+                  }}
+                >
+                  {t("settings-autocompact.draft_continue")}
+                </Button>
+              )}
+              <Button
+                size="sm"
+                tone="quiet"
+                className="pointer-coarse:min-h-11"
+                data-compaction-draft-discard=""
+                disabled={anySaving}
+                onClick={discardDraft}
+              >
+                {t("settings-autocompact.draft_discard")}
+              </Button>
+            </div>
+          </div>
+        )}
+        {permissionLocked && <SettingsHint caution>{t("settings-autocompact.read_only")}</SettingsHint>}
         {legacy && <SettingsHint caution>{t("settings-autocompact.legacy")}</SettingsHint>}
         <CompactNumberRow
           anchor="main-compact-window"
           field="main_compact_window"
           label={t("settings-autocompact.main_window")}
           description={t("settings-autocompact.main_hint")}
-          value={canEditNumber("main_compact_window") ? draft.main_compact_window ?? String(savedNumber("main_compact_window")) : String(savedNumber("main_compact_window"))}
+          value={displayedNumber("main_compact_window")}
           invalid={invalid.has("main_compact_window")}
-          disabled={!canEditNumber("main_compact_window") || saving}
+          disabled={!canEditNumber("main_compact_window") || localSaving}
           onChange={(v) => edit({ main_compact_window: v })}
         />
         <Row
@@ -1388,24 +1958,24 @@ function SessionCompactionGroup({
             on={toggleOn("idle_auto_compact")}
             onChange={(on) => edit({ idle_auto_compact: on })}
             label={t("settings-autocompact.idle_enabled")}
-            disabled={readOnly || !hasToggle("idle_auto_compact") || saving}
+            disabled={effectiveReadOnly || !hasToggle("idle_auto_compact") || localSaving}
           />
         </Row>
         <CompactNumberRow
           field="idle_auto_compact_minutes"
           label={t("settings-autocompact.idle_minutes")}
-          value={canEditNumber("idle_auto_compact_minutes") ? draft.idle_auto_compact_minutes ?? String(savedNumber("idle_auto_compact_minutes")) : String(savedNumber("idle_auto_compact_minutes"))}
+          value={displayedNumber("idle_auto_compact_minutes")}
           invalid={invalid.has("idle_auto_compact_minutes")}
-          disabled={!canEditNumber("idle_auto_compact_minutes") || saving}
+          disabled={!canEditNumber("idle_auto_compact_minutes") || localSaving}
           muted={!toggleOn("idle_auto_compact")}
           onChange={(v) => edit({ idle_auto_compact_minutes: v })}
         />
         <CompactNumberRow
           field="idle_auto_compact_tokens"
           label={t("settings-autocompact.context_tokens")}
-          value={canEditNumber("idle_auto_compact_tokens") ? draft.idle_auto_compact_tokens ?? String(savedNumber("idle_auto_compact_tokens")) : String(savedNumber("idle_auto_compact_tokens"))}
+          value={displayedNumber("idle_auto_compact_tokens")}
           invalid={invalid.has("idle_auto_compact_tokens")}
-          disabled={!canEditNumber("idle_auto_compact_tokens") || saving}
+          disabled={!canEditNumber("idle_auto_compact_tokens") || localSaving}
           muted={!toggleOn("idle_auto_compact")}
           onChange={(v) => edit({ idle_auto_compact_tokens: v })}
         />
@@ -1420,24 +1990,24 @@ function SessionCompactionGroup({
             on={toggleOn("agy_idle_auto_compact")}
             onChange={(on) => edit({ agy_idle_auto_compact: on })}
             label={t("settings-autocompact.agy_enabled")}
-            disabled={readOnly || !hasToggle("agy_idle_auto_compact") || saving}
+            disabled={effectiveReadOnly || !hasToggle("agy_idle_auto_compact") || localSaving}
           />
         </Row>
         <CompactNumberRow
           field="agy_idle_auto_compact_minutes"
           label={t("settings-autocompact.idle_minutes")}
-          value={canEditNumber("agy_idle_auto_compact_minutes") ? draft.agy_idle_auto_compact_minutes ?? String(savedNumber("agy_idle_auto_compact_minutes")) : String(savedNumber("agy_idle_auto_compact_minutes"))}
+          value={displayedNumber("agy_idle_auto_compact_minutes")}
           invalid={invalid.has("agy_idle_auto_compact_minutes")}
-          disabled={!canEditNumber("agy_idle_auto_compact_minutes") || saving}
+          disabled={!canEditNumber("agy_idle_auto_compact_minutes") || localSaving}
           muted={!toggleOn("agy_idle_auto_compact")}
           onChange={(v) => edit({ agy_idle_auto_compact_minutes: v })}
         />
         <CompactNumberRow
           field="agy_idle_auto_compact_tokens"
           label={t("settings-autocompact.context_tokens")}
-          value={canEditNumber("agy_idle_auto_compact_tokens") ? draft.agy_idle_auto_compact_tokens ?? String(savedNumber("agy_idle_auto_compact_tokens")) : String(savedNumber("agy_idle_auto_compact_tokens"))}
+          value={displayedNumber("agy_idle_auto_compact_tokens")}
           invalid={invalid.has("agy_idle_auto_compact_tokens")}
-          disabled={!canEditNumber("agy_idle_auto_compact_tokens") || saving}
+          disabled={!canEditNumber("agy_idle_auto_compact_tokens") || localSaving}
           muted={!toggleOn("agy_idle_auto_compact")}
           onChange={(v) => edit({ agy_idle_auto_compact_tokens: v })}
         />
@@ -1446,32 +2016,33 @@ function SessionCompactionGroup({
           field="idle_release_minutes"
           label={t("settings-autocompact.release_minutes")}
           description={t("settings-autocompact.release_hint")}
-          value={canEditNumber("idle_release_minutes") ? draft.idle_release_minutes ?? String(savedNumber("idle_release_minutes")) : String(savedNumber("idle_release_minutes"))}
+          value={displayedNumber("idle_release_minutes")}
           invalid={invalid.has("idle_release_minutes")}
-          disabled={!canEditNumber("idle_release_minutes") || saving}
+          disabled={!canEditNumber("idle_release_minutes") || localSaving}
           onChange={(v) => edit({ idle_release_minutes: v })}
         />
-        <div className="flex flex-wrap items-center justify-end gap-2 px-4 py-3">
-          <span role="status" className="mr-auto text-submeta text-ink-3">
-            {saving ? t("settings-autocompact.saving") : feedback.kind === "saved" ? t("settings-autocompact.saved") : ""}
-          </span>
-          {(fields.length > 0 || invalid.size > 0) && (
-            <Button
-              tone="quiet"
-              className="pointer-coarse:min-h-11"
-              disabled={saving}
-              onClick={() => {
-                setDraft({});
-                setFeedback({ kind: "idle" });
-              }}
-            >
-              {t("common.cancel")}
-            </Button>
-          )}
-          <Button type="submit" tone="primary" className="pointer-coarse:min-h-11" busy={saving} disabled={!canSave}>
-            {t("settings-autocompact.save")}
-          </Button>
-        </div>
+        {(!effectiveReadOnly || hasRetainedDraft || anySaving || feedback.kind === "saved") && (
+          <div className="flex flex-wrap items-center justify-end gap-2 px-4 py-3">
+            <span role="status" className="mr-auto text-submeta text-ink-3">
+              {anySaving ? t("settings-autocompact.saving") : feedback.kind === "saved" ? t("settings-autocompact.saved") : ""}
+            </span>
+            {hasRetainedDraft && (
+              <Button
+                tone="quiet"
+                className="pointer-coarse:min-h-11"
+                disabled={anySaving}
+                onClick={discardDraft}
+              >
+                {t("common.cancel")}
+              </Button>
+            )}
+            {!effectiveReadOnly && (
+              <Button type="submit" tone="primary" className="pointer-coarse:min-h-11" busy={anySaving} disabled={!canSave}>
+                {t("settings-autocompact.save")}
+              </Button>
+            )}
+          </div>
+        )}
         {feedback.kind === "error" && <SettingsHint alert>{feedback.text}</SettingsHint>}
       </Group>
     </form>
@@ -1517,7 +2088,7 @@ function CompactNumberRow({
       wrapHint
       wrapLabel
       hint={
-        <span id={hintId} title={hintText} className={invalid ? "text-red" : undefined}>
+        <span id={hintId} role={invalid ? "alert" : undefined} title={hintText} className={invalid ? "text-red" : undefined}>
           {hintText}
         </span>
       }

@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/localext/program"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -82,7 +84,7 @@ func TestAutoModeDefaultLeavesOtherScreens(t *testing.T) {
 // Permissions confirmation only for a start that asked for bypass.
 func TestClaudeStartDialogsKeepTheirAnswers(t *testing.T) {
 	trust := screenFixture(t, "claude-2.1.312-trust-162.txt")
-	if d, keys := matchStartDialog(claudeStartDialogs, trust, startDialogPolicy{}); d == nil || !d.Started || !slices.Equal(keys, trustKeys(trust)) {
+	if d, keys := matchStartDialog(claudeStartDialogs, trust, startDialogPolicy{}); d == nil || !d.Started || !slices.Equal(keys, claude.TrustKeys(trust)) {
 		t.Errorf("trust: %s %v", dialogName(d), keys)
 	}
 	notes := "Security notes:\n 1. Claude can make mistakes\n\nPress Enter to continue…"
@@ -99,6 +101,29 @@ func TestClaudeStartDialogsKeepTheirAnswers(t *testing.T) {
 	}
 	if d, _ := matchStartDialog(claudeStartDialogs, screenFixture(t, "claude-2.1.312-empty-162.txt"), bypass); d != nil {
 		t.Errorf("input box answered as %s", d.Name)
+	}
+}
+
+// TestClaudeRepositoryTrustDialogWiring pins the root-package table wiring for the 2026-12 "Trust this
+// repository?" prompt; the full key/cursor matrix and fail-closed frames live in agentexec/claude/trust_test.go.
+func TestClaudeRepositoryTrustDialogWiring(t *testing.T) {
+	policy := startDialogPolicy{}
+	// Real capture shape: cursor opens on the first row "No, exit"; the grant is the second row.
+	s := "Trust this repository?\n/home/alice/work/my-repo\nOpened from /home/alice/work/parent\n\n" +
+		"Files here can run code without asking.\n\n❯ No, exit\n  Yes, I trust this repository\nenter to confirm · esc to cancel"
+	d, keys := matchStartDialog(claudeStartDialogs, s, policy)
+	if d == nil || d.Name != "claude_folder_trust" || !d.Started || !d.ChangesUserSettings ||
+		!slices.Equal(keys, []string{"down", "enter"}) {
+		t.Fatalf("match = %s keys %v, want claude_folder_trust [down enter]", dialogName(d), keys)
+	}
+	if !knownStartDialog(claudeStartDialogs, s, policy) || unknownStartDialog(s, policy) != nil {
+		t.Fatal("repository trust prompt must be known and not reported unrecognized")
+	}
+	// Question only: no keys yet (fail closed) but still a known dialog, never an unrecognized one.
+	forming := "Trust this repository?\n/home/alice/work/my-repo\n"
+	if d, keys := matchStartDialog(claudeStartDialogs, forming, policy); d != nil || keys != nil ||
+		!knownStartDialog(claudeStartDialogs, forming, policy) || unknownStartDialog(forming, policy) != nil {
+		t.Fatal("forming repository prompt must wait for the next frame as a known dialog")
 	}
 }
 
@@ -252,7 +277,7 @@ func TestHerdrStartExternalImports(t *testing.T) {
 			f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": pane}})
 			f.reply("pane.list", map[string]any{"panes": []any{map[string]any{"pane_id": pane, "tab_id": "w1:t2"}}})
 			if tc.worktree {
-				cwd = mkdir(t, filepath.Join(n.dir, nodePluginsDir, "plugin", "worktree"))
+				cwd = mkdir(t, filepath.Join(n.dir, program.DirName, "plugin", "worktree"))
 				startHerdr(f, pane, proto.StatusIdle)
 				f.screenSteps(pane, isKeys("down", "enter"), offer, screenFixture(t, "claude-2.1.312-empty-162.txt"))
 			} else {

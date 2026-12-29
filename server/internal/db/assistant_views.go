@@ -42,10 +42,16 @@ const (
 // CreateAssistantView atomically stores a card and its original position in the conversation feed.
 // A conversation-scoped lock makes the limit hold across concurrent requests and hub processes.
 func (d *DB) CreateAssistantView(ctx context.Context, v AssistantViewRow, feed FeedRow) error {
+	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error { return createAssistantViewTx(ctx, tx, v, &feed) })
+}
+
+// CreateAssistantViewWithFeed is CreateAssistantView and writes the allocated causal anchor
+// back into feed so callers broadcasting the view carry the same fields stored in the row.
+func (d *DB) CreateAssistantViewWithFeed(ctx context.Context, v AssistantViewRow, feed *FeedRow) error {
 	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error { return createAssistantViewTx(ctx, tx, v, feed) })
 }
 
-func createAssistantViewTx(ctx context.Context, tx pgx.Tx, v AssistantViewRow, feed FeedRow) error {
+func createAssistantViewTx(ctx context.Context, tx pgx.Tx, v AssistantViewRow, feed *FeedRow) error {
 	if err := checkAssistantViewRow(v); err != nil {
 		return err
 	}
@@ -78,8 +84,12 @@ func createAssistantViewTx(ctx context.Context, tx pgx.Tx, v AssistantViewRow, f
 	if len(body) == 0 {
 		body = json.RawMessage(`{}`)
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO assistant_feed (id, conversation, at, kind, ref, body)
-		VALUES ($1, $2, $3, $4, $5, $6)`, feed.ID, feed.Conversation, feed.At, feed.Kind, feed.Ref, []byte(body)); err != nil {
+	if _, _, err := feedCausalForInsert(ctx, tx, feed); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO assistant_feed (id, conversation, at, kind, ref, body, turn_id, after_item_id, causal_seq, causal_epoch)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`, feed.ID, feed.Conversation, feed.At, feed.Kind, feed.Ref, []byte(body),
+		feed.TurnID, feed.AfterItemID, feed.CausalSeq, feed.CausalEpoch); err != nil {
 		return err
 	}
 	return nil

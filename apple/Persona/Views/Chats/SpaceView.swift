@@ -109,17 +109,15 @@ struct SiblingTabs: View {
         let quiet = (s.state == .idle || s.state == .unknown || s.state == .offline) && !s.showsJustFinished(muted: muted)
         let label = TabPanes.tabLabel(s, role: role)
         let launcher = role?.launcher == true
-        return Group {
-            if AppStyle.current.usesBeautifulUI {
-                // Its filter chip: the state's dot (none for a quiet, seen or idle one) and the tab's name; the current
-                // one is the raised capsule. The chip sizes itself (`fixedSize`), so its name is cut here, not by a frame.
-                let name = Self.capped(label)
-                BUIFilterChip(launcher ? String(localized: "\(name) · Starter", comment: "Chip of the agent that started the tab") : name, dot: quiet ? nil : tone.dot, isActive: on) {
-                    if !on { Haptics.tap(); select(s.key) }
-                }
-            } else {
-                plainTab(s, label: label, launcher: launcher, on: on, tone: tone, quiet: quiet)
+        return StyleAdaptiveView {
+            // Its filter chip: the state's dot (none for a quiet, seen or idle one) and the tab's name; the current
+            // one is the raised capsule. The chip sizes itself (`fixedSize`), so its name is cut here, not by a frame.
+            let name = Self.capped(label)
+            BUIFilterChip(launcher ? String(localized: "\(name) · Starter", comment: "Chip of the agent that started the tab") : name, dot: quiet ? nil : tone.dot, isActive: on) {
+                if !on { Haptics.tap(); select(s.key) }
             }
+        } plain: {
+            plainTab(s, label: label, launcher: launcher, on: on, tone: tone, quiet: quiet)
         }
         .accessibilityLabel(String(localized: "\(label)\(launcher ? String(localized: " (starter)") : ""), \(s.stateLabel(muted: model.isMuted(s)))"))
         .accessibilityAddTraits(on ? .isSelected : [])
@@ -416,7 +414,7 @@ struct SpaceView: View {
                 }
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
                     ForEach(sessions) { s in
-                        NavigationLink(value: s.key) { SlotCard(session: s, pending: model.interactions(for: s.key).count, muted: model.isMuted(s), pane: roles[s.key], preferHerdrTabName: model.prefersHerdrTabName(for: s)) }
+                        NavigationLink(value: s.key) { SlotCard(session: s, pending: model.interactions(for: s.key).filter(\.answerableHere).count, muted: model.isMuted(s), pane: roles[s.key], preferHerdrTabName: model.prefersHerdrTabName(for: s)) }
                             .buttonStyle(.plain)
                     }
                     Button { showNew = true } label: {

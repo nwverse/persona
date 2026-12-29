@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -22,14 +23,14 @@ type jobFleet struct {
 	*fixture
 	jobs              []w.Job
 	hints             chan w.JobHint
-	scans, hintWrites int
+	scans, hintWrites atomic.Int64
 	scoped            bool
 }
 
 func (f *jobFleet) JobStore() Store            { return f }
 func (f *jobFleet) JobHints() <-chan w.JobHint { return f.hints }
-func (f *jobFleet) DueSupervisedJobs(_ context.Context, now time.Time, _ string) ([]w.Job, error) {
-	f.scans++
+func (f *jobFleet) DueSupervisedJobs(_ context.Context, now time.Time, _, _, _ string) ([]w.Job, error) {
+	f.scans.Add(1)
 	var due []w.Job
 	for _, j := range f.jobs {
 		if j.Enabled && !j.NextPollAt.After(now) {
@@ -49,7 +50,7 @@ func (f *jobFleet) SaveSupervisedJob(_ context.Context, j w.Job) error {
 	return errors.New("revision mismatch")
 }
 func (f *jobFleet) WakeSupervisedJobs(_ context.Context, h w.JobHint) error {
-	f.hintWrites++
+	f.hintWrites.Add(1)
 	for i, j := range f.jobs {
 		if j.ProbeTarget == string(h.ExtensionID) && j.ProbeSpec.JobKey == h.JobKey {
 			f.jobs[i].NextPollAt = time.Now()
@@ -78,7 +79,7 @@ func fleet(t *testing.T, n int) (Module, *jobFleet) {
 	}
 	var b Binding
 	b.Bind(f)
-	return WithExtensions(f, f, &b), f
+	return WithExtensions(f, &b, f), f
 }
 
 func TestJobsBatchTimeoutAlertsEveryJob(t *testing.T) {
@@ -90,7 +91,7 @@ func TestJobsBatchTimeoutAlertsEveryJob(t *testing.T) {
 		if i == 2 {
 			f.readErr = pausedProbe{now.Add(10 * time.Minute)}
 		}
-		m.round(t.Context(), "", now, false)
+		m.round(t.Context(), nil, now, false)
 		if f.reads != i+1 {
 			t.Fatalf("reads=%d after round %d", f.reads, i)
 		}
@@ -110,12 +111,12 @@ func TestJobsBackoffEscalatesAndRecovers(t *testing.T) {
 	start := f.jobs[0].NextPollAt
 	f.readErr = context.DeadlineExceeded
 	for i := range 2 {
-		m.round(t.Context(), "", start.Add(time.Duration(i)*time.Minute), false)
+		m.round(t.Context(), nil, start.Add(time.Duration(i)*time.Minute), false)
 	}
 	opened := start.Add(2 * time.Minute)
 	tick := func(at time.Time) {
 		f.jobs[0].NextPollAt = at
-		m.round(t.Context(), "", at, false)
+		m.round(t.Context(), nil, at, false)
 	}
 	f.readErr = pausedProbe{opened.Add(10 * time.Minute)}
 	tick(opened)
@@ -132,12 +133,12 @@ func TestJobsBackoffEscalatesAndRecovers(t *testing.T) {
 	if !f.jobs[0].NextPollAt.Equal(opened.Add(30 * time.Minute)) {
 		t.Fatal(f.jobs)
 	}
-	m.round(t.Context(), "", opened.Add(30*time.Minute), false)
+	m.round(t.Context(), nil, opened.Add(30*time.Minute), false)
 	if f.jobs[0].EscalatedAt == nil || f.kinds[len(f.kinds)-1] != Escalated || f.targets[len(f.targets)-1] != "main" {
 		t.Fatal(f.jobs, f.kinds, f.targets)
 	}
 	f.readErr = nil
-	m.round(t.Context(), "", opened.Add(35*time.Minute), false)
+	m.round(t.Context(), nil, opened.Add(35*time.Minute), false)
 	if j := f.jobs[0]; j.IncidentKey != "" || j.AlertState != "healthy" || j.ConsecutiveProbeErr != 0 || j.ObservedState != w.StateRunning {
 		t.Fatal(j)
 	}
@@ -152,8 +153,8 @@ func TestJobsChangedLoop(t *testing.T) {
 		defer cancel()
 		go m.loop(ctx)
 		synctest.Wait()
-		if f.scans != 1 || f.reads != 0 {
-			t.Fatal(f.scans, f.reads)
+		if f.scans.Load() != 1 || f.reads != 0 {
+			t.Fatal(f.scans.Load(), f.reads)
 		}
 		for range 32 {
 			f.hints <- w.JobHint{ExtensionID: "demo", JobKey: "a"}
@@ -161,8 +162,8 @@ func TestJobsChangedLoop(t *testing.T) {
 		m.extensions.Bind(f)
 		<-time.After(5 * time.Second)
 		synctest.Wait()
-		if f.hintWrites != 1 || f.scans != 3 || f.reads != 1 || f.jobs[0].ObservedState != w.StateRunning || len(f.wakes) > 0 {
-			t.Fatal(f.hintWrites, f.scans, f.reads, f.jobs)
+		if f.hintWrites.Load() != 1 || f.scans.Load() != 3 || f.reads != 1 || f.jobs[0].ObservedState != w.StateRunning || len(f.wakes) > 0 {
+			t.Fatal(f.hintWrites.Load(), f.scans.Load(), f.reads, f.jobs)
 		}
 	})
 }
@@ -178,12 +179,12 @@ func TestJobsExtensionStallAndRest(t *testing.T) {
 			f.snapshots[0].State = state
 			f.snapshots[0].ResumeAt = &resume
 		}
-		m.round(t.Context(), "", now, false)
-		m.round(t.Context(), "", now.Add(17*time.Minute), false)
+		m.round(t.Context(), nil, now, false)
+		m.round(t.Context(), nil, now.Add(17*time.Minute), false)
 		if j := f.jobs[0]; j.AlertState != want || len(f.wakes) != 1 {
 			t.Fatal(j, f.wakes)
 		}
-		m.round(t.Context(), "", now.Add(47*time.Minute), false)
+		m.round(t.Context(), nil, now.Add(47*time.Minute), false)
 		if f.jobs[0].EscalatedAt == nil || f.targets[len(f.targets)-1] != "main" || f.reads != 4 {
 			t.Fatal(f.jobs, f.targets, f.reads)
 		}
@@ -196,17 +197,17 @@ func TestJobsToolScopeRevocationAndCursor(t *testing.T) {
 	j.ProbeKind = "extension_read_tool"
 	j.ProbeSpec.Tool = "sync_status"
 	f.snapshots[0].Cursor = "Bearer abcdefghijklmnopqrstuvwxyz"
-	m.round(t.Context(), "", j.NextPollAt, false)
+	m.round(t.Context(), nil, j.NextPollAt, false)
 	if !f.scoped || j.LastCursor != "[redacted]" {
 		t.Fatal(f.scoped, j)
 	}
 	f.snapshots[0].Cursor = strings.Repeat("x", 300)
-	m.round(t.Context(), "", j.NextPollAt, false)
+	m.round(t.Context(), nil, j.NextPollAt, false)
 	if len(j.LastCursor) != 256 {
 		t.Fatal(j)
 	}
 	f.private = true
-	m.round(t.Context(), "", j.NextPollAt, false)
+	m.round(t.Context(), nil, j.NextPollAt, false)
 	if j.Enabled || f.reads != 2 {
 		t.Fatal(j, f.reads)
 	}

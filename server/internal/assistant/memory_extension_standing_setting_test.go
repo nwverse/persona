@@ -9,76 +9,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// Every legacy choice respects the fixed ceiling.
-func TestMemoryExtensionStandingChoiceAssembles(t *testing.T) {
-	ext := budgetEntries(memoryExtensionIDPrefix+"qa-", 40, 500) // 20000 bytes
-	for _, c := range []struct {
-		budget, kept int
-	}{
-		{4096, 8}, // 4000 of 4096
-		{8192, 8},
-		{16384, 8},
-		{32768, 8},
-		{1 << 20, 8},
-	} {
-		f := standingMain
-		f.ExtensionStanding = c.budget
-		a := assembleEntries(ext, f, knownGeneral)
-		if got, want := entryIDList(a.Entries), budgetIDs(memoryExtensionIDPrefix+"qa-", 40-c.kept, 40); !slices.Equal(got, want) {
-			t.Errorf("budget %d: %d entries %v, want %d", c.budget, len(got), got, c.kept)
-		}
-	}
-}
-
-// Multi-byte text at the boundary: an entry is carried whole or left out, never cut, so the section stays valid UTF-8 and within the budget to the byte; one exactly at the budget fits, one byte over does not.
-func TestMemoryExtensionStandingChoiceUTF8Boundary(t *testing.T) {
-	for _, budget := range memoryExtensionStandingOptions {
-		f := standingMain
-		f.ExtensionStanding = budget
-		budget = min(budget, 4096)
-		// 3-byte runes: an entry of exactly budget bytes is carried alone.
-		exact := proto.AssistantEntry{ID: proto.AssistantEntryID(memoryExtensionIDPrefix + "qa-exact"), Text: strings.Repeat("记", budget/3) + strings.Repeat("a", budget%3)}
-		if len(exact.Text) != budget {
-			t.Fatalf("exact entry is %d bytes, want %d", len(exact.Text), budget)
-		}
-		if got := entryIDList(assembleEntries([]proto.AssistantEntry{exact}, f, knownGeneral).Entries); !slices.Equal(got, []string{string(exact.ID)}) {
-			t.Errorf("budget %d: the entry of exactly the budget = %v", budget, got)
-		}
-		// One more 4-byte rune past it: left out whole, the smaller older one still goes.
-		over := proto.AssistantEntry{ID: proto.AssistantEntryID(memoryExtensionIDPrefix + "qa-over"), Text: exact.Text[:budget-3] + "😀"}
-		small := proto.AssistantEntry{ID: proto.AssistantEntryID(memoryExtensionIDPrefix + "qa-small"), Text: "记忆"}
-		a := assembleEntries([]proto.AssistantEntry{small, over}, f, knownGeneral)
-		if got := entryIDList(a.Entries); !slices.Equal(got, []string{string(small.ID)}) {
-			t.Errorf("budget %d: one byte over = %v, want only the small one", budget, got)
-		}
-		// Mixed CJK entries: whole, valid, within the budget.
-		var mixed []proto.AssistantEntry
-		for i := range 200 {
-			mixed = append(mixed, proto.AssistantEntry{ID: proto.AssistantEntryID(memoryExtensionIDPrefix + "qa-cjk-" + strconv.Itoa(i)), Text: strings.Repeat("原则画像", 10+i%7) + "😀"})
-		}
-		mixedBytes := 0
-		for _, e := range mixed {
-			mixedBytes += len(e.Text)
-		}
-		total := 0
-		for _, e := range assembleEntries(mixed, f, knownGeneral).Entries {
-			if !utf8.ValidString(e.Text) {
-				t.Errorf("budget %d: %s is not valid UTF-8", budget, e.ID)
-			}
-			total += len(e.Text)
-		}
-		if total > budget || (mixedBytes > budget && total < budget-200) || (mixedBytes <= budget && total != mixedBytes) {
-			t.Errorf("budget %d: carried %d of %d fixture bytes", budget, total, mixedBytes)
-		}
-	}
-}
 
 // Account for localized headers and stable row keys in the rendered section.
 func TestMemoryExtensionStandingChoiceEndToEnd(t *testing.T) {
@@ -91,8 +25,8 @@ func TestMemoryExtensionStandingChoiceEndToEnd(t *testing.T) {
 	carried := func(t *testing.T) int {
 		t.Helper()
 		section := s.standingMemorySection(ctx, "qa-machine", "qa-main")
-		if len(section) > 4096 {
-			t.Fatalf("section uses %d bytes", len(section))
+		if len(section) <= 4096 {
+			t.Fatalf("full section uses %d bytes, want above the old ceiling", len(section))
 		}
 		ctxText := s.Context(ctx, ContextParams{MachineID: "qa-machine", SessionID: "qa-main"}).Text
 		n := 0
@@ -115,8 +49,8 @@ func TestMemoryExtensionStandingChoiceEndToEnd(t *testing.T) {
 		setSettings(t, s, func(v *Settings) { v.MemoryExtensionStandingBytes = &choice })
 		src.batch.StandingBytes = choice
 		s.live.standing.Reset("qa-machine", "qa-main")
-		if n := carried(t); n != 7 {
-			t.Errorf("choice %d: got %d rendered entries", choice, n)
+		if n := carried(t); n != len(ext) {
+			t.Errorf("choice %d: got %d rendered entries, want all %d", choice, n, len(ext))
 		}
 		a, err := s.standingMemory(ctx, "qa-main")
 		if err != nil || len(a.Entries) != 8 {
@@ -136,21 +70,21 @@ func TestMemoryStandingPinAndDynamicScope(t *testing.T) {
 	src.batch.Entries = qaSourceEntries(rows...)
 	p := ContextParams{MachineID: "qa-machine", SessionID: "qa-plain-1", Query: "sampletopic"}
 	read := func() string { return s.Context(t.Context(), p).Text }
-	if got := read(); !strings.Contains(got, "initial") || !strings.Contains(got, "verify this") || strings.Contains(got, "private") {
+	if got := read(); !strings.Contains(got, "initial") || strings.Contains(got, "private") {
 		t.Fatal(got)
 	}
-	rows[0].Text = "replacement"
-	rows[1].Standing = true
+	if d := s.standingTurnDedup(t.Context(), p.MachineID, p.SessionID, src.batch); !d.Has("", "initial") || d.Has(memoryExtensionIDPrefix+"stance", "") {
+		t.Fatal("unchanged standing set drifted from the standing pin")
+	}
+	rows[0].Text, rows[1].Standing = "replacement", true
 	src.batch.Entries = qaSourceEntries(rows...)
-	d := s.standingTurnDedup(t.Context(), p.MachineID, p.SessionID, src.batch)
-	if !d.Has("", "initial") || d.Has("", "replacement") || d.Has(memoryExtensionIDPrefix+"stance", "") {
-		t.Fatal("standalone recall drifted from the standing version")
+	if d := s.standingTurnDedup(t.Context(), p.MachineID, p.SessionID, src.batch); !d.Has("", "replacement") || d.Has("", "initial") {
+		t.Fatal("standalone recall did not pick up updated standing version")
 	}
-	if got := read(); !strings.Contains(got, "initial") || strings.Contains(got, "replacement") {
+	if got := read(); !strings.Contains(got, "replacement") || strings.Contains(got, "initial") {
 		t.Fatal(got)
 	}
-	p.RecoveryID = "first"
-	p.RecoveryOnly = true
+	p.RecoveryID, p.RecoveryOnly = "first", true
 	read()
 	p.RecoveryOnly = false
 	if got := read(); !strings.Contains(got, "replacement") {
@@ -158,7 +92,7 @@ func TestMemoryStandingPinAndDynamicScope(t *testing.T) {
 	}
 	rows[0].Text = "third version"
 	src.batch.Entries = qaSourceEntries(rows...)
-	if got := read(); strings.Contains(got, "third version") {
+	if got := read(); !strings.Contains(got, "third version") || strings.Contains(got, "replacement") {
 		t.Fatal(got)
 	}
 	p.RecoveryID = "second"

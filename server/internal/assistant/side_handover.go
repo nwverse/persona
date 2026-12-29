@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -37,11 +38,8 @@ func (s *Service) handOverUnreviewed(ctx context.Context, now time.Time) {
 	statuses := map[string]string{} // each side conversation's gone/archived status is checked once
 	originKnown := map[string]bool{}
 	away := map[string]bool{} // each live side conversation is asked after once
-	for _, t := range s.todosOf(ctx, "*") {
+	for _, t := range s.todosWhere(ctx, "*", func(t *Todo) bool { return t.Supervision != nil && !t.closedForGood() }) {
 		v := t.Supervision
-		if v == nil || t.closedForGood() {
-			continue
-		}
 		side := v.Supervisor
 		if !s.sideSupervisor(ctx, side) {
 			continue
@@ -59,6 +57,9 @@ func (s *Service) handOverUnreviewed(ctx context.Context, now time.Time) {
 		if status != "" {
 			s.handOverSideTask(ctx, t, side, cfg.Main, status)
 			continue
+		}
+		if convpins.HasPin(cfg.PinnedConversations, side) {
+			continue // pinned conversations are durable lines; do not silently hand their pending reviews to main after 30m
 		}
 		if t.DoneAt != nil || v.state(t) != reviewPending || now.Sub(v.UpdatedAt) < sideReviewAfter {
 			continue
@@ -139,7 +140,7 @@ func (s *Service) sideConversationRead(ctx context.Context, cfg Settings, id str
 	if inbox {
 		return "archived", true, false
 	}
-	if s.isArchived(id) {
+	if s.archive().Has(id) {
 		return "archived", true, false
 	}
 	if machine == "" {
@@ -221,7 +222,7 @@ func (s *Service) moveHandoverAsks(ctx context.Context, t Todo, side, to string)
 // handOverSideTask atomically moves an open task supervised by a gone or archived side conversation to main chat's
 // follow-up, transfers any pending signals/asks, posts a one-time notice explaining why, and re-signals review if needed.
 func (s *Service) handOverSideTask(ctx context.Context, t Todo, side, to, reason string) {
-	s.reviewDismissals.actions.acquire(t.ID)
+	turn := s.accept.BeginTurn(t.ID)
 	v, changed, err := s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool {
 		return !cur.closedForGood()
 	}, func(v *Supervision) bool {
@@ -232,7 +233,7 @@ func (s *Service) handOverSideTask(ctx context.Context, t Todo, side, to, reason
 		v.SupervisorSource = "explicit"
 		return true
 	})
-	s.reviewDismissals.actions.release(t.ID)
+	turn.End()
 	if err != nil {
 		s.logf("task %s: hand over from %s conversation %s to main: %v", t.ID, reason, short(side), err)
 		return
@@ -298,7 +299,7 @@ func (s *Service) sideHandoverNotice(ctx context.Context, t Todo, side, to, reas
 // handover runs only once. A task reviewed, sent back to work or moved meanwhile is left alone.
 func (s *Service) handOverReview(ctx context.Context, t Todo, side, to string, now time.Time) {
 	var waited time.Duration
-	s.reviewDismissals.actions.acquire(t.ID)
+	turn := s.accept.BeginTurn(t.ID)
 	v, changed, err := s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool {
 		return cur.DoneAt == nil
 	}, func(v *Supervision) bool {
@@ -309,7 +310,7 @@ func (s *Service) handOverReview(ctx context.Context, t Todo, side, to string, n
 		v.Supervisor = to
 		return true
 	})
-	s.reviewDismissals.actions.release(t.ID)
+	turn.End()
 	if err != nil {
 		s.logf("task %s: hand its review over to the main conversation: %v", t.ID, err) // tried again at the next pass
 		return

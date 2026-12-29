@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && (!node_shard || node_extgate)
 
 package node
 
@@ -53,38 +53,38 @@ func TestExternalAdapterHelperProcess(t *testing.T) {
 	}
 	data, err := os.ReadFile(os.Args[2])
 	if err != nil {
-		os.Exit(91)
+		exitNodeTest(91)
 	}
 	var state externalAdapterHelperState
 	if json.Unmarshal(data, &state) != nil {
-		os.Exit(92)
+		exitNodeTest(92)
 	}
 	args := os.Args[3:]
 	if args[0] == "hold-child" {
 		// Fd 3 is the parent's: one byte there once in the hold, so the parent leaves only a child that holds.
 		entered := os.NewFile(3, "entered")
 		externalAdapterHelperHold(state.BlockAddr, func() { _, _ = entered.Write([]byte{1}); _ = entered.Close() })
-		os.Exit(0)
+		exitNodeTest(0)
 	}
 	input, err := io.ReadAll(os.Stdin)
 	if err != nil {
-		os.Exit(93)
+		exitNodeTest(93)
 	}
 	dir, _ := os.Getwd()
 	call := externalAdapterHelperCall{Args: args, Dir: dir, Input: string(input), Mark: os.Getenv("EXAMPLE_ADAPTER_MARK")}
 	line, _ := json.Marshal(call)
 	f, err := os.OpenFile(state.Calls, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
-		os.Exit(94)
+		exitNodeTest(94)
 	}
 	_, _ = f.Write(append(line, '\n'))
 	_ = f.Close()
 	if args[0] == "exec" {
 		_, _ = os.Stdout.Write(line)
-		os.Exit(0)
+		exitNodeTest(0)
 	}
 	if !slices.Equal(args, []string{"inventory", "--protocol", "1", "--offline"}) || len(input) != 0 {
-		os.Exit(95)
+		exitNodeTest(95)
 	}
 	switch state.Mode {
 	case "hold":
@@ -96,39 +96,39 @@ func TestExternalAdapterHelperProcess(t *testing.T) {
 		// (the registry allows the parent's pipes externalAdapterPipeGrace), and the test waited for a hold that never came.
 		entered, signal, err := os.Pipe()
 		if err != nil {
-			os.Exit(96)
+			exitNodeTest(96)
 		}
 		child := exec.Command(os.Args[0], externalAdapterHelperFlag, os.Args[2], "hold-child")
 		child.Stdout, child.Stderr, child.ExtraFiles = os.Stdout, os.Stderr, []*os.File{signal}
 		if child.Start() != nil {
-			os.Exit(96)
+			exitNodeTest(96)
 		}
 		externalAdapterHelperHolder(state.Holders, child.Process.Pid) // before this parent leaves
 		_ = signal.Close()
 		var in [1]byte
 		if _, err := entered.Read(in[:]); err != nil {
-			os.Exit(89) // the child left without entering the hold
+			exitNodeTest(89) // the child left without entering the hold
 		}
 	case "secret-stderr":
 		_, _ = io.WriteString(os.Stderr, strings.Repeat("EXAMPLE_SECRET_NEVER_REPORT ", externalAdapterStderrLimit))
-		os.Exit(17)
+		exitNodeTest(17)
 	case "oversize":
 		_, _ = io.WriteString(os.Stdout, strings.Repeat("x", externalAdapterStdoutLimit+1))
-		os.Exit(0)
+		exitNodeTest(0)
 	}
 	if state.RawOutput != "" {
 		_, _ = io.WriteString(os.Stdout, state.RawOutput)
 	} else {
 		_, _ = os.Stdout.Write(state.Payload)
 	}
-	os.Exit(0)
+	exitNodeTest(0)
 }
 
 // externalAdapterHelperHolder adds pid, a process that is to dial the hold socket, to path.
 func externalAdapterHelperHolder(path string, pid int) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
-		os.Exit(98)
+		exitNodeTest(98)
 	}
 	_, _ = fmt.Fprintln(f, pid)
 	_ = f.Close()
@@ -139,7 +139,7 @@ func externalAdapterHelperHolder(path string, pid int) {
 func externalAdapterHelperHold(address string, entered func()) {
 	c, err := net.DialTimeout("unix", address, 2*time.Second)
 	if err != nil {
-		os.Exit(97)
+		exitNodeTest(97)
 	}
 	_, _ = io.WriteString(c, "ready\n")
 	if entered != nil {
@@ -157,63 +157,6 @@ type externalAdapterFixture struct {
 	callsPath  string
 	config     externalAdapterConfig
 	state      externalAdapterHelperState
-}
-
-// The staged copy lives under GOTMPDIR, where testing.T.TempDir creates fixture directories, so later fixtures can
-// hard-link it instead of copying the whole test binary again. TestMain removes the directory at exit.
-var externalAdapterStagedHelper = sync.OnceValues(func() (string, error) {
-	self, err := os.Executable()
-	if err != nil {
-		return "", err
-	}
-	dir, err := os.MkdirTemp(os.Getenv("GOTMPDIR"), "external-adapter-helper-*")
-	if err != nil {
-		return "", err
-	}
-	externalAdapterStageDir = dir
-	helper := filepath.Join(dir, "adapter-helper")
-	return helper, copyExternalAdapterHelper(self, helper)
-})
-
-func externalAdapterMust(t *testing.T, err error) {
-	t.Helper()
-	if err != nil {
-		t.Fatal(err)
-	}
-}
-
-func copyExternalAdapterHelper(source, target string) (err error) {
-	in, err := os.Open(source)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o700)
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, out.Close()) }()
-	_, err = io.Copy(out, in)
-	return err
-}
-
-func externalAdapterTestExecutable(t *testing.T, dir string) string {
-	t.Helper()
-	self, err := os.Executable()
-	externalAdapterMust(t, err)
-	// Keep the helper below the same owned root as its configuration. A hard link
-	// avoids copying the test binary; the copy fallback covers separate filesystems.
-	helper := filepath.Join(dir, "adapter-helper")
-	if err := os.Link(self, helper); err != nil {
-		staged, stageErr := externalAdapterStagedHelper()
-		if stageErr != nil || os.Link(staged, helper) != nil {
-			if err := copyExternalAdapterHelper(self, helper); err != nil {
-				t.Fatalf("copy helper: %v", err)
-			}
-		}
-	}
-	externalAdapterMust(t, os.Chmod(helper, 0o700))
-	return helper
 }
 
 func newExternalAdapterFixture(t *testing.T) *externalAdapterFixture {
@@ -568,48 +511,6 @@ func TestExternalAdapterFixtureRejectsExecutableEscape(t *testing.T) {
 	externalAdapterTestCode(t, err, "adapter_config_conflict")
 	if len(f.calls(t)) != 0 {
 		t.Fatal("an escaped executable ran")
-	}
-}
-
-type externalAdapterFakeFileInfo struct {
-	os.FileInfo
-	stat syscall.Stat_t
-	mode os.FileMode
-}
-
-func (i externalAdapterFakeFileInfo) Sys() any          { return &i.stat }
-func (i externalAdapterFakeFileInfo) Mode() os.FileMode { return i.mode }
-func (i externalAdapterFakeFileInfo) IsDir() bool       { return i.mode.IsDir() }
-
-func TestExternalAdapterOwnerChecks(t *testing.T) {
-	f := newExternalAdapterFixture(t)
-	info, err := os.Stat(f.configPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		name string
-		uid  uint32
-		mode os.FileMode
-		dir  bool
-		want bool
-	}{
-		{"current owner", uint32(os.Geteuid()), 0o600, false, true},
-		{"root owner", 0, 0o644, false, true},
-		{"other owner", uint32(os.Geteuid()) + 10, 0o600, false, false},
-		{"group writable", uint32(os.Geteuid()), 0o660, false, false},
-		{"group writable ancestor", uint32(os.Geteuid()), os.ModeDir | 0o770, true, false},
-		{"other writable", uint32(os.Geteuid()), 0o602, false, false},
-		{"trusted temp ancestor", 0, os.ModeDir | os.ModeSticky | 0o777, true, true},
-		{"unsafe ancestor", 0, os.ModeDir | 0o777, true, false},
-		{"untrusted sticky ancestor", uint32(os.Geteuid()) + 10, os.ModeDir | os.ModeSticky | 0o777, true, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fake := externalAdapterFakeFileInfo{FileInfo: info, stat: syscall.Stat_t{Uid: tc.uid}, mode: tc.mode}
-			if got := externalAdapterTrustedInfo(fake, tc.dir, false); got != tc.want {
-				t.Fatalf("trusted = %v, want %v", got, tc.want)
-			}
-		})
 	}
 }
 

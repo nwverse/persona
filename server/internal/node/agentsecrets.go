@@ -6,8 +6,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/writeboundary"
 )
@@ -30,7 +31,7 @@ var agyCredentialNames = []string{agy.LegacyTokenFile, agy.UnifiedTokenFile, agy
 // reads only what is already known (no process scan) and compares by name as written and by the directories' real
 // paths, so a link to such a directory is refused as the directory is.
 func (n *Node) agentSecret(path string) bool {
-	dir, base := filepath.Dir(path), strings.ToLower(filepath.Base(path))
+	dir, base := filepath.Dir(path), fold(filepath.Base(path))
 	claude, codex := n.knownAgentDirs()
 	return secretIn(dir, base, claude, claudeSecretNames) ||
 		secretIn(dir, base, codex, codexSecretNames) ||
@@ -63,7 +64,7 @@ func secretIn(dir, base string, dirs, names []string) bool {
 		if fold(c) == d {
 			return true
 		}
-		if real := evalExistingPrefix(c); real != "" && fold(real) == d {
+		if real := workspace.EvalExistingPrefix(c); real != "" && fold(real) == d {
 			return true
 		}
 	}

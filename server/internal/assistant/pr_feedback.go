@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/coalesce"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
+	"github.com/nwverse/persona/server/internal/assistant/prfacts"
 )
 
 const (
@@ -51,6 +52,19 @@ type prFeedbackBook struct {
 
 	timerMu sync.Mutex
 	timers  map[string]*prFeedbackTimer
+}
+
+// announceDelivered has deliver announce obs unless the window already holds it, and records it only once deliver says
+// it went out: a failed delivery's churn cannot suppress its own retry (#34981), and the other channel's echo still
+// coalesces. It is false when obs was coalesced and deliver did not run.
+func (b *prFeedbackBook) announceDelivered(obs coalesce.PRObservation, deliver func() bool) bool {
+	if b.prWindow.Peek(obs) != coalesce.VerdictEmit {
+		return false
+	}
+	if deliver() {
+		b.prWindow.Commit(obs)
+	}
+	return true
 }
 
 type prFeedbackTimer struct {
@@ -399,7 +413,7 @@ func (f *prFeedback) candidates(ctx context.Context, status TodoPRStatus, g gith
 	for _, item := range items {
 		author := strings.TrimSpace(item.User.Login)
 		if reviews && item.commitID != status.HeadOID || author == "" || strings.EqualFold(author, f.author) ||
-			isBotReviewAuthor(author, item.User.Type) || !reviewAuthorHasWriteAssociation(item.AuthorAssociation) {
+			prfacts.BotReviewAuthor(author, item.User.Type) || !prfacts.WriteAssociation(item.AuthorAssociation) {
 			continue
 		}
 		body := strings.TrimSpace(item.Body)

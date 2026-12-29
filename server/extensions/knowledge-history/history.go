@@ -76,17 +76,32 @@ type historyDriver struct {
 	info        history.ArchiveSource
 	remotePacer *historyPacer // governs history_anchors, archive_media, and all non-local archive.history calls
 	localPacer  *historyPacer // governs local sources and certified local pages
+	// backoffResetVersion is the last explicit normal-resume request observed from status.json for this source.
+	backoffResetVersion uint64
+	// backoffResetID is the last unique explicit normal-resume token observed from status.json (survives N/N-1 version stripping).
+	backoffResetID string
+	// pressureProbe reads live host/OS infrastructure pressure signals; pressure holds the debounced L0/L1/L2 state.
+	pressureProbe func(context.Context) pressureSnapshot
+	pressure      *pressureController
+	// cursorBatchLimit caps active conversation cursors per scheduling batch (1..maxCursorBatchLimit).
+	cursorBatchLimit int
+	// cursorBatchAnchor is the persisted hashed chat ref rotated past by the last completed cursor batch.
+	cursorBatchAnchor string
 	// localPaceUsed tracks whether localPacer was restored or used, so non-local runs omit local_pace from status.json.
 	localPaceUsed bool
 	lastStepLocal bool
 	pageOverride  int      // refreshed at the gate, separate from the anchor limit
 	runLast       []string // kb.history run_last, refreshed at the gate: chats read only when no other is ready
+	deferChats    []string // kb.history defer_chats, refreshed at the gate: chats held in history-only deferred state
 	// localAnchorSeedDisabled disables fast local anchor seeding for the remainder of the current runSource execution
 	// after a connector returns fill != "local" or refuses local paging (without persisting LocalSeed.Done).
 	localAnchorSeedDisabled bool
 	// dualTrack is true inside workLoop when local work (local anchor seed or archive.history) and remote anchor
 	// search run side by side.
-	dualTrack   bool
+	dualTrack bool
+	// callPacing is true while callWithDetails is waiting on a pacer before a real request. A local-work wake may
+	// abort the scheduler's own idle wait, but it must not release the in-flight request before the deadline.
+	callPacing  bool
 	pausedSince time.Time
 	halted      error // a halt an image download met inside a page's write, acted on after it
 	beatAt      time.Time
@@ -177,12 +192,19 @@ func failed(ctx context.Context, code string, err error) error {
 // The driver never receives an engine or the selection document.
 type Host interface {
 	historySource
+	controlHost
+	Connected() bool
+}
+
+// controlHost deliberately has no page, anchor or media reader.
+type controlHost interface {
+	Archives(context.Context) ([]history.ArchiveSource, error)
+	Chats(context.Context, string) ([]history.HistoryChat, error)
 	Language(context.Context) Language
 	Assets(context.Context) (Assets, error)
 	HistorySettings(context.Context) *history.KBHistory
 	History(context.Context) *history.KBHistory
 	Location(context.Context) *time.Location
-	Connected() bool
 	Wake()
 	Stopped(context.Context, string, Reason)
 	Logf(string, ...any)
@@ -193,27 +215,59 @@ type Host interface {
 // Reason is why a run stopped, as the push says it.
 type Reason = historyReason
 
-// Driver shares one call lock and running source across a manager's tools and runs.
-type Driver struct {
-	host     Host
+// Controls owns the user operations, including when no worker exists.
+type Controls struct {
+	host     controlHost
 	instance string
 	alerts   historyAlerts
 	calls    sync.Mutex
 	running  atomic.Pointer[string]
 }
 
-func NewDriver(h Host, instance string) *Driver { return &Driver{host: h, instance: instance} }
+func NewControls(h controlHost, instance string) *Controls {
+	return &Controls{host: h, instance: instance}
+}
+
+// Driver uses the same call lock, lease identity and alerts as user operations.
+type Driver struct {
+	host    Host
+	control *Controls
+}
+
+func NewDriver(h Host, c *Controls) *Driver { return &Driver{host: h, control: c} }
 
 // Each invocation gets fresh pacing and scheduling state. Only persisted
 // checkpoints and the lease cross process boundaries.
 func (s *Driver) newRun(data string) *historyDriver {
 	h := s.host
+	probe := probeSystemPressure
+	switch pp := h.(type) {
+	case pressureSnapshotProvider:
+		probe = pp.pressureSnapshot
+	case HostPressureProvider:
+		probe = func(ctx context.Context) pressureSnapshot {
+			fgWaiting, fgUtil, satDelta, lockDelta, fgActive, active := pp.HostPressureReadings(ctx)
+			if !active {
+				return pressureSnapshot{}
+			}
+			snap := probeSystemPressure(ctx)
+			snap.DBForegroundWaiting = fgWaiting
+			snap.DBForegroundUtilization = fgUtil
+			snap.DBPoolSaturatedDelta = satDelta
+			snap.DBLockContentionDelta = lockDelta
+			snap.ForegroundActive = fgActive
+			return snap
+		}
+	}
 	return &historyDriver{
 		data: data, src: h, assets: h.Assets, cfg: h.History, connected: h.Connected,
 		now: time.Now, sleep: sleepCtx,
 		rng:  mrand.New(mrand.NewPCG(mrand.Uint64(), mrand.Uint64())),
-		logf: h.Logf, notify: h.Stopped, alerts: &s.alerts, calls: &s.calls, instance: s.instance, running: &s.running,
-		timeout: CallTimeout,
+		logf: h.Logf, notify: h.Stopped, alerts: &s.control.alerts, calls: &s.control.calls, instance: s.control.instance, running: &s.control.running,
+		timeout:          CallTimeout,
+		pressureProbe:    probe,
+		pressure:         newPressureController(defaultPressurePolicy()),
+		cursorBatchLimit: defaultCursorBatchLimit,
 	}
 }
 

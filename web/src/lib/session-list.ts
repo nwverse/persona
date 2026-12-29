@@ -1,4 +1,5 @@
-import { api, ApiError, errorText } from "./api";
+import { RestartReadRetry } from "./restart-read-retry";
+import { api, ApiError, errorText, isManagerOfflineError, isRestartGapError } from "./api";
 import { t } from "../i18n";
 import { sameValue } from "./stable-lines";
 import { mergeStableRows, type StableRowOrder } from "./side-sessions";
@@ -20,6 +21,30 @@ export function compareListIds(a: string, b: string): number {
   return a.length - b.length;
 }
 const JOURNAL_LIMIT = 16_384;
+/** How long the hints a page gets wait for their read while nobody looks at it: it is hidden, or its window lost the
+ *  focus (#36064). A shown, focused page reads at each reader's own pace, and looking at it again reads what waited. */
+export const AWAY_HINT_MS = 10_000;
+// whether the window lost the focus (its blur and focus events): a page starts focused, as one opened behind another
+// window has no focus to lose and a test document none to give
+let blurred = false;
+if (typeof window !== "undefined" && window.addEventListener) {
+  window.addEventListener("blur", () => { blurred = true; });
+  window.addEventListener("focus", () => { blurred = false; });
+}
+/** Whether nobody looks at the page: hidden, or its window not focused (focus in a frame of the page still counts). */
+export function pageAway(): boolean {
+  return typeof document !== "undefined" && (document.visibilityState === "hidden" || blurred && !document.hasFocus());
+}
+/** `fn` when the page is shown or its window focused again; the unsubscribe. */
+export function onPageBack(fn: () => void): () => void {
+  const win = typeof window === "undefined" ? undefined : window;
+  win?.addEventListener("focus", fn);
+  document.addEventListener("visibilitychange", fn);
+  return () => {
+    win?.removeEventListener("focus", fn);
+    document.removeEventListener("visibilitychange", fn);
+  };
+}
 const validCounts = (counts: ListCounts | undefined): counts is ListCounts => !!counts && typeof counts.total === "number" &&
   typeof counts.revision === "string" && !!counts.machine && !!counts.project && !!counts.group && !!counts.state;
 // todo: `sessions_todo` (#6662), a to-do's id or "none"; waiting, pane_source and exclude_pane_source: the sidebar's
@@ -71,6 +96,9 @@ export interface ListCounts {
   agent_introduced_unread?: number;
   /** How many of `state.unread` are folded under selective quiet rules (`sessions_background_unread`); absent when none. */
   background_unread?: number;
+  /** How many of these counted rows are bots' open Home Chats (`Session.bot.home == true`, #42034), in the same shape
+   *  without `revision` or nested `bot_homes`; absent when none or on hubs before `bot_homes`. */
+  bot_homes?: Omit<ListCounts, "revision" | "bot_homes">;
   revision: string;
 }
 export interface ListPage<T> {
@@ -94,6 +122,8 @@ export interface ListSnapshot<T> {
    *  a Load more stays where it is while the list refreshes, and a click then queues its page (#9215). */
   loadingMore: boolean;
   error: string | null;
+  /** Held rows while a restart-gap refresh retries; never an empty answer (#45541). */
+  recovering: boolean;
   total: number;
   counts: ListCounts | null;
   hasMore: boolean;
@@ -153,6 +183,7 @@ export class SessionList<T> {
   protected snapshot: ListSnapshot<T> = this.empty();
   private listeners = new Set<() => void>();
   private filters: ListFilters = {};
+  private readonly recovery = new RestartReadRetry();
   private generation = 0;
   private abort?: AbortController;
   protected work: Work = { generation: 0, load: false, more: false, kind: null };
@@ -289,6 +320,8 @@ export class SessionList<T> {
   }
 
   retry(): Promise<void> {
+    this.publish({ recovering: false });
+    this.recovery.reset();
     // A delta failure must not be mistaken for a next-page failure just because a frozen cursor still exists.
     return this.lastFailure === "more" && (this.snapshot.counts || !this.counted) ? this.more() : this.load();
   }
@@ -297,7 +330,8 @@ export class SessionList<T> {
    *  a read per hint: the hints of one 2 s window share its read, also while a read is out (docs/design/PRINCIPLES.md,
    *  fast and local-first). A hint read at once whenever a read was out kept a busy fleet's list reading back to back:
    *  `loading` never cleared, so Load more stayed hidden and a queued page never ran. A grouped list's section also
-   *  passes over hints naming none of its rows (lib/section-list.ts, #9176). */
+   *  passes over hints naming none of its rows (lib/section-list.ts, #9176). Nobody looking at the page (pageAway): the
+   *  window is AWAY_HINT_MS, or hiddenWait while it is hidden, until it is looked at again. */
   invalidate(hint?: ListChangeHint): void {
     const rev = hint?.revision;
     if (typeof rev === "string" && rev && this.checkpoint === rev && this.snapshot.loaded && !this.snapshot.error && !this.work.promise && !this.work.load) return;
@@ -307,9 +341,10 @@ export class SessionList<T> {
     queueMicrotask(() => {
       if (!this.current(generation) || !this.invalidationQueued) return;
       const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
-      const wait = this.invalidatedAt + (hidden ? this.hiddenWait : 2_000) - Date.now();
+      const away = pageAway();
+      const wait = this.invalidatedAt + (hidden ? this.hiddenWait : away ? AWAY_HINT_MS : 2_000) - Date.now();
       if (wait > 0) {
-        if (hidden && !this.offVis) {
+        if (away && !this.offVis) {
           const wake = () => {
             if (document.visibilityState === "hidden") return;
             this.offVis?.();
@@ -319,8 +354,7 @@ export class SessionList<T> {
             this.invalidationQueued = false;
             this.invalidate();
           };
-          document.addEventListener("visibilitychange", wake);
-          this.offVis = () => document.removeEventListener("visibilitychange", wake);
+          this.offVis = onPageBack(wake);
         }
         if (Number.isFinite(wait)) {
           this.invalidationTimer = setTimeout(() => {
@@ -341,6 +375,7 @@ export class SessionList<T> {
   reset(): void {
     this.abort?.abort();
     this.abort = undefined;
+    this.recovery.reset();
     this.lastFailure = "load";
     this.generation++;
     this.work = { generation: this.generation, load: false, more: false, kind: null };
@@ -358,7 +393,7 @@ export class SessionList<T> {
   }
 
   private empty(): ListSnapshot<T> {
-    return { rows: [], loaded: false, loading: false, loadingMore: false, error: null, total: 0, counts: null, hasMore: false, supported: null };
+    return { rows: [], loaded: false, loading: false, loadingMore: false, error: null, recovering: false, total: 0, counts: null, hasMore: false, supported: null };
   }
 
   private clearBaseline(): void {
@@ -403,17 +438,32 @@ export class SessionList<T> {
           this.publish({ loadingMore: next === "more" });
           if (next === "more") await this.readMore(work.generation);
           else {
-            await this.refresh(work.generation);
+            // While the bounded recovery backoff is running, do not add the immediate rebaseline retry on top of it:
+            // a restart gap must not double every attempt (the hub answered 409 for ~9 s with dozens of requests).
+            await this.refresh(work.generation, !this.snapshot.recovering);
             // the next window counts from when this read came back, not when it went out: a slow read still leaves
             // the list idle between a busy fleet's reads
             if (this.invalidatedAt && this.current(work.generation)) this.invalidatedAt = Date.now();
           }
         }
+        if (this.current(work.generation)) {
+          this.recovery.reset();
+          this.publish({ recovering: false });
+        }
       } catch (error) {
         if (!this.current(work.generation)) return;
         this.lastFailure = work.kind ?? "load";
         work.load = work.more = false;
-        this.publish({ error: errorText(error) });
+        // A first read is still pending until the retry succeeds or the bounded attempts run out.
+        const gap = work.kind !== "more" && isRestartGapError(error);
+        if (gap) {
+          this.dropCheckpointKeepRows();
+          const recovering = this.recovery.failed(error, () => void this.load().catch(() => {}));
+          this.publish({ recovering, error: recovering && !isManagerOfflineError(error) ? null : errorText(error) });
+          return;
+        }
+        this.publish({ recovering: false, error: errorText(error) });
+        this.recovery.reset();
         throw error;
       } finally {
         work.kind = null;
@@ -446,6 +496,13 @@ export class SessionList<T> {
 
   private expired(error: unknown): boolean {
     return error instanceof ApiError && error.status === 409 && ["cursor_expired", "revision_expired"].includes(error.code ?? "");
+  }
+
+  /** Drop the checkpoint/cursor so the next read is a fresh first page while the held rows stay on screen. */
+  private dropCheckpointKeepRows(): void {
+    this.cursor = undefined;
+    this.frozenRevision = undefined;
+    this.checkpoint = undefined;
   }
 
   private async page(generation: number, extra: Record<string, string> = {}, ride = false): Promise<ListPage<T> | null> {
@@ -515,9 +572,11 @@ export class SessionList<T> {
     const genuine = errors.findIndex((error) => !(error instanceof Rebaseline) && !this.expired(error));
     if (genuine !== -1) throw errors[genuine];
     if (retry && errors.length) {
-      this.clearBaseline();
+      // An expired revision after a hub restart rebaselines without blanking the rows already on screen: drop only
+      // the bound checkpoint/cursors, then read a fresh first page (#restart-keep-lists).
+      this.dropCheckpointKeepRows();
       if (!this.current(generation)) return;
-      this.publish({ loading: true });
+      this.publish({ loading: true, recovering: this.snapshot.loaded && this.snapshot.rows.length > 0 });
       await this.runRefresh(generation, false);
       return;
     }

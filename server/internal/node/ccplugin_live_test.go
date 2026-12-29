@@ -1,4 +1,4 @@
-//go:build cclive
+//go:build cclive && (!node_shard || node_claude)
 
 package node
 
@@ -50,10 +50,8 @@ func TestCCPluginLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	n, _ := testNode(t)
-	n.home = home // the machine's Claude Code directory: the claude's sessions/<pid>.json and its transcript
-	oldServes := ccPluginServes
-	ccPluginServes = func(*Node, claudeProc) bool { return true } // a stream-json claude names an SDK's entrypoint
-	t.Cleanup(func() { ccPluginServes = oldServes })
+	n.home = home                                                     // the machine's Claude Code directory: the claude's sessions/<pid>.json and its transcript
+	n.ccPlugins.serveOverride = func(claudeProc) bool { return true } // a stream-json claude names an SDK's entrypoint
 
 	scratch, err := os.MkdirTemp("", "ccl") // short: a socket path stays under ~100 bytes
 	if err != nil {
@@ -108,11 +106,11 @@ func TestCCPluginLive(t *testing.T) {
 	var sid string
 	var pid int
 	waitWithin(t, 60*time.Second, "the plugin's first poll", func() bool {
-		n.ccPlugins.mu.Lock()
-		defer n.ccPlugins.mu.Unlock()
-		for id, s := range n.ccPlugins.sessions {
-			if s.poll != nil {
-				sid, pid = id, s.pid
+		n.ccPlugins.Mu.Lock()
+		defer n.ccPlugins.Mu.Unlock()
+		for id, s := range n.ccPlugins.Sessions {
+			if s.Poll != nil {
+				sid, pid = id, s.Pid
 				return true
 			}
 		}
@@ -123,7 +121,7 @@ func TestCCPluginLive(t *testing.T) {
 		t.Fatalf("the poll came from pid %d, which has %q open, not %s", pid, c.SessionID, sid)
 	}
 	t.Logf("claude %d (pid %d) polls for %s, plugin %s on Claude Code %s", cmd.Process.Pid, pid, sid,
-		n.ccPlugins.sessions[sid].version, n.ccPlugins.sessions[sid].engine)
+		n.ccPlugins.Sessions[sid].Version, n.ccPlugins.Sessions[sid].Engine)
 	t.Cleanup(func() {
 		if p := n.transcriptPath(sid); p != "" {
 			_ = os.Remove(p)

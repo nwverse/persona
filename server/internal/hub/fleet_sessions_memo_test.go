@@ -190,8 +190,8 @@ func TestFleetSessionsOneChangedReusesRows(t *testing.T) {
 		t.Fatalf("pushed %d rows, then %d", len(before), len(after))
 	}
 	for i := range after {
-		if kept := &after[i].raw[0] == &before[i].raw[0]; kept != (i > 0) {
-			t.Fatalf("row %d (%s) pushed as the same slice: %v, want %v", i, after[i].id, kept, i > 0)
+		if kept := &after[i].Raw[0] == &before[i].Raw[0]; kept != (i > 0) {
+			t.Fatalf("row %d (%s) pushed as the same slice: %v, want %v", i, after[i].ID, kept, i > 0)
 		}
 	}
 	n := 1
@@ -280,19 +280,19 @@ func TestWholeListProjectedByRows(t *testing.T) {
 		projects  bool
 	}{
 		{"persona- in a name it renames", `{"session_id":"s1","persona_id":"persona-blob"}`, true},
-		{"tool_name", `{"session_id":"s1","interaction":{"tool_name":"ask_persona"}}`, true},
+		{"tool_name", `{"session_id":"s1","interaction":{"tool_name":"ask_persona"}}`, false},
 		{"look", `{"session_id":"s1","look":"persona-visor"}`, true},
 		{"a look's id", `{"session_id":"s1","subagents":[{"id":"persona-pixel","type":"look"}]}`, true},
 		{"persona:// link", `{"session_id":"s1","work":{"link":{"url":"persona://pair?code=1"}}}`, true},
 		{"context tag in text", `{"session_id":"s1","text":"<persona-context id=\"a\">x</persona-context>"}`, true},
-		{"target_kind", `{"session_id":"s1","target_kind":"persona"}`, true},
+		{"target_kind", `{"session_id":"s1","target_kind":"persona"}`, false},
 		{"persona- in other text", `{"session_id":"s1","text":"persona-tool","tool_name":"Bash"}`, false},
 		{"a look's name elsewhere", `{"session_id":"s1","subagents":[{"id":"persona-pixel","type":"agent"}]}`, false},
 		{"no persona at all", `{"session_id":"s1","title":"build"}`, false},
 	} {
-		list := []sentSession{{id: "s0", raw: json.RawMessage(plain)}, {id: "s1", raw: json.RawMessage(tc.row)}}
+		list := []sentSession{{ID: "s0", Raw: json.RawMessage(plain)}, {ID: "s1", Raw: json.RawMessage(tc.row)}}
 		for i := range list {
-			list[i].asIs = !compat.Projects(list[i].raw)
+			list[i].AsIs = !compat.Projects(list[i].Raw)
 		}
 		for _, machine := range []string{"box", "persona-box"} {
 			full := sessionsMessage(machine, list)

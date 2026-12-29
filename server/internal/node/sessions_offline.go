@@ -10,44 +10,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	claudedesktop "github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-const offlineWindow = 7 * 24 * time.Hour
-
-// spaceOfflineWindow keeps Space-directory transcripts readable longer than ordinary workspace sessions. They are
-// counted in their own bucket below, so a busy coding-agent machine cannot crowd them out of the others' budget.
-const spaceOfflineWindow = 30 * 24 * time.Hour
-
-// maxSpaceOffline bounds the separate Space bucket. The manager's keep set is checked before either window/cap and
-// can protect up to its own larger bound; this cap only applies to unkept Space transcripts.
-const maxSpaceOffline = 100
-
-const (
-	// offlineCacheTTL is how long the offline transcript list is reused on a normal machine.
-	offlineCacheTTL = 20 * time.Second
-	// offlineCacheMaxTTL bounds the adaptive extension: a very slow scan must not make the list stale for minutes.
-	offlineCacheMaxTTL = 2 * time.Minute
-)
-
-// offlineRefreshTTL paces full rescans by their measured cost. A fixed short TTL lets a scan that takes longer than
-// the TTL be immediately repeated by the next list rebuild (pollAgents builds the list every second): on a machine
-// with thousands of automation-generated transcripts that becomes a near-continuous filesystem walk and parse,
-// saturating the node. Reuse the result for at least the scan's own duration (capped) so a slow scan cannot chain
-// back-to-back, while keeping the 20s freshness floor on ordinary machines.
-func offlineRefreshTTL(lastScan time.Duration) time.Duration {
-	ttl := offlineCacheTTL
-	if lastScan > ttl {
-		ttl = lastScan
-	}
-	if ttl > offlineCacheMaxTTL {
-		ttl = offlineCacheMaxTTL
-	}
-	return ttl
-}
+const offlineWindow = sessionexec.OfflineWindow
 
 var offlineCache struct {
 	sync.Mutex
@@ -73,10 +43,10 @@ var offlineCache struct {
 func (n *Node) appendOffline(dst []proto.Session, live map[string]bool) []proto.Session {
 	offlineCache.Lock()
 	defer offlineCache.Unlock()
-	if time.Since(offlineCache.at) > offlineRefreshTTL(offlineCache.scanDur) || offlineCache.home != n.offlineCacheKey() {
+	if time.Since(offlineCache.at) > sessionexec.OfflineRefreshTTL(offlineCache.scanDur) || offlineCache.home != n.offlineCacheKey() {
 		started := time.Now()
 		offlineCache.list = n.scanOffline()
-		desktop := readClaudeDesktopIndex(n.home) // its files were just read: unchanged ones are not parsed again
+		desktop := claudedesktop.ReadIndex(n.home) // its files were just read: unchanged ones are not parsed again
 		offlineCache.parents, offlineCache.origins = desktop.Parents, desktop.Origins
 		offlineCache.folds = desktopFolds{earlier: desktop.Earlier, before: desktop.Before}
 		archived := map[string]bool{}
@@ -86,7 +56,7 @@ func (n *Node) appendOffline(dst []proto.Session, live map[string]bool) []proto.
 			}
 		}
 		for id := range desktop.Earlier {
-			if _, has := desktop.Visible[id]; !has && wentOn(desktop.Earlier[id], nil) {
+			if _, has := desktop.Visible[id]; !has && claudedesktop.WentOn(desktop.Earlier[id], nil) {
 				archived[id] = true
 			}
 		}
@@ -106,7 +76,7 @@ func (n *Node) appendOffline(dst []proto.Session, live map[string]bool) []proto.
 const maxRuntimeKeepSessions = 512
 
 // setKept replaces the sessions that are always listed; the next list has them. A runtime's session ("agy-<uuid>")
-// is one too: its rows are bounded by the same keep (agyassistants_bound.go, agy_idle_compact.go) and forwarded to
+// is one too: its rows are bounded by the same keep (agy_desktop_pids.go, agy_idle_compact.go) and forwarded to
 // connected runtimes so their recent-session caps do not evict active conversations.
 func (n *Node) setKept(ids []string) bool {
 	m := map[string]bool{}
@@ -240,7 +210,7 @@ func (n *Node) scanOffline() []proto.Session {
 	n.mu.Unlock()
 	unlisted := n.runtimes.unlistedTranscripts() // sessions of a runtime's own that it no longer lists (runtimeunlisted.go)
 	// The desktop app's sessions as its sidebar lists them (claudedesktop.go).
-	desktop := readClaudeDesktopIndex(n.home)
+	desktop := claudedesktop.ReadIndex(n.home)
 	desktopProjects := map[string]string{}
 	ownedOnly := n.personaStartedSessionsOnly.Load()
 	elig := n.newEligCtx(keep, forked, unlisted, desktop)
@@ -260,7 +230,7 @@ func (n *Node) scanOffline() []proto.Session {
 		// In the desktop app's sidebar: listed however long it has been quiet, and however little it says yet.
 		inDesktop := desktop.Listed(id)
 		age := time.Since(st.ModTime())
-		if !inDesktop && (age > spaceOfflineWindow ||
+		if !inDesktop && (age > sessionexec.SpaceOfflineWindow ||
 			(st.Size() < 2048 && !forked[id] && (!ownedOnly || !n.state.ownsLaunch(id)))) {
 			continue
 		}
@@ -277,7 +247,7 @@ func (n *Node) scanOffline() []proto.Session {
 		assistantSpace := false
 		if assistant {
 			dir := n.assistantDirOfProject(base)
-			if dir == "" && !healthSpaceProject(base) || dir != "" && !identity.InSpace(dir) {
+			if dir == "" && !sessionexec.HealthSpaceProject(base) || dir != "" && !identity.InSpace(dir) {
 				if !inDesktop && age > offlineWindow {
 					continue // the assistant's own quiet transcripts keep their existing window
 				}
@@ -294,30 +264,24 @@ func (n *Node) scanOffline() []proto.Session {
 			cands = append(cands, cand{p, st, count})
 			continue
 		}
-		// For transcripts older than the ordinary window, avoid opening every coding workspace just to classify it.
-		// Node state can decide directly; otherwise only a project that can encode a Space directory needs a head read.
-		if age > offlineWindow {
-			if n.state != nil {
-				if state, ok := n.state.get(id); ok && state.Cwd != "" {
-					if !identity.InSpace(state.Cwd) {
-						continue
-					}
-					cands = append(cands, cand{p, st, spaceOnes})
-					continue
-				}
-			}
-			if !assistantSpace && !spaceProjectPossible(base) {
-				continue
+		var stateCwd string
+		if n.state != nil {
+			if state, ok := n.state.get(id); ok {
+				stateCwd = state.Cwd
 			}
 		}
-		// A Space directory is known from the transcript's start/current directory, not from the lossy encoded
-		// project name. Read the cached meta before applying the ordinary seven-day cutoff so a 7–30 day old Space
-		// conversation is neither dropped nor charged to the others' budget.
-		m := n.meta(p, st)
-		cwd := m.cwd
-		if cwd == "" {
-			cwd = m.start
+		switch sessionexec.OfflineBucket(age, stateCwd, assistantSpace, base) {
+		case -1:
+			continue
+		case 0:
+			cands = append(cands, cand{p, st, others})
+			continue
+		case 1:
+			cands = append(cands, cand{p, st, spaceOnes})
+			continue
 		}
+		m := n.metaQuick(p, st)
+		cwd := cmp.Or(m.cwd, m.start)
 		inSpace := identity.InSpace(n.assistantHome(id, cwd))
 		if age > offlineWindow && !inSpace {
 			continue
@@ -333,8 +297,8 @@ func (n *Node) scanOffline() []proto.Session {
 	slices.SortStableFunc(cands, func(a, b cand) int {
 		return cmp.Or(b.st.ModTime().Compare(a.st.ModTime()), cmp.Compare(a.path, b.path))
 	})
-	limit := [...]int{others: 80, assistants: maxAssistantOffline, keptOnes: len(cands), desktopOnes: maxDesktopOffline,
-		desktopFolded: maxDesktopFolded, spaceOnes: maxSpaceOffline}
+	limit := [...]int{others: 80, assistants: maxAssistantOffline, keptOnes: len(cands), desktopOnes: claudedesktop.MaxOffline,
+		desktopFolded: claudedesktop.MaxFolded, spaceOnes: sessionexec.MaxSpaceOffline}
 	var counted, ownedCounted [len(limit)]int
 	listed := map[string]bool{}
 	shown := map[string]bool{} // what the desktop app's rules look at: rows are left out before they are counted
@@ -365,6 +329,7 @@ func (n *Node) scanOffline() []proto.Session {
 			Agent: "claude", AgentSurface: m.surface,
 			Subagents: subagentsInPass(id, subagentDirectory(c.path), nil, n.backgroundScan(c.path)),
 			LastText:  snippet(m.lastText), UpdatedAt: lastUsed(m, c.st), Rev: c.st.Size(),
+			Goal: m.goal, Plan: m.plan,
 		}
 		m.putActivity(&s)
 		n.setSessionContext(&s, m)
@@ -399,14 +364,7 @@ func (n *Node) codexAssistantsAtRestIn(seen map[string]bool, pass *codexListPass
 	if n.state == nil || n.codices == nil {
 		return nil
 	}
-	n.state.mu.Lock()
-	cwds := map[string]string{}
-	for id, st := range n.state.Sessions {
-		if !seen[id] && validID(id) && (st.Cwd != "" || canRestoreCodexAssistant(st)) {
-			cwds[id] = st.Cwd
-		}
-	}
-	n.state.mu.Unlock()
+	cwds := n.state.codexAssistantCwds()
 	keep := n.keptSessions()
 	type cand struct {
 		id, path, cwd string
@@ -414,6 +372,9 @@ func (n *Node) codexAssistantsAtRestIn(seen map[string]bool, pass *codexListPass
 	}
 	var cands []cand
 	for id, stored := range cwds {
+		if seen[id] {
+			continue
+		}
 		cwd := n.resolvedCodexAssistantDir(id, sessionState{Cwd: stored}, pass)
 		if cwd == "" {
 			continue
@@ -447,7 +408,7 @@ func (n *Node) codexAssistantsAtRestIn(seen map[string]bool, pass *codexListPass
 		m := n.meta(c.path, c.st)
 		s := proto.Session{
 			SessionID: c.id, Title: m.title, Cwd: c.cwd, Status: proto.StatusOffline, Model: m.model, Agent: "codex",
-			LastText: snippet(m.lastText), UpdatedAt: lastUsed(m, c.st), Rev: c.st.Size(),
+			LastText: snippet(m.lastText), UpdatedAt: lastUsed(m, c.st), Rev: c.st.Size(), Goal: m.goal, Plan: m.plan,
 		}
 		m.putActivity(&s)
 		setContext(&s, m)
@@ -464,11 +425,11 @@ var nonAlnum = lazyre.New(`[^A-Za-z0-9]`)
 
 // maxAssistantOffline is how many of the assistant directory's quiet transcripts the list keeps, apart from the 80
 // newest of every other directory.
-const maxAssistantOffline = 100
+const maxAssistantOffline = sessionexec.MaxAssistantOffline
 
 // assistantProject is the projects directory name Claude Code keeps for this node's assistant directory.
 func (n *Node) assistantProject() string {
-	return nonAlnum.ReplaceAllString(identity.AssistantDir(n.home), "-")
+	return sessionexec.AssistantProjectName(n.home)
 }
 
 // assistantDirOfProject is the directory of this node's assistant (or its health space) whose projects directory
@@ -476,34 +437,7 @@ func (n *Node) assistantProject() string {
 // lossy ("/", ".", "-" and "_" all become "-"), so the former state directory's or a symlinked home's cannot be told
 // apart from another directory's (assistant-bin, another manager's assistant-m-<hex>).
 func (n *Node) assistantDirOfProject(base string) string {
-	switch own := n.assistantProject(); base {
-	case own:
-		return identity.AssistantDir(n.home)
-	case strings.TrimSuffix(own, "-assistant") + "-health":
-		return identity.HealthDir(n.home)
-	}
-	return ""
-}
-
-// spaceProjectPossible says an encoded Claude projects directory could belong to a Space: a default tracks path, the
-// built-in Health directory, or a manager-named track directory (including a session started in one of its subtrees).
-func spaceProjectPossible(base string) bool {
-	if healthSpaceProject(base) || strings.Contains(base, "-tracks-") {
-		return true
-	}
-	for dir := range identity.TrackDirs() {
-		encoded := projectName(dir)
-		if base == encoded || strings.HasPrefix(base, encoded+"-") {
-			return true
-		}
-	}
-	return false
-}
-
-// healthSpaceProject recognizes current and former Health directory names, including a manager's health-m-<hex>
-// directory and a session started below one. The Claude project name is lossy, so match its encoded path suffixes.
-func healthSpaceProject(base string) bool {
-	return strings.HasSuffix(base, "-health") || strings.Contains(base, "-health-m-")
+	return sessionexec.AssistantProjectOf(n.home, base)
 }
 
 // assistantHome is the directory session id is listed in at rest: the directory its node record says it started in,
@@ -520,23 +454,10 @@ func (n *Node) assistantHome(id, cwd string) string {
 	return cwd
 }
 
-var formerProjectPrefix = sync.OnceValue(func() string {
-	return "-" + nonAlnum.ReplaceAllString(compat.StateDir, "-")
-})
-
-var meetingProjectMarkers = sync.OnceValue(func() [2]string {
-	return [2]string{"--persona-guest-meeting-", formerProjectPrefix() + "-guest-meeting-"}
-})
-
 // isMeetingRoomProject: base is the projects folder of a meeting room's directory (guest-meeting/<recording id> in the
 // node's state directory, either spelling).
 func isMeetingRoomProject(base string) bool {
-	for _, mark := range meetingProjectMarkers() {
-		if i := strings.LastIndex(base, mark); i >= 0 && uuidRe.MatchString(base[i+len(mark):]) {
-			return true
-		}
-	}
-	return false
+	return sessionexec.IsMeetingRoomProject(base)
 }
 
 // isLauncherCheckRun: the transcript at path is a launcher health check's: its directory — a temp directory the check
@@ -544,13 +465,11 @@ func isMeetingRoomProject(base string) bool {
 // Claude Code names even after `cd`s; the check never runs a Bash that could move). A directory of the user's own with
 // a similar name exists, so the name alone is not enough (#2959). The head is the meta the listing has already read.
 func isLauncherCheckRun(path string, m quickMeta) bool {
-	if !isLauncherCheckProject(filepath.Base(filepath.Dir(path))) {
+	base := filepath.Base(filepath.Dir(path))
+	if !sessionexec.LauncherCheckProject(base) {
 		return false
 	}
-	if st, err := os.Stat(m.start); err == nil && st.IsDir() {
-		return false // the directory exists: not one of the check's
-	}
-	// Before a big first read the head is still running: it holds the check's prompt or nothing, never a start
-	// directory; decide on what is known, and let the next pass (the read finishes) be exact.
-	return m.start == "" || isLauncherCheckDir(m.start)
+	st, err := os.Stat(m.start)
+	startDirExists := err == nil && st.IsDir()
+	return sessionexec.LauncherCheckRun(base, m.start, startDirExists)
 }

@@ -3,6 +3,7 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,8 +11,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The asking conversation's side of #18759, end to end through the exported Service API: an expired ask_user becomes a
@@ -108,7 +114,7 @@ func TestIrreversibleAskTodoClosedByItsAskerTakesConfirmation(t *testing.T) {
 	e := newAskerEnv(t)
 	id := e.askTodoOf(askDeadlineArgs)
 	declined := false
-	go func() {
+	testkit.Go(t, func() {
 		card := e.hub.nextCard(t)
 		if card.ToolName != "todo_complete" || card.SessionID != "c1x1x1" {
 			t.Errorf("card %+v", card)
@@ -117,7 +123,7 @@ func TestIrreversibleAskTodoClosedByItsAskerTakesConfirmation(t *testing.T) {
 		if _, err := e.s.Action(context.Background(), assistant.Action{Op: "answer", InteractionID: card.ID, Answer: raw}); err != nil {
 			t.Errorf("answer card: %v", err)
 		}
-	}()
+	})
 	if res := e.closeTodo("c1x1x1", id); !strings.Contains(res, "declined") {
 		t.Fatalf("declined close: %q", res)
 	}
@@ -126,18 +132,21 @@ func TestIrreversibleAskTodoClosedByItsAskerTakesConfirmation(t *testing.T) {
 	}
 
 	allowed := true
-	go func() {
+	testkit.Go(t, func() {
 		card := e.hub.nextCard(t)
 		raw, _ := json.Marshal(proto.Resolution{Allow: &allowed})
 		if _, err := e.s.Action(context.Background(), assistant.Action{Op: "answer", InteractionID: card.ID, Answer: raw}); err != nil {
 			t.Errorf("answer card: %v", err)
 		}
-	}()
+	})
 	if res := e.closeTodo("c1x1x1", id); !strings.HasPrefix(res, "Completed: ") {
 		t.Fatalf("allowed close: %q", res)
 	}
 	if e.todoOpen(id) {
 		t.Fatal("still open though allowed")
+	}
+	if w := e.mustApp(http.MethodGet, "/api/v1/todos/"+id, ""); strings.Contains(w.Body.String(), `"done_by":"asker_closed"`) {
+		t.Fatalf("owner-confirmed close was recorded as asker_closed: %s", w.Body)
 	}
 	time.Sleep(100 * time.Millisecond) // sleep-ok: a dropped notice dispatched in the background would have gone by now
 	if got := e.hub.told("c1x1x1"); len(got) != 0 {
@@ -151,7 +160,7 @@ func TestIrreversibleAskTodoClosedByAnotherConversationTakesConfirmation(t *test
 	e := newAskerEnv(t)
 	id := e.askTodoOf(askDeadlineArgs)
 	declined := false
-	go func() {
+	testkit.Go(t, func() {
 		card := e.hub.nextCard(t)
 		if card.ToolName != "todo_complete" || card.SessionID != "m1" {
 			t.Errorf("card %+v", card)
@@ -160,7 +169,7 @@ func TestIrreversibleAskTodoClosedByAnotherConversationTakesConfirmation(t *test
 		if _, err := e.s.Action(context.Background(), assistant.Action{Op: "answer", InteractionID: card.ID, Answer: raw}); err != nil {
 			t.Errorf("answer card: %v", err)
 		}
-	}()
+	})
 	if res := e.closeTodo("m1", id); !strings.Contains(res, "declined") {
 		t.Fatalf("declined close: %q", res)
 	}
@@ -293,4 +302,303 @@ func TestAskTodoDecisionAfterTheAskerCloseStillGoes(t *testing.T) {
 	waitFor(t, "the owner's late answer in the conversation", func() bool {
 		return strings.Contains(strings.Join(e.hub.told("c1x1x1"), "\n"), "Merge")
 	})
+}
+
+const askOutwardArgs = `{"why_owner":"visible_to_others","prior_decision":"none","new_context":"an ad-group reply is ready","questions":[{"question":"Reply to the ad group?","header":"Reply","recommend":"Reply","options":[{"label":"Reply","description":"send the draft"},{"label":"Wait","description":"hold it"}]}]}`
+
+// An outward question is soft-protected: its asker may retire it directly only after 24h with a non-empty evidence
+// reason; closing executes no outward action, writes done_by=asker_closed and keeps the reason, and never asks the
+// owner on the phone for a 15-minute permission card.
+func TestOutwardAskTodoDirectCloseNeedsReasonAndAge(t *testing.T) {
+	e := newAskerEnv(t)
+	id := e.askTodoOf(askOutwardArgs)
+	call := func(reason string) (string, bool) {
+		args := `{"id":"` + id + `"}`
+		if reason != "" {
+			args = `{"id":"` + id + `","reason":"` + reason + `"}`
+		}
+		res := e.s.Tool(context.Background(), assistant.ToolCall{Name: "todo_complete", MachineID: "server", SessionID: "c1x1x1", Arguments: json.RawMessage(args)})
+		text := ""
+		if len(res.Content) > 0 {
+			text = res.Content[0].Text
+		}
+		return text, res.IsError
+	}
+	if text, isErr := call(""); !isErr || !strings.Contains(text, "reason") {
+		t.Fatalf("outward close without reason = %q (error=%v), want a reason error", text, isErr)
+	}
+	// Under 24h the cardless direct close is not allowed, but the close falls back to the old owner card instead
+	// of failing: a genuine close (for example, the owner answered in the chat) must still be possible.
+	declined := false
+	testkit.Go(t, func() {
+		card := e.hub.nextCard(t)
+		if card.ToolName != "todo_complete" || card.DecisionClass != proto.DecisionIrreversible {
+			t.Errorf("under-24h outward close card = %+v, want irreversible todo_complete card", card)
+		}
+		raw, _ := json.Marshal(proto.Resolution{Allow: &declined})
+		if _, err := e.s.Action(context.Background(), assistant.Action{Op: "answer", InteractionID: card.ID, Answer: raw}); err != nil {
+			t.Errorf("answer card: %v", err)
+		}
+	})
+	if text, isErr := call("checked the ad group, already handled"); isErr || !strings.Contains(text, "declined") {
+		t.Fatalf("outward close under 24h = %q (error=%v), want owner card / declined", text, isErr)
+	}
+	if !e.todoOpen(id) {
+		t.Fatal("the rejected outward close changed the to-do")
+	}
+	if len(e.hub.told("c1x1x1")) != 0 {
+		t.Fatalf("the rejected outward close told the asker %q", e.hub.told("c1x1x1"))
+	}
+}
+
+// An asker close persists the asker actor and the verified reason; it is not a user decision.
+func TestAskTodoAskerClosePersistsActorAndReason(t *testing.T) {
+	e := newAskerDBEnv(t)
+	id := e.askTodoOf(askTodoArgs)
+	res := e.s.Tool(context.Background(), assistant.ToolCall{Name: "todo_complete", MachineID: "server", SessionID: "c1x1x1",
+		Arguments: json.RawMessage(`{"id":"` + id + `","reason":"user answered in this chat"}`)})
+	if res.IsError || !strings.Contains(res.Content[0].Text, "Completed: ") {
+		t.Fatalf("asker close with reason: %+v", res)
+	}
+	w := e.mustApp(http.MethodGet, "/api/v1/todos/"+id, "")
+	var body struct {
+		Todo struct {
+			DoneAt     *time.Time `json:"done_at"`
+			DoneBy     string     `json:"done_by"`
+			DoneReason string     `json:"done_reason"`
+		} `json:"todo"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode todo: %v (%s)", err, w.Body)
+	}
+	if body.Todo.DoneAt == nil || body.Todo.DoneBy != "asker_closed" || body.Todo.DoneReason != "user answered in this chat" {
+		t.Fatalf("closed ask = %+v, want done_by asker_closed with reason", body.Todo)
+	}
+}
+
+// The asking conversation can find its question to-dos through todo_list(conversation_id) and read
+// their conversation/source/protection metadata through todo_get.
+func TestAskTodoVisibleInTodoListAndTodoGetForAsker(t *testing.T) {
+	e := newAskerEnv(t)
+	id := e.askTodoOf(askTodoArgs)
+	call := func(name, args string) string {
+		e.t.Helper()
+		res := e.s.Tool(context.Background(), assistant.ToolCall{Name: name, MachineID: "server", SessionID: "c1x1x1", Arguments: json.RawMessage(args)})
+		if res.IsError || len(res.Content) == 0 {
+			e.t.Fatalf("%s failed: %+v", name, res)
+		}
+		return res.Content[0].Text
+	}
+	if list := call("todo_list", `{"conversation_id":"c1x1x1"}`); !strings.Contains(list, id) {
+		t.Fatalf("todo_list(conversation_id) = %q, want ask todo %s", list, id)
+	}
+	got := call("todo_get", `{"id":"`+id+`"}`)
+	for _, want := range []string{"ask conversation: c1x1x1", "ask source:"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("todo_get ask metadata missing %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestAskTodoSourceCheckIsPrivateAndLeavesOwnerControl(t *testing.T) {
+	e := newAskerEnv(t)
+	id := e.askTodoOf(askDeadlineArgs)
+	call := func(session, name, field string, wantErr bool) string {
+		t.Helper()
+		r := e.s.Tool(context.Background(), assistant.ToolCall{Name: name, MachineID: "server", SessionID: session, Arguments: json.RawMessage(`{"id":"` + id + `"` + field + `}`)})
+		if r.IsError != wantErr || len(r.Content) == 0 {
+			t.Fatalf("%s %s: %+v", name, field, r)
+		}
+		return r.Content[0].Text
+	}
+	call("m1", "todo_update", `,"ask_valid":"not mine"`, true)
+	for _, bad := range []string{`,"ask_valid":" "`, `,"ask_unknown":null`, `,"ask_valid":"yes","ask_unknown":"no"`, `,"ask_valid":"yes","notes":"overwrite"`} {
+		call("c1x1x1", "todo_update", bad, true)
+	}
+	call("c1x1x1", "todo_update", `,"ask_unknown":"source unavailable"`, false)
+	if got := call("c1x1x1", "todo_get", "", false); !strings.Contains(got, `unknown, "source unavailable"`) {
+		t.Fatalf("missing unknown outcome: %s", got)
+	}
+	call("c1x1x1", "todo_update", `,"ask_valid":"review remains open"`, false)
+	if got := call("c1x1x1", "todo_get", "", false); !strings.Contains(got, `valid, "review remains open"`) || !strings.Contains(got, "owner confirmation required") {
+		t.Fatalf("lost result or approval: %s", got)
+	}
+	if got := call("m1", "todo_get", "", false); strings.Contains(got, "review remains open") {
+		t.Fatal("check basis leaked to another conversation")
+	}
+	if !e.todoOpen(id) || len(e.hub.told("c1x1x1")) != 0 {
+		t.Fatal("recording a check settled or relayed the question")
+	}
+}
+
+// A manager upgrade can start with a full backlog and a recent lifecycle
+// sweep on every row, but without a single source assessment.
+func TestAskTodoBacklogFromBeforeUpgrade(t *testing.T) {
+	e := newAskerDBEnv(t)
+	st := e.st.(*repositorystore.Store)
+	now := time.Now().UTC()
+	var book []askround.AskTodo
+	for i := range 11 {
+		id := fmt.Sprintf("todo_ask_%012x", i+1)
+		at := now.Add(-time.Duration(129-i*8) * time.Hour)
+		question := fmt.Sprintf("Review release %d?", i+1)
+		if err := st.CreateTodo(t.Context(), db.TodoRow{ID: id, Title: question, CreatedAt: at, UpdatedAt: at, LifecycleState: db.ItemLifecycleNeedsRecheck, LastReviewedAt: &now}); err != nil {
+			t.Fatal(err)
+		}
+		book = append(book, askround.AskTodo{TodoID: wireids.TodoID(id), MachineID: "server", SessionID: "c1x1x1", AskedAt: at, Questions: []string{question}, CardSource: "decision_outward", Protected: true})
+	}
+	if err := st.PutSetting(t.Context(), askround.Key, book); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for turn := 0; turn < 3; turn++ {
+		body := e.snapshot("c1x1x1")
+		_, checks, ok := strings.Cut(body, "Recheck your questions this turn:")
+		if !ok {
+			t.Fatalf("turn %d lost its checks: %s", turn, body)
+		}
+		ids, _, _ := strings.Cut(checks, ".")
+		for _, id := range strings.Fields(ids) {
+			if seen[id] {
+				t.Fatalf("repeated checked question: %s", id)
+			}
+			seen[id] = true
+			args, _ := json.Marshal(map[string]string{"id": id, "ask_unknown": "source currently unavailable"})
+			res := e.s.Tool(t.Context(), assistant.ToolCall{Name: "todo_update", MachineID: "server", SessionID: "c1x1x1", Arguments: args})
+			if res.IsError {
+				t.Fatalf("record check: %+v", res)
+			}
+		}
+		e = e.again()
+	}
+	if len(seen) != len(book) {
+		t.Fatalf("checked only %d of %d questions", len(seen), len(book))
+	}
+	if body := e.snapshot("c1x1x1"); strings.Contains(body, "Recheck your questions this turn:") {
+		t.Fatalf("recorded checks did not survive restart: %s", body)
+	}
+	for id := range seen {
+		row, err := st.GetTodo(t.Context(), id)
+		if err != nil || row.DoneAt != nil || row.LifecycleState != db.ItemLifecycleNeedsRecheck {
+			t.Fatalf("source assessment changed lifecycle: %+v, %v", row, err)
+		}
+	}
+}
+
+func TestSourceReportsInvalidateWarmReadsWithoutChangingTheRound(t *testing.T) {
+	e := newAskerDBEnv(t)
+	st := e.st.(*repositorystore.Store)
+	const id = "todo_ask_101010101010"
+	asked := time.Now().UTC().Add(-72 * time.Hour).Truncate(time.Second)
+	if err := st.CreateTodo(t.Context(), db.TodoRow{ID: id, Title: "Send the draft?", CreatedAt: asked, UpdatedAt: asked, LifecycleState: db.ItemLifecycleNeedsRecheck}); err != nil {
+		t.Fatal(err)
+	}
+	book := []askround.AskTodo{{TodoID: id, MachineID: "server", SessionID: "c1x1x1", AskedAt: asked, Questions: []string{"Send the draft?"}, CardSource: "decision_outward", Protected: true}}
+	if err := st.PutSetting(t.Context(), askround.Key, book); err != nil {
+		t.Fatal(err)
+	}
+	const private = "private source reference"
+	verify := func(group, reason string) {
+		t.Helper()
+		for _, path := range []string{"/api/v1/todos", "/api/v1/tasks?filter=active&limit=200&include=owner_rows&cards=waiting", "/api/v1/tasks/" + id} {
+			w := e.mustApp(http.MethodGet, path, "")
+			text := w.Body.String()
+			if strings.Contains(text, private) || !strings.Contains(text, `"freshness":"`+group+`"`) || !strings.Contains(text, `"freshness_reason":"`+reason+`"`) || strings.Contains(text, "freshness_checked_at") != (reason != "needs_recheck_age") {
+				t.Fatalf("%s missing %s/%s or leaked the basis: %.900s", path, group, reason, text)
+			}
+			if path == "/api/v1/todos" {
+				var list struct {
+					Counts struct {
+						NeedsYou int `json:"needs_you"`
+					} `json:"counts"`
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil || (list.Counts.NeedsYou == 1) != (group == "current") {
+					t.Fatalf("attention count for %s: %d (%v)", group, list.Counts.NeedsYou, err)
+				}
+				if !strings.Contains(text, `"asked_at":"`+asked.Format(time.RFC3339)+`"`) {
+					t.Fatalf("round changed: %.800s", text)
+				}
+			}
+		}
+		w := e.mustApp(http.MethodGet, "/api/v1/assistant/overview-digest", "")
+		if strings.Contains(w.Body.String(), private) || strings.Contains(w.Body.String(), `"recheck":true`) != (group == "recheck") {
+			t.Fatalf("digest disagrees: %.700s", w.Body.String())
+		}
+	}
+	verify("recheck", "needs_recheck_age")
+	for _, step := range []struct{ field, group, reason string }{{"ask_valid", "current", "source_valid"}, {"ask_unknown", "recheck", "source_unknown"}} {
+		args, _ := json.Marshal(map[string]string{"id": id, step.field: private})
+		res := e.s.Tool(t.Context(), assistant.ToolCall{Name: "todo_update", MachineID: "server", SessionID: "c1x1x1", Arguments: args})
+		if res.IsError {
+			t.Fatalf("record check: %+v", res)
+		}
+		verify(step.group, step.reason)
+	}
+}
+
+// A superseded report is not an answer. Only eligible asks leave the queue;
+// protected questions retain an explicit disposition and the owner's choice.
+func TestSupersededQuestionHistory(t *testing.T) {
+	for _, tc := range []struct {
+		source string
+		age    time.Duration
+		retire bool
+	}{
+		{"decision_outward", 72 * time.Hour, true},
+		{"decision_outward", time.Hour, false},
+		{"plan_money", 72 * time.Hour, false},
+		{"decision_irreversible", 72 * time.Hour, false},
+	} {
+		t.Run(fmt.Sprintf("%s/%v", tc.source, tc.age), func(t *testing.T) {
+			e := newAskerDBEnv(t)
+			st := e.st.(*repositorystore.Store)
+			const id = "todo_ask_202020202020"
+			at := time.Now().UTC().Add(-tc.age).Truncate(time.Second)
+			if err := st.CreateTodo(t.Context(), db.TodoRow{ID: id, Title: "Send?", CreatedAt: at, UpdatedAt: at, LifecycleState: db.ItemLifecycleNeedsRecheck, LifecycleProtected: true}); err != nil {
+				t.Fatal(err)
+			}
+			book := []askround.AskTodo{{TodoID: id, MachineID: "server", SessionID: "c1x1x1", AskedAt: at, Questions: []string{"Send?"}, CardSource: tc.source, Protected: true}}
+			if err := st.PutSetting(t.Context(), askround.Key, book); err != nil {
+				t.Fatal(err)
+			}
+			const evidence = "private event confirms the reply was sent after the question"
+			report := func(session string) proto.ToolResult {
+				args, _ := json.Marshal(map[string]string{"id": id, "ask_superseded": evidence})
+				return e.s.Tool(t.Context(), assistant.ToolCall{Name: "todo_update", MachineID: "server", SessionID: session, Arguments: args})
+			}
+			if !report("m1").IsError || !e.todoOpen(id) {
+				t.Fatal("unrelated conversation could retire a question")
+			}
+			result := report("c1x1x1")
+			if result.IsError || e.todoOpen(id) == tc.retire || len(e.hub.told("c1x1x1")) != 0 {
+				t.Fatalf("unexpected disposition or delivery: %+v", result)
+			}
+			read := func(path string) string {
+				t.Helper()
+				s := e.mustApp(http.MethodGet, "/api/v1/"+path, "").Body.String()
+				if strings.Contains(s, evidence) {
+					t.Fatal("private evidence in " + path)
+				}
+				return s
+			}
+			active := read("tasks?filter=active&include=owner_rows")
+			if strings.Contains(active, id) == tc.retire {
+				t.Fatalf("wrong active membership: %.500s", active)
+			}
+			if !tc.retire {
+				if !strings.Contains(active, `"freshness_reason":"source_superseded"`) {
+					t.Fatalf("lost protected disposition: %.600s", active)
+				}
+				return
+			}
+			closed, detail := read("tasks?filter=closed&include=owner_rows"), read("todos/"+id)
+			if !strings.Contains(closed, id) || !strings.Contains(detail, `"done_by":"asker_closed"`) {
+				t.Fatalf("missing history: %.450s; %.500s", closed, detail)
+			}
+			e.mustApp(http.MethodPatch, "/api/v1/todos/"+id, `{"done":false}`)
+			if !report("c1x1x1").IsError || !e.todoOpen(id) || strings.Contains(read("todos/"+id), "source_superseded") {
+				t.Fatal("reopen lost to obsolete evidence")
+			}
+		})
+	}
 }

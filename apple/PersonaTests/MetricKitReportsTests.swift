@@ -109,8 +109,38 @@ struct MetricKitReportsTests {
         let threads = try #require(CallStackTree.threads(data, limit: ErrorReports.maxFrames))
         #expect(threads.first?.frames.count == ErrorReports.maxFrames)
         #expect(threads.first?.frames.first?.offset == 0) // the top of the stack, where it overflowed
+        #expect(threads.first?.unread == depth + 1 - ErrorReports.maxFrames)
         let frames = MetricKitReports.frames(data, images: app.images)
         #expect(frames.count == ErrorReports.maxFrames && frames.last?.function == "Persona + 0")
+        #expect(frames.first?.function == "dyld + 1") // and its bottom: the whole path is read
+    }
+
+    @Test func aStackLongerThanItIsReadEndsInAFrameCountingTheRest() throws {
+        var json = ""
+        for i in 0..<100 { json += #"{"binaryName":"Lib","offsetIntoBinaryTextSegment":\#(i),"subFrames":["# }
+        json += #"{"binaryName":"dyld","offsetIntoBinaryTextSegment":1}"# + String(repeating: "]}", count: 100)
+        let threads = try #require(CallStackTree.threads(tree([(true, json)]), limit: 10))
+        #expect(threads.first?.frames.map(\.offset) == (0..<10).map { UInt64($0) } && threads.first?.unread == 91)
+        // Past the limit, a frame's own fields are not read into the frames before it.
+        #expect(threads.first?.frames.allSatisfy { $0.image == "Lib" } == true)
+    }
+
+    @Test func aHangDeepInARecursionKeepsTheAppsFramesBelowIt() throws {
+        // A watchdog kill of a hung main thread: SwiftUI on top, a UIKit layout recursion hundreds of frames deep, then
+        // the app's frame that started it and the run loop.
+        let top = (0..<30).map { ("SwiftUICore", 1000 + $0) }
+        let recursion = Array(repeating: [("UIKitCore", 4096), ("UIKitCore", 8192)], count: 400).flatMap { $0 }
+        let below = [("Persona", 2000)] + (0..<12).map { ("libswiftCore.dylib", 500 + $0) }
+        var d = crash(tree([(true, stack(top + recursion + below))]))
+        d.exceptionType = 10
+        d.signal = 9
+        let r = try #require(MetricKitReports.report(d, app: app))
+        let frames = try #require(r.exceptions?.first?.frames)
+        #expect(frames.count <= ErrorReports.maxFrames)
+        #expect(frames.first?.function == "libswiftCore.dylib + 511" && frames.last?.function == "SwiftUICore + 1000")
+        #expect(frames.contains { $0.function == "Persona + 2000" && $0.inApp == true })
+        #expect(frames.contains { $0.function == "<798 frames left out: UIKitCore + 4096, UIKitCore + 8192 repeated 399 more times>" })
+        #expect(r.images?.map(\.name) == ["SwiftUICore", "UIKitCore", "Persona", "libswiftCore.dylib"])
     }
 
     @Test func onlyTheFirstChildPathIsAStack() throws {
@@ -231,19 +261,36 @@ struct MetricKitReportsTests {
     @Test func anExceptionTheHandlerWroteIsNotWrittenAgain() {
         let dir = URL.temporaryDirectory.appending(path: "error-reports-" + UUID().uuidString)
         let queue = ErrorReportQueue(directory: dir, now: { Date() })
-        let reporter = MetricKitReporter(queue: queue)
+        let reporter = MetricKitReportWriter(queue: queue)
         var d = crash()
         d.time = Date() // within the queue's seven days
         d.objcExceptionName = "NSInvalidArgumentException"
         d.objcExceptionFormat = "unrecognized selector"
         queue.noteException(pid: 812, name: "NSInvalidArgumentException")
-        reporter.keep(d)
+        reporter.writeUnlessReported(d)
         #expect(queue.pending().isEmpty)
-        reporter.keep(d) // the note went with the first: the system's next one is reported
+        reporter.writeUnlessReported(d) // the note went with the first: the system's next one is reported
         #expect(queue.pending().count == 1)
         queue.noteException(pid: 812, name: "NSGenericException")
         #expect(queue.takeExceptionNote(pid: 812, name: "NSInvalidArgumentException") == false)
         #expect(queue.takeExceptionNote(pid: 812, name: "NSGenericException") == false) // gone with the first ask
+    }
+
+    /// MetricKit may drop a payload once the subscriber returns: every report is on disk by then, a stack overflow's too.
+    @Test func aPayloadsReportsAreOnDiskWhenTheWriteReturns() {
+        let dir = URL.temporaryDirectory.appending(path: "error-reports-" + UUID().uuidString)
+        let deep = stack((0..<5000).map { ("Persona", $0) })
+        let all = [tree([(true, deep)]), nil].map { tree -> MetricKitReports.Diagnostic in
+            var d = crash(tree)
+            d.time = Date()
+            return d
+        }
+        let writer = MetricKitReportWriter(queue: ErrorReportQueue(directory: dir, now: { Date() }))
+        writer.write(all)
+        writer.write([])
+        let kept = ErrorReportQueue(directory: dir, now: { Date() }).pending().map(\.report)
+        #expect(Set(kept.map(\.id)) == Set(all.map { "mk-" + MetricKitReports.digest($0) }))
+        #expect(kept.count == 2 && kept.allSatisfy { $0.exceptions?.first?.frames?.isEmpty == false })
     }
 
     @Test func aShortHangIsNotWritten() {
@@ -251,7 +298,7 @@ struct MetricKitReportsTests {
         let queue = ErrorReportQueue(directory: dir, now: { Date() })
         var d = MetricKitReports.Diagnostic(kind: .hang, callStackTree: Data(), time: Date())
         d.duration = 0.3
-        MetricKitReporter(queue: queue).keep(d)
+        MetricKitReportWriter(queue: queue).writeUnlessReported(d)
         #expect(queue.pending().isEmpty)
     }
 }

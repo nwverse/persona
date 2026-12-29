@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -10,15 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-func TestIdleCompactionDeliveryWaitFitsRelayBudget(t *testing.T) {
-	if idleCompactionDeliveryWait <= 0 || idleCompactionDeliveryWait >= 90*time.Second {
-		t.Fatalf("idle delivery wait %s does not fit the manager's 90s relay budget", idleCompactionDeliveryWait)
-	}
-	if idleCompactionDeliveryWait >= assistantCompactTimeout {
-		t.Fatal("delivery still waits for the entire compaction timeout")
-	}
-}
 
 // The manager does not cancel assistant.send on a caller deadline. Exercise that
 // real RPC boundary and the once_id retry path, not just a directly canceled ctx.

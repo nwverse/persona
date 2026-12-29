@@ -99,7 +99,7 @@ enum SettingsV2Registry {
                  .assistantProfile(.memory), .assistantProfile(.notes), .assistantProfile(.prompts),
                  .assistantProfile(.places): self = .assistant
             case .assistantProfile(.routines), .assistantProfile(.runs), .assistantProfile(.taskTrust),
-                 .assistantProfile(.watches), .triage, .agentFollowUp, .standingAuthorizations,
+                 .assistantProfile(.watches), .triage, .inboxTwin, .agentFollowUp, .standingAuthorizations,
                  .sent, .defaultPermissions: self = .automation
             case .models, .modelConfiguration: self = .models
             case .agents, .templates, .claude, .codex, .agy, .repositories: self = .agents
@@ -244,7 +244,12 @@ enum SettingsV2Registry {
             state.orchestrationPolicy == "autonomous" {
             modified.insert(.automation)
         }
-        if let mode = state.defaultPermissionMode, !mode.isEmpty, mode != "default" { modified.insert(.automation) }
+        if let tier = state.permissionTier, !tier.isEmpty {
+            if UnifiedPermissionTier.normalize(tier) != .default { modified.insert(.automation) }
+        } else if let mode = state.defaultPermissionMode, !mode.isEmpty, mode != "default" {
+            modified.insert(.automation)
+        }
+        if let routing = state.agentCardSupervision, !routing.isEmpty, routing != "main_only" { modified.insert(.automation) }
         if let attendance = state.meetingAttendanceDefault, !attendance.isEmpty, attendance != "off" {
             modified.insert(.general)
         }
@@ -269,6 +274,8 @@ enum SettingsV2Registry {
 
     /// Native subpages that v2 links directly. The legacy home and its search keep their existing catalog.
     private static let directEntries: [SettingsEntry] = [
+        .init(id: "inbox-twin", title: String(localized: "Inbox AI Twin"), symbol: Theme.Icon.inbox,
+              group: .assistant, page: .inboxTwin(), aliases: String(localized: "AI twin computer"), shown: .pairedExtensionManager),
         .init(id: "memory", title: String(localized: "Memory [Assistant Profile View 7a6335]"), symbol: Theme.Icon.memory,
               group: .assistant, page: .assistantProfile(.memory), aliases: ""),
         .init(id: "about-me", title: String(localized: "About Me"), symbol: Theme.Icon.person,
@@ -292,7 +299,7 @@ enum SettingsV2Registry {
         .init(id: "sent", title: String(localized: "Records sent as you"), symbol: Theme.Icon.sentAsYou,
               group: .assistant, page: .sent, aliases: "", shown: .pairedHub),
         .init(id: "default-permissions", title: String(localized: "Default Permissions"), symbol: Theme.Icon.permissions,
-              group: .assistant, page: .defaultPermissions, aliases: "", shown: .pairedHub),
+              group: .assistant, page: .defaultPermissions, aliases: String(localized: "Tool permissions, approval routing, supervisor"), shown: .pairedHub),
         .init(id: "reply-speech", title: String(localized: "Read Replies Aloud"), symbol: Theme.Icon.answersAloud,
               group: .assistant, page: .assistantProfile(.replySpeech), aliases: "", shown: .phone, row: "reply-speech-settings")
     ]

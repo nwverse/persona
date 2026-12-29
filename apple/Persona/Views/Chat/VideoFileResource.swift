@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import PersonaWire
 import UniformTypeIdentifiers
 
 /// A bounded response from the authenticated file endpoint, never a whole-file fallback.
@@ -22,14 +23,23 @@ nonisolated struct VideoFileSource: Sendable {
     }
 
     init(api: APIClient, ref: FileRef, file: FileContent) {
-        let configuration = api.session.configuration
-        configuration.urlCache = nil
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        let session = URLSession(configuration: configuration)
         let url = api.url("/api/v1/machines/\(ref.machineID)/file/download",
                           query: ["path": file.path, "cwd": ref.cwd ?? ""])
         let config = api.config
         let clientMetadata = api.clientMetadata
+        let activeSession: URLSession
+        let ownedSession: URLSession?
+        if config.spkiPinSet != nil, CloudflareAccess.sameOrigin(url, config.url) {
+            activeSession = config.session(for: url, otherwise: api.session)
+            ownedSession = nil
+        } else {
+            let configuration = api.session.configuration
+            configuration.urlCache = nil
+            configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+            let created = URLSession(configuration: configuration)
+            activeSession = created
+            ownedSession = created
+        }
         self.init(read: { range, revision in
             var request = URLRequest(url: url, timeoutInterval: 60)
             config.authorize(&request)
@@ -38,7 +48,7 @@ nonisolated struct VideoFileSource: Sendable {
             request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
             // If-Range would turn a changed file into a complete 200 response instead of rejecting it.
             if let revision { request.setValue(revision, forHTTPHeaderField: "If-Match") }
-            let (bytes, response) = try await session.bytes(for: request, delegate: VideoFileRedirectGuard())
+            let (bytes, response) = try await activeSession.bytes(for: request, delegate: HubRedirectPolicyDelegate.blockAll)
             defer { bytes.task.cancel() }
             return try await withTaskCancellationHandler {
                 guard let response = response as? HTTPURLResponse else { throw Self.invalidResponse }
@@ -68,7 +78,7 @@ nonisolated struct VideoFileSource: Sendable {
                 return VideoFileRange(range: metadata.range, total: metadata.total, revision: metadata.revision,
                                       mime: metadata.mime, data: data)
             } onCancel: { bytes.task.cancel() }
-        }, close: { session.invalidateAndCancel() })
+        }, close: { ownedSession?.invalidateAndCancel() })
     }
 
     static var invalidResponse: APIError { APIError(status: 0, message: String(localized: "Couldn't read the whole video segment, or the server doesn't support streaming. Try again or update the hub.")) }
@@ -87,14 +97,6 @@ nonisolated struct VideoFileSource: Sendable {
         if response.expectedContentLength >= 0, response.expectedContentLength != range.count { throw invalidResponse }
         return VideoFileRange(range: range, total: total, revision: etag,
                               mime: response.mimeType ?? "application/octet-stream", data: Data())
-    }
-}
-
-/// File reads must stay at the configured hub; never forward its bearer token through a redirect.
-nonisolated private final class VideoFileRedirectGuard: NSObject, URLSessionTaskDelegate, Sendable {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        completionHandler(nil)
     }
 }
 

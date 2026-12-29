@@ -69,7 +69,6 @@ const (
 	startDefaultsMaxExpiry         = startdefaults.MaxExpiry
 	startDefaultsBodyLimit         = startdefaults.BodyLimit
 
-	agyModeIgnoredInvalid      = startdefaults.AgyModeIgnoredInvalid
 	agyModeIgnoredNonAgy       = startdefaults.AgyModeIgnoredNonAgy
 	agyModeIgnoredOriginInbox  = startdefaults.AgyModeIgnoredOriginInbox
 	agyModeIgnoredGuestSession = startdefaults.AgyModeIgnoredGuestSession
@@ -613,7 +612,7 @@ func (s *Service) taskStartFacts(ctx context.Context, t *PlanTask) StartFacts {
 	if t.Brief != nil && t.Brief.WorkModeNow != "" {
 		workMode = string(t.Brief.WorkModeNow)
 	} else if t.TodoID != "" {
-		if brief, ok := s.briefOfTodo(t.TodoID); ok && brief.WorkModeNow != "" {
+		if brief, ok := s.tbriefs.OfTodo(s, t.TodoID); ok && brief.WorkModeNow != "" {
 			workMode = string(brief.WorkModeNow)
 		}
 	}
@@ -747,8 +746,7 @@ func (s *Service) applyStartGoal(ctx context.Context, t *PlanTask, d StartDefaul
 
 // defaultGoalRefusedOn reports whether the hub already knows m's node refuses a /goal start.
 func defaultGoalRefusedOn(m Device, params map[string]any, agent models.StartAgent) bool {
-	host, _ := params["host"].(string)
-	return models.AgentStartHost(m, host) != "" || startdefaults.DefaultGoalRefusedSource(agent.Source)
+	return models.DefaultGoalRefusedOn(m, params, agent)
 }
 
 // chooseStartPreset picks among the usable presets: the highest priority with at least one usable wins, and within

@@ -1,6 +1,7 @@
 package placement
 
 import (
+	"fmt"
 	"slices"
 	"time"
 
@@ -17,6 +18,7 @@ type ResourceSnapshot struct {
 	device                assistantwire.Device
 	machine               *proto.Machine
 	dedicatedCapabilities []string
+	manifest              *proto.MachineCapabilityManifest
 }
 
 // NewResourceSnapshot constructs one machine resource snapshot.
@@ -29,6 +31,15 @@ func (s ResourceSnapshot) WithDedicatedCapabilities(caps []string) ResourceSnaps
 	s.dedicatedCapabilities = admissionline.NormalizeDedicatedCapabilities(caps)
 	return s
 }
+
+// WithCapabilityManifest returns a copy of s annotated with its cached read-only capability manifest.
+func (s ResourceSnapshot) WithCapabilityManifest(m *proto.MachineCapabilityManifest) ResourceSnapshot {
+	s.manifest = m
+	return s
+}
+
+// CapabilityManifest returns the cached read-only capability manifest attached to s, if any.
+func (s ResourceSnapshot) CapabilityManifest() *proto.MachineCapabilityManifest { return s.manifest }
 
 // Facts returns the machine's detailed facts for the machines_list tool.
 func (s ResourceSnapshot) Facts() MachineFacts { return s.facts }
@@ -44,7 +55,10 @@ func SilentNode(d assistantwire.Device, sample *proto.MetricSample, connectedAt,
 	if !d.Reachable || sample == nil {
 		return false, 0
 	}
-	last := time.Unix(sample.T, 0)
+	last := sample.ObservedAt()
+	if last.IsZero() {
+		return false, 0
+	}
 	if connectedAt.After(last) {
 		last = connectedAt
 	}
@@ -66,13 +80,118 @@ func IsHubMachine(d assistantwire.Device, m *proto.Machine, hubID string, canoni
 	return false
 }
 
+// UnavailableHit distinguishes reconnecting and unresponsive computers in placement reports.
+func UnavailableHit(online, timedOut bool) string {
+	if timedOut {
+		return "unresponsive"
+	}
+	if online {
+		return "pending"
+	}
+	return "offline"
+}
+
+// StatusTimedOut uses legacy text only when the card lacks a specific failure code.
+func StatusTimedOut(d assistantwire.Device, card *proto.Machine) bool {
+	if d.Reachable {
+		return false
+	}
+	if card == nil {
+		return d.StatusTimedOut
+	}
+	switch card.ErrorCode {
+	case "timeout":
+		return true
+	case "", "link_offline", "never_connected":
+		return d.StatusTimedOut || proto.MachineStatusTimedOut(card.Error)
+	default:
+		return false
+	}
+}
+
+// RecordConnection keeps freshness and availability distinct from a confirmed disconnection.
+// The compatibility bit still describes eligibility for work.
+func RecordConnection(row *MachineFacts, sum *assistantwire.MachineResourceSummary, d assistantwire.Device, m *proto.Machine, stale bool, silent time.Duration) {
+	switch {
+	case stale:
+		row.SetState("unresponsive", KnownFact(map[string]any{"category": "no_recent_report", "last_report_age_seconds": int64(silent.Seconds()),
+			"detail": fmt.Sprintf("the link is up but the node has reported nothing for %s", silent.Round(time.Second))}))
+	case d.Reachable:
+		row.SetState("online", UnknownFact("not_applicable"))
+	case StatusTimedOut(d, m):
+		row.SetState("unresponsive", KnownFact(map[string]string{"category": "timeout"}))
+	case m == nil:
+		row.SetState("pending", UnknownFact("manager_snapshot_unavailable"))
+	case d.Online || m.Online:
+		row.SetState("pending", UnknownFact("connection_pending"))
+	case m.Error != "":
+		row.SetState("offline", KnownFact(map[string]string{"category": ConnectionReason(m.Error), "detail": m.Error}))
+	default:
+		row.SetState("offline", UnknownFact("no_connection_error_reported"))
+	}
+	sum.State = assistantwire.MachineResourceState(row.State())
+	sum.Online = sum.State == assistantwire.MachineResourceStateOnline
+}
+
+// RecordPlatform copies the platform and version facts retained with the connection.
+func RecordPlatform(row *MachineFacts, sum *assistantwire.MachineResourceSummary, d assistantwire.Device, m *proto.Machine, outdated *bool) {
+	if m != nil {
+		if osName := PlatformOS(m); osName != "" {
+			sum.OS = &osName
+		}
+		if arch := PlatformArch(m); arch != "" {
+			sum.Arch = &arch
+		}
+		if m.System != nil {
+			os := m.System.Name
+			if os == "" {
+				os = m.System.OS
+			}
+			if os == "" {
+				os = m.OS
+			}
+			if os != "" {
+				row.SetOS(KnownFact(os))
+			}
+			if m.System.Cores > 0 {
+				cores := m.System.Cores
+				row.SetCores(KnownFact(cores))
+				sum.Cores = &cores
+			}
+		} else if m.OS != "" {
+			row.SetOS(KnownFact(m.OS))
+		}
+		if d.Reachable && outdated != nil {
+			row.SetNodeOutdated(KnownFact(*outdated))
+		} else if d.Reachable {
+			row.SetNodeOutdated(UnknownFact("target_version_not_confirmed"))
+		}
+	}
+}
+
+// RecordWorkingAgents projects the same count into the tool and the public summary.
+func RecordWorkingAgents(row *MachineFacts, sum *assistantwire.MachineResourceSummary, list []proto.Session, excluded func(proto.Session) bool) {
+	count := 0
+	for _, c := range list {
+		if !c.HiddenByDirectory() && !c.Assistant && !c.Archived && c.State == proto.StateWorking && !excluded(c) {
+			count++
+		}
+	}
+	row.SetWorkingAgents(KnownFact(count))
+	sum.WorkingAgents = &count
+}
+
 // RecordResourceSample copies one node sample into the detailed and summarized resource views. Unknown, stale and
 // ambiguous readings stay unknown rather than becoming zero measurements.
 func RecordResourceSample(row *MachineFacts, sum *assistantwire.MachineResourceSummary, d assistantwire.Device, sample *proto.MetricSample, connectedAt time.Time, now time.Time) {
 	if sample == nil {
 		return
 	}
-	age := now.Sub(time.Unix(sample.T, 0)).Seconds()
+	obs := sample.ObservedAt()
+	if obs.IsZero() {
+		return
+	}
+	age := now.Sub(obs).Seconds()
 	if age < 0 {
 		row.SetSampleAgeSeconds(UnknownFact("sample_clock_in_future"))
 		row.SetSampleUnknown("sample_clock_in_future")
@@ -84,7 +203,7 @@ func RecordResourceSample(row *MachineFacts, sum *assistantwire.MachineResourceS
 	reason := "sample_stale"
 	if age <= 30 && d.Reachable {
 		reason = "metric_not_reported"
-		if !connectedAt.IsZero() && sample.T <= connectedAt.Unix() {
+		if !connectedAt.IsZero() && (obs.Before(connectedAt) || sample.ReceivedAt.IsZero() && obs.Unix() <= connectedAt.Unix()) {
 			reason = "sample_before_current_connection"
 		}
 	} else if age <= 30 {

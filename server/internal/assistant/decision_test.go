@@ -3,15 +3,25 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"pgregory.net/rapid"
+
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -176,13 +186,13 @@ func TestDecisionBackgroundDoesNotGuess(t *testing.T) {
 	at := time.Date(2026, 11, 7, 9, 30, 0, 0, time.UTC)
 	en := en()
 	for _, tc := range []struct {
-		ask  acceptAsk
+		ask  acceptance.Ask
 		want string
 	}{
-		{acceptAsk{From: &askFrom{Main: true, At: at, ByAssistant: true}}, "Started by the assistant on 2026-11-07, in the main conversation"},
-		{acceptAsk{From: &askFrom{Title: "Billing", At: at, Message: "Fix the invoice total"}, Stands: "PR open, CI green"},
+		{acceptance.Ask{From: &assistantwire.TodoDecisionOrigin{Main: true, At: at, ByAssistant: true}}, "Started by the assistant on 2026-11-07, in the main conversation"},
+		{acceptance.Ask{From: &assistantwire.TodoDecisionOrigin{Title: "Billing", At: at, Message: "Fix the invoice total"}, Stands: "PR open, CI green"},
 			"From the conversation “Billing”, 2026-11-07: “Fix the invoice total” · Now: PR open, CI green"},
-		{acceptAsk{}, ""},
+		{acceptance.Ask{}, ""},
 	} {
 		if got := backgroundText(en, time.UTC, &tc.ask); got != tc.want {
 			t.Errorf("background %q, want %q", got, tc.want)
@@ -194,24 +204,19 @@ func TestDecisionBackgroundDoesNotGuess(t *testing.T) {
 func TestDecisionBackgroundReadsTheBrief(t *testing.T) {
 	asked := time.Date(2026, 11, 5, 8, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
-		rec         briefRecord
+		rec         briefs.BriefRecord
 		message, by string
 		assistant   bool
 	}{
-		{briefRecord{StartedBy: briefByOwner, Goal: "修登录崩溃", Request: &BriefRequest{Text: "iPad 横屏登录会崩，\n修一下", At: asked}}, "iPad 横屏登录会崩， 修一下", "", false},
-		{briefRecord{StartedBy: briefByRoutine, Goal: "修登录崩溃", Reason: "晨间巡检发现崩溃"}, "", briefByRoutine, true},
+		{briefs.BriefRecord{StartedBy: briefs.ByOwner, Goal: "修登录崩溃", Request: &briefs.BriefRequest{Text: "iPad 横屏登录会崩，\n修一下", At: asked}}, "iPad 横屏登录会崩， 修一下", "", false},
+		{briefs.BriefRecord{StartedBy: briefs.ByRoutine, Goal: "修登录崩溃", Reason: "晨间巡检发现崩溃"}, "", briefs.ByRoutine, true},
 	} {
 		s, _, todo := newSupervisedService(t)
 		ctx := context.Background()
 		// The brief the task was handed out with, as if that turn had followed this message or this routine.
-		s.tbriefs.mu.Lock()
-		tb := s.tbriefs.briefs[s.tbriefs.links[todo.ID].Brief]
-		if tb == nil {
-			s.tbriefs.mu.Unlock()
-			t.Fatal("the task has no brief")
-		}
-		tb.rec.StartedBy, tb.rec.Request, tb.rec.Reason = tc.rec.StartedBy, tc.rec.Request, tc.rec.Reason
-		s.tbriefs.mu.Unlock()
+		briefstest.ReplaceRecord(t, &s.tbriefs, s, todo.ID, func(rec *briefs.BriefRecord) {
+			rec.StartedBy, rec.Request, rec.Reason = tc.rec.StartedBy, tc.rec.Request, tc.rec.Reason
+		})
 		if _, err := s.appendFeed(ctx, "conv1", feedRouted, todo.ID, map[string]string{"text": "顺手把图标也换了"}); err != nil {
 			t.Fatal(err)
 		}
@@ -235,9 +240,9 @@ func TestDeployedTurnDoesNotReplaceADecision(t *testing.T) {
 	}
 	asked := askOf(s, todo.ID).AskedAt
 	// Its agent says once more that the work is deployed (a wake-up, an answer to the supervisor).
-	s.askAcceptance(todoNow(s, todo.ID), "box", "s1", "已经部署到预发并验证通过，PR https://github.com/o/r/pull/7 已合并")
+	s.askAcceptance(context.Background(), todoNow(s, todo.ID), "box", "s1", "已经部署到预发并验证通过，PR https://github.com/o/r/pull/7 已合并")
 	a := askOf(s, todo.ID)
-	if a == nil || !decideAsk(a) || !a.AcceptedAt.IsZero() || !a.AskedAt.Equal(asked) || a.ByAssistant {
+	if a == nil || !a.IsDecision() || !a.AcceptedAt.IsZero() || !a.AskedAt.Equal(asked) || a.ByAssistant {
 		t.Fatalf("the decision was replaced: %+v", a)
 	}
 	if ask := listedAsk(t, s, todo.ID); ask == nil || ask["outcome"] != "decide" {
@@ -247,44 +252,154 @@ func TestDeployedTurnDoesNotReplaceADecision(t *testing.T) {
 	if rec := answerAsk(s, todo.ID, map[string]string{"option": "先留着"}); rec.Code != http.StatusOK {
 		t.Fatalf("answer: %d %s", rec.Code, rec.Body.String())
 	}
-	s.askAcceptance(todoNow(s, todo.ID), "box", "s1", "已经部署，PR https://github.com/o/r/pull/7 已合并")
+	s.askAcceptance(context.Background(), todoNow(s, todo.ID), "box", "s1", "已经部署，PR https://github.com/o/r/pull/7 已合并")
 	if a := askOf(s, todo.ID); a == nil || a.Conclusion || !a.ByAssistant {
 		t.Fatalf("no \"Please verify\" round after the decision was answered: %+v", a)
 	}
 }
 
-// The other order: the review comes while a "Please verify" for the same task is still being written (its lines come
-// from a model call). The decision is kept all the same, and the "Please verify" gives way when it arrives, whether the
-// owner or the assistant was to pass it; it never accepts the decision.
-func TestDecisionAskedWhileAPleaseVerifyIsWritten(t *testing.T) {
-	for _, owner := range []bool{false, true} {
-		s, f, todo := newSupervisedService(t)
-		ctx := context.Background()
-		waitsForReview(t, s, f, todo.ID, "合并了，预发验证通过；生产发布等批准。")
-		s.accept.mu.Lock()
-		if !s.loadAcceptLocked(ctx) {
-			t.Fatal("asks not loaded")
+// verifyRace is a question and a "Please verify" of one task around the same moment. starts, ends: when the verification
+// is begun and done: 0 before the question is asked, 1 meanwhile, 2 after. owner: the owner verifies, not the assistant.
+// bot: there is a chat bot; early: moment 1 is the read of its state, not the send of the card. fails: the question's
+// first card does not go out. read: the reviews as the verification read them; nil for the task's own.
+type verifyRace struct {
+	starts, ends             int
+	owner, bot, early, fails bool
+	read                     *Supervision
+}
+
+// Whatever the order, the owner is left with the question, and with one live card of it where there is a bot (#3804, #41890).
+func (c verifyRace) check(t *testing.T, fatalf func(string, ...any)) {
+	s, f, todo, _, _ := conclusionServiceOn(t, planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}, true)
+	ctx := t.Context()
+	waitsForReview(t, s, f, todo.ID, "合并了，预发验证通过；生产发布等批准。")
+	read := todoNow(s, todo.ID)
+	read.Supervision = cmp.Or(c.read, read.Supervision)
+	if c.starts == 0 {
+		acceptancetest.Claim(s.accept, todo.ID) // askAcceptanceRound's claim, its model call still running
+	}
+	at := func(moment int) {
+		verify := acceptance.Ask{AskedAt: time.Now().UTC(), Changed: "登录页", How: "横屏打开登录页", MachineID: "box", SessionID: "s1"}
+		switch {
+		case c.starts > 0 && moment == c.starts: // it finds the question, and gives up before it is written
+			s.askAcceptance(ctx, read, "box", "s1", "已上线")
+		case c.starts > 0 || moment != c.ends:
+		case c.owner:
+			s.postAsk(ctx, read, verify)
+		default:
+			s.assistantAccepts(ctx, read, verify)
 		}
-		s.accept.asks[todo.ID] = &acceptAsk{} // askAcceptanceRound's claim, its model call still running
-		s.accept.mu.Unlock()
-		if _, err := reviewErr(s, todo.ID, rolloutDecision()); err != nil {
-			t.Fatal(err)
+	}
+	var cards, failed, came atomic.Int32
+	during := func() { // others read the chat's state too: moment 1 is while the book holds the question's claim
+		if _, asked := s.accept.Ask(todo.ID); !asked && s.accept.DecisionPending(todo.ID, taskFacts(todoNow(s, todo.ID))) && came.Add(1) == 1 {
+			at(1)
 		}
-		if ask := listedAsk(t, s, todo.ID); ask == nil || ask["outcome"] != "decide" {
-			t.Fatalf("owner=%v: the decision was not kept while a \"Please verify\" was in flight: %v", owner, ask)
+	}
+	f.answerAppBlocking(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
+		if c.early || !c.bot {
+			during()
 		}
-		sent := len(sentToAgent(f))
-		verify := acceptAsk{AskedAt: time.Now().UTC(), Changed: "登录页", How: "横屏打开登录页", MachineID: "box", SessionID: "s1"}
-		if owner {
-			if s.postAsk(ctx, todoNow(s, todo.ID), verify) {
-				t.Fatal("a card went out for the round that gave way")
+		return FeishuStatus{Ready: c.bot, Enabled: c.bot, Owner: "ou_me", Features: FeishuFeatures{Main: true, Cards: true, Reports: true, OnlyConclusions: true}}, nil
+	})
+	f.answerAppBlocking(AppFeishu, FeishuPost, func(p json.RawMessage) (any, error) {
+		if strings.Contains(string(p), "先灰度") { // the question's card, not the verification's
+			during()
+			if c.fails && failed.Add(1) == 1 {
+				return nil, errors.New("the chat is down")
 			}
-		} else {
-			s.assistantAccepts(ctx, todoNow(s, todo.ID), verify)
 		}
-		a := askOf(s, todo.ID)
-		if a == nil || !decideAsk(a) || !a.AcceptedAt.IsZero() || len(sentToAgent(f)) != sent {
-			t.Fatalf("owner=%v: the decision gave way or was taken: %+v, to the agent %q", owner, a, sentToAgent(f)[sent:])
+		return map[string]any{"message_id": fmt.Sprintf("om_%d", cards.Add(1))}, nil
+	})
+	at(0)
+	sent := len(sentToAgent(f))
+	if _, err := reviewErr(s, todo.ID, rolloutDecision()); err != nil || came.Load() == 0 {
+		fatalf("%+v: %v, moment 1 came %d times", c, err, came.Load())
+	}
+	at(2)
+	s.retryAcceptance(time.Now()) // the next tick: a card that failed goes out now
+	a, listed := askOf(s, todo.ID), listedAsk(t, s, todo.ID)
+	if a == nil || !a.IsDecision() || !a.AcceptedAt.IsZero() || len(a.Options) != 2 || listed["outcome"] != "decide" || len(sentToAgent(f)) != sent {
+		fatalf("%+v: the question gave way or was taken: %+v, listed %v", c, a, listed)
+	}
+	if c.bot && (a.MessageID == "" || len(a.Messages) != 1 || slices.Contains(a.Earlier, a.MessageID)) {
+		fatalf("%+v: the question has no live card of its own: %q, all %v, dead %v", c, a.MessageID, a.Messages, a.Earlier)
+	}
+}
+
+func TestAQuestionStandsWheneverAPleaseVerifyEnds(t *testing.T) {
+	needsLarkLayer(t)
+	park := &Supervision{Reviews: []TaskReview{{Verdict: reviewParked, WaitingOn: parkOwnerPriority}}} // #9564
+	check := &Supervision{State: reviewUserCheck, Reviews: []TaskReview{{Verdict: reviewAccepted, UserCheck: true}}}
+	for i, c := range []verifyRace{{ends: 1, bot: true}, {ends: 1, bot: true, owner: true}, {ends: 1, bot: true, fails: true}, {ends: 1, bot: true, owner: true, read: check},
+		{ends: 2, bot: true, read: park}, {starts: 2, ends: 2, bot: true, read: park}} { // each lost the question once
+		t.Run(fmt.Sprint(i), func(t *testing.T) { c.check(t, t.Fatalf) })
+	}
+	rapid.Check(t, func(rt *rapid.T) {
+		c := verifyRace{starts: rapid.IntRange(0, 2).Draw(rt, "starts"), owner: rapid.Bool().Draw(rt, "owner"), bot: rapid.Bool().Draw(rt, "bot"),
+			early: rapid.Bool().Draw(rt, "early"), fails: rapid.Bool().Draw(rt, "fails"), read: rapid.SampledFrom([]*Supervision{nil, park, check}).Draw(rt, "read")}
+		c.ends = rapid.IntRange(c.starts, 2).Draw(rt, "ends")
+		c.check(t, rt.Fatalf)
+	})
+}
+
+// However the asking of a question ends, it takes its own claim: one left in the book holds back every later "Please
+// verify". It never takes the place of another question that claims meanwhile (#41890). The space is bounded, so it is run whole, not drawn from.
+func TestAQuestionTakesItsOwnClaimAlone(t *testing.T) {
+	needsLarkLayer(t)
+	for i := range 4 * 3 * 2 * 2 {
+		trouble, ends, fails := []string{"none", "closed", "given up", "not saved"}[i%4], i/12%2 == 0, i/24 == 0
+		claims := i / 4 % 3 // the other one: before the first one's first save, while its card is sent, never
+		name := fmt.Sprintf("trouble %s, claims %d, ends first %v, cards fail %v", trouble, claims, ends, fails)
+		st := &conclusionFailStore{Store: planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}}
+		s, f, todo, _, _ := conclusionServiceOn(t, st, true)
+		first := acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDecide, AskedAt: time.Now().UTC(), Headline: "Proceed?", Recommend: "Approve"}
+		other, stands, read := first, first.AskedAt, todoNow(s, todo.ID)
+		other.AskedAt = first.AskedAt.Add(time.Minute)
+		caller, giveUp := context.WithCancel(t.Context())
+		defer giveUp()
+		if trouble == "given up" {
+			giveUp()
+		}
+		if trouble == "closed" {
+			read.DoneAt = &other.AskedAt
+		}
+		st.unavailable.Store(trouble == "not saved")
+		claim := func(a acceptance.Ask) {
+			if _, _, ok := s.accept.ClaimConclusion(t.Context(), todo.ID, acceptance.Task{}, true, a.AskedAt); !ok {
+				t.Fatalf("%s: the question was not claimed", name)
+			}
+			stands = a.AskedAt
+		}
+		at := func(now int) {
+			if now == claims {
+				claims = 2
+				if claim(other); ends {
+					s.postAsk(t.Context(), todoNow(s, todo.ID), other)
+				}
+			}
+		}
+		var cards []string
+		f.answerAppBlocking(AppFeishu, FeishuPost, func(json.RawMessage) (any, error) {
+			if at(1); fails {
+				return nil, errors.New("the chat is down")
+			}
+			cards = append(cards, fmt.Sprint("om_", len(cards)))
+			return map[string]any{"message_id": cards[len(cards)-1]}, nil
+		})
+		claim(first)
+		at(0)
+		s.postAsk(caller, read, first)
+		if trouble == "none" && claims == 1 {
+			t.Errorf("%s: the first one's card was not sent, so the other never claimed", name)
+		}
+		a, asked := s.accept.Ask(todo.ID)
+		if !asked && !s.accept.DecisionPending(todo.ID, taskFacts(todoNow(s, todo.ID))) { // the other's claim, untouched by the first: its own asking ends now
+			s.postAsk(t.Context(), todoNow(s, todo.ID), other)
+			a, _ = s.accept.Ask(todo.ID)
+		}
+		if !a.AskedAt.Equal(stands) || slices.ContainsFunc(cards, func(id string) bool { return !slices.Contains(slices.Concat(a.Messages, a.Earlier), id) }) {
+			t.Errorf("%s: cards %v went out, in the book is %+v, want the question of %v", name, cards, a, stands)
 		}
 	}
 }
@@ -292,9 +407,6 @@ func TestDecisionAskedWhileAPleaseVerifyIsWritten(t *testing.T) {
 // A session list that keeps failing leaves the task's Agents unknown: the owner's choice is still made (#17431), recorded
 // and handed to the supervisor once, never sent again by the hub, and the owner is told it did not reach the Agent.
 func TestSessionListFailureRecordsDecisionForSupervisor(t *testing.T) {
-	reachA, reachB, reachM := agentReachAttempts, agentReachBackoff, agentReachMax
-	agentReachAttempts, agentReachBackoff, agentReachMax = 2, time.Millisecond, 200*time.Millisecond
-	t.Cleanup(func() { agentReachAttempts, agentReachBackoff, agentReachMax = reachA, reachB, reachM })
 	s, f, todo := newSupervisedService(t)
 	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
 	if _, err := reviewErr(s, todo.ID, rolloutDecision()); err != nil {
@@ -309,13 +421,13 @@ func TestSessionListFailureRecordsDecisionForSupervisor(t *testing.T) {
 	if err != nil || !result.taken || !errors.As(result.undelivered, &routeErr) || routeErr.Key != "assistant-tasks.route_offline" {
 		t.Fatalf("a failed session list did not record the decision: result=%+v err=%v", result, err)
 	}
-	if f.sessionsListCalls("box")-calls != agentReachAttempts+2 { // #24952 looks the Agent up before it records the answer
-		t.Fatalf("session list calls = %d, want the recording's lookup, the relay's and %d retries", f.sessionsListCalls("box")-calls, agentReachAttempts)
+	if f.sessionsListCalls("box")-calls != s.tasks.reachAttempts+2 { // #24952 looks the Agent up before it records the answer
+		t.Fatalf("session list calls = %d, want the recording's lookup, the relay's and %d retries", f.sessionsListCalls("box")-calls, s.tasks.reachAttempts)
 	}
 	s.supervise.dedupMu.Lock()
 	s.supervise.mu.Lock()
-	g, pending := s.supervise.pending[todo.ID+"|"+sigIdle]
-	told := s.supervise.sent[todo.ID+"|"+sigIdle] == key
+	g, pending := s.supervise.pending[decisionHandbackSlot(todo.ID, key)]
+	told := s.supervise.sent[decisionHandbackSlot(todo.ID, key)] == key
 	s.supervise.mu.Unlock()
 	s.supervise.dedupMu.Unlock()
 	if (!pending || g.Key != key || !strings.Contains(g.Detail, "直接全量")) && !told {
@@ -398,8 +510,8 @@ func TestDefaultRecommendationWithStoppedAgentKeepsReminder(t *testing.T) {
 	}
 	key := "undelivered|" + a.AskedAt.UTC().Format(time.RFC3339Nano)
 	s.supervise.mu.Lock()
-	g, pending := s.supervise.pending[todo.ID+"|"+sigIdle]
-	told := s.supervise.sent[todo.ID+"|"+sigIdle] == key
+	g, pending := s.supervise.pending[decisionHandbackSlot(todo.ID, key)]
+	told := s.supervise.sent[decisionHandbackSlot(todo.ID, key)] == key
 	s.supervise.mu.Unlock()
 	if pending && g.Key == key || told {
 		t.Fatalf("the default became an owner decision: %+v", g)
@@ -542,7 +654,7 @@ func TestUndecidableTaskGoesBackToItsSupervisorOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 		if tc.ask {
-			s.askConclusion(ctx, todoNow(s, todo.ID), conclusionInput{Outcome: outcomeDecide, Note: "草稿改动等用户看了再决定合不合"})
+			s.askConclusion(ctx, todoNow(s, todo.ID), conclusionInput{Outcome: acceptance.OutcomeDecide, Note: "草稿改动等用户看了再决定合不合"})
 			if a := askOf(s, todo.ID); a == nil || a.Recommend != "" {
 				t.Fatalf("%s: ask %+v", tc.name, a)
 			}
@@ -712,8 +824,8 @@ func TestDecisionWithoutLiveAgentIsRecordedForSupervisor(t *testing.T) {
 				// outside that interval, after any in-flight digest has finished.
 				s.supervise.dedupMu.Lock()
 				s.supervise.mu.Lock()
-				g, pending := s.supervise.pending[todo.ID+"|"+sigIdle]
-				told := s.supervise.sent[todo.ID+"|"+sigIdle] == key
+				g, pending := s.supervise.pending[decisionHandbackSlot(todo.ID, key)]
+				told := s.supervise.sent[decisionHandbackSlot(todo.ID, key)] == key
 				s.supervise.mu.Unlock()
 				s.supervise.dedupMu.Unlock()
 				if tc.want == http.StatusAccepted {
@@ -890,9 +1002,7 @@ func TestExplainFirstKeepsTheDecision(t *testing.T) {
 		todoNow(s, todo.ID).Supervision.State != reviewNeedsUser {
 		t.Fatalf("ask %v", ask)
 	}
-	s.accept.mu.Lock()
-	s.accept.asks[todo.ID].Deadline = time.Now().Add(-time.Minute)
-	s.accept.mu.Unlock()
+	acceptancetest.Edit(s.accept, todo.ID, func(a *acceptance.Ask) { a.Deadline = time.Now().Add(-time.Minute) })
 	s.sweepDecisionDeadlines(time.Now())
 	if len(sentToAgent(f)) != sent || !askOf(s, todo.ID).AcceptedAt.IsZero() {
 		t.Fatalf("taken by default while the owner waits for the background: %q", sentToAgent(f)[sent:])
@@ -995,7 +1105,7 @@ func TestUndeliveredDecisionBypassesSupervisionBatchAndCooldown(t *testing.T) {
 		t.Fatalf("decision handoff = %+v", reply)
 	}
 	s.supervise.mu.Lock()
-	g := s.supervise.pending[todo.ID+"|"+sigIdle]
+	g := s.supervise.pending[decisionHandbackSlot(todo.ID, "undelivered|"+now.UTC().Format(time.RFC3339Nano))]
 	s.supervise.mu.Unlock()
 	if !g.Handoff || !strings.Contains(g.Detail, "Use the agreed option") {
 		t.Fatalf("decision was not routed to supervision: %+v", g)

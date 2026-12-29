@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -41,9 +42,7 @@ func newQuietTasks(t *testing.T, e *todoEnv) quietTasks {
 	task := func(title, origin string) Todo {
 		t.Helper()
 		got, err := e.s.createTaskTodo(ctx, title, "", origin, "", "")
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 		return got
 	}
 	q := quietTasks{chat: task("Book the movers", "conv2"), main: task("Renew the lease", "conv1"),
@@ -113,8 +112,7 @@ func TestQuietConversationsTasksStayShown(t *testing.T) {
 			{"GET", "/api/v1/assistant/conversations/conv_lead/feed", ""},
 		}
 		if database != nil { // decisions are kept in the database only
-			writes = append(writes, struct{ method, path, body string }{"POST", "/api/v1/todos/" + q.chat.ID + "/decisions",
-				`{"question":"Which day?","choice":"Saturday"}`})
+			writes = append(writes, struct{ method, path, body string }{"POST", "/api/v1/todos/" + q.chat.ID + "/decisions", `{"question":"Which day?","choice":"Saturday"}`})
 		}
 		for _, w := range writes {
 			if got := extensionDo(e, w.method, w.path, w.body); got.Code != http.StatusOK {
@@ -339,6 +337,23 @@ func TestConversationSpaceHealthNoteWins(t *testing.T) {
 			}
 		}
 	})
+}
+
+// Composite hand-off refs read notes by exact (machine,session) pair (#34745): a health note blocks with an
+// empty/out-of-track leader dir (server/a), and the same id on another machine never crosses (box/b hidden, server/b open).
+func TestConversationSpaceHandoffNotedRef(t *testing.T) {
+	e := newTodoEnv(t, nil)
+	ctx := context.Background()
+	e.s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: "server", SessionID: "a", Space: SpaceHealth}, {MachineID: "box", SessionID: "b", Space: SpaceHealth}})
+	at := time.Now().UTC()
+	e.s.todos.todos = map[string]*Todo{
+		"server/a": {ID: "server/a", CreatedAt: at, UpdatedAt: at, Agents: []TodoAgent{{MachineID: "server", SessionID: "a", Cwd: "/home/owner/code/app", Source: sourceLeader}}},
+		"server/b": {ID: "server/b", CreatedAt: at, UpdatedAt: at, Agents: []TodoAgent{{MachineID: "server", SessionID: "b", Cwd: "/home/owner/code/app", Source: sourceLeader}}},
+	}
+	got := e.s.unshownConversations(ctx, []string{"server/a", "box/b", "server/b"})
+	if !got["server/a"] || !got["box/b"] || got["server/b"] {
+		t.Fatalf("exact-pair health note must block only its machine: %v", got)
+	}
 }
 
 // backfillTimers is a clock the test moves for s's backfill (conversation_space_backfill.go), and its checks, which the
@@ -599,7 +614,7 @@ func TestNeverNotedChatIsNotToldByAnotherComputersAssistantRow(t *testing.T) {
 	const title = "Book the sleep clinic"
 	todoStores(t, func(t *testing.T, e *todoEnv, _ *db.DB) {
 		ctx := context.Background()
-		setSettings(t, e.s, func(v *Settings) { v.Main = "conv1" })
+		setSettings(t, e.s, func(v *Settings) { v.Main, v.MachineID = "conv1", "server" })
 		main := scopeSession("conv1", "Persona", "")
 		main.Assistant = true
 		e.sessions("server", main)
@@ -647,6 +662,12 @@ func TestNeverNotedChatIsNotToldByAnotherComputersAssistantRow(t *testing.T) {
 		}
 		if w := extensionDo(e, "GET", "/api/v1/todos/"+task.ID, ""); w.Code != http.StatusNotFound {
 			t.Fatalf("h0 after strict space note: %d %s", w.Code, w.Body)
+		}
+		// A handoff ref is machine/session: a same-id visible chat must not mask another machine's hidden one (P1 #35958).
+		e.sessions("server", scopeSession("shared", "Visible", ""))
+		e.sessions("box", scopeSession("shared", "Health", identity.HealthDir("/home/owner")))
+		if got := e.s.unshownConversations(ctx, []string{"server/shared", "box/shared"}); got["server/shared"] || !got["box/shared"] {
+			t.Fatalf("composite refs must resolve on their own machine: %v", got)
 		}
 	})
 }
@@ -1141,7 +1162,7 @@ func TestProfileKeepsRegisteredSpaceConversations(t *testing.T) {
 	if !has(p, "space-a") || !has(p, "space-b") {
 		t.Fatalf("registered Space chats missing from keep: %+v", p)
 	}
-	if _, err := s.setArchived(ctx, "server", "space-b", true, titleByUser); err != nil {
+	if _, err := s.archive().Set(ctx, "server", "space-b", true, titleByUser); err != nil {
 		t.Fatal(err)
 	}
 	s.invalidateSpaceCatalog()
@@ -1200,6 +1221,7 @@ func TestRegisteredUnlistedSpaceConversationIsReadableButNotWritable(t *testing.
 	database := todoTestDB(t)
 	e := newTodoEnv(t, database)
 	s, ctx := e.s, t.Context()
+	s.SetExtensions(platformtest.NewClaimedHealthCompatExt())
 	setSettings(t, s, func(v *Settings) { v.MachineID, v.Main = "server", "main-space" })
 	for _, id := range []string{"space-reader", "space-missing"} {
 		s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: "server", SessionID: id, Space: SpaceHealth}})

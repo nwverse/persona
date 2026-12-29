@@ -78,6 +78,11 @@ func TestMentionsGateWord(t *testing.T) {
 		{bash("o'p' vault list"), true},
 		{bash(`\o\p vault list`), true},
 		{bash("echo $(o'p' vault list)"), true},
+		{bash("echo OP"), false},
+		{bash("$OP vault list"), true},
+		{bash("${OP} vault list"), true},
+		{bash("$OL GET /me"), true},
+		{bash("${OL_BIN} GET /me"), false},
 		{bash("(o'p' vault list)"), true},
 		{bash("$'op' item list"), true},
 		{bash(`$"op" item list`), true},
@@ -87,8 +92,37 @@ func TestMentionsGateWord(t *testing.T) {
 		{input("PreToolUse", "Read", map[string]any{"file_path": "op"}), false},
 		{input("PostToolUse", "Bash", map[string]any{"command": "op"}), false},
 	} {
-		if got := mentionsGateWord(c.input, "cua-driver,op"); got != c.want {
+		if got := mentionsGateWord(c.input, "cua-driver,op,ol"); got != c.want {
 			t.Errorf("%s: mentionsGateWord = %v, want %v", c.input, got, c.want)
+		}
+	}
+}
+
+func TestHookPane(t *testing.T) {
+	env := func(kv ...string) func(string) string {
+		return func(k string) string {
+			for i := 0; i+1 < len(kv); i += 2 {
+				if kv[i] == k {
+					return kv[i+1]
+				}
+			}
+			return ""
+		}
+	}
+	for _, c := range []struct {
+		env  func(string) string
+		want string
+	}{
+		{env("HERDR_PANE_ID", "w1:p2", "HC_TERMINAL_ID", "t7"), "w1:p2"},
+		{env("HC_TERMINAL_ID", "t7"), "herdr-core:t7"},
+		{env("TERN_PANE", "42"), "tern:42"},
+		{env("HERDR_PANE_ID", "w1:p2", "TERN_PANE", "42"), "w1:p2"}, // herdr's client in a Tern tab: the agent is herdr's
+		{env("REX_BLOCK", "block:b1"), "rex:block:b1"},
+		{env("HERDR_PANE_ID", "w1:p2", "REX_BLOCK", "block:b1"), "w1:p2"}, // herdr's client in a Rex pane: the agent is herdr's
+		{env(), ""},
+	} {
+		if got := HookPane(c.env); got != c.want {
+			t.Errorf("HookPane = %q, want %q", got, c.want)
 		}
 	}
 }

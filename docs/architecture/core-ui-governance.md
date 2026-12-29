@@ -232,6 +232,86 @@ extension commands use their host's existing registration and enablement mechani
 project a placement, require explicit enablement before exposing a new optional entry. Do not add a
 parallel preferences store, protocol or client state machine.
 
+One existing entry's default follows the user's computers instead of the catalog (#42489, an explicit default change under
+super rule 7). `core/agents.directory-bots`, the Bots section of the Agents list on Android, stays hidden in the catalog,
+and the server shows it to an owner who chose nothing for it while one of their computers lists a bot's chat
+([Optional UI placements](../protocol/protocol.md#optional-ui-placements)). It is content with a place of its own: it takes
+none of the toolbar places that its region's budget counts, and it draws nothing without a bot. This gives new entries no
+other start than hidden, and no control may use it.
+
+### Parent gates
+
+A managed region, or one entry in a region, may declare the feature or optional module that currently keeps it
+hidden in [`parent-gates.json`](../../spec/ui-governance/parent-gates.json). The manifest maps a
+`region` (and an optional `entry`) to a `parent_gate`, written as `"feature:<id>"` / `"module:<id>"` or as
+`{"kind": "feature", "id": "<id>"}`. [`gates.py`](../../scripts/ci/ui_governance/gates.py) resolves it.
+
+When the parent gate is **provably off by default**, the gate's new sub-placements may declare their target
+visibility (`more` or `pinned`) for the target form factor in both `policy.failures()` and the Web projection credit
+(`projection_credit()`). A region binding covers every entry in the region; an
+entry binding covers only the named entry. This is the supported path for a default-off Labs surface such as
+`side_workspace` (`stage: beta`).
+
+- **The gate state is read from the trusted Git base, never from the change under review.** Feature stages come from
+  the base's [`spec/features.yaml`](../../spec/features.yaml): `dev` and `beta` are off on the default stable
+  channel, while `stable` and `deprecated` ship on. A `removed` feature ships on only when its
+  `removed.graduated` flag is `true`; `removed.graduated: false` is a withdrawal that never graduated and stays off,
+  and a missing or malformed flag cannot prove the gate off and fails closed. Optional-module
+  state comes from the base's `OptInModules()` list in `server/internal/modapi/modapi.go`; every other module is on
+  by default. A PR cannot add a fake feature to its own copy of `features.yaml`, reclassify a stable feature as beta
+  in the same change, or point at a gate the base does not know: each resolves to `on` or `unknown` and fails closed.
+- **Graduation gate.** When a referenced gate moves off→on in the merge (a stage upgrade to stable/deprecated, the id
+  disappearing, or an opt-in module leaving the list), or a binding is removed while the gate stays off, the checker
+  enumerates **every** supported, non-hidden default under the bound region or entry and fires one unified exposure-gate
+  block per entry. The owner must explicitly lower the default to `hidden`, or keep a `pinned` entry inside its
+  trusted-base [region pinned budget](#region-pinned-budgets) before the exposure ships; a `more` default is never
+  covered by a pinned budget. A simultaneous "add the pinned entry and flip the feature to stable" is caught, because
+  graduation is evaluated for gates referenced on either side.
+- A graduating gate also withholds the Web projection credit for its non-hidden controls, so the host guard cannot
+  keep crediting them while the exposure gate is open.
+- Parent gates do not weaken any other rule: existing entries still cannot increase exposure, protected entries stay
+  immutable, and a gate that is on or unreadable in the trusted base is a verification failure.
+
+### Region pinned budgets
+
+[`region-budgets.json`](../../spec/ui-governance/region-budgets.json) is the objective default-visible capacity model
+for every managed `core/*` region. [`budgets.py`](../../scripts/ci/ui_governance/budgets.py) parses and enforces it,
+isomorphic in shape and trust model to the parent-gates manifest. Each row names a `region`, its `tier`, and a
+`pinned_budget` map of `host:form_factor` scopes (`web:compact`, `ios:regular`, …) to a non-negative integer. The
+budget counts entries whose projected default is `pinned`; `hidden` and `more` are not counted.
+
+- **`core-high-density` regions** (conversation header, composer actions, sidebar conversations, conversation chrome,
+  …) carry the trusted-baseline pinned count as their budget with **zero free slots**. A new or promoted `pinned`
+  entry is allowed only as a one-in-one-out swap: the merged region/scope total must stay at or below the trusted-base
+  limit. Raising a high-density budget, removing one of its scopes or rows, or downgrading the tier is rejected in the
+  manifest diff. A **brand-new high-density row**, or a **scope newly added to an existing high-density row**, must
+  declare exactly the pinned count the merged tree already carries: the diff check rejects a limit above the merged
+  count, and the completeness check rejects a count above the limit, so the two bounds force equality and no PR can
+  reserve unearned headroom for a later change.
+- **`standalone-low-density` regions** (the standalone side-workspace surface today) may hold a small bounded budget,
+  capped at **two** pinned entries per scope. Growth inside the cap is allowed; a third pinned entry is blocked. This
+  gives `core/shell.side-workspace-new-tab` a budget home at its `side_workspace` graduation under the objective
+  contract rather than a separate exception row.
+- **Completeness.** The candidate manifest must cover every `core/*` region and scope that projects a pinned default in
+  the merged tree, and each declared limit must be at least the merged count. A missing region/scope or an under-count
+  fails closed. The table is generated from the real server projection, so the checked-in manifest is the truthful
+  baseline rather than an aspirational quota.
+- **Trusted Git base.** The allow and graduation decisions read the budget table from the **trusted base**
+  (`change.base`), never from the change under review; the head table is validated only for completeness and for the
+  base→head diff. A PR that pins a new control and simultaneously raises its own region budget therefore still reads
+  the old limit and is blocked. Malformed JSON, negative or non-integer limits, duplicate region/scope keys, unknown
+  tiers or scopes, and an over-cap low-density limit all fail closed.
+- **Integration.** `policy.failures()` uses the base budget for `default_visibility == "pinned"` totals and increments,
+  including hidden/`more`→`pinned` promotions, and emits one precise over-budget line naming the region, scope, current
+  total, trusted limit and the new/promoted entries. `graduation_failures()` exempts a graduating pinned entry only when
+  its trusted-base scope has room; `more` is never budget-exempt. The Web host guard credits a budget-covered pinned
+  default on the same basis. Parent gates, protected-entry rules and the conservative `more` logic are unchanged;
+  parent gates and region pinned budgets are the complete objective default-visibility model.
+- **No exception whitelist.** The former owner-approval table is fully retired: its last grandfathered row is
+  expressed by the parent gate `core/shell.side-workspace` → `feature:side_workspace` and the
+  `web:compact`/`web:regular = 1` budget, and the table, its parser and its guard literal are all removed. Parent
+  gates and Region pinned budgets are the complete objective default-visibility model.
+
 ### Apple system hosts
 
 People who have already chosen a watch face, widget, shortcut or notification action should be able
@@ -288,6 +368,37 @@ check compares view calls and their visibility conditions inside the declared ro
 button labels. On Mac, also check the condition that selects the row symbol. Changing the artwork
 alone preserves the entry.
 
+A Web row's own title in another state is not a new entry (#36345, the owner's choice of 2026-12-21:
+rename in place on by default). `cond ? <Editor title={x} … /> : <span …>{x}</span>` passes when the
+span carries only `className`, `ref` and `style` and shows one identifier, the editor's `title` is that
+same identifier, and the editor is a component of the same file that draws exactly one text
+`<input />` and nothing else. The editor may not carry a spread, a placement, a role, a link, an `id`
+or a `key` (`web_ast.mjs` `inPlaceTitleEditor`). An editor that draws anything more, edits other
+text, sits beside the title instead of in its place, or comes from another file is an ordinary row
+mark, and so is every other new control on the row.
+
+Drawing a registered Web row again is not a new entry either (#39098): a list should reuse the row the
+sidebar has, not keep a copy of it that falls behind. `reused_row()` in `web_host_guard.py` accepts two
+forms and names no component:
+
+- A registered row component as the whole content of each option in a registered container's list, once
+  per container. The option is a plain `<div>` or `<li>` with `role="option"`, mapped over data and keyed
+  by a member of the mapped item (`key={s.id}`). It may follow the pointer with `onMouseMove` and carries
+  no other handler.
+- A text-only part that a registered row already draws, used outside a conversation row. Text-only means
+  one returned tree of plain `<span>`s holding text, with no handler, role, link, placement, component or
+  call in its content, both before and after the change.
+
+In both forms the component is imported from the row's own file, and the call is self-closing with every
+prop written out: no spread, `on…` handler, action, menu, `leading` or `trailing` slot, role, link, placement,
+element or inline function. The registered rows and containers, and the parts a row draws, are read from
+the trusted base, so a change cannot register or invent what it reuses. The row's own definition stays
+governed where it lives. Anything else is still counted, including every new control beside a reused row,
+a second list of rows in the same container and a row in a list that is not registered.
+
+The check cannot follow the values of the props: that a reused row's `go` and `to` open the conversation it
+shows is for the reviewer.
+
 The catalog requires a nonempty `slots` array. Each record must specify the client,
 surface, adapter and binding. This example registers a watchOS supplier.
 
@@ -327,8 +438,12 @@ remains a finding. Credit never erases a duplicate mount of the same identity.
    and `defaultVisibility: hidden`; the control's positive gate reads the exact projection field the binding maps to
    that same constant (a negated gate or an unknown field fails); the project function is imported from the same
    binding and is one of its declared projection builders; and the trusted facts (the Go catalog defaults plus the Web
-   registry `migratedHosts`) confirm the entry is hidden and this file is an approved consumer host. The control is
-   then bound to the stable entry id.
+   registry `migratedHosts`) confirm the entry is hidden and this file is a recognized consumer host. An entry covered by a
+   trusted-base [region pinned budget](#region-pinned-budgets) may likewise
+   declare its matching `pinned` value when every Web scope of the entry is within the budget. An entry under a
+   [parent gate](#parent-gates) proven default-off in the trusted base may
+   likewise declare its matching `more`/`pinned` value; a gate that graduates in the change withholds the credit. The
+   control is then bound to the stable entry id.
 2. **Stable `.map` data instances** (`dataInstance` extracted by
    [`web_ast.mjs`](../../scripts/ci/ui_governance/web_ast.mjs)). A `.map()` mount of a component whose own definition
    carries a fully credited projection control is data repetition of that one authored definition when the key is
@@ -383,12 +498,11 @@ Apple shell placement is split into a pure value layer and an app wiring layer.
 [`AppleShellPlacements`](../../apple/Packages/PersonaModuleAPI/Sources/PersonaModuleAPI/ShellHosts.swift) is an
 `Equatable` / `Sendable` value projection over existing `UIPlacementProjection` snapshots, narrowed by region
 (header, messages, composer, sidebar, phone tabs). It holds no persistence, introduces no parallel state machine and
-preserves legacy or default visibility when a projection is absent. The per-hub readers live in the app layer:
-the iOS reader in [`HubLinks.swift`](../../apple/Persona/App/HubLinks.swift) and the macOS reader in
-[`AppController.swift`](../../apple/Mac/Sources/PersonaMac/AppController.swift) build the scoped
-`UIPlacementReader` and construct the region-narrow `AppleShellPlacements` views, so each SwiftUI host observes only
-the region it draws. [`parity.py`](../../scripts/ci/ui_governance/parity.py) pins both readers as the Apple host
-sources.
+preserves legacy or default visibility when a projection is absent. The per-hub reader lives in the app layer:
+[`HubLinks.swift`](../../apple/Persona/App/HubLinks.swift) builds the scoped
+`UIPlacementReader` and constructs the region-narrow `AppleShellPlacements` views, so each SwiftUI host observes only
+the region it draws. [`parity.py`](../../scripts/ci/ui_governance/parity.py) pins `HubLinks.swift` as the Apple host
+source for both iOS and the shared regular-width (`macos:regular`) placement contract.
 
 The native lexer in [`native_host_guard.py`](../../scripts/ci/ui_governance/native_host_guard.py) matches display
 calls structurally rather than by label text:
@@ -420,7 +534,7 @@ diff guard cannot prove, and they are deliberately not merged into one suite:
   manifest commands to the action registry, the exact ordered classic content-script subset, the absence of
   programmatic scripting permission and the shipped-file boundary.
 - **Apple:** [`apple/verify/shell_boundaries.py`](../../apple/verify/shell_boundaries.py) and its positive/negative
-  `test_shell_boundaries.py` check SwiftUI and Mac Loom shell module and import boundaries with the shared native
+  `test_shell_boundaries.py` check SwiftUI shell module and import boundaries with the shared native
   lexer and slot catalog. [`scripts/test/test_apple_shell_boundaries.py`](../../scripts/test/test_apple_shell_boundaries.py)
   bridges that suite into the Python scripts lane.
 - **HarmonyOS:** the node:test parity and placement suites under [`harmony/tests/`](../../harmony/tests/)
@@ -440,10 +554,12 @@ the sparse checkout. The parent reads candidate sources and policy as Git data. 
 candidate guards. A parent predating the page manifest grants zero exemptions.
 
 The [change checker](../../scripts/ci/changed_ratchets.py) protects itself, the whole
-[governance package](../../scripts/ci/ui_governance/), placement scripts and baseline, the two
-manifests, classification readers, ratchet helper, CI and merge entry points, review guidance, verifier
-and workflow. Guard edits trigger trusted placement parity. The manifests also have dedicated checks
-for slot losses, host moves and page eligibility. Deleting, blanking or redirecting a guard fails.
+[governance package](../../scripts/ci/ui_governance/), placement scripts and baseline, the slot and page
+manifests, the parent-gates manifest and the region pinned-budget manifest, classification
+readers, ratchet helper, CI and merge entry points, review guidance, verifier and workflow. Guard edits trigger trusted
+placement parity. The
+manifests also have dedicated checks for slot losses, host moves and page eligibility. Deleting, blanking or
+redirecting a guard fails: the integrity protected set is exactly `UI_GUARDS`, with no retired-path exceptions.
 The [integrity checks](../../scripts/ci/ui_governance/integrity.py) reject a smaller protection list,
 missing enforcement calls and lost runner steps. These structural checks cannot prove arbitrary code
 equivalent. Core owners review the behavior of the proposed checker and each new page audit.

@@ -88,6 +88,21 @@ describe("the setup a Persona chat's next message runs on", () => {
     expect(assistantPickOf({ provider: "relay", model: "gemini-4-neon", effort: "xhigh" }, gw.list, state.current)).toBeNull();
   });
 
+  it("uses the running variant only when the requested default has no known model", () => {
+    const agy: AssistantLaunchers = { launchers: [{ name: "agy", agent: "agy", source: "agy" }], unavailable: [] };
+    const model = "gemini-4-neon-high";
+    const c = chat({ session: session({ agent: "agy", launcher: "agy", requested_model: "", model, effort: "high" }) });
+    const setup = assistantSetup(c, agy);
+    expect(assistantPillView(c, setup, agy, {})).toMatchObject({ model: "Gemini 4 Neon High", effort: "high" });
+    const row = { id: "gemini-4-neon", name: "Gemini 4 Neon", aliases: [model], effort_models: { high: model } };
+    expect(assistantPillView(c, setup, agy, { list: { agent: "agy", models: [row] } })).toMatchObject({
+      model: "Gemini 4 Neon", effort: "high",
+    });
+    const other = { id: "gemini-4-carbon", name: "Gemini 4 Carbon", default: true };
+    expect(assistantPillView(c, setup, agy, { list: { agent: "agy", models: [row, other] } }).model).toBe("Gemini 4 Carbon");
+    expect(assistantPillView(c, { provider: "agy", source: "pick" }, agy, {}).model).toBeUndefined();
+  });
+
   it("the main chat's pill names the model asked for (the launcher's own), not the one its transcript says answered (#26534)", () => {
     const gw: AssistantLaunchers = { ...info, launchers: [...info.launchers, { name: "gate", source: "persona", model: "claude-opus-5-5" }] };
     const onGate = (x: Partial<Session>) => chat({ isMain: true, def: { provider: "gate", model: "claude-opus-5-5", effort: "high", model_source: "launcher" }, session: session({ launcher: "gate", ...x }) });
@@ -892,5 +907,38 @@ describe("unavailable providers in assistantPillView", () => {
       provider: "Grok",
       model: "Grok 4",
     });
+  });
+
+  it("marks not_logged_in launchers from unavailable or auth_status while keeping gateway channels selectable and existing session display intact", () => {
+    const catalog: AssistantLaunchers = {
+      launchers: [
+        { name: "gw_claude", display_name: "Gateway Claude", agent: "claude", source: "persona" },
+        { name: "codex", display_name: "Codex", agent: "codex", auth_status: "not_logged_in" },
+      ],
+      unavailable: [
+        { name: "claude", display_name: "Claude Code", kind: "launcher", agent: "claude", code: "launcher_unhealthy", auth_status: "not_logged_in", reason: "Not signed in on box" },
+      ],
+    };
+    const projection = assistantPanel({ provider: "claude", model: "claude-sonnet-4-6", source: "own" }, catalog, listOf);
+    const nativeClaude = projection.providers.find((p) => p.id === "claude")!;
+    const nativeCodex = projection.providers.find((p) => p.id === "codex")!;
+    const gateway = projection.providers.find((p) => p.id === "gw_claude")!;
+
+    expect(nativeClaude.notLoggedIn).toBe(true);
+    expect(nativeClaude.unavailable).toBe("Not signed in on box");
+    // Current session's signed-out launcher preserves its model & effort list for display/inspection.
+    expect(nativeClaude.models?.length).toBeGreaterThan(0);
+    expect(nativeClaude.models?.some((m) => m.efforts.length > 0)).toBe(true);
+    expect(nativeCodex.notLoggedIn).toBe(true);
+    expect(nativeCodex.unavailable).toBe(t("lib-launcher-health.not_logged_in"));
+    expect(gateway.notLoggedIn).toBeUndefined();
+    expect(gateway.unavailable).toBeUndefined();
+    // Existing session display/readback stays intact while recommended excludes unavailable providers.
+    expect(projection.state.current).toMatchObject({ provider: "claude", model: "claude-sonnet-4-6" });
+    expect(projection.state.recommended).toEqual([]);
+
+    // For a conversation on another launcher, signed-out claude keeps models=null.
+    const otherProj = assistantPanel({ provider: "gw_claude", model: "claude-sonnet-4-6", source: "own" }, catalog, listOf);
+    expect(otherProj.providers.find((p) => p.id === "claude")?.models).toBeNull();
   });
 });

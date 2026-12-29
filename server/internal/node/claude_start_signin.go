@@ -2,26 +2,18 @@ package node
 
 import (
 	"context"
-	"fmt"
-	"strings"
+	"os"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// claudeStartAuthOf is how the start gate asks whether a start's launcher and profile are signed in (tests replace
-// it: the probe runs whatever Claude Code the machine's login shell finds, so what a test expects would depend on
-// whether one is installed there and signed in, #23212).
+// claudeStartAuthOf asks whether a start's launcher/profile is signed in; tests replace it because the probe depends
+// on the machine's installed and signed-in Claude Code (#23212).
 var claudeStartAuthOf = (*Node).claudeAuthStatusWith
 
-// claudeStartSignInRefusal enforces the pre-start signed-in gate for terminal
-// Claude launches. The probe is the same zero-model `claude auth status --json`
-// check used by launcher health, resolved with the start's launcher and pinned
-// profile. Only an authoritative not-logged-in answer refuses; probe errors,
-// old CLI versions, unreadable output and timeouts fail open so an auth probe
-// problem cannot block a start that the terminal's own readiness path can
-// still handle. The check runs before a tab is opened or the launch command is
-// typed, so neither the initial start nor a permission-mode resume consumes the
-// first message on a signed-out profile.
+// claudeStartSignInRefusal enforces the pre-start signed-in gate for terminal Claude launches. The fail-open decision
+// and refusal wording live in claude.StartSignInRefusal; this shell adapts the Node auth probe and refusal payload.
 func (n *Node) claudeStartSignInRefusal(
 	ctx context.Context,
 	launcher string,
@@ -32,37 +24,63 @@ func (n *Node) claudeStartSignInRefusal(
 		opts.configDir = execution.ConfigDir
 	}
 	status, err := claudeStartAuthOf(n, ctx, launcher, opts)
-	if err != nil || status.State != proto.ClaudeNotLoggedIn {
+	message, names, refused := claude.StartSignInRefusal(status, err, launcher, execution.launcherGuessed, n.claudeLauncherNames)
+	if !refused {
 		return nil
 	}
 
-	message := fmt.Sprintf(
-		"Claude Code for launcher %q is not signed in on this computer; run `claude auth login` in a terminal using that launcher/profile, then start the agent again. Nothing was started.",
-		launcher,
-	)
 	data := map[string]any{"launcher": launcher, "retryable": false}
 	if execution.ConfigDir != "" {
 		data["config_dir"] = execution.ConfigDir
 	}
 	if execution.launcherGuessed {
-		// Nothing said which launcher the session ran on (resumeLauncher): signing plain claude in is likely the wrong
-		// remedy, so the refusal says the launcher was a guess and names the ones that could be right (#30251).
-		names := n.claudeLauncherNames()
-		message = guessedLauncherSignInMessage(launcher, names)
 		data["launcher_guessed"], data["launchers"] = true, names
 	}
 	return refusal(proto.CodeClaudeNotLoggedIn, message, data)
 }
 
-// guessedLauncherSignInMessage is the sign-in refusal of a resume on launcher, plain claude taken because nothing
-// said which launcher the session ran on; names are this computer's other Claude Code launchers.
-func guessedLauncherSignInMessage(launcher string, names []string) string {
-	here := "this computer lists no other Claude Code launchers"
-	if len(names) > 0 {
-		here = "launchers here: " + strings.Join(names, ", ")
+// A headless `claude -p` probe answers with first-run setup unfinished, but an interactive start stops on those
+// screens; the health check reads hasCompletedOnboarding first and fails with the cause. The pure global-config
+// resolution, readiness verdict and hint text live in node/agentexec/claude/coreflow_w9b.go.
+
+// claudeOnboardingReady reports whether first-run setup is finished; known=false means the state cannot be judged and
+// the caller runs the real probe instead of failing on a guess.
+func (n *Node) claudeOnboardingReady(ctx context.Context) (ready, known bool) {
+	path := claude.ResolveOnboardingConfig(ctx, os.Environ(), shellClaudeConfigDir)
+	return claude.OnboardingReady(path, n.claudeConfigDirs())
+}
+
+// shellClaudeConfigDir reads CLAUDE_CONFIG_DIR from the interactive login shell when the default config file is absent.
+func shellClaudeConfigDir(ctx context.Context) string {
+	pctx, cancel := context.WithTimeout(ctx, claude.OnboardingShellEnvTimeout)
+	defer cancel()
+	out, err := oneShot(loginShell(pctx, localEnvironmentRead("CLAUDE_CONFIG_DIR", ""))).Output()
+	if err != nil {
+		return ""
 	}
-	return fmt.Sprintf(
-		"Persona has no record of the launcher this session ran on, so it tried plain `%s`, which is not signed in on this computer. Nothing was started. Resume the session in a terminal on this computer with the launcher it ran on (%s); if it did run on plain `%s`, run `claude auth login` there first.",
-		launcher, here, launcher,
-	)
+	return claude.LastShellLine(string(out))
+}
+
+// onboardingBlockHint turns the interactive start's generic readiness timeout into the unfinished-setup error.
+func (n *Node) onboardingBlockHint(ctx context.Context) string {
+	ready, known := n.claudeOnboardingReady(ctx)
+	return claude.OnboardingBlockHint(ready, known)
+}
+
+// claudePolicyPaths are native policy layers whose presence changes what a bounded local integration can establish.
+func claudePolicyPaths(profile string) []string {
+	return claude.PolicyPaths(profile, claudeLinuxManagedSettings, claudeLinuxManagedSettingsDirs, claudeManagedSettings, claudeManagedSettingsDirs, os.Getenv("ProgramFiles"))
+}
+
+// claudeManagedSettingsFiles are the managed-settings.json files an administrator's Claude Code policy may be in
+// (Linux and WSL, macOS, Windows: claudePolicyPaths' file-based ones), each with its managed-settings.d beside it.
+// A variable for the tests.
+var claudeManagedSettingsFiles = func() []string {
+	return claude.ManagedSettingsFiles(claudeManagedSettings, os.Getenv("ProgramFiles"))
+}
+
+// claudeManagedEnvLayers lists the managed settings documents highest-first (drop-ins then the file); the ordering
+// and directory scan core is in the sink, the file list stays the test-overridable seam above.
+func claudeManagedEnvLayers() []string {
+	return claude.ManagedEnvLayers(claudeManagedSettingsFiles())
 }

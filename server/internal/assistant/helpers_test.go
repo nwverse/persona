@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/update"
 	"testing"
 	"time"
 
@@ -69,6 +70,7 @@ func (s *Service) accepted(ctx context.Context, id, card string) bool {
 // settings keys.
 func (svc *Service) agentArchiveChanges(machine string) map[string]time.Time {
 	out := map[string]time.Time{}
+	defer svc.agentArchives.snapshot.Read()()
 	records := svc.agentArchives.snapshot.Load()
 	if records == nil {
 		return out
@@ -100,9 +102,15 @@ func (b *inboxBook) inboxAgentPromptFor(it *InboxItem, owner string, kbc *prompt
 // no triage goroutine from workTick), as a WaitGroup's Add from zero must not race its Wait.
 func (s *Service) waitWorkEvents() { s.work.eventWrites.Wait() }
 
-// withKnowledge gives s, a Service a test built as a literal, the knowledge component New gives every Service, with
-// no knowledge base: a literal's knowledge field is nil.
+// withKnowledge gives s, a Service a test built as a literal, the knowledge component and the Inbox's book New gives
+// every Service, with no knowledge base: a literal's knowledge field is nil.
 func withKnowledge(s *Service) *Service {
+	s.inbox.assemble(inboxHost{s})
 	s.knowledge = newKnowledge(s, nil)
 	return s
 }
+
+const (
+	deployedCommitsName   = update.DeployedCommitsName
+	deployedCommitsHeader = update.DeployedCommitsHeader
+)

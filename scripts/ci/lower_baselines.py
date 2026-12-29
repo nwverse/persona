@@ -39,6 +39,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 PYTHON = sys.executable or "python3"
 TAIL_LINES = 15  # lines of a failed update's output shown in the report
+KILL_DRAIN_TIMEOUT = 5  # bounded wait to drain stdout after SIGKILL on timeout
 
 
 class Ratchet:
@@ -125,6 +126,12 @@ def assistant_host_width_counts(data):
     return key_counts(data)
 
 
+def list_entries(data):
+    """A baseline that lists what it allows, one entry a line, as counts: {"<entry>": 1}. An update may only drop lines."""
+    lines = (line.split("#", 1)[0].split() for line in data.decode("utf-8").splitlines())
+    return {" ".join(fields): 1 for fields in lines if fields}
+
+
 RATCHETS = (
     Ratchet("sleep", "fixed time.Sleep calls in Go tests", ["scripts/ci/sleep_baseline.json"],
             [PYTHON, "scripts/ci/sleep_ratchet.py", "--update"], timeout=300),
@@ -195,16 +202,33 @@ RATCHETS = (
             ["server/internal/archguard/testdata/assistant_root.txt"],
             ["go", "test", "-count=1", "-run", "^TestAssistantRootOnlyShrinks$", "./internal/archguard/"], cwd="server",
             env={"ASSISTANT_ROOT_UPDATE": "1"}, needs=("go",), parse=assistant_root_counts, partial=True),
-    *(Ratchet(f"{pkg}-root", f"source and test files and lines of the {pkg} root package",
+    *(Ratchet(f"{pkg}-root", f"source and test files and lines, plus helper-only testkit lines, of the {pkg} root package",
               [f"server/internal/archguard/testdata/{pkg}_root.txt"],
               ["go", "test", "-count=1", "-run", f"^TestRootPackageSizeOnlyShrinks$/^{pkg}$", "./internal/archguard/"],
               cwd="server", env={"ROOT_SIZE_UPDATE": "1"}, needs=("go",), parse=key_counts, partial=True)
-      for pkg in ("hub", "node")),
+      for pkg in ("hub", "node", "extmgr")),
+    Ratchet("assistant-hub-globals", "Hub struct fields, assistant/hub mutable package globals and assistant "
+            "helper-only testkit lines",
+            ["server/internal/archguard/testdata/assistant_hub_globals.txt"],
+            ["go", "test", "-count=1", "-run", "^TestAssistantHubGlobalsOnlyShrinks$", "./internal/archguard/"],
+            cwd="server", env={"ASSISTANT_HUB_GLOBALS_UPDATE": "1"}, needs=("go",), parse=key_counts, partial=True),
     Ratchet("assistant-host-width", "methods each assistant component's Host interface declares, and the platform's "
             "own interfaces", ["server/internal/archguard/testdata/assistant_host_width.txt"],
             ["go", "test", "-count=1", "-run", "^TestAssistantHostWidthOnlyShrinks$", "./internal/archguard/"],
             cwd="server", env={"ASSISTANT_HOST_WIDTH_UPDATE": "1"}, needs=("go",),
             parse=assistant_host_width_counts),
+    Ratchet("node-globals", "state fields in the node root's structs, its mutable package globals, and the files of "
+            "nodekit and runtimeextras", ["server/internal/archguard/testdata/node_globals.txt"],
+            ["go", "test", "-count=1", "-run", "^TestNodeGlobalsOnlyShrinks$", "./internal/archguard/"],
+            cwd="server", env={"NODE_GLOBALS_UPDATE": "1"}, needs=("go",), parse=key_counts, partial=True),
+    Ratchet("node-interface-width", "methods of each interface a package under server/internal/node declares",
+            ["server/internal/archguard/testdata/node_interface_width.txt"],
+            ["go", "test", "-count=1", "-run", "^TestNodeInterfaceWidthOnlyShrinks$", "./internal/archguard/"],
+            cwd="server", env={"NODE_INTERFACE_WIDTH_UPDATE": "1"}, needs=("go",), parse=key_counts),
+    Ratchet("node-interface-escapes", "lock methods, lock types and any results in those interfaces",
+            ["server/internal/archguard/testdata/node_interface_escapes.txt"],
+            ["go", "test", "-count=1", "-run", "^TestNodeInterfaceEscapesOnlyShrink$", "./internal/archguard/"],
+            cwd="server", env={"NODE_INTERFACE_ESCAPES_UPDATE": "1"}, needs=("go",), parse=list_entries),
 )
 
 
@@ -284,16 +308,37 @@ def run_command(root, ratchet):
         return 127, str(error)
     try:
         out, _ = process.communicate(timeout=ratchet.timeout)
-    except subprocess.TimeoutExpired:
-        try:
-            if group:
+    except subprocess.TimeoutExpired as timeout_error:
+        if group:
+            try:
                 os.killpg(process.pid, signal.SIGKILL)
-            else:
+            except (ProcessLookupError, PermissionError):
+                try:
+                    process.kill()
+                except (ProcessLookupError, PermissionError):
+                    pass
+        else:
+            try:
                 process.kill()
-        except (ProcessLookupError, PermissionError):
-            process.kill()
-        out, _ = process.communicate()
-        return None, out.decode("utf-8", "replace")
+            except (ProcessLookupError, PermissionError):
+                pass
+        try:
+            out, _ = process.communicate(timeout=KILL_DRAIN_TIMEOUT)
+        except subprocess.TimeoutExpired as drain_error:
+            if process.stdout is not None:
+                try:
+                    process.stdout.close()
+                except OSError:
+                    pass
+            try:
+                process.wait(timeout=KILL_DRAIN_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                pass
+            out = drain_error.output if drain_error.output is not None else timeout_error.output
+        if out is None:
+            out = b""
+        text = out.decode("utf-8", "replace") if isinstance(out, bytes) else out
+        return None, text
     return process.returncode, out.decode("utf-8", "replace")
 
 

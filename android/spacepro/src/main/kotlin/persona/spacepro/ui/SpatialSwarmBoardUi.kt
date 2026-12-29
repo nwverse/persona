@@ -45,7 +45,6 @@ import com.pico.spatial.ui.design.ButtonDefaults
 import com.pico.spatial.ui.design.Icon
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
-import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
 import persona.core.contracts.Session
 import persona.core.contracts.SwarmBoardResponse
 import persona.core.contracts.SwarmMember
@@ -70,30 +69,8 @@ class SwarmBoardActions(
     val onVisibilityChanged: () -> Unit = {},
 )
 
-/**
- * High-contrast Cloud Crystal accent helpers for Wave 17 Swarm Board controls.
- * Guarantees >= 4.5:1 WCAG AA+ text contrast across both Light and Dark glass surfaces.
- */
-private fun SpatialPalette.swarmStrongAccentFill(): Color =
-    if (isDark) Color(0xFF0A54B8) else Color(0xFF0056B8)
-
-private fun SpatialPalette.swarmStrongAccentInk(): Color =
-    if (isDark) Color(0xFF6BB5FF) else inlineCodeInk
-
 private fun SpatialPalette.swarmActiveGreenInk(): Color =
     if (isDark) positiveText else unreadText
-
-/**
- * Spatial focus + light-mode hover helper. PICO OS 6's `spatialHoverEffect()` renders an opaque gray scrim
- * over dark surfaces, so dark Cloud Crystal keeps crisp `spatialControlFocus` without gray wash-out.
- */
-@Composable
-private fun Modifier.swarmInteractiveHover(
-    palette: SpatialPalette,
-    radius: Dp = SpatialTokens.ControlRadius,
-): Modifier = this
-    .spatialControlFocus(radius)
-    .then(if (palette.isDark) Modifier else Modifier.spatialHoverEffect())
 
 /**
  * Progressive-disclosure Swarm Board entry strip and expandable Cloud Crystal live monitor panel.
@@ -105,8 +82,9 @@ fun SpatialSwarmBoardStripAndPanel(
     session: Session,
     swarmState: SpatialSwarmBoardState,
     actions: SwarmBoardActions,
-    maxPanelHeight: Dp = 400.dp,
     modifier: Modifier = Modifier,
+    maxPanelHeight: Dp = 400.dp,
+    narrow: Boolean = false,
 ) {
     LaunchedEffect(session.key, session.assistant, session.manager, swarmState.hubGeneration, swarmState.reconnectEpoch) {
         actions.onProbeSummary(session, swarmState.hubGeneration)
@@ -129,6 +107,7 @@ fun SpatialSwarmBoardStripAndPanel(
         } else {
             SpatialSwarmBoardTriggerRow(
                 summary = summary,
+                narrow = narrow,
                 onOpen = { actions.onOpenBoard(session, swarmState.hubGeneration) },
             )
         }
@@ -136,8 +115,9 @@ fun SpatialSwarmBoardStripAndPanel(
 }
 
 @Composable
-private fun SpatialSwarmBoardTriggerRow(
+internal fun SpatialSwarmBoardTriggerRow(
     summary: SwarmSummary?,
+    narrow: Boolean,
     onOpen: () -> Unit,
 ) {
     val palette = LocalSpatialPalette.current
@@ -155,47 +135,59 @@ private fun SpatialSwarmBoardTriggerRow(
     val activeGreen = palette.swarmActiveGreenInk()
     val dotColor = if (working > 0 || active) activeGreen else PicoTheme.colorScheme.labelTertiary
 
-    Row(
+    Box(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(SpatialTokens.ControlRadius))
             .background(palette.cardSurface)
-            .border(1.dp, palette.subtleBorder, RoundedCornerShape(SpatialTokens.ControlRadius))
-            .spatialCompactHitTarget()
-            .swarmInteractiveHover(palette, SpatialTokens.ControlRadius)
+            .border(SpatialTokens.Hairline, palette.subtleBorder, RoundedCornerShape(SpatialTokens.ControlRadius))
+            .spatialHitTarget()
+            .spatialAdaptiveHover(SpatialTokens.ControlRadius)
             .clickable(onClick = onOpen)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+            .padding(horizontal = SpatialTokens.FieldPaddingHorizontal, vertical = SpatialTokens.CompactGap),
     ) {
-        Box(
-            modifier = Modifier
-                .size(10.dp)
-                .clip(CircleShape)
-                .background(dotColor),
-        )
-        Text(
-            text = title,
-            style = spatialBodyStyle().copy(fontWeight = FontWeight.SemiBold),
-            color = PicoTheme.colorScheme.labelPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false),
-        )
-        Text(
-            text = subtitle,
-            style = spatialMetaStyle(),
-            color = if (working > 0 || active) activeGreen else PicoTheme.colorScheme.labelSecondary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Spacer(modifier = Modifier.weight(1f))
-        Text(
-            text = stringResource(R.string.spacepro_swarm_open),
-            style = spatialMetaStyle().copy(fontWeight = FontWeight.SemiBold),
-            color = palette.swarmStrongAccentInk(),
-            maxLines = 1,
-        )
+        // The weighted flow asks this child for its intrinsic size. Use the conversation's width decision here.
+        val heading: @Composable (Modifier) -> Unit = { modifier ->
+            Text(
+                text = title,
+                style = spatialBodyStyle().copy(fontWeight = FontWeight.SemiBold),
+                color = palette.primaryInk,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = modifier,
+            )
+        }
+        val status: @Composable () -> Unit = {
+            Text(
+                text = subtitle,
+                style = spatialMetaStyle(),
+                color = if (working > 0 || active) activeGreen else palette.secondaryInk,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
+        ) {
+            StatusDot(color = dotColor, size = SpatialTokens.StatusDotSize)
+            if (narrow) {
+                Column(modifier = Modifier.weight(1f)) {
+                    heading(Modifier)
+                    status()
+                }
+            } else {
+                heading(Modifier.weight(1f))
+                status()
+            }
+            Text(
+                text = stringResource(R.string.spacepro_swarm_open),
+                style = spatialMetaStyle().copy(fontWeight = FontWeight.SemiBold),
+                color = palette.strongAccentInk,
+                maxLines = 1,
+            )
+        }
     }
 }
 
@@ -512,7 +504,7 @@ private fun SwarmPanelHeader(
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(SpatialTokens.PillRadius))
-                    .background(palette.swarmStrongAccentFill())
+                    .background(palette.accentFill)
                     .padding(horizontal = 9.dp, vertical = 4.dp),
             ) {
                 Text(
@@ -576,7 +568,7 @@ private fun SwarmGoalCard(
             .border(1.dp, palette.subtleBorder, RoundedCornerShape(SpatialTokens.ControlRadius))
             .let { mod ->
                 if (isLong) {
-                    mod.swarmInteractiveHover(palette, SpatialTokens.ControlRadius).clickable(onClick = onToggle)
+                    mod.spatialAdaptiveHover(SpatialTokens.ControlRadius).clickable(onClick = onToggle)
                 } else mod
             }
             .padding(horizontal = 12.dp, vertical = 10.dp),
@@ -633,7 +625,7 @@ private fun SwarmMemberChip(
             .background(containerBg)
             .border(if (selected) 1.5.dp else 1.dp, containerBorder, RoundedCornerShape(SpatialTokens.ControlRadius))
             .spatialCompactHitTarget()
-            .swarmInteractiveHover(palette, SpatialTokens.ControlRadius)
+            .spatialAdaptiveHover(SpatialTokens.ControlRadius)
             .clickable(onClick = onSelect)
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -660,7 +652,7 @@ private fun SwarmMemberChip(
                     Text(
                         text = stringResource(R.string.spacepro_swarm_role_coordinator),
                         style = spatialMetaStyle().copy(fontWeight = FontWeight.Medium),
-                        color = palette.swarmStrongAccentInk(),
+                        color = palette.strongAccentInk,
                         maxLines = 1,
                     )
                 }
@@ -684,7 +676,7 @@ private fun SwarmMemberChip(
                 size = ButtonDefaults.Small,
                 modifier = Modifier.spatialCompactHitTarget(),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = palette.swarmStrongAccentFill(),
+                    containerColor = palette.accentFill,
                     contentColor = Color.White,
                 ),
             ) {
@@ -708,14 +700,14 @@ private fun SwarmFilterChip(
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(SpatialTokens.PillRadius))
-            .background(if (selected) palette.swarmStrongAccentFill() else palette.controlFill)
+            .background(if (selected) palette.accentFill else palette.controlFill)
             .border(
                 width = 1.dp,
-                color = if (selected) palette.swarmStrongAccentFill() else palette.subtleBorder,
+                color = if (selected) palette.accentFill else palette.subtleBorder,
                 shape = RoundedCornerShape(SpatialTokens.PillRadius),
             )
             .spatialCompactHitTarget()
-            .swarmInteractiveHover(palette, SpatialTokens.PillRadius)
+            .spatialAdaptiveHover(SpatialTokens.PillRadius)
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center,
@@ -740,7 +732,7 @@ private fun SwarmMessageRow(
     val isLong = message.text.length > 260
     val rowBg = if (isNew) palette.selectedSurface else palette.readingInset
     val rowBorder = if (isNew) palette.accent else palette.subtleBorder
-    val accentInk = palette.swarmStrongAccentInk()
+    val accentInk = palette.strongAccentInk
 
     Column(
         modifier = Modifier
@@ -750,7 +742,7 @@ private fun SwarmMessageRow(
             .border(if (isNew) 1.5.dp else 1.dp, rowBorder, RoundedCornerShape(SpatialTokens.ControlRadius))
             .let { mod ->
                 if (isLong) {
-                    mod.swarmInteractiveHover(palette, SpatialTokens.ControlRadius).clickable { expanded = !expanded }
+                    mod.spatialAdaptiveHover(SpatialTokens.ControlRadius).clickable { expanded = !expanded }
                 } else mod
             }
             .padding(horizontal = 12.dp, vertical = 10.dp),

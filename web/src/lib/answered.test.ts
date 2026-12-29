@@ -22,6 +22,18 @@ describe("answerLines", () => {
     expect(answerLines(ix, { answers: { "发吗？": "发" } })[1].answer).toBe("（未回答）");
   });
 
+  // an Orca bot's question is Markdown (`format`), and its answered line read "**Publish the 2.4 notes** The notes…" (#41426)
+  it("names a Markdown question in plain words, and any other as it was written", () => {
+    const question = "**Publish the 2.4 notes**\n\nThe notes are drafted in `CHANGELOG.md`.\n\n- today\n- on Monday";
+    const ix = (format?: string): Interaction => ({ ...base, kind: "question", tool_name: "AskUserQuestion", format, questions: [{ question, options: [{ label: "Wait for Monday" }] }] });
+    const said = (format?: string) => answerLines(ix(format), { answers: { [question]: "Wait for Monday" } });
+    expect(said("markdown")).toEqual([{ label: "Publish the 2.4 notes The notes are drafted in CHANGELOG.md. today on Monday", answer: "Wait for Monday" }]);
+    // a format this page does not know is no Markdown either
+    for (const format of [undefined, "ansi"]) expect(said(format)).toEqual([{ label: question, answer: "Wait for Monday" }]);
+    // marks alone leave no words to name it by
+    expect(answerLines({ ...ix("markdown"), questions: [{ question: "---", options: [] }] }, { answers: { "---": "OK" } })).toEqual([{ label: "---", answer: "OK" }]);
+  });
+
   it("计划、授权、终端对话框、交回电脑", () => {
     expect(answerLines({ ...base, kind: "plan" }, { approve: true, mode: "acceptEdits" })[0].answer).toBe("批准，允许编辑");
     expect(answerLines({ ...base, kind: "plan" }, { approve: false, feedback: "先写测试" })[0].answer).toBe("退回：先写测试");
@@ -101,6 +113,7 @@ describe("endedText", () => {
     expect(endedText("cancelled")).toContain("撤回");
     expect(endedText("cancelled", "approval_stale")).toContain("失效");
     expect(endedText("cancelled", "approval_not_applied")).toContain("未执行");
+    expect(endedText("cancelled", "terminal_unreadable")).toMatch(/读不到.*还在问会再出现/);
     expect(endedText(undefined)).toContain("已结束");
   });
 });

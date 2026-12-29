@@ -31,9 +31,8 @@ enum class CoreTasksAccess(val canRead: Boolean, val canWrite: Boolean) {
     ReadWrite(true, true),
 }
 
-/** Resolve the selected assistant's switch and its live roster entry together. */
+/** Resolve the live roster entry for the selected assistant. */
 fun AssistantSnapshot.coreTasksAccess(roster: ManagerRoster?): CoreTasksAccess {
-    if (!tasksKernelEnabled) return CoreTasksAccess.Unavailable
     val entry = roster?.manager(managerId) ?: return CoreTasksAccess.Unavailable
     if (!entry.online) return CoreTasksAccess.Offline
     if (entry.tasksContractsV1 != true) return CoreTasksAccess.Unavailable
@@ -174,6 +173,8 @@ data class CoreTaskAccept(
     val option: String? = null,
     val response: Response? = null,
     val answers: Map<String, String>? = null,
+    @SerialName("execution_mode") val executionMode: String? = null,
+    @SerialName("execution_revision") val executionRevision: String? = null,
 ) {
     @Serializable
     enum class Response {

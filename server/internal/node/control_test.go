@@ -6,8 +6,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
@@ -53,7 +55,7 @@ func TestPromptFallbackRefusesAShellInFront(t *testing.T) {
 	}
 }
 
-// What the phone gets for it: a refusal that nothing was sent, saying the agent exited.
+// What the phone gets for it: a refusal that nothing was sent, saying the agent exited, and eviction of the stale binding.
 func TestSendToAnExitedAgentIsRefused(t *testing.T) {
 	n, f, _ := herdrNode(t)
 	seedAgents(t, n, f, agentOf("codex", sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", "/tmp/c", ""))
@@ -64,8 +66,17 @@ func TestSendToAnExitedAgentIsRefused(t *testing.T) {
 	if code != notRunning || data["delivered"] != deliveredNone || !strings.Contains(err.Error(), "已经退出") {
 		t.Fatalf("refusal %q %v: %v", code, data, err)
 	}
-	if typed := f.trace("pane.send_text"); len(typed) > 0 {
-		t.Fatalf("typed into the shell: %v", typed)
+	if _, live := n.agent(sidA); len(f.trace("pane.send_text")) > 0 || live {
+		t.Fatalf("typed into the shell or kept exited agent: typed=%v live=%v", f.trace("pane.send_text"), live)
+	}
+	m, _ := newExitNode(t, []string{"zsh"}, nil)
+	seedLiveAgents(m, map[string]host.Agent{sidA: {PaneID: "orca:t1:l1"}})
+	m.panes.AcceptLayout(m.panes.View().Epoch(), host.Orca, 0, panes.NewLayout(nil, nil, []host.Agent{{PaneID: "orca:t1:l1"}}, map[string]int{"orca:t1:l1": 0}, time.Time{}))
+	m.reconcilePromptFailure("orca:t1:l1", m.typeable(context.Background(), "orca:t1:l1"))
+	l, _ := m.panes.View().LayoutOf(host.Orca)
+	pi, indexOK := l.PaneIndex("orca:t1:l1")
+	if _, live := m.agent(sidA); live || l.PaneCount() != 1 || !indexOK || pi != 0 {
+		t.Fatalf("non-herdr shell-only eviction: live=%v layout=%+v", live, l)
 	}
 }
 
@@ -89,47 +100,6 @@ func TestPromptFallbackPastesSafelyBeforeEnter(t *testing.T) {
 	})
 }
 
-// In a paste only newline, carriage return and tab stay controls: an escape, which could end the paste and press the
-// keys after it, any other C0, DEL and C1 are shown instead, and bytes that are not UTF-8 are replaced.
-func TestInertControls(t *testing.T) {
-	for in, want := range map[string]string{
-		"fix the build":             "fix the build",
-		"一\n二\r\n\t三 🙂 <ESC>":       "一\n二\r\n\t三 🙂 <ESC>",
-		"go\x1b[201~\x1b[Z":         "go<ESC>[201~<ESC>[Z",
-		"a\x00b\x03c\x08d\x7fe":     "a<U+0000>b<U+0003>c<U+0008>d<U+007F>e",
-		"a\u0085b\u009b201~\u009bZ": "a<U+0085>b<U+009B>201~<U+009B>Z",
-		"a\x9b201~\xff":             "a\uFFFD201~\uFFFD",
-	} {
-		if got := inertControls(in); got != want {
-			t.Errorf("%q: %q, want %q", in, got, want)
-		}
-	}
-}
-
-func TestFindBlock(t *testing.T) {
-	all := []string{"a", "b", "c", "a", "b", "d"}
-	if got := findBlock(all, []string{"a", "b"}); got != 3 {
-		t.Fatalf("last match: %d", got)
-	}
-	if got := findBlock(all, []string{"c", "a "}); got != 2 {
-		t.Fatalf("trailing spaces: %d", got)
-	}
-	if got := findBlock(all, []string{"x"}); got != -1 {
-		t.Fatalf("missing: %d", got)
-	}
-}
-
-func TestNearestBlockPicksTheOneWhereWeAre(t *testing.T) {
-	// the same screen pushed three times; the phone has the last 4 lines → its block starts near 6
-	all := []string{"x", "a", "b", "y", "a", "b", "z", "a", "b", "w"}
-	if got := nearestBlock(all, []string{"a", "b"}, len(all)-4); got != 7 {
-		t.Fatalf("nearest to 6: %d", got)
-	}
-	if got := nearestBlock(all, []string{"a", "b"}, 2); got != 1 {
-		t.Fatalf("nearest to 2: %d", got)
-	}
-}
-
 func TestStartTabFailedBackendLaunchClearOnlyOnConfirmedClose(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -149,13 +119,7 @@ func TestStartTabFailedBackendLaunchClearOnlyOnConfirmedClose(t *testing.T) {
 			n.home, n.dir = home, filepath.Join(home, ".persona")
 			source := localWorkspaceSource(t, n, workspaceRemote(t, "trunk"), "")
 			plan := localWorkspacePlan(t, n, source, "")
-			req := taskworkspace.Request{
-				WorkspaceID:  "ws_tabfail",
-				OperationID:  "op_tabfail",
-				UseID:        "launch_tabfail",
-				Plan:         plan,
-				TaskDispatch: true,
-			}
+			req := taskworkspace.Request{WorkspaceID: "ws_tabfail", OperationID: "op_tabfail", UseID: "launch_tabfail", Plan: plan, TaskDispatch: true}
 			if ready := workspaceCall(t, n, "prepare", req); ready.State != "ready" {
 				t.Fatalf("prepare: %s %v", ready.State, ready.Error)
 			}

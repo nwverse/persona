@@ -2,6 +2,7 @@ package office
 
 import (
 	"fmt"
+	"math/bits"
 	"strings"
 
 	east "github.com/yuin/goldmark/extension/ast"
@@ -155,8 +156,9 @@ func (d *docxWriter) run(r run) string {
 	if r.br {
 		return `<w:r><w:br/></w:r>`
 	}
+	link := safeLink(r.link)
 	var pr strings.Builder
-	if r.link != "" {
+	if link != "" {
 		pr.WriteString(`<w:rStyle w:val="Hyperlink"/>`)
 	}
 	if r.code {
@@ -179,11 +181,11 @@ func (d *docxWriter) run(r run) string {
 		out += `<w:rPr>` + pr.String() + `</w:rPr>`
 	}
 	out += `<w:t xml:space="preserve">` + esc(r.text) + `</w:t></w:r>`
-	if r.link != "" {
-		if strings.HasPrefix(r.link, "#") {
-			return `<w:hyperlink w:anchor="` + esc(strings.TrimPrefix(r.link, "#")) + `">` + out + `</w:hyperlink>`
+	if link != "" {
+		if strings.HasPrefix(link, "#") {
+			return `<w:hyperlink w:anchor="` + esc(strings.TrimPrefix(link, "#")) + `">` + out + `</w:hyperlink>`
 		}
-		id := d.rels.add("hyperlink", r.link, true)
+		id := d.rels.add("hyperlink", link, true)
 		return `<w:hyperlink r:id="` + id + `" w:history="1">` + out + `</w:hyperlink>`
 	}
 	return out
@@ -207,14 +209,19 @@ func (d *docxWriter) drawing(p *picture) string {
 
 // fit is a w×h pixel picture's size in EMU at 96 dpi, made smaller (never larger) to fit maxW×maxH.
 func fit(w, h int, maxW, maxH int64) (int64, int64) {
-	cx, cy := int64(max(w, 1))*emuPerPx, int64(max(h, 1))*emuPerPx
-	if cx > maxW {
-		cy, cx = cy*maxW/cx, maxW
+	pw, ph := uint64(max(w, 1)), uint64(max(h, 1))
+	mw, mh := uint64(max(maxW, 1)), uint64(max(maxH, 1))
+	if pw <= mw/emuPerPx && ph <= mh/emuPerPx {
+		return int64(pw * emuPerPx), int64(ph * emuPerPx)
 	}
-	if cy > maxH {
-		cx, cy = cx*maxH/cy, maxH
+	lhsHi, lhsLo := bits.Mul64(pw, mh)
+	rhsHi, rhsLo := bits.Mul64(ph, mw)
+	if lhsHi > rhsHi || (lhsHi == rhsHi && lhsLo >= rhsLo) {
+		q, _ := bits.Div64(rhsHi, rhsLo, pw)
+		return int64(mw), max(int64(q), 1)
 	}
-	return cx, cy
+	q, _ := bits.Div64(lhsHi, lhsLo, ph)
+	return max(int64(q), 1), int64(mh)
 }
 
 func (d *docxWriter) table(t *table) string {
@@ -225,7 +232,7 @@ func (d *docxWriter) table(t *table) string {
 	if cols == 0 {
 		return ""
 	}
-	w := textWidthTw / cols
+	w := max(textWidthTw/cols, 1)
 	var b strings.Builder
 	if d.pageBreak { // a table cannot start a page itself
 		b.WriteString(d.paraXML("", "", ""))

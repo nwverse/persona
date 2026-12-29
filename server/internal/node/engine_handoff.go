@@ -2,10 +2,10 @@ package node
 
 import (
 	"errors"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -16,38 +16,32 @@ import (
 // what the other engine is given, in front of the user's message, to go on with the conversation. Built by code from
 // the conversation's transcripts, bounded, the same for the same transcripts; no model is asked.
 
-// handoffSpan is one stretch of the conversation a handoff covers: the items of session SessionID (on engine Agent,
-// "claude", "codex", or "agy") after After and up to Until (zero: unbounded on that side).
-type handoffSpan struct {
-	SessionID string
-	Agent     string
-	After     time.Time
-	Until     time.Time
-}
+// handoffSpan is the leaf-owned engine-history stretch shape.
+type handoffSpan = modelswitch.HandoffSpan
 
 // engineHandoff is the handoff text for a switch of the conversation from engine from to engine to ("claude", "codex",
 // or "agy"), covering spans, oldest first. delta: the conversation goes back to a session of to that ran it before
 // (resumed), which remembers what came before it left, so spans are only what happened meanwhile.
 //
-// The note (buildHandoff, engine_handoff_build.go) names the transcript files of the spans with items in them, for
+// The note (modelswitch.BuildHandoff) names the transcript files of the spans with items in them, for
 // the details it leaves out. A span whose transcript cannot be read is left out; an error only when none can be.
 func (n *Node) engineHandoff(spans []handoffSpan, from, to string, delta bool) (string, error) {
-	return n.handoffText(spans, handoffNote{From: from, To: to, Delta: delta})
+	return n.handoffText(spans, modelswitch.HandoffNote{From: from, To: to, Delta: delta})
 }
 
 // handoffText is the note for spans, oldest first, framed as note says (an engine switch, or a side chat's record of
 // the session it was opened from, fork_side.go); note's items and transcripts are filled in here.
-func (n *Node) handoffText(spans []handoffSpan, note handoffNote) (string, error) {
+func (n *Node) handoffText(spans []handoffSpan, note modelswitch.HandoffNote) (string, error) {
 	note, err := n.handoffNoteFor(spans, note)
 	if err != nil {
 		return "", err
 	}
-	return buildHandoff(note), nil
+	return modelswitch.BuildHandoff(note), nil
 }
 
 // handoffNoteFor is note with spans' items and transcript files filled in. A span whose transcript cannot be read is
 // left out; an error only when none can be.
-func (n *Node) handoffNoteFor(spans []handoffSpan, note handoffNote) (handoffNote, error) {
+func (n *Node) handoffNoteFor(spans []handoffSpan, note modelswitch.HandoffNote) (modelswitch.HandoffNote, error) {
 	var failed error
 	read := 0
 	for _, sp := range spans {
@@ -59,9 +53,12 @@ func (n *Node) handoffNoteFor(spans []handoffSpan, note handoffNote) (handoffNot
 		)
 		if sp.Agent == agyAgent {
 			conv := n.agyHandoffConversation(sp.SessionID)
+			if conv == "" {
+				conv, _ = modelswitch.AgySessionConversation(sp.SessionID)
+			}
 			items, err = n.agyHandoffItems(conv, sp.After, sp.Until)
 			if conv != "" {
-				tSess = agyAgent + "-" + conv
+				tSess = modelswitch.AgyHandoffTranscriptSession(sp.SessionID, conv)
 				tPath = n.agyTranscriptFilePath(conv)
 			}
 		} else {
@@ -93,10 +90,20 @@ func (n *Node) handoffNoteFor(spans []handoffSpan, note handoffNote) (handoffNot
 	return note, nil
 }
 
-// agyHandoffConversation resolves the native Antigravity conversation UUID for a live pane session ID or a durable
-// agy-<uuid> leg ID.
 func (n *Node) agyHandoffConversation(id string) string {
-	if conv, ok := strings.CutPrefix(id, agyAgent+"-"); ok && uuidRe.MatchString(conv) {
+	if h := n.runtimes.ownerOf(id); localAgyCompactionRuntime(h) {
+		n.rememberAgyRoot(h.agyDataDir())
+		if conv, _, ok := n.agyRuntimeConversation(h, id); ok {
+			return conv
+		}
+	}
+	stateLauncher := ""
+	if n.state != nil {
+		if st, ok := n.state.get(id); ok {
+			stateLauncher = st.Launcher
+		}
+	}
+	if conv, ok := modelswitch.AgyManagedConversation(id, "", stateLauncher, n.isManagedAgyLauncher); ok {
 		return conv
 	}
 	if a, ok := n.agent(id); ok && a.Agent == agyAgent {
@@ -142,27 +149,7 @@ func (n *Node) agyHandoffItems(conv string, after, until time.Time) ([]proto.Ite
 		}
 		return nil, err
 	}
-	var picked []proto.Item
-	var newer time.Time
-	for i := len(h.Items()) - 1; i >= 0; i-- {
-		at := h.Items()[i].TS
-		if at.IsZero() {
-			at = newer
-		} else {
-			newer = at
-		}
-		if !until.IsZero() && (at.IsZero() || at.After(until)) {
-			continue
-		}
-		if !after.IsZero() && !at.IsZero() && !at.After(after) {
-			break
-		}
-		if picked = append(picked, h.Items()[i]); len(picked) == handoffItemsPerSpan {
-			break
-		}
-	}
-	slices.Reverse(picked)
-	return picked, nil
+	return modelswitch.PickHandoffItems(h.Items(), after, until, handoffItemsPerSpan), nil
 }
 
 // A span reads its transcript back from the end a page at a time, at most handoffScanPages pages, and keeps at most
@@ -214,12 +201,4 @@ func (n *Node) handoffItems(sp handoffSpan) ([]proto.Item, error) {
 	}
 	slices.Reverse(picked)
 	return picked, nil
-}
-
-// handoffMessage is the user's message (message) behind the handoff text, as a switch types it in front of the other
-// engine (prompts.EngineHandoffMessage): from and to are the engines ("claude" / "codex"), model the model the new
-// engine runs ("" when not known), resumed whether the conversation's earlier session of to was resumed.
-func handoffMessage(text, from, to, model string, resumed bool, message string) string {
-	return prompts.RenderEngineHandoffMessage(prompts.EngineHandoffMessage{From: from, To: to, Model: model, Resumed: resumed,
-		Text: strings.TrimSpace(text), Message: message})
 }

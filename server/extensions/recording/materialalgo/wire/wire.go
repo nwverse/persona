@@ -275,10 +275,13 @@ type RoomArtifact struct {
 // contract field is named ID.
 type ActionID string
 
-// TodoID is a confirmed to-do id an action keeps.
-type TodoID string
+// ActionTodoID is a confirmed to-do id an action keeps.
+type ActionTodoID string
 
-// Point is one discussed minutes point; Who only when the transcript or
+// TodoID preserves the algorithm wire's existing name.
+type TodoID = ActionTodoID
+
+// Point is one minutes point or decision; Who only when the transcript or
 // calendar names the person. Photo/Artifact cite the shared material it came
 // from (zero when none).
 type Point struct {
@@ -289,7 +292,7 @@ type Point struct {
 	Who      string
 }
 
-// Item is a decision or an open question; At is seconds from the start.
+// Item is an open question; At is seconds from the start.
 type Item struct {
 	Text     string
 	At       float64
@@ -317,7 +320,7 @@ type Action struct {
 // and outcome-index remapping keep one home.
 type Minutes struct {
 	Points    []Point
-	Decisions []Item
+	Decisions []Point
 	Actions   []Action
 	Open      []Item
 	Overview  *minuteswire.Overview

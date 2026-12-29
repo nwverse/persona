@@ -496,27 +496,19 @@ struct FilesPane: View {
     }
 
     private var findField: some View {
-        HStack(spacing: Theme.Space.xs) {
-            ThemedIcon(Theme.Icon.search).font(Theme.Font.caption).foregroundStyle(.secondary)
-            TextField(String(localized: "Find in “\(FolderEdits.folderName(FilesNavigation.tilde(shown, home: home)))”"), text: $query)
-                .font(Theme.Font.secondary)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.search)
-                .focused($findFocused)
-                .accessibilityIdentifier("files.find")
-            if !query.isEmpty {
-                Button {
-                    query = ""
-                    findFocused = false
-                } label: { ThemedIcon(Theme.Icon.clear).font(Theme.Font.caption).foregroundStyle(.tertiary) }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Clear [Files Find]")
-            }
-        }
-        .padding(.horizontal, Theme.Space.m)
-        .scaledFrame(height: Theme.Size.wellS)
-        .background(Theme.Fill.chip, in: .capsule)
+        SearchCapsuleField(
+            prompt: String(localized: "Find in “\(FolderEdits.folderName(FilesNavigation.tilde(shown, home: home)))”"),
+            text: $query,
+            focused: $findFocused,
+            surface: .chip(height: Theme.Size.wellS),
+            spacing: Theme.Space.xs,
+            font: Theme.Font.secondary,
+            iconFont: Theme.Font.caption,
+            clearLabel: String(localized: "Clear [Files Find]"),
+            fieldID: "files.find",
+            autocapitalizationNever: true,
+            onClear: { findFocused = false }
+        )
         .frame(maxWidth: .infinity)
     }
 
@@ -851,7 +843,7 @@ struct FilesPane: View {
                     HStack(spacing: Theme.Space.m) {
                         ThemedIcon(hit.dir ? Theme.Icon.folderFilled : FileViewer.symbol(for: hit.name))
                             .font(Theme.Font.body)
-                            .foregroundStyle(hit.dir ? Theme.accent : Color.secondary)
+                            .foregroundStyle(hit.dir ? Theme.accent : FileGlyph(hit.name).tint ?? Color.secondary)
                             .scaledFrame(width: Theme.Size.icon)
                         VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                             Text(hit.name).font(Theme.Font.secondary).lineLimit(1)

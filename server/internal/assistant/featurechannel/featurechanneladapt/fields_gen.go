@@ -11,14 +11,13 @@ func managerFields() []managerField {
 	return []managerField{
 		{name: "sidebar_keep_place", feature: featurechannel.FeatureSidebarKeepPlace()},
 		{name: "verify_drawer", feature: featurechannel.FeatureVerifyDrawer()},
-		{name: "todo_detail_layout", feature: featurechannel.FeatureTodoDetailLayout()},
 		{name: "review_report", feature: featurechannel.FeatureReviewReport()},
 		{name: "code_projects", feature: featurechannel.FeatureCodeProjects()},
 		{name: "focused_directions", feature: featurechannel.FeatureFocusedDirections()},
 		{name: "task_detail_tabs", feature: featurechannel.FeatureTaskDetailTabs()},
 		{name: "rpg_role_icons", feature: featurechannel.FeatureRPGRoleIcons()},
 		{name: "main_context_menu", feature: featurechannel.FeatureMainContextMenu()},
-		{name: "hide_leader_view_bar", feature: featurechannel.FeatureHideLeaderViewBar()},
+		{name: "main_tray_exclude_directions", feature: featurechannel.FeatureMainTrayExcludeDirections()},
 		{name: "health_main_chat", feature: featurechannel.FeatureHealthMainChat()},
 		{name: "timeline_highlights", feature: featurechannel.FeatureTimelineHighlights()},
 		{name: "agents_highlights", feature: featurechannel.FeatureAgentsHighlights()},
@@ -27,10 +26,12 @@ func managerFields() []managerField {
 		{name: "worktree_build_cache", feature: featurechannel.FeatureWorktreeBuildCache()},
 		{name: "readable_work_rows", feature: featurechannel.FeatureReadableWorkRows()},
 		{name: "covered_by_task", feature: featurechannel.FeatureCoveredByTask()},
-		{name: "health_strength_atlas", feature: featurechannel.FeatureHealthStrengthAtlas()},
-		{name: "sidebar_derived_nav", feature: featurechannel.FeatureSidebarDerivedNav()},
 		{name: "intelligent_ui_v1", feature: featurechannel.FeatureIntelligentUIV1()},
 		{name: "visual_answers_lane2b", feature: featurechannel.FeatureVisualAnswersLane2B()},
+		{name: "kb_topic_tree", feature: featurechannel.FeatureKBTopicTree()},
+		{name: "side_workspace", feature: featurechannel.FeatureSideWorkspace()},
+		{name: "selection_menu", feature: featurechannel.FeatureSelectionMenu()},
+		{name: "session_insights", feature: featurechannel.FeatureSessionInsights()},
 	}
 }
 
@@ -48,15 +49,8 @@ func labsWindows() []labsWindow {
 // channel, and each device applies its own choice.
 func deviceFeatures() []featurechannel.Feature {
 	return []featurechannel.Feature{
-		featurechannel.FeatureTerminalWebGL(),
 		featurechannel.FeatureTerminalLocalOutput(),
 		featurechannel.FeatureGraphNarrow(),
-		featurechannel.FeatureKBTopicTree(),
-		featurechannel.FeatureSideWorkspace(),
-		featurechannel.FeatureSelectionMenu(),
-		featurechannel.FeatureSessionInsights(),
-		featurechannel.FeatureHealthWorkspace(),
-		featurechannel.FeatureHealthDashboard(),
 		featurechannel.FeatureTerminalNativeVT(),
 		featurechannel.FeatureMeetingEchoWithSpeaker(),
 	}
@@ -67,8 +61,6 @@ func deviceFeatures() []featurechannel.Feature {
 func moduleNeeds() []moduleNeed {
 	return []moduleNeed{
 		{feature: featurechannel.FeatureHealthMainChat(), module: featurechannel.ModuleHealth()},
-		{feature: featurechannel.FeatureHealthStrengthAtlas(), module: featurechannel.ModuleHealth()},
-		{feature: featurechannel.FeatureHealthDashboard(), module: featurechannel.ModuleHealth()},
 	}
 }
 

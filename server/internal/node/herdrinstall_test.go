@@ -1,3 +1,5 @@
+//go:build !node_shard || node_host
+
 package node
 
 import (
@@ -80,7 +82,7 @@ func installNode(t *testing.T, body []byte, sum string, gate chan struct{}) (*No
 	fl := &fakeLaunch{}
 	withLaunchHerdr(t, fl)
 	fr := withFakeRelease(t, body, sum, gate) // after withLaunchHerdr: its findHerdr wins
-	t.Cleanup(n.hinstall.bg.Wait)             // runs first: the fakes stay until the install is done
+	t.Cleanup(n.hinstall.WaitBackground)      // runs first: the fakes stay until the install is done
 	return n, sock, fl, fr
 }
 
@@ -97,13 +99,13 @@ func TestStartHerdrInstallsItFirst(t *testing.T) {
 		t.Fatalf("answer %v", out)
 	}
 	path := filepath.Join(fr.dir, "herdr")
-	got, err := os.ReadFile(path)
-	if err != nil || !bytes.Equal(got, body) {
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, body) {
 		t.Fatalf("installed %q, %v", got, err)
 	}
 	if st, _ := os.Stat(path); st.Mode().Perm() != 0o755 {
 		t.Fatalf("mode %v", st.Mode())
 	}
+	n.hinstall.WaitBackground() // The post-install start may have launched the server.
 	if fl.starts.Load() != 1 || fl.bins[0] != path {
 		t.Fatalf("%d starts of %v", fl.starts.Load(), fl.bins)
 	}

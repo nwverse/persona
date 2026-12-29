@@ -1,3 +1,5 @@
+//go:build !node_shard || node_claude
+
 package node
 
 import (
@@ -9,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -79,7 +82,7 @@ func TestOfflineClaudeDesktopCapabilitiesRespectBoundaries(t *testing.T) {
 		first, _ := useDesktopDirs(t)
 		cwd := mkdir(t, filepath.Join(home, "project"))
 		writeDesktopEntry(t, first, offlineDesktopLocal, sidA, false, nil, "")
-		index := readClaudeDesktopIndex(home)
+		index := desktop.ReadIndex(home)
 		liveCaps := &proto.SessionCapabilities{
 			Read: true, Send: false, Interrupt: true, Modes: proto.CanModes(false),
 		}
@@ -101,7 +104,7 @@ func TestOfflineClaudeDesktopCapabilitiesRespectBoundaries(t *testing.T) {
 			SessionID: sidA, Agent: "claude", Cwd: cwd, Status: proto.StatusOffline,
 			AgentSurface: transcript.SurfaceDesktop,
 		}
-		n.decorateClaudeDesktop(&s, readClaudeDesktopIndex(home), map[string]string{})
+		n.decorateClaudeDesktop(&s, desktop.ReadIndex(home), map[string]string{})
 		if s.SourceKind != proto.SourceClaudeDesktop {
 			t.Fatalf("source_kind = %q, want %q", s.SourceKind, proto.SourceClaudeDesktop)
 		}
@@ -132,7 +135,7 @@ func TestOfflineClaudeDesktopCapabilitiesRespectBoundaries(t *testing.T) {
 				name: "deleted pending import",
 				setup: func(t *testing.T, home, first string) {
 					entry := writeDesktopEntry(t, first, sidB, sidA, false, nil, "")
-					readClaudeDesktopIndex(home)
+					desktop.ReadIndex(home)
 					if err := os.Remove(entry); err != nil {
 						t.Fatal(err)
 					}
@@ -150,7 +153,7 @@ func TestOfflineClaudeDesktopCapabilitiesRespectBoundaries(t *testing.T) {
 				n.state.put(sidA, sessionState{Launcher: claudeDesktopLauncher, Cwd: cwd})
 				tc.setup(t, home, first)
 				s := proto.Session{SessionID: sidA, Agent: "claude", Cwd: cwd, Status: proto.StatusOffline}
-				n.decorateClaudeDesktop(&s, readClaudeDesktopIndex(home), map[string]string{})
+				n.decorateClaudeDesktop(&s, desktop.ReadIndex(home), map[string]string{})
 				if s.SourceKind != tc.wantKind {
 					t.Fatalf("source_kind = %q, want %q", s.SourceKind, tc.wantKind)
 				}
@@ -178,7 +181,7 @@ func TestOfflineClaudeDesktopCapabilitiesRespectBoundaries(t *testing.T) {
 					SessionID: sidA, Agent: "claude", Cwd: cwd, Status: proto.StatusOffline,
 					AgentSurface: transcript.SurfaceDesktop,
 				}
-				n.decorateClaudeDesktop(&s, readClaudeDesktopIndex(home), map[string]string{})
+				n.decorateClaudeDesktop(&s, desktop.ReadIndex(home), map[string]string{})
 				assertDesktopOfflineCaps(t, name, s.Capabilities, !archived)
 			})
 		}
@@ -191,7 +194,7 @@ func TestOfflineClaudeDesktopCapabilitiesRespectBoundaries(t *testing.T) {
 		writeDesktopEntry(t, first, offlineDesktopLocal, sidA, false, nil, "")
 		n.sessionScope = &nodeSessionScope{dir: cwd}
 		s := proto.Session{SessionID: sidA, Agent: "claude", Cwd: cwd, Status: proto.StatusOffline}
-		n.decorateClaudeDesktop(&s, readClaudeDesktopIndex(home), map[string]string{})
+		n.decorateClaudeDesktop(&s, desktop.ReadIndex(home), map[string]string{})
 		if s.SourceKind != "" || s.Capabilities != nil {
 			t.Fatalf("scoped node decorated desktop session: %+v", s)
 		}

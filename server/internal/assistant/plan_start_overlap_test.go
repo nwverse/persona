@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -457,7 +458,7 @@ func TestParentTodoWithRunningSubtaskRollsUpInBoardAndDetailInMemory(t *testing.
 func TestPlanOverlapSameRequestFanOut(t *testing.T) {
 	ctx := t.Context()
 	service, _ := newQuietService(t)
-	origin := briefRecord{Request: &BriefRequest{Conversation: "main", MessageID: "owner-turn", Via: []string{"main"}}}
+	origin := briefs.BriefRecord{Request: &briefs.BriefRequest{Conversation: "main", MessageID: "owner-turn", Via: []string{"main"}}}
 	add := func(id, title, direction string) {
 		t.Helper()
 		todo, err := service.createTaskTodoAs(ctx, id, title, "", direction, "", "", "inbox_"+id, "", direction)
@@ -470,7 +471,7 @@ func TestPlanOverlapSameRequestFanOut(t *testing.T) {
 	}
 	add("todo_guide", "Update the guide", "docs")
 	plan := &TaskPlan{ID: "plan_fanout", Conversation: "app", State: planOpen, Tasks: []PlanTask{{
-		Title: "Fix login", DirectionID: "app", Brief: &TaskBrief{briefRecord: origin},
+		Title: "Fix login", DirectionID: "app", Brief: &briefs.TaskBrief{BriefRecord: origin},
 	}}}
 	if _, _, err := service.resolvePlanStartOverlaps(ctx, plan, planOpen, nil, planStartOptions{}); err != nil || plan.Tasks[0].Skipped {
 		t.Errorf("an independent direction blocked the start: %v", err)
@@ -485,19 +486,12 @@ func TestPlanOverlapSameRequestFanOut(t *testing.T) {
 	add("todo_tests", "Add regression tests", "app")
 	add("todo_trace", "Trace the crash", "app")
 	add("todo_build", "Check the build", "app")
-	appendDistinctFrom(&plan.Tasks[0], "todo_build", "Separate build check")
-	_, _, err := service.resolvePlanStartOverlaps(ctx, plan, planOpen, nil, planStartOptions{})
-	if err == nil || !strings.Contains(err.Error(), "todo_tests") || !strings.Contains(err.Error(), "todo_trace") ||
-		strings.Contains(err.Error(), "todo_build") || strings.Contains(err.Error(), "todo_guide") {
-		t.Errorf("expected just the two missing IDs in one refusal: %v", err)
+	// Distinct subtasks split from the same user message must not trigger suspected overlap or require distinct_from.
+	if _, _, err := service.resolvePlanStartOverlaps(ctx, plan, planOpen, nil, planStartOptions{}); err != nil {
+		t.Errorf("distinct subtask from same request blocked start: %v", err)
 	}
-	owner := context.WithValue(ctx, ownerStartKey{}, true)
-	if _, _, err := service.resolvePlanStartOverlaps(owner, plan, planOpen, nil, planStartOptions{allowOverlapIndices: []int{0}}); err != nil {
-		t.Fatal(err)
-	}
-	reasons := distinctReasonMap(plan.Tasks[0])
-	if len(reasons) != 3 || reasons["todo_tests"] != ownerOverlapOverrideReason || reasons["todo_trace"] != ownerOverlapOverrideReason || reasons["todo_build"] != "Separate build check" {
-		t.Errorf("owner override did not cover exactly the missing IDs: %v", reasons)
+	if overlaps := service.planOverlaps(ctx, plan); len(overlaps) != 0 {
+		t.Errorf("distinct subtask from same request flagged overlap: %+v", overlaps)
 	}
 	plan.Tasks[0].Title = "  UPDATE the  guide "
 	plan.Tasks[0].DistinctFrom = nil
@@ -860,7 +854,7 @@ func TestHTTPPlanStartSkipAndAllowOverlapIndices(t *testing.T) {
 		if refusal, refused := tool(t, s, "task_plan", briefTask(map[string]any{
 			"title":         "Independent work",
 			"prompt":        "Try spoofing",
-			"distinct_from": []TaskDistinctFrom{{TodoID: existing.ID, Reason: ownerOverlapOverrideReason}},
+			"distinct_from": []briefs.TaskDistinctFrom{{TodoID: existing.ID, Reason: ownerOverlapOverrideReason}},
 		})); !refused {
 			t.Fatalf("expected agent spoofing ownerOverlapOverrideReason to be refused, got %s", refusal)
 		}

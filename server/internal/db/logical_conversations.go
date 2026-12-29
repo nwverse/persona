@@ -18,6 +18,7 @@ import (
 )
 
 var (
+	ErrMessageIdentityReused  = errors.New("message identity reused for different input")
 	ErrConversationEpoch      = errors.New("conversation activation changed")
 	ErrConversationSwitchBusy = errors.New("conversation switch is unfinished")
 	// ErrConversationRowLocked is a lock conflict, not an unfinished switch: another transaction held a row this one
@@ -45,6 +46,9 @@ func rowLockedOr(err error) error {
 }
 
 type ConversationSwitch struct {
+	// ReplaceIdleOperation is an admission precondition for an explicit second switch.
+	// It never comes from the wire or becomes part of the durable request.
+	ReplaceIdleOperation string `json:"-"`
 	// ExpectedPickRevision is set only on admission of a conditional return.
 	ExpectedPickRevision *int64          `json:"-"`
 	OperationID          string          `json:"operation_id"`
@@ -114,48 +118,18 @@ const logicalClearFloorJoin = `LEFT JOIN LATERAL (
 // logicalRootActivityJoins gathers the logical root's latest persisted message timestamp and non-empty activity
 // timestamps so offline logical placeholders keep their real last-activity time instead of Go's zero time.
 // Extracting only the top-level JSON "ts" string in SQL avoids transferring up to 64 KiB bytea payloads per row.
-const logicalRootActivityJoins = `
- LEFT JOIN LATERAL (SELECT h.updated_at FROM conversation_histories h
-	WHERE h.machine_id=c.machine_id AND h.session_id=c.session_id AND h.tail_seq>0 LIMIT 1) root_hist ON true
- LEFT JOIN LATERAL (SELECT n.updated_at FROM node_sessions n
-	WHERE n.machine_id=c.machine_id AND n.session_id=c.session_id LIMIT 1) root_ns ON true
- LEFT JOIN LATERAL (SELECT v.seen_at,v.last_user_msg_at FROM session_views v
-	WHERE v.machine_id=c.machine_id AND v.session_id=c.session_id LIMIT 1) root_sv ON true
- LEFT JOIN LATERAL (
-	SELECT CASE
-		WHEN jsonb_typeof(p.doc)='object' THEN
-			CASE WHEN jsonb_typeof(p.doc->'ts')='string' THEN p.doc->>'ts' END
-	END AS ts
-	FROM (
-		SELECT CASE WHEN pg_input_is_valid(v.txt,'jsonb') THEN v.txt::jsonb END AS doc
-		FROM (
-			SELECT convert_from(ci.payload,'UTF8') AS txt
-			FROM conversation_items ci
-			WHERE ci.machine_id=c.machine_id AND ci.session_id=c.session_id
-			ORDER BY ci.seq DESC, ci.position DESC, ci.item_id DESC LIMIT 1
-		) v
-	) p
- ) root_item ON true`
+const logicalRootActivityJoins = logicalRootFallbackJoins + logicalRootItemJoin
+
+const logicalRootFallbackJoins = logread.LogicalRootFallbackJoins
+
+const logicalRootItemJoin = logread.LogicalRootItemJoin
 
 // logicalSegmentActivityJoins gathers each segment's latest persisted message timestamp and non-empty history timestamp.
-const logicalSegmentActivityJoins = `
- LEFT JOIN LATERAL (SELECT h.updated_at FROM conversation_histories h
-	WHERE h.machine_id=s.machine_id AND h.session_id=s.session_id AND h.tail_seq>0 LIMIT 1) seg_hist ON true
- LEFT JOIN LATERAL (
-	SELECT CASE
-		WHEN jsonb_typeof(p.doc)='object' THEN
-			CASE WHEN jsonb_typeof(p.doc->'ts')='string' THEN p.doc->>'ts' END
-	END AS ts
-	FROM (
-		SELECT CASE WHEN pg_input_is_valid(v.txt,'jsonb') THEN v.txt::jsonb END AS doc
-		FROM (
-			SELECT convert_from(ci.payload,'UTF8') AS txt
-			FROM conversation_items ci
-			WHERE ci.machine_id=s.machine_id AND ci.session_id=s.session_id
-			ORDER BY ci.seq DESC, ci.position DESC, ci.item_id DESC LIMIT 1
-		) v
-	) p
- ) seg_item ON true`
+const logicalSegmentActivityJoins = logicalSegmentFallbackJoin + logicalSegmentItemJoin
+
+const logicalSegmentFallbackJoin = logread.LogicalSegmentFallbackJoin
+
+const logicalSegmentItemJoin = logread.LogicalSegmentItemJoin
 
 type logicalActivityTracker struct {
 	itemMax     time.Time
@@ -206,17 +180,22 @@ func (t logicalActivityTracker) best() time.Time {
 	return t.fallbackMax
 }
 
+const logicalPointSQL = `SELECT c.machine_id,c.session_id,c.epoch,c.history,c.projection_version,c.revision,c.deleted_at IS NOT NULL,
+	 coalesce(clear_floor.ordinal,0),clear_floor.seq_offset,clear_floor.updated_at,
+	 root_item.ts,root_hist.updated_at,root_ns.updated_at,root_sv.seen_at,root_sv.last_user_msg_at
+	 FROM (SELECT $1::text AS machine_id, $2::text AS session_id
+	       UNION
+	       SELECT logical_machine,logical_session FROM conversation_segments
+	       WHERE machine_id=$1 AND session_id=$2) candidates
+	 JOIN logical_conversations c USING (machine_id,session_id) ` + logicalClearFloorJoin + logicalRootActivityJoins
+
 // A physical alias is resolved only inside the manager. It grants no caller authority.
 func readLogicalConversation(ctx context.Context, q conversationQuerier, machine, session string) (*LogicalConversation, error) {
 	c := &LogicalConversation{}
 	var activity logicalActivityTracker
 	var rootItemTS *string
 	var rootHistUpd, rootNsUpd, rootSeenAt, rootUserMsgAt *time.Time
-	err := q.QueryRow(ctx, `SELECT c.machine_id,c.session_id,c.epoch,c.history,c.projection_version,c.revision,c.deleted_at IS NOT NULL,
-	 coalesce(clear_floor.ordinal,0),clear_floor.seq_offset,clear_floor.updated_at,
-	 root_item.ts,root_hist.updated_at,root_ns.updated_at,root_sv.seen_at,root_sv.last_user_msg_at
-	 FROM logical_conversations c `+logicalClearFloorJoin+logicalRootActivityJoins+` WHERE (c.machine_id=$1 AND c.session_id=$2) OR EXISTS
-	 (SELECT 1 FROM conversation_segments s WHERE s.logical_machine=c.machine_id AND s.logical_session=c.session_id AND s.machine_id=$1 AND s.session_id=$2)`, machine, session).
+	err := q.QueryRow(ctx, logicalPointSQL, machine, session).
 		Scan(&c.MachineID, &c.SessionID, &c.Epoch, &c.History, &c.ProjectionVersion, &c.Revision, &c.Deleted, &c.ClearFloorOrdinal, &c.ClearFloorSeq, &c.ClearFloorAt,
 			&rootItemTS, &rootHistUpd, &rootNsUpd, &rootSeenAt, &rootUserMsgAt)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -308,16 +287,16 @@ func (d *DB) LogicalConversations(ctx context.Context) ([]LogicalConversation, e
 	return out, nil
 }
 
-// LogicalSweepNeeded reports whether any conversation has an unfinished switch, undelivered input, or a segment
-// waiting to close. The periodic sweep uses it to avoid reading every conversation (and its segment history) when
-// there is nothing to advance. Each branch has a partial index; the union stops at the first pending row.
+// LogicalSweepNeeded reports whether any conversation has an actionable switch (preparing, prepared, or in_doubt),
+// undelivered input, or a segment waiting to close. Idle activated switches (phase 'active') awaiting their first
+// message have no work until input arrives, so excluding them avoids unnecessary full-fleet scans.
 func (d *DB) LogicalSweepNeeded(ctx context.Context) (bool, error) {
 	if d.sets&ManagerSet == 0 {
 		return false, nil
 	}
 	var needed bool
 	err := d.pool.QueryRow(ctx, `SELECT EXISTS (
-		SELECT 1 FROM conversation_switches WHERE phase IN ('preparing', 'prepared', 'active', 'in_doubt')
+		SELECT 1 FROM conversation_switches WHERE phase IN ('preparing', 'prepared', 'in_doubt')
 		UNION ALL
 		SELECT 1 FROM conversation_inputs WHERE state IN ('queued', 'sending', 'in_doubt')
 		UNION ALL
@@ -377,25 +356,25 @@ func readLogicalConversationsSession(ctx context.Context, q conversationQuerier,
 	}
 	rows, err := q.Query(ctx, `SELECT c.machine_id,c.session_id,c.epoch,c.history,c.projection_version,c.revision,c.deleted_at IS NOT NULL,
 	 coalesce(clear_floor.ordinal,0),clear_floor.seq_offset,clear_floor.updated_at,
-	 root_item.ts,root_hist.updated_at,root_ns.updated_at,root_sv.seen_at,root_sv.last_user_msg_at
-	 FROM logical_conversations c `+logicalClearFloorJoin+logicalRootActivityJoins+` WHERE `+scope+` ORDER BY c.machine_id,c.session_id`, args...)
+	 root_hist.updated_at,root_ns.updated_at,root_sv.seen_at,root_sv.last_user_msg_at
+	 FROM logical_conversations c `+logicalClearFloorJoin+logicalRootFallbackJoins+` WHERE `+scope+` ORDER BY c.machine_id,c.session_id`, args...)
 	if err != nil {
 		return nil, err
 	}
 	var out []LogicalConversation
 	var activities []logicalActivityTracker
+	var physicalKeys [][2]string
 	index := map[[2]string]int{}
 	for rows.Next() {
 		var c LogicalConversation
 		var activity logicalActivityTracker
-		var rootItemTS *string
 		var rootHistUpd, rootNsUpd, rootSeenAt, rootUserMsgAt *time.Time
 		if err = rows.Scan(&c.MachineID, &c.SessionID, &c.Epoch, &c.History, &c.ProjectionVersion, &c.Revision, &c.Deleted, &c.ClearFloorOrdinal, &c.ClearFloorSeq, &c.ClearFloorAt,
-			&rootItemTS, &rootHistUpd, &rootNsUpd, &rootSeenAt, &rootUserMsgAt); err != nil {
+			&rootHistUpd, &rootNsUpd, &rootSeenAt, &rootUserMsgAt); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		activity.noteTimestamp(rootItemTS)
+		physicalKeys = append(physicalKeys, [2]string{c.MachineID, c.SessionID})
 		activity.noteFallback(rootHistUpd)
 		activity.noteFallback(rootNsUpd)
 		activity.noteFallback(rootSeenAt)
@@ -413,8 +392,8 @@ func readLogicalConversationsSession(ctx context.Context, q conversationQuerier,
 		return nil, nil
 	}
 	rows, err = q.Query(ctx, `SELECT s.logical_machine,s.logical_session,s.id,s.ordinal,s.machine_id,s.session_id,s.engine,s.runtime,s.channel,s.launcher,s.model,s.effort,s.permission_mode,s.source_history,s.source_revision,s.seq_offset,s.frozen_end,s.state,s.close_pending,
-	 seg_item.ts,seg_hist.updated_at
-	 FROM conversation_segments s JOIN logical_conversations c ON c.machine_id=s.logical_machine AND c.session_id=s.logical_session`+logicalSegmentActivityJoins+`
+	 seg_hist.updated_at
+	 FROM conversation_segments s JOIN logical_conversations c ON c.machine_id=s.logical_machine AND c.session_id=s.logical_session`+logicalSegmentFallbackJoin+`
 	 WHERE `+scope+` ORDER BY s.logical_machine,s.logical_session,s.ordinal`, args...)
 	if err != nil {
 		return nil, err
@@ -423,10 +402,9 @@ func readLogicalConversationsSession(ctx context.Context, q conversationQuerier,
 		var key [2]string
 		var s logwire.Segment
 		var route SegmentRoute
-		var segItemTS *string
 		var segHistUpd *time.Time
 		if err = rows.Scan(&key[0], &key[1], &s.ID, &s.Ordinal, &s.MachineID, &s.SessionID, &s.Engine, &route.Runtime, &route.Channel, &s.Launcher, &s.Model, &s.Effort, &s.PermissionMode, &s.SourceHistory, &s.SourceRevision, &s.Offset, &s.FrozenEnd, &s.State, &s.ClosePending,
-			&segItemTS, &segHistUpd); err != nil {
+			&segHistUpd); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -434,7 +412,7 @@ func readLogicalConversationsSession(ctx context.Context, q conversationQuerier,
 		if !ok {
 			continue
 		}
-		activities[i].noteTimestamp(segItemTS)
+		physicalKeys = append(physicalKeys, [2]string{s.MachineID, s.SessionID})
 		activities[i].noteFallback(segHistUpd)
 		c := &out[i]
 		c.Segments = append(c.Segments, s)
@@ -450,8 +428,17 @@ func readLogicalConversationsSession(ctx context.Context, q conversationQuerier,
 	if err != nil {
 		return nil, err
 	}
+	timestamps, err := logread.LatestItemTimestamps(ctx, q, physicalKeys)
+	if err != nil {
+		return nil, err
+	}
 	for i := range out {
-		out[i].UpdatedAt = activities[i].best()
+		c := &out[i]
+		activities[i].noteTimestamp(timestamps[[2]string{c.MachineID, c.SessionID}])
+		for _, segment := range c.Segments {
+			activities[i].noteTimestamp(timestamps[[2]string{segment.MachineID, segment.SessionID}])
+		}
+		c.UpdatedAt = activities[i].best()
 	}
 	rows, err = q.Query(ctx, `SELECT w.logical_machine,w.logical_session,w.operation_id,w.expected_epoch,w.source_segment,coalesce(w.target_segment,''),w.request,w.phase,w.error,w.created_at
 	 FROM conversation_switches w JOIN logical_conversations c ON c.machine_id=w.logical_machine AND c.session_id=w.logical_session
@@ -573,11 +560,12 @@ func (d *DB) BeginConversationSwitch(ctx context.Context, machine, session strin
 		if err := requireNoLiveExecutionLease(ctx, tx, machine, session); err != nil {
 			return err
 		}
-		var unfinished bool
-		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM conversation_switches WHERE logical_machine=$1 AND logical_session=$2 AND phase IN ('preparing','prepared','active','in_doubt'))`, machine, session).Scan(&unfinished); err != nil {
+		var unfinished string
+		if err = tx.QueryRow(ctx, `SELECT coalesce((SELECT operation_id FROM conversation_switches
+			WHERE logical_machine=$1 AND logical_session=$2 AND phase IN ('preparing','prepared','active','in_doubt')),'')`, machine, session).Scan(&unfinished); err != nil {
 			return err
 		}
-		if unfinished {
+		if unfinished != op.ReplaceIdleOperation {
 			return ErrConversationSwitchBusy
 		}
 		var pending bool
@@ -599,6 +587,29 @@ func (d *DB) BeginConversationSwitch(ctx context.Context, machine, session strin
 		}
 		if err := checkPickRevision(ctx, tx, machine, session, op.ExpectedPickRevision); err != nil {
 			return err
+		}
+		if unfinished != "" {
+			// The old receipt, its unconsumed handoff and the new operation move together.
+			// An input queued since the manager inspected the target wins this race.
+			var eligible bool
+			err := tx.QueryRow(ctx, `SELECT EXISTS(
+				SELECT 1 FROM conversation_switches w JOIN conversation_segments s ON s.id=w.target_segment
+				WHERE w.logical_machine=$1 AND w.logical_session=$2 AND w.operation_id=$3 AND w.phase='active'
+				AND w.expected_epoch=$4 AND s.id=$5 AND NOT s.dispatched)`,
+				machine, session, op.ReplaceIdleOperation, epoch-1, active).Scan(&eligible)
+			if err != nil {
+				return err
+			}
+			if !eligible {
+				return ErrConversationSwitchBusy
+			}
+			accepted, err := acceptIdleSwitchTx(ctx, tx, machine, session, op.ReplaceIdleOperation)
+			if err != nil {
+				return err
+			}
+			if !accepted {
+				return ErrConversationSwitchBusy
+			}
 		}
 		_, err = tx.Exec(ctx, `INSERT INTO conversation_switches(logical_machine,logical_session,operation_id,expected_epoch,source_segment,request,phase,expected_pick_revision)
 		 VALUES($1,$2,$3,$4,$5,$6,'preparing',$7)`, machine, session, op.OperationID, op.ExpectedEpoch, active, []byte(op.Request), op.ExpectedPickRevision)
@@ -741,6 +752,11 @@ func (d *DB) activateConversationSegment(ctx context.Context, machine, session, 
 		if tag.RowsAffected() != 1 {
 			return ErrConversationEpoch
 		}
+		if clear {
+			if err := invalidateReactionsTx(ctx, tx, machine, session, nil, false); err != nil {
+				return err
+			}
+		}
 		tag, err = tx.Exec(ctx, `UPDATE logical_conversations SET epoch=epoch+1,revision=revision+1,
 		 projection_version=projection_version+CASE WHEN $4 THEN 1 ELSE 0 END,
 		 history=CASE WHEN $4 THEN 'logical:'||md5(history||$5||(epoch+1)::text) ELSE history END
@@ -756,6 +772,12 @@ func (d *DB) activateConversationSegment(ctx context.Context, machine, session, 
 		}
 		_, err = tx.Exec(ctx, `UPDATE conversation_switches SET phase='active',updated_at=now() WHERE logical_machine=$1 AND logical_session=$2 AND operation_id=$3`, machine, session, operation)
 		if err != nil || !clear {
+			return err
+		}
+		// U7: commit the feed clear fence atomically. assistant_feed causal_seq is an
+		// independent per-conversation feed counter, never comparable to the transcript
+		// clear_floor_seq coordinate; persist the new causal epoch and pre-clear feed max seq.
+		if err := advanceFeedCausalClearTx(ctx, tx, session); err != nil {
 			return err
 		}
 		// A successful clear stands on its own. A later rejected input must remain on the new segment.
@@ -796,18 +818,22 @@ func (d *DB) AcceptIdleConversationSwitch(ctx context.Context, machine, session,
 		if phase != "active" || recordedExpected != expectedEpoch || epoch != expectedEpoch+1 {
 			return ErrConversationEpoch
 		}
-		pending, err := conversationInputPending(ctx, tx, machine, session)
-		if err != nil || pending {
-			return err
-		}
-		// No input carried the handoff: it stays for the conversation's next one (ConversationPendingHandoff, #14488).
-		if err := resolveConversationSwitch(ctx, tx, machine, session, operation, "accepted", "", switchSettlement{keepHandoff: true}); err != nil {
-			return err
-		}
-		accepted = true
-		return nil
+		var settleErr error
+		accepted, settleErr = acceptIdleSwitchTx(ctx, tx, machine, session, operation)
+		return settleErr
 	})
 	return accepted, err
+}
+
+// The caller holds the conversation lock and verified the activated operation and epoch.
+func acceptIdleSwitchTx(ctx context.Context, tx pgx.Tx, machine, session, operation string) (bool, error) {
+	pending, err := conversationInputPending(ctx, tx, machine, session)
+	if err != nil || pending {
+		return false, err
+	}
+	// No input carried the handoff: it stays for the conversation's next one (ConversationPendingHandoff, #14488).
+	err = resolveConversationSwitch(ctx, tx, machine, session, operation, "accepted", "", switchSettlement{keepHandoff: true})
+	return err == nil, err
 }
 
 // ResolveConversationSwitch is a forward-only outcome. The source is marked for
@@ -855,6 +881,9 @@ type switchSettlement struct {
 // An idle acceptance keeps its handoff for the conversation's next input. Accepting a switch discards
 // the handoff an earlier idle acceptance kept for the newly retired source.
 func resolveConversationSwitch(ctx context.Context, tx pgx.Tx, machine, session, operation, outcome, reason string, settlement switchSettlement) error {
+	if err := checkFencedWriterTx(ctx, tx, "logical_conversations"); err != nil {
+		return err
+	}
 	var epoch int64
 	if err := tx.QueryRow(ctx, `SELECT epoch FROM logical_conversations WHERE machine_id=$1 AND session_id=$2 AND deleted_at IS NULL FOR UPDATE NOWAIT`, machine, session).Scan(&epoch); err != nil {
 		return err
@@ -916,6 +945,9 @@ func resolveConversationSwitch(ctx context.Context, tx pgx.Tx, machine, session,
 			// The abandoned target may already have published an empty span or
 			// runtime metadata. A restored source can reuse those physical lines;
 			// invalidate that projection before clients reconcile its backlog.
+			if err := invalidateReactionsTx(ctx, tx, machine, session, nil, false); err != nil {
+				return err
+			}
 			if _, err := tx.Exec(ctx, `UPDATE logical_conversations SET epoch=epoch+1,revision=revision+1,projection_version=projection_version+1,history='logical:'||md5(history||$4||(epoch+1)::text) WHERE machine_id=$1 AND session_id=$2 AND epoch=$3`, machine, session, epoch, operation); err != nil {
 				return err
 			}
@@ -966,10 +998,12 @@ func (d *DB) CancelConversationSwitch(ctx context.Context, machine, session, ope
 // NoteConversationSwitchError keeps the latest failure of an operation that has not activated, so the outcome of
 // one that never finishes names its real cause. A settled or activated operation keeps its own error.
 func (d *DB) NoteConversationSwitchError(ctx context.Context, machine, session, operation, reason string) error {
-	_, err := d.pool.Exec(ctx, `UPDATE conversation_switches s SET error=$4 FROM logical_conversations c
-	 WHERE s.logical_machine=$1 AND s.logical_session=$2 AND s.operation_id=$3 AND s.phase IN ('preparing','prepared','in_doubt')
-	 AND c.machine_id=s.logical_machine AND c.session_id=s.logical_session AND c.epoch=s.expected_epoch`, machine, session, operation, reason)
-	return err
+	return d.fencedWrite(ctx, "logical_conversations", func(ctx context.Context, q writerFenceQuerier) error {
+		_, err := q.Exec(ctx, `UPDATE conversation_switches s SET error=$4 FROM logical_conversations c
+		 WHERE s.logical_machine=$1 AND s.logical_session=$2 AND s.operation_id=$3 AND s.phase IN ('preparing','prepared','in_doubt')
+		 AND c.machine_id=s.logical_machine AND c.session_id=s.logical_session AND c.epoch=s.expected_epoch`, machine, session, operation, reason)
+		return err
+	})
 }
 
 // FreshSessionBoundary marks a deliberate restart, excluding ordinary execution switches.
@@ -1118,19 +1152,25 @@ func (d *DB) observeConversationSource(ctx context.Context, machine, session, hi
 			_, err = tx.Exec(ctx, `UPDATE conversation_segments SET source_history=$3 WHERE machine_id=$1 AND session_id=$2`, machine, session, history)
 			return err
 		}
-		if old != "" && state != "abandoned" && state != "prepared" {
+		rotate := old != "" && state != "abandoned" && state != "prepared"
+		if rotate {
 			if _, err = tx.Exec(ctx, `UPDATE logical_conversations SET projection_version=projection_version+1,revision=revision+1,history='logical:'||md5(history||$3||$4||(projection_version+1)::text) WHERE machine_id=$1 AND session_id=$2`, c.MachineID, c.SessionID, id, history); err != nil {
 				return err
 			}
 		}
 		_, err = tx.Exec(ctx, `UPDATE conversation_segments SET source_history=$3 WHERE machine_id=$1 AND session_id=$2`, machine, session, history)
-		return err
+		if err != nil || !rotate {
+			return err
+		}
+		return reconcileReactionsTx(ctx, tx, machine, session, nil)
 	})
 }
 
 func (d *DB) ConversationSegmentClosed(ctx context.Context, id string) error {
-	_, err := d.pool.Exec(ctx, `UPDATE conversation_segments SET close_pending=false WHERE id=$1 AND state IN ('retired','abandoned')`, id)
-	return err
+	return d.fencedWrite(ctx, "logical_conversations", func(ctx context.Context, q writerFenceQuerier) error {
+		_, err := q.Exec(ctx, `UPDATE conversation_segments SET close_pending=false WHERE id=$1 AND state IN ('retired','abandoned')`, id)
+		return err
+	})
 }
 
 func (d *DB) ObserveConversationRevision(ctx context.Context, machine, session string, revision int64) error {
@@ -1184,12 +1224,23 @@ type ConversationInput struct {
 	ClaimedAt time.Time `json:"claimed_at,omitzero"`
 }
 
+type conversationInputIdentityKey struct{}
+
+// WithConversationInputIdentity binds the receipt digest for one enqueue. The
+// queued payload still carries dispatch policy that can change between attempts.
+func WithConversationInputIdentity(ctx context.Context, canonical json.RawMessage) context.Context {
+	return context.WithValue(ctx, conversationInputIdentityKey{}, sha256.Sum256(canonical))
+}
+
 // Enqueue is idempotent by the original client message ID, not its text.
 func (d *DB) EnqueueConversationInput(ctx context.Context, machine, session, id string, epoch int64, payload json.RawMessage) error {
 	if id == "" || len(id) > 512 || len(payload) > 1048576 || !json.Valid(payload) {
 		return errors.New("invalid conversation input")
 	}
-	digest := sha256.Sum256(payload)
+	digest, ok := ctx.Value(conversationInputIdentityKey{}).([sha256.Size]byte)
+	if !ok {
+		digest = sha256.Sum256(payload)
+	}
 	return conversationTransaction(ctx, d, func(ctx context.Context, tx pgx.Tx) error {
 		var current int64
 		if err := tx.QueryRow(ctx, `SELECT epoch FROM logical_conversations WHERE machine_id=$1 AND session_id=$2 AND deleted_at IS NULL FOR SHARE`, machine, session).Scan(&current); err != nil {
@@ -1207,7 +1258,7 @@ func (d *DB) EnqueueConversationInput(ctx context.Context, machine, session, id 
 			return err
 		}
 		if !bytes.Equal(old, digest[:]) {
-			return errors.New("message identity reused for different input")
+			return ErrMessageIdentityReused
 		}
 		return nil
 	})
@@ -1227,7 +1278,7 @@ func (d *DB) ConversationInputReceipt(ctx context.Context, machine, session, id 
 	}
 	digest := sha256.Sum256(payload)
 	if !bytes.Equal(hash, digest[:]) {
-		return "", errors.New("message identity reused for different input")
+		return "", ErrMessageIdentityReused
 	}
 	return state, nil
 }
@@ -1421,8 +1472,10 @@ func (d *DB) ResolveConversationInput(ctx context.Context, machine, session, id,
 	if state != "accepted" && state != "rejected" && state != "in_doubt" {
 		return errors.New("invalid input outcome")
 	}
-	_, err := d.pool.Exec(ctx, `UPDATE conversation_inputs SET state=$4,payload=CASE WHEN $4='accepted' THEN '{}'::bytea ELSE payload END WHERE logical_machine=$1 AND logical_session=$2 AND client_msg_id=$3 AND state IN ('sending','in_doubt')`, machine, session, id, state)
-	return err
+	return d.fencedWrite(ctx, "logical_conversations", func(ctx context.Context, q writerFenceQuerier) error {
+		_, err := q.Exec(ctx, `UPDATE conversation_inputs SET state=$4,payload=CASE WHEN $4='accepted' THEN '{}'::bytea ELSE payload END WHERE logical_machine=$1 AND logical_session=$2 AND client_msg_id=$3 AND state IN ('sending','in_doubt')`, machine, session, id, state)
+		return err
+	})
 }
 
 type ConversationInteractionRoute struct {
@@ -1431,14 +1484,17 @@ type ConversationInteractionRoute struct {
 }
 
 func (d *DB) PutConversationInteraction(ctx context.Context, id, machine, session, physicalMachine, physicalSession string, epoch int64) error {
-	_, err := d.pool.Exec(ctx, `INSERT INTO conversation_interaction_routes(interaction_id,logical_machine,logical_session,machine_id,session_id,epoch)
-	 VALUES($1,$2,$3,$4,$5,$6)
-	 ON CONFLICT (interaction_id) DO UPDATE SET pending = true
-	 WHERE conversation_interaction_routes.logical_machine = EXCLUDED.logical_machine
-	   AND conversation_interaction_routes.logical_session = EXCLUDED.logical_session
-	   AND conversation_interaction_routes.machine_id = EXCLUDED.machine_id
-	   AND conversation_interaction_routes.session_id = EXCLUDED.session_id
-	   AND conversation_interaction_routes.epoch = EXCLUDED.epoch`, id, machine, session, physicalMachine, physicalSession, epoch)
+	err := d.fencedWrite(ctx, "logical_conversations", func(ctx context.Context, q writerFenceQuerier) error {
+		_, err := q.Exec(ctx, `INSERT INTO conversation_interaction_routes(interaction_id,logical_machine,logical_session,machine_id,session_id,epoch)
+		 VALUES($1,$2,$3,$4,$5,$6)
+		 ON CONFLICT (interaction_id) DO UPDATE SET pending = true
+		 WHERE conversation_interaction_routes.logical_machine = EXCLUDED.logical_machine
+		   AND conversation_interaction_routes.logical_session = EXCLUDED.logical_session
+		   AND conversation_interaction_routes.machine_id = EXCLUDED.machine_id
+		   AND conversation_interaction_routes.session_id = EXCLUDED.session_id
+		   AND conversation_interaction_routes.epoch = EXCLUDED.epoch`, id, machine, session, physicalMachine, physicalSession, epoch)
+		return err
+	})
 	if err != nil {
 		return err
 	}
@@ -1469,8 +1525,10 @@ func (d *DB) PutConversationHandoff(ctx context.Context, machine, session, opera
 	if !json.Valid(raw) || len(raw) > 262144 {
 		return errors.New("invalid conversation handoff")
 	}
-	_, err := d.pool.Exec(ctx, `UPDATE conversation_switches SET handoff=coalesce(handoff,$4),updated_at=now() WHERE logical_machine=$1 AND logical_session=$2 AND operation_id=$3 AND phase='preparing'`, machine, session, operation, []byte(raw))
-	return err
+	return d.fencedWrite(ctx, "logical_conversations", func(ctx context.Context, q writerFenceQuerier) error {
+		_, err := q.Exec(ctx, `UPDATE conversation_switches SET handoff=coalesce(handoff,$4),updated_at=now() WHERE logical_machine=$1 AND logical_session=$2 AND operation_id=$3 AND phase='preparing'`, machine, session, operation, []byte(raw))
+		return err
+	})
 }
 
 // ConversationPendingHandoff is the handoff an idle acceptance kept for segment, the conversation's active one: the
@@ -1486,10 +1544,12 @@ func (d *DB) ConversationPendingHandoff(ctx context.Context, machine, session, s
 
 // ClearConversationPreparedSupervision settles the policy used by an accepted direct input without a queue receipt.
 func (d *DB) ClearConversationPreparedSupervision(ctx context.Context, machine, session, segment string) error {
-	_, err := d.pool.Exec(ctx, `UPDATE conversation_switches SET handoff=convert_to((convert_from(handoff,'UTF8')::jsonb - 'prepared_supervision')::text,'UTF8')
-	 WHERE logical_machine=$1 AND logical_session=$2 AND target_segment=$3 AND phase='accepted'
-	 AND convert_from(handoff,'UTF8')::jsonb ? 'prepared_supervision'`, machine, session, segment)
-	return err
+	return d.fencedWrite(ctx, "logical_conversations", func(ctx context.Context, q writerFenceQuerier) error {
+		_, err := q.Exec(ctx, `UPDATE conversation_switches SET handoff=convert_to((convert_from(handoff,'UTF8')::jsonb - 'prepared_supervision')::text,'UTF8')
+		 WHERE logical_machine=$1 AND logical_session=$2 AND target_segment=$3 AND phase='accepted'
+		 AND convert_from(handoff,'UTF8')::jsonb ? 'prepared_supervision'`, machine, session, segment)
+		return err
+	})
 }
 
 func (d *DB) ConversationPreparation(ctx context.Context, machine, session, operation string) (json.RawMessage, bool, error) {
@@ -1502,13 +1562,21 @@ func (d *DB) ConversationPreparation(ctx context.Context, machine, session, oper
 // ClaimConversationPreparation saves the policy sent by the winning preparation alongside its first-turn handoff.
 // A retry can recover the prepared session without guessing which policy its preparation saw.
 func (d *DB) ClaimConversationPreparation(ctx context.Context, machine, session, operation, policy string) (bool, error) {
-	tag, err := d.pool.Exec(ctx, `UPDATE conversation_switches SET start_claimed=true,updated_at=now(),
-	 handoff=CASE WHEN $4::text='' AND NOT (convert_from(handoff,'UTF8')::jsonb ? 'prepared_supervision') THEN handoff
-	 ELSE convert_to(((convert_from(handoff,'UTF8')::jsonb - 'prepared_supervision') ||
-	 jsonb_strip_nulls(jsonb_build_object('prepared_supervision',NULLIF($4::text,''))))::text,'UTF8') END
-	 WHERE logical_machine=$1 AND logical_session=$2 AND operation_id=$3 AND phase='preparing' AND handoff IS NOT NULL AND NOT start_claimed`,
-		machine, session, operation, policy)
-	return tag.RowsAffected() == 1, err
+	var claimed bool
+	err := d.fencedWrite(ctx, "logical_conversations", func(ctx context.Context, q writerFenceQuerier) error {
+		tag, err := q.Exec(ctx, `UPDATE conversation_switches SET start_claimed=true,updated_at=now(),
+		 handoff=CASE WHEN $4::text='' AND NOT (convert_from(handoff,'UTF8')::jsonb ? 'prepared_supervision') THEN handoff
+		 ELSE convert_to(((convert_from(handoff,'UTF8')::jsonb - 'prepared_supervision') ||
+		 jsonb_strip_nulls(jsonb_build_object('prepared_supervision',NULLIF($4::text,''))))::text,'UTF8') END
+		 WHERE logical_machine=$1 AND logical_session=$2 AND operation_id=$3 AND phase='preparing' AND handoff IS NOT NULL AND NOT start_claimed`,
+			machine, session, operation, policy)
+		if err != nil {
+			return err
+		}
+		claimed = tag.RowsAffected() == 1
+		return nil
+	})
+	return claimed, err
 }
 
 // ConversationPreparedSession returns a saved positive receipt for a current preparation,
@@ -1547,12 +1615,29 @@ func (d *DB) ConversationClosures(ctx context.Context) ([][2]string, error) {
 	return out, rows.Err()
 }
 func (d *DB) ConversationClosureDone(ctx context.Context, machine, session string) error {
-	_, err := d.pool.Exec(ctx, `DELETE FROM conversation_segment_closures WHERE machine_id=$1 AND session_id=$2`, machine, session)
-	return err
+	return d.fencedWrite(ctx, "logical_conversations", func(ctx context.Context, q writerFenceQuerier) error {
+		_, err := q.Exec(ctx, `DELETE FROM conversation_segment_closures WHERE machine_id=$1 AND session_id=$2`, machine, session)
+		return err
+	})
 }
 
 func (d *DB) ConversationInputPending(ctx context.Context, machine, session string) (bool, error) {
 	return conversationInputPending(ctx, d.pool, machine, session)
+}
+
+// ConversationInputUnsettled is whether a message of the conversation is on its way to the computer, or may have arrived.
+// Messages that only wait in the queue do not count (ConversationInputPending counts them too).
+func (d *DB) ConversationInputUnsettled(ctx context.Context, machine, session string) (bool, error) {
+	var unsettled bool
+	err := d.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM conversation_inputs WHERE logical_machine=$1 AND logical_session=$2 AND state IN ('sending','in_doubt'))`, machine, session).Scan(&unsettled)
+	return unsettled, err
+}
+
+// ConversationInputsWaiting is how many messages of the conversation only wait in its queue.
+func (d *DB) ConversationInputsWaiting(ctx context.Context, machine, session string) (int, error) {
+	var n int
+	err := d.pool.QueryRow(ctx, `SELECT count(*) FROM conversation_inputs WHERE logical_machine=$1 AND logical_session=$2 AND state='queued'`, machine, session).Scan(&n)
+	return n, err
 }
 
 // ConversationsWithPendingInput is every logical conversation, by machine and session, for which ConversationInputPending
@@ -1583,11 +1668,19 @@ func (d *DB) MarkConversationSegmentDispatched(ctx context.Context, machine, ses
 	if d.sets&ManagerSet == 0 {
 		return errors.New("manager database unavailable")
 	}
-	tag, err := d.pool.Exec(ctx, `UPDATE conversation_segments SET dispatched=true WHERE id=$1 AND logical_machine=$2 AND logical_session=$3 AND state='active'`, segment, machine, session)
+	var affected int64
+	err := d.fencedWrite(ctx, "logical_conversations", func(ctx context.Context, q writerFenceQuerier) error {
+		tag, err := q.Exec(ctx, `UPDATE conversation_segments SET dispatched=true WHERE id=$1 AND logical_machine=$2 AND logical_session=$3 AND state='active'`, segment, machine, session)
+		if err != nil {
+			return err
+		}
+		affected = tag.RowsAffected()
+		return nil
+	})
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() != 1 {
+	if affected != 1 {
 		return ErrConversationEpoch
 	}
 	return nil
@@ -1627,14 +1720,16 @@ func (d *DB) FinishConversationInteraction(ctx context.Context, id string) error
 	if d.sets&ManagerSet == 0 {
 		return nil
 	}
-	_, err := d.pool.Exec(ctx, `UPDATE conversation_interaction_routes SET pending=false WHERE interaction_id=$1`, id)
-	return err
+	return d.fencedWrite(ctx, "logical_conversations", func(ctx context.Context, q writerFenceQuerier) error {
+		_, err := q.Exec(ctx, `UPDATE conversation_interaction_routes SET pending=false WHERE interaction_id=$1`, id)
+		return err
+	})
 }
 
 // conversationTransaction runs fn in one transaction; fn's ctx is the transaction's, so a query through d on it is
 // counted as a re-entrant acquire (guardedpool.go).
 func conversationTransaction(ctx context.Context, d *DB, fn func(context.Context, pgx.Tx) error) error {
-	return rowLockedOr(d.pool.txFunc(ctx, pgx.TxOptions{}, fn))
+	return rowLockedOr(d.fencedWriteTx(ctx, "logical_conversations", fn))
 }
 
 // PickVersion identifies the last write, including a clear. Only a switch
@@ -1751,8 +1846,10 @@ func (d *DB) SetConversationPick(ctx context.Context, machine, session string, e
 type ConversationPreparedCandidate struct{ MachineID, SessionID, LogicalMachine, LogicalSession, OperationID string }
 
 func (d *DB) RecordConversationPreparedCandidate(ctx context.Context, c ConversationPreparedCandidate) error {
-	_, err := d.pool.Exec(ctx, `INSERT INTO conversation_prepared_candidates(machine_id,session_id,logical_machine,logical_session,operation_id) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, c.MachineID, c.SessionID, c.LogicalMachine, c.LogicalSession, c.OperationID)
-	return err
+	return d.fencedWrite(ctx, "logical_conversations", func(ctx context.Context, q writerFenceQuerier) error {
+		_, err := q.Exec(ctx, `INSERT INTO conversation_prepared_candidates(machine_id,session_id,logical_machine,logical_session,operation_id) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, c.MachineID, c.SessionID, c.LogicalMachine, c.LogicalSession, c.OperationID)
+		return err
+	})
 }
 func (d *DB) ConversationPreparedCandidates(ctx context.Context) ([]ConversationPreparedCandidate, error) {
 	rows, err := d.pool.Query(ctx, `SELECT machine_id,session_id,logical_machine,logical_session,operation_id FROM conversation_prepared_candidates`)
@@ -1771,8 +1868,10 @@ func (d *DB) ConversationPreparedCandidates(ctx context.Context) ([]Conversation
 	return out, rows.Err()
 }
 func (d *DB) ConversationPreparedCandidateDone(ctx context.Context, machine, session string) error {
-	_, err := d.pool.Exec(ctx, `DELETE FROM conversation_prepared_candidates WHERE machine_id=$1 AND session_id=$2`, machine, session)
-	return err
+	return d.fencedWrite(ctx, "logical_conversations", func(ctx context.Context, q writerFenceQuerier) error {
+		_, err := q.Exec(ctx, `DELETE FROM conversation_prepared_candidates WHERE machine_id=$1 AND session_id=$2`, machine, session)
+		return err
+	})
 }
 
 // The caller holds a control execution lease (#18578) through the physical

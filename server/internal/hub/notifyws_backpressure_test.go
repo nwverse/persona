@@ -124,7 +124,7 @@ func TestNotifyBackpressurePreservesReplayEligibility(t *testing.T) {
 func TestNotifyRetiredSubscriptionCannotEnterDeliveryQueue(t *testing.T) {
 	h := newTestHub(t)
 	w := h.push.web
-	requireNoError(t, w.subscribe(webSub{Device: "browser", Credential: "signed-out", Endpoint: "https://push.example/old"}))
+	requireNoError(t, w.Subscribe(webSub{Device: "browser", Credential: "signed-out", Endpoint: "https://push.example/old"}))
 	// The dispatch has selected this browser. Retire it while its payload is built.
 	building, release := make(chan struct{}), make(chan struct{})
 	done := make(chan wsReach, 1)
@@ -136,7 +136,7 @@ func TestNotifyRetiredSubscriptionCannotEnterDeliveryQueue(t *testing.T) {
 		}, nil, quietNone)
 	}()
 	receiveWithin(t, building, time.Second, "browser selection")
-	w.signedOut("signed-out")
+	w.SignedOut("signed-out")
 	close(release)
 	got := receiveWithin(t, done, time.Second, "notification admission")
 	requireThat(t, got.selected == 0 && !got.liveDelivered, "retired subscription admitted: %+v", got)

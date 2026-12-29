@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -36,7 +37,7 @@ func TestTaskTerminalReviewOnlyAfterAcceptance(t *testing.T) {
 		{name: "clean profile"},
 		{name: "uncertain ownership", optIn: true, noReceipt: true},
 		{name: "withdrawn", optIn: true, withdraw: true},
-		{name: "cannot", optIn: true, outcome: outcomeCannot},
+		{name: "cannot", optIn: true, outcome: acceptance.OutcomeCannot},
 		{name: "owner verification", optIn: true, userCheck: true},
 		{name: "owner viewing", optIn: true, change: func(s *proto.Session) { s.SeenAt = time.Now() }},
 		{name: "queued", optIn: true, change: func(s *proto.Session) { s.Queued = []string{"More work"} }},
@@ -50,7 +51,7 @@ func TestTaskTerminalReviewOnlyAfterAcceptance(t *testing.T) {
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			s, f, task := dispatchTerminalTask(t, scenario.optIn, !scenario.noReceipt)
-			path := "/api/v1/todos/" + task.ID + "/terminal-cleanup"
+			path := "/api/v1/tasks/" + task.ID + "/terminal-cleanup"
 			r := httptest.NewRequest("DELETE", path, nil)
 			r.Header.Set(RoleHeader, roleExtension)
 			w := httptest.NewRecorder()
@@ -137,7 +138,7 @@ func TestTaskTerminalReviewOnlyAfterAcceptance(t *testing.T) {
 				t.Fatalf("close requests = %d", closes)
 			}
 			s.orphanWatch(t.Context(), time.Now())
-			if orphan, ok := s.orphanOf(task.ID); ok {
+			if orphan, ok := s.orphans.Snapshot(task.ID); ok {
 				t.Fatalf("a reviewed task became orphaned: %+v", orphan)
 			}
 			f.mu.Lock()
@@ -185,7 +186,7 @@ func TestTaskTerminalDurableAcceptanceAndWithdrawalDuringProbe(t *testing.T) {
 		if err != nil || row.DoneAt == nil || !row.DoneAt.Equal(req.AcceptedAt) || row.DoneBy != db.DoneByReview {
 			t.Errorf("node received attempt before durable acceptance: %+v, %v", row, err)
 		}
-		if r := request(s, "DELETE", "/api/v1/todos/"+task.ID+"/terminal-cleanup", ""); r.Code != http.StatusOK {
+		if r := request(s, "DELETE", "/api/v1/tasks/"+task.ID+"/terminal-cleanup", ""); r.Code != http.StatusOK {
 			t.Errorf("withdraw during node probe: %d %s", r.Code, r.Body)
 		}
 		if s.authorizeTaskTerminal(ctx, machine, req) {
@@ -328,7 +329,7 @@ func TestRuntimeTaskSessionStaysOpenOnAccept(t *testing.T) {
 	}
 }
 
-// #17918: once a runtime task session is done, the same closeEndedTerminal path retires it exactly once.
+// #17918 / #35263: completed-task sweeps retire reversible non-pane runtimes once via guarded retire and isolate irreversible ones.
 func TestCloseDoneTaskAgentsRetiresRuntimeSessions(t *testing.T) {
 	old := taskCloseIdle
 	taskCloseIdle = 0
@@ -336,10 +337,12 @@ func TestCloseDoneTaskAgentsRetiresRuntimeSessions(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		terminal   bool
+		reversible bool
 		wantRetire bool
 	}{
-		{name: "no terminal retires once", wantRetire: true},
-		{name: "declared terminal stays refused", terminal: true},
+		{name: "reversible runtime retires once via guarded retire", reversible: true, wantRetire: true},
+		{name: "irreversible runtime stays isolated", reversible: false},
+		{name: "declared terminal stays refused", terminal: true, reversible: true},
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
@@ -347,40 +350,29 @@ func TestCloseDoneTaskAgentsRetiresRuntimeSessions(t *testing.T) {
 			closeOnEnd(t, s, true)
 			doneAt := time.Now().Add(-5 * time.Minute)
 			row := runtimeTaskRow("agy-done-task", tc.terminal, doneAt)
+			row.Capabilities.ReversibleClose = tc.reversible
 			f.mu.Lock()
 			f.sessions["box"] = []proto.Session{row}
 			f.mu.Unlock()
 			var retireCalls, closeCalls int
-			f.answerNode(deviceSessionRetire, func(machine string, raw json.RawMessage) (any, error) {
+			f.answerNode(deviceSessionRetireGuarded, func(machine string, raw json.RawMessage) (any, error) {
 				retireCalls++
-				var in struct {
-					SessionID     string `json:"session_id"`
-					CloseTerminal bool   `json:"close_terminal"`
-					AfterExit     bool   `json:"after_exit"`
-					StopCause     string `json:"stop_cause"`
-				}
-				if err := json.Unmarshal(raw, &in); err != nil {
-					return nil, err
-				}
-				if in.SessionID != row.SessionID || !in.CloseTerminal || !in.AfterExit || in.StopCause != string(proto.StopTaskCompleted) {
-					t.Errorf("session.retire params = %+v, want %s close_terminal=true after_exit=true stop_cause=%s", in, row.SessionID, proto.StopTaskCompleted)
-				}
-				return map[string]any{"closed": true}, nil
+				return map[string]any{"closed": true, "guard_verified": true}, nil
 			})
 			f.answerNode("session.close", func(machine string, raw json.RawMessage) (any, error) {
 				closeCalls++
 				return map[string]any{"ok": true}, nil
 			})
-			putTodo(s, Todo{ID: fmt.Sprintf("todo_rt_done_%t", tc.terminal), Origin: "conv1", Title: "Done runtime task",
+			putTodo(s, Todo{ID: fmt.Sprintf("todo_rt_done_%t_%t", tc.terminal, tc.reversible), Origin: "conv1", Title: "Done runtime task",
 				DoneAt: &doneAt, DoneBy: db.DoneByReview,
 				Agents: []TodoAgent{{MachineID: "box", SessionID: row.SessionID, Cwd: "/work"}}})
 			seen := doneSeen{}
 			s.closeDoneTaskAgents(t.Context(), taskCloseRefused{}, seen)
 			s.closeDoneTaskAgents(t.Context(), taskCloseRefused{}, seen)
 			if (retireCalls == 1) != tc.wantRetire || retireCalls > 1 || closeCalls != 0 {
-				t.Fatalf("session.retire calls = %d, session.close calls = %d, want retire=%t close=0", retireCalls, closeCalls, tc.wantRetire)
+				t.Fatalf("session.retire_guarded calls = %d, session.close calls = %d, want retire=%t close=0", retireCalls, closeCalls, tc.wantRetire)
 			}
-			if got := stopsAndCloses(f, row.SessionID); tc.wantRetire && (len(got) != 1 || got[0] != deviceSessionRetire) || !tc.wantRetire && len(got) != 0 {
+			if got := stopsAndCloses(f, row.SessionID); tc.wantRetire && (len(got) != 1 || got[0] != deviceSessionRetireGuarded) || !tc.wantRetire && len(got) != 0 {
 				t.Fatalf("runtime task calls = %v, want retire=%t", got, tc.wantRetire)
 			}
 		})

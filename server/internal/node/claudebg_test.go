@@ -1,7 +1,8 @@
+//go:build !node_shard || node_claude
+
 package node
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -11,30 +12,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// writeClaudeProc writes sessions/<pid>.json as a running claude does, with the given fields.
-func writeClaudeProc(t *testing.T, home string, pid int, fields map[string]any) {
-	t.Helper()
-	dir := filepath.Join(home, ".claude", "sessions")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	fields["pid"] = pid
-	b, _ := json.Marshal(fields)
-	if err := os.WriteFile(filepath.Join(dir, strconv.Itoa(pid)+".json"), b, 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// bgTranscript writes a Claude transcript with a title and one exchange, padded past what the offline list skips.
-func bgTranscript(t *testing.T, home, cwd, id, title string) string {
-	t.Helper()
-	return writeTranscript(t, home, cwd, id, time.Now(),
-		`{"type":"ai-title","aiTitle":"`+title+`","sessionId":"`+id+`"}`,
-		`{"type":"user","uuid":"u1","timestamp":"2026-11-04T09:00:00Z","cwd":"`+cwd+`","sessionId":"`+id+`","message":{"role":"user","content":"deploy it"}}`,
-		`{"type":"assistant","uuid":"a1","timestamp":"2026-11-04T09:00:05Z","sessionId":"`+id+`","message":{"role":"assistant","content":[{"type":"text","text":"on it"}]}}`,
-		strings.Repeat(" ", 4096))
-}
 
 func TestClaudeBgPluginInputWithoutPeerInbox(t *testing.T) {
 	shortPluginWaits(t)
@@ -107,7 +84,7 @@ func TestClaudeBackgroundSessionListedLive(t *testing.T) {
 
 	m := byID(listSessions(t, n))
 	b := m[sidB]
-	if b.Status != proto.StatusWorking || b.SourceKind != sourceClaudeBg || b.PaneID != "" || b.Title != "deploy ⑂ try it" ||
+	if b.Status != proto.StatusWorking || b.SourceKind != proto.SourceClaudeBg || b.PaneID != "" || b.Title != "deploy ⑂ try it" ||
 		b.Agent != "claude" || b.Cwd != cwd || b.ReadOnlyReason == "" || b.LastText != "on it" {
 		t.Errorf("fork = %+v", b)
 	}
@@ -150,10 +127,8 @@ func TestClaudeBackgroundSessionSendRefused(t *testing.T) {
 	if !isRefusal(err, openElsewhere) {
 		t.Fatalf("send to a background session: %v", err)
 	}
-	for _, c := range f.trace() {
-		if strings.Contains(c, "workspace") || strings.Contains(c, "tab.create") || strings.Contains(c, "pane.") {
-			t.Fatalf("herdr was asked to start something: %v", f.trace())
-		}
+	if c := herdrAsked(f); c != "" {
+		t.Fatalf("herdr was asked to start something: %v", f.trace())
 	}
 }
 
@@ -202,7 +177,7 @@ func TestParkedPaneShowingItsJob(t *testing.T) {
 	}
 
 	m := shown("lark lookup")
-	if b := m[sidB]; b.PaneID != "w1:p4" || b.TabID != "w1:t4" || b.SourceKind == sourceClaudeBg || b.ReadOnlyReason != "" {
+	if b := m[sidB]; b.PaneID != "w1:p4" || b.TabID != "w1:t4" || b.SourceKind == proto.SourceClaudeBg || b.ReadOnlyReason != "" {
 		t.Errorf("job shown in the pane = %+v", b)
 	}
 	if a := m[sidA]; a.PaneID != "" || a.Status != proto.StatusOffline {
@@ -210,7 +185,7 @@ func TestParkedPaneShowingItsJob(t *testing.T) {
 	}
 
 	m = shown("agents")
-	if b := m[sidB]; b.PaneID != "" || b.SourceKind != sourceClaudeBg {
+	if b := m[sidB]; b.PaneID != "" || b.SourceKind != proto.SourceClaudeBg {
 		t.Errorf("job, pane on the agents list = %+v", b)
 	}
 	if a := m[sidA]; a.PaneID != "w1:p4" || a.TabID != "w1:t4" || a.Status != proto.StatusIdle || a.ReadOnlyReason == "" {

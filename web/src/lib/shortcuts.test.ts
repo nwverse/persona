@@ -3,20 +3,11 @@ import {
   activeBindings,
   ariaKeyshortcuts,
   bindingsOf,
-  clearBinding,
-  conflictOf,
   EMPTY_PREFS,
   getBindings,
   getConfigured,
   getShortcutPrefs,
-  isDefault,
-  replaceBinding,
-  resetAllBindings,
-  resetBinding,
   sanitizePrefs,
-  setBinding,
-  setShortcutEnabled,
-  setShortcutsOn,
   canonChord,
   currentWindowKind,
   chordOfEvent,
@@ -29,7 +20,6 @@ import {
   holdShortcuts,
   isShortcutsHeld,
   jumpHint,
-  LOCAL_SHORTCUTS,
   machineChord,
   matchShortcut,
   parseChord,
@@ -47,6 +37,18 @@ import {
   type Dispatchable,
   type KeyEventLike,
 } from "./shortcuts";
+import {
+  clearBinding,
+  conflictOf,
+  isDefault,
+  LOCAL_SHORTCUTS,
+  replaceBinding,
+  resetAllBindings,
+  resetBinding,
+  setBinding,
+  setShortcutEnabled,
+  setShortcutsOn,
+} from "./shortcuts-edit";
 import { checkBinding, SHORTCUTS as CATALOG_SHORTCUTS } from "./shortcut-catalog";
 
 const key = (k: string, mods: Partial<Pick<KeyEventLike, "ctrlKey" | "metaKey" | "altKey" | "shiftKey">> = {}, extra: Partial<KeyEventLike> = {}): KeyEventLike => ({
@@ -514,6 +516,20 @@ describe("dispatching a key", () => {
     expect(dispatchKey(event(ctrl("k"), page), { platform: "other", overlay: true })).toBe(true);
     expect(panel).not.toHaveBeenCalled();
     expect(jump).toHaveBeenCalledTimes(1);
+  });
+  it("lets only the declared commands exempted by the environment act while the overlay is the narrow panel", () => {
+    const jump = vi.fn();
+    const panel = vi.fn();
+    const sidebar = vi.fn();
+    on("jump", jump);
+    on("right-panel", panel);
+    on("left-sidebar", sidebar);
+    expect(dispatchKey(event(ctrl("b"), page), { platform: "other", overlay: true, overlayExempt: ["right-panel", "left-sidebar"] })).toBe(true);
+    expect(dispatchKey(event(ctrl("b", { altKey: true }), page), { platform: "other", overlay: true, overlayExempt: ["right-panel", "left-sidebar"] })).toBe(true);
+    expect(dispatchKey(event(ctrl("b"), page), { platform: "other", overlay: true, overlayExempt: ["left-sidebar"] })).toBe(false);
+    expect(dispatchKey(event(ctrl("b", { altKey: true }), page), { platform: "other", overlay: true })).toBe(false);
+    expect(panel).toHaveBeenCalledTimes(1);
+    expect(sidebar).toHaveBeenCalledTimes(1);
   });
   it("runs a held key once, except the ones made for repeating", () => {
     const toggle = vi.fn();

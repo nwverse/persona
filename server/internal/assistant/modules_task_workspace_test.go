@@ -13,6 +13,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -132,7 +134,7 @@ func TestTaskWorkspaceBoardPostgres(t *testing.T) {
 	e.f.setSessions("server", proto.Session{
 		MachineID: "server", SessionID: "agent-1", Status: proto.StatusWorking, Activity: "Running tests", ActivityAt: &activity, UpdatedAt: now,
 	})
-	e.s.tview.now = func() time.Time { return now }
+	e.s.viewBook.SetClockForTest(func() time.Time { return now }, nil)
 	read := func(t *testing.T, params string) assistantwire.TodoBoardProjection {
 		t.Helper()
 		response := e.must(http.MethodGet, taskWorkspacePrefix+"/board"+params, "")
@@ -227,7 +229,7 @@ func TestTaskWorkspaceBoardRepositoryUnionPostgres(t *testing.T) {
 	const release, docs = "dir_release", "dir_docs"
 	now := time.Now().UTC().Truncate(time.Second)
 	old, fresh := now.Add(-96*time.Hour), now.Add(-time.Hour)
-	asks := make(map[string]acceptAsk)
+	asks := make(map[string]acceptance.Ask)
 	for _, seed := range []struct {
 		id, direction string
 		createdAt     time.Time
@@ -251,7 +253,7 @@ func TestTaskWorkspaceBoardRepositoryUnionPostgres(t *testing.T) {
 			}))
 		}
 		if seed.needsDecision {
-			asks[seed.id] = acceptAsk{AskedAt: now, Conclusion: true, Outcome: outcomeDecide,
+			asks[seed.id] = acceptance.Ask{AskedAt: now, Conclusion: true, Outcome: acceptance.OutcomeDecide,
 				Reason: "When should we ship?", Options: []DecisionOption{{Label: "Friday"}, {Label: "Monday"}}}
 			mustDo(t, st.PutTodoSupervision(ctx, db.TodoSupervisionRow{
 				TodoID: seed.id, State: reviewNeedsUser, UpdatedAt: now,
@@ -261,9 +263,9 @@ func TestTaskWorkspaceBoardRepositoryUnionPostgres(t *testing.T) {
 			})
 		}
 	}
-	mustDo(t, st.PutSetting(ctx, acceptanceKey, asks))
+	mustDo(t, st.PutSetting(ctx, acceptancetest.Key, asks))
 	e := taskWorkspaceEnv(t, st)
-	e.s.tview.now = func() time.Time { return now }
+	e.s.viewBook.SetClockForTest(func() time.Time { return now }, nil)
 
 	for _, tc := range []struct {
 		name, params string
@@ -418,7 +420,7 @@ func TestTaskWorkspaceBoardKeepsOpenChildrenPostgres(t *testing.T) {
 		storeTodoViewState(t, st.DB, id, state)
 	}
 	setSettings(t, e.s, func(v *Settings) { v.TodosV2FoldChildren = new(true) })
-	e.s.tview.now = func() time.Time { return now }
+	e.s.viewBook.SetClockForTest(func() time.Time { return now }, nil)
 	const legacyPath = "/api/v1/todos"
 	legacy := e.must(http.MethodGet, legacyPath, "")
 	before := pureCoreJSON[todosList](t, legacy.Body.Bytes())

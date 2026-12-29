@@ -101,6 +101,8 @@ var Routes = []string{
 	"/api/v1/iphone/",
 	"/api/v1/error-reports",
 	"/api/v1/telemetry/web", // the web app's own timings, while the manager sends telemetry (feature telemetry)
+	// the apps' Sentry SDK envelopes, while a backend for them is configured (feature telemetry_sdk)
+	"/api/v1/telemetry/envelope",
 	"/api/v1/subscriptions",
 	"/api/v1/subscriptions/",
 	"/api/v1/text-lookup",
@@ -274,9 +276,9 @@ type WebTelemetry struct {
 }
 
 // WebSpan is one of the web app's spans (docs/web/web.md "Telemetry"): its W3C trace id (32 lowercase hex), span id and
-// parent's span id (16), its kind ("page", "op", "http" or "long_frame") and name, its start in Unix milliseconds and
-// its length in milliseconds, how it ended ("ok", "failed", "timeout", "hidden" or "cancelled"), and its attributes,
-// each a string or a number.
+// parent's span id (16), its kind ("page", "op", "http", "long_frame", "net" or "probe") and name, its start in Unix
+// milliseconds and its length in milliseconds, how it ended ("ok", "failed", "timeout", "hidden" or "cancelled"), and
+// its attributes, each a string or a number.
 type WebSpan struct {
 	TraceID  WebTraceID    `json:"trace_id"`
 	SpanID   WebSpanID     `json:"span_id"`
@@ -296,7 +298,9 @@ type WebMeasure struct {
 	Value int64  `json:"value"`
 }
 
-// WebSpanKind is what a web span measured: a page view, an operation, a request or a long animation frame.
+// WebSpanKind is what a web span measured: a page view, an operation, a request, a long animation frame, the page's
+// link (net: the connection changed, an offline stretch, a dropped socket until it was back, a retried request), or the
+// page's layout probe (one forced layout and the page's counts, once a minute).
 type WebSpanKind string
 
 const (
@@ -304,12 +308,14 @@ const (
 	WebSpanOp        WebSpanKind = "op"
 	WebSpanHTTP      WebSpanKind = "http"
 	WebSpanLongFrame WebSpanKind = "long_frame"
+	WebSpanNet       WebSpanKind = "net"
+	WebSpanProbe     WebSpanKind = "probe"
 )
 
-// Valid says whether k is one of the four.
+// Valid says whether k is one of the six.
 func (k WebSpanKind) Valid() bool {
 	switch k {
-	case WebSpanPage, WebSpanOp, WebSpanHTTP, WebSpanLongFrame:
+	case WebSpanPage, WebSpanOp, WebSpanHTTP, WebSpanLongFrame, WebSpanNet, WebSpanProbe:
 		return true
 	}
 	return false
@@ -499,6 +505,7 @@ type WebShellsResponse struct {
 // own (GET /api/v1/ops/{id}).
 type APIPrefix struct {
 	Prefix   string       `json:"prefix"`
+	Routes   []string     `json:"routes,omitempty"`
 	Receipts []APIReceipt `json:"receipts,omitempty"`
 	// Events are the types its api.broadcast sends the apps: the hub passes on a manager's message of such a type
 	// (besides the managers' own types) only from the manager whose extension declares it.
@@ -511,10 +518,10 @@ type MachineExtras struct {
 	Computer json.RawMessage `json:"computer,omitempty"`
 	Browser  json.RawMessage `json:"browser,omitempty"`
 	IPhone   json.RawMessage `json:"iphone,omitempty"`
-	// Desktop: a Linux computer's VNC (#18142), while the screen-share module is on.
+	// Desktop: a Linux or Windows computer's VNC, while the screen-share module is on.
 	Desktop *proto.Desktop `json:"desktop,omitempty"`
-	// ScreenPort: the computer's screen may be opened (the plugin cua or ego is on for it, or it is a Linux computer
-	// whose loopback VNC answered while the screen-share module is on).
+	// ScreenPort: the computer's screen may be opened (the plugin cua or ego is on for it, or it is a Linux or Windows
+	// computer whose loopback VNC answered while the screen-share module is on).
 	ScreenPort bool `json:"screen_port,omitempty"`
 }
 

@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -66,7 +67,7 @@ func startVoiceMeshHub(t *testing.T, id, name string, machines []MachineConfig, 
 			mh.nodes[mc.ID] = nodes[i]
 		}
 	}
-	routes := idleBodies(h.routes())
+	routes := hubedge.IdleBodies(h.routes())
 	srv := httptest.NewUnstartedServer(routes)
 	srv.EnableHTTP2 = true
 	srv.StartTLS()
@@ -81,9 +82,7 @@ func startVoiceMeshHub(t *testing.T, id, name string, machines []MachineConfig, 
 	ctx, cancel := context.WithCancel(context.Background())
 	h.linkPing = [2]time.Duration{300 * time.Millisecond, 2 * time.Second}
 	h.initMesh(ctx)
-	h.mesh.mu.Lock()
-	h.mesh.ping = [2]time.Duration{300 * time.Millisecond, 2 * time.Second}
-	h.mesh.mu.Unlock()
+	h.peerComponent().SetPing(300*time.Millisecond, 2*time.Second)
 	h.startMesh(ctx)
 	mh.srv, mh.cancel = srv, cancel
 
@@ -408,7 +407,7 @@ func TestVoiceForwardedThroughMeshMember(t *testing.T) {
 	member := startVoiceMeshHub(t, hubA, "Member", []MachineConfig{{ID: "lap", Name: "Laptop", Kind: "link"}}, []*meshNode{lap}, memberSock)
 
 	// Mark incoming connections to memberPub as sourcePublic (matching a public reverse proxy / internet ingress).
-	memberPub := httptest.NewUnstartedServer(idleBodies(member.h.routes()))
+	memberPub := httptest.NewUnstartedServer(hubedge.IdleBodies(member.h.routes()))
 	memberPub.EnableHTTP2 = true
 	memberPub.Config.ConnContext = func(ctx context.Context, _ net.Conn) context.Context {
 		return context.WithValue(ctx, publicProxyKey{}, true)

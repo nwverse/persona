@@ -106,6 +106,7 @@ internal fun MachinesScreen(
     val healthState = health?.state?.collectAsStateWithLifecycle()?.value ?: MachineHealthState()
     val subscriptionUsage = LocalSidebarUsage.current?.value ?: healthState.usage
     val (hiddenUsage, showUsage) = rememberHiddenUsageProviders()
+    val (usageScale, setUsageScale) = rememberUsagePercentScale()
     var allChecks by rememberSaveable(machineId) { mutableStateOf(false) }
     var allAgents by rememberSaveable(machineId) { mutableStateOf(false) }
     var confirmFix by remember { mutableStateOf(false) }
@@ -266,7 +267,8 @@ internal fun MachinesScreen(
                     navigator.navigate(MachineDetailRoute(id))
                 }
             }
-            usageWindows(subscriptionUsage, java.time.Instant.ofEpochSecond(state.now), hiddenUsage, showUsage)
+            usageWindows(subscriptionUsage, java.time.Instant.ofEpochSecond(state.now), hiddenUsage,
+                scale = usageScale, onScale = setUsageScale, onShow = showUsage)
             if (entries.any { entry ->
                 val cores = (entry.metrics.system ?: entry.machine?.system)?.cores
                 loadPerCore(entry.metrics.current(state.now)?.load, cores) != null
@@ -389,7 +391,7 @@ internal fun MachinesScreen(
                     })
                 }
             }
-            if (current == null) item("no-current") { JNotice(stringResource(if (metric.online) R.string.machines_no_sample else R.string.machines_offline_history)) }
+            if (current == null) item("no-current") { JNotice(stringResource(if (metric.online || machine?.connectionTimedOut() == true) R.string.machines_no_sample else R.string.machines_offline_history)) }
             item("range") {
                 JSectionHeader(stringResource(R.string.machines_history))
                 JSegmented(MetricRange.entries.map { JSegment(stringResource(R.string.machines_range_hours, when (it) {
@@ -419,7 +421,7 @@ internal fun MachinesScreen(
             }
             if (system?.os == "linux" && !current?.cores.isNullOrEmpty()) item("cores") { CoreBars(current.cores!!) }
             item("load-definition") { MachineLoadDefinition() }
-            if (machine != null && actions != null) machineLaunchers(machine.online, acting,
+            if (machine != null && actions != null) machineLaunchers(machine, acting,
                 onLauncher = if (launcherPages) ({ name -> navigator.navigate(LauncherRoute(machine.id, name)) }) else null)
             item("system") { JSectionHeader(stringResource(R.string.machines_system_title)) }
             // Labels are resources (keys that stay put across languages) or, for product names, the name itself; a value
@@ -470,6 +472,7 @@ internal fun MachineCard(
     val alerts = alerts(current, system?.cores)
     val locale = currentLocale
     val pending = machine?.pending == true
+    val timedOut = machine?.connectionTimedOut() == true
     val switching = linkSwitchExpected || linkSwitchRunning(machine?.linkSwitch)
     val concern = machineConcern(machine, metrics.online, alerts, tally.needsYou)
     val status = when (concern) {
@@ -498,6 +501,7 @@ internal fun MachineCard(
             }
             JTag(stringResource(when {
                 pending -> R.string.machines_onb_status_pending
+                timedOut -> R.string.machines_unknown
                 status == Status.Offline -> R.string.machines_status_offline; status == Status.NeedsYou -> R.string.machines_status_attention
                 else -> R.string.machines_status_online
             }), status = status)
@@ -518,7 +522,7 @@ internal fun MachineCard(
             } else if (!switching) {
                 // A known error_code in plain words; else why and what to do as read from the hub's error, its own words
                 // after in a quieter colour; else the hub's error alone (#4463).
-                val coded = machineErrorText(machine?.errorCode)
+                val coded = machineErrorText(if (timedOut) "timeout" else machine?.errorCode)
                 val plain = if (coded == null && machine != null) connectionFailureText(machine) else null
                 (coded ?: plain)?.let { Text(stringResource(it), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2) }
                 // A computer being redeployed drops on purpose: its error is not news (the deploy line says what is going on).

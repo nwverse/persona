@@ -29,7 +29,7 @@ func TestCarriedMainStartIgnoresUnnamedServiceTier(t *testing.T) {
 	if r := putPick(t, s, "main", `{"launcher":"cx","model":"gpt-5","effort":"low"}`); r.Code != 200 {
 		t.Fatal(r.Body.String())
 	}
-	if _, err := s.clearMain(ctx, ""); err != nil {
+	if _, err := s.mainConversation().Clear(ctx, ""); err != nil {
 		t.Fatal(err)
 	}
 	code, _ := startConv(t, s, `{"prompt":"hi","main":true,"service_tier":"priority"}`)
@@ -331,7 +331,7 @@ func TestFleetConversationCarriesItsPick(t *testing.T) {
 	ft := newFleetTest(t)
 	machine, _ := ft.s.fleetMachine("mac")
 	setSettings(t, ft.s, func(v *Settings) { v.Main, v.MainMachineID = "conv", machine.ID })
-	conv := proto.Session{SessionID: "conv", Agent: "claude", Cwd: machine.assistantCwd(), Status: proto.StatusIdle}
+	conv := proto.Session{SessionID: "conv", Agent: "claude", Cwd: machine.AssistantCwd(), Status: proto.StatusIdle}
 	agent := proto.Session{SessionID: "agent", Agent: "claude", Cwd: "/home/u/src", PaneID: "p1", Status: proto.StatusIdle}
 	ft.d.setSessions("mac", []proto.Session{conv, agent})
 	ctx := context.Background()
@@ -354,7 +354,7 @@ func TestFleetConversationCarriesItsPick(t *testing.T) {
 	if err := ft.s.models().SetModelPick(ctx, "conv2", &models.ModelPick{MachineID: "mac", Launcher: "claude", Model: "sonnet", At: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
-	ft.d.setSessions("mac", []proto.Session{conv, agent, {SessionID: "conv2", Agent: "claude", Cwd: machine.assistantCwd(), Status: proto.StatusIdle}})
+	ft.d.setSessions("mac", []proto.Session{conv, agent, {SessionID: "conv2", Agent: "claude", Cwd: machine.AssistantCwd(), Status: proto.StatusIdle}})
 	rows, _ = ft.s.decoratedUnarchived("mac", true)
 	for _, sess := range rows {
 		if sess.SessionID == "conv2" && (sess.ModelPick == nil || sess.ModelPick.Model != "sonnet") {
@@ -673,8 +673,8 @@ func TestRelayedMessagesAndTheSupervisorRunOnTheirModel(t *testing.T) {
 		}
 		return f.lastSend(t)
 	}
-	if p := relay("lead"); p["launcher"] != nil || p["follows_setting"] != true {
-		t.Fatalf("a leader without a pick is sent as it was: %v", p)
+	if p := relay("lead"); p["launcher"] != "gw" || p["follows_setting"] != true {
+		t.Fatalf("a leader without a pick follows the assistant default on relay: %v", p)
 	}
 	// Out of gw's managed profile a pick takes a switch with a handoff (#33900); on native claude it is a pick.
 	if r := putPick(t, s, "lead", `{"launcher":"claude","model":"opus"}`); r.Code != http.StatusConflict || !strings.Contains(r.Body.String(), "explicit_switch_required") {
@@ -711,6 +711,10 @@ func TestRelayedMessagesAndTheSupervisorRunOnTheirModel(t *testing.T) {
 	}
 	if p := relay("bg"); p["launcher"] != "claude" || p["model"] != "haiku" || p["follows_setting"] != true {
 		t.Fatalf("relayed to the supervisor on its pick after the restart: %v", p)
+	}
+	setModel(t, s, models.PurposeSupervise, ModelBinding{Effort: "high"})
+	if _, _, err := s.sendRelay(ctx, "server", "bg", relayMsg{Tool: superviseTool, Text: "review"}); err != nil || f.lastSend(t)["model"] != "haiku" {
+		t.Fatalf("an effort-only override displaced the supervisor's own pick: err=%v params=%v", err, f.lastSend(t))
 	}
 }
 
@@ -842,7 +846,7 @@ func TestClearCarriesTheMainPick(t *testing.T) {
 	if r := putPick(t, s, "main", `{"launcher":"cx","model":"gpt-5","effort":"high"}`); r.Code != 200 {
 		t.Fatal(r.Body.String())
 	}
-	if _, err := s.clearMain(ctx, ""); err != nil {
+	if _, err := s.mainConversation().Clear(ctx, ""); err != nil {
 		t.Fatal(err)
 	}
 	// An effort without a launcher or model does not change the carried pick, even on its first turn.
@@ -854,7 +858,7 @@ func TestClearCarriesTheMainPick(t *testing.T) {
 		t.Fatalf("first message after /clear: %v", p)
 	}
 	// Carried once: the next new main conversation does not get it again.
-	if _, _, err := s.newMain(ctx, false, ""); err != nil {
+	if _, _, err := s.mainConversation().Renew(ctx, false, ""); err != nil {
 		t.Fatal(err)
 	}
 	code, sess = startConv(t, s, `{"prompt":"hi","main":true}`)
@@ -904,7 +908,7 @@ func TestACarriedPickThatCantRunIsRefusedOnce(t *testing.T) {
 			if err := s.models().SetModelPick(ctx, "main", &models.ModelPick{MachineID: "server", Launcher: c.launcher, At: time.Now()}); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.clearMain(ctx, ""); err != nil {
+			if _, err := s.mainConversation().Clear(ctx, ""); err != nil {
 				t.Fatal(err)
 			}
 			r := appRequest(t, s, "POST", "/api/v1/assistant/conversations", `{"prompt":"hi","main":true}`, "en")
@@ -930,10 +934,10 @@ func TestNewMainChatAfterClearDropsTheCarriedPick(t *testing.T) {
 	if r := putPick(t, s, "main", `{"launcher":"cx"}`); r.Code != 200 {
 		t.Fatal(r.Body.String())
 	}
-	if _, err := s.clearMain(ctx, ""); err != nil {
+	if _, err := s.mainConversation().Clear(ctx, ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.newMain(ctx, false, ""); err != nil {
+	if _, _, err := s.mainConversation().Renew(ctx, false, ""); err != nil {
 		t.Fatal(err)
 	}
 	if code, sess := startConv(t, s, `{"prompt":"hi","main":true}`); code != 200 || sess.ModelPick != nil || f.lastSend(t)["launcher"] != "gw" {
@@ -949,7 +953,7 @@ func TestClearTwiceKeepsTheCarriedPick(t *testing.T) {
 		t.Fatal(r.Body.String())
 	}
 	for range 2 {
-		if _, err := s.clearMain(ctx, ""); err != nil {
+		if _, err := s.mainConversation().Clear(ctx, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -966,7 +970,7 @@ func TestWarmAfterClearTakesTheCarriedPick(t *testing.T) {
 	if r := putPick(t, s, "main", `{"launcher":"cx","model":"gpt-5"}`); r.Code != 200 {
 		t.Fatal(r.Body.String())
 	}
-	if _, err := s.clearMain(ctx, ""); err != nil {
+	if _, err := s.mainConversation().Clear(ctx, ""); err != nil {
 		t.Fatal(err)
 	}
 	s.warm("")
@@ -983,4 +987,64 @@ func TestWarmAfterClearTakesTheCarriedPick(t *testing.T) {
 		}
 	}
 	t.Fatal("nothing warmed")
+}
+
+func TestSupervisionRelayWaitsForRecipientQuota(t *testing.T) {
+	s, f := pickFixture(t)
+	f.known["main"] = true
+	if r := putPick(t, s, "main", `{"launcher":"claude","model":"opus"}`); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	reset := time.Now().Add(time.Hour)
+	c := proto.Session{SessionID: "main", Assistant: true, Launcher: "claude", Model: "opus", TurnErrorKind: proto.TurnErrorUsageLimit, TurnError: "Usage limit reached", TurnErrorResetsAt: &reset, UpdatedAt: time.Now()}
+	f.setSessions("server", c)
+	msg := relayMsg{Tool: superviseTool, Text: "new question", OnceID: "question-1"}
+	if err := s.tryDirectRelay(t.Context(), "server", "main", &msg); !errors.Is(err, rpc.ErrNotSent) || f.sent() != 0 || !msg.LookAfter.Equal(reset) || !msg.TriedAt.IsZero() {
+		t.Fatalf("blocked supervision must wait before the node write: err=%v sends=%d", err, f.sent())
+	}
+	g := superviseSignal{Kind: sigDecisionReply, Key: "decision-1", At: time.Now()}
+	if s.queueDigest("main", msg, []superviseSignal{g}, g.At, time.Time{}) {
+		t.Fatal("an unattempted decision needs revalidation")
+	}
+	s.supervise.mu.Lock()
+	pending := s.supervise.pending[g.id()]
+	s.supervise.mu.Unlock()
+	if !signalNotBeforePending(pending, reset.Add(-time.Minute)) {
+		t.Error("the pending decision lost the reset deadline")
+	}
+	if _, err := s.queueRelayDurable("main", msg); err != nil {
+		t.Fatal(err)
+	}
+	head := queuedRelays(s, "main")[0]
+	held, wait, err := s.tryQueuedRelay(t.Context(), "server", "main", &head)
+	if err != nil || wait < 59*time.Minute || !held.LookAfter.Equal(reset) || !held.TriedAt.IsZero() || f.sent() != 0 {
+		t.Fatalf("drain consumed a delivery attempt: wait=%v err=%v sends=%d", wait, err, f.sent())
+	}
+	// The receipt deadline cannot release a relay into a CLI still waiting to resume.
+	c.TurnErrorResetsAt, c.TurnErrorResumes, c.UpdatedAt = nil, true, time.Now().Add(-6*time.Hour)
+	f.setSessions("server", c)
+	if _, _, err := s.sendRelay(t.Context(), "server", "main", msg); !errors.Is(err, rpc.ErrNotSent) || f.sent() != 0 {
+		t.Fatalf("self-resuming CLI: err=%v sends=%d", err, f.sent())
+	}
+	c.TurnErrorResetsAt, c.TurnErrorResumes = new(time.Now().Add(-time.Minute)), false
+	f.setSessions("server", c)
+	if _, _, err := s.sendRelay(t.Context(), "server", "main", msg); err != nil || f.sent() != 1 || f.lastSend(t)["once_id"] != msg.OnceID {
+		t.Fatalf("expected one original request after reset: err=%v sends=%d", err, f.sent())
+	}
+}
+
+// #41500: Main chat's pick serves supervision relays too, turn after turn, even with assistant.supervise set; that
+// the background supervisor runs the dedicated model is TestBackgroundSupervisorRunsTheDedicatedSupervisionModel's.
+func TestSupervisionRelayKeepsMainChatsPick(t *testing.T) {
+	s, f := pickFixture(t)
+	f.known["main"] = true
+	if r := putPick(t, s, "main", `{"launcher":"claude","model":"opus"}`); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	setModel(t, s, models.PurposeSupervise, ModelBinding{Provider: "launcher.claude", Model: "haiku"})
+	for i, tool := range []string{superviseTool, noticeTool, superviseTool} {
+		if _, _, err := s.sendRelay(t.Context(), "server", "main", relayMsg{Tool: tool, Text: "review"}); err != nil || f.sent() != i+1 || f.lastSend(t)["model"] != "opus" {
+			t.Fatalf("turn %d (%s) to Main chat: err=%v sends=%d model=%v, want send %d with its own opus", i, tool, err, f.sent(), f.lastSend(t)["model"], i+1)
+		}
+	}
 }

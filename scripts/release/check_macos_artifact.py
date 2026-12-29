@@ -12,6 +12,7 @@ import re
 import struct
 import subprocess
 import sys
+import xml.parsers.expat
 
 EXPECTED_MINIMUM = "15.0"
 EXPECTED_ARCHITECTURES = ("x86_64", "arm64")
@@ -88,6 +89,16 @@ def _asar_offset(entry):
     return None
 
 
+def _has_symlink_component(root, *parts):
+    """Return True if any path component strictly below `root` is a symlink."""
+    current = root
+    for part in parts:
+        current = current / part
+        if current.is_symlink():
+            return True
+    return False
+
+
 def check_asar(bundle, info):
     """Verify Electron app.asar is non-empty and carries package.json plus its main entrypoint."""
     asar_path = bundle / "Contents" / "Resources" / "app.asar"
@@ -95,7 +106,7 @@ def check_asar(bundle, info):
     if not expects_asar and not asar_path.exists():
         return []
     name = bundle.name
-    if not asar_path.is_file():
+    if _has_symlink_component(bundle, "Contents", "Resources", "app.asar") or not asar_path.is_file():
         return [f"{name}: missing Contents/Resources/app.asar"]
     try:
         data = asar_path.read_bytes()
@@ -105,7 +116,9 @@ def check_asar(bundle, info):
         return [f"{name}: app.asar is truncated ({len(data)} bytes)"]
     _, header_size, _, header_len = struct.unpack("<IIII", data[:16])
     data_offset = 8 + header_size
-    if len(data) < 16 + header_len or len(data) < data_offset:
+    if data_offset < 16 + header_len:
+        return [f"{name}: app.asar data offset ({data_offset}) overlaps header ({16 + header_len} bytes)"]
+    if len(data) < data_offset:
         return [f"{name}: app.asar header exceeds archive size ({len(data)} bytes)"]
     try:
         header = json.loads(data[16 : 16 + header_len].decode("utf-8"))
@@ -119,7 +132,8 @@ def check_asar(bundle, info):
         return [f"{name}: app.asar is missing package.json"]
     if pkg_entry.get("unpacked") is True:
         unpacked_pkg = bundle / "Contents" / "Resources" / "app.asar.unpacked" / "package.json"
-        if unpacked_pkg.is_symlink() or not unpacked_pkg.is_file():
+        if (_has_symlink_component(bundle, "Contents", "Resources", "app.asar.unpacked", "package.json")
+                or not unpacked_pkg.is_file()):
             return [f"{name}: app.asar unpacked package.json is missing"]
         try:
             pkg_raw = unpacked_pkg.read_bytes()
@@ -150,8 +164,11 @@ def check_asar(bundle, info):
     if main_entry.get("unpacked") is True:
         unpacked_main = bundle.joinpath("Contents", "Resources", "app.asar.unpacked", *main_parts)
         try:
-            valid_unpacked = (not unpacked_main.is_symlink() and unpacked_main.is_file()
-                              and unpacked_main.stat().st_size == main_entry["size"])
+            valid_unpacked = (
+                not _has_symlink_component(bundle, "Contents", "Resources", "app.asar.unpacked", *main_parts)
+                and unpacked_main.is_file()
+                and unpacked_main.stat().st_size == main_entry["size"]
+            )
         except OSError as error:
             raise CheckError(f"cannot inspect {unpacked_main}: {error}") from error
         if not valid_unpacked:
@@ -167,18 +184,32 @@ def check_asar(bundle, info):
     return []
 
 
-def check_bundle(bundle, run):
+def check_bundle(bundle, run, expected_bundle_id=None):
     name = bundle.name
     info_path = bundle / "Contents" / "Info.plist"
+    if _has_symlink_component(bundle, "Contents", "Info.plist"):
+        raise CheckError(f"cannot read {info_path}: Info.plist path contains a symlink")
     try:
         with info_path.open("rb") as source:
             info = plistlib.load(source)
-    except (OSError, ValueError, plistlib.InvalidFileException) as error:
+    except (OSError, ValueError, plistlib.InvalidFileException, xml.parsers.expat.ExpatError) as error:
         raise CheckError(f"cannot read {info_path}: {error}") from error
     if not isinstance(info, dict):
         raise CheckError(f"{info_path}: Info.plist root is not a dictionary")
 
     failures = []
+    bundle_id = info.get("CFBundleIdentifier")
+    if expected_bundle_id is not None:
+        if not isinstance(bundle_id, str) or not bundle_id:
+            failures.append(f"{name}: CFBundleIdentifier is missing; expected {expected_bundle_id!r}")
+        elif bundle_id != expected_bundle_id:
+            failures.append(
+                f"{name}: CFBundleIdentifier is {bundle_id!r}; expected {expected_bundle_id!r} "
+                "(an unresolved appId macro is sanitized into env.PERSONADESKTOPAPPID)"
+            )
+    if isinstance(bundle_id, str) and (bundle_id.startswith("env.") or "PERSONADESKTOPAPPID" in bundle_id):
+        failures.append(f"{name}: CFBundleIdentifier {bundle_id!r} is an unresolved appId macro placeholder")
+
     minimum = info.get("LSMinimumSystemVersion")
     if minimum != EXPECTED_MINIMUM:
         found = minimum if minimum is not None else "missing"
@@ -190,7 +221,7 @@ def check_bundle(bundle, run):
             or Path(executable).name != executable):
         raise CheckError(f"{info_path}: CFBundleExecutable is missing or invalid")
     binary = bundle / "Contents" / "MacOS" / executable
-    if binary.is_symlink() or not binary.is_file():
+    if _has_symlink_component(bundle, "Contents", "MacOS", executable) or not binary.is_file():
         raise CheckError(f"{name}: executable does not exist: {binary}")
 
     failures.extend(check_asar(bundle, info))
@@ -207,13 +238,17 @@ def check_bundle(bundle, run):
     return failures
 
 
-def check_app(path, run=None):
+def check_app(path, run=None, expected_bundle_id=None):
     """Return deployment-contract failures for an app and any bundled extensions."""
     app = Path(path)
-    failures = check_bundle(app, run)
+    failures = check_bundle(app, run, expected_bundle_id=expected_bundle_id)
     plugins = app / "Contents" / "PlugIns"
+    if _has_symlink_component(app, "Contents", "PlugIns"):
+        raise CheckError(f"{app.name}: PlugIns path contains a symlink: {plugins}")
     if plugins.is_dir():
         for extension in sorted(plugins.glob("*.appex")):
+            if _has_symlink_component(app, "Contents", "PlugIns", extension.name):
+                raise CheckError(f"{app.name}: extension path contains a symlink: {extension}")
             failures.extend(check_bundle(extension, run))
     return failures
 
@@ -223,12 +258,21 @@ def check_dmg(path, run=None):
 
 
 def main(argv=None):
-    argv = argv or sys.argv
+    argv = list(argv or sys.argv)
+    expected_bundle_id = None
+    if "--expected-bundle-id" in argv:
+        index = argv.index("--expected-bundle-id")
+        if index + 1 >= len(argv):
+            print("usage: check_macos_artifact.py <Persona.app> [Persona.dmg] [--expected-bundle-id <id>]",
+                  file=sys.stderr)
+            return 2
+        expected_bundle_id = argv[index + 1]
+        del argv[index:index + 2]
     if len(argv) not in (2, 3):
-        print(f"usage: {argv[0]} <Persona.app> [Persona.dmg]", file=sys.stderr)
+        print(f"usage: {argv[0]} <Persona.app> [Persona.dmg] [--expected-bundle-id <id>]", file=sys.stderr)
         return 2
     try:
-        failures = check_app(argv[1])
+        failures = check_app(argv[1], expected_bundle_id=expected_bundle_id)
         if failures:
             for failure in failures:
                 print(f"FAIL {failure}", file=sys.stderr)

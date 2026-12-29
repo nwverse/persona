@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -247,6 +248,46 @@ func (m *Machine) canonicalSessionIDLocked(id string) string {
 	return id
 }
 
+func (m *Machine) aliasesOfLocked(canonical string) []string {
+	if canonical == "" || len(m.sessionAliases) == 0 {
+		return nil
+	}
+	var out []string
+	for alias, target := range m.sessionAliases {
+		if target == canonical {
+			out = append(out, alias)
+		}
+	}
+	return out
+}
+
+func (m *Machine) routePinLocked(s *proto.Session) (proto.SessionRouteRef, bool) {
+	if pin, ok := m.routeLeases.pins[s.SessionID]; ok {
+		return pin, true
+	}
+	for _, alias := range s.Aliases() {
+		if pin, ok := m.routeLeases.pins[alias]; ok {
+			return pin, true
+		}
+	}
+	return proto.SessionRouteRef{}, false
+}
+
+func routeAvailableOnSession(sessions []proto.Session, sid string, ref proto.SessionRouteRef) bool {
+	for i := range sessions {
+		if sessions[i].SessionID != sid {
+			continue
+		}
+		for _, r := range sessions[i].Routes() {
+			if r.Ref() == ref && routeAvailable(r) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
 func (m *Machine) canonicalSessionID(id string) string {
 	if id == "" {
 		return ""
@@ -266,16 +307,16 @@ func (m *Machine) reconcileRouteLeasesLocked(list []proto.Session) (bool, []rout
 		m.routeLeases.leases = nil
 		return false, nil
 	}
-	// Fast path for single-route machines with no active leases or pins: zero allocations.
+	// Fast path for single-route machines with no active leases, pins, or stale route_lease annotations: zero allocations.
 	if len(m.routeLeases.leases) == 0 && len(m.routeLeases.pins) == 0 {
-		hasMulti := false
+		hasWork := false
 		for i := range list {
-			if list[i].Hierarchy != nil && len(list[i].Hierarchy.Routes) > 1 {
-				hasMulti = true
+			if list[i].Hierarchy != nil && (len(list[i].Hierarchy.Routes) > 1 || list[i].Hierarchy.RouteLease != nil) {
+				hasWork = true
 				break
 			}
 		}
-		if !hasMulti {
+		if !hasWork {
 			return false, nil
 		}
 	}
@@ -291,7 +332,7 @@ func (m *Machine) reconcileRouteLeasesLocked(list []proto.Session) (bool, []rout
 		s := &list[i]
 		sid := s.SessionID
 		routes := s.Routes()
-		pin, hasPin := m.routeLeases.pins[sid]
+		pin, hasPin := m.routePinLocked(s)
 
 		if len(routes) <= 1 {
 			if _, had := m.routeLeases.leases[sid]; had {
@@ -306,6 +347,9 @@ func (m *Machine) reconcileRouteLeasesLocked(list []proto.Session) (bool, []rout
 					Pinned:         &p,
 					PinUnavailable: true,
 				})
+				annotated = true
+			} else if s.RouteLease() != nil {
+				s.SetRouteLease(nil)
 				annotated = true
 			}
 			continue
@@ -327,6 +371,9 @@ func (m *Machine) reconcileRouteLeasesLocked(list []proto.Session) (bool, []rout
 					Pinned:         &p,
 					PinUnavailable: true,
 				})
+				annotated = true
+			} else if s.RouteLease() != nil {
+				s.SetRouteLease(nil)
 				annotated = true
 			}
 			continue
@@ -491,7 +538,7 @@ func (m *Machine) loadRoutePinsErr(ctx context.Context) error {
 		return nil
 	}
 	var saved map[string]proto.SessionRouteRef
-	ok, err := m.d.opts.Store.Setting(ctx, routePinsKey(m.cfg.ID), &saved)
+	ok, err := m.d.opts.Store.Setting(db.Background(ctx), routePinsKey(m.cfg.ID), &saved)
 	if err != nil {
 		return err
 	}
@@ -538,15 +585,21 @@ func (d *Devices) SetSessionRoutePin(ctx context.Context, machineID, sessionID s
 	}
 
 	m.mu.Lock()
+	canonical := m.canonicalSessionIDLocked(sessionID)
+	aliases := m.aliasesOfLocked(canonical)
 	pinsCopy := make(map[string]proto.SessionRouteRef, len(m.routeLeases.pins)+1)
 	for k, v := range m.routeLeases.pins {
 		pinsCopy[k] = v
 	}
 	m.mu.Unlock()
+	delete(pinsCopy, sessionID)
+	for _, alias := range aliases {
+		delete(pinsCopy, alias)
+	}
 	if route == nil {
-		delete(pinsCopy, sessionID)
+		delete(pinsCopy, canonical)
 	} else {
-		pinsCopy[sessionID] = *route
+		pinsCopy[canonical] = *route
 	}
 	if d.opts.Store != nil {
 		if err := d.opts.Store.PutSetting(ctx, routePinsKey(m.cfg.ID), pinsCopy); err != nil {
@@ -555,38 +608,38 @@ func (d *Devices) SetSessionRoutePin(ctx context.Context, machineID, sessionID s
 	}
 
 	m.mu.Lock()
+	delete(m.routeLeases.pins, sessionID)
+	for _, alias := range aliases {
+		delete(m.routeLeases.pins, alias)
+	}
 	if route == nil {
-		delete(m.routeLeases.pins, sessionID)
+		delete(m.routeLeases.pins, canonical)
 	} else {
 		if m.routeLeases.pins == nil {
 			m.routeLeases.pins = map[string]proto.SessionRouteRef{}
 		}
-		m.routeLeases.pins[sessionID] = *route
-		// Explicit owner pin switches immediately if the pinned route is already available on the session.
-		if cur, ok := m.routeLeases.leases[sessionID]; ok && cur.holder != *route {
-			delete(m.routeLeases.leases, sessionID)
+		m.routeLeases.pins[canonical] = *route
+		// Explicit owner pin switches immediately only when the pinned route is already available on the session.
+		if cur, ok := m.routeLeases.leases[canonical]; ok && cur.holder != *route && routeAvailableOnSession(m.sessions, canonical, *route) {
+			delete(m.routeLeases.leases, canonical)
 		}
 	}
 	// Re-reconcile current session list snapshot in place.
 	updated := slices.Clone(m.sessions)
 	changed, fences := m.reconcileRouteLeasesLocked(updated)
 	if changed || len(updated) > 0 {
-		// Also clear route_lease on sessionID if pin was removed on a single-route row.
-		if route == nil {
-			for i := range updated {
-				if updated[i].SessionID == sessionID && len(updated[i].Routes()) <= 1 && updated[i].RouteLease() != nil {
-					updated[i].SetRouteLease(nil)
-					changed = true
-				}
-			}
-		}
 		m.sessions = updated
+		if changed {
+			m.recordDeltaLocked(SessionDelta{full: true})
+		}
 	}
+	complete := m.currentConnectionListCompleteLocked(time.Now())
 	m.mu.Unlock()
+	d.bumpSessionsSeq()
 	m.lanes.observeSessions(updated)
 	m.sendRouteFences(fences)
 	if changed {
-		d.forward(m.cfg.ID, "sessions.changed", map[string]any{"sessions": updated})
+		d.forward(m.cfg.ID, "sessions.changed", sessionEventPayload(updated, complete))
 	}
 	return nil
 }
@@ -599,7 +652,8 @@ func (d *Devices) SessionRouteLease(machineID, sessionID string) (*proto.Session
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	entry, ok := m.routeLeases.leases[sessionID]
+	canonical := m.canonicalSessionIDLocked(sessionID)
+	entry, ok := m.routeLeases.leases[canonical]
 	if !ok {
 		return nil, false
 	}
@@ -627,9 +681,9 @@ func (d *Devices) SessionRouteLeases(machineID string) map[string]proto.SessionR
 func isSessionWriteMethod(method string) bool {
 	switch method {
 	case "session.send", proto.MethodSessionSendUnseen, "session.send_once", "session.a2a.send", "session.send.a2a_idle",
-		"session.a2a.wake", "session.interrupt", "session.attach", "session.modes", "session.speed", "session.ultracode",
-		"session.rewind", "codex.answer", "session.keys", "session.queue.edit", "session.queue.send_now",
-		"session.rename", "session.close", nodeproto.MethodSessionClear, "session.archive", "session.unarchive",
+		"session.a2a.wake", "session.interrupt", "session.attach", "session.modes", "session.focus", "session.speed", "session.ultracode",
+		"session.rewind", "codex.answer", "session.keys", "session.queue.edit", proto.MethodSessionQueueWithdraw, "session.queue.send_now",
+		"session.rename", "session.close", nodeproto.MethodSessionClear, "session.archive", "session.archive_guarded", "session.unarchive",
 		"session.retire", "session.retire_guarded", "session.stop", nodeproto.StopIfIdle:
 		return true
 	default:

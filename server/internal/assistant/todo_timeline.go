@@ -9,13 +9,16 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	"github.com/nwverse/persona/server/internal/assistant/spacework"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/rounds"
 	"github.com/nwverse/persona/server/internal/assistant/todo/timeline/history"
 	"github.com/nwverse/persona/server/internal/assistant/todo/timeline/timelinewire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -80,7 +83,7 @@ func (s *Service) todoRoundsHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	sessions := s.todoFactsOf(ctx, list, s.location(ctx))[0].Sessions
+	sessions := s.todoFactsWithRuns(ctx, list, s.location(ctx), s.todoRunsForRows(ctx, list))[0].Sessions
 	list[0].Todo = s.withBrief(list[0].Todo) // as the item route lists it
 	raw, err := json.Marshal(list[0])
 	if err != nil {
@@ -100,7 +103,7 @@ func (s *Service) todoRoundsHandler(w http.ResponseWriter, r *http.Request) {
 			if !s.extensionTaskAllowed(w, r, list[0].Todo, sessions) {
 				return
 			}
-		} else if !s.extensionTodoAllowed(ctx, w, id, &list[0].Todo, sessionsReadMap(sessions)) {
+		} else if !s.extensionTodoAllowed(ctx, w, id, &list[0].Todo, fleetinventory.BySession(sessions)) {
 			return
 		}
 	}
@@ -133,38 +136,39 @@ func (s *Service) conversationSpace(ctx context.Context, id string) (string, boo
 	return t.space, t.known
 }
 
-// leaderSpace is the space of task leader agent machine/sid, and whether it could be told: a space's when any of its
-// links keeps a directory there (identity.SpaceAt: a subfolder counts, this only hides), else outside any when one
-// keeps a directory, else as its computer lists it (runSpace).
-func (s *Service) leaderSpace(ctx context.Context, machine, sid string) (string, bool) {
-	s.todos.mu.RLock()
-	space, kept := "", false
-	for _, t := range s.todos.todos {
-		for _, a := range t.Agents {
-			if a.MachineID == machine && a.SessionID == sid && a.Cwd != "" {
-				if space == "" {
-					space = identity.SpaceAt(a.Cwd)
-				}
-				kept = true
-			}
-		}
-	}
-	s.todos.mu.RUnlock()
-	if space != "" {
-		return space, true
-	} else if kept {
-		return "", true
-	}
-	list, err := s.todoRunSessions(ctx, machine, map[string]bool{sid: true})
+// leaderSpaces returns every space a task leader agent machine/sid keeps a directory in (identity.SpaceAt: a subfolder
+// counts, this only hides), and whether it could be told: a link outside any track is ""; with no directory link, as
+// its computer lists it (runSpace). Every link counts: one hidden space hides the ref however another reads (#35958);
+// the slice is always non-empty, and [0] is the deterministic representative for single-space consumers.
+func (s *Service) leaderSpaces(ctx context.Context, machine, sid string) ([]string, bool) {
+	runs, err := s.sessionRunsOf(ctx, map[string]bool{sid: true})
 	if err != nil {
-		return "", false
+		return []string{""}, false
 	}
-	for _, c := range list {
-		if c.SessionID == sid {
-			return runSpace(c), true
+	cwd, kept := runs.LeaderDirs(machine, sid)
+	return spacework.LeaderSpaces(cwd, kept, func() (string, bool, error) {
+		list, err := s.todoRunSessions(ctx, machine, map[string]bool{sid: true})
+		if err != nil {
+			return "", false, err
 		}
-	}
-	return "", false
+		sp, found := spacework.RunSessionSpace(list, sid)
+		return sp, found, nil
+	})
+}
+
+// sessionRuns are the runs the to-dos keep of sessions, released, dismissed and done ones too.
+func (s *Service) sessionRuns(sessions map[string]bool) (runs spacework.Runs) {
+	runs, _ = s.sessionRunsOf(s.runCtx(), sessions)
+	return runs
+}
+
+func (s *Service) sessionRunsOf(ctx context.Context, sessions map[string]bool) (spacework.Runs, error) {
+	b := &s.todos
+	return b.window.SessionRuns(ctx, sessions, &b.mu, &b.todos, func(t *Todo, add func(string, string, string)) {
+		for _, a := range t.Agents {
+			add(a.SessionID, a.MachineID, a.Cwd)
+		}
+	})
 }
 
 // todoItemDetail is what GET /api/v1/todos/{id} answers beside to-do t's row raw, whose active runs' sessions are
@@ -193,31 +197,8 @@ func (s *Service) todoTimelineOf(ctx context.Context, raw json.RawMessage, sessi
 
 func (s *Service) readTodoHistory(ctx context.Context, raw json.RawMessage, sessions []proto.Session, ext bool) (timelinewire.Derived, []db.TodoDecisionRow, error) {
 	in := timelinewire.Input{Sessions: sessions, Loc: s.location(ctx)}
-	if err := json.Unmarshal(raw, &in.Todo); err != nil {
+	if err := records.Timeline(ctx, s.todoDB(), raw, &in.Todo); err != nil {
 		return timelinewire.Derived{}, nil, err
-	}
-	if in.Todo.Brief != nil && len(in.Todo.Brief.Log) > 0 {
-		var meta struct {
-			Brief *struct {
-				Log []struct {
-					TitleFrom string `json:"title_from,omitempty"`
-					TitleTo   string `json:"title_to,omitempty"`
-				} `json:"log"`
-			} `json:"brief"`
-		}
-		if json.Unmarshal(raw, &meta) == nil && meta.Brief != nil {
-			for i := 0; i < len(in.Todo.Brief.Log) && i < len(meta.Brief.Log); i++ {
-				m := meta.Brief.Log[i]
-				if m.TitleFrom != "" && m.TitleTo != "" {
-					rename := m.TitleFrom + " -> " + m.TitleTo
-					if in.Todo.Brief.Log[i].Change != "" {
-						in.Todo.Brief.Log[i].Change += " (" + rename + ")"
-					} else {
-						in.Todo.Brief.Log[i].Change = rename
-					}
-				}
-			}
-		}
 	}
 	var err error
 	if in.Feed, err = s.todoFeed(ctx, in.Todo.ID, ext); err != nil {
@@ -251,9 +232,7 @@ func (s *Service) todoFeed(ctx context.Context, id string, ext bool) ([]timeline
 		if err != nil {
 			return nil, err
 		}
-		for _, r := range rows {
-			items = append(items, FeedItem{ID: r.ID, Conversation: r.Conversation, At: r.At, Kind: r.Kind, Ref: cmp.Or(r.Ref, id), Body: r.Body})
-		}
+		items = feedwindow.FeedItemsOfRows(rows, id)
 	} else {
 		s.tasks.mu.Lock()
 		for _, list := range s.tasks.feed {
@@ -269,7 +248,7 @@ func (s *Service) todoFeed(ctx context.Context, id string, ext bool) ([]timeline
 	}
 	out := make([]timelinewire.FeedItem, 0, len(items))
 	for _, it := range items {
-		if readTaskNotice(it).Kind != feedNotice {
+		if it.Kind != feedNotice && !feedwindow.IsCodexRouteFeed(it.ID, it.Kind, it.Ref, it.Body) {
 			out = append(out, timelinewire.FeedItem{ID: it.ID, At: it.At, Kind: it.Kind, Body: it.Body})
 		}
 	}
@@ -280,9 +259,7 @@ func (s *Service) todoFeed(ctx context.Context, id string, ext bool) ([]timeline
 func todoTimelineDecisions(rows []db.TodoDecisionRow) []timelinewire.Decision {
 	out := make([]timelinewire.Decision, len(rows))
 	for i, d := range rows {
-		out[i] = timelinewire.Decision{ID: d.ID, Question: d.Question, Choice: d.Choice, Reason: d.Reason, Source: d.Source,
-			SourceMachine: d.SourceMachine, SourceSession: d.SourceSession, SourceMessage: d.SourceMessage,
-			SupersededBy: d.SupersededBy, CreatedAt: d.CreatedAt}
+		out[i] = timelinewire.Decision{ID: d.ID, Question: d.Question, Choice: d.Choice, Reason: d.Reason, Source: d.Source, SourceMachine: d.SourceMachine, SourceSession: d.SourceSession, SourceMessage: d.SourceMessage, SupersededBy: d.SupersededBy, CreatedAt: d.CreatedAt}
 	}
 	return out
 }
@@ -305,7 +282,7 @@ func (s *Service) todoMachineNames(ctx context.Context, feed []timelinewire.Feed
 	}
 	names := map[string]string{}
 	if s.fleetOn() {
-		for _, m := range s.strictFleetMachines() {
+		for _, m := range s.listFleetMachines(false) {
 			names[m.ID] = m.Name
 		}
 		return names

@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
+	"github.com/nwverse/persona/server/internal/assistant/readiness"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -15,42 +18,36 @@ import (
 
 // ---- the machines, as the devices have them ----
 
-// fleetMachine is one machine as the moved code needs it; manager is the manager this assistant is (Service.id).
+// fleetMachine is one machine as the moved code needs it; Manager is the assistant this Service belongs to.
 type fleetMachine struct {
 	ID, Name, Home, DataDir string
-	HomeReal                string // Home with its links followed, when another path (proto.NodeInfo.HomeReal)
-	manager                 string
+	HomeReal                string
+	Manager                 string
 }
 
-// assistantCwd is this manager's assistant directory on the machine, or "" while it has not reported its home.
-func (m fleetMachine) assistantCwd() string {
-	return stateDirOn(m.Home, m.DataDir, identity.AssistantDirName(m.manager))
+// AssistantCwd is this manager's assistant directory on the machine.
+func (m fleetMachine) AssistantCwd() string {
+	return identity.StateDirOn(m.Home, m.DataDir, identity.AssistantDirName(m.Manager))
 }
 
-// isAssistant: sess is one of this manager's assistant's conversations on the machine (isAssistantSession).
-func (m fleetMachine) isAssistant(sess proto.Session) bool {
-	return isAssistantSession(&sess, m.assistantCwd(), m.manager)
+// fleetIsAssistant reports whether sess is one of this manager's assistant conversations on the machine.
+func fleetIsAssistant(m fleetMachine, sess proto.Session) bool {
+	return isAssistantSession(&sess, m.AssistantCwd(), m.Manager)
 }
-
-// fleetMachines enumerates machines for fleet publication and live display.
-func (s *Service) fleetMachines() []fleetMachine { return s.listFleetMachines(true) }
-
-// strictFleetMachines enumerates machines for callers that use their identities or reach their nodes.
-func (s *Service) strictFleetMachines() []fleetMachine { return s.listFleetMachines(false) }
 
 func (s *Service) listFleetMachines(useLastGood bool) []fleetMachine {
 	if s.devs == nil {
 		return nil
 	}
 	var list []devices.Summary
-	if d, ok := s.devs.(*logicalDevices); ok && useLastGood {
-		list = d.listMachines(true)
+	if d, ok := s.devs.(*logicalhistory.LogicalDevices); ok && useLastGood {
+		list = d.ListMachines(true)
 	} else {
 		list = s.devs.List()
 	}
 	var out []fleetMachine
 	for _, d := range list {
-		out = append(out, fleetMachine{ID: d.ID, Name: d.Name, Home: d.Home, HomeReal: d.HomeReal, DataDir: d.DataDir, manager: s.id})
+		out = append(out, fleetMachine{ID: d.ID, Name: d.Name, Home: d.Home, HomeReal: d.HomeReal, DataDir: d.DataDir, Manager: s.id})
 	}
 	return out
 }
@@ -68,15 +65,15 @@ func (s *Service) fleetMachineByID(id string, useLastGood bool) (fleetMachine, b
 	}
 	var d devices.Summary
 	var ok bool
-	if logical, wrapped := s.devs.(*logicalDevices); wrapped && useLastGood {
-		d, ok = logical.machineSummary(id, true)
+	if logical, wrapped := s.devs.(*logicalhistory.LogicalDevices); wrapped && useLastGood {
+		d, ok = logical.MachineSummary(id, true)
 	} else {
 		d, ok = s.devs.Summary(id)
 	}
 	if !ok {
 		return fleetMachine{}, false
 	}
-	return fleetMachine{ID: d.ID, Name: d.Name, Home: d.Home, HomeReal: d.HomeReal, DataDir: d.DataDir, manager: s.id}, true
+	return fleetMachine{ID: d.ID, Name: d.Name, Home: d.Home, HomeReal: d.HomeReal, DataDir: d.DataDir, Manager: s.id}, true
 }
 
 // machineName is the machine's name, its id when there is none.
@@ -85,6 +82,66 @@ func (s *Service) machineName(id string) string {
 		return m.Name
 	}
 	return id
+}
+
+func (s *Service) readiness() *readiness.Component {
+	if c := s.readinessComponent.Load(); c != nil {
+		return c
+	}
+	s.readinessComponent.CompareAndSwap(nil, assembly.NewReadiness(s, s, assembly.ReadinessPorts{
+		HistoryTimeout:  func() time.Duration { return historyTimeout },
+		LatestTurnError: func(sess proto.Session) (string, string) { return latestTurnError(sess) },
+		MainChat: func(ctx context.Context) (string, string, bool) {
+			v := s.settings(ctx)
+			return v.MachineID, v.Main, len(v.Former) > 0
+		},
+		MainLauncherNow:         s.mainLauncherNow,
+		MainSession:             s.readinessMain,
+		Models:                  s.models,
+		NodeAnnounced:           s.nodeAnnounced,
+		PendingAssistantMachine: s.pendingAssistantMachine,
+		SendModel:               s.sendModel,
+		SessionTurnErrorCode:    func(sess proto.Session) string { return sessionTurnErrorCode(sess) },
+		TurnErrorCode:           func(text string) string { return turnErrorCode(text) },
+	}))
+	return s.readinessComponent.Load()
+}
+
+func (s *Service) nodeAnnounced(machine, capability string) bool {
+	nodes, ok := s.logicalHistory().PhysicalDevices().(nodeAnnouncer)
+	return ok && nodes.NodeAnnounced(machine, capability)
+}
+
+// readinessMain is the main conversation as its machine lists it: decorated with its turn error read off its
+// last words and an upstream-outage mark.
+func (s *Service) readinessMain(ctx context.Context, machine, main string) (proto.Session, bool) {
+	if main == "" {
+		return proto.Session{}, false
+	}
+	var list []proto.Session
+	if s.fleetOn() {
+		if m, ok := s.fleetMachine(machine); ok {
+			if sess, found := s.nodeSession(m.ID, main); found && fleetIsAssistant(m, sess) {
+				// Readiness needs one headless conversation, not a decorated
+				// and serialized copy of every coding session on the machine.
+				list = s.decorateInventory(m.ID, []proto.Session{sess}, false)
+			}
+		}
+	}
+	if list == nil {
+		list, _ = s.sessions(ctx, machine)
+	}
+	for _, sess := range list {
+		if sess.SessionID == main {
+			if text, kind := turnError(sess); text != "" && sess.TurnError == "" {
+				sess.TurnError, sess.TurnErrorKind = text, kind
+			}
+			sess.TurnErrorCode = sessionTurnErrorCode(sess)
+			putUpstreamTurn(&sess, s.upstreamMarks(machine))
+			return sess, true
+		}
+	}
+	return proto.Session{}, false
 }
 
 // nodeCall calls a machine's node directly (the devices).
@@ -117,8 +174,8 @@ func (s *Service) readNodeSession(machine, id string) (proto.Session, bool, erro
 	if s.devs == nil {
 		return proto.Session{}, false, nil
 	}
-	if d, ok := s.devs.(*logicalDevices); ok {
-		return d.readSession(machine, id, false)
+	if d, ok := s.devs.(*logicalhistory.LogicalDevices); ok {
+		return d.ReadSession(machine, id, false)
 	}
 	row, ok := s.devs.Session(machine, id)
 	return row, ok, nil
@@ -133,7 +190,7 @@ func (s *Service) assistantCwdConversation(machine, session string) bool {
 		return false
 	}
 	c, ok := s.nodeSession(machine, session)
-	return ok && (m.isAssistant(c) || s.isStartedAssistant(context.Background(), machine, m, &c))
+	return ok && (fleetIsAssistant(m, c) || s.isStartedAssistant(context.Background(), machine, m, &c))
 }
 
 // listedAssistant says whether machine's node lists session as one of this manager's assistant conversations: a node
@@ -141,7 +198,7 @@ func (s *Service) assistantCwdConversation(machine, session string) bool {
 func (s *Service) listedAssistant(machine, session string) bool {
 	row, listed := s.nodeSession(machine, session)
 	m, ok := s.fleetMachine(machine)
-	return listed && (row.Assistant || ok && m.isAssistant(row) || s.isStartedAssistant(context.Background(), machine, m, &row))
+	return listed && (row.Assistant || ok && fleetIsAssistant(m, row) || s.isStartedAssistant(context.Background(), machine, m, &row))
 }
 
 var errUnknownSessionList = errors.New("machine session list unavailable")
@@ -154,22 +211,8 @@ func (s *Service) nodeSessions(machine string, buf []proto.Session, useLastGood 
 }
 
 func nodeSessionsSnapshot(s *Service, machine string, buf []proto.Session, useLastGood bool) ([]proto.Session, bool, bool) {
-	if s.devs == nil {
-		return buf[:0], true, true
-	}
-	if d, ok := s.devs.(*logicalDevices); ok {
-		list, found, complete, err := d.readSessionsSnapshot(buf[:0], machine, useLastGood)
-		if err != nil {
-			return buf[:0], false, false
-		}
-		return list, found || !d.Devices.Has(machine), complete
-	}
-	var dst []proto.Session
-	if buf != nil {
-		dst = buf[:0]
-	}
-	list, found, complete := fleetinventory.SnapshotDeviceSessions(s.devs, dst, machine)
-	return list, found || !s.devs.Has(machine), complete
+	list, known, complete, _ := logicalhistory.ReadSnapshot(s.devs, machine, buf, useLastGood, nil)
+	return list, known, complete
 }
 
 // nodeSessionsWhere are those of a machine's sessions keep accepts, copied out without the rest (Devices.SessionsWhere:
@@ -194,14 +237,14 @@ func (s *Service) assistantSessions(ctx context.Context, m fleetMachine) []proto
 	if s.devs == nil {
 		return nil
 	}
-	dir := m.assistantCwd()
+	dir := m.AssistantCwd()
 	bgMatch := s.backgroundMatcher(ctx, m.ID)
 	startedMatch := s.startedAssistantMatcher(ctx, m)
 	list, _ := s.devs.SessionsWhere(m.ID, func(sess *proto.Session) bool {
-		return (sess.LogicalPlaceholder && sess.Assistant) || isAssistantSession(sess, dir, m.manager) || bgMatch.matches(sess) || startedMatch.Matches(sess)
+		return (sess.LogicalPlaceholder && sess.Assistant) || isAssistantSession(sess, dir, m.Manager) || bgMatch.matches(sess) || startedMatch.Matches(sess)
 	})
 	known := make([]bool, len(list))
-	s.resolvePlaceholderSpaces(ctx, m.ID, list, nil, known)
+	s.logicalHistory().ResolvePlaceholderSpaces(ctx, m.ID, list, nil, known)
 	out := list[:0]
 	for i := range list {
 		if list[i].LogicalPlaceholder && !known[i] {
@@ -226,7 +269,7 @@ func (s *Service) placeCard(ix *proto.Interaction) {
 	if !ok || row.PaneID != "" || row.Cwd == "" {
 		return
 	}
-	if m, ok := s.fleetMachine(ix.MachineID); ok && m.isAssistant(row) {
+	if m, ok := s.fleetMachine(ix.MachineID); ok && fleetIsAssistant(m, row) {
 		ix.Cwd = identity.CardCwd(row.Cwd, ix.Cwd)
 	}
 }

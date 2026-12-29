@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && (!node_shard || node_claude)
 
 package node
 
@@ -15,9 +15,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/hooks"
-	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -107,19 +107,19 @@ func TestCCPluginServesManualClaudePanes(t *testing.T) {
 				if len(refs) != 1 {
 					t.Fatalf("pane refs = %v", refs)
 				}
-				n.hostAgents = map[string][]host.Agent{tc.kind: {{Agent: "claude", PaneID: refs[0]}}}
+				seedHostAnswer(n, tc.kind, 1, []host.Agent{{Agent: "claude", PaneID: refs[0]}}, nil)
 				if n.outsideSource(c) != "" {
 					t.Fatal("fixture must belong to an engine pane")
 				}
 			}
-			if !ccPluginServes(n, c) || !n.ccPluginServesPermissions(c) {
+			if !n.ccPluginServes(c) || !n.ccPluginServesPermissions(c) {
 				t.Fatal("manual Claude without Persona hooks was refused")
 			}
 			processArgv = func(int) ([]string, error) {
 				return []string{"claude", "--plugin-dir", filepath.Join(n.dir, "claude-hooks")}, nil
 			}
 			wantServes := n.outsideSource(c) != ""
-			if ccPluginServes(n, c) != wantServes || n.ccPluginServesPermissions(c) {
+			if n.ccPluginServes(c) != wantServes || n.ccPluginServesPermissions(c) {
 				t.Fatal("managed hooks did not exclude the new service path and permission bridge")
 			}
 			processArgv = func(int) ([]string, error) { return []string{"claude"}, nil }
@@ -127,7 +127,7 @@ func TestCCPluginServesManualClaudePanes(t *testing.T) {
 				t.Fatal("manual Claude did not regain authorization after removing hook argv")
 			}
 			n.ccPlugins.notePersonaHook(c.SessionID, c.pid)
-			if ccPluginServes(n, c) != wantServes || n.ccPluginServesPermissions(c) {
+			if n.ccPluginServes(c) != wantServes || n.ccPluginServesPermissions(c) {
 				t.Fatal("observed Persona hook did not revoke plugin authorization")
 			}
 		})
@@ -143,18 +143,18 @@ func TestCCPluginServesSessionGuards(t *testing.T) {
 		{Kind: "interactive"},
 		{SessionID: sidA, Kind: "unknown"},
 	} {
-		if ccPluginServes(n, c) || n.ccPluginServesPermissions(c) {
+		if n.ccPluginServes(c) || n.ccPluginServesPermissions(c) {
 			t.Fatalf("ineligible Claude was served: %+v", c)
 		}
 	}
 	for _, kind := range []string{"", "interactive", "bg"} {
 		c := claudeProc{SessionID: sidA, Kind: kind}
-		if !ccPluginServes(n, c) || !n.ccPluginServesPermissions(c) {
+		if !n.ccPluginServes(c) || !n.ccPluginServesPermissions(c) {
 			t.Fatalf("eligible kind %q was refused", kind)
 		}
 	}
 	n.processes.Register(sidA, "", &assistantProc{id: sidA})
-	if c := (claudeProc{SessionID: sidA, Kind: "interactive"}); ccPluginServes(n, c) || n.ccPluginServesPermissions(c) {
+	if c := (claudeProc{SessionID: sidA, Kind: "interactive"}); n.ccPluginServes(c) || n.ccPluginServesPermissions(c) {
 		t.Fatal("Assistant admitted by the manual-session fallback")
 	}
 }
@@ -524,7 +524,7 @@ func TestCCPluginPermissionLongPollRenewalAndDecisions(t *testing.T) {
 	// Resolve in the gap between renewal polls; the next poll must immediately return the cached decision.
 	close(release)
 	waitFor(t, "perm entry settled", func() bool {
-		e := n.ccPlugins.permEntryForTest(sidA, os.Getpid(), "req-bash-renew")
+		e := n.ccPlugins.permLedger().Lookup(resident.NewPermID(sidA, os.Getpid(), "req-bash-renew"))
 		if e == nil {
 			return false
 		}
@@ -536,8 +536,8 @@ func TestCCPluginPermissionLongPollRenewalAndDecisions(t *testing.T) {
 		t.Fatalf("decided poll: %d %v", status, out)
 	}
 	dec, _ := out["decision"].(map[string]any)
-	if dec["behavior"] != "allow" {
-		t.Fatalf("decision: %v", dec)
+	if dec["behavior"] != "allow" || dec["updatedInput"] != nil {
+		t.Fatalf("ordinary plugin allow with Always = %v, want allow without updatedInput", dec)
 	}
 	perms, _ := dec["updatedPermissions"].([]any)
 	if len(perms) != 1 {
@@ -556,8 +556,8 @@ func TestCCPluginPermissionLongPollRenewalAndDecisions(t *testing.T) {
 		"tool_input": map[string]any{"command": "echo other"},
 		"wait_ms":    500,
 	})
-	if status != http.StatusOK || out["action"] != "decide" {
-		t.Fatalf("same req_id on sidB collided: %d %v", status, out)
+	if decB, _ := out["decision"].(map[string]any); status != http.StatusOK || out["action"] != "decide" || decB["behavior"] != "allow" || decB["updatedInput"] != nil {
+		t.Fatalf("same req_id on sidB collided or echoed updatedInput: %d %v", status, out)
 	}
 	writeOutsideClaude(t, home, sidA, "claude-desktop-3p", "waiting", inbox, nil)
 
@@ -658,7 +658,7 @@ func TestCCPluginPermissionLongPollRenewalAndDecisions(t *testing.T) {
 	dec, _ = out["decision"].(map[string]any)
 	planPerms, _ := dec["updatedPermissions"].([]any)
 	firstPerm, _ := planPerms[0].(map[string]any)
-	if status != http.StatusOK || out["action"] != "decide" || dec["behavior"] != "allow" || firstPerm["type"] != "setMode" || firstPerm["mode"] != "acceptEdits" {
+	if planUpdated, _ := dec["updatedInput"].(map[string]any); status != http.StatusOK || out["action"] != "decide" || dec["behavior"] != "allow" || planUpdated["plan"] != "Step 1" || firstPerm["type"] != "setMode" || firstPerm["mode"] != "acceptEdits" {
 		t.Fatalf("plan approve result: %d %v", status, out)
 	}
 
@@ -1021,6 +1021,12 @@ func TestCCPluginPermissionDedupWithHookDecidedAndOutsideAskAndDesktopPersonOnly
 	}
 }
 
+func setPermIdleTTLForTest(d time.Duration) func() {
+	old := resident.PermIdleTTL
+	resident.PermIdleTTL = d
+	return func() { resident.PermIdleTTL = old }
+}
+
 func TestCCPluginPermissionIdleAbandonmentCancelsCard(t *testing.T) {
 	t.Cleanup(setPermIdleTTLForTest(120 * time.Millisecond))
 
@@ -1055,26 +1061,6 @@ func TestCCPluginPermissionIdleAbandonmentCancelsCard(t *testing.T) {
 		_ = n.ccPlugins.hasActivePermission(sidA)
 	}()
 	wg.Wait()
-}
-
-// Two concurrent processes on the same session without tool_use_id produce distinct Hub interaction IDs
-// even if both choose the same req_id in the same millisecond, while renewals keep the same ID.
-func TestCCPluginInteractionIDIncludesProcessScope(t *testing.T) {
-	in := hookInput{
-		HookEventName: "PermissionRequest",
-		SessionID:     sidA,
-		ToolName:      "Bash",
-		ToolInput:     hookwire.Payload(`{"command":"ls"}`),
-	}
-	id1 := hooks.InteractionID(in, ccPluginPermAttempt(1001, "p_1000_1"))
-	id1Renew := hooks.InteractionID(in, ccPluginPermAttempt(1001, "p_1000_1"))
-	id2 := hooks.InteractionID(in, ccPluginPermAttempt(1002, "p_1000_1"))
-	if id1 != id1Renew {
-		t.Fatalf("same process renewal changed hooks.InteractionID: %q vs %q", id1, id1Renew)
-	}
-	if id1 == id2 {
-		t.Fatalf("two processes sharing (session, req_id) collided on hooks.InteractionID %q", id1)
-	}
 }
 
 // Replacing an already-published clq_ fallback card withdraws clq_ strictly before publishing the plugin's

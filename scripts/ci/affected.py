@@ -11,7 +11,7 @@ works the change out from the diff against the merge base:
   tests read a changed file outside the module (a fixture, schema, doc or client source) come from check-fast's plan
   (scripts/test/check-fast.sh: its "server go test ./<group>/..." lines), as does whether the repo-wide guard tests
   run. These packages are tested against Postgres the way scripts/ci/server-shards.py tests a shard (the partitioned
-  packages in their partitions), and vetted for Linux and Windows.
+  packages in their partitions), and vetted for the current Go target and, where buildable, windows/amd64.
 - Everything else (privacy scan, the scripts suites a path selects, web tests vitest related picks, site, sdk/ts,
   integrations, the ratchets) is check-fast's own plan for the same diff, run by check-fast with --no-server-go.
 - A change to what decides or runs the checks themselves (FULL: the CI scripts, the workflows, go.mod, the test
@@ -23,9 +23,9 @@ works the change out from the diff against the merge base:
     python3 scripts/ci/affected.py packages [--base REF] [--changed-from FILE|-]   # the Go packages, one per line; 2 for a full plan
     python3 scripts/ci/affected.py gates [--base REF] [--changed-from FILE|-]      # the gate groups to submit
 
-`gates` names the existing gate groups (server-build, server-managers, server-node, server-other, web, scripts,
-runtimes) the change needs, for a gate that runs whole lanes: the server shards that hold an affected package
-(scripts/ci/server-shards.py's split), web and runtimes when CI's lane selection picks them, scripts when check-fast
+`gates` names the existing gate groups (server-build, server-managers, server-managers-large, server-node, server-other,
+web, scripts, runtimes) the change needs, for a gate that runs whole lanes: the server shards that hold an affected
+package (scripts/ci/server-shards.py's split), web and runtimes when CI's lane selection picks them, scripts when check-fast
 plans any check beyond the server's Go ones; `all` for a change that runs the full lanes. The gate's own `affected`
 group (scripts/ci/affected.sh) narrows further, to the packages.
 
@@ -33,6 +33,7 @@ scripts/ci/affected.sh runs the plan (docs/operations/testing.md, "Affected chec
 """
 import argparse
 import fnmatch
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -41,8 +42,14 @@ import re
 import subprocess
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # scripts/, for host_bash
-import host_bash  # noqa: E402
+# Isolated invocations must load only the helper staged beside this script.
+_spec = importlib.util.spec_from_file_location("_proc", Path(__file__).resolve().parent / "_proc.py")
+_proc = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_proc)
+
+_bash_spec = importlib.util.spec_from_file_location("host_bash", Path(__file__).resolve().parents[1] / "host_bash.py")
+host_bash = importlib.util.module_from_spec(_bash_spec)
+_bash_spec.loader.exec_module(host_bash)
 
 ROOT = Path(__file__).resolve().parents[2]
 SERVER_MODULE = "github.com/nwverse/persona/server"
@@ -106,7 +113,7 @@ def full_reason(paths):
 def go_graph(root=ROOT):
     """{import path: (directory relative to the repository, imports, test imports)} for the server module's packages."""
     fmt = "{{.ImportPath}}\t{{.Dir}}\t{{join .Imports \",\"}}\t{{join .TestImports \",\"}},{{join .XTestImports \",\"}}"
-    out = subprocess.check_output(["go", "list", "-e", "-f", fmt, "./..."], cwd=root / "server", text=True, timeout=300)
+    out = _proc.check_output(["go", "list", "-e", "-f", fmt, "./..."], cwd=root / "server", timeout=300)
     graph = {}
     for line in out.splitlines():
         path, directory, imports, tests = line.split("\t")
@@ -334,8 +341,9 @@ def gate_groups(plan, root=ROOT):
         wanted.add("server-build")
         wanted |= {"server-" + shards.shard_for(package) for package in plan["go_packages"]}
         if plan["go_guards"]:
-            # The guard packages and tests live in the managers (hub, assistant) and other shards.
-            wanted |= {"server-managers", "server-other"}
+            # The guard packages and tests live in the managers (hub, assistant), managers-large (their root packages)
+            # and other shards.
+            wanted |= {"server-managers", "server-managers-large", "server-other"}
     elif "server" in plan["lanes"]:
         wanted.add("server-build")
     if "web" in plan["lanes"]:
@@ -345,7 +353,8 @@ def gate_groups(plan, root=ROOT):
     if any(line.startswith("queued:") and "server go" not in line and "repo-wide guards" not in line
            and "gofmt" not in line for line in plan["check_fast"]):
         wanted.add("scripts")
-    order = ["server-build", "server-managers", "server-node", "server-other", "web", "scripts", "runtimes"]
+    order = ["server-build", "server-managers", "server-managers-large", "server-node", "server-other", "web", "scripts",
+             "runtimes"]
     return [group for group in order if group in wanted]
 
 

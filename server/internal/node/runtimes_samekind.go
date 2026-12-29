@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/shellcmd"
 )
 
 // What a start can run where its host is an engine runtime that runs only its own launchers (#8140, Paseo with
@@ -192,28 +191,6 @@ func (n *Node) agentKindOf(name, given string) string {
 		}
 	}
 	return launcherAgentType(name)
-}
-
-// cleanInstead keeps what a runtime says it did not start as asked when it is well formed: a launcher name, an effort
-// of Persona's, a model of bounded length; nil when nothing is left.
-func cleanInstead(in *proto.StartInstead) *proto.StartInstead {
-	if in == nil {
-		return nil
-	}
-	out := proto.StartInstead{Model: strings.TrimSpace(in.Model)}
-	if shellcmd.NameRe.MatchString(in.Launcher) {
-		out.Launcher = in.Launcher
-	}
-	if in.Effort != "" && validModes("", in.Effort) == nil {
-		out.Effort = in.Effort
-	}
-	if r := []rune(out.Model); len(r) > maxLauncherText {
-		out.Model = string(r[:maxLauncherText])
-	}
-	if out == (proto.StartInstead{}) {
-		return nil
-	}
-	return &out
 }
 
 // withInstead adds to session.start's answer what the runtime did not start as asked (instead), for the hub and the

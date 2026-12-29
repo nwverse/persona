@@ -47,16 +47,32 @@ export function resolveHttpFeaturesHeader(method: string, path: string, existing
   return clean || undefined;
 }
 
-/** A 202 alone is not a delivery receipt. Only accept custody for this exact Agent operation. */
-export function heldReceipt202(body: string, operation: string): string {
+export type MessageReceiptTarget = 'agent' | 'assistant';
+
+/** The caller knows the target before sending. Both families use the same session URL. */
+export function messageCustody(reply: Record<string, Object>, operation: string,
+  target: MessageReceiptTarget = 'agent'): string {
+  if (reply.state === 'unknown' || reply.delivered === 'unknown') return 'unknown';
+  if (!operation || reply.delivered !== 'later' || reply.state !== undefined || reply.error !== undefined ||
+    reply.code !== undefined || reply.ok === false) return 'pending';
+  const held = reply.undelivered as Record<string, Object> | undefined;
+  if (!held || held.id !== operation || (held.state !== 'waiting' && held.state !== 'failed')) return 'pending';
+  if (typeof held.computer === 'string' && held.computer.trim()) return 'held';
+  // Go's Assistant KeptMessage.Shown always includes text (possibly empty for an image)
+  // and at. Computer is omitted. A bare replay with delivered:later has no custody proof.
+  if (target === 'assistant' && held.computer === undefined && typeof held.text === 'string' &&
+    typeof held.at === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(held.at) &&
+    Number.isFinite(Date.parse(held.at))) return 'held';
+  return 'pending';
+}
+
+/** A 202 alone is not a delivery receipt. Only accept custody for this exact operation. */
+export function heldReceipt202(body: string, operation: string, target: MessageReceiptTarget = 'agent'): string {
   try {
     const reply = JSON.parse(body) as Record<string, Object>;
-    if (reply.state === "unknown" || reply.delivered === "unknown") return "unknown";
-    const held = reply.undelivered as Record<string, Object> | undefined;
-    if (operation && reply.delivered === "later" && held?.id === operation && typeof held.computer === "string" &&
-      held.computer.length > 0 && (held.state === "waiting" || held.state === "failed")) return "held";
+    return messageCustody(reply, operation, target);
   } catch { /* The operation remains unsettled until the hub says otherwise. */ }
-  return "pending";
+  return 'pending';
 }
 
 const decisionAcceptPath = /^\/api\/v1\/(?:todos|tasks)\/[^/?#]+\/accept(?:\?manager=[^&#]+)?$/;
@@ -238,6 +254,13 @@ export function assistantProfileCacheKey(
 /** Bounded in-memory weak-ETag cache for plain `GET /api/v1/assistant` responses. */
 export class AssistantProfileEtagCache {
   private readonly entries: Map<string, AssistantProfileEtagEntry> = new Map();
+  private epoch: number = 0;
+
+  generation(): number { return this.epoch; }
+
+  matches(key: string, expected: AssistantProfileEtagEntry | undefined, generation: number): boolean {
+    return this.epoch === generation && this.entries.get(key) === expected;
+  }
 
   get(key: string): AssistantProfileEtagEntry | undefined {
     const entry = this.entries.get(key);
@@ -279,17 +302,21 @@ export class AssistantProfileEtagCache {
   touchEtag(key: string, rawEtag: string): void {
     const existing = this.entries.get(key);
     const validTag = normalizeHttpEtag(rawEtag);
-    if (!existing || !validTag) return;
+    if (!existing || !validTag || validTag === existing.etag) return;
+    const headers: Record<string, string> = {};
+    for (const name of Object.keys(existing.headers)) headers[name] = existing.headers[name];
+    headers['etag'] = validTag;
     this.entries.delete(key);
     this.entries.set(key, {
       etag: validTag,
       bytes: existing.bytes,
       contentType: existing.contentType,
-      headers: existing.headers
+      headers
     });
   }
 
   clear(): void {
+    this.epoch++;
     this.entries.clear();
   }
 

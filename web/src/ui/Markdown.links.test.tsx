@@ -5,13 +5,17 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { setLinkPrefetcher } from "../lib/links";
+import { resetConversationLookupCache, setLinkPrefetcher } from "../lib/link-more";
 import { LinkManager } from "../lib/manager-choice";
 import { closePanel, getPanel } from "../lib/panel";
-import { applyCompleteSessions, getState, updateTodoCache } from "../lib/store";
+import { applyCompleteSessions, getState, rememberSessionRow, rowHints, updateTodoCache } from "../lib/store";
 import type { Todo } from "../lib/todos";
 import type { Session } from "../lib/types";
+import { t } from "../i18n";
+import { linkRoute } from "../lib/links";
+import { sessionTarget } from "./session-links";
 import { Markdown } from "./Markdown";
+import { ComposerDraftPreview } from "./reply-pictures-context";
 
 const api = vi.hoisted(() => vi.fn());
 vi.mock("../lib/api", async (original) => ({
@@ -28,6 +32,11 @@ const conversationId = shortConversationId + "-aaaa-bbbb-cccc-0123456789ab";
 const agentId = "example-agent";
 const agentPath = `/s/computer/${agentId}`;
 const sessionURL = `persona://session/computer/${agentId}`;
+// What a bare link shows when the page holds no title (#36373).
+const todoLabel = () => t("ui-markdown.link_todo");
+const chatLabel = () => t("ui-markdown.link_conversation");
+const sessionLabel = (machine: string) => t("ui-markdown.link_session", { machine });
+const messageLabel = (name: string) => t("ui-markdown.link_message", { name });
 
 function todo(title: string, manager?: string): Todo {
   return { id, title, manager, created_at: "", updated_at: "" };
@@ -54,15 +63,17 @@ describe("inline Markdown links", () => {
     host.remove();
     closePanel();
     setLinkPrefetcher(() => {});
-    Object.assign(getState(), { assistant: null, sessions: {}, sessionSummaries: [] });
+    Object.assign(getState(), { assistant: null, sessions: {}, sessionSummaries: [], machines: [] });
     updateTodoCache(() => ({ todos: [] }));
     vi.unstubAllGlobals();
   });
 
-  async function draw(text: string, opts: { manager?: string; mid?: string; outward?: boolean; sharePreview?: boolean } = {}) {
+  async function draw(text: string, opts: { manager?: string; mid?: string; outward?: boolean; sharePreview?: boolean; draft?: boolean } = {}) {
     await act(async () => root.render(
       <LinkManager.Provider value={opts.manager}>
-        <Markdown text={text} mid={opts.mid} outward={opts.outward} sharePreview={opts.sharePreview} />
+        <ComposerDraftPreview.Provider value={Boolean(opts.draft)}>
+          <Markdown text={text} mid={opts.mid} outward={opts.outward} sharePreview={opts.sharePreview} />
+        </ComposerDraftPreview.Provider>
       </LinkManager.Provider>,
     ));
     return [...host.querySelectorAll<HTMLAnchorElement>("a")];
@@ -122,7 +133,7 @@ describe("inline Markdown links", () => {
 
   it("uses the cached title for bare IDs and URLs and follows cache changes without a read", async () => {
     const links = await draw(`[${id}](${taskURL}) [${taskPath}](${taskURL}) ${taskURL}`);
-    expect(links.map((link) => link.textContent)).toEqual([id, taskPath, taskURL]);
+    expect(links.map((link) => link.textContent)).toEqual(Array(3).fill(todoLabel()));
     act(() => updateTodoCache(() => ({ todos: [todo("Review the release")] })));
     for (const link of links) {
       expect(link.textContent).toBe("Review the release");
@@ -130,7 +141,7 @@ describe("inline Markdown links", () => {
       expect(link.href).toBe(taskURL);
     }
     act(() => updateTodoCache(() => ({ todos: [todo(" ")] })));
-    expect(links.map((link) => link.textContent)).toEqual([id, taskPath, taskURL]);
+    expect(links.map((link) => link.textContent)).toEqual(Array(3).fill(todoLabel()));
     expect(api).not.toHaveBeenCalled();
   });
 
@@ -143,7 +154,7 @@ describe("inline Markdown links", () => {
       `[Written label](${taskURL})`,
       `[\`${id}\`](${taskURL})`,
     ].join(" "), { manager: "chat" });
-    expect(links.map((link) => link.textContent)).toEqual(["Chat title", "Other title", id, "Written label", id]);
+    expect(links.map((link) => link.textContent)).toEqual(["Chat title", "Other title", todoLabel(), "Written label", id]);
     const code = links[4].querySelector(":scope > code");
     expect(code?.textContent).toBe(id);
     expect(code?.hasAttribute("data-copy-code")).toBe(false);
@@ -178,7 +189,7 @@ describe("inline Markdown links", () => {
       `[${url}](${path})`,
       url,
     ].join(" "));
-    const labels = [conversationId, shortConversationId, shortConversationId, path, url, url];
+    const labels = Array(6).fill(chatLabel());
     expect(links.map((link) => link.textContent)).toEqual(labels);
 
     act(() => applyCompleteSessions([{ ...row, title: " Plan the garden " }]));
@@ -204,14 +215,14 @@ describe("inline Markdown links", () => {
     const [ambiguous, unique, tooShort] = await draw(
       `[${short}](/persona/${short}) [${short}-a](/persona/${short}-a) [abcdefg](/persona/abcdefg)`,
     );
-    expect(ambiguous.textContent).toBe(short);
+    expect(ambiguous.textContent).toBe(chatLabel());
     expect(unique.textContent).toBe("Plan the garden");
-    expect(tooShort.textContent).toBe("abcdefg");
+    expect(tooShort.textContent).toBe(chatLabel());
 
     act(() => applyCompleteSessions([session(short, "Exact chat", { assistant: true })]));
     expect(ambiguous.textContent).toBe("Exact chat");
     act(() => applyCompleteSessions([session(short, "assistant", { assistant: true })]));
-    expect(ambiguous.textContent).toBe(short);
+    expect(ambiguous.textContent).toBe(chatLabel());
     expect(api).not.toHaveBeenCalled();
   });
 
@@ -234,8 +245,8 @@ describe("inline Markdown links", () => {
       `[${conversationId}](${path}?manager=assistant)`,
     ].join(" "), { manager: "chat" });
     expect(links.map((link) => link.textContent))
-      .toEqual(["Chat title", "Remote title", conversationId, conversationId, "Default title"]);
-    expect((await draw(`[${conversationId}](${path})`))[0].textContent).toBe(conversationId);
+      .toEqual(["Chat title", "Remote title", chatLabel(), chatLabel(), "Default title"]);
+    expect((await draw(`[${conversationId}](${path})`))[0].textContent).toBe(chatLabel());
     expect(api).not.toHaveBeenCalled();
   });
 
@@ -255,7 +266,7 @@ describe("inline Markdown links", () => {
       `[${agentId}](https://example.com${agentPath})`,
     ].join(" "));
     expect(links.map((link) => link.textContent))
-      .toEqual(["Garden notes", "Garden notes", "Garden notes", "Garden notes", "Garden notes", agentId, agentId]);
+      .toEqual(["Garden notes", "Garden notes", "Garden notes", "Garden notes", "Garden notes", sessionLabel("constructor"), agentId]);
     for (const link of links.slice(0, 5)) {
       expect(link.title).toBe(agentId);
       expect(link.href).toBe(url);
@@ -329,6 +340,62 @@ describe("inline Markdown links", () => {
     expect(api).not.toHaveBeenCalled();
   });
 
+  it("keeps draft routes out of a public preview of the same Markdown in either render order", async () => {
+    const prefetch = vi.fn();
+    setLinkPrefetcher(prefetch);
+    updateTodoCache(() => ({ todos: [todo("Private title")] }));
+    const text = `[Chat](${sessionURL}) [${id}](${taskPath}) [Doc](${docURL}) ![Photo](https://example.com/photo.png)`;
+    for (const draft of [false, true, false, true]) {
+      const links = await draw(text, { sharePreview: true, draft });
+      expect(links.map((a) => a.textContent)).toEqual(draft ? ["Chat", id, "Doc"] : ["Doc"]);
+      expect(host.innerHTML).not.toContain("Private title");
+      expect(host.querySelector("img,iframe")).toBeNull();
+      act(() => links.at(-1)!.dispatchEvent(new MouseEvent("pointerover", { bubbles: true })));
+      expect(prefetch).not.toHaveBeenCalled();
+      expect(api).not.toHaveBeenCalled();
+      expect(getPanel()).toBeNull();
+    }
+  });
+
+  it("keeps long draft links scoped to the composer across public and outward previews", async () => {
+    const text = "x".repeat(250_001) + `\n\n[Chat](${sessionURL}) [Doc](${docURL}) ![Photo](https://example.com/photo.png)`;
+    const shared = { mid: "computer", sharePreview: true };
+    for (const mode of [{ draft: true }, { draft: true, outward: true }, { draft: false }]) {
+      const links = await draw(text, { ...shared, ...mode });
+      expect(links.map((link) => link.textContent)).toEqual(mode.draft && !mode.outward ? ["Chat", "Doc"] : ["Doc"]);
+      expect(host.querySelector("img,iframe")).toBeNull();
+    }
+    expect(api).not.toHaveBeenCalled();
+  });
+
+  it("resolves a relative draft link only while its machine is available", async () => {
+    const draft = { sharePreview: true, draft: true };
+    const text = "[Notes](./notes.md)";
+    expect(await draw(text, draft)).toHaveLength(0);
+    expect(host.textContent).toContain("Notes");
+    const [file] = await draw(text, { ...draft, mid: "computer" });
+    act(() => file.click());
+    expect(getPanel()).toMatchObject({ kind: "file", mid: "computer", path: "notes.md", readOnly: true });
+    act(() => closePanel());
+    expect(await draw(text, draft)).toHaveLength(0);
+    expect(api).not.toHaveBeenCalled();
+  });
+
+  it("opens draft paths on the current machine and leaves app routes with the in-app reader", async () => {
+    const text = `[File](./report.md#L3) [Task](${taskPath}) [Doc](${docURL})`;
+    for (const mid of ["first", "second"]) {
+      const [file, task, doc] = await draw(text, { mid, sharePreview: true, draft: true, manager: "editor" });
+      expect(task.getAttribute("href")).toBe(`/todos?id=${id}`);
+      expect(getPanel()).toBeNull();
+      act(() => file.click());
+      expect(getPanel()).toMatchObject({ kind: "file", mid, path: "report.md", line: 3, readOnly: true });
+      act(() => closePanel());
+      act(() => doc.click());
+      expect(getPanel()).toMatchObject({ kind: "link", url: docURL, manager: "editor" });
+      act(() => closePanel());
+    }
+  });
+
   it("keeps the written destination in outward and share preview Markdown", async () => {
     updateTodoCache(() => ({ todos: [todo("Private title")] }));
     const text = `[${id}](${taskURL}) [App](persona://task/${id})`;
@@ -343,5 +410,295 @@ describe("inline Markdown links", () => {
     expect(links[0].querySelector("svg")).toBeNull();
     expect(renderToStaticMarkup(<Markdown text={text} sharePreview />)).not.toContain("Private title");
     expect(api).not.toHaveBeenCalled();
+  });
+
+  describe("conversation:// and persona://conversation/ Markdown links", () => {
+    afterEach(() => {
+      history.replaceState(null, "", "/");
+      closePanel();
+    });
+    const bareUuid = "aaaa1111-2222-3333-4444-555555555555";
+    const agySid = `agy-${bareUuid}`;
+    const agentUuid = "bbbb1111-2222-3333-4444-555555555555";
+    const agentSid = `agy-${agentUuid}`;
+
+    it("renders clickable conversation links with entity glyphs, resolves bare agy UUIDs reactively, and opens in place", async () => {
+      const [titled, bare, personaScheme] = await draw([
+        `[Release pack](conversation://${bareUuid})`,
+        `[${bareUuid}](conversation://${bareUuid})`,
+        `[Release pack](persona://conversation/${agySid})`,
+      ].join(" "));
+      // Before sessions load (cold startup), stays pending (no premature /persona/<id> href) while keeping entity glyph.
+      expect(titled.getAttribute("href")).toBeNull();
+      expect(titled.className).toBe("entity-link");
+      expect(titled.querySelector(".path-link-start > svg[aria-hidden='true']")).not.toBeNull();
+      expect(bare.textContent).toBe(chatLabel());
+      expect(personaScheme.getAttribute("href")).toBeNull();
+
+      // Once the assistant conversation arrives in the store, bare UUID resolves to agy-<uuid> and bare label updates.
+      const row = session(agySid, "Release checklist", { assistant: true });
+      getState().assistant = { machine_id: "computer", conversations: [row] };
+      act(() => applyCompleteSessions([row]));
+      expect(titled.getAttribute("href")).toBe(`/persona/${agySid}`);
+      expect(titled.textContent).toBe("Release pack");
+      expect(bare.getAttribute("href")).toBe(`/persona/${agySid}`);
+      expect(bare.textContent).toBe("Release checklist");
+      expect(personaScheme.getAttribute("href")).toBe(`/persona/${agySid}`);
+
+      let opened = true;
+      act(() => {
+        opened = titled.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+      expect(opened).toBe(false);
+      expect(location.pathname).toBe(`/persona/${agySid}`);
+    });
+
+    it("routes a conversation:// link targeting a non-assistant Agent session to /s/<machine>/<session>", async () => {
+      getState().sessions = { computer: [session(agentSid, "Fix worker")] };
+      const [link] = await draw(`[Fix worker](conversation://${agentUuid})`);
+      expect(link.getAttribute("href")).toBe(`/s/computer/${agentSid}`);
+      expect(link.className).toBe("entity-link");
+    });
+
+    it("keeps exact twin IDs unambiguous and preserves titles across managers", async () => {
+      const twinUuid = "11111111-2222-3333-4444-555555555555";
+      getState().assistant = {
+        machine_id: "computer",
+        conversations: [
+          session(twinUuid, "Claude chat", { assistant: true }),
+          session(`agy-${twinUuid}`, "Agy twin", { assistant: true }),
+        ],
+      };
+      const [schemeBare, pathBare] = await draw([
+        `[${twinUuid}](conversation://${twinUuid})`,
+        `[${twinUuid}](/persona/${twinUuid})`,
+      ].join(" "));
+      expect(schemeBare.textContent).toBe("Claude chat");
+      expect(pathBare.textContent).toBe("Claude chat");
+
+      // Default-manager conversation referenced while another manager is active stays resolvable with its title.
+      getState().assistant = { machine_id: "computer", manager: "work", conversations: [] };
+      getState().sessionSummaries = [session(agySid, "Default manager chat", { assistant: true })];
+      const [crossMgr] = await draw(`[${bareUuid}](conversation://${bareUuid})`);
+      expect(crossMgr.getAttribute("href")).toBe(`/persona/${agySid}?manager=assistant`);
+      expect(crossMgr.textContent).toBe("Default manager chat");
+
+      // Abbreviated >=8-char conversation:// prefix preserves cached conversation title via cachedConversation().
+      getState().assistant = {
+        machine_id: "computer",
+        conversations: [session(conversationId, "Prefix Release Plan", { assistant: true })],
+      };
+      const [prefixed] = await draw(`[${shortConversationId}](conversation://${shortConversationId})`);
+      expect(prefixed.textContent).toBe("Prefix Release Plan");
+    });
+
+    it("strips conversation:// links in public share previews and keeps malformed links inert", async () => {
+      const sharedLinks = await draw(`[Release pack](conversation://${agySid})`, { sharePreview: true });
+      expect(sharedLinks).toHaveLength(0);
+      expect(host.textContent).toContain("Release pack");
+      const [malformed] = await draw("[Bad](conversation://user:pass@agy-123)");
+      expect(malformed.getAttribute("href")).toBeNull();
+    });
+
+    it("resolves off-page Agents from agentSummaries, rowHints, and exact lookup without opening /persona/", async () => {
+      const prevConn = getState().conn;
+      const prevFeatures = getState().features;
+      const prevAgentSummaries = getState().agentSummaries;
+      resetConversationLookupCache();
+      rowHints.clear();
+      try {
+        const pagedUuid = "dddd1111-2222-3333-4444-555555555555";
+        const pagedSid = `agy-${pagedUuid}`;
+        const agSummaryUuid = "eeee1111-2222-3333-4444-555555555555";
+        const agSummarySid = `agy-${agSummaryUuid}`;
+        getState().conn = "online"; getState().loaded = true;
+        getState().features = ["sessions_list", "sessions_lookup"];
+        getState().machines = [{ id: "computer", name: "Studio", online: true }];
+        getState().agentSummaries = [session(agSummarySid, "Scoped Agent")];
+
+        api.mockImplementation((path: string) => {
+          if (path.includes(`session_id=${pagedSid}`)) {
+            return Promise.resolve({ sessions: [session(pagedSid, "Paged Worker")], remove: [], has_more: false, revision: "r1", total: 1 });
+          }
+          return Promise.resolve({ sessions: [], remove: [], has_more: false, revision: "r1", total: 0 });
+        });
+
+        const [fromSummary, fromLookup] = await draw([
+          `[${agSummaryUuid}](conversation://${agSummaryUuid})`,
+          `[${pagedUuid}](conversation://${pagedUuid})`,
+        ].join(" "));
+        expect(fromSummary.getAttribute("href")).toBe(`/s/computer/${agSummarySid}`);
+        expect(fromSummary.textContent).toBe("Scoped Agent");
+        // Off-page target starts pending and keyboard-operable until hover/focus/click resolves it
+        expect(fromLookup.getAttribute("href")).toBeNull();
+        expect(fromLookup.getAttribute("role")).toBe("link");
+        expect(fromLookup.getAttribute("tabindex")).toBe("0");
+
+        await act(async () => {
+          fromLookup.focus();
+          await Promise.resolve();
+        });
+        await vi.waitFor(() => {
+          expect(fromLookup.getAttribute("href")).toBe(`/s/computer/${pagedSid}`);
+          expect(fromLookup.getAttribute("role")).toBeNull();
+          expect(fromLookup.getAttribute("tabindex")).toBeNull();
+          expect(fromLookup.textContent).toBe("Paged Worker");
+        });
+
+        let opened = true;
+        act(() => {
+          opened = fromLookup.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+        });
+        expect(opened).toBe(false);
+        expect(getPanel()).toMatchObject({ kind: "agent", mid: "computer", sid: pagedSid });
+        expect(location.pathname).toBe("/");
+
+        // Direct rowHints updates also refresh links reactively
+        const hintUuid = "ffff1111-2222-3333-4444-555555555555";
+        const hintSid = `agy-${hintUuid}`;
+        const [fromHint] = await draw(`[${hintUuid}](conversation://${hintUuid})`);
+        expect(fromHint.getAttribute("href")).toBeNull();
+        act(() => rememberSessionRow(session(hintSid, "Hint Worker")));
+        expect(fromHint.getAttribute("href")).toBe(`/s/computer/${hintSid}`);
+        expect(fromHint.textContent).toBe("Hint Worker");
+      } finally {
+        rowHints.clear();
+        getState().conn = prevConn;
+        getState().features = prevFeatures;
+        getState().agentSummaries = prevAgentSummaries;
+        resetConversationLookupCache();
+      }
+    });
+  });
+
+  describe("links to one message (?at=)", () => {
+    const item = "item-1#0";
+    const atPath = `${agentPath}?at=${encodeURIComponent(item)}`;
+    const atURL = location.origin + atPath;
+
+    afterEach(() => history.replaceState(null, "", "/"));
+
+    it("names the Agent and the message for the full address and the path, without a read", async () => {
+      getState().sessionSummaries = [session(agentId, "Review the trail")];
+      const links = await draw([
+        atURL,
+        `<${atURL}>`,
+        `[${atPath}](${atPath})`,
+        `[${atURL}](${atPath})`,
+      ].join(" "));
+      expect(links.map((link) => link.textContent)).toEqual(Array(4).fill(messageLabel("Review the trail")));
+      for (const link of links) {
+        expect(link.title).toBe(agentId);
+        expect(link.className).toBe("entity-link");
+        expect(link.querySelector("svg")).not.toBeNull();
+      }
+      expect(links.map((link) => link.href)).toEqual(Array(4).fill(atURL));
+      act(() => applyCompleteSessions([session(agentId, "Check the trail map", { rev: 2 })]));
+      expect(links.map((link) => link.textContent)).toEqual(Array(4).fill(messageLabel("Check the trail map")));
+      expect(api).not.toHaveBeenCalled();
+    });
+
+    it("says which computer when the title is unknown, never the ids", async () => {
+      getState().machines = [{ id: "computer", name: "Studio", online: false }];
+      const links = await draw(`${atURL} ${location.origin}/s/remote/${agentId}?at=x`);
+      expect(links.map((link) => link.textContent))
+        .toEqual([messageLabel(sessionLabel("Studio")), messageLabel(sessionLabel("remote"))]);
+      expect(host.textContent).not.toContain(agentId);
+      act(() => applyCompleteSessions([{ ...session(agentId, "Gone"), deleted: true }]));
+      expect(links[0].textContent).toBe(messageLabel(sessionLabel("Studio")));
+    });
+
+    it("names one message of a conversation", async () => {
+      const path = `/persona/${conversationId}?at=m1`;
+      getState().assistant = { machine_id: "computer", conversations: [session(conversationId, "Plan the garden", { assistant: true })] };
+      const links = await draw(`${location.origin}${path} [${path}](${path}) [${conversationId}](${path})`);
+      expect(links.map((link) => link.textContent))
+        .toEqual([messageLabel("Plan the garden"), messageLabel("Plan the garden"), conversationId]);
+    });
+
+    it("keeps written labels, other sites and other messages as written", async () => {
+      getState().sessionSummaries = [session(agentId, "Review the trail")];
+      const other = `https://example.com${atPath}`;
+      const links = await draw([
+        `[the reply](${atURL})`,
+        other,
+        `[${agentId}](${atPath})`,
+        `[${location.origin}${agentPath}?at=other](${atPath})`,
+        `[\`${atPath}\`](${atPath})`,
+      ].join(" "));
+      expect(links.map((link) => link.textContent))
+        .toEqual(["the reply", other, agentId, `${location.origin}${agentPath}?at=other`, atPath]);
+      expect(links.map((link) => link.className)).toEqual(Array(5).fill(""));
+    });
+
+    it("opens in place at the message instead of a new tab", async () => {
+      getState().sessionSummaries = [session(agentId, "Review the trail")];
+      const [link] = await draw(atURL);
+      let opened = true;
+      act(() => {
+        opened = link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+      expect(opened).toBe(false);
+      expect(location.pathname + location.search).toBe(atPath);
+    });
+
+    it("reads an address the hub advertises and no other host", () => {
+      const hub = "https://hub.example.test";
+      const at = (url: string) => sessionTarget(linkRoute(url, false, hub));
+      expect(at(`${hub}${atPath}`)).toEqual({ kind: "agent", mid: "computer", sid: agentId, at: item });
+      expect(at(`${hub}/persona/${conversationId}?at=m1&machine=computer`))
+        .toEqual({ kind: "conversation", sid: conversationId, mid: "computer", at: "m1" });
+      expect(at(`${hub}/t/computer/space/slot/${agentId}`)).toEqual({ kind: "agent", mid: "computer", sid: agentId });
+      expect(at(`persona://session/computer/${agentId}`)).toEqual({ kind: "agent", mid: "computer", sid: agentId });
+      expect(at(`persona://session/computer/${agentId}?at=m1`)).toBeUndefined();
+      expect(at(`https://other.example.test${atPath}`)).toBeUndefined();
+      expect(at(`${hub}/settings`)).toBeUndefined();
+      expect(at(`${hub}/kb/docs/a`)).toBeUndefined();
+    });
+  });
+
+  it("resolves cached todo and session links via O(1) WeakMap and 8-char prefix indexes including ambiguity and exact precedence", async () => {
+    updateTodoCache(() => ({
+      todos: [{ id: "todo_fast_1", title: "Fast Todo Title", created_at: "", updated_at: "" }],
+    }));
+    Object.assign(getState(), {
+      machines: [{ id: "m1", name: "StudioMac", status: "online" }],
+      assistant: {
+        machine_id: "m1",
+        conversations: [
+          session("11112222-aaaa-bbbb", "Unique Prefix Chat", { assistant: true }),
+          session("33334444-aaaa-1111", "Ambiguous A", { assistant: true }),
+          session("33334444-bbbb-2222", "Ambiguous B", { assistant: true }),
+          session("55556666", "Exact Short Chat", { assistant: true }),
+          session("55556666-cccc-3333", "Longer Same Prefix", { assistant: true }),
+        ],
+      },
+      sessions: {
+        m1: [session("agent-fast-1", "Fast Agent Session")],
+      },
+      sessionSummaries: [],
+    });
+
+    const links = await draw([
+      `${location.origin}/todos/todo_fast_1`,
+      `[agent-fast-1](/s/m1/agent-fast-1)`,
+      `[11112222](/persona/11112222)`,
+      `[33334444](/persona/33334444)`,
+      `[55556666](/persona/55556666)`,
+    ].join(" "), { mid: "m1" });
+    expect(links.map((a) => a.textContent)).toEqual([
+      "Fast Todo Title",
+      "Fast Agent Session",
+      "Unique Prefix Chat",
+      chatLabel(),
+      "Exact Short Chat",
+    ]);
+
+    // Updating todo cache invalidates WeakMap index cleanly
+    act(() => updateTodoCache(() => ({
+      todos: [{ id: "todo_fast_1", title: "Updated Todo Title", created_at: "", updated_at: "" }],
+    })));
+    const updated = await draw(`${location.origin}/todos/todo_fast_1`, { mid: "m1" });
+    expect(updated[0].textContent).toBe("Updated Todo Title");
   });
 });

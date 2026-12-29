@@ -13,7 +13,7 @@ const archivedTailFeed = `WITH archived_feed AS (
 
 // FeedTail reads newest first so the caller can take one extra row to detect older history.
 func (d *DB) FeedTail(ctx context.Context, conversation string, floor, until, beforeAt time.Time, beforeID string, limit int) ([]FeedRow, error) {
-	q := archivedTailFeed + ` SELECT id, conversation, at, kind, ref, body FROM assistant_feed f
+	q := archivedTailFeed + ` SELECT ` + feedColumnsAliased("f") + ` FROM assistant_feed f
 		WHERE conversation = $1 AND at > $2 AND at <= $3 AND kind NOT IN ('receipt', 'report', 'review')
 		AND NOT EXISTS (SELECT 1 FROM archived_feed a WHERE a.id = f.id)`
 	args := []any{conversation, floor, until, limit}
@@ -49,10 +49,11 @@ func (d *DB) FeedPending(ctx context.Context, conversation string, floor, until 
 	rows, err := d.pool.Query(ctx, archivedTailFeed+`, pending AS (
 			SELECT * FROM (
 				SELECT 1 AS kind, p.id, p.conversation, p.id AS plan_id
-				FROM task_plans p WHERE p.state = 'open' AND p.created_at <= $3
+				FROM task_plans p WHERE (p.state = 'open' OR (p.state = 'started' AND p.tasks @> '[{"permission_deferred":true}]'::jsonb))
+				AND p.created_at <= $3
 				AND (p.conversation = $1 AND p.created_at > $2 OR $4 AND p.conversation <> $1)
 				UNION ALL
-				SELECT 2, t.id, $1, t.plan_id FROM todos t
+				SELECT 2, t.id, $1, t.plan_id FROM `+todosTable+` t
 				LEFT JOIN task_plans p ON p.id = t.plan_id
 				WHERE t.done_at IS NULL AND t.created_at <= $3 AND (
 					p.conversation = $1 AND p.created_at > $2 AND p.created_at <= $3
@@ -70,18 +71,19 @@ func (d *DB) FeedPending(ctx context.Context, conversation string, floor, until 
 			WHERE (kind, id) > ($5, $6)
 			ORDER BY kind, id LIMIT $7
 		)
-		SELECT p.kind AS unit_kind, p.id AS unit_id, p.conversation, p.plan_id, f.id, f.at, f.kind, f.ref, f.body
+		SELECT p.kind AS unit_kind, p.id AS unit_id, p.conversation, p.plan_id,
+			f.id, f.at, f.kind, f.ref, f.body, f.turn_id, f.after_item_id, f.causal_seq, f.causal_epoch
 		FROM pending p LEFT JOIN LATERAL (
-			(SELECT f.id, f.at, f.kind, f.ref, f.body FROM assistant_feed f
+			(SELECT f.id, f.at, f.kind, f.ref, f.body, f.turn_id, f.after_item_id, f.causal_seq, f.causal_epoch FROM assistant_feed f
 				WHERE p.kind = 1 AND p.conversation = $1 AND f.conversation = $1 AND f.kind = 'plan'
 				AND f.ref = p.id AND f.at > $2 AND f.at <= $3
 				AND NOT EXISTS (SELECT 1 FROM archived_feed a WHERE a.id = f.id)
 				ORDER BY f.at DESC, f.id COLLATE "C" DESC LIMIT 1)
 			UNION ALL
-			(SELECT f.id, f.at, f.kind, f.ref, f.body
+			(SELECT f.id, f.at, f.kind, f.ref, f.body, f.turn_id, f.after_item_id, f.causal_seq, f.causal_epoch
 				FROM unnest(ARRAY['task','receipt','report','review']) AS evidence(kind)
 				CROSS JOIN LATERAL (
-					SELECT f.id, f.at, f.kind, f.ref, f.body FROM assistant_feed f
+					SELECT f.id, f.at, f.kind, f.ref, f.body, f.turn_id, f.after_item_id, f.causal_seq, f.causal_epoch FROM assistant_feed f
 					WHERE p.kind = 2 AND f.conversation = $1 AND f.kind = evidence.kind
 					AND f.kind IN ('task', 'receipt', 'report', 'review')
 					AND f.ref = p.id AND f.at > $2 AND f.at <= $3
@@ -89,7 +91,7 @@ func (d *DB) FeedPending(ctx context.Context, conversation string, floor, until 
 					ORDER BY f.at DESC, f.id COLLATE "C" DESC LIMIT 1
 				) f)
 			UNION ALL
-			(SELECT f.id, f.at, f.kind, f.ref, f.body FROM assistant_feed f WHERE p.kind = 3 AND f.id = p.id)
+			(SELECT f.id, f.at, f.kind, f.ref, f.body, f.turn_id, f.after_item_id, f.causal_seq, f.causal_epoch FROM assistant_feed f WHERE p.kind = 3 AND f.id = p.id)
 		) f ON true
 		ORDER BY p.kind, p.id`, conversation, floor, until, includeMainPlans, afterKind, afterID, limit)
 	if err != nil {
@@ -99,10 +101,12 @@ func (d *DB) FeedPending(ctx context.Context, conversation string, floor, until 
 	var units []PendingFeedUnit
 	for rows.Next() {
 		var unit PendingFeedUnit
-		var id, kind, ref sql.NullString
+		var id, kind, ref, turnID, afterItemID sql.NullString
 		var at sql.NullTime
 		var body []byte
-		if err := rows.Scan(&unit.Kind, &unit.ID, &unit.Conversation, &unit.PlanID, &id, &at, &kind, &ref, &body); err != nil {
+		var causalSeq, causalEpoch sql.NullInt64
+		if err := rows.Scan(&unit.Kind, &unit.ID, &unit.Conversation, &unit.PlanID, &id, &at, &kind, &ref, &body,
+			&turnID, &afterItemID, &causalSeq, &causalEpoch); err != nil {
 			return nil, err
 		}
 		if len(units) == 0 || units[len(units)-1].ID != unit.ID || units[len(units)-1].Kind != unit.Kind {
@@ -110,8 +114,15 @@ func (d *DB) FeedPending(ctx context.Context, conversation string, floor, until 
 		}
 		if id.Valid {
 			last := &units[len(units)-1]
-			last.Items = append(last.Items, FeedRow{ID: id.String, Conversation: conversation, At: at.Time,
-				Kind: kind.String, Ref: ref.String, Body: body})
+			row := FeedRow{ID: id.String, Conversation: conversation, At: at.Time,
+				Kind: kind.String, Ref: ref.String, Body: body, TurnID: turnID.String, AfterItemID: afterItemID.String}
+			if causalSeq.Valid {
+				row.CausalSeq = causalSeq.Int64
+			}
+			if causalEpoch.Valid {
+				row.CausalEpoch = causalEpoch.Int64
+			}
+			last.Items = append(last.Items, row)
 		}
 	}
 	return units, rows.Err()

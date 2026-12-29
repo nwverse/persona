@@ -8,7 +8,9 @@ import re
 import shutil
 import stat
 import subprocess
+import zlib
 
+SANDBOX_INIT = 'persona-sandbox-init'
 PLATFORMS = {'linux-amd64', 'darwin-arm64'}
 _BUILDINFO_MAGIC = b'\xff Go buildinf:'
 _BUILDINFO_START = bytes.fromhex('3077af0c9274080241e1c107e6d618e6')
@@ -22,6 +24,8 @@ def node_files(manifest):
     for program, files in manifest.get('nodes', {}).items():
         for platform, artifact in files.items():
             yield program, platform, artifact
+    for platform, artifact in manifest.get('helpers', {}).get(SANDBOX_INIT, {}).items():
+        yield SANDBOX_INIT, platform, artifact
 
 
 def validate_node_manifest(manifest):
@@ -37,6 +41,11 @@ def validate_node_manifest(manifest):
     files = manifest.get('files')
     if not isinstance(files, dict) or set(files) != PLATFORMS or manifest.get('programs'):
         raise ValueError('Unexpected node platform or program')
+    if 'helpers' in manifest:
+        helpers = manifest['helpers']
+        if (not isinstance(helpers, dict) or set(helpers) != {SANDBOX_INIT}
+                or not isinstance(helpers[SANDBOX_INIT], dict) or set(helpers[SANDBOX_INIT]) != {'linux-amd64'}):
+            raise ValueError('Unexpected sandbox helper or platform')
     if 'nodes' in manifest:
         nodes = manifest['nodes']
         if (not isinstance(nodes, dict) or set(nodes) != {'persona-node'}
@@ -82,18 +91,23 @@ def verify_archive(directory, artifact):
     size = artifact.get('size')
     sha256 = artifact.get('sha256')
     binary_sha256 = artifact.get('binary_sha256')
-    if (not isinstance(name, str) or Path(name).name != name or not name.endswith('.gz')
+    if (not isinstance(name, str) or not name or '/' in name or '\\' in name or '\0' in name
+            or Path(name).name != name or not name.endswith('.gz')
             or type(size) is not int or size < 0
             or not isinstance(sha256, str) or not isinstance(binary_sha256, str)):
         raise ValueError('Invalid node artifact name')
     source = Path(directory) / name
-    if not stat.S_ISREG(source.lstat().st_mode):
+    st = source.lstat()
+    if not stat.S_ISREG(st.st_mode):
         raise ValueError('Node archive must be a regular non-symlink file')
-    if source.stat().st_size != size or digest(source) != sha256:
+    if st.st_size != size or digest(source) != sha256:
         raise ValueError('Node compressed checksum mismatch')
-    with gzip.open(source, 'rb') as stream:
-        if _stream_sha256(stream) != binary_sha256:
-            raise ValueError('Node binary checksum mismatch')
+    try:
+        with gzip.open(source, 'rb') as stream:
+            if _stream_sha256(stream) != binary_sha256:
+                raise ValueError('Node binary checksum mismatch')
+    except (gzip.BadGzipFile, zlib.error, EOFError) as exc:
+        raise ValueError('Corrupt node gzip archive') from exc
     return source
 
 
@@ -176,6 +190,29 @@ def verify_installed_nodes(directory, manifest):
         raise ValueError('Unexpected immutable node release contents')
 
 
+def _release_parent(root, *, create=False):
+    releases_dir = root / 'releases'
+    try:
+        releases_mode = releases_dir.lstat().st_mode
+    except FileNotFoundError:
+        releases_mode = None
+    if releases_mode is not None and not stat.S_ISDIR(releases_mode):
+        raise ValueError('Node release parent must be a non-symlink directory')
+    parent = releases_dir / 'nodes'
+    try:
+        parent_mode = parent.lstat().st_mode
+    except FileNotFoundError:
+        parent_mode = None
+    if parent_mode is None:
+        if not create:
+            return None
+        parent.mkdir(parents=True, exist_ok=True)
+        parent_mode = parent.lstat().st_mode
+    if not stat.S_ISDIR(parent_mode):
+        raise ValueError('Node release parent must be a non-symlink directory')
+    return parent
+
+
 def managed_nodes(root):
     """An existing package pointer is trusted only with its exact immutable manifest."""
     root = Path(root)
@@ -185,8 +222,11 @@ def managed_nodes(root):
     if not pointer.is_symlink():
         return False
     try:
+        parent = _release_parent(root)
+        if parent is None:
+            return False
         directory = pointer.resolve(strict=True)
-        if directory.parent != (root / 'releases/nodes').resolve():
+        if directory.parent != parent.resolve():
             return False
         manifest = json.loads((directory / 'manifest.json').read_text())
         validate_node_manifest(manifest)
@@ -203,10 +243,7 @@ def prepare_nodes(root, staged, manifest):
     validate_node_manifest(manifest)
     if not managed_nodes(root):
         raise RuntimeError('Unmanaged node package directory must remain isolated')
-    parent = root / 'releases/nodes'
-    parent.mkdir(parents=True, exist_ok=True)
-    if not stat.S_ISDIR(parent.lstat().st_mode):
-        raise ValueError('Node release parent must be a non-symlink directory')
+    parent = _release_parent(root, create=True)
     destination = parent / manifest['version']
     temporary = parent / ('.stage-' + manifest['version'])
     if destination.is_symlink() or temporary.is_symlink():
@@ -223,15 +260,22 @@ def prepare_nodes(root, staged, manifest):
             for program, platform, artifact in node_files(manifest):
                 source = verify_archive(staged, artifact)
                 binary = temporary / f'{program}-{platform}'
-                with gzip.open(source, 'rb') as reader, binary.open('wb') as writer:
-                    shutil.copyfileobj(reader, writer)
-                    writer.flush()
-                    os.fsync(writer.fileno())
+                try:
+                    with gzip.open(source, 'rb') as reader, binary.open('wb') as writer:
+                        shutil.copyfileobj(reader, writer)
+                        writer.flush()
+                        os.fsync(writer.fileno())
+                except (gzip.BadGzipFile, zlib.error, EOFError) as exc:
+                    raise ValueError('Corrupt node gzip archive') from exc
                 if digest(binary) != artifact['binary_sha256']:
                     raise ValueError('Extracted node binary checksum mismatch')
                 binary.chmod(0o755)
                 verify_binary(binary, platform, manifest, program)
-                if platform == 'linux-amd64':
+                if program == SANDBOX_INIT:
+                    version = subprocess.check_output([str(binary), 'version'], timeout=20).decode().strip()
+                    if version != f"{SANDBOX_INIT} {manifest['version']}":
+                        raise ValueError('Sandbox helper version differs from its manifest')
+                elif platform == 'linux-amd64':
                     checked = json.loads(subprocess.check_output([str(binary), 'node-update-check'], timeout=20))
                     expected = dict(version=manifest['version'], os='linux', arch='amd64', program=program)
                     # The identity must match exactly; capabilities the node announces beside it
@@ -279,6 +323,12 @@ def activate_nodes(root, destination, manifest, health):
         raise ValueError('Prepared node manifest changed')
     verify_installed_nodes(destination, manifest)
     pointer = root / 'bin/nodes'
+    if SANDBOX_INIT in manifest.get('helpers', {}):
+        # Follow the same atomic package switch. Preserve a separately installed
+        # sibling, and let old releases without a helper use the server fallback.
+        sibling = pointer.parent / SANDBOX_INIT
+        if not sibling.exists() and not sibling.is_symlink():
+            sibling.symlink_to(f'nodes/{SANDBOX_INIT}-linux-amd64')
     next_pointer = root / 'bin/.nodes-next'
     next_pointer.unlink(missing_ok=True)
     next_pointer.symlink_to(destination, target_is_directory=True)
@@ -301,8 +351,8 @@ def prune_nodes(root, keep=3):
     if type(keep) is not int or keep < 1:
         raise ValueError('keep must be a positive integer')
     root = Path(root)
-    parent = root / 'releases/nodes'
-    if not parent.exists() and not parent.is_symlink():
+    parent = _release_parent(root)
+    if parent is None:
         return
     active = (root / 'bin/nodes').resolve()
     versions = sorted((p for p in parent.iterdir() if p.is_dir() and not p.is_symlink()

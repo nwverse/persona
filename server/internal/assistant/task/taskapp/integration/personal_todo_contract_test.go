@@ -35,7 +35,7 @@ func taskModuleService(test *testing.T, store *repositorystore.Store, hub assist
 	}
 	mustSeedSetting(test, store.PutSetting(ctx, db.ModulesSettingKey, switches))
 	mustSeedSetting(test, store.PutSetting(ctx, "assistant", map[string]any{"tasks_kernel": true, "main": "conv1", "machine_id": "server"}))
-	service := assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return store },
+	service := newService(assistant.Options{Hub: hub, Store: func() assistant.Store { return store },
 		ModulesOff: assistant.ReadModuleSwitch(ctx, store, test.Logf)})
 	for id, path := range map[string]string{modapi.PersonalTodosModule: modapi.PersonalTodosPath + "/items", "task-workspace": modapi.TaskWorkspacePath + "/board"} {
 		if slices.Contains(service.Routes(), "GET "+path) != slices.Contains(enabled, id) {
@@ -118,7 +118,7 @@ func TestPersonalTodoIndependentDelegations(test *testing.T) {
 		mustSeedSetting(test, err)
 		return raw
 	}
-	mustSeedSetting(test, database.CreatePersonalTodo(ctx, source, db.PersonalTodoFieldsEdit{MaterialReceipts: receipts("r1")}))
+	mustSeedSetting(test, database.CreatePersonalTodo(ctx, source, &db.PersonalTodoFieldsEdit{MaterialReceipts: receipts("r1")}))
 	type attempt struct {
 		result  modapi.PersonalTodoDelegation
 		created bool
@@ -137,7 +137,7 @@ func TestPersonalTodoIndependentDelegations(test *testing.T) {
 				<-start
 				outcome.err = database.Transaction(ctx, func(tx pgx.Tx) error {
 					var err error
-					outcome.result, outcome.created, err = taskapp.DelegatePersonalTodo(ctx, tx, sourceID, scope, &candidate)
+					outcome.result, outcome.created, err = taskapp.DelegatePersonalTodo(ctx, database, tx, sourceID, scope, &candidate)
 					return err
 				})
 				results <- outcome
@@ -180,7 +180,7 @@ func TestPersonalTodoIndependentDelegations(test *testing.T) {
 	// A selection made before the edit cannot authorize the new materials.
 	stale := todohandoff.NewDelegationScope(db.PersonalTodoLinkKind, sourceID, revision)
 	err = database.Transaction(ctx, func(tx pgx.Tx) error {
-		_, _, err := taskapp.DelegatePersonalTodo(ctx, tx, sourceID, stale, &db.TodoRow{ID: "unused"})
+		_, _, err := taskapp.DelegatePersonalTodo(ctx, database, tx, sourceID, stale, &db.TodoRow{ID: "unused"})
 		return err
 	})
 	if !errors.Is(err, modapi.ErrPersonalTodoConflict) {

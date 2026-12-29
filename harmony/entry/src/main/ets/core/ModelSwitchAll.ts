@@ -3,13 +3,13 @@
  * (#33671, #33740, #33872). Zero ArkUI imports and ArkTS-strict compliant.
  */
 
-export type ModelSwitchSourceGroup = 'launcher' | 'managed' | 'api';
+export type ModelSwitchSourceGroupView = 'launcher' | 'managed' | 'api';
 
-export type ModelSwitchSourceHealth = 'ok' | 'limited' | 'down' | 'unknown';
+export type ModelSwitchSourceHealthView = 'ok' | 'limited' | 'down' | 'unknown';
 
-export type ModelSwitchTargetKind = 'default' | 'override' | 'routine' | 'preset' | 'conversation' | 'unknown';
+export type ModelSwitchTargetKindView = 'default' | 'override' | 'routine' | 'preset' | 'conversation' | 'unknown';
 
-export type ModelSwitchSkipCode =
+export type ModelSwitchSkipCodeView =
   | 'already_matches'
   | 'incompatible'
   | 'read_only'
@@ -24,27 +24,27 @@ export type ModelSwitchSkipCode =
   | 'pinned_conversation'
   | 'unknown';
 
-export interface ModelSwitchSourceModel {
+export interface ModelSwitchSourceModelView {
   readonly id: string;
   readonly name: string;
   readonly efforts: readonly string[];
   readonly defaultEffort: string;
 }
 
-export interface ModelSwitchSource {
+export interface ModelSwitchSourceView {
   readonly provider: string;
   readonly name: string;
-  readonly group: ModelSwitchSourceGroup;
+  readonly group: ModelSwitchSourceGroupView;
   readonly agent: string;
-  readonly health: ModelSwitchSourceHealth;
+  readonly health: ModelSwitchSourceHealthView;
   readonly healthNote: string;
-  readonly models: readonly ModelSwitchSourceModel[];
+  readonly models: readonly ModelSwitchSourceModelView[];
   readonly quotaLeftPercent?: number;
   readonly defaultModel?: string;
   readonly machines?: readonly string[];
 }
 
-export interface ModelInheritanceCounts {
+export interface ModelInheritanceCountsView {
   readonly total: number;
   readonly byRootAssistant: number;
   readonly byRootAgentNew: number;
@@ -53,58 +53,59 @@ export interface ModelInheritanceCounts {
 }
 
 export interface ModelInheritanceCatalogMeta {
+  readonly purposes: readonly ModelPurposeInheritanceView[];
   readonly layoutVersion: number;
   readonly overridesRevision: string;
   readonly overrideWrites: boolean;
   readonly switchAll: boolean;
-  readonly counts: ModelInheritanceCounts;
+  readonly counts: ModelInheritanceCountsView;
 }
 
-export interface ModelSwitchBinding {
+export interface ModelSwitchBindingView {
   readonly provider: string;
   readonly providerName: string;
   readonly model: string;
   readonly effort: string;
 }
 
-export interface ModelSwitchChange {
-  readonly kind: ModelSwitchTargetKind;
+export interface ModelSwitchChangeView {
+  readonly kind: ModelSwitchTargetKindView;
   readonly id: string;
   readonly name: string;
-  readonly before: ModelSwitchBinding;
-  readonly after: ModelSwitchBinding;
-  readonly afterCandidates: readonly ModelSwitchBinding[];
+  readonly before: ModelSwitchBindingView;
+  readonly after: ModelSwitchBindingView;
+  readonly afterCandidates: readonly ModelSwitchBindingView[];
   readonly balanced: boolean;
 }
 
-export type ModelConversationRole = 'main' | 'supervisor' | 'other' | 'unknown';
-export type ModelPickSource = 'app' | 'start' | 'tier' | 'switch' | 'chat' | 'last_good' | 'unknown';
+export type ModelConversationRoleView = 'main' | 'supervisor' | 'other' | 'unknown';
+export type ModelPickSourceView = 'app' | 'start' | 'tier' | 'switch' | 'chat' | 'last_good' | 'unknown';
 
-export interface ModelConversationPick {
+export interface ModelConversationPickView {
   readonly sessionId: string;
   readonly machineId: string;
   readonly title: string;
-  readonly current: ModelSwitchBinding;
-  readonly role: ModelConversationRole;
-  readonly source: ModelPickSource;
+  readonly current: ModelSwitchBindingView;
+  readonly role: ModelConversationRoleView;
+  readonly source: ModelPickSourceView;
   readonly pickedAt: string;
   readonly launcherChange: boolean;
   readonly otherEngine: boolean;
   readonly pinned: boolean;
 }
 
-export interface ModelRoutinePick {
+export interface ModelRoutinePickView {
   readonly taskId: string;
   readonly title: string;
-  readonly current: ModelSwitchBinding;
+  readonly current: ModelSwitchBindingView;
 }
 
-export interface ModelConversationPicks {
-  readonly conversations: readonly ModelConversationPick[];
-  readonly routines: readonly ModelRoutinePick[];
+export interface ModelConversationPicksView {
+  readonly conversations: readonly ModelConversationPickView[];
+  readonly routines: readonly ModelRoutinePickView[];
 }
 
-export interface ModelDirectionPin {
+export interface ModelDirectionPinView {
   readonly directionId: string;
   readonly provider: string;
   readonly model: string;
@@ -112,15 +113,15 @@ export interface ModelDirectionPin {
   readonly updatedAt: string;
 }
 
-export interface ModelDirectionLead {
+export interface ModelDirectionLeadView {
   readonly directionId: string;
   readonly title: string;
   readonly pinned: boolean;
 }
 
-export interface ModelDirectionPins {
-  readonly pins: readonly ModelDirectionPin[];
-  readonly leads: readonly ModelDirectionLead[];
+export interface ModelDirectionPinsView {
+  readonly pins: readonly ModelDirectionPinView[];
+  readonly leads: readonly ModelDirectionLeadView[];
   readonly hasLeadsField: boolean;
 }
 
@@ -135,19 +136,41 @@ export interface DetailedPartitionedModelSwitchSkips {
   readonly otherSkips: readonly ModelSwitchSkippedEntry[];
 }
 
-export type ModelSwitchTiersMode = 'keep_balanced' | 'all';
+export type ModelSwitchTiersModeView = 'keep_balanced' | 'all';
 
 export interface ModelSwitchSourcesSnapshot {
-  readonly sources: readonly ModelSwitchSource[];
+  readonly sources: readonly ModelSwitchSourceView[];
   readonly balanced: boolean;
   readonly backgroundOptIn: boolean;
 }
 
-export interface ModelSwitchSourceTarget {
+export interface ModelSwitchSourceTargetView {
   readonly provider: string;
   readonly model?: string;
   readonly effort?: string;
 }
+
+export type {
+  ModelSwitchSourceGroupView as ModelSwitchSourceGroup,
+  ModelSwitchSourceHealthView as ModelSwitchSourceHealth,
+  ModelSwitchTargetKindView as ModelSwitchTargetKind,
+  ModelSwitchSkipCodeView as ModelSwitchSkipCode,
+  ModelSwitchSourceModelView as ModelSwitchSourceModel,
+  ModelSwitchSourceView as ModelSwitchSource,
+  ModelInheritanceCountsView as ModelInheritanceCounts,
+  ModelSwitchBindingView as ModelSwitchBinding,
+  ModelSwitchChangeView as ModelSwitchChange,
+  ModelConversationRoleView as ModelConversationRole,
+  ModelPickSourceView as ModelPickSource,
+  ModelConversationPickView as ModelConversationPick,
+  ModelRoutinePickView as ModelRoutinePick,
+  ModelConversationPicksView as ModelConversationPicks,
+  ModelDirectionPinView as ModelDirectionPin,
+  ModelDirectionLeadView as ModelDirectionLead,
+  ModelDirectionPinsView as ModelDirectionPins,
+  ModelSwitchTiersModeView as ModelSwitchTiersMode,
+  ModelSwitchSourceTargetView as ModelSwitchSourceTarget
+};
 
 export interface BuildModelSwitchAllRequestOptions {
   readonly provider: string;
@@ -155,22 +178,22 @@ export interface BuildModelSwitchAllRequestOptions {
   readonly dryRun: boolean;
   readonly model?: string;
   readonly effort?: string;
-  readonly sources?: readonly ModelSwitchSourceTarget[];
+  readonly sources?: readonly ModelSwitchSourceTargetView[];
   readonly backgroundOptIn: boolean;
   readonly includeBackground?: boolean;
   readonly includeOverrides?: boolean;
   readonly includeTiers?: boolean;
   readonly tiersOnly?: boolean;
-  readonly tiersMode?: ModelSwitchTiersMode;
+  readonly tiersMode?: ModelSwitchTiersModeView;
   readonly followDefaults?: boolean;
   readonly clearRoutineOverrides?: boolean;
 }
 
 export interface ModelSwitchSkippedEntry {
-  readonly kind: ModelSwitchTargetKind;
+  readonly kind: ModelSwitchTargetKindView;
   readonly id: string;
   readonly name: string;
-  readonly code: ModelSwitchSkipCode;
+  readonly code: ModelSwitchSkipCodeView;
   readonly reason: string;
 }
 
@@ -186,8 +209,8 @@ export interface ModelSwitchAllSummary {
   readonly changesCount: number;
   readonly skipped: readonly ModelSwitchSkippedEntry[];
   readonly undoReceipt: string;
-  readonly changes?: readonly ModelSwitchChange[];
-  readonly conversations?: readonly ModelConversationPick[];
+  readonly changes?: readonly ModelSwitchChangeView[];
+  readonly conversations?: readonly ModelConversationPickView[];
   readonly willCreateProfile?: boolean;
   readonly createdProfile?: boolean;
   readonly activeProfileName?: string;
@@ -217,10 +240,10 @@ function readStrings(raw: Record<string, Object> | undefined, key: string): stri
   return out;
 }
 
-const KNOWN_GROUPS: readonly ModelSwitchSourceGroup[] = ['launcher', 'managed', 'api'];
-const KNOWN_HEALTHS: readonly ModelSwitchSourceHealth[] = ['ok', 'limited', 'down', 'unknown'];
-const KNOWN_KINDS: readonly ModelSwitchTargetKind[] = ['default', 'override', 'routine', 'preset', 'conversation'];
-const KNOWN_SKIP_CODES: readonly ModelSwitchSkipCode[] = [
+const KNOWN_GROUPS: readonly ModelSwitchSourceGroupView[] = ['launcher', 'managed', 'api'];
+const KNOWN_HEALTHS: readonly ModelSwitchSourceHealthView[] = ['ok', 'limited', 'down', 'unknown'];
+const KNOWN_KINDS: readonly ModelSwitchTargetKindView[] = ['default', 'override', 'routine', 'preset', 'conversation'];
+const KNOWN_SKIP_CODES: readonly ModelSwitchSkipCodeView[] = [
   'already_matches',
   'incompatible',
   'read_only',
@@ -235,7 +258,7 @@ const KNOWN_SKIP_CODES: readonly ModelSwitchSkipCode[] = [
   'pinned_conversation'
 ];
 
-export function decodeModelSwitchSkipCode(raw: string): ModelSwitchSkipCode {
+export function decodeModelSwitchSkipCode(raw: string): ModelSwitchSkipCodeView {
   const clean = (raw || '').trim();
   for (let i = 0; i < KNOWN_SKIP_CODES.length; i += 1) {
     if (KNOWN_SKIP_CODES[i] === clean) return KNOWN_SKIP_CODES[i];
@@ -243,21 +266,21 @@ export function decodeModelSwitchSkipCode(raw: string): ModelSwitchSkipCode {
   return 'unknown';
 }
 
-function decodeGroup(raw: string): ModelSwitchSourceGroup {
+function decodeGroup(raw: string): ModelSwitchSourceGroupView {
   for (let i = 0; i < KNOWN_GROUPS.length; i += 1) {
     if (KNOWN_GROUPS[i] === raw) return KNOWN_GROUPS[i];
   }
   return 'api';
 }
 
-function decodeHealth(raw: string): ModelSwitchSourceHealth {
+function decodeHealth(raw: string): ModelSwitchSourceHealthView {
   for (let i = 0; i < KNOWN_HEALTHS.length; i += 1) {
     if (KNOWN_HEALTHS[i] === raw) return KNOWN_HEALTHS[i];
   }
   return 'unknown';
 }
 
-function decodeTargetKind(raw: string): ModelSwitchTargetKind {
+function decodeTargetKind(raw: string): ModelSwitchTargetKindView {
   for (let i = 0; i < KNOWN_KINDS.length; i += 1) {
     if (KNOWN_KINDS[i] === raw) return KNOWN_KINDS[i];
   }
@@ -270,24 +293,24 @@ function readFiniteInt(raw: Record<string, Object> | undefined, key: string): nu
   return typeof value === 'number' && Number.isFinite(value) ? Math.floor(value) : undefined;
 }
 
-const KNOWN_ROLES: readonly ModelConversationRole[] = ['main', 'supervisor', 'other'];
-const KNOWN_PICK_SOURCES: readonly ModelPickSource[] = ['app', 'start', 'tier', 'switch', 'chat', 'last_good'];
+const KNOWN_ROLES: readonly ModelConversationRoleView[] = ['main', 'supervisor', 'other'];
+const KNOWN_PICK_SOURCES: readonly ModelPickSourceView[] = ['app', 'start', 'tier', 'switch', 'chat', 'last_good'];
 
-function decodeRole(raw: string): ModelConversationRole {
+function decodeRole(raw: string): ModelConversationRoleView {
   for (let i = 0; i < KNOWN_ROLES.length; i += 1) {
     if (KNOWN_ROLES[i] === raw) return KNOWN_ROLES[i];
   }
   return 'unknown';
 }
 
-function decodePickSource(raw: string): ModelPickSource {
+function decodePickSource(raw: string): ModelPickSourceView {
   for (let i = 0; i < KNOWN_PICK_SOURCES.length; i += 1) {
     if (KNOWN_PICK_SOURCES[i] === raw) return KNOWN_PICK_SOURCES[i];
   }
   return 'unknown';
 }
 
-function parseBinding(raw: Object | undefined | null): ModelSwitchBinding {
+function parseBinding(raw: Object | undefined | null): ModelSwitchBindingView {
   const rec = asRecord(raw);
   return {
     provider: readText(rec, 'provider'),
@@ -297,7 +320,7 @@ function parseBinding(raw: Object | undefined | null): ModelSwitchBinding {
   };
 }
 
-function parseConversationPick(raw: Object | undefined | null): ModelConversationPick | null {
+function parseConversationPick(raw: Object | undefined | null): ModelConversationPickView | null {
   const rec = asRecord(raw);
   if (!rec) return null;
   const sessionId = readText(rec, 'session_id');
@@ -317,33 +340,235 @@ function parseConversationPick(raw: Object | undefined | null): ModelConversatio
   };
 }
 
-/** Parses `inheritance` metadata attached to `GET /api/v1/model-config` (`model-inheritance.schema.json`). */
-export function parseModelInheritanceCatalog(raw: Object | undefined | null): ModelInheritanceCatalogMeta | null {
+export type ModelInheritanceKindView = 'root' | 'child' | 'independent' | 'read_only';
+export type ModelInheritanceStateView = 'default' | 'inherited' | 'overridden' | 'disabled';
+
+export interface ModelResetResolvedView extends ModelSwitchBindingView {
+  readonly modelName: string;
+  readonly planner: string;
+  readonly executor: string;
+}
+
+export interface ModelInheritanceResetView {
+  readonly targetId: string;
+  readonly targetKind: 'purpose' | 'plugin_default';
+  readonly compatible: boolean | null;
+  readonly effectiveResolved: ModelResetResolvedView;
+  readonly reasonCode: string;
+  readonly reason: string;
+}
+
+export interface ModelPurposeInheritanceView {
+  readonly id: string;
+  readonly name: string;
+  readonly kind: ModelInheritanceKindView;
+  readonly rootId: string;
+  readonly parentId: string;
+  readonly modelState: ModelInheritanceStateView;
+  readonly overriddenFields: readonly string[];
+  readonly reset: ModelInheritanceResetView | null;
+}
+
+export type ModelOverrideScopeKindView = 'all' | 'root' | 'purpose' | 'plugins';
+export interface ModelOverrideScopeView {
+  readonly kind: ModelOverrideScopeKindView;
+  readonly id?: string;
+}
+
+export interface ModelOverridePlannedView {
+  readonly id: string;
+  readonly targetId: string;
+  readonly effectiveResolved: ModelResetResolvedView;
+  readonly reasonCode: string;
+  readonly reason: string;
+}
+
+export interface ModelOverrideSkippedView {
+  readonly id: string;
+  readonly code: string;
+  readonly reason: string;
+  readonly plugins: readonly string[];
+}
+
+export interface ModelOverrideAppliedView {
+  readonly id: string;
+  readonly afterRevision: number;
+}
+
+export interface ModelOverrideResetResultView {
+  readonly revision: string;
+  readonly planned: readonly ModelOverridePlannedView[];
+  readonly skipped: readonly ModelOverrideSkippedView[];
+  readonly applied: readonly ModelOverrideAppliedView[];
+  readonly unchanged: readonly string[];
+  readonly counts: ModelInheritanceCountsView;
+  readonly undoReceipt: string;
+}
+
+export interface ModelOverrideRestoreResultView {
+  readonly revision: string;
+  readonly restored: readonly ModelOverrideAppliedView[];
+  readonly counts: ModelInheritanceCountsView;
+}
+
+function parseCounts(raw: Object | undefined): ModelInheritanceCountsView | null {
   const rec = asRecord(raw);
   if (!rec) return null;
-  const layoutVersion = readFiniteInt(rec, 'layout_version');
-  const overridesRevision = readText(rec, 'overrides_revision');
-  const countsRec = asRecord(rec['counts']);
-  if (layoutVersion !== 1 || !overridesRevision || !countsRec) return null;
-  const byRoot = asRecord(countsRec['by_root']);
+  const byRoot = asRecord(rec['by_root']);
   return {
-    layoutVersion: layoutVersion,
-    overridesRevision: overridesRevision,
-    overrideWrites: rec['override_writes'] === true,
-    switchAll: rec['switch_all'] === true,
-    counts: {
-      total: Math.max(0, readFiniteInt(countsRec, 'total') ?? 0),
-      byRootAssistant: Math.max(0, readFiniteInt(byRoot, 'assistant') ?? 0),
-      byRootAgentNew: Math.max(0, readFiniteInt(byRoot, 'agent.new') ?? 0),
-      byRootKb: Math.max(0, readFiniteInt(byRoot, 'kb') ?? 0),
-      plugins: Math.max(0, readFiniteInt(countsRec, 'plugins') ?? 0)
-    }
+    total: Math.max(0, readFiniteInt(rec, 'total') ?? 0),
+    byRootAssistant: Math.max(0, readFiniteInt(byRoot, 'assistant') ?? 0),
+    byRootAgentNew: Math.max(0, readFiniteInt(byRoot, 'agent.new') ?? 0),
+    byRootKb: Math.max(0, readFiniteInt(byRoot, 'kb') ?? 0),
+    plugins: Math.max(0, readFiniteInt(rec, 'plugins') ?? 0)
   };
+}
+
+function parseResolved(raw: Object): ModelResetResolvedView {
+  const rec = asRecord(raw);
+  const orchestrator = asRecord(rec?.['orchestrator']);
+  const binding = parseBinding(raw);
+  return {
+    provider: binding.provider, providerName: binding.providerName, model: binding.model, effort: binding.effort,
+    modelName: readText(rec, 'model_name'), planner: readText(orchestrator, 'planner'), executor: readText(orchestrator, 'executor')
+  };
+}
+
+function parseReset(raw: Object): ModelInheritanceResetView | null {
+  const rec = asRecord(raw);
+  const targetKind = readText(rec, 'target_kind');
+  const targetId = readText(rec, 'target_id');
+  if (!rec || !targetId || (targetKind !== 'purpose' && targetKind !== 'plugin_default') || !asRecord(rec['effective_resolved'])) return null;
+  const compatible = rec['compatible'];
+  return {
+    targetId: targetId, targetKind: targetKind, compatible: typeof compatible === 'boolean' ? compatible : null,
+    effectiveResolved: parseResolved(rec['effective_resolved']), reasonCode: readText(rec, 'reason_code'), reason: readText(rec, 'reason')
+  };
+}
+
+export function parseModelPurposeInheritance(raw: Object): ModelPurposeInheritanceView | null {
+  const purpose = asRecord(raw);
+  const rec = asRecord(purpose?.['inheritance']);
+  const id = readText(purpose, 'id');
+  const kind = readText(rec, 'kind');
+  const state = readText(rec, 'model_state');
+  if (!rec || !id || !Array.isArray(rec['overridden_fields'])) return null;
+  if (kind !== 'root' && kind !== 'child' && kind !== 'independent' && kind !== 'read_only') return null;
+  if (state !== 'default' && state !== 'inherited' && state !== 'overridden' && state !== 'disabled') return null;
+  return {
+    id: id, name: readText(purpose, 'name') || id, kind: kind, modelState: state,
+    parentId: readText(rec, 'parent_id'), rootId: readText(rec, 'root_id'),
+    overriddenFields: readStrings(rec, 'overridden_fields'), reset: parseReset(rec['reset'])
+  };
+}
+
+/** The opt-in catalog exposes versioned fields at the top level. Also accept the older wrapped snapshot. */
+export function parseModelInheritanceCatalog(raw: Object | undefined | null): ModelInheritanceCatalogMeta | null {
+  const body = asRecord(raw);
+  if (!body) return null;
+  const rec = body['layout_version'] === undefined ? asRecord(body['inheritance']) : body;
+  if (!rec || rec['layout_version'] !== 1) return null;
+  const overridesRevision = readText(rec, 'overrides_revision');
+  const counts = parseCounts(rec['counts']);
+  if (!overridesRevision || !counts) return null;
+  const purposes: ModelPurposeInheritanceView[] = [];
+  if (Array.isArray(body['purposes'])) {
+    for (const rawPurpose of body['purposes'] as Object[]) {
+      const purpose = parseModelPurposeInheritance(rawPurpose);
+      if (purpose) purposes.push(purpose);
+    }
+  }
+  return {
+    layoutVersion: 1, overridesRevision: overridesRevision, overrideWrites: rec['override_writes'] === true,
+    switchAll: rec['switch_all'] === true, counts: counts, purposes: purposes
+  };
+}
+
+export function buildModelOverrideResetRequest(scope: ModelOverrideScopeView, revision: string, dryRun: boolean): Record<string, Object> | null {
+  if (!revision.trim()) return null;
+  const target: Record<string, Object> = { kind: scope.kind };
+  if (scope.kind === 'root' || scope.kind === 'purpose') {
+    if (!scope.id || !scope.id.trim()) return null;
+    if (scope.kind === 'root' && !['assistant', 'agent.new', 'kb'].includes(scope.id)) return null;
+    target['id'] = scope.id;
+  } else if (scope.kind !== 'all' && scope.kind !== 'plugins') return null;
+  return { scope: target, expected_revision: revision, dry_run: dryRun };
+}
+
+function parseApplied(rows: Object[]): ModelOverrideAppliedView[] | null {
+  const result: ModelOverrideAppliedView[] = [];
+  for (const raw of rows) {
+    const row = asRecord(raw);
+    const id = readText(row, 'id');
+    const revision = readFiniteInt(row, 'after_revision');
+    if (!id || !revision || revision < 1) return null;
+    result.push({ id: id, afterRevision: revision });
+  }
+  return result;
+}
+
+export function parseModelOverrideResetResult(raw: Object): ModelOverrideResetResultView | null {
+  const rec = asRecord(raw);
+  const revision = readText(rec, 'revision');
+  const counts = parseCounts(rec?.['counts']);
+  if (!rec || !revision || !counts || !Array.isArray(rec['planned']) || !Array.isArray(rec['applied']) ||
+    !Array.isArray(rec['skipped']) || !Array.isArray(rec['unchanged'])) return null;
+  const applied = parseApplied(rec['applied'] as Object[]);
+  if (!applied) return null;
+  const planned: ModelOverridePlannedView[] = [];
+  const skipped: ModelOverrideSkippedView[] = [];
+  for (const rawPlan of rec['planned'] as Object[]) {
+    const row = asRecord(rawPlan);
+    const id = readText(row, 'id');
+    const targetId = readText(row, 'target_id');
+    if (!row || !id || !targetId || !asRecord(row['effective_resolved'])) return null;
+    planned.push({ id: id, targetId: targetId, effectiveResolved: parseResolved(row['effective_resolved']),
+      reasonCode: readText(row, 'reason_code'), reason: readText(row, 'reason') });
+  }
+  for (const rawSkip of rec['skipped'] as Object[]) {
+    const row = asRecord(rawSkip);
+    const id = readText(row, 'id');
+    if (!id) return null;
+    skipped.push({ id: id, code: readText(row, 'code'), reason: readText(row, 'reason'), plugins: readStrings(row, 'plugins') });
+  }
+  return { revision: revision, planned: planned, applied: applied, skipped: skipped,
+    unchanged: readStrings(rec, 'unchanged'), counts: counts, undoReceipt: readText(rec, 'undo_receipt') };
+}
+
+export function parseModelOverrideRestoreResult(raw: Object): ModelOverrideRestoreResultView | null {
+  const rec = asRecord(raw);
+  const revision = readText(rec, 'revision');
+  const counts = parseCounts(rec?.['counts']);
+  if (!rec || !revision || !counts || !Array.isArray(rec['restored'])) return null;
+  const restored = parseApplied(rec['restored'] as Object[]);
+  return restored ? { revision: revision, restored: restored, counts: counts } : null;
+}
+
+export function parseFollowAcrossAgents(raw: Object, manager: string): boolean | null {
+  const rec = asRecord(raw);
+  const owner = readText(rec, 'manager');
+  if (owner && manager && manager !== owner) return null;
+  const setting = rec?.['follow_defaults_across_agents'];
+  return typeof setting === 'boolean' ? setting : null;
+}
+
+export function buildFollowAcrossAgentsRequest(on: boolean): Record<string, Object> {
+  return { follow_defaults_across_agents: on };
+}
+
+export function countPinnedSkips(rows: readonly ModelSwitchSkippedEntry[]): PinnedTargetCounts {
+  let directions = 0;
+  let conversations = 0;
+  for (const row of rows) {
+    if (row.code === 'pinned_direction') directions += 1;
+    if (row.code === 'pinned_conversation') conversations += 1;
+  }
+  return { directions: directions, conversations: conversations };
 }
 
 export function parseModelSwitchSources(raw: Object | undefined | null): ModelSwitchSourcesSnapshot {
   const rec = asRecord(raw);
-  const sources: ModelSwitchSource[] = [];
+  const sources: ModelSwitchSourceView[] = [];
   if (rec && Array.isArray(rec['sources'])) {
     const rows = rec['sources'] as Object[];
     for (let i = 0; i < rows.length; i += 1) {
@@ -351,7 +576,7 @@ export function parseModelSwitchSources(raw: Object | undefined | null): ModelSw
       if (!s) continue;
       const provider = readText(s, 'provider');
       if (!provider) continue;
-      const models: ModelSwitchSourceModel[] = [];
+      const models: ModelSwitchSourceModelView[] = [];
       if (Array.isArray(s['models'])) {
         const rawModels = s['models'] as Object[];
         for (let j = 0; j < rawModels.length; j += 1) {
@@ -483,7 +708,7 @@ export function parseModelSwitchAllResult(raw: Object | undefined | null): Model
       });
     }
   }
-  const changes: ModelSwitchChange[] = [];
+  const changes: ModelSwitchChangeView[] = [];
   if (rec && Array.isArray(rec['changes'])) {
     const rawChanges = rec['changes'] as Object[];
     for (let i = 0; i < rawChanges.length; i += 1) {
@@ -491,7 +716,7 @@ export function parseModelSwitchAllResult(raw: Object | undefined | null): Model
       if (!item) continue;
       const id = readText(item, 'id');
       if (!id) continue;
-      const afterCandidates: ModelSwitchBinding[] = [];
+      const afterCandidates: ModelSwitchBindingView[] = [];
       if (Array.isArray(item['after_candidates'])) {
         const rawCands = item['after_candidates'] as Object[];
         for (let j = 0; j < rawCands.length; j += 1) {
@@ -509,7 +734,7 @@ export function parseModelSwitchAllResult(raw: Object | undefined | null): Model
       });
     }
   }
-  const conversations: ModelConversationPick[] = [];
+  const conversations: ModelConversationPickView[] = [];
   if (rec && Array.isArray(rec['conversations'])) {
     const rawConvs = rec['conversations'] as Object[];
     for (let i = 0; i < rawConvs.length; i += 1) {
@@ -533,9 +758,9 @@ export function parseModelSwitchAllResult(raw: Object | undefined | null): Model
   };
 }
 
-export function parseModelDirectionPins(raw: Object | undefined | null): ModelDirectionPins {
+export function parseModelDirectionPins(raw: Object | undefined | null): ModelDirectionPinsView {
   const rec = asRecord(raw);
-  const pins: ModelDirectionPin[] = [];
+  const pins: ModelDirectionPinView[] = [];
   if (rec && Array.isArray(rec['pins'])) {
     const rawPins = rec['pins'] as Object[];
     for (let i = 0; i < rawPins.length; i += 1) {
@@ -554,7 +779,7 @@ export function parseModelDirectionPins(raw: Object | undefined | null): ModelDi
     }
   }
   const hasLeadsField = Boolean(rec && Array.isArray(rec['leads']));
-  const leads: ModelDirectionLead[] = [];
+  const leads: ModelDirectionLeadView[] = [];
   if (hasLeadsField && rec) {
     const rawLeads = rec['leads'] as Object[];
     for (let i = 0; i < rawLeads.length; i += 1) {
@@ -572,9 +797,9 @@ export function parseModelDirectionPins(raw: Object | undefined | null): ModelDi
   return { pins: pins, leads: leads, hasLeadsField: hasLeadsField };
 }
 
-export function parseModelConversationPicks(raw: Object | undefined | null): ModelConversationPicks {
+export function parseModelConversationPicks(raw: Object | undefined | null): ModelConversationPicksView {
   const rec = asRecord(raw);
-  const conversations: ModelConversationPick[] = [];
+  const conversations: ModelConversationPickView[] = [];
   if (rec && Array.isArray(rec['conversations'])) {
     const rawConvs = rec['conversations'] as Object[];
     for (let i = 0; i < rawConvs.length; i += 1) {
@@ -582,7 +807,7 @@ export function parseModelConversationPicks(raw: Object | undefined | null): Mod
       if (pick) conversations.push(pick);
     }
   }
-  const routines: ModelRoutinePick[] = [];
+  const routines: ModelRoutinePickView[] = [];
   if (rec && Array.isArray(rec['routines'])) {
     const rawRoutines = rec['routines'] as Object[];
     for (let i = 0; i < rawRoutines.length; i += 1) {
@@ -621,11 +846,11 @@ export function buildModelOverrideRestoreRequest(undoReceipt: string): Record<st
 
 /** Balanced pool requires 2–3 distinct known sources with at least 2 launcher or managed sources. */
 export function isBalancedSelectionValid(
-  sources: readonly ModelSwitchSource[],
-  picks: readonly ModelSwitchSourceTarget[]
+  sources: readonly ModelSwitchSourceView[],
+  picks: readonly ModelSwitchSourceTargetView[]
 ): boolean {
   if (picks.length < 2 || picks.length > 3) return false;
-  const byProvider: Map<string, ModelSwitchSource> = new Map<string, ModelSwitchSource>();
+  const byProvider: Map<string, ModelSwitchSourceView> = new Map<string, ModelSwitchSourceView>();
   for (let i = 0; i < sources.length; i += 1) {
     byProvider.set(sources[i].provider, sources[i]);
   }
@@ -646,8 +871,8 @@ export function isBalancedSelectionValid(
 
 /** Counts active pinned direction leads and pinned ordinary conversations (excluding pinned leads). */
 export function countPinnedTargets(
-  pins: ModelDirectionPins | null,
-  picks: ModelConversationPicks | null
+  pins: ModelDirectionPinsView | null,
+  picks: ModelConversationPicksView | null
 ): PinnedTargetCounts {
   const activeLeads: Map<string, boolean> | null = pins && pins.hasLeadsField ? new Map<string, boolean>() : null;
   if (activeLeads !== null && pins) {

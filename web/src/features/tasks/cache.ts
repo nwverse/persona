@@ -4,9 +4,11 @@
 
 import { onCredentialChange } from "../../lib/api";
 import { defaultManager } from "../../lib/manager-choice";
+import { forgetScopedTaskMembership } from "../../lib/task-conversation-memberships";
 import type {
   CoreTaskPhase,
   CoreTaskWait,
+  TaskDetailRow,
   TaskDetailsResponse,
   TaskListCounts,
   TaskSummary,
@@ -34,8 +36,12 @@ function scopeManagerOf(scopeKey: string): string {
 }
 
 export interface TaskListCacheEntry {
+  /** Requested projection; a cursor and its validator cannot cross this boundary. */
+  includeOwnerRows?: boolean;
   tasks: TaskSummary[];
   counts: TaskListCounts;
+  /** Number of cursor pages currently visible in this scope. */
+  pages?: number;
   nextCursor?: string;
   etag?: string;
   revision?: string;
@@ -86,9 +92,11 @@ export function getCachedTaskList(
   manager?: string,
   filter?: TaskListFilter | TaskListApiFilter,
   search?: string,
+  includeOwnerRows?: boolean,
 ): TaskListCacheEntry | undefined {
   if (filter !== undefined) {
-    return listCache.get(listScopeKey(manager, filter, search));
+    const entry = listCache.get(listScopeKey(manager, filter, search));
+    return includeOwnerRows === undefined || Boolean(entry?.includeOwnerRows) === includeOwnerRows ? entry : undefined;
   }
   const exact = listCache.get(listScopeKey(manager));
   if (exact) return exact;
@@ -102,11 +110,12 @@ export function getCachedTaskList(
 }
 
 /** Returns the most recently fetched task counts across any cached tab for a manager scope. */
-export function getCachedTaskCounts(manager?: string): TaskListCounts | undefined {
+export function getCachedTaskCounts(manager?: string, includeOwnerRows?: boolean): TaskListCounts | undefined {
   const targetManager = manager?.trim() || "";
   let latest: TaskListCacheEntry | undefined;
   for (const [scopeKey, entry] of listCache) {
     if (scopeManagerOf(scopeKey) !== targetManager) continue;
+    if (includeOwnerRows !== undefined && Boolean(entry.includeOwnerRows) !== includeOwnerRows) continue;
     if (!latest || entry.fetchedAt > latest.fetchedAt) latest = entry;
   }
   return latest?.counts;
@@ -123,7 +132,7 @@ export function setCachedTaskList(
   let next = entry;
   if (mode === "append") {
     const prev = listCache.get(key);
-    if (prev) {
+    if (prev && Boolean(prev.includeOwnerRows) === Boolean(entry.includeOwnerRows)) {
       const seen = new Set(prev.tasks.map((item) => taskCompositeKey(item.manager, item.id)));
       const merged = [...prev.tasks];
       for (const row of entry.tasks) {
@@ -136,8 +145,9 @@ export function setCachedTaskList(
       next = {
         ...entry,
         tasks: merged,
-        // Keep the first page's ETag/revision for revalidation, update cursor to latest page.
-        etag: prev.etag ?? entry.etag,
+        pages: (prev.pages ?? 1) + 1,
+        // A page validator cannot cover the combined list, even if only a later page changed.
+        etag: undefined,
         revision: entry.revision ?? prev.revision,
       };
     }
@@ -179,6 +189,49 @@ export function getCachedTaskDetail(manager: string | undefined, id: string): Ta
   return detailCache.get(taskCompositeKey(manager, id));
 }
 
+/** Projects the authoritative `TaskSummary` embedded in `TaskDetailRow` onto a clean list cache row. */
+function projectDetailToTaskSummary(existing: TaskSummary, task: TaskDetailRow): TaskSummary {
+  const next: TaskSummary = {
+    id: task.id,
+    manager: task.manager,
+    title: task.title,
+    phase: task.phase,
+    updated_at: task.updated_at,
+  };
+
+  if (task.wait !== undefined) next.wait = task.wait;
+  if (task.idle !== undefined) next.idle = task.idle;
+  if (task.working !== undefined) next.working = task.working;
+  if (task.needs !== undefined) next.needs = task.needs;
+  if (task.freshness !== undefined) next.freshness = task.freshness;
+  if (task.freshness_reason !== undefined) next.freshness_reason = task.freshness_reason;
+  if (task.freshness_checked_at !== undefined) next.freshness_checked_at = task.freshness_checked_at;
+  if (task.story_progress !== undefined) next.story_progress = task.story_progress;
+  if (task.role_pipeline !== undefined) next.role_pipeline = task.role_pipeline;
+  const createdAt = task.created_at || existing.created_at;
+  if (createdAt) next.created_at = createdAt;
+  if (task.done_by) next.done_by = task.done_by;
+  if (task.done_reason) next.done_reason = task.done_reason;
+  if (task.cancelled_reason) next.cancelled_reason = task.cancelled_reason;
+  if (typeof task.reopened_at === "string" && task.reopened_at) next.reopened_at = task.reopened_at;
+  if (typeof task.done_at === "string" && task.done_at) next.done_at = task.done_at;
+  if (typeof task.cancelled_at === "string" && task.cancelled_at) next.cancelled_at = task.cancelled_at;
+  if (task.due_at) next.due_at = task.due_at;
+  if (typeof task.seen_at === "string" && task.seen_at) next.seen_at = task.seen_at;
+  if (task.part_of) next.part_of = task.part_of;
+  if (task.project) next.project = task.project;
+  if (task.effective_direction_id) next.effective_direction_id = task.effective_direction_id;
+  if (task.effective_direction_name) next.effective_direction_name = task.effective_direction_name;
+  if (task.origin) next.origin = task.origin as TaskSummary["origin"];
+  if (task.supervisor) next.supervisor = task.supervisor as TaskSummary["supervisor"];
+  if (task.ask_pending !== undefined) next.ask_pending = task.ask_pending;
+  if (task.quiet) next.quiet = true;
+  if (task.priority !== undefined) next.priority = task.priority;
+  if (task.failed_start_superseded !== undefined) next.failed_start_superseded = task.failed_start_superseded;
+
+  return next;
+}
+
 export function setCachedTaskDetail(
   manager: string | undefined,
   id: string,
@@ -194,19 +247,12 @@ export function setCachedTaskDetail(
     fetchedAt: Date.now(),
   };
   detailCache.set(key, entry);
-  // Keep any matching summary row in sync with fresh title/phase/wait/updated_at.
+  // Keep any matching summary row in sync with the authoritative TaskSummary embedded in detail.task.
   for (const [scopeKey, cachedList] of listCache) {
     const idx = cachedList.tasks.findIndex((row) => taskCompositeKey(row.manager, row.id) === key);
     if (idx >= 0) {
       const updatedTasks = cachedList.tasks.slice();
-      updatedTasks[idx] = {
-        id: detail.task.id,
-        manager: detail.task.manager,
-        title: detail.task.title,
-        phase: detail.task.phase,
-        updated_at: detail.task.updated_at,
-        ...(detail.task.wait ? { wait: detail.task.wait } : {}),
-      };
+      updatedTasks[idx] = projectDetailToTaskSummary(cachedList.tasks[idx]!, detail.task);
       listCache.set(scopeKey, { ...cachedList, tasks: updatedTasks });
     }
   }
@@ -283,6 +329,8 @@ export function applyTaskWrittenToCache(written: TaskWritten): void {
 }
 
 export function removeTaskFromCache(manager: string | undefined, id: string): void {
+  // This is the task-detail delete path; the derived-conversation overlay is keyed by task ID, not manager.
+  forgetScopedTaskMembership(id);
   const key = taskCompositeKey(manager, id);
   detailCache.delete(key);
   const affectedManager = manager?.trim() || "";

@@ -1,6 +1,7 @@
 package approvaldurable
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,11 +21,13 @@ import (
 
 type sendFactMemStore struct {
 	*platformtest.MemStore
-	mu      sync.Mutex
-	seq     int64
-	rows    []db.SentAsUser
-	claims  map[string]string
-	aliases []db.OutboundTargetAlias
+	mu             sync.Mutex
+	seq            int64
+	rows           []db.SentAsUser
+	claims         map[string]string
+	aliases        []db.OutboundTargetAlias
+	queryFactCalls int
+	forceStallOnce bool
 }
 
 func newSendFactMemStore() *sendFactMemStore {
@@ -211,6 +214,7 @@ func (s *sendFactMemStore) QuerySendFacts(_ context.Context, q db.SendFactQuery)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.queryFactCalls++
 	acct := strings.TrimSpace(q.AccountScope)
 	var out []db.SentAsUser
 	for _, r := range s.rows {
@@ -224,8 +228,17 @@ func (s *sendFactMemStore) QuerySendFacts(_ context.Context, q db.SendFactQuery)
 		if q.ExcludeRecalled && r.RecalledAt != nil {
 			continue
 		}
-		if q.AfterSettledSeq > 0 {
-			if fact.Outcome() == connectorwire.SendFactOutcomePending || fact.SettledSeq() <= q.AfterSettledSeq {
+		if q.AfterSettledSeq > 0 || q.AfterRowID > 0 {
+			if fact.Outcome() == connectorwire.SendFactOutcomePending {
+				continue
+			}
+			seq := fact.SettledSeq()
+			afterSeq := max(q.AfterSettledSeq, 0)
+			if q.AfterRowID > 0 {
+				if seq < afterSeq || (seq == afterSeq && r.ID <= q.AfterRowID) {
+					continue
+				}
+			} else if seq <= afterSeq {
 				continue
 			}
 		}
@@ -244,13 +257,21 @@ func (s *sendFactMemStore) QuerySendFacts(_ context.Context, q db.SendFactQuery)
 				if f.Thread != "" && fact.Thread() != f.Thread {
 					continue
 				}
-				if acct != "" {
+				targetAcct := strings.TrimSpace(f.AccountScope)
+				if targetAcct == "" {
+					targetAcct = acct
+				}
+				if targetAcct != "" {
 					rowAcct := fact.AccountScope()
-					if f.AllowDefaultAccount && acct != "default" {
-						if rowAcct != acct && rowAcct != "" && rowAcct != "default" {
+					if f.AllowDefaultAccount {
+						if targetAcct == "default" {
+							if rowAcct != "" && rowAcct != "default" {
+								continue
+							}
+						} else if rowAcct != targetAcct && rowAcct != "" && rowAcct != "default" {
 							continue
 						}
-					} else if rowAcct != acct {
+					} else if rowAcct != targetAcct {
 						continue
 					}
 				}
@@ -264,6 +285,26 @@ func (s *sendFactMemStore) QuerySendFacts(_ context.Context, q db.SendFactQuery)
 			continue
 		}
 		out = append(out, r)
+	}
+	slices.SortFunc(out, func(a, b db.SentAsUser) int {
+		if c := cmp.Compare(SendFactFromRow(a).SettledSeq(), SendFactFromRow(b).SettledSeq()); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+	if q.NewestFirst {
+		slices.Reverse(out)
+		if q.Limit > 0 && len(out) > q.Limit {
+			out = out[:q.Limit]
+		}
+		slices.Reverse(out)
+	} else if q.Limit > 0 && len(out) > q.Limit {
+		out = out[:q.Limit]
+	}
+	if s.forceStallOnce && q.Limit > 0 && len(out) > 0 {
+		s.forceStallOnce = false
+		out[len(out)-1].SettledSeq = max(q.AfterSettledSeq, 0)
+		out[len(out)-1].ID = q.AfterRowID
 	}
 	return out, nil
 }
@@ -341,6 +382,30 @@ func (s *sendFactMemStore) ExpandOutboundTargetAliases(_ context.Context, accoun
 		} else if e.Right == endpoint && !slices.Contains(out, e.Left) {
 			out = append(out, e.Left)
 		}
+	}
+	return out, nil
+}
+
+func (s *sendFactMemStore) ExpandOutboundTargetAliasesForDefaultAccount(_ context.Context, kind connectorwire.TargetKind, connector, target, thread string) ([]db.OutboundTargetAlias, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !kind.Valid() || strings.TrimSpace(connector) == "" || strings.TrimSpace(target) == "" {
+		return nil, db.ErrInvalidTargetAlias
+	}
+	endpoint := db.OutboundTargetAliasEndpoint{Connector: connector, Target: target, Thread: thread}
+	var out []db.OutboundTargetAlias
+	distinct := map[string]bool{}
+	for _, e := range s.aliases {
+		if e.AccountScope == "" || e.AccountScope == "default" || e.Kind != kind || e.Status != connectorwire.AliasStatusActive {
+			continue
+		}
+		if e.Left == endpoint || e.Right == endpoint {
+			distinct[e.AccountScope] = true
+			out = append(out, e)
+		}
+	}
+	if len(distinct) != 1 {
+		return nil, nil
 	}
 	return out, nil
 }
@@ -731,5 +796,55 @@ func TestTargetAliasesQuerySendFactsAndWatermarkSeam(t *testing.T) {
 	globalSeq, err := comp.CurrentGlobalSeq(ctx)
 	if err != nil || globalSeq != idThreadAcct1 {
 		t.Fatalf("CurrentGlobalSeq = %d, want %d", globalSeq, idThreadAcct1)
+	}
+}
+
+// Force a settlement failure without disturbing the write-ahead intent.
+type groupBotClaimStore struct {
+	*sendFactMemStore
+	failRelease bool
+}
+
+func (s *groupBotClaimStore) SettleSend(ctx context.Context, id, state string) error {
+	if state == "" && s.failRelease {
+		return errors.New("claim release failed")
+	}
+	return s.sendFactMemStore.SettleSend(ctx, id, state)
+}
+
+func TestGroupBotOwnerReviewRequiresReleasedClaim(t *testing.T) {
+	for _, tc := range []struct {
+		name, wantState           string
+		recoverFirst, failRelease bool
+	}{
+		{name: "refusal recorded and released"},
+		{name: "recovery already settled the row", recoverFirst: true, wantState: db.SendStateUnknown},
+		{name: "claim release failed", failRelease: true, wantState: db.SendStateSending},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newFakeHost(t)
+			st := &groupBotClaimStore{newSendFactMemStore(), tc.failRelease}
+			h.SetStore(st)
+			c := New(h)
+			const claim = "outbound-audit:send-group"
+			const sender = "larkcli:bot:builtin:0123456789abcdef0123456789abcdef"
+			req := NewAuditedSendRequest("larkcli", "oc_group", "Update", "Update", "send-group", 4000, nil).
+				WithApproval(outboundvoice.NewOutboundEventID(), "grant", "standing_authorization", "", "assistant_message", "bot", "machine", "session", "", "", sender, "", "", "", "", "", false).
+				WithHooks(nil, nil, errors.New("unrecorded"), ErrAlreadyAttempted, nil)
+			_, err := c.ExecuteAuditedSend(t.Context(), req, func(string) (AuditedSendSettlement, error) {
+				if tc.recoverFirst {
+					if _, changed, err := st.ReconcilePendingSentAsUser(t.Context(), st.rows[0].ID, claim); err != nil || !changed {
+						t.Fatalf("recover pending intent: changed=%t err=%v", changed, err)
+					}
+				}
+				return NewAuditedSendSettlement(false, "", "", nil, string(connectorwire.SendFactOutcomeUnavailable), true), errors.New("unavailable")
+			})
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			if err == nil || st.claims[claim] != tc.wantState || errors.Is(err, ErrGroupBotReviewRequired) != (tc.wantState == "") ||
+				errors.Is(err, ErrAlreadyAttempted) != tc.recoverFirst {
+				t.Fatalf("claim=%q err=%v", st.claims[claim], err)
+			}
+		})
 	}
 }

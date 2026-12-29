@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -26,7 +27,7 @@ func (p personalTodoPort) HandoffOffers(ctx context.Context, id modapi.PersonalT
 		return modapi.PersonalTodoHandoffOffers{}, err
 	}
 	cfg := p.s.settings(ctx)
-	h := p.s.handoffTargets(ctx, cfg, nil)
+	h, _ := p.s.collectHandoffTargets(ctx, cfg, nil, false)
 	offers := h.Targets(allConversations)
 	lang := i18n.From(ctx).Or(p.s.lang(ctx))
 	offers.Presets = []assistantwire.InboxHandoffPreset{
@@ -53,8 +54,8 @@ func (p personalTodoPort) Handoff(ctx context.Context, id modapi.PersonalTodoID,
 	if err != nil {
 		return modapi.PersonalTodoHandoffResult{}, err
 	}
-	store, ok := p.s.store().(personalTodoStore)
-	if !ok {
+	store := p.s.personalStore()
+	if store == nil {
 		return modapi.PersonalTodoHandoffResult{}, modapi.ErrPersonalTodoUnavailable
 	}
 
@@ -87,7 +88,7 @@ func personalTodoHandoffInput(id modapi.PersonalTodoID, in modapi.PersonalTodoHa
 	return text, to, namedClientID("personal todo handoff\n" + string(id) + "\n" + key), nil
 }
 
-func (p personalTodoPort) deliverHandoff(ctx context.Context, store personalTodoStore, item modapi.PersonalTodo, text string, to db.PersonalTodoHandoff, op string) (modapi.PersonalTodoHandoffResult, error) {
+func (p personalTodoPort) deliverHandoff(ctx context.Context, store db.PersonalTodoStore, item modapi.PersonalTodo, text string, to db.PersonalTodoHandoff, op string) (modapi.PersonalTodoHandoffResult, error) {
 	id := string(item.ID)
 	receipt, err := store.PersonalTodoHandoffReceipt(ctx, id, op)
 	if err != nil {
@@ -125,7 +126,7 @@ func (p personalTodoPort) deliverHandoff(ctx context.Context, store personalTodo
 			return modapi.PersonalTodoHandoffResult{}, fmt.Errorf("%w: %w", modapi.ErrPersonalTodoDelivery, err)
 		}
 	}
-	recorded, err := store.RecordPersonalTodoHandoff(ctx, id, op, time.Now().UTC(), handoffsMax)
+	recorded, err := store.RecordPersonalTodoHandoff(ctx, id, op, time.Now().UTC(), ledger.HandoffsMax)
 	if recorded {
 		p.s.todoChangedSoon()
 	}

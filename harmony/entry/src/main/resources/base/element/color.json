@@ -22,7 +22,7 @@
     },
     {
       "name": "project_card_secondary",
-      "value": "#993C3C43"
+      "value": "#BF3C3C43"
     },
     {
       "name": "project_card_tertiary",
@@ -46,11 +46,11 @@
     },
     {
       "name": "persona_diff_added",
-      "value": "#1D7A4C"
+      "value": "#196E43"
     },
     {
       "name": "persona_diff_removed",
-      "value": "#C62B33"
+      "value": "#B7212B"
     },
     {
       "name": "persona_diff_modified",
@@ -134,7 +134,7 @@
     },
     {
       "name": "persona_unread",
-      "value": "#1D7A4C"
+      "value": "#1C7649"
     },
     {
       "name": "persona_needs_mark",
@@ -190,7 +190,7 @@
     },
     {
       "name": "persona_dock_warning",
-      "value": "#B35400"
+      "value": "#9E4A00"
     },
     {
       "name": "persona_dock_secondary_surface",
@@ -202,7 +202,7 @@
     },
     {
       "name": "task_failure_secondary",
-      "value": "#66000000"
+      "value": "#A6000000"
     },
     {
       "name": "phone_readiness_surface",
@@ -222,7 +222,7 @@
     },
     {
       "name": "persona_sheet_control",
-      "value": "#F3F3F8"
+      "value": "#E6E6ED"
     },
     {
       "name": "phone_project_search_field",
@@ -254,7 +254,7 @@
     },
     {
       "name": "decision_header_secondary",
-      "value": "#8A2B2B2E"
+      "value": "#B32B2B2E"
     },
     {
       "name": "decision_header_chip",
@@ -402,7 +402,7 @@
     },
     {
       "name": "persona_secondary_glass_ink",
-      "value": "#80000000"
+      "value": "#A6000000"
     },
     {
       "name": "persona_surface_transparent",
@@ -431,6 +431,10 @@
     {
       "name": "persona_pair_segment_track",
       "value": "#EEEEEF"
+    },
+    {
+      "name": "persona_phone_drawer_surface_transparent",
+      "value": "#00F9F9F9"
     },
     {
       "name": "persona_lift_scrim",
@@ -831,6 +835,14 @@
     {
       "name": "persona_skeleton_shimmer",
       "value": "#A6FFFFFF"
+    },
+    {
+      "name": "persona_tab_bar_badge",
+      "value": "#D93025"
+    },
+    {
+      "name": "persona_tab_bar_badge_ink",
+      "value": "#FFFFFF"
     }
   ]
 }

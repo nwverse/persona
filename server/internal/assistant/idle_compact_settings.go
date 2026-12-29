@@ -9,124 +9,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
-	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/devicewire"
 )
-
-const (
-	defaultIdleAutoCompactMinutes = assistantwire.DefaultAssistantIdleAutoCompactMinutes
-	minIdleAutoCompactMinutes     = 1
-	maxIdleAutoCompactMinutes     = 1440
-	defaultIdleAutoCompactTokens  = assistantwire.DefaultAssistantIdleAutoCompactTokens
-	minIdleAutoCompactTokens      = 10000
-	maxIdleAutoCompactTokens      = 10000000
-
-	// The main conversation's idle process is let go this long after its last activity (#12008). Unset keeps the
-	// node's own 20 minutes; the range stays below the prompt cache's one-hour lifetime (assistantwire).
-	defaultIdleReleaseMinutes = 20
-	minIdleReleaseMinutes     = assistantwire.MinReleaseMinutes
-	maxIdleReleaseMinutes     = assistantwire.MaxReleaseMinutes
-)
-
-func idleAutoCompactOf(v Settings) bool { return v.IdleAutoCompact == nil || *v.IdleAutoCompact }
-
-func idleAutoCompactMinutesOf(v Settings) int {
-	if v.IdleAutoCompactMinutes == nil || *v.IdleAutoCompactMinutes < minIdleAutoCompactMinutes || *v.IdleAutoCompactMinutes > maxIdleAutoCompactMinutes {
-		return defaultIdleAutoCompactMinutes
-	}
-	return *v.IdleAutoCompactMinutes
-}
-
-func idleAutoCompactTokensOf(v Settings) int {
-	if v.IdleAutoCompactTokens == nil || *v.IdleAutoCompactTokens < minIdleAutoCompactTokens || *v.IdleAutoCompactTokens > maxIdleAutoCompactTokens {
-		return defaultIdleAutoCompactTokens
-	}
-	return *v.IdleAutoCompactTokens
-}
-
-func agyIdleAutoCompactOf(v Settings) bool {
-	return v.AgyIdleAutoCompact == nil || *v.AgyIdleAutoCompact
-}
-
-func agyIdleAutoCompactMinutesOf(v Settings) int {
-	if v.AgyIdleAutoCompactMinutes == nil || !assistantwire.AgyIdleMinutesValid(*v.AgyIdleAutoCompactMinutes) {
-		return assistantwire.DefaultAgyIdleAutoCompactMinutes
-	}
-	return *v.AgyIdleAutoCompactMinutes
-}
-
-func agyIdleAutoCompactTokensOf(v Settings) int {
-	if v.AgyIdleAutoCompactTokens == nil || !assistantwire.AgyIdleTokensValid(*v.AgyIdleAutoCompactTokens) {
-		return assistantwire.DefaultAgyIdleAutoCompactTokens
-	}
-	return *v.AgyIdleAutoCompactTokens
-}
-
-func (s *Service) idleAutoCompact(ctx context.Context) bool {
-	return idleAutoCompactOf(s.settings(ctx))
-}
-
-func (s *Service) idleAutoCompactMinutes(ctx context.Context) int {
-	return idleAutoCompactMinutesOf(s.settings(ctx))
-}
-
-func (s *Service) idleAutoCompactTokens(ctx context.Context) int {
-	return idleAutoCompactTokensOf(s.settings(ctx))
-}
-
-func (s *Service) idleReleaseMinutes(ctx context.Context) int {
-	v := s.settings(ctx).IdleReleaseMinutes
-	if v == nil || *v < minIdleReleaseMinutes || *v > maxIdleReleaseMinutes {
-		return defaultIdleReleaseMinutes
-	}
-	return *v
-}
-
-// idleCompactionPolicy is what the main conversation's sends carry (idle_compaction). The release fields go only once
-// saved, so a hub where neither was set keeps the node's own release rule: 20 minutes, and compaction first at 75% of
-// the window. A saved idle_auto_compact_tokens is also the release-time threshold, whatever idle_auto_compact says:
-// that switch turns off only the compaction before unattended messages, and compaction before a release ran before it.
-func (s *Service) idleCompactionPolicy(ctx context.Context) assistantwire.IdleCompaction {
-	cfg := s.settings(ctx)
-	c := assistantwire.IdleCompaction{
-		Enabled: idleAutoCompactOf(cfg), IdleMinutes: idleAutoCompactMinutesOf(cfg), ContextTokens: idleAutoCompactTokensOf(cfg),
-	}
-	if v := cfg.IdleReleaseMinutes; v != nil && assistantwire.ReleaseMinutesValid(*v) {
-		c.ReleaseMinutes = *v
-	}
-	if v := cfg.IdleAutoCompactTokens; v != nil && *v >= minIdleAutoCompactTokens && *v <= maxIdleAutoCompactTokens {
-		c.ReleaseTokens = *v
-	}
-	return c
-}
-
-func (s *Service) agyIdleAutoCompact(ctx context.Context) bool {
-	return agyIdleAutoCompactOf(s.settings(ctx))
-}
-
-func (s *Service) agyIdleAutoCompactMinutes(ctx context.Context) int {
-	return agyIdleAutoCompactMinutesOf(s.settings(ctx))
-}
-
-func (s *Service) agyIdleAutoCompactTokens(ctx context.Context) int {
-	return agyIdleAutoCompactTokensOf(s.settings(ctx))
-}
-
-// agyIdleCompactionPolicy is what node.configure carries (agy_idle_compaction). The agy_idle_auto_compact_* settings
-// hold the task Agents to their thresholds; Antigravity assistant conversations (the main chat and the leaders' among
-// them) follow the assistant's own idle_auto_compact_* settings, as Claude Code main chats do (#17260), and the agy
-// switch still turns all of it off. The main and lead chats also have a shorter trigger at main_compact_window.
-func (s *Service) agyIdleCompactionPolicy(_ context.Context, cfg Settings) assistantwire.AgyIdleCompaction {
-	return assistantwire.AgyIdleCompaction{
-		Enabled:                agyIdleAutoCompactOf(cfg),
-		IdleMinutes:            agyIdleAutoCompactMinutesOf(cfg),
-		ContextTokens:          agyIdleAutoCompactTokensOf(cfg),
-		AssistantOff:           !idleAutoCompactOf(cfg),
-		AssistantIdleMinutes:   idleAutoCompactMinutesOf(cfg),
-		AssistantContextTokens: idleAutoCompactTokensOf(cfg),
-		MainCompactWindow:      mainCompactWindowOf(cfg),
-	}
-}
 
 // agyMainCompactSessions places the main and direction lead conversations on the nodes that run their active
 // sessions. The broader model-following role also includes the background supervisor.
@@ -139,7 +24,7 @@ func (s *Service) agyMainCompactSessions(ctx context.Context, cfg Settings) map[
 	if cfg.Main != "" {
 		refs = append(refs, SessionRef{MachineID: cfg.mainRouteMachine(), SessionID: cfg.Main})
 	}
-	store, hasLogical := s.store().(logicalConversationStore)
+	store, hasLogical := s.store().(logicalhistory.LogicalConversationStore)
 	byMachine := make(map[string][]string)
 	for _, ref := range refs {
 		if hasLogical {
@@ -193,15 +78,12 @@ func (s *Service) pendingInteractionSessionsFor(machine string) []string {
 	if machine == "" {
 		return []string{}
 	}
-	s.fleet.mu.Lock()
 	seen := map[string]struct{}{}
-	for _, p := range s.fleet.interactions {
-		if p == nil || p.claimed || p.ix.MachineID != machine || p.ix.SessionID == "" {
-			continue
+	for _, v := range s.fleet.cards.Views() {
+		if !v.Claimed() && v.MachineID() == machine && v.SessionID() != "" {
+			seen[v.SessionID()] = struct{}{}
 		}
-		seen[p.ix.SessionID] = struct{}{}
 	}
-	s.fleet.mu.Unlock()
 	out := make([]string, 0, len(seen))
 	for sid := range seen {
 		out = append(out, sid)
@@ -218,7 +100,7 @@ func (s *Service) agyNodeConfigureCall(ctx context.Context, machine string) (dev
 		return devicewire.NodeCall{}, false
 	}
 	cfg := s.effective(ctx, saved)
-	policy := s.agyIdleCompactionPolicy(ctx, cfg)
+	policy := cfg.IdleCompact.AgyPolicy(mainCompactWindowOf(cfg))
 	policy.MainCompactSessions = s.agyMainCompactSessions(ctx, cfg)[machine]
 	encoded, err := json.Marshal(policy)
 	if err != nil {
@@ -258,7 +140,7 @@ func (s *Service) syncAgyIdleCompactionToNodes(ctx context.Context) {
 		return
 	}
 	cfg := s.effective(ctx, saved)
-	policy := s.agyIdleCompactionPolicy(ctx, cfg)
+	policy := cfg.IdleCompact.AgyPolicy(mainCompactWindowOf(cfg))
 	sessions := s.agyMainCompactSessions(ctx, cfg)
 	wbc := cfg.on(featurechannel.FeatureWorktreeBuildCache())
 	wbcTag := "0"

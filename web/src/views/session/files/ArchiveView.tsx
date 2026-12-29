@@ -6,10 +6,9 @@ import { downloadHubFile, fetchWithAuth, useSignedURL } from "../../../lib/url-s
 import { ModuleFilePreview } from "../../../core/ModuleFilePreview";
 import {
   extOf,
-  markdownChunks,
-  simplifyHTML,
   type FileContent,
 } from "../../../lib/files";
+import { markdownChunks, simplifyHTML } from "../../../lib/markdown-doc";
 import {
   columns,
   prettyJSON,
@@ -367,7 +366,6 @@ export function ArchiveView({ mid, cwd, file, onDownload, fallback }: ArchiveVie
             </span>
           ))}
           {allFolders && allFolders.size > 0 && !filter.trim() && (
-            // expands or collapses archive folders
             <Button
               onClick={() => setExpanded(allOpen ? new Set() : new Set(allFolders))}
             >
@@ -390,7 +388,6 @@ export function ArchiveView({ mid, cwd, file, onDownload, fallback }: ArchiveVie
           title={t("session-files-archiveview.no_matches")}
           detail={t("session-files-archiveview.no_matches_detail")}
           action={
-            // clears empty search filter state
             <Button onClick={() => setFilter("")}>
               {t("session-files-archiveview.clear_filter")}
             </Button>
@@ -613,7 +610,7 @@ function ArchiveEntryPreview({
         action={
           <div className="flex flex-wrap items-center justify-center gap-2">
             {copy.retryable && (
-              // retries failed archive entry read
+              // If the archive changed, reload its listing and clear the selection and filter. Otherwise retry this entry.
               <Button
                 icon="retry"
                 onClick={() => (copy.reload ? onReloadArchive() : setRetryTick((n) => n + 1))}
@@ -696,7 +693,6 @@ function ArchiveEntryPreview({
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="archive-entry-preview">
       <div className="flex min-h-10 shrink-0 items-center gap-2 border-b border-line bg-surface px-3 py-1.5">
-        {/* returns from archive entry preview to archive tree */}
         <Button icon="chevronLeft" onClick={onBack}>
           {t("session-files-archiveview.back_to_archive")}
         </Button>

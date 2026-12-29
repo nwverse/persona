@@ -5,6 +5,7 @@ import { api, ApiError, enc } from "./api";
 import type { Machine } from "./types";
 import { placeOf, type UIPlace } from "./extension-ui";
 import { extRoot, listOf } from "./extension-api";
+import type { ExtensionSignature } from "./extension-market";
 import { refreshExtensionPlaces } from "./extension-slots";
 import { EXTENSIONS_CHANGED } from "./extension-prompts";
 import type { Contribution, DependencyState, PackMember } from "./extension-model";
@@ -54,8 +55,13 @@ export interface HubExtension {
   /** Why its own switch does not apply now (the switch is kept either way): "market_removed" once its market is no longer
    *  registered, "disabled" while the extension is off. */
   auto_upgrade_paused?: string;
+  /** Owner opt-in to skip per-call approval cards for this extension's non-outward write tools; absent when the extension
+   *  declares no eligible write tools (docs/extensions/extensions.md "Serving the write tools"). */
+  skip_write_approval?: boolean;
   /** The market it upgrades from, kept after that market is removed (a hub from before it: none, though `auto_upgrade` is set). */
   market?: string;
+  /** How an installed market extension was verified by the hub (ExtensionView.market_signature). */
+  market_signature?: ExtensionSignature;
   upgrade?: ExtensionUpgrade;
   upgrade_note?: ExtensionUpgradeNote;
   /** An extension with a program on computers: how that program is on each machine it is switched on for. */
@@ -173,6 +179,8 @@ export interface ExtensionUpgrade {
   skipped_by?: string;
   /** The new version's ID when it changes the extension's ID (`id` stays the installed one): its market lists it under this. */
   rename_to?: string;
+  /** The market it was installed from, when that market no longer lists it and `market` (the official one) does: the move waits for the owner's confirmation. */
+  moved_from?: string;
 }
 
 /** What happened last with an extension's upgrade. */
@@ -292,6 +300,8 @@ export interface HubExtensionDetail extends HubExtension {
   publisher?: string;
   homepage?: string;
   origin?: string;
+  /** Official provenance of the installed package. Only older managers omit the verdict. */
+  official_package?: boolean;
   previous_version?: string;
   /** hub.json's: switched and set up there only. */
   read_only?: boolean;
@@ -333,7 +343,7 @@ const base = (id: string) => `${extRoot()}/${enc(id)}/-`;
 // entry-list or plain-object-list editors immediately after a save or lifecycle operation.
 const withEntryLists = (path: string) => `${path}${path.includes("?") ? "&" : "?"}entry_lists=1&object_lists=1`;
 
-type ListAnswer = { extensions?: HubExtension[]; plugins?: HubExtension[]; can_install?: boolean; markets?: boolean };
+type ListAnswer = { extensions?: HubExtension[]; can_install?: boolean; markets?: boolean };
 
 export const listExtensions = () => api<ListAnswer>(extRoot()).then((r) => listOf(r));
 /** The list with what this hub allows: installing at all (a database), and markets (docs/extensions/extensions.md "Extension marketplace"). */
@@ -343,7 +353,7 @@ export const listExtensionsInfo = (isAuthContextCurrent?: () => boolean, client?
     canInstall: !!r.can_install,
     markets: !!r.markets,
   }));
-/** A detail as either kind of hub sends it, its pages' places read with the new keys. */
+/** A detail as the hub sends it, its pages' places read with the new keys. */
 export const detailOf = (d: HubExtensionDetail): HubExtensionDetail => (d?.ui ? { ...d, ui: d.ui.map(placeOf) } : d);
 export const extensionDetail = (id: string, options?: Pick<Parameters<typeof api>[1] & object, "headers" | "signal" | "isAuthContextCurrent">, client?: ScopedAssistantClient) => {
   const path = withEntryLists(`${base(id)}/`);
@@ -379,6 +389,8 @@ export const setContribution = (id: string, point: string, cid: string, enabled:
   extensionWrite(id, `contributions/${enc(point)}/${enc(cid)}`, { method: "PUT", json: { enabled } }, client, false, auth).then(changed);
 export const setExtensionAutoUpgrade = (id: string, auto: boolean, client?: ScopedAssistantClient) =>
   extensionWrite(id, "auto-upgrade", { method: "PUT", json: { auto } }, client);
+export const setExtensionWriteApproval = (id: string, skip: boolean, client?: ScopedAssistantClient) =>
+  extensionWrite(id, "write-approval", { method: "PUT", json: { skip } }, client);
 /** The auto-upgrade switch for all market extensions; a hub from before it has no route (null). */
 export const extensionUpgrades = (manager?: string) =>
   api<{ auto: boolean; upgrades?: ExtensionUpgrade[] }>(`${extRoot()}/-/upgrades`, { headers: itemHeaders(manager) }).then((r) => r.auto, () => null);
@@ -540,6 +552,8 @@ export function pointText(name: string): string {
 /** The detail's line under the name: state · version · source. */
 /** The "Upgrade" group's line for a newer version: what happens to it (the App's ExtensionText.upgradeDetail). */
 export function upgradeDetail(u: ExtensionUpgrade): string {
+  // A move to the official market is confirmed for its new source, whatever else changed (#36381).
+  if (u.moved_from && (u.state === "needs_permission" || u.state === "off")) return u.detail || t("lib-extensions.upgrade_moved");
   switch (u.state) {
     // A rename is confirmed for the ID change, not for permissions (#2511).
     case "needs_permission": return u.rename_to ? u.detail || t("lib-extension-market.rename_detail", { from: u.id, to: u.rename_to }) : morePermissions(u.added_permissions ?? []);

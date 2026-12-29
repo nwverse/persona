@@ -10,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/nwverse/persona/server/internal/db/settingmap"
 )
 
 var (
@@ -52,16 +53,55 @@ type TodoDecisionRow struct {
 	SourceMessage string `json:"source_message"`
 	// AskID binds an owner's card answer to its exact ask round. Unlike SourceMessage it is unique even for
 	// recommended options, which have no conversation message to dedupe on. Empty for other decision writers.
-	AskID         string    `json:"ask_id,omitempty"`
-	GrantsExecute bool      `json:"grants_execute,omitempty"`
-	SupersedesID  string    `json:"supersedes_id"`
-	SupersededBy  string    `json:"superseded_by"`
-	CreatedAt     time.Time `json:"created_at"`
+	AskID              string    `json:"ask_id,omitempty"`
+	DropsFindings      []string  `json:"drops_findings,omitempty"`
+	GrantsExecute      bool      `json:"grants_execute,omitempty"`
+	ExecutionMode      string    `json:"execution_mode,omitempty"`
+	ExecutionSource    string    `json:"execution_source,omitempty"`
+	ExecutionRole      string    `json:"execution_role_id,omitempty"`
+	ExecutionLauncher  string    `json:"execution_launcher,omitempty"`
+	ExecutionHost      string    `json:"execution_host,omitempty"`
+	ExecutionAgent     string    `json:"execution_agent,omitempty"`
+	ExecutionWorkspace string    `json:"execution_workspace,omitempty"`
+	SupersedesID       string    `json:"supersedes_id"`
+	SupersededBy       string    `json:"superseded_by"`
+	CreatedAt          time.Time `json:"created_at"`
 }
 
 // ListTodoDecisions returns a todo's decisions, oldest first: only those in effect, or all of them with all.
 func (d *DB) ListTodoDecisions(ctx context.Context, todoID string, all bool) ([]TodoDecisionRow, error) {
 	return listTodoDecisions(ctx, d.pool, todoID, all)
+}
+
+// ListTodoDecisionsByTodos returns the decisions in effect (non-superseded) for every id in todoIDs in one query.
+func (d *DB) ListTodoDecisionsByTodos(ctx context.Context, todoIDs []string) (map[string][]TodoDecisionRow, error) {
+	out := make(map[string][]TodoDecisionRow, len(todoIDs))
+	if len(todoIDs) == 0 {
+		return out, nil
+	}
+	for _, id := range todoIDs {
+		out[id] = []TodoDecisionRow{}
+	}
+	rows, err := d.pool.Query(ctx, `SELECT d.id, d.todo_id, d.question, d.choice, d.reason, d.source, d.source_machine,
+			d.source_session, d.source_message, COALESCE(d.ask_id, ''), COALESCE(d.supersedes_id, ''), '',
+			d.created_at, d.grants_execute, d.execution_mode, d.execution_source, d.execution_workspace, d.execution_role_id, d.execution_launcher, d.execution_host, d.execution_agent, d.drops_findings
+		FROM todo_decisions d
+		WHERE d.todo_id = ANY($1) AND NOT EXISTS (SELECT 1 FROM todo_decisions n WHERE n.supersedes_id = d.id)
+		ORDER BY d.todo_id, d.created_at, d.id`, todoIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r TodoDecisionRow
+		if err := rows.Scan(&r.ID, &r.TodoID, &r.Question, &r.Choice, &r.Reason, &r.Source, &r.SourceMachine,
+			&r.SourceSession, &r.SourceMessage, &r.AskID, &r.SupersedesID, &r.SupersededBy, &r.CreatedAt, &r.GrantsExecute,
+			&r.ExecutionMode, &r.ExecutionSource, &r.ExecutionWorkspace, &r.ExecutionRole, &r.ExecutionLauncher, &r.ExecutionHost, &r.ExecutionAgent, &r.DropsFindings); err != nil {
+			return nil, err
+		}
+		out[r.TodoID] = append(out[r.TodoID], r)
+	}
+	return out, rows.Err()
 }
 
 // ListTodoDecisionsTx reads the decisions in the caller's transaction.
@@ -73,7 +113,7 @@ func listTodoDecisions(ctx context.Context, q rowQuerier, todoID string, all boo
 	rows, err := q.Query(ctx, `SELECT d.id, d.todo_id, d.question, d.choice, d.reason, d.source, d.source_machine,
 			d.source_session, d.source_message, COALESCE(d.ask_id, ''), COALESCE(d.supersedes_id, ''),
 			COALESCE((SELECT n.id FROM todo_decisions n WHERE n.supersedes_id = d.id ORDER BY n.created_at DESC, n.id DESC LIMIT 1), ''),
-			d.created_at, d.grants_execute
+			d.created_at, d.grants_execute, d.execution_mode, d.execution_source, d.execution_workspace, d.execution_role_id, d.execution_launcher, d.execution_host, d.execution_agent, d.drops_findings
 		FROM todo_decisions d WHERE d.todo_id = $1
 		ORDER BY d.created_at, d.id`, todoID)
 	if err != nil {
@@ -84,7 +124,8 @@ func listTodoDecisions(ctx context.Context, q rowQuerier, todoID string, all boo
 	for rows.Next() {
 		var r TodoDecisionRow
 		if err := rows.Scan(&r.ID, &r.TodoID, &r.Question, &r.Choice, &r.Reason, &r.Source, &r.SourceMachine,
-			&r.SourceSession, &r.SourceMessage, &r.AskID, &r.SupersedesID, &r.SupersededBy, &r.CreatedAt, &r.GrantsExecute); err != nil {
+			&r.SourceSession, &r.SourceMessage, &r.AskID, &r.SupersedesID, &r.SupersededBy, &r.CreatedAt, &r.GrantsExecute,
+			&r.ExecutionMode, &r.ExecutionSource, &r.ExecutionWorkspace, &r.ExecutionRole, &r.ExecutionLauncher, &r.ExecutionHost, &r.ExecutionAgent, &r.DropsFindings); err != nil {
 			return nil, err
 		}
 		if all || r.SupersededBy == "" {
@@ -98,7 +139,8 @@ func listTodoDecisions(ctx context.Context, q rowQuerier, todoID string, all boo
 // owner answered lately, counted when a standing rule is suggested (assistant/rule_suggest.go, #4929).
 func (d *DB) TodoDecisionsSince(ctx context.Context, since time.Time) ([]TodoDecisionRow, error) {
 	rows, err := d.pool.Query(ctx, `SELECT d.id, d.todo_id, d.question, d.choice, d.reason, d.source, d.source_machine,
-			d.source_session, d.source_message, COALESCE(d.supersedes_id, ''), d.created_at, d.grants_execute
+			d.source_session, d.source_message, COALESCE(d.supersedes_id, ''), d.created_at, d.grants_execute,
+			d.execution_mode, d.execution_source, d.execution_workspace, d.execution_role_id, d.execution_launcher, d.execution_host, d.execution_agent, d.drops_findings
 		FROM todo_decisions d
 		WHERE d.created_at >= $1 AND NOT EXISTS (SELECT 1 FROM todo_decisions n WHERE n.supersedes_id = d.id)
 		ORDER BY d.created_at, d.id`, since)
@@ -110,7 +152,8 @@ func (d *DB) TodoDecisionsSince(ctx context.Context, since time.Time) ([]TodoDec
 	for rows.Next() {
 		var r TodoDecisionRow
 		if err := rows.Scan(&r.ID, &r.TodoID, &r.Question, &r.Choice, &r.Reason, &r.Source, &r.SourceMachine,
-			&r.SourceSession, &r.SourceMessage, &r.SupersedesID, &r.CreatedAt, &r.GrantsExecute); err != nil {
+			&r.SourceSession, &r.SourceMessage, &r.SupersedesID, &r.CreatedAt, &r.GrantsExecute,
+			&r.ExecutionMode, &r.ExecutionSource, &r.ExecutionWorkspace, &r.ExecutionRole, &r.ExecutionLauncher, &r.ExecutionHost, &r.ExecutionAgent, &r.DropsFindings); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -135,36 +178,63 @@ func (d *DB) InsertTodoDecision(ctx context.Context, r TodoDecisionRow) (bool, e
 	return inserted && err == nil, err
 }
 
-// CommitTodoDecisionAnswer commits a decision and the corresponding answered card together.
-// Lock the task before the acceptance book, as in ReadTodoReconcileProtectionTx. Edit only
-// this task's entry and retain the settings writer lease check.
-func (d *DB) CommitTodoDecisionAnswer(ctx context.Context, row TodoDecisionRow, answer any) (TodoDecisionRow, bool, error) {
-	updated, err := json.Marshal(answer)
-	if err != nil {
-		return row, false, err
-	}
-	var next struct {
-		AskedAt    time.Time `json:"asked_at"`
-		AcceptedAt time.Time `json:"accepted_at"`
-		Chosen     string    `json:"chosen"`
-		Receipt    struct {
-			Choice    string `json:"choice"`
-			Answer    string `json:"answer"`
-			RelayText string `json:"relay_text"`
-			Delivery  string `json:"delivery"`
-		} `json:"answer_receipt"`
-	}
+type commitDecisionAnswerPayload struct {
+	AskedAt    time.Time `json:"asked_at"`
+	AcceptedAt time.Time `json:"accepted_at"`
+	Chosen     string    `json:"chosen"`
+	Receipt    struct {
+		Choice      string `json:"choice"`
+		Answer      string `json:"answer"`
+		RelayText   string `json:"relay_text"`
+		ImageCount  int    `json:"image_count"`
+		ImageDigest string `json:"image_digest"`
+		Delivery    string `json:"delivery"`
+	} `json:"answer_receipt"`
+}
+
+func validateDecisionAnswerCommit(row TodoDecisionRow, updated []byte, imgAskKey string, imgCount int) (commitDecisionAnswerPayload, error) {
+	var next commitDecisionAnswerPayload
 	if json.Unmarshal(updated, &next) != nil || next.AskedAt.IsZero() || next.AcceptedAt.IsZero() ||
 		row.AskID != decisionAskPrefix+next.AskedAt.UTC().Format(time.RFC3339Nano) || row.Choice == "" ||
 		next.Chosen != row.Choice || next.Receipt.Choice != row.Choice || next.Receipt.Delivery != "pending" {
-		return row, false, ErrTodoStateConflict
+		return commitDecisionAnswerPayload{}, ErrTodoStateConflict
+	}
+	if next.Receipt.ImageCount < 0 {
+		return commitDecisionAnswerPayload{}, ErrTodoStateConflict
+	}
+	if next.Receipt.ImageCount > 0 {
+		if next.Receipt.Answer != "" || next.Receipt.ImageDigest == "" ||
+			imgCount != next.Receipt.ImageCount || imgAskKey != "reply:"+next.AskedAt.UTC().Format(time.RFC3339Nano) {
+			return commitDecisionAnswerPayload{}, ErrTodoStateConflict
+		}
+		return next, nil
+	}
+	if next.Receipt.ImageDigest != "" || imgCount > 0 {
+		return commitDecisionAnswerPayload{}, ErrTodoStateConflict
 	}
 	payload := next.Receipt.Answer
 	if payload == "" {
 		payload = strings.TrimSpace(next.Receipt.RelayText)
 	}
 	if payload != row.Choice || next.Receipt.RelayText == "" {
-		return row, false, ErrTodoStateConflict
+		return commitDecisionAnswerPayload{}, ErrTodoStateConflict
+	}
+	return next, nil
+}
+
+// CommitTodoDecisionAnswer commits a decision, any ctx-bound reply images, and the corresponding answered card together.
+// Lock the task before the acceptance book, as in ReadTodoReconcileProtectionTx. Edit only
+// this task's entry and retain the settings writer lease check.
+func (d *DB) CommitTodoDecisionAnswer(ctx context.Context, row TodoDecisionRow, answer any) (TodoDecisionRow, bool, error) {
+	const key = "assistant.acceptance"
+	updated, err := marshalSettingJSONB(key, answer)
+	if err != nil {
+		return row, false, err
+	}
+	imgAskKey, replyImgs, hasReplyImgs := decisionReplyImagesCommit(ctx)
+	next, err := validateDecisionAnswerCommit(row, updated, imgAskKey, len(replyImgs))
+	if err != nil {
+		return row, false, err
 	}
 	saved := row
 	var inserted bool
@@ -187,6 +257,8 @@ func (d *DB) CommitTodoDecisionAnswer(ctx context.Context, row TodoDecisionRow, 
 			}
 			saved = rows[i]
 			if saved.Choice != row.Choice || saved.SupersededBy != "" || saved.GrantsExecute != row.GrantsExecute ||
+				saved.ExecutionMode != row.ExecutionMode || saved.ExecutionSource != row.ExecutionSource || saved.ExecutionWorkspace != row.ExecutionWorkspace || saved.ExecutionRole != row.ExecutionRole ||
+				saved.ExecutionLauncher != row.ExecutionLauncher || saved.ExecutionHost != row.ExecutionHost || saved.ExecutionAgent != row.ExecutionAgent ||
 				saved.Source != row.Source || saved.SourceSession != row.SourceSession || saved.SourceMachine != row.SourceMachine ||
 				saved.SourceMessage != row.SourceMessage || saved.Reason != row.Reason {
 				return ErrDecisionRecorded
@@ -195,24 +267,31 @@ func (d *DB) CommitTodoDecisionAnswer(ctx context.Context, row TodoDecisionRow, 
 		if err := lockAcceptanceTx(ctx, tx); err != nil {
 			return err
 		}
-		_, err = d.updateSettingTx(ctx, tx, "assistant.acceptance", func(raw json.RawMessage) (json.RawMessage, error) {
-			var asks map[string]json.RawMessage
-			if err := json.Unmarshal(raw, &asks); err != nil {
-				return nil, err
+		if err := d.checkWriterLeaseTx(ctx, tx, d.writerLease.Load()); err != nil {
+			return err
+		}
+		var raw json.RawMessage
+		if err := settingmap.LockedEntry(ctx, tx, key, row.TodoID, false, &raw); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrTodoStateConflict
 			}
-			var cur struct {
-				AskedAt    time.Time       `json:"asked_at"`
-				AcceptedAt time.Time       `json:"accepted_at"`
-				Receipt    json.RawMessage `json:"answer_receipt"`
+			return err
+		}
+		var cur struct {
+			AskedAt    time.Time       `json:"asked_at"`
+			AcceptedAt time.Time       `json:"accepted_at"`
+			Receipt    json.RawMessage `json:"answer_receipt"`
+		}
+		if json.Unmarshal(raw, &cur) != nil || !cur.AskedAt.Equal(next.AskedAt) ||
+			!cur.AcceptedAt.IsZero() || len(cur.Receipt) != 0 {
+			return ErrTodoStateConflict
+		}
+		if hasReplyImgs {
+			if err := replaceDecisionImagesTx(ctx, tx, row.TodoID, imgAskKey, replyImgs); err != nil {
+				return err
 			}
-			if json.Unmarshal(asks[row.TodoID], &cur) != nil || !cur.AskedAt.Equal(next.AskedAt) ||
-				!cur.AcceptedAt.IsZero() || len(cur.Receipt) != 0 {
-				return nil, ErrTodoStateConflict
-			}
-			asks[row.TodoID] = updated
-			return json.Marshal(asks)
-		})
-		return err
+		}
+		return settingmap.ReplaceEntry(ctx, tx, key, row.TodoID, updated)
 	})
 	return saved, inserted && err == nil, err
 }
@@ -223,7 +302,7 @@ func InsertTodoDecisionTx(ctx context.Context, tx pgx.Tx, r TodoDecisionRow) (bo
 		return false, errors.New("a report is written by ReportConcern")
 	}
 	var one int
-	err := tx.QueryRow(ctx, `SELECT 1 FROM todos WHERE id = $1 FOR UPDATE`, r.TodoID).Scan(&one)
+	err := tx.QueryRow(ctx, `SELECT 1 FROM `+todosTable+` WHERE id = $1 FOR UPDATE`, r.TodoID).Scan(&one)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, ErrTodoNotFound
 	}
@@ -239,7 +318,7 @@ func InsertTodoDecisionTx(ctx context.Context, tx pgx.Tx, r TodoDecisionRow) (bo
 	if err != nil || !inserted {
 		return false, err
 	}
-	_, err = tx.Exec(ctx, `UPDATE todos SET updated_at = $2 WHERE id = $1`, r.TodoID, r.CreatedAt)
+	_, err = tx.Exec(ctx, `UPDATE `+todosTable+` SET updated_at = $2 WHERE id = $1`, r.TodoID, r.CreatedAt)
 	return err == nil, err
 }
 
@@ -253,8 +332,8 @@ func insertDecisionRow(ctx context.Context, tx pgx.Tx, r TodoDecisionRow, ignore
 		}
 	}
 	query := `INSERT INTO todo_decisions (id, todo_id, question, choice, reason, source, source_machine,
-			source_session, source_message, ask_id, supersedes_id, created_at, grants_execute)
-		SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $12, NULLIF($10, ''), $11, $13
+			source_session, source_message, ask_id, supersedes_id, created_at, grants_execute, execution_mode, execution_source, execution_workspace, execution_role_id, execution_launcher, execution_host, execution_agent, drops_findings)
+		SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $12, NULLIF($10, ''), $11, $13, $14, $15, $16, $17, $18, $19, $20, $21
 		WHERE $9 = '' OR NOT EXISTS (
 			SELECT 1 FROM todo_decisions
 			WHERE todo_id = $2 AND source_message = $9 AND source_message <> ''
@@ -264,7 +343,8 @@ func insertDecisionRow(ctx context.Context, tx pgx.Tx, r TodoDecisionRow, ignore
 		query += " ON CONFLICT DO NOTHING"
 	}
 	tag, err := tx.Exec(ctx, query, r.ID, r.TodoID, r.Question, r.Choice, r.Reason, r.Source,
-		r.SourceMachine, r.SourceSession, r.SourceMessage, r.SupersedesID, r.CreatedAt, r.AskID, r.GrantsExecute)
+		r.SourceMachine, r.SourceSession, r.SourceMessage, r.SupersedesID, r.CreatedAt, r.AskID, r.GrantsExecute,
+		r.ExecutionMode, r.ExecutionSource, r.ExecutionWorkspace, r.ExecutionRole, r.ExecutionLauncher, r.ExecutionHost, r.ExecutionAgent, r.DropsFindings)
 	return tag.RowsAffected() != 0, err
 }
 
@@ -314,7 +394,7 @@ func (d *DB) ReportConcern(ctx context.Context, r TodoDecisionRow, reason string
 			}
 		} else {
 			cur.UpdatedAt = at
-			if _, err := tx.Exec(ctx, `UPDATE todos SET updated_at = $2 WHERE id = $1`, cur.ID, at); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE `+todosTable+` SET updated_at = $2 WHERE id = $1`, cur.ID, at); err != nil {
 				return err
 			}
 		}
@@ -351,7 +431,7 @@ func (d *DB) SetTodoDecisionSupersedes(ctx context.Context, todoID, id, supersed
 		if _, err := tx.Exec(ctx, `UPDATE todo_decisions SET supersedes_id = NULLIF($2, '') WHERE id = $1`, id, supersedesID); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE todos SET updated_at = $2 WHERE id = $1`, todoID, at)
+		_, err = tx.Exec(ctx, `UPDATE `+todosTable+` SET updated_at = $2 WHERE id = $1`, todoID, at)
 		return err
 	})
 	if err != nil {

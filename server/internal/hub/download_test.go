@@ -9,12 +9,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hub/files/downloadtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -24,6 +26,7 @@ type downloadNode struct {
 	data      []byte
 	requests  []proto.FileChunkRequest
 	old       bool
+	noWithin  bool // an older node: ignores within and does not echo it
 	bad       bool
 	mime      string
 	rawMime   bool
@@ -34,6 +37,8 @@ type downloadNode struct {
 	revision string
 	// fail, when set, may fail a chunk read before it is answered (f.mu is held).
 	fail func(p proto.FileChunkRequest) error
+	// rpcErr, when set, fails every file RPC (file.convert, file.thumb, file.chunk) with this error.
+	rpcErr error
 
 	m       *Machine // the hub's machine for this node
 	connMu  sync.Mutex
@@ -71,6 +76,9 @@ func (f *downloadNode) handle(ctx context.Context, method string, params json.Ra
 	defer f.mu.Unlock()
 	if f.old {
 		return nil, errors.New("unknown method " + method)
+	}
+	if f.rpcErr != nil {
+		return nil, f.rpcErr
 	}
 	if method == "file.convert" {
 		var p proto.FileConvertRequest
@@ -123,6 +131,9 @@ func (f *downloadNode) handle(ctx context.Context, method string, params json.Ra
 	}
 	name := cmp.Or(f.name, "preview.mp4")
 	out := proto.FileChunk{Path: "/work/preview.mp4", Name: name, Size: int64(len(f.data)), Mime: mime, Revision: revision, Modified: time.Unix(1700000000, 0), Offset: p.Offset}
+	if !f.noWithin {
+		out.Within = p.Within // a node that confines the read echoes within
+	}
 	if p.Length > 0 {
 		out.Data = f.data[p.Offset:min(int64(len(f.data)), p.Offset+int64(p.Length))]
 		if f.bad {
@@ -167,7 +178,7 @@ func TestDownloadStreamsWholeFileAndRanges(t *testing.T) {
 		{"bytes=-17", 206, data[len(data)-17:], "bytes " + strconv.Itoa(len(data)-17) + "-" + strconv.Itoa(len(data)-1) + "/" + strconv.Itoa(len(data))},
 		{"bytes=1048570-1048590", 206, data[1048570:1048591], "bytes 1048570-1048590/" + strconv.Itoa(len(data))},
 	} {
-		req := httptest.NewRequest("GET", "/api/v1/machines/m1/file/download?path=preview.mp4&cwd=/work", nil)
+		req := httptest.NewRequest("GET", "/api/v1/machines/m1/file/download?path=preview.mp4&cwd=/work&within=/work&within=/shared", nil)
 		if test.rangeHeader != "" {
 			req.Header.Set("Range", test.rangeHeader)
 		}
@@ -189,6 +200,9 @@ func TestDownloadStreamsWholeFileAndRanges(t *testing.T) {
 		if p.Length > 0 && p.Revision != "r1" {
 			t.Fatal("no revision")
 		}
+		if !slices.Equal(p.Within, []string{"/work", "/shared"}) {
+			t.Fatalf("within not passed on: %q", p.Within)
+		}
 	}
 }
 
@@ -200,6 +214,7 @@ func TestDownloadRefusesOldNodesAndBadChunks(t *testing.T) {
 		code        int
 	}{
 		{&downloadNode{old: true}, "?path=x.mp4", "", 409}, {&downloadNode{}, "", "", 400},
+		{&downloadNode{data: []byte{0, 1}, noWithin: true}, "?path=x.mp4&within=/work", "", 409},
 		{&downloadNode{data: []byte{0, 1}}, "?path=x.mp4", "bytes=8-10", 416},
 	} {
 		req := httptest.NewRequest("GET", "/api/v1/machines/m1/file/download"+test.path, nil)
@@ -392,49 +407,14 @@ func TestDownloadHardensCraftedMIMEAndDisposition(t *testing.T) {
 }
 
 func TestThumbnailRejectsSVGAndMalformedMIMEAndSandboxesValidImages(t *testing.T) {
-	for _, bad := range []string{"image/svg+xml", "image/png, text/html", "text/html", "image/x-icon", "not-a-mime"} {
-		t.Run("reject_"+bad, func(t *testing.T) {
-			rec := httptest.NewRecorder()
-			downloadHub(t, &downloadNode{thumbMime: bad}).ServeHTTP(rec,
-				httptest.NewRequest("GET", "/api/v1/machines/m1/file/thumb?path=a.svg&size=256", nil))
-			if rec.Code != http.StatusBadGateway {
-				t.Fatalf("status = %d, want 502 (headers=%v)", rec.Code, rec.Header())
-			}
-			if got := rec.Header().Get("Cache-Control"); strings.Contains(got, "max-age") {
-				t.Fatalf("502 response must not be cached: Cache-Control=%q", got)
-			}
-			if got := rec.Header().Get("ETag"); got != "" {
-				t.Fatalf("502 response must not set ETag: %q", got)
-			}
-		})
+	downloadtest.ThumbnailMIMEsAndSandbox(t, func(t *testing.T, thumbMIME string) http.Handler {
+		return downloadHub(t, &downloadNode{thumbMime: thumbMIME})
+	})
+}
+
+func TestDownloadAndThumbMapBoundaryErrorTo403(t *testing.T) {
+	node := &downloadNode{
+		rpcErr: &rpc.Error{Code: proto.CodeMachineFileBoundary, Message: "this path holds secrets and is not readable remotely"},
 	}
-	for _, tc := range []struct {
-		raw  string
-		want string
-	}{
-		{"image/png", "image/png"},
-		{"IMAGE/JPEG; quality=80", "image/jpeg"},
-		{"image/webp", "image/webp"},
-		{"image/gif", "image/gif"},
-		{"image/avif", "image/avif"},
-	} {
-		t.Run("allow_"+tc.want, func(t *testing.T) {
-			rec := httptest.NewRecorder()
-			downloadHub(t, &downloadNode{thumbMime: tc.raw}).ServeHTTP(rec,
-				httptest.NewRequest("GET", "/api/v1/machines/m1/file/thumb?path=a.png&size=256", nil))
-			h := rec.Header()
-			if rec.Code != http.StatusOK {
-				t.Fatalf("status = %d, want 200", rec.Code)
-			}
-			if got := h.Get("Content-Type"); got != tc.want {
-				t.Fatalf("Content-Type = %q, want %q", got, tc.want)
-			}
-			if got := h.Get("Content-Security-Policy"); got != "sandbox" {
-				t.Fatalf("Content-Security-Policy = %q, want sandbox", got)
-			}
-			if got := h.Get("X-Content-Type-Options"); got != "nosniff" {
-				t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
-			}
-		})
-	}
+	downloadtest.BoundaryForbidden(t, downloadHub(t, node))
 }

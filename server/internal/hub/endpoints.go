@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
-	"net/http"
 	"net/netip"
 	"net/url"
 	"slices"
@@ -12,17 +11,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/netaddr"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// Endpoint is a hub URL, ordered by the preferred connection path.
-type Endpoint struct {
-	URL    string    `json:"url"`
-	Kind   string    `json:"kind"` // ipv6 | name | lan | ipv4
-	Port   int       `json:"port"`
-	Scheme string    `json:"scheme"`
-	SeenAt time.Time `json:"seen_at"`
-}
+// Endpoint is a hub URL, ordered by the preferred connection path. The wire record (with its JSON
+// tags) lives in hub/httpauth as EndpointWire so GET /api/v1/endpoints encodes the same shape there;
+// the root's discovery and pairing code keeps using this differently named alias.
+type Endpoint = httpauth.EndpointWire
 
 // localAddress and addressSource are the seam for the netaddr lane. This fallback cannot read address lifetimes
 // or privacy flags; the replacement must exclude temporary, deprecated, tentative and failed addresses.
@@ -329,8 +326,19 @@ func (h *Hub) refreshEndpoints(now time.Time) error {
 	return nil
 }
 
+type endpointsEvent struct {
+	Event     string     `json:"type"`
+	Endpoints []Endpoint `json:"endpoints"`
+	FP        string     `json:"fp,omitempty"`
+	FPNext    string     `json:"fp_next,omitempty"`
+}
+
 func (h *Hub) sendEndpoints(endpoints []Endpoint) {
-	b, _ := json.Marshal(map[string]any{"type": "endpoints", "endpoints": endpoints})
+	_, fp, fpNext := h.tlsPins()
+	if endpoints == nil {
+		endpoints = []Endpoint{}
+	}
+	b, _ := json.Marshal(endpointsEvent{Event: "endpoints", Endpoints: endpoints, FP: fp, FPNext: fpNext})
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for c := range h.clients {
@@ -343,7 +351,12 @@ func (h *Hub) sendEndpoints(endpoints []Endpoint) {
 	}
 }
 
-func (h *Hub) serveEndpoints(w http.ResponseWriter, r *http.Request) {
-	port, fp := h.tlsPin()
-	writeJSON(w, map[string]any{"hub_id": h.hubID(), "tls_port": port, "fp": fp, "endpoints": h.endpointList()})
+// endpointsDeps binds GET /api/v1/endpoints (mounted by httpauth.RegisterEndpointsRoute) to the
+// root's TLS pins, hub id and discovered endpoint list.
+func (h *Hub) endpointsDeps() httpauth.EndpointsDeps {
+	return httpauth.EndpointsDeps{
+		TLSPins:   h.tlsPins,
+		HubID:     func() wireids.HubID { return wireids.HubID(h.hubID()) },
+		Endpoints: h.endpointList,
+	}
 }

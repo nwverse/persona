@@ -23,8 +23,8 @@ import (
 
 // Host is what the external sources take from the rest of the assistant: the platform's base and the request's
 // language, and what they ask of the other parts, each the root Service's member it names, narrowed to the values the
-// external sources read (docs/server/architecture.md "The assistant root package"). The root's
-// externalsources_wire.go implements it.
+// external sources read (docs/server/architecture.md "The assistant root package"). kernel/assembly/externalsources.go
+// implements it.
 type Host interface {
 	platform.Base
 	platform.Request
@@ -74,8 +74,9 @@ type Host interface {
 // Component is the external sources on a Host. It holds no state of its own: the bindings, the policies and the watch
 // rules are the store's.
 type Component struct {
-	host       Host
-	onSendFact func(connectorwire.SentAsUser, int64)
+	host           Host
+	onSendFact     func(connectorwire.SentAsUser, int64)
+	isLeaderCaller func(context.Context, string, string) bool
 }
 
 // New is the external sources on h.
@@ -84,6 +85,12 @@ func New(h Host) *Component { return &Component{host: h} }
 // WithSendFactNotifier registers an async post-settlement send fact observer.
 func (c *Component) WithSendFactNotifier(fn func(connectorwire.SentAsUser, int64)) *Component {
 	c.onSendFact = fn
+	return c
+}
+
+// WithLeaderCaller registers a predicate identifying direction leaders permitted to call external_sources_read.
+func (c *Component) WithLeaderCaller(fn func(context.Context, string, string) bool) *Component {
+	c.isLeaderCaller = fn
 	return c
 }
 

@@ -31,10 +31,15 @@ func TestBuiltinServiceNames(t *testing.T) {
 	}
 	unit := builtinUnit("/home/someone/.persona/bin/personad", "/home/someone/.persona", false)
 	for _, line := range []string{`ExecStart="/home/someone/.persona/bin/personad" assistant`, `Environment="PERSONA_ASSISTANT_DEPLOY=service"`,
-		`Environment="PERSONA_HOME=/home/someone/.persona"`, "Restart=always", "RestartPreventExitStatus=2", "WantedBy=default.target"} {
+		`Environment="PERSONA_HOME=/home/someone/.persona"`, "Restart=always", "RestartPreventExitStatus=2",
+		"OOMPolicy=continue", "MemoryLow=1536M", "CPUWeight=1000", "IOWeight=1000", "OOMScoreAdjust=100",
+		"WantedBy=default.target"} {
 		if !strings.Contains(unit, line+"\n") {
 			t.Errorf("unit has no %q:\n%s", line, unit)
 		}
+	}
+	if oldUnit := builtinUnitForSystemd("/home/someone/.persona/bin/personad", "/home/someone/.persona", false, 241); strings.Contains(oldUnit, "OOMPolicy=") || !strings.Contains(oldUnit, "MemoryLow=1536M\n") {
+		t.Errorf("old systemd unit wrong:\n%s", oldUnit)
 	}
 	plist := builtinPlist("/Users/someone/.persona/bin/personad", "/Users/someone/.persona", "/Users/someone", false)
 	for _, part := range []string{"<string>" + managerconf.BuiltinLabel + "</string>",
@@ -106,9 +111,9 @@ func TestInstallBuiltinSystemd(t *testing.T) {
 	home := isolate(t)
 	data := filepath.Join(home, ".persona")
 	srv, trades := joinCounter(t)
-	defer func(f func(context.Context, *assistant.ManagerConfig) error) { probeToken = f }(probeToken)
+	defer func(f func(context.Context, *managerconf.ManagerConfig) error) { probeToken = f }(probeToken)
 	taken := true
-	probeToken = func(_ context.Context, c *assistant.ManagerConfig) error {
+	probeToken = func(_ context.Context, c *managerconf.ManagerConfig) error {
 		if c.Hub != srv.URL || c.Token != "jb_builtin" {
 			t.Errorf("probed %+v", c)
 		}
@@ -652,11 +657,11 @@ func TestBuiltinLateIdleAnswerDropped(t *testing.T) {
 func TestBuiltinRevokedStartsAgainOnlyOnAFileThatRuns(t *testing.T) {
 	_, write, restarts := newBinaryEnv(t, nil)
 	binaryCheck = time.Hour // the watch out of the way: the revoke's path is the one under test
-	defer func(p, r time.Duration, f func(context.Context, *assistant.ManagerConfig) error) {
+	defer func(p, r time.Duration, f func(context.Context, *managerconf.ManagerConfig) error) {
 		revokedPoll, revokedRetry, probeToken = p, r, f
 	}(revokedPoll, revokedRetry, probeToken)
 	revokedPoll, revokedRetry = 5*time.Millisecond, 10*time.Millisecond
-	probeToken = func(context.Context, *assistant.ManagerConfig) error { return nil } // taken again
+	probeToken = func(context.Context, *managerconf.ManagerConfig) error { return nil } // taken again
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	guard := time.AfterFunc(20*time.Second, func() {
@@ -845,9 +850,9 @@ func TestBindBuiltin(t *testing.T) {
 	home := isolate(t)
 	data := filepath.Join(home, ".persona")
 	srv, trades := joinCounter(t)
-	defer func(f func(context.Context, *assistant.ManagerConfig) error) { probeToken = f }(probeToken)
+	defer func(f func(context.Context, *managerconf.ManagerConfig) error) { probeToken = f }(probeToken)
 	taken := true
-	probeToken = func(context.Context, *assistant.ManagerConfig) error {
+	probeToken = func(context.Context, *managerconf.ManagerConfig) error {
 		if taken {
 			return nil
 		}

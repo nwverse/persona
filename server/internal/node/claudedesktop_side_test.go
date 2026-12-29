@@ -1,3 +1,5 @@
+//go:build !node_shard || node_claude
+
 package node
 
 import (
@@ -145,11 +147,8 @@ func TestDesktopForksNestUnderTheSessionTheyCameFrom(t *testing.T) {
 	writeDesktopEntry(t, third, orphan, orphan, false, nil, forkedFrom("ffffffff-0000-4000-8000-000000000003"))
 	writeDesktopEntry(t, third, gone, gone, true, nil, "")
 	writeDesktopEntry(t, third, ofGone, ofGone, false, nil, forkedFrom(gone))
-	oddPath := writeDesktopEntry(t, third, odd, odd, false, nil, `,"forkedFromSessionId":{"sessionId":"local_`+parent+`"}`)
+	writeDesktopEntry(t, third, odd, odd, false, nil, `,"forkedFromSessionId":{"sessionId":"local_`+parent+`"}`)
 
-	if e := readClaudeDesktopEntry(oddPath); e.Transcript != odd || e.Parent != "" {
-		t.Errorf("an entry whose forkedFromSessionId is of another shape reads as transcript %q, parent %q; want %q and none", e.Transcript, e.Parent, odd)
-	}
 	rows := map[string]proto.Session{}
 	for _, s := range n.sessionList(context.Background(), false) {
 		rows[s.SessionID] = s
@@ -223,40 +222,6 @@ func TestScheduledTaskRunsFoldUnderTheNewest(t *testing.T) {
 		}
 		if got := s.ParentAgentID(); got != want {
 			t.Errorf("%s parent_agent_id = %q, want %q", id, got, want)
-		}
-	}
-}
-
-// The link goes on the wire as the row's own key, and a change of it changes the list's key (a new list is sent).
-func TestParentAgentIDOnTheWireAndInTheListKey(t *testing.T) {
-	s := proto.Session{MachineID: "m", SessionID: "side", Title: "btw: why"}
-	before := listKey([]proto.Session{s})
-	s.SetParentAgentID("main")
-	b, err := s.MarshalJSON()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var back proto.Session
-	if err := back.UnmarshalJSON(b); err != nil {
-		t.Fatal(err)
-	}
-	if back.ParentAgentID() != "main" {
-		t.Fatalf("parent_agent_id after a round trip = %q in %s", back.ParentAgentID(), b)
-	}
-	if listKey([]proto.Session{s}) == before {
-		t.Fatal("the list key did not change with parent_agent_id")
-	}
-	s.SetParentAgentID("")
-	if s.Hierarchy != nil {
-		t.Fatal("a hierarchy with nothing in it is kept")
-	}
-}
-
-func TestLoopsBack(t *testing.T) {
-	parents := map[string]string{"a": "b", "b": "a", "c": "a", "d": "e"}
-	for id, want := range map[string]bool{"a": true, "b": true, "c": false, "d": false, "x": false} {
-		if got := loopsBack(id, parents); got != want {
-			t.Errorf("loopsBack(%s) = %v, want %v", id, got, want)
 		}
 	}
 }

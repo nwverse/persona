@@ -57,9 +57,9 @@ test('each card sits under the work of the exchange that was going on when its c
 
 test('the chat draws each placed card once, after its message, and opens the child on tap', () => {
   const chat = readFileSync(new URL('../entry/src/main/ets/components/Conversation.ets', import.meta.url), 'utf8');
-  assert.match(chat, /if \(!entry\.item\.joinsNext\) Repeat<ChildCard>\(this\.childCardPlaces\.get\(entry\.item\.message!\.id\)/);
+  assert.match(chat, /if \(!entry\.item\.joinsNext\) Repeat<ChildCard>\(this\.messages\.childCardPlaces\.get\(entry\.item\.message!\.id\)/);
   assert.match(chat, /ChildSessionCard\(\{ card: child\.item, onOpen: \(machine: string, session: string\): void => this\.openSubagentSession\(session, machine\)/);
-  assert.match(chat, /r\.raw\.includes\(sid\)/, 'only rows naming the session are parsed');
+  assert.match(readFileSync(new URL('../entry/src/main/ets/models/ConversationMessages.ets', import.meta.url), 'utf8'), /r\.raw\.includes\(sid\)/, 'only rows naming the session are parsed');
   const cards = readFileSync(new URL('../entry/src/main/ets/components/WorkflowSubagentCards.ets', import.meta.url), 'utf8');
   assert.match(cards, /export struct ChildSessionCard/);
 });
@@ -69,5 +69,52 @@ test('the card strings ship in base, en_US, zh_CN and ja_JP', () => {
   for (const locale of ['base', 'en_US', 'zh_CN', 'ja_JP']) {
     const table = Object.fromEntries(JSON.parse(readFileSync(new URL(`../entry/src/main/resources/${locale}/element/child_cards.json`, import.meta.url), 'utf8')).string.map(s => [s.name, s.value]));
     for (const key of keys) assert.ok(table[key], `${locale} ${key}`);
+  }
+});
+
+test('R4 placing many child cards never rescans every exchange per card', t => {
+  const turns = 1200, messages = [];
+  for (let i = 0; i < turns; i++) {
+    messages.push({ id: 'u' + i, role: 'user', at: i + 1 });
+    messages.push({ id: 'a' + i, role: 'assistant', at: i + 1 });
+  }
+  let reads = 0;
+  const cards = Array.from({ length: turns }, (_, i) => ({
+    session: 'child' + i,
+    get at() { reads++; return turns - i; }
+  }));
+  const result = placeChildCards(messages, cards, true);
+  assert.equal(result.size, turns);
+  assert.equal(result.get('a0')[0], cards.at(-1));
+  assert.equal(result.get('a1199')[0], cards[0]);
+  t.diagnostic('turns=' + turns + ', cards=' + cards.length + ', timestamp reads=' + reads);
+  assert.ok(reads <= 2 * turns, 'child timestamp reads: ' + reads);
+});
+
+test('R4 skewed clocks, equal timestamps, unknown starts and partial histories preserve transcript precedence', () => {
+  const random = (() => { let seed = 921; return () => (seed = (seed * 1664525 + 1013904223) >>> 0); })();
+  for (let run = 0; run < 48; run++) {
+    const messages = [], turns = [];
+    for (let j = 0; j < 60; j++) {
+      const start = random() % 20;
+      messages.push({ id: 'u' + j, role: 'user', at: start });
+      const hasWork = random() % 6 < 2, hasAnswer = random() % 5 !== 0;
+      if (hasWork) messages.push({ id: 'w' + j, role: 'work', at: start });
+      if (hasAnswer) messages.push({ id: 'a' + j, role: 'assistant', at: start });
+      turns.push({ start, id: hasWork ? 'w' + j : hasAnswer ? 'a' + j : '' });
+    }
+    const cards = Array.from({length: 50}, (_, i) => ({ session: 'c' + i, at: i % 9 ? random() % 23 : NaN }));
+    for (const complete of [false, true]) {
+      const expected = new Map();
+      for (const card of cards) {
+        let exchange = Number.isNaN(card.at) ? turns.at(-1) :
+          turns.findLast(row => row.start > 0 && row.start <= card.at);
+        if (!exchange && complete) exchange = turns[0];
+        if (!exchange?.id) continue;
+        if (!expected.has(exchange.id)) expected.set(exchange.id, []);
+        expected.get(exchange.id).push(card);
+      }
+      assert.deepEqual(placeChildCards(messages, cards, complete), expected);
+    }
   }
 });

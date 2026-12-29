@@ -13,7 +13,7 @@ CHECKS = {
                                "catalogs[0].losses"},
     "ui_pages": {"pages.parse", "pages.check_source"},
     "ui_placement_failures": {"integrity.failures", "ui_parity_failures", "placement.baseline_raises"},
-    "ui_parity_failures": {"policy.failures"},
+    "ui_parity_failures": {"policy.failures", "policy.released_failures"},
 }
 SYSTEM_CHECKS = {
     "failures": {"snapshot"},

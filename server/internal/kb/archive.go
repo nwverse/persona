@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -44,6 +45,7 @@ func attributeChat(c *Chat, src Source) error {
 
 // Engine runs the pipeline: archive, compress, evolve, tag, prune (docs/assistant/knowledge.md).
 type Engine struct {
+	ArchiveFence func() []ArchiveExclusion
 	// Changed is installed on Store by ObserveChanges before the pipeline starts.
 	Changed func(Change)
 	// MineObserved reports only owner identity metadata, never message contents.
@@ -133,6 +135,8 @@ type Engine struct {
 	// read now, under which nothing is pruned). A nil func means no selection at all: everything is kept for
 	// TextDays, as before it.
 	Selection func() *Selection
+	// ConsentSelection bypasses the daily outage cache for history operations.
+	ConsentSelection func() *Selection
 
 	// failed: attachment downloads that failed this run (logged once per chat); atomic, as a history import
 	// (WriteHistory) may download while the archive runs.
@@ -151,15 +155,24 @@ type Engine struct {
 	Retries    *Retries
 	ownRetries Retries
 
+	// itemAliasScanNext throttles the background scan for hollow duplicate aliases (items_alias_dedup.go).
+	itemAliasScanMu   sync.Mutex
+	itemAliasScanNext time.Time
+
 	// ownerNow is how the owner is called as the knowledge base loop last read it (SetOwner); its lanes read it while
 	// it is set (#4247), so it is not the Owner field. Nil: Owner.
 	ownerNow atomic.Pointer[string]
 
 	// clock is what the day recordings take for now (tests); nil: time.Now.
 	clock func() time.Time
+	// searchSlowAfter overrides the slow-search log threshold in tests; zero uses searchSlowLogAfter.
+	searchSlowAfter time.Duration
 	// recordings is the recording module's write side (recording_port.go: RecordingProvider, SetRecordingProvider); nil
 	// without the module.
 	recordings recordingwire.Provider
+
+	// backgroundWait is the assistant's pressure gate for index updates; nil in standalone use.
+	backgroundWait func(context.Context) error
 }
 
 // Retries are the knowledge base steps' failures and when each may be tried again (retrySet, one per step).
@@ -268,14 +281,16 @@ func (e *Engine) Prune(now time.Time) (removed int) {
 			e.Store.SearchIndexPurge() // what retention removed leaves the search index at its next update
 		}
 	}()
+	deduped := e.reconcileHollowItemsDue(now)
 	if sel := e.selection(); sel != nil {
 		if sel.Stopgap() {
-			return 0
+			return deduped
 		}
 		removed = e.Store.PruneSelected(now, sel, e.Retention()) + e.pruneDocs(now, sel)
 	} else {
 		removed = e.Store.PruneBySource(now, or(e.TextDays, 365), e.AttachmentDaysFor)
 	}
+	removed += deduped
 	removed += e.Store.PruneTrash(now, e.TrashDays)
 	removed += e.Store.PruneSelect(now, e.SelectDays)
 	e.Store.syncIndexIfRelevant()
@@ -403,15 +418,17 @@ func (e *Engine) archiveChat(ctx context.Context, src Source, sc SourceChat) (in
 // compression wrote meanwhile stays. c gets the chat as written.
 func (e *Engine) saveArchived(c *Chat, cursor string, n int, listed time.Time) error {
 	e.Store.chatMu.Lock()
-	defer e.Store.chatMu.Unlock()
 	if err := e.Store.recoverIngest(c.ID); err != nil {
+		e.Store.chatMu.Unlock()
 		return err
 	}
 	cur, ok := e.Store.Chat(c.ID)
+	prevName := ""
 	if !ok {
 		cur = c
 		cur.Messages, cur.Pending = 0, 0
 	} else {
+		prevName = cur.Name
 		cur.Name, cur.Kind = c.Name, c.Kind
 		cur.Mine = cur.Mine || c.Mine
 		for _, p := range c.People {
@@ -427,18 +444,122 @@ func (e *Engine) saveArchived(c *Chat, cursor string, n int, listed time.Time) e
 	if cur.LastAt.IsZero() {
 		cur.LastAt = listed
 	}
-	if err := e.Store.PutChat(cur); err != nil {
+	if err := e.Store.putArchivedChat(cur); err != nil {
+		e.Store.chatMu.Unlock()
 		return err
 	}
 	*c = *cur
+	people := slices.Clone(c.People)
+	refreshGroupMembers := c.Kind == "group" && c.Name != "" && (!ok || c.Name != prevName)
+	e.Store.chatMu.Unlock()
 	e.index(KindChat, c.ID, c.Name, c.Tagging, c.OneLine, c.LastAt)
+	if refreshGroupMembers {
+		e.refreshGroupMemberSummaries(people)
+	}
 	return nil
 }
 
 // docLink is a link to a Feishu or Lark document, wiki page or minutes in a message: each becomes a stub item
 // (noteDoc) keyed by its token, which a source that reads the content itself (the Lark user sync) later fills in
-// (CollectItems' link-token alignment, items_canonical.go).
-var docLink = lazyre.New(`https?://[\w.-]+\.(?:feishu\.cn|larksuite\.com|larkoffice\.com)/(?:docx|docs|wiki|sheets|base|mindnotes|slides|minutes)/[A-Za-z0-9]+`)
+// (CollectItems' link-token alignment, items_canonical.go). The token is only a leading alphanumeric run;
+// parseKBDocURL applies the per-kind length and truncation rules before a stub is written.
+var docLink = lazyre.New(`(?i)https?://(?:[\w-]+\.)*(?:feishu\.cn|larksuite\.com|larkoffice\.com)/(?:[\w.~-]+/)*?(?:docx|docs|doc|wiki|sheets|sheet|base|bitable|mindnotes|slides|minutes|file)/[A-Za-z0-9]+`)
+
+// parseKBDocURL recognises the same Lark document hosts and path kinds as the link-token alignment. known is false
+// for any other host or path; noteDoc keeps accepting those because its tests and generic callers use arbitrary
+// URLs. For a known document path, valid is false for an empty, truncated or wrong-length token.
+func parseKBDocURL(raw string) (kind, token string, known, valid bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", "", false, false
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "", "", false, false
+	}
+	host := strings.ToLower(u.Hostname())
+	knownHost := false
+	for _, h := range []string{"feishu.cn", "larksuite.com", "larkoffice.com"} {
+		if host == h || strings.HasSuffix(host, "."+h) {
+			knownHost = true
+			break
+		}
+	}
+	if !knownHost {
+		return "", "", false, false
+	}
+	segs := strings.Split(strings.Trim(u.Path, "/"), "/")
+	for i := 0; i+1 < len(segs); i++ {
+		s := strings.ToLower(segs[i])
+		if !linkKinds[s] {
+			continue
+		}
+		seg := segs[i+1]
+		end := 0
+		for end < len(seg) {
+			c := seg[end]
+			if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' {
+				end++
+				continue
+			}
+			break
+		}
+		token = seg[:end]
+		return s, token, true, token != "" && !docLinkEllipsis(seg[end:]) && validDocTokenLength(s, token)
+	}
+	return "", "", false, false
+}
+
+// validDocTokenLength mirrors the syncalgo parser: 27 characters for docx, wiki and base tokens, while older
+// spreadsheets keep their 22-character form and current ones use 27. Other kinds have variable legacy identifiers.
+func validDocTokenLength(kind, token string) bool {
+	switch kind {
+	case "docx", "wiki", "base", "bitable":
+		return len(token) == 27
+	case "sheets", "sheet":
+		return len(token) == 22 || len(token) == 27
+	default:
+		return len(token) >= 16
+	}
+}
+
+// docLinkEllipsis reports whether an ellipsis immediately follows a token. A preview can cut a link there and append
+// either form, in the middle of a quoted message or at its end. Percent-encoded spellings are accepted as well.
+func docLinkEllipsis(s string) bool {
+	if strings.HasPrefix(s, "…") || strings.HasPrefix(s, "...") {
+		return true
+	}
+	const encodedLen = len("%E2%80%A6")
+	return len(s) >= encodedLen && (strings.EqualFold(s[:encodedLen], "%E2%80%A6") || strings.EqualFold(s[:encodedLen], "%2E%2E%2E"))
+}
+
+// messageDocLinks returns the valid document links in message text, at most five as before. The text after each
+// regexp match is inspected too: the match ends before CJK text and punctuation, so a trailing Unicode ellipsis is
+// not part of the URL it returned.
+func messageDocLinks(text string) []string {
+	matches := docLink.FindAllStringIndex(text, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	links := make([]string, 0, min(5, len(matches)))
+	for _, loc := range matches {
+		u := text[loc[0]:loc[1]]
+		if docLinkEllipsis(text[loc[1]:]) {
+			continue
+		}
+		if _, _, known, valid := parseKBDocURL(u); !known || !valid {
+			continue
+		}
+		links = append(links, u)
+		if len(links) == 5 {
+			break
+		}
+	}
+	return links
+}
 
 // DownloadFunc saves one media path of a message to dst (Source.Download, or a connector's attachments).
 type DownloadFunc func(ctx context.Context, media, dst string) error
@@ -494,7 +615,7 @@ func (e *Engine) buildLine(ctx context.Context, download DownloadFunc, c *Chat, 
 	for i, media := range m.Media {
 		text += " " + e.attach(ctx, download, c, m, i, media, day, true)
 	}
-	for _, u := range docLink.FindAllString(text, 5) {
+	for _, u := range messageDocLinks(text) {
 		e.noteDoc(u, c, m.At)
 	}
 	return Line{At: m.At, Sender: sender, Text: appendFallbackReactions(text, m)}
@@ -597,6 +718,10 @@ func extOf(media, typ string) string {
 	return ""
 }
 
+// personLastSeenRefreshInterval bounds how often a person's meta.json is rewritten solely to advance LastSeen
+// when no substantive field (name, chats, connector, handles) changed.
+const personLastSeenRefreshInterval = 24 * time.Hour
+
 // notePerson links the sender and the chat both ways. The person is read again and written under personMu
 // (updatePerson), so another writer's chats, projects or tags are kept.
 func (e *Engine) notePerson(c *Chat, source string, m SourceMessage) {
@@ -615,6 +740,7 @@ func (e *Engine) notePerson(c *Chat, source string, m SourceMessage) {
 	}
 	pid := PersonID(source, m.SenderID)
 	linked := false
+	summaryInputChanged := false
 	create := func() *Person {
 		return &Person{ID: pid, Source: source, SourceID: m.SenderID, Name: m.SenderName, Connector: c.Connector}
 	}
@@ -652,14 +778,26 @@ func (e *Engine) notePerson(c *Chat, source string, m SourceMessage) {
 			p.LastSeen = m.At
 		}
 		e.addHandles(pid, m.SenderHandles)
+		derivedScored := false
+		if (!p.Persisted || len(p.Chats) != before) && !p.Locked && p.Status != "ignored" &&
+			c.Kind != "dm" && c.Kind != "mail" && (c.Importance != "" || c.Relevance > 0) {
+			if imp, rel, fromDirect, ok := e.Store.derivePersonTagging(p); ok && !fromDirect && shouldUpdateDerivedPersonScore(p, imp, rel) {
+				p.Importance, p.Relevance, p.TaggedAt = imp, rel, e.now().UTC()
+				derivedScored = true
+			}
+		}
+		summaryInputChanged = nameChanged || len(p.Chats) != before || derivedScored
 		// Only write when something a reader cares about changed (not on every message of a busy group).
-		return !p.Persisted || attributed || nameChanged || len(p.Chats) != before || p.LastSeen.Sub(seen) > time.Hour
+		return !p.Persisted || attributed || nameChanged || len(p.Chats) != before || p.LastSeen.Sub(seen) >= personLastSeenRefreshInterval
 	})
 	if linked {
 		c.People = addUnique(c.People, pid)
 	}
 	if written && err == nil {
 		e.index(KindPerson, p.ID, p.Name, p.Tagging, p.Note, p.LastSeen)
+		if summaryInputChanged && fileExists(e.Store.path(KindPerson, pid, "summary.md")) {
+			e.WritePersonSummary(pid)
+		}
 	}
 }
 
@@ -668,13 +806,21 @@ func (e *Engine) notePerson(c *Chat, source string, m SourceMessage) {
 // has no signals), so neither an excluded nor a pruned document comes back through an old message that links it.
 func (e *Engine) noteDoc(u string, chat *Chat, at time.Time) {
 	id := SafeID(u[strings.LastIndex(u, "/")+1:])
+	pathKind, token, known, valid := parseKBDocURL(u)
+	if known {
+		if !valid {
+			return
+		}
+		// The URL may carry a query or fragment; the token, not the raw final path segment, is the item identity.
+		id = SafeID(token)
+	}
 	// A minutes link is a meeting: the Lark user sync files the minutes themselves under meetings with the same token,
 	// so the stub and the synced minutes are one item.
 	kind := KindDoc
-	if strings.Contains(u, "/minutes/") {
+	if pathKind == "minutes" || (!known && strings.Contains(u, "/minutes/")) {
 		kind = KindMeeting
 	}
-	if _, ok := e.Store.Item(kind, id); ok {
+	if _, ok, err := e.Store.itemMetadata(context.Background(), kind, id); err != nil || ok {
 		return
 	}
 	now := time.Now().UTC()
@@ -686,6 +832,16 @@ func (e *Engine) noteDoc(u string, chat *Chat, at time.Time) {
 		if days, ok := sel.DocDays(DocFacts{Source: chat.Connector, ID: id}); ok && docExpired(it, now, days) {
 			return
 		}
+	}
+	if canonical, ok := e.Store.canonicalItemByName(kind, id); ok {
+		// The canonical record already knows this alias. Merge the link sighting instead of recreating the
+		// hollow file that a previous reconciliation removed. A repeat with nothing new returns before any
+		// full-item read or metadata lock.
+		if !e.restrictedSightingChanges(canonical, it) {
+			return
+		}
+		_, _, _ = e.convergeHollowPair(kind, canonical.ID, "", it)
+		return
 	}
 	_ = e.Store.PutItem(it)
 }

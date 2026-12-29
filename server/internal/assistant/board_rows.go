@@ -8,7 +8,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -120,29 +122,15 @@ func (s *Service) boardFrom(l i18n.Lang, machine, session, title string) string 
 }
 
 // boardWait is how long something has waited, in l: "2 min", "1 h 20 min", "3 d".
-func boardWait(l i18n.Lang, d time.Duration) string {
-	switch {
-	case d < time.Minute:
-		return i18n.T(l, "assistant-feishu_cards.board_wait_now")
-	case d < time.Hour:
-		return i18n.T(l, "assistant-feishu_cards.board_wait_minutes", i18n.Args{"count": int(d / time.Minute)})
-	case d < 24*time.Hour:
-		h, m := int(d/time.Hour), int(d%time.Hour/time.Minute)
-		if m == 0 {
-			return i18n.T(l, "assistant-feishu_cards.board_wait_hours", i18n.Args{"count": h})
-		}
-		return i18n.T(l, "assistant-feishu_cards.board_wait_hours_minutes", i18n.Args{"hours": h, "minutes": m})
-	}
-	return i18n.T(l, "assistant-feishu_cards.board_wait_days", i18n.Args{"count": int(d / (24 * time.Hour))})
-}
+func boardWait(l i18n.Lang, d time.Duration) string { return briefingadapt.WaitDuration(l, d) }
 
 // awaitingAccept is a to-do waiting for the owner to verify it.
 type awaitingAccept struct {
 	todo, title, machine, session string
 	since                         time.Time
-	ask                           acceptAsk     // its verdict for a conclusion's row (conclusion.go)
-	review                        *TaskReview   // active accepted review for owner verification
-	delivery                      *TodoDelivery // effective delivery state (currentDelivery)
+	ask                           acceptance.Ask // its verdict for a conclusion's row (conclusion.go)
+	review                        *TaskReview    // active accepted review for owner verification
+	delivery                      *TodoDelivery  // effective delivery state (currentDelivery)
 }
 
 // awaitingAcceptance are the to-dos whose "Please verify" ask is up (with a card or without, NoCard) and not passed: the ones that can still be passed
@@ -162,34 +150,16 @@ func (s *Service) acceptanceRounds(ctx context.Context, includeReturned bool) []
 // acceptanceRoundsOf: keepBlocked keeps a round whose recorded answer the Agent's computer refused open (answerBlocked,
 // #25490), for the owner's own lists only: no reminder, board, briefing or default takes it up again.
 func (s *Service) acceptanceRoundsOf(ctx context.Context, includeReturned bool, ids map[string]bool, keepBlocked bool) []awaitingAccept {
-	b := &s.accept
-	b.mu.Lock()
-	if !s.loadAcceptLocked(ctx) {
-		b.mu.Unlock()
+	asks, readable := s.accept.Waiting(ctx, ids, keepBlocked)
+	if !readable {
 		rejectTodoListCache(ctx)
 		return nil
 	}
-	asks := map[string]acceptAsk{}
-	add := func(id string, a *acceptAsk) {
-		if a != nil && !a.AskedAt.IsZero() && (a.AcceptedAt.IsZero() || keepBlocked && answerBlocked(a)) {
-			asks[id] = *a
-		}
-	}
-	if ids == nil {
-		for id, a := range b.asks {
-			add(id, a)
-		}
-	} else {
-		for id := range ids {
-			add(id, b.asks[id])
-		}
-	}
-	b.mu.Unlock()
 	policy := s.settings(ctx).OrchestrationPolicy
 	var out []awaitingAccept
 	for id, a := range asks {
 		t, ok := s.todoNow(id)
-		if !ok || !acceptRoundWaits(&a, t, includeReturned, policy) && !(answerBlocked(&a) && t.DoneAt == nil && !acceptAskStale(&a, t)) {
+		if !ok || !a.Waits(taskFacts(t), policy, includeReturned) && !(a.Blocked() && t.DoneAt == nil && !a.Stale(taskFacts(t))) {
 			continue
 		}
 		var review *TaskReview
@@ -205,12 +175,6 @@ func (s *Service) acceptanceRoundsOf(ctx context.Context, includeReturned bool, 
 		return strings.Compare(x.todo, y.todo)
 	})
 	return out
-}
-
-// acceptRoundWaits applies the same lifecycle rules to current lists and historical brief actions.
-func acceptRoundWaits(a *acceptAsk, t Todo, includeReturned bool, policy string) bool {
-	return !acceptAskEndedForPolicy(a, t, policy) && !acceptAskStale(a, t) &&
-		(includeReturned || a.RecheckAt.IsZero() && !ownerDecisionReturned(t.Supervision))
 }
 
 // boardRowMarkdown is one row: its number and what it is, then how long it has waited, whether it was nudged, who asked and a link.

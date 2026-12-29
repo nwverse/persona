@@ -50,6 +50,8 @@ function world(
     compactionUnavailable?: boolean
     unavailableSockets?: string[]
     onPoll?: PollResponder
+    onFsRead?: () => string | Promise<string>
+    beforeClockNow?: () => void | Promise<void>
   } = {},
 ) {
   const requests: { url: string; socketPath?: string; body: Record<string, unknown> }[] = []
@@ -61,16 +63,34 @@ function world(
   let settleSubmit: ((outcome: 'reject' | 'drop') => void) | undefined
   let abortError: string | undefined
   let sessionId = SESSION
+  let failSessionId = false
   let sessionModel = 'claude-sonnet-5-5'
   let permCalls = 0
   let elicitationCalls = 0
   mock.env(on, env)
-  const clock = mock.clock(on, { now: 1_000 })
+  const clockOn: On = opts.beforeClockNow
+    ? ((event: string, handler: (...args: unknown[]) => unknown) => {
+        if (event === 'clock.now') {
+          return (on as unknown as (ev: string, fn: (...a: unknown[]) => unknown) => unknown)(
+            event,
+            async (...args: unknown[]) => {
+              await opts.beforeClockNow?.()
+              return handler(...args)
+            },
+          )
+        }
+        return (on as unknown as (ev: string, fn: (...a: unknown[]) => unknown) => unknown)(event, handler)
+      }) as On
+    : on
+  const clock = mock.clock(clockOn, { now: 1_000 })
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
-  on('session.id', () => ({ value: sessionId }))
+  on('session.id', () => {
+    if (failSessionId) throw new Error('session id unavailable')
+    return { value: sessionId }
+  })
   on('session.model', () => ({ value: sessionModel }))
   on('session.version', () => ({ value: { version: '2.1.330', base: '2.1.330' } }))
-  on('fs.read', () => ({ value: '{"name":"persona","version":"0.3.4"}' }))
+  on('fs.read', async () => ({ value: opts.onFsRead ? await opts.onFsRead() : '{"name":"persona","version":"0.3.4"}' }))
   on('ui.log', () => ({ value: undefined }))
   on('turn.start', (_$, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: 'done' }))
@@ -169,6 +189,9 @@ function world(
     },
     setSessionId(id: string) {
       sessionId = id
+    },
+    setFailSessionId(v: boolean) {
+      failSessionId = v
     },
     setSessionModel(m: string) {
       sessionModel = m
@@ -609,6 +632,88 @@ describe('persona plugin', () => {
     expect(w.steps.at(-1)?.effort).toBeUndefined()
     expect(w.requests.filter(r => r.url.endsWith('/poll'))[1]?.body.observed_effort).toEqual({ level: 'auto', at_ms: 1000 })
     expect(w.aborted).toEqual(['t1'])
+  })
+
+  test('survives transient session.id rejection and empty session id in poll loop', async ($, on) => {
+    const w = world(on, [
+      { status: 200, body: { messages: [{ id: 'm-after-recover', text: 'recovered message', deadline_ms: 99_000 }] } },
+    ])
+    w.setFailSessionId(true)
+    await $.session.start(start)
+    await w.clock.settle()
+    expect(w.requests.filter(r => r.url.endsWith('/poll'))).toEqual([])
+
+    // An empty session id during a session transition also backs off without polling empty session_id.
+    w.setFailSessionId(false)
+    w.setSessionId('')
+    await w.clock.advance(2_000)
+    await w.clock.settle()
+    expect(w.requests.filter(r => r.url.endsWith('/poll'))).toEqual([])
+
+    // Once session.id returns the real session, polling resumes and delivers messages.
+    w.setSessionId(SESSION)
+    await w.clock.advance(4_000)
+    await w.clock.settle()
+    const polls = w.requests.filter(r => r.url.endsWith('/poll'))
+    expect(polls.length).toBeGreaterThanOrEqual(1)
+    expect(polls[0]?.body.session_id).toBe(SESSION)
+    expect(w.submitted).toEqual([{ text: 'recovered message', origin: { kind: 'plugin', name: 'persona', asUser: true } }])
+    expect(w.requests.filter(r => r.url.endsWith('/ack')).map(r => r.body)).toEqual([
+      { session_id: SESSION, id: 'm-after-recover', submitted: true },
+    ])
+  })
+
+  test('recovers session id in turn.step when turn.start missed it', async ($, on) => {
+    const w = world(on, [
+      { status: 200, body: { messages: [], settings: { id: 's1', model: 'gateway-opus-5-5', effort: 'high' }, retry_ms: 100 } },
+      { status: 200, body: { messages: [], interrupt: { id: 'stop-recover', deadline_ms: 9_000 } } },
+    ])
+    await $.session.start(start)
+    await w.clock.settle()
+
+    w.setSessionId('')
+    await $.turn.start({ text: 'task', turnId: 't-recover' })
+    w.setSessionId(SESSION)
+    const gen = $.turn.step({ turnId: 't-recover', index: 0, model: 'claude-sonnet-5-5', effort: 'low', messageCount: 1 })
+    while (!(await gen.next()).done) { /* drain the step */ }
+
+    expect(w.steps.at(-1)).toEqual({ model: 'gateway-opus-5-5', effort: 'high' })
+    await w.clock.advance(100)
+    await w.clock.settle()
+    expect(w.requests.filter(r => r.url.endsWith('/poll'))[1]?.body.observed_effort).toEqual({ level: 'high', at_ms: 1000 })
+    expect(w.aborted).toEqual(['t-recover'])
+    expect(w.requests.filter(r => r.url.endsWith('/ack')).at(-1)?.body).toEqual({
+      session_id: SESSION,
+      id: 'stop-recover',
+      submitted: true,
+    })
+  })
+
+  test('preserves model and effort override across a transient session.id outage in turn.step', async ($, on) => {
+    const w = world(on, [
+      { status: 200, body: { messages: [], settings: { id: 's-keep', model: 'gateway-opus-5-5', effort: 'high' }, retry_ms: 60_000 } },
+    ])
+    await $.session.start(start)
+    await w.clock.settle()
+
+    // Both turn.start and step 0 observe a transient session.id failure: override must not be wiped.
+    w.setFailSessionId(true)
+    await $.turn.start({ text: 'task', turnId: 't-outage' })
+    const gen0 = $.turn.step({ turnId: 't-outage', index: 0, model: 'claude-sonnet-5-5', effort: 'low', messageCount: 1 })
+    while (!(await gen0.next()).done) { /* drain step 0 */ }
+
+    // Once session.id recovers on the next step, the user's override still applies.
+    w.setFailSessionId(false)
+    const gen1 = $.turn.step({ turnId: 't-outage', index: 1, model: 'claude-sonnet-5-5', effort: 'low', messageCount: 2 })
+    while (!(await gen1.next()).done) { /* drain step 1 */ }
+    expect(w.steps.at(-1)).toEqual({ model: 'gateway-opus-5-5', effort: 'high' })
+
+    // A genuine switch to a different session ID still clears the old session's override.
+    w.setSessionId('other-session')
+    await $.turn.start({ text: 'new chat', turnId: 't-other' })
+    const genOther = $.turn.step({ turnId: 't-other', index: 0, model: 'claude-sonnet-5-5', effort: 'low', messageCount: 1 })
+    while (!(await genOther.next()).done) { /* drain other session step */ }
+    expect(w.steps.at(-1)).toEqual({ model: 'claude-sonnet-5-5', effort: 'low' })
   })
 
   test('polls with the effective main-loop effort only for the session that ran the step', async ($, on) => {
@@ -1353,6 +1458,384 @@ describe('persona plugin', () => {
     await w.clock.advance(116_999)
     expect(await $.classic.PermissionRequest(permEvent() as never)).toEqual({})
     expect(calls().length).toBe(4)
+  })
+
+  test('cancels active permission waits and notifies /permission-done on session.end (terminal and /clear)', async ($, on) => {
+    let releasePerm1: ((a: Answer) => void) | undefined
+    let releasePerm2: ((a: Answer) => void) | undefined
+    let permCall = 0
+    const w = world(
+      on,
+      [
+        { status: 200, body: { permissions: true, retry_ms: 1 } },
+        { status: 200, body: { permissions: true, retry_ms: 1 } },
+      ],
+      { HOME: '/home/me' },
+      {
+        onPermission: () => {
+          permCall++
+          return new Promise<Answer>(resolve => {
+            if (permCall === 1) releasePerm1 = resolve
+            else releasePerm2 = resolve
+          })
+        },
+      },
+    )
+    const sessionEnd = ($.session as unknown as { end?: (e: Record<string, unknown>) => Promise<unknown> }).end
+    try {
+      await $.session.start(start)
+      await w.clock.settle()
+
+      // /clear ends the current session: active permission waits for that session must cancel and withdraw their cards.
+      const perm1 = $.classic.PermissionRequest(permEvent({ tool_input: { command: 'echo clear' } }) as never)
+      let perm1Settled = false
+      void perm1.then(() => {
+        perm1Settled = true
+      })
+      await w.clock.settle()
+      const firstPermReq = w.requests.find(r => r.url.endsWith('/permission'))
+      expect(firstPermReq).toBeDefined()
+
+      await sessionEnd?.call($.session, { reason: 'clear', sessionId: SESSION })
+      await w.clock.settle()
+
+      expect(perm1Settled).toBe(true)
+      expect(await perm1).toEqual({})
+      const clearDones = w.requests.filter(r => r.url.endsWith('/permission-done'))
+      expect(clearDones).toHaveLength(1)
+      expect(clearDones[0]?.body).toEqual({
+        session_id: SESSION,
+        req_ids: [firstPermReq?.body.req_id],
+        reason: 'session_end',
+      })
+
+      // After the surviving poll loop re-authorizes permissions, a terminal session.end must cancel all active waits.
+      await w.clock.advance(1)
+      await w.clock.settle()
+      const perm2 = $.classic.PermissionRequest(permEvent({ tool_input: { command: 'echo exit' } }) as never)
+      let perm2Settled = false
+      void perm2.then(() => {
+        perm2Settled = true
+      })
+      await w.clock.settle()
+      const secondPermReq = w.requests.filter(r => r.url.endsWith('/permission'))[1]
+      expect(secondPermReq).toBeDefined()
+
+      await sessionEnd?.call($.session, { reason: 'other', sessionId: SESSION, resume: { id: SESSION } })
+      await w.clock.settle()
+
+      expect(perm2Settled).toBe(true)
+      expect(await perm2).toEqual({})
+      const allDones = w.requests.filter(r => r.url.endsWith('/permission-done'))
+      expect(allDones).toHaveLength(2)
+      expect(allDones[1]?.body).toEqual({
+        session_id: SESSION,
+        req_ids: [secondPermReq?.body.req_id],
+        reason: 'session_end',
+      })
+    } finally {
+      releasePerm1?.({ status: 200, body: { action: 'passthrough' } })
+      releasePerm2?.({ status: 200, body: { action: 'passthrough' } })
+      await w.clock.settle()
+    }
+  })
+
+  test('does not stall the poll loop with backoff when a superseded long poll fails or is refused after wakePoll', async ($, on) => {
+    const held: { waitMs: number; resolve: (ans: Answer) => void }[] = []
+    const pollCalls: { waitMs: number; classicPassedOver: unknown }[] = []
+    let longPollCount = 0
+    const w = world(
+      on,
+      [],
+      { HOME: '/home/me' },
+      {
+        stepToolUses: [{ tool_use_id: 'toolu_wake', tool: 'Bash', input: { command: 'echo hi' } }],
+        onPoll: async e => {
+          const rawBody = typeof e.init?.body === 'string' ? e.init.body : '{}'
+          const body = JSON.parse(rawBody) as Record<string, unknown>
+          const waitMs = Number(body.wait_ms ?? 0)
+          pollCalls.push({ waitMs, classicPassedOver: body.classic_passed_over })
+          if (waitMs === 1) {
+            return { status: 200, body: { messages: [], permissions: body.classic_passed_over !== true } }
+          }
+          longPollCount++
+          if (longPollCount <= 2) {
+            return new Promise<Answer>(resolve => {
+              held.push({ waitMs, resolve })
+            })
+          }
+          if (longPollCount === 3) {
+            return {
+              status: 200,
+              body: {
+                messages: [{ id: 'm-fast', text: 'immediate after wake', deadline_ms: 99_000 }],
+                permissions: true,
+                retry_ms: 60_000,
+              },
+            }
+          }
+          return { status: 200, body: { messages: [], retry_ms: 60_000 } }
+        },
+      },
+    )
+    const sessionEnd = ($.session as unknown as { end?: (e: Record<string, unknown>) => Promise<unknown> }).end
+    try {
+      await $.session.start(start)
+      await w.clock.settle()
+      expect(longPollCount).toBe(1)
+
+      // Trigger classicHooks.passedOver so wakePoll() issues a fresh wait_ms:1 poll while long poll #1 is still in flight.
+      for (const turnId of ['t-miss-1', 't-miss-2']) {
+        await $.turn.start({ text: 'run', turnId } as never)
+        const step = $.turn.step({ turnId, index: 0, model: 'claude-sonnet-5-5', messageCount: 1 })
+        while (!(await step.next()).done) { /* drain */ }
+        await $.turn.complete({ turnId, answer: 'done' } as never)
+      }
+      await w.clock.settle()
+      expect(pollCalls.filter(c => c.waitMs === 1)).toHaveLength(1)
+
+      // Superseded long poll #1 resolves with 403 refused (300 s retry_ms): must NOT stall the main loop.
+      held.shift()?.resolve({ status: 403, body: { error: 'stale', retry_ms: 300_000 } })
+      await w.clock.settle()
+      expect(longPollCount).toBe(2)
+
+      // Restore classic hooks so wakePoll() issues another wait_ms:1 poll while long poll #2 is in flight.
+      await $.tool.call({ tool: 'Bash', tool_use_id: 'toolu_restore', command: 'echo ok' } as never)
+      await w.clock.settle()
+      expect(pollCalls.filter(c => c.waitMs === 1)).toHaveLength(2)
+
+      // Superseded long poll #2 fails with a transport error: must NOT trigger backoff sleep; long poll #3 runs immediately.
+      held.shift()?.resolve({ fail: true })
+      await w.clock.settle()
+      expect(longPollCount).toBe(3)
+      expect(w.submitted).toEqual([
+        { text: 'immediate after wake', origin: { kind: 'plugin', name: 'persona', asUser: true } },
+      ])
+    } finally {
+      await sessionEnd?.call($.session, { reason: 'other', sessionId: SESSION, resume: { id: SESSION } })
+      while (held.length > 0) held.shift()?.resolve({ status: 200, body: { messages: [] } })
+      await w.clock.settle()
+    }
+  })
+
+  test('superseded or ended session.start does not clobber wakePoll or emit polls after startup resolves', async ($, on) => {
+    let fsCalls = 0
+    let releaseFirstRead: ((text: string) => void) | undefined
+    const heldPolls: Array<{ version: string; waitMs: number; resolve: (ans: Answer) => void }> = []
+    const wakeVersions: string[] = []
+    const w = world(
+      on,
+      [],
+      { HOME: '/home/me' },
+      {
+        onFsRead: () => {
+          fsCalls++
+          if (fsCalls === 1) {
+            return new Promise<string>(resolve => {
+              releaseFirstRead = resolve
+            })
+          }
+          return '{"name":"persona","version":"0.2.0-fresh"}'
+        },
+        onPoll: e => {
+          const body = JSON.parse(String(e.init?.body ?? '{}')) as Record<string, unknown>
+          const version = String(body.plugin_version ?? '')
+          const waitMs = Number(body.wait_ms ?? 0)
+          if (waitMs === 1) {
+            wakeVersions.push(version)
+            return { status: 200, body: { messages: [] } }
+          }
+          return new Promise<Answer>(resolve => {
+            heldPolls.push({ version, waitMs, resolve })
+          })
+        },
+      },
+    )
+    const sessionEnd = ($.session as unknown as { end?: (e: Record<string, unknown>) => Promise<unknown> }).end
+    try {
+      // Generation 1 suspends during manifestVersion() before installing wakePoll.
+      await $.session.start(start)
+      await w.clock.settle()
+      expect(fsCalls).toBe(1)
+      expect(heldPolls).toHaveLength(0)
+
+      // Generation 2 starts and completes startup immediately, installing its wakePoll and entering /poll.
+      await $.session.start(start)
+      await w.clock.settle()
+      expect(fsCalls).toBe(2)
+      expect(heldPolls.map(p => p.version)).toEqual(['0.2.0-fresh'])
+
+      // Stale generation 1 finishes manifestVersion() late; it must NOT overwrite wakePoll or start polling.
+      releaseFirstRead?.('{"name":"persona","version":"0.1.0-stale"}')
+      await w.clock.settle()
+      expect(heldPolls.map(p => p.version)).toEqual(['0.2.0-fresh'])
+
+      // Terminal session.end must wake generation 2 (not stale generation 1).
+      await sessionEnd?.call($.session, { reason: 'other', sessionId: SESSION, resume: { id: SESSION } })
+      await w.clock.settle()
+      expect(wakeVersions).toEqual(['0.2.0-fresh'])
+    } finally {
+      releaseFirstRead?.('{"name":"persona","version":"0.1.0-stale"}')
+      while (heldPolls.length > 0) heldPolls.shift()?.resolve({ status: 200, body: { messages: [] } })
+      await w.clock.settle()
+    }
+  })
+
+  test('bridgeInteractive skips /permission fetch when cancelled or locally decided during pre-fetch clock.now', async ($, on) => {
+    let releaseLocalDecision: ((val: unknown) => void) | undefined
+    let holdClockNow = false
+    const clockWaiters: Array<() => void> = []
+    const permBodies: Record<string, unknown>[] = []
+    const w = world(
+      on,
+      [{ status: 200, body: { permissions: true, retry_ms: 60_000 } }],
+      { HOME: '/home/me' },
+      {
+        corePermission: () =>
+          new Promise(resolve => {
+            releaseLocalDecision = resolve
+          }),
+        onPermission: body => {
+          permBodies.push(body)
+          return { status: 200, body: { action: 'passthrough' } }
+        },
+        beforeClockNow: () => {
+          if (!holdClockNow) return
+          holdClockNow = false
+          return new Promise<void>(resolve => {
+            clockWaiters.push(resolve)
+          })
+        },
+      },
+    )
+    const sessionEnd = ($.session as unknown as { end?: (e: Record<string, unknown>) => Promise<unknown> }).end
+    try {
+      await $.session.start(start)
+      await w.clock.settle()
+
+      // Subcase A: local hook resolves with an allow decision while pre-fetch io.now() is awaiting.
+      const p1 = $.classic.PermissionRequest(permEvent({ tool_use_id: 'toolu_local_race' }) as never)
+      await w.clock.settle()
+      holdClockNow = true
+      await w.clock.advance(1_000) // finish grace window -> hits startedAt/currentNow io.now()
+      await w.clock.settle()
+      expect(clockWaiters).toHaveLength(1)
+      releaseLocalDecision?.({ decision: { behavior: 'allow' } })
+      await w.clock.settle()
+      clockWaiters.shift()?.()
+      const out1 = await p1
+      expect(out1).toEqual({ decision: { behavior: 'allow' } })
+      expect(permBodies).toHaveLength(0)
+
+      // Subcase B: PostToolUse cancels entry while pre-fetch io.now() is awaiting.
+      const p2 = $.classic.PermissionRequest(permEvent({ tool_use_id: 'toolu_cancel_race' }) as never)
+      await w.clock.settle()
+      holdClockNow = true
+      await w.clock.advance(1_000)
+      await w.clock.settle()
+      expect(clockWaiters).toHaveLength(1)
+      await $.classic.PostToolUse({ session_id: SESSION, tool_name: 'Bash', tool_use_id: 'toolu_cancel_race', tool_input: { command: 'echo hi' } } as never)
+      releaseLocalDecision?.({})
+      await w.clock.settle()
+      clockWaiters.shift()?.()
+      const out2 = await p2
+      expect(out2).toEqual({})
+      expect(permBodies).toHaveLength(0)
+    } finally {
+      while (clockWaiters.length > 0) clockWaiters.shift()?.()
+      releaseLocalDecision?.({})
+      await sessionEnd?.call($.session, { reason: 'other', sessionId: SESSION, resume: { id: SESSION } })
+      await w.clock.settle()
+    }
+  })
+
+  test('seeded interleaving of startup/shutdown wakePoll and pre-fetch permission races preserves generation and cancel invariants', async ($, on) => {
+    // Bounded deterministic 32-seed interleaving across session.start, session.end, and pre-fetch cancellation.
+    let seed = 0x51a7c0de
+    const nextRand = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+      return seed
+    }
+    const readQueue: Array<{ gen: number; resolve: (text: string) => void }> = []
+    let readSeq = 0
+    const heldPolls: Array<{ version: string; resolve: (ans: Answer) => void }> = []
+    const seenWakes: string[] = []
+    let blockReads = true
+    const w = world(
+      on,
+      [],
+      { HOME: '/home/me' },
+      {
+        onFsRead: () => {
+          const gen = ++readSeq
+          if (!blockReads) return `{"name":"persona","version":"gen-${gen}"}`
+          return new Promise<string>(resolve => {
+            readQueue.push({ gen, resolve })
+          })
+        },
+        onPoll: e => {
+          const body = JSON.parse(String(e.init?.body ?? '{}')) as Record<string, unknown>
+          const version = String(body.plugin_version ?? '')
+          const waitMs = Number(body.wait_ms ?? 0)
+          if (waitMs === 1) {
+            seenWakes.push(version)
+            return { status: 200, body: { messages: [] } }
+          }
+          return new Promise<Answer>(resolve => {
+            heldPolls.push({ version, resolve })
+          })
+        },
+      },
+    )
+    const sessionEnd = ($.session as unknown as { end?: (e: Record<string, unknown>) => Promise<unknown> }).end
+    try {
+      for (let trial = 0; trial < 32; trial++) {
+        seenWakes.length = 0
+        blockReads = true
+        const firstGen = readSeq + 1
+        const secondGen = readSeq + 2
+        await $.session.start(start)
+        await $.session.start(start)
+        await w.clock.settle()
+
+        // Randomly order resolving gen1 read, gen2 read, and terminal session.end.
+        const order = nextRand() % 6
+        const resolveGen = (target: number) => {
+          const idx = readQueue.findIndex(item => item.gen === target)
+          if (idx >= 0) {
+            const [item] = readQueue.splice(idx, 1)
+            item?.resolve(`{"name":"persona","version":"gen-${target}"}`)
+          }
+        }
+        const actions: Array<() => Promise<void>> = [
+          async () => { resolveGen(firstGen); await w.clock.settle() },
+          async () => { resolveGen(secondGen); await w.clock.settle() },
+          async () => { await sessionEnd?.call($.session, { reason: 'other', sessionId: SESSION, resume: { id: SESSION } }); await w.clock.settle() },
+        ]
+        const perms = [
+          [0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0],
+        ] as const
+        for (const idx of perms[order]!) {
+          await actions[idx]!()
+        }
+        while (heldPolls.length > 0) heldPolls.shift()?.resolve({ status: 200, body: { messages: [] } })
+        await w.clock.settle()
+
+        // Stale gen1 must NEVER issue a wake poll or long poll.
+        expect(seenWakes.includes(`gen-${firstGen}`)).toBe(false)
+        // If gen2 resolved before session.end, session.end must wake gen2 cleanly.
+        const gen2BeforeEnd = perms[order]!.indexOf(1) < perms[order]!.indexOf(2)
+        if (gen2BeforeEnd) {
+          expect(seenWakes).toEqual([`gen-${secondGen}`])
+        } else {
+          expect(seenWakes).toEqual([])
+        }
+      }
+    } finally {
+      while (readQueue.length > 0) readQueue.shift()?.resolve('{"name":"persona","version":"cleanup"}')
+      while (heldPolls.length > 0) heldPolls.shift()?.resolve({ status: 200, body: { messages: [] } })
+      await w.clock.settle()
+    }
   })
 })
 

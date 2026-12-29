@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"io"
 	"os"
 	"os/exec"
@@ -16,6 +17,8 @@ import (
 	"github.com/creack/pty"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/tmux"
@@ -52,7 +55,7 @@ set -wg remain-on-exit on
 
 type tuiBridge struct {
 	spec   tuiSpec
-	out    *tuiOut
+	out    *tuisubmit.Stream
 	stderr io.Writer
 
 	dir    string
@@ -62,7 +65,7 @@ type tuiBridge struct {
 	ptmx   *os.File
 
 	mu            sync.Mutex
-	tr            *tuiTranslator
+	tr            *tuisubmit.Translator
 	offset        int64                      // where the transcript's new lines start
 	path          string                     // the transcript, once found
 	rowAt         time.Time                  // when the transcript last grew
@@ -76,25 +79,19 @@ type tuiBridge struct {
 	serverDone chan struct{} // closed once the tmux server exited
 	serverErr  error         // how it exited
 
-	typeText func(context.Context, string) error // types a message in place of submit (tests)
+	typeText     func(context.Context, string) error // types a message in place of submit (tests)
+	inputJournal *tuisubmit.InputJournal
+	waiting      *tuisubmit.Waiting
+	replayInputs [][]byte
+	inputPane    tuisubmit.InputPane
 }
 
 // tmuxRun runs a tmux command against the private server.
 func (b *tuiBridge) tmuxRun(ctx context.Context, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, b.tm.Bin, append([]string{"-S", b.tm.Socket}, args...)...)
-	cmd.Env = envWithoutTMUX(os.Environ())
+	cmd.Env = tuisubmit.EnvWithoutTMUX(os.Environ())
 	out, err := cmd.CombinedOutput()
 	return string(out), err
-}
-
-func envWithoutTMUX(env []string) []string {
-	out := env[:0:0]
-	for _, kv := range env {
-		if !strings.HasPrefix(kv, "TMUX=") && !strings.HasPrefix(kv, "TMUX_PANE=") {
-			out = append(out, kv)
-		}
-	}
-	return out
 }
 
 // launch starts the private tmux server with Claude Code in it, attached through the bridge's pseudo-terminal.
@@ -116,11 +113,11 @@ func (b *tuiBridge) launch() error {
 	}
 	pwd, hasPWD := os.LookupEnv("PWD")
 	script := filepath.Join(b.dir, "claude.sh")
-	if err := os.WriteFile(script, []byte(tuiScript(b.spec.TUI, pwd, hasPWD)), 0o600); err != nil {
+	if err := os.WriteFile(script, []byte(assistant.TUIScript(b.spec.TUI, pwd, hasPWD)), 0o600); err != nil {
 		return err
 	}
 	b.tm = tmux.Client{Bin: p, Socket: filepath.Join(b.dir, "s")}
-	env := append(envWithoutTMUX(os.Environ()), "TERM=xterm-256color")
+	env := append(tuisubmit.EnvWithoutTMUX(os.Environ()), "TERM=xterm-256color")
 	b.server = exec.Command(p, "-D", "-S", b.tm.Socket, "-f", conf)
 	b.server.Dir, b.server.Env = b.spec.Cwd, env
 	b.serverOut, b.serverDone = &tuiTail{}, make(chan struct{})
@@ -197,30 +194,6 @@ func (b *tuiBridge) ownSession(ctx context.Context) error {
 		return fmt.Errorf("tmux ran the session in another server (pid %s, not %s)", got, want)
 	}
 	return nil
-}
-
-// tuiScript is the pane's script: Claude Code's command, run by a shell that first forgets it is in tmux. Persona's
-// tmux engine finds the agents in tmux panes by their environment and by what Claude Code writes down of its pane, and
-// this pane is no Agent's, on no server it drives.
-//
-// It also gives Claude Code the PWD claude -p gets (the bridge's own, pwd; none when hasPWD is false) in place of the
-// one tmux sets from the folder it starts in: Claude Code takes its working directory from PWD, and the folder written
-// another way (a symlinked home: /home/me for /data/home/me) is another directory to it, added to the conversation's.
-func tuiScript(argv []string, pwd string, hasPWD bool) string {
-	quote := func(a string) string { return "'" + strings.ReplaceAll(a, "'", `'\''`) + "'" }
-	var sb strings.Builder
-	sb.WriteString("unset TMUX TMUX_PANE TERM_PROGRAM TERM_PROGRAM_VERSION\n")
-	if hasPWD {
-		sb.WriteString("export PWD=" + quote(pwd) + "\n")
-	} else {
-		sb.WriteString("unset PWD\n")
-	}
-	sb.WriteString("exec")
-	for _, a := range argv {
-		sb.WriteString(" " + quote(a))
-	}
-	sb.WriteString("\n")
-	return sb.String()
 }
 
 // tuiTail keeps the last bytes written to it.
@@ -386,7 +359,7 @@ func (b *tuiBridge) awaitReady(ctx context.Context) error {
 			time.Sleep(time.Second)
 			continue
 		}
-		if reason := claudeStartupError(plain); reason != "" {
+		if reason := claude.StartupError(plain); reason != "" {
 			return errors.New(reason)
 		}
 		if strings.Contains(plain, tuiNoTranscript) {
@@ -398,7 +371,7 @@ func (b *tuiBridge) awaitReady(ctx context.Context) error {
 			head, streak = screen.DialogHead(plain), 0
 			continue
 		}
-		if inputBoxVisible(plain) {
+		if claude.InputBoxVisible(plain) {
 			if streak++; streak >= 2 {
 				return nil
 			}

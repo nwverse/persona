@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -51,9 +52,9 @@ type parkWatchAsk struct {
 	recheckOnApproval    bool
 }
 
-// parkWatchAutoApproveOn is assistant.park_watch_auto_approve: off unless explicitly true.
+// parkWatchAutoApproveOn is assistant.park_watch_auto_approve: governed by the unified permission tier when set.
 func parkWatchAutoApproveOn(v Settings) bool {
-	return v.ParkWatchAutoApprove != nil && *v.ParkWatchAutoApprove
+	return dispatchcap.EffectiveParkWatchAutoApprove(v.PermissionTier, v.ParkWatchAutoApprove)
 }
 
 // parkWatchAutoApproveKey is the settings catalog key used by the log messages below.
@@ -74,7 +75,7 @@ func (s *Service) approveParkWatch(ctx context.Context, ask parkWatchAsk, w *par
 	if w == nil {
 		return errors.New("evidence.watch is required")
 	}
-	s.parkWatchApprovedRisk(w)
+	w.Risk, _ = parkwatch.FileRisk(w.Command, s.repositoryConfig)
 	if w.Risk == "forbidden" {
 		return errors.New("watch command refused: forbidden")
 	}
@@ -151,7 +152,7 @@ func (s *Service) approveParkWatch(ctx context.Context, ask parkWatchAsk, w *par
 		ix.Summary = s.parkWatchSummary(ctx, ask, w, scope)
 	case !ask.Agent:
 		// No reviewer exists apart from the conversation that asked: the owner decides, as before reviewers.
-		input.WhyOwner = whyPriority
+		input.WhyOwner, input.TodoID = whyPriority, wireids.TodoID(ask.Todo.ID)
 		ix.MachineID, ix.SessionID, ix.DecisionClass = ask.Machine, ask.Session, proto.DecisionDirection
 		ix.Summary = s.parkWatchSummary(ctx, ask, w, "")
 	default:
@@ -171,7 +172,7 @@ func (s *Service) approveParkWatch(ctx context.Context, ask parkWatchAsk, w *par
 // runParkWatchCheck executes once through the same capability and node path as polling. It never runs on the hub.
 func (s *Service) runParkWatchCheck(ctx context.Context, w *parkWatch) (proto.RoutineCheckResult, error) {
 	if s.devs != nil {
-		if err := routinecheck.RequireWatchCapabilities(w, s.physicalDevices()); err != nil {
+		if err := routinecheck.RequireWatchCapabilities(w, s.logicalHistory().PhysicalDevices()); err != nil {
 			return proto.RoutineCheckResult{}, err
 		}
 		return routinecheck.RunWatch(ctx, w, s.nodeCall)
@@ -249,11 +250,11 @@ func (s *Service) authorizeParkWatchExecution(ctx context.Context, st parkWatchS
 	return allowed, reason, err
 }
 
-// sweepParkWatches reconstructs jobs from the review ledger and claims due jobs from durable storage.
-func (s *Service) sweepParkWatches(ctx context.Context, now time.Time) {
+// sweepParkWatches restores watches from the review ledger and reports whether it claimed a full batch.
+func (s *Service) sweepParkWatches(ctx context.Context, now time.Time) bool {
 	st, ok := s.store().(parkWatchStore)
 	if !ok {
-		return
+		return false
 	}
 	tasks := s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil && t.Supervision.parking() != nil })
 	for _, t := range tasks {
@@ -270,7 +271,7 @@ func (s *Service) sweepParkWatches(ctx context.Context, now time.Time) {
 	rows, err := st.ClaimParkWatches(ctx, now)
 	if err != nil {
 		s.logf("claim parked watches: %v", err)
-		return
+		return false
 	}
 	// Each node enforces its own hard cap. The pass is bounded by the caller's context.
 	var jobs sync.WaitGroup
@@ -278,6 +279,7 @@ func (s *Service) sweepParkWatches(ctx context.Context, now time.Time) {
 		jobs.Go(func() { s.checkParkWatch(ctx, st, row, now) })
 	}
 	jobs.Wait()
+	return len(rows) == db.ParkWatchClaimLimit
 }
 
 func (s *Service) checkParkWatch(ctx context.Context, st parkWatchStore, row db.ParkWatchRow, now time.Time) {
@@ -290,7 +292,7 @@ func (s *Service) checkParkWatch(ctx context.Context, st parkWatchStore, row db.
 	}
 	w, prev, configErr := routinecheck.DecodeStoredWatch(row.Condition, row.Observation)
 	if configErr == nil {
-		s.parkWatchApprovedRisk(&w)
+		w.Risk, _ = parkwatch.FileRisk(w.Command, s.repositoryConfig)
 		if w.Risk == "forbidden" {
 			configErr = fmt.Errorf("%w: command is forbidden by the current policy; recreate the park with an allowed read-only command", errInvalidWatchResult)
 		}
@@ -405,30 +407,17 @@ func (s *Service) wakeParkWatch(ctx context.Context, row db.ParkWatchRow, o park
 	}
 }
 
-// startParkWatchSweep never holds up supervision while a node is offline.
+// startParkWatchSweep never holds up supervision while a node is offline. A request during a running sweep is not
+// dropped: that sweep goes round once more (parkwatch.SweepGate), at a now read after it took the request.
 func (s *Service) startParkWatchSweep(ctx context.Context, now time.Time) {
-	if s.stopping.Load() || ctx.Err() != nil || !s.parkWatchSweep.TryLock() {
+	stopping := func() bool { return s.stopping.Load() || ctx.Err() != nil }
+	if stopping() || !s.parkWatchSweep.Request() {
 		return
 	}
-	if s.stopping.Load() || ctx.Err() != nil {
-		s.parkWatchSweep.Unlock()
-		return
-	}
-	go func() {
-		defer s.parkWatchSweep.Unlock()
-		bounded, cancel := context.WithTimeout(ctx, 150*time.Second)
-		defer cancel()
-		s.sweepParkWatches(bounded, now)
-	}()
+	go s.parkWatchSweep.Run(ctx, stopping, now, func() time.Time { return time.Now().UTC() }, s.sweepParkWatches)
 }
 
-// agentParkWatchRequest admits a monitor only for the reporting agent's own task.
-type agentParkWatchRequest struct {
-	Condition parkWatch `json:"condition"`
-	Until     string    `json:"until"`
-	Wake      string    `json:"wake"`
-	Target    string    `json:"target"`
-}
+type agentParkWatchRequest = assistantwire.AgentWatchRequest
 
 func (s *Service) parkAgentWatch(ctx context.Context, t Todo, machine, session string, input agentParkWatchRequest, reason string, now time.Time) (string, error) {
 	if t.DoneAt != nil || t.Supervision == nil || taskapp.OwnerDecisionHeld(t.Supervision.state(t)) {

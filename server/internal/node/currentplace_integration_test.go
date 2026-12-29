@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/workspace/gitops"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -21,14 +22,14 @@ func TestSessionListCurrentGitPlaceAfterCd(t *testing.T) {
 	writeGitFile(t, filepath.Join(tree, ".git"), "gitdir: "+meta+"\n")
 	writeGitFile(t, filepath.Join(meta, "commondir"), "../..\n")
 	writeGitFile(t, filepath.Join(meta, "HEAD"), "ref: refs/heads/me/feat\n")
-	awaitGitPlace(t, gitPlaces, repo)
-	awaitGitPlace(t, gitPlaces, tree)
+	awaitGitPlace(t, gitops.GitPlaces, repo)
+	awaitGitPlace(t, gitops.GitPlaces, tree)
 
 	const id = "0d000000-0000-4000-8000-0000000000aa"
 	writeDrift(t, home, id, repo, tree)
 
-	n.agents[id] = host.Agent{Agent: "claude", Cwd: repo, AgentStatus: proto.StatusWorking}
-	n.onAgentsList = map[string]bool{id: true}
+	seedLiveAgent(n, id, host.Agent{Agent: "claude", Cwd: repo, AgentStatus: proto.StatusWorking})
+	setAgentsListMarker(n, id, true)
 
 	var row *proto.Session
 	rows := n.sessionList(context.Background(), false)
@@ -59,13 +60,13 @@ func TestSessionListNoCurrentPlaceWhenStillAtStart(t *testing.T) {
 	n, _, home := herdrNode(t)
 	repo := filepath.Join(home, "work", "app")
 	writeGitFile(t, filepath.Join(repo, ".git", "HEAD"), "ref: refs/heads/main\n")
-	awaitGitPlace(t, gitPlaces, repo)
+	awaitGitPlace(t, gitops.GitPlaces, repo)
 
 	const id = "0d000000-0000-4000-8000-0000000000bb"
 	writeDrift(t, home, id, repo, repo)
 
-	n.agents[id] = host.Agent{Agent: "claude", Cwd: repo, AgentStatus: proto.StatusWorking}
-	n.onAgentsList = map[string]bool{id: true}
+	seedLiveAgent(n, id, host.Agent{Agent: "claude", Cwd: repo, AgentStatus: proto.StatusWorking})
+	setAgentsListMarker(n, id, true)
 
 	for _, s := range n.sessionList(context.Background(), false) {
 		if s.SessionID != id {

@@ -41,6 +41,29 @@ nonisolated extension ChatRow {
     }
 
     var isUserInput: Bool { userInput != nil }
+
+    /// The item of an assistant answer row (words or HTML page, matching `ItemKind.answerKinds`, #41874).
+    var answerItem: Item? {
+        switch self {
+        case .assistant(let i), .page(let i): i
+        default: nil
+        }
+    }
+
+    var isAnswer: Bool { answerItem != nil }
+
+    /// The transcript items the row was built from.
+    var items: [Item] {
+        switch self {
+        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .page(let i), .recap(let i), .backgroundFold(let i): [i]
+        case .tools(let steps): steps.flatMap { step in
+            switch step {
+            case .call(let call): [call.use] + [call.result].compactMap { $0 }
+            case .thought(let i), .folded(let i), .planResult(let i): [i]
+            }
+        }
+        }
+    }
 }
 
 nonisolated enum ChatRow: Identifiable, Hashable, Sendable {
@@ -50,7 +73,12 @@ nonisolated enum ChatRow: Identifiable, Hashable, Sendable {
     case tools([ToolStep])
     case notice(Item)
     case image(Item)
+    /// An HTML page the reply shows (`Item.visualization`, #41217): part of the answer, never of the work.
+    case page(Item)
     case recap(Item)
+    /// A server-side cross-turn background fold placeholder (`Item.fold.scope == "background"`): one compact row
+    /// between exchanges, expanded on demand.
+    case backgroundFold(Item)
 
     /// An answer or a notice that may be a model API error (`APIErrorInfo` decides).
     var errorCandidate: Item? {
@@ -62,7 +90,7 @@ nonisolated enum ChatRow: Identifiable, Hashable, Sendable {
 
     var id: String {
         switch self {
-        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .recap(let i): i.id
+        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .page(let i), .recap(let i), .backgroundFold(let i): i.id
         case .tools(let steps): "tools-" + (steps.first?.id ?? "")
         }
     }
@@ -71,13 +99,15 @@ nonisolated enum ChatRow: Identifiable, Hashable, Sendable {
 nonisolated extension ChatRow {
     var firstTS: Date? {
         switch self {
-        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .recap(let i): i.ts
+        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .page(let i), .recap(let i): i.ts
+        case .backgroundFold(let i): i.ts
         case .tools(let steps): steps.lazy.compactMap(\.firstTS).first
         }
     }
     var lastTS: Date? {
         switch self {
-        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .recap(let i): i.ts
+        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .page(let i), .recap(let i): i.ts
+        case .backgroundFold(let i): i.fold?.until ?? i.ts
         case .tools(let steps): steps.reversed().lazy.compactMap(\.lastTS).first
         }
     }
@@ -139,6 +169,8 @@ nonisolated struct Turn: Identifiable, Hashable, Sendable {
     /// The background task that woke the idle agent for this exchange (its notice, or a subagent's report): the row it
     /// opens with. Empty when a message opened it.
     var wakes: [Item] = []
+    /// Automated inputs this turn took in while the owner's request was unanswered (#38608): they open no round.
+    var continued: Set<String> = []
     /// Everything the agent did in arrival order, answer included.
     var steps: [ChatRow] = []
     /// Messages and steps in arrival order (how the running turn is shown: input sent mid-turn stays where it was sent).
@@ -285,16 +317,179 @@ nonisolated enum ChatBlock: Identifiable, Hashable, Sendable {
         }
     }
 
-    static func build(_ rows: [ChatRow]) -> [ChatBlock] {
+    /// An input Persona or another conversation wrote, or a wake, rather than the owner's own words (the hub's
+    /// `isAutomatedRoundInput`). An owner quote, a subscription or a user-level supervision counts as the owner's.
+    static func isAutomatedInput(_ item: Item) -> Bool {
+        if item.wake == true { return true }
+        guard item.role == "user", item.kind == .text else { return false }
+        if MessageSource.hasOwnerRequestContext(item.text ?? "") { return false }
+        let injected = Injected.of(item)
+        if injected?.level == "user" { return false }
+        let source = MessageSource.of(item)
+        if source?.ownerVisible == true { return false }
+        if injected != nil { return true }
+        return source.map { MessageSource.automatedKinds.contains($0.kind) } ?? false
+    }
+
+    /// Inputs and wakes written after the runtime recorded that the turn was over. The record itself is never a row.
+    static func inputsAfterTurnEnd(_ items: [Item]) -> Set<String> {
+        var out: Set<String> = []
+        var ended = false
+        for item in items {
+            if item.kind == .turnDuration {
+                ended = true
+            } else if ended, item.isUserInput || item.wake == true {
+                out.insert(item.id)
+                ended = false
+            }
+        }
+        return out
+    }
+
+    /// Whether the automated input opening `rest` arrived while the owner's turn (`own`, since the owner's input) was
+    /// still working: tools called, no closing record and no final answer yet (#38608). The turn then goes on and the
+    /// answer that follows is the owner's. A stretch that closes quietly and writes nothing after it stands alone.
+    private static func continuesOwnerTurn(_ own: ArraySlice<ChatRow>, trailing: [ChatRow], rest: ArraySlice<ChatRow>) -> Bool {
+        guard trailing.isEmpty, let opening = rest.first else { return false }
+        var items: [Item] = []
+        for row in own {
+            if case .notice(let item) = row, item.compact != nil { return false }
+            items += row.items
+        }
+        guard items.contains(where: { $0.kind == .toolUse || $0.kind == .fold }),
+              Supervision.lastFormalReply(items) == nil else { return false }
+        let entry = opening.userInput?.entry
+        let stretch = [opening] + rest.dropFirst().prefix { row in
+            if case .backgroundFold = row { return false }
+            if case .notice(let item) = row { return item.wake != true }
+            guard let input = row.userInput, input.entry != entry else { return true }
+            return input.queued == true && isAutomatedInput(input)
+        }
+        let after = stretch.flatMap(\.items)
+        let results = after.reduce(into: [String: Item]()) { out, item in
+            if item.kind == .toolResult, let id = item.toolUseID { out[id] = item }
+        }
+        guard let closed = Supervision.quietClose(after, results: results) else { return true }
+        guard let reply = Supervision.lastFormalReply(after) else { return false }
+        return (reply.seq, reply.part) > (closed.seq, closed.part)
+    }
+
+    /// Whether an adjacent pair belongs to one transcript input record. The server and Android use this before
+    /// client IDs or entry prefixes can join multipart text and image rows.
+    private static func sameTurnInputRecord(_ previous: Item, _ candidate: Item) -> Bool {
+        guard isTurnInput(previous), isTurnInput(candidate) else { return false }
+        let previousPrefix = turnInputPrefix(previous)
+        let candidatePrefix = turnInputPrefix(candidate)
+        if previous.seq > 0 && candidate.seq > 0 {
+            guard previous.seq == candidate.seq else { return false }
+            return previousPrefix.isEmpty || candidatePrefix.isEmpty || previousPrefix == candidatePrefix
+        }
+        return previous.seq == 0 && candidate.seq == 0 &&
+            !previousPrefix.isEmpty && previousPrefix == candidatePrefix && previous.id != candidate.id
+    }
+
+    private static func turnInputPrefix(_ item: Item) -> String {
+        let id = item.id
+        guard let separator = id.lastIndex(of: "#"), separator > id.startIndex else { return "" }
+        return String(id[..<separator])
+    }
+
+    private static func isTurnInput(_ item: Item) -> Bool {
+        item.role == "user" && item.queued != true && item.toolUseID == nil &&
+            (item.kind == .text || item.kind == .image)
+    }
+
+    /// Multipart compatibility after record boundaries match. A tagged send can only be continued by a plain image;
+    /// a later text send starts a separate message even when its entry prefix is shared.
+    private static func sameTurnInputGroupMember(
+        groupClientID: String,
+        groupSource: MessageSource?,
+        groupRelayID: String,
+        groupHasNonImage: Bool,
+        candidate: Item,
+    ) -> Bool {
+        let candidateClientID = candidate.clientMsgID ?? ""
+        let candidateSource = MessageSource.of(candidate)
+        let candidateRelayID = MessageSource.relayID(candidate)
+
+        switch true {
+        case !groupClientID.isEmpty && !candidateClientID.isEmpty:
+            guard groupClientID == candidateClientID else { return false }
+        case !groupClientID.isEmpty && candidateClientID.isEmpty:
+            guard candidate.kind == .image, candidateSource == nil, candidateRelayID.isEmpty else { return false }
+        case groupClientID.isEmpty && !candidateClientID.isEmpty:
+            guard !groupHasNonImage, groupSource == nil, groupRelayID.isEmpty else { return false }
+        default:
+            break
+        }
+
+        if !groupRelayID.isEmpty && !candidateRelayID.isEmpty {
+            guard groupRelayID == candidateRelayID else { return false }
+        } else if groupClientID.isEmpty && candidateClientID.isEmpty {
+            if !groupRelayID.isEmpty, candidate.kind != .image { return false }
+            if !candidateRelayID.isEmpty, groupHasNonImage { return false }
+        }
+
+        // Two present sources must agree: matching provenance continues the record, a different source starts a new
+        // message. This precedes the client-id and image-only fallbacks, matching the server and Android ordering.
+        if let groupSource, let candidateSource { return groupSource == candidateSource }
+        if !groupClientID.isEmpty || !candidateClientID.isEmpty { return true }
+        if let groupSource { return candidate.kind == .image }
+        if let candidateSource { return !groupHasNonImage }
+        return true
+    }
+
+    /// `ended`: the inputs written after a turn's closing record (`inputsAfterTurnEnd`).
+    static func build(_ rows: [ChatRow], ended: Set<String> = []) -> [ChatBlock] {
         var blocks: [ChatBlock] = []
         var current: Turn?
+        // Where the owner's latest input opened in `current.ordered`; nil when the exchange is not the owner's.
+        var ownerStart: Int?
+        // Server-compatible multipart identity for the owner input currently opening the turn.
+        var ownerGroupStarted = false
+        var ownerGroupClientID = ""
+        var ownerGroupSource: MessageSource?
+        var ownerGroupRelayID = ""
+        var ownerGroupHasNonImage = false
+        // A Persona-written input's image/text blocks share one transcript entry even when an image carries no source.
+        var automatedEntry: String?
+
+        func resetOwnerGroup() {
+            ownerGroupStarted = false
+            ownerGroupClientID = ""
+            ownerGroupSource = nil
+            ownerGroupRelayID = ""
+            ownerGroupHasNonImage = false
+            automatedEntry = nil
+        }
+
+        func startOwnerGroup(_ item: Item) {
+            ownerGroupStarted = true
+            ownerGroupClientID = item.clientMsgID ?? ""
+            ownerGroupSource = MessageSource.of(item)
+            ownerGroupRelayID = MessageSource.relayID(item)
+            ownerGroupHasNonImage = item.kind != .image
+        }
+
+        func updateOwnerGroup(_ item: Item) {
+            if ownerGroupClientID.isEmpty, let clientID = item.clientMsgID, !clientID.isEmpty {
+                ownerGroupClientID = clientID
+            }
+            if ownerGroupSource == nil { ownerGroupSource = MessageSource.of(item) }
+            if ownerGroupRelayID.isEmpty { ownerGroupRelayID = MessageSource.relayID(item) }
+            if item.kind != .image { ownerGroupHasNonImage = true }
+        }
 
         func close() {
+            ownerStart = nil
+            resetOwnerGroup()
             guard var t = current else { return }
             // The answer is the last thing the assistant said; everything before it is process.
+            // Prefer the last text reply when a reply has companion pages, falling back to a page-only answer (#41874).
             // (Steps after the final words, rare trailing tool calls, stay in the process.)
             t.steps = t.process
-            if let i = t.process.lastIndex(where: { if case .assistant = $0 { true } else { false } }) {
+            if let i = t.process.lastIndex(where: { if case .assistant = $0 { true } else { false } })
+                ?? t.process.lastIndex(where: \.isAnswer) {
                 t.answer = t.process.remove(at: i)
             }
             blocks.append(.turn(t))
@@ -304,23 +499,66 @@ nonisolated enum ChatBlock: Identifiable, Hashable, Sendable {
         var messageEntry: String?
         // Persists across recap/continuation blocks until the next actual input, not merely until `close`.
         var supervisionRound = false
-        for row in rows {
+        for (n, row) in rows.enumerated() {
             if let item = row.userInput {
-                let sameMessage = current?.ordered.last?.isUserInput == true && item.entry == messageEntry
+                let sameEntry = current?.ordered.last?.isUserInput == true && item.entry == messageEntry
                 let supervision = Injected.of(item)?.isSupervision == true
-                if current != nil, sameMessage || (item.queued == true && !supervision && !supervisionRound) {
+                let automated = isAutomatedInput(item)
+                let sameAutomatedEntry = sameEntry && (automated || automatedEntry == item.entry)
+                let ownerRecord = !automated && item.queued != true && !sameAutomatedEntry
+                let previousUserInput = current?.ordered.last?.userInput
+                let previousIsOwnerRecord = previousUserInput.map {
+                    !isAutomatedInput($0) && $0.queued != true
+                } ?? false
+                let sameOwnerGroup = ownerRecord && ownerGroupStarted && previousIsOwnerRecord &&
+                    (previousUserInput.map { previous in
+                        sameTurnInputRecord(previous, item) &&
+                            sameTurnInputGroupMember(
+                                groupClientID: ownerGroupClientID,
+                                groupSource: ownerGroupSource,
+                                groupRelayID: ownerGroupRelayID,
+                                groupHasNonImage: ownerGroupHasNonImage,
+                                candidate: item,
+                            )
+                    } ?? false)
+                if automated, !sameEntry, !ended.contains(item.id), let turn = current, let start = ownerStart,
+                   continuesOwnerTurn(turn.ordered[start...], trailing: turn.trailing, rest: rows[n...]) {
                     current!.users.append(row)
                     current!.ordered.append(row)
+                    current!.continued.insert(item.id)
+                    messageEntry = item.entry
+                    automatedEntry = item.entry
+                    continue
+                }
+                if current != nil,
+                   sameAutomatedEntry || sameOwnerGroup ||
+                   (item.queued == true && !supervision && !supervisionRound) {
+                    if !sameOwnerGroup, !sameEntry, !automated { ownerStart = current!.ordered.count }
+                    current!.users.append(row)
+                    current!.ordered.append(row)
+                    if ownerRecord {
+                        updateOwnerGroup(item)
+                    } else if item.queued == true && !automated {
+                        resetOwnerGroup()
+                    } else if sameAutomatedEntry {
+                        automatedEntry = item.entry
+                    }
                 } else {
                     close()
                     current = Turn(id: row.id, users: [row], ordered: [row])
+                    ownerStart = automated ? nil : 0
+                    if ownerRecord { startOwnerGroup(item) } else { resetOwnerGroup() }
+                    if automated { automatedEntry = item.entry }
                 }
-                if !sameMessage { supervisionRound = supervision }
+                if !sameEntry { supervisionRound = supervision }
                 messageEntry = item.entry
                 continue
             }
             switch row {
             case .recap:
+                close()
+                blocks.append(.row(row))
+            case .backgroundFold:
                 close()
                 blocks.append(.row(row))
             case .notice(let item):
@@ -338,9 +576,16 @@ nonisolated enum ChatBlock: Identifiable, Hashable, Sendable {
                     // turn stay its answer. The work it woke is an exchange of its own that opens with the notice,
                     // where a message would be (#9140: kept in the exchange before it, each woken turn's last words
                     // took the answer's place and the real answer folded into the work). After a recap it follows
-                    // the recap.
-                    close()
-                    current = Turn(id: row.id, process: [row], wakes: [item], ordered: [row])
+                    // the recap. A wake inside the owner's still unanswered turn stays in it (#38608).
+                    if !ended.contains(item.id), let turn = current, let start = ownerStart,
+                       continuesOwnerTurn(turn.ordered[start...], trailing: turn.trailing, rest: rows[n...]) {
+                        current!.process.append(row)
+                        current!.ordered.append(row)
+                        current!.wakes.append(item)
+                    } else {
+                        close()
+                        current = Turn(id: row.id, process: [row], wakes: [item], ordered: [row])
+                    }
                 } else if current == nil {
                     // e.g. a background command finishing after a recap: part of the (next) work, never its own line.
                     current = Turn(id: row.id)
@@ -363,7 +608,21 @@ nonisolated enum ChatBlock: Identifiable, Hashable, Sendable {
     }
 }
 
-/// Where a batch of items sits in the transcript (the hub's `history` / `from_seq` / `to_seq`; nil from older hubs).
+/// One lazily loaded range of a server-side background fold (`fold.scope == "background"`), kept in session memory
+/// by `fold.id` and never written to the persistent chat cache.
+nonisolated struct ExpandedBackgroundFold: Equatable, Sendable {
+    var items: [Item]
+    var more: Bool
+    var nextFrom: Int?
+}
+
+nonisolated enum BackgroundFoldLoadState: Equatable, Sendable {
+    case loading
+    case failed(String)
+    case loaded(ExpandedBackgroundFold)
+}
+
+/// Where a batch of items sits in the transcript (the hub's `history` / `from_seq` / `to_seq` / `committed_to_seq`; nil from older hubs).
 nonisolated struct ItemSpan: Sendable, Equatable {
     /// The version of the transcript file; another one means it was replaced and its seqs started over.
     var history: String?
@@ -371,6 +630,8 @@ nonisolated struct ItemSpan: Sendable, Equatable {
     var from: Int?
     /// The last line the batch accounts for: lines without items count, so it is often past its last item.
     var to: Int?
+    /// Stable persisted watermark when a live synthetic projection inflated `to` past durable history; nil means `to` is committed.
+    var committedToSeq: Int? = nil
     var clearFloorSeq: Int? = nil
 }
 
@@ -388,10 +649,12 @@ nonisolated extension Item {
         return Int(id[id.index(after: hash)...]) ?? 0
     }
 
-    /// Work a fold may stand for: tool calls, their results and images, thoughts, narration text, folds.
+    /// Work a fold may stand for: tool calls, their results and images, thoughts, narration text, work folds. A
+    /// server background fold (`scope == "background"`) is a cross-turn summary, never work of one turn.
     var isWork: Bool {
         switch kind {
-        case .thinking, .toolUse, .toolResult, .fold: true
+        case .thinking, .toolUse, .toolResult: true
+        case .fold: fold?.isBackground != true
         // Only a fold's range distinguishes narration from a final assistant answer.
         case .text: role == "assistant"
         case .image: toolUseID != nil
@@ -414,6 +677,64 @@ nonisolated extension Fold {
 }
 
 /// Transcript items and live state of one session, shared by every view showing it.
+/// Pre-derived latest computer tool invocation from `ChatStore`'s async `blocks` pipeline so view bodies never scan
+/// `store.items` (P4/P5, #48751).
+nonisolated struct ChatComputerCall: Hashable, Sendable {
+    var toolName: String
+    var toolInput: JSONValue
+    var toolUseID: String
+    var running: Bool
+    /// Deterministic timestamp from the transcript (`result.ts ?? use.ts`); `nil` when neither carries a timestamp so
+    /// equality stays stable across rebuilds.
+    var at: Date?
+
+    static func isCuaTool(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower.hasPrefix("mcp__cua") || lower.contains("cua-driver") || lower.contains("cua_driver")
+    }
+
+    static func isComputerTool(_ name: String) -> Bool {
+        let base = HubNaming.baseToolName(name)
+        return base == "computer_run" || base == "computer_state" || isCuaTool(name)
+    }
+
+    static func latest(in items: [Item], window: Int = 300) -> ChatComputerCall? {
+        var resultAt: [String: Date] = [:]
+        for item in items.suffix(window).reversed() {
+            if item.kind == .toolResult, let id = item.toolUseID {
+                resultAt[id] = item.ts ?? .distantPast
+            }
+            guard item.kind == .toolUse, let name = item.toolName, isComputerTool(name), let id = item.toolUseID else { continue }
+            let done = resultAt[id]
+            return ChatComputerCall(
+                toolName: name,
+                toolInput: item.toolInput ?? .object([:]),
+                toolUseID: id,
+                running: done == nil,
+                at: done ?? item.ts
+            )
+        }
+        return nil
+    }
+}
+
+/// Derived read-only transcript metadata published alongside `blocks` in `ChatStore`'s async rebuild pipeline.
+nonisolated struct ChatStoreDerived: Equatable, Sendable {
+    var latestComputerCall: ChatComputerCall? = nil
+    var workflowFoldIndex: WorkflowFoldIndex = .empty
+    var latestPlanSource: ChatPlan.Latest = .transcript(nil)
+
+    static let empty = ChatStoreDerived()
+
+    static func build(_ items: [Item]) -> ChatStoreDerived {
+        ChatStoreDerived(
+            latestComputerCall: ChatComputerCall.latest(in: items),
+            workflowFoldIndex: WorkflowFoldIndex.build(items),
+            latestPlanSource: ChatPlan.newest(in: items)
+        )
+    }
+}
+
 @Observable
 final class ChatStore {
     let key: SessionKey
@@ -430,6 +751,16 @@ final class ChatStore {
     private(set) var images: [ImagePayload] = []
     /// Background tasks and their calls (`TaskIndex`), rebuilt with `blocks`.
     private(set) var tasks = TaskIndex()
+    /// Latest computer tool call in the trailing window, derived in `blocks` pipeline so `ChatView.body` never scans `items`.
+    private(set) var latestComputerCall: ChatComputerCall?
+    /// Fold items and present tool-use IDs, derived incrementally in `blocks` pipeline for workflow-call unfolding.
+    private(set) var workflowFoldIndex = WorkflowFoldIndex.empty
+    /// Newest plan source, derived incrementally in `blocks` pipeline so `ChatView.latestPlan` never scans `items` or mutates scratch.
+    private(set) var latestPlanSource: ChatPlan.Latest = .transcript(nil)
+    /// Resolved newest plan (`latestPlanSource` combined with synced `sessionChecklist`), derived once per change
+    /// so `ChatView.body` never re-maps checklist items during streaming or scroll-driven redraws (#48751).
+    private(set) var latestPlan: ChatPlan?
+    @ObservationIgnored private var sessionChecklist: SessionChecklist?
     /// Bumped when the items start over (another history, or the latest page replacing what was here): a frozen view
     /// of the old items (`ChatView.Frozen`) means nothing any more.
     private(set) var resets = 0
@@ -507,6 +838,11 @@ final class ChatStore {
     /// True only after an authoritative non-fallback newest tail page or backlog has committed.
     /// Never set by disk cache, degraded fallback snapshots, or single incremental WebSocket pushes.
     private(set) var anchored = false
+    /// Session-memory expansion of server background folds keyed by `fold.id` (never written to the chat cache).
+    private(set) var backgroundFoldStates: [String: BackgroundFoldLoadState] = [:]
+    /// Session-memory authoritative timeline display metadata keyed by `TimelineEntryMeta.id` (never cached on disk).
+    private(set) var timelineEntries: [TimelineEntryMeta] = []
+    private(set) var timelineEntriesVersion = 0
     /// Snapshot of transcript window flags matching the currently published `blocks`.
     private(set) var blocksWindow = BlocksWindowSnapshot()
     /// True when the latest committed page was a degraded fallback snapshot (`fallback == true`).
@@ -582,6 +918,9 @@ final class ChatStore {
         if autoRetryPending != pending { autoRetryPending = pending }
     }
     var isLoadingOlder = false
+    /// True while a large chat opened from its `.tail.json` slice is loading its older cached items off the main actor.
+    private(set) var loadingCachedHistory = false
+    @ObservationIgnored private var fullHistoryLoadTask: Task<Void, Never>?
     /// This client's latest send survives replacement of its pending bubble by transcript echo.
     var sendFeedback: ChatSendFeedback?
     /// Messages sent from this phone that the transcript has not shown yet: drawn at the end right away, and a failed one
@@ -612,6 +951,22 @@ final class ChatStore {
     /// case): a failed message goes by the phone's own times, not by when the computer wrote a copy (a queued message
     /// is written when the agent takes it in, minutes later; its clock may differ) (#6023). This run's only.
     @ObservationIgnored private(set) var writtenAt: [String: Date] = [:]
+    func forgetWritten(_ id: UUID) { writtenAt[id.uuidString] = nil }
+    /// Whether the chat's hub can say what became of a message (`client_ops`), or has not said yet; set by the app.
+    @ObservationIgnored var hubKeepsReceipts: (() -> Bool)?
+
+    /// The hub has it: the line with its words was its copy (`PendingMessage.wordsSeen`).
+    @discardableResult func settleSeen(_ id: UUID) -> PendingMessage? {
+        guard let i = pending.firstIndex(where: { $0.id == id }) else { return nil }
+        let p = pending.remove(at: i)
+        if let at = p.createdAt { writtenAt[id.uuidString] = at }
+        onArrived?()
+        onArrivedMessages?([p])
+        return p
+    }
+    /// A line with its words and no `client_msg_id` came in. It took the bubble of a message whose request was still out: how the
+    /// send ends says whether that was its copy (`AppModel.echoed`). A failed one keeps its bubble (`AppModel.askAboutFailed`).
+    @ObservationIgnored var onEchoed: ((PendingMessage) -> Void)?
     /// A pending message's real copy arrived and its bubble went (the app saves its outbox).
     @ObservationIgnored var onArrived: (() -> Void)?
     /// Pending messages removed because their transcript copy arrived (for outbox receipt reconciliation, and the app's
@@ -662,6 +1017,18 @@ final class ChatStore {
     /// Everything from the first item through this seq is here, without holes (lines without items count). Catch-ups
     /// ask for what comes after it; 0 = no baseline yet (nothing loaded from the end of the transcript).
     @ObservationIgnored private(set) var covered = 0
+    /// Stable persisted watermark when a live synthetic projection inflated `covered` (`to_seq`) past durable history.
+    /// Always strictly less than `covered` when present; nil means `covered` itself is committed.
+    @ObservationIgnored private(set) var committedToSeq: Int?
+    /// End of the last capped page of an incremental re-read that started at or below `committedToSeq`: the next
+    /// page continuing from it still re-reads the uncommitted tail.
+    @ObservationIgnored private var rereadThrough: Int?
+    /// True while `items` contains rows from a degraded `fallback` response that the next authoritative latest page
+    /// must replace whole rather than merging by id.
+    @ObservationIgnored private(set) var hasFallbackItems = false
+    /// Cursor safe for incremental catch-up (`after_seq`) and reconnect (`since_seq`): anchored at `committedToSeq`
+    /// while a live synthetic projection exceeds durable history.
+    var stableCovered: Int { committedToSeq.map { min($0, covered) } ?? covered }
     /// When the last batch of items came (a push, a page, a pull), empty ones included, or streamed words
     /// (`heardStream`): a subscription that stays quiet while its session moves on has stopped
     /// (`AgentSyncPacing.catchUpAt`). Nil before any.
@@ -729,26 +1096,216 @@ final class ChatStore {
     init(key: SessionKey, cacheFolder: URL? = nil) {
         self.key = key
         self.cacheFolder = cacheFolder
-        // Paint the last exchanges from the disk cache right away; the server's backlog merges in after.
-        if let cached = ChatCache.load(key, in: cacheFolder) {
-            clearFloorSeq = cached.clearFloorSeq
-            // Refs again: a cache written before they named a chat's group of hubs (#1555) sent its pictures to the
-            // current group's hub.
-            items = Self.withImageRefs(cached.items, key)
+        // Paint the last exchanges right away: O(1) from prewarm LRU, else a fast tail slice for large chats (loading
+        // the full cached history off the main actor), else the full disk cache for small/legacy chats.
+        if let prewarmed = ChatPrewarmCache.shared.take(key, in: cacheFolder) {
+            clearFloorSeq = prewarmed.clearFloorSeq
+            items = prewarmed.items
             reindexItems()
             for it in items {
                 if let bg = it.branchGroup { branchGroupsByItemID[it.id] = bg }
             }
-            hasMore = cached.hasMore
-            history = cached.history
-            covered = cached.covered ?? (cached.items.last?.seq ?? 0)
-            rows = ChatStore.buildRows(items)
-            blocks = ChatBlock.build(rows)
+            hasMore = prewarmed.hasMore
+            history = prewarmed.history
+            covered = prewarmed.covered
+            rows = prewarmed.rows
+            blocks = prewarmed.blocks
             blocksWindow = makeBlocksWindow(items: items, hasMore: hasMore, loadedOnce: loadedOnce, anchored: anchored, partial: partial)
-            tasks = TaskIndex.build(items)
+            tasks = prewarmed.tasks
+            applyDerived(prewarmed.derived)
             syncPromptMarkers()
             version += 1
+        } else if let tail = ChatCache.loadTail(key, in: cacheFolder) {
+            applyCachedPayload(tail)
+            loadingCachedHistory = true
+            let expectedHistory = tail.history
+            let expectedClearFloor = tail.clearFloorSeq
+            let expectedCovered = tail.covered ?? (tail.items.last?.seq ?? 0)
+            let expectedLastSeq = tail.items.last?.seq
+            let expectedResets = resets
+            fullHistoryLoadTask = Task { [weak self] in
+                let full = await Task.detached(priority: .userInitiated) {
+                    ChatCache.load(key, in: cacheFolder).map { loaded in
+                        (
+                            items: ChatStore.withImageRefs(loaded.items, key),
+                            hasMore: loaded.hasMore,
+                            history: loaded.history,
+                            covered: loaded.covered,
+                            clearFloorSeq: loaded.clearFloorSeq
+                        )
+                    }
+                }.value
+                guard !Task.isCancelled else { return }
+                self?.mergeCachedFullHistory(
+                    full,
+                    expectedHistory: expectedHistory,
+                    expectedClearFloor: expectedClearFloor,
+                    expectedCovered: expectedCovered,
+                    expectedLastSeq: expectedLastSeq,
+                    expectedResets: expectedResets
+                )
+            }
+        } else if let cached = ChatCache.load(key, in: cacheFolder) {
+            applyCachedPayload(cached)
         }
+    }
+
+    private func applyCachedPayload(_ cached: (items: [Item], hasMore: Bool, history: String?, covered: Int?, clearFloorSeq: Int?)) {
+        clearFloorSeq = cached.clearFloorSeq
+        opened = [:]
+        backgroundFoldStates = [:]
+        droppedDuringCachedLoad.removeAll()
+        invalidateSettled()
+        // Refs again: a cache written before they named a chat's group of hubs (#1555) sent its pictures to the
+        // current group's hub.
+        items = Self.withImageRefs(cached.items, key)
+        reindexItems()
+        branchGroupsByItemID = [:]
+        for it in items {
+            if let bg = it.branchGroup { branchGroupsByItemID[it.id] = bg }
+        }
+        hasMore = cached.hasMore
+        history = cached.history
+        covered = cached.covered ?? (cached.items.last?.seq ?? 0)
+        rows = ChatStore.buildRows(items)
+        blocks = ChatBlock.build(rows)
+        blocksWindow = makeBlocksWindow(items: items, hasMore: hasMore, loadedOnce: loadedOnce, anchored: anchored, partial: partial)
+        tasks = TaskIndex.build(items)
+        applyDerived(ChatStoreDerived.build(items))
+        syncPromptMarkers()
+        version += 1
+    }
+
+    private func cancelCachedFullHistoryLoad() {
+        fullHistoryLoadTask?.cancel()
+        fullHistoryLoadTask = nil
+        loadingCachedHistory = false
+        pendingSaveAfterFullHistory = false
+        pendingFlushAfterFullHistory = false
+        droppedDuringCachedLoad.removeAll()
+    }
+
+    private func mergeCachedFullHistory(
+        _ full: (items: [Item], hasMore: Bool, history: String?, covered: Int?, clearFloorSeq: Int?)?,
+        expectedHistory: String?,
+        expectedClearFloor: Int?,
+        expectedCovered: Int,
+        expectedLastSeq: Int?,
+        expectedResets: Int
+    ) {
+        guard !Task.isCancelled, resets == expectedResets else { return }
+        loadingCachedHistory = false
+        fullHistoryLoadTask = nil
+        let droppedIDs = droppedDuringCachedLoad
+        droppedDuringCachedLoad.removeAll()
+        var shouldSave = pendingSaveAfterFullHistory
+        let shouldFlush = pendingFlushAfterFullHistory
+        pendingSaveAfterFullHistory = false
+        pendingFlushAfterFullHistory = false
+        defer {
+            if shouldSave {
+                scheduleSave()
+                if shouldFlush { cacheSaver.flush() }
+            }
+        }
+        guard let full else { return }
+        let fullCovered = full.covered ?? (full.items.last?.seq ?? 0)
+        let tailWasStale = full.history != expectedHistory
+            || full.clearFloorSeq != expectedClearFloor
+            || fullCovered > expectedCovered
+            || (full.items.last?.seq ?? 0) > (expectedLastSeq ?? 0)
+
+        // Full `.json` is always written before `.tail.json`. If no live server state arrived yet and `.tail.json`
+        // lagged behind `.json`, reconcile directly from `full` and schedule a background `.tail.json` refresh:
+        // - A history change supersedes any local fold state opened on the obsolete tail generation.
+        // - Same-history stale replacement only runs when no local folds/drops happened; otherwise fall through to merge.
+        if arrivedAt == nil, !loadedOnce, history == expectedHistory, clearFloorSeq == expectedClearFloor {
+            if full.history != expectedHistory || (tailWasStale && opened.isEmpty && droppedIDs.isEmpty) {
+                applyCachedPayload(full)
+                shouldSave = true
+                return
+            }
+        }
+
+        // If live server data already established a different history, do not overwrite it with a mismatched cache.
+        guard full.history == history else { return }
+
+        let currentFloor = clearFloorSeq ?? -1
+        let fullFloor = full.clearFloorSeq ?? -1
+        var clearReconciled = false
+        if fullFloor > currentFloor {
+            clearFloorSeq = full.clearFloorSeq
+            let beforeCount = items.count
+            items.removeAll { $0.seq <= fullFloor }
+            if items.count != beforeCount {
+                reindexItems()
+                invalidateSettled()
+            }
+            clearReconciled = true
+        }
+
+        let effectiveFloor = clearFloorSeq ?? 0
+        // Keep live folds and opened folds authoritative: never reintroduce cached work or overlapping earlier folds
+        // covered by a live fold, never resurrect IDs dropped during live reconciliation, and never reintroduce a
+        // cached fold over live unfolded work.
+        let existingSeqs = Set(items.map(\.seq))
+        let liveFolds = items.filter { $0.kind == .fold && $0.fold?.isBackground != true }
+        let liveBackgroundFolds = items.filter { $0.kind == .fold && $0.fold?.isBackground == true }
+        let liveWork = items.filter { $0.isWork && $0.kind != .fold }
+        let missing = full.items.filter { item in
+            guard item.seq > effectiveFloor else { return false }
+            guard itemRevisions[item.id] == nil, !existingSeqs.contains(item.seq) else { return false }
+            guard !droppedIDs.contains(item.id) else { return false }
+            guard !stillOpen(item) else { return false }
+            if item.isWork, liveFolds.contains(where: { $0.folds(item) }) { return false }
+            if item.kind != .fold, liveBackgroundFolds.contains(where: { $0.folds(item) }) { return false }
+            if item.kind == .fold, item.fold?.isBackground != true {
+                if liveFolds.contains(where: { $0.id == item.id || $0.folds(item) || Self.earlierFold(item, overlaps: $0) }) {
+                    return false
+                }
+                if liveWork.contains(where: { item.folds($0) }) { return false }
+            }
+            if item.kind == .fold, item.fold?.isBackground == true {
+                if liveBackgroundFolds.contains(where: { $0.id == item.id || $0.folds(item) }) { return false }
+            }
+            return true
+        }
+        let nextCovered = max(covered, fullCovered)
+        let nextHasMore = hasAuthoritativeStart ? hasMore : full.hasMore
+        if tailWasStale { shouldSave = true }
+        guard clearReconciled || !missing.isEmpty || nextCovered != covered || nextHasMore != hasMore else { return }
+
+        if !missing.isEmpty {
+            var merged: [Item] = []
+            merged.reserveCapacity(items.count + missing.count)
+            var i = 0, j = 0
+            while i < missing.count && j < items.count {
+                if (missing[i].seq, missing[i].part) < (items[j].seq, items[j].part) {
+                    merged.append(missing[i])
+                    i += 1
+                } else {
+                    merged.append(items[j])
+                    j += 1
+                }
+            }
+            if i < missing.count { merged.append(contentsOf: missing[i...]) }
+            if j < items.count { merged.append(contentsOf: items[j...]) }
+            items = merged
+            reindexItems()
+            invalidateSettled()
+            for it in missing {
+                if let bg = it.branchGroup { branchGroupsByItemID[it.id] = bg }
+            }
+        }
+        covered = nextCovered
+        hasMore = nextHasMore
+        rows = ChatStore.buildRows(items)
+        blocks = ChatBlock.build(rows)
+        blocksWindow = makeBlocksWindow(items: items, hasMore: hasMore, loadedOnce: loadedOnce, anchored: anchored, partial: partial)
+        tasks = TaskIndex.build(items)
+        applyDerived(ChatStoreDerived.build(items))
+        syncPromptMarkers()
+        version += 1
     }
 
     var lastSeq: Int { items.last?.seq ?? 0 }
@@ -768,9 +1325,12 @@ final class ChatStore {
     /// kept meanwhile. A page counted back from the end that does not reach what is here replaces it (an old disk
     /// cache, several exchanges behind). Without a span (an older hub) batches are trusted, as before.
     @discardableResult
-    func apply(_ new: [Item], span: ItemSpan, backlog: Bool = false, hasMore: Bool? = nil, moreAfter: Bool = false, fallback: Bool = false) -> Gap {
-        apply(.batch(backlog && span.from == nil ? .latest : .pushed, items: new, span: span,
-                     backlog: backlog, hasMore: hasMore, moreAfter: moreAfter, fallback: fallback)) ?? .none
+    func apply(_ new: [Item], span: ItemSpan, backlog: Bool = false, hasMore: Bool? = nil, moreAfter: Bool = false,
+               fallback: Bool = false, authoritativeTail: Bool? = nil, batchMore: Bool = false) -> Gap {
+        let kind: NativeContinuityInput.Kind = (authoritativeTail ?? (backlog && span.from == nil)) ? .latest : .pushed
+        return apply(.batch(kind, items: new, span: span,
+                            backlog: backlog, hasMore: hasMore, moreAfter: moreAfter,
+                            fallback: fallback, batchMore: batchMore)) ?? .none
     }
 
     /// Clears an in-flight history-switch reload marker when the replacement HTTP read could not complete.
@@ -851,6 +1411,7 @@ final class ChatStore {
         blocksWindow = BlocksWindowSnapshot()
         images = []
         tasks = TaskIndex()
+        applyDerived(.empty)
         dropLive()
         sendFeedback = nil
         cacheSaver.cancel()
@@ -891,17 +1452,116 @@ final class ChatStore {
         scheduleRebuild()
     }
 
+    private func updateCommitted(_ committed: Int?, authoritativeTail: Bool, replacedThrough: Int? = nil) {
+        if let committed {
+            let effective: Int
+            if authoritativeTail {
+                effective = committed
+            } else if let existing = committedToSeq {
+                // While an uncommitted tail is active, non-authoritative batches cannot advance the local watermark
+                // past what this batch actually re-read and replaced, or unreplaced projections would be persisted
+                // and skipped by later catch-up requests.
+                effective = min(committed, max(existing, replacedThrough ?? existing))
+            } else {
+                effective = committed
+            }
+            committedToSeq = (effective >= 0 && effective < covered) ? effective : nil
+        } else if authoritativeTail {
+            committedToSeq = nil
+        } else if let existing = committedToSeq, existing >= covered {
+            committedToSeq = nil
+        }
+        if committedToSeq == nil { rereadThrough = nil }
+    }
+
+    nonisolated private struct PriorUserSlot: Hashable, Sendable {
+        let seq: Int
+        let part: Int
+    }
+
+    private static func matchesPriorUserText(_ priorText: String, _ item: Item) -> Bool {
+        if item.fullSize != nil {
+            let start = PendingMessage.normalize(item.cutText)
+            let prior = PendingMessage.normalize(priorText)
+            if start.count >= 8 && prior.hasPrefix(start) { return true }
+        }
+        return PendingMessage.same(priorText, item.text ?? "")
+    }
+
+    /// The visible folds crossing the committed watermark that a read of `(from, to]` cannot cover, when every one of
+    /// them can stay: a background placeholder whose rounds the read only brings again in raw form (pushes send them
+    /// raw, a `fold_background=1` page compresses them). Nil when one cannot, and the page is needed again. Reading it
+    /// again for a placeholder that still stood brought it back for the next push to cross, replacing the whole chat
+    /// each time (#38608).
+    private func standingFolds(from: Int, to: Int, committedFloor: Int, incoming: [Item]) -> [Item]? {
+        let crossing = items.filter { item in
+            guard item.fold != nil else { return false }
+            let itemStart = min(item.seq, item.foldStartSeq)
+            let itemEnd = max(item.seq, item.fold?.throughSeq ?? item.seq)
+            return itemStart <= from && itemEnd > committedFloor
+        }
+        let stand = crossing.allSatisfy { fold in
+            guard let range = fold.fold, range.isBackground, range.supervisionUser != true,
+                  fold.supervisionUser != true else { return false }
+            let inside = incoming.filter { fold.folds($0) }
+            // Nothing of a range the read went through: what the placeholder stood for is gone.
+            if inside.isEmpty { return from >= min(range.throughSeq, to) }
+            return inside.count <= range.items && !inside.contains {
+                $0.kind == .fold || $0.supervisionUser == true || ($0.isUserInput && !ChatBlock.isAutomatedInput($0))
+            }
+        }
+        return stand ? crossing : nil
+    }
+
+    private struct DroppedUncommitted {
+        var itemsByID: [String: Item] = [:]
+        var openedFolds: [Item] = []
+    }
+
+    @discardableResult
+    private func dropUncommittedTail(above committedFloor: Int, through upperInclusive: Int?,
+                                     keeping: [Item] = []) -> DroppedUncommitted {
+        var removed: [String: Item] = [:]
+        for item in items where !keeping.contains(where: { $0.id == item.id }) {
+            let itemStart = min(item.seq, item.foldStartSeq)
+            let itemEnd = max(item.seq, item.fold?.throughSeq ?? item.seq)
+            if itemEnd > committedFloor && (upperInclusive.map { itemStart <= $0 } ?? true) {
+                removed[item.id] = item
+            }
+        }
+        var removedOpened: [Item] = []
+        opened = opened.filter { _, fold in
+            let foldStart = min(fold.seq, fold.foldStartSeq)
+            let foldEnd = max(fold.seq, fold.fold?.throughSeq ?? fold.seq)
+            let remove = foldEnd > committedFloor && (upperInclusive.map { foldStart <= $0 } ?? true)
+            if remove { removedOpened.append(fold) }
+            return !remove
+        }
+        guard !removed.isEmpty else { return DroppedUncommitted(itemsByID: [:], openedFolds: removedOpened) }
+        if loadingCachedHistory { droppedDuringCachedLoad.formUnion(removed.keys) }
+        items.removeAll { removed[$0.id] != nil }
+        for id in removed.keys {
+            itemRevisions[id] = nil
+            branchGroupsByItemID[id] = nil
+            backgroundFoldStates[id] = nil
+        }
+        invalidateSettled()
+        return DroppedUncommitted(itemsByID: removed, openedFolds: removedOpened)
+    }
+
     /// The native implementation behind the shared adapter. Its result is the only production result.
-    func applyNative(_ new: [Item], span: ItemSpan, backlog: Bool = false, hasMore: Bool? = nil, moreAfter: Bool = false, fallback: Bool = false) -> Gap {
+    func applyNative(_ new: [Item], span: ItemSpan, backlog: Bool = false, hasMore: Bool? = nil, moreAfter: Bool = false,
+                     fallback: Bool = false, authoritativeTail: Bool = false, batchMore: Bool = false) -> Gap {
         guard acceptsClearBoundary(span) else { return .none }
         adoptClearBoundary(span)
         let new = new.publicRefusals()
         if let floor = span.clearFloorSeq, let to = span.to, to == floor,
            covered > to, new.isEmpty { return .none }
         arrivedAt = .now
-        let before = (history, covered, self.hasMore, awaitsCacheBaseline)
+        if fallback { cacheSaver.cancel() }
+        let before = (history, covered, committedToSeq, self.hasMore, awaitsCacheBaseline)
         defer {
-            if !fallback, before != (history, covered, self.hasMore, awaitsCacheBaseline) { scheduleSave() }
+            if !fallback, before != (history, covered, committedToSeq, self.hasMore, awaitsCacheBaseline) { scheduleSave() }
             newestArrived()
         }
         if let pending = reloadingHistory {
@@ -913,8 +1573,9 @@ final class ChatStore {
                 clearPendingReload()
                 replaceNative(with: new, hasMore: hasMore ?? true, span: span, fallback: fallback)
                 if backlog && !fallback { loadedOnce = true }
-                if self.hasMore, let nextFrom, nextFrom < covered {
-                    prefixReplay = (through: covered, nextFrom: nextFrom)
+                let replayThrough = stableCovered
+                if self.hasMore, let nextFrom, nextFrom < replayThrough {
+                    prefixReplay = (through: replayThrough, nextFrom: nextFrom)
                 }
                 return .none
             } else {
@@ -929,10 +1590,11 @@ final class ChatStore {
             }
         }
         if let h = span.history, let mine = history, h != mine {
-            let reloadFromZero = span.from == 0 && shouldReloadHistoryFromZero(new: new, backlog: backlog, hasMore: hasMore, moreAfter: moreAfter)
+            let reloadFromZero = span.from == 0 && shouldReloadHistoryFromZero(new: new, backlog: backlog, hasMore: hasMore, moreAfter: moreAfter || batchMore)
             if reloadFromZero || isLightweightTipReset(new: new, span: span) {
                 flushCache()
                 awaitsCacheBaseline = true
+                cacheSaver.cancel()
                 reloadingHistory = h
                 reloadingPrefixNextFrom = reloadFromZero ? span.to : nil
                 if !isReloadingHistory { isReloadingHistory = true }
@@ -942,7 +1604,8 @@ final class ChatStore {
             if needsReload { flushCache() } // submit any valid old snapshot before clearing the store
             reset()
             history = h
-            awaitsCacheBaseline = needsReload
+            awaitsCacheBaseline = needsReload || fallback
+            if awaitsCacheBaseline { cacheSaver.cancel() }
             if needsReload { return .reload }
         }
         if let floor = span.clearFloorSeq, !loadedOnce, !backlog,
@@ -957,19 +1620,35 @@ final class ChatStore {
         }
         if !fallback, span.from == 0 || (span.from == nil && (backlog || span.to != nil)) { awaitsCacheBaseline = false }
         if let h = span.history { history = h }
+        let endOfStream = !moreAfter && !batchMore
         guard let to = span.to else {
+            if span.from == nil, authoritativeTail, !fallback, endOfStream, hasFallbackItems || (partial && !anchored) {
+                replaceNative(with: new, hasMore: hasMore ?? true, span: span, fallback: false)
+                if backlog { loadedOnce = true }
+                return .none
+            }
             mergeNative(new, backlog: backlog, hasMore: hasMore, fallback: fallback, authoritative: backlog)
             // Never jump covered from 0 on an unanchored incremental push or degraded fallback page.
             if !fallback && (anchored || backlog || covered > 0) {
                 covered = max(covered, lastSeq)
             }
+            if !fallback {
+                updateCommitted(span.committedToSeq, authoritativeTail: authoritativeTail)
+            }
             return moreAfter ? .reload : .none
         }
         if let from = span.from, !(backlog && hasMore != nil && span.clearFloorSeq != nil) {
+            func shouldReloadShrunkReplay(fromActivePrefixReplay: Bool) -> Bool {
+                guard !fallback, endOfStream, let prevCommitted = committedToSeq, to < covered else { return false }
+                return from <= prevCommitted || rereadThrough == from || fromActivePrefixReplay
+            }
+            var incoming = new
+            var trimmedPrefixReplay = false
+            var effectiveFrom = from
             if let firstSeq = items.first?.seq {
                 let rawMin = new.map(\.seq).min()
                 let rawMax = new.map(\.seq).max()
-                let throughBase = covered
+                let throughBase = stableCovered
                 if !backlog, from == 0 {
                     if let rawMin, rawMin < firstSeq, throughBase > 0 {
                         prefixReplay = (through: throughBase, nextFrom: 0)
@@ -978,23 +1657,26 @@ final class ChatStore {
                     }
                 }
                 if let active = prefixReplay, from == active.nextFrom {
-                    let tail = new.filter { $0.seq > active.through }
-                    if to > from, to < active.through {
-                        prefixReplay = (through: active.through, nextFrom: to)
+                    let cutoff = min(active.through, stableCovered)
+                    let tail = new.filter { $0.seq > cutoff }
+                    if to > from, to < cutoff {
+                        prefixReplay = (through: cutoff, nextFrom: to)
                     } else {
                         prefixReplay = nil
                     }
-                    if tail.isEmpty, to <= covered {
-                        return moreAfter && to >= covered ? .fill : .none
+                    if tail.isEmpty, to <= cutoff {
+                        if shouldReloadShrunkReplay(fromActivePrefixReplay: true) { return .reload }
+                        return moreAfter && to >= stableCovered ? .fill : .none
                     }
-                    mergeNative(tail, backlog: backlog, hasMore: hasMore, fallback: fallback, authoritative: backlog && !moreAfter)
-                    if !fallback { covered = max(covered, to) }
-                    return moreAfter ? .fill : .none
+                    incoming = tail
+                    trimmedPrefixReplay = true
+                    effectiveFrom = max(from, cutoff)
                 } else if self.hasMore {
                     let frameEnd = rawMax ?? to
                     // While older history is unloaded (hasMore == true), ignore gapped early replay chunks
                     // that end strictly before the loaded window so they cannot create holes or drag timestamps back.
                     if frameEnd < firstSeq {
+                        if shouldReloadShrunkReplay(fromActivePrefixReplay: false) { return .reload }
                         if throughBase > 0, to < throughBase {
                             prefixReplay = (through: throughBase, nextFrom: to)
                         }
@@ -1006,41 +1688,119 @@ final class ChatStore {
                         if throughBase > 0, to < throughBase {
                             prefixReplay = (through: throughBase, nextFrom: to)
                         }
-                        if tail.isEmpty, to <= covered {
-                            return moreAfter && to >= covered ? .fill : .none
+                        if tail.isEmpty, to <= cutoff {
+                            if shouldReloadShrunkReplay(fromActivePrefixReplay: false) { return .reload }
+                            return moreAfter && to >= stableCovered ? .fill : .none
                         }
-                        mergeNative(tail, backlog: backlog, hasMore: hasMore, fallback: fallback, authoritative: backlog && !moreAfter)
-                        if !fallback { covered = max(covered, to) }
-                        return moreAfter ? .fill : .none
+                        incoming = tail
+                        trimmedPrefixReplay = true
+                        effectiveFrom = max(from, cutoff)
                     }
                 }
             }
-            // A continuation from line 0 with !moreAfter covers the entire transcript; any mid-stream push (`from > 0`)
+            // An incremental read anchored at or before an uncommitted synthetic watermark (or continuing such a
+            // capped or multi-frame re-read page by page) whose complete answer ends below the inflated `covered`
+            // means the live tail shrank on persistence: reload cleanly to drop obsolete synthetic steps and refresh
+            // `committedToSeq`.
+            if !fallback, let prevCommitted = committedToSeq,
+               (from <= prevCommitted || rereadThrough == from),
+               endOfStream, to < covered {
+                return .reload
+            }
+            // A read that starts at or below the uncommitted watermark (or continues such a read page by page) is the
+            // complete answer for `(from, to]`. Synthetic items in that range that it no longer carries were replaced
+            // on persistence, often by the same line under a new id: drop them before merging by id, or the old
+            // projection stays beside the persisted copy.
+            let inRereadWindow = !fallback && committedToSeq.map { from <= $0 || rereadThrough == from } == true
+            let reread: Int? = (inRereadWindow && (!incoming.isEmpty || (trimmedPrefixReplay && !new.isEmpty)))
+                ? committedToSeq
+                : nil
+            var standing: [Item] = []
+            if let prevCommitted = reread {
+                guard let folds = standingFolds(from: effectiveFrom, to: to, committedFloor: prevCommitted,
+                                                incoming: incoming) else { return .reload }
+                standing = folds
+                incoming.removeAll { item in standing.contains { $0.folds(item) } }
+            }
+            let dropped = reread.map { dropUncommittedTail(above: max($0, from), through: to, keeping: standing) }
+                ?? DroppedUncommitted()
+            // A continuation from line 0 with endOfStream covers the entire transcript; any mid-stream push (`from > 0`)
             // while unanchored is strictly incremental and must neither clear `pageError` nor jump `covered`.
-            let authoritativeSpan = !fallback && ((backlog && !moreAfter && (from == 0 || covered > 0)) || (from == 0 && !moreAfter && covered == 0))
-            mergeNative(new, backlog: backlog, hasMore: hasMore, fallback: fallback, authoritative: authoritativeSpan)
+            let authoritativeSpan = !fallback && (
+                trimmedPrefixReplay
+                    ? (backlog && endOfStream)
+                    : ((backlog && endOfStream && (from == 0 || covered > 0)) || (from == 0 && endOfStream && covered == 0))
+            )
+            mergeNative(incoming, backlog: backlog, hasMore: hasMore, fallback: fallback,
+                        authoritative: authoritativeSpan, replacedByID: dropped.itemsByID,
+                        replacedOpenedFolds: dropped.openedFolds)
             // No baseline yet: the backlog from the end sets one. A batch from line 0 (a new session watched from its
             // first line) is its own baseline: without it, holes after it went unnoticed. If the backlog already came
             // and set none (the transcript did not exist yet) and the first lines' push was lost, only the latest
             // page tells where we are.
             if covered == 0 && from > 0 { return loadedOnce ? .reload : .none }
             guard from <= covered else { return .fill }
-            if !fallback { covered = max(covered, to) }
+            if !fallback {
+                covered = max(covered, to)
+                if reread != nil || inRereadWindow {
+                    rereadThrough = (moreAfter || batchMore) ? to : nil
+                }
+                // A complete re-read reaching the tip settles the watermark: what it says about `committed_to_seq`
+                // (including saying nothing, which means the tail is persisted) replaces the old one. Intermediate
+                // `batch_more` frames may split multi-block lines across adjacent frames, so never advance the safe
+                // watermark past the pre-batch frontier until `!batchMore` arrives.
+                let settles = reread != nil && endOfStream && to >= covered
+                updateCommitted(span.committedToSeq, authoritativeTail: authoritativeTail || settles,
+                                replacedThrough: (reread != nil && !batchMore) ? to : nil)
+            }
             return moreAfter ? .fill : .none
         }
         // A page from the end.
         if let first = new.first { newestFrom = (first.seq, first.part) }
-        if covered > 0, let first = new.first?.seq, first > covered + 1 {
+        if (covered > 0 && new.first.map({ $0.seq > covered + 1 }) == true)
+            || (authoritativeTail && !fallback && (hasFallbackItems || (partial && !anchored))) {
             replaceNative(with: new, hasMore: hasMore ?? true, span: span, fallback: fallback)
             if backlog && !fallback { loadedOnce = true }
             return .none
         }
-        merge(new, backlog: backlog, hasMore: hasMore, fallback: fallback, authoritative: true)
-        if !fallback { covered = max(covered, to) }
+        // If an authoritative latest page arrives after an uncommitted synthetic projection, drop the obsolete
+        // synthetic tail above the prior committed watermark before merging (or replace when the page no longer
+        // overlaps the committed prefix or cannot cover an existing cross-watermark visible fold).
+        if authoritativeTail, !fallback, let prevCommitted = committedToSeq {
+            let standing = new.first.map {
+                standingFolds(from: $0.seq - 1, to: to, committedFloor: prevCommitted, incoming: new)
+            } ?? []
+            let disjoint = to < prevCommitted
+                || (new.first.map { $0.seq > prevCommitted + 1 } ?? false)
+                || standing == nil
+            if disjoint {
+                replaceNative(with: new, hasMore: hasMore ?? true, span: span, fallback: fallback)
+                if backlog && !fallback { loadedOnce = true }
+                return .none
+            }
+            let shrank = to < covered
+            let dropped = (!new.isEmpty || to <= prevCommitted)
+                ? dropUncommittedTail(above: prevCommitted, through: shrank ? nil : to, keeping: standing ?? [])
+                : DroppedUncommitted()
+            let unfolded = new.filter { item in !(standing ?? []).contains { $0.folds(item) } }
+            mergeNative(unfolded, backlog: backlog, hasMore: hasMore, fallback: fallback,
+                        authoritative: true, replacedByID: dropped.itemsByID,
+                        replacedOpenedFolds: dropped.openedFolds)
+            covered = shrank ? to : max(covered, to)
+            updateCommitted(span.committedToSeq, authoritativeTail: true)
+            return .none
+        }
+        mergeNative(new, backlog: backlog, hasMore: hasMore, fallback: fallback, authoritative: true)
+        if !fallback {
+            covered = max(covered, to)
+            updateCommitted(span.committedToSeq, authoritativeTail: authoritativeTail)
+        }
         return .none
     }
 
     private func reset() {
+        cancelCachedFullHistoryLoad()
+        hasAuthoritativeStart = false
         clearPendingReload()
         prefixReplay = nil
         resets += 1
@@ -1053,6 +1813,9 @@ final class ChatStore {
         newestFrom = nil
         liveSince = 0 // the new file's seqs started over
         covered = 0
+        committedToSeq = nil
+        rereadThrough = nil
+        hasFallbackItems = false
         hasMore = false
         loadedOnce = false
         backlogBuilt = false
@@ -1060,6 +1823,11 @@ final class ChatStore {
         blocksWindow = BlocksWindowSnapshot()
         partial = false
         historyNotFound = false
+        backgroundFoldStates = [:]
+        if !timelineEntries.isEmpty {
+            timelineEntries = []
+            timelineEntriesVersion &+= 1
+        }
         syncPromptMarkers()
         scheduleRebuild()
     }
@@ -1076,7 +1844,9 @@ final class ChatStore {
         #endif
     }
 
-    private func mergeNative(_ new: [Item], backlog: Bool = false, hasMore: Bool? = nil, fallback: Bool = false, authoritative: Bool? = nil, publishUnchangedWindow: Bool = true) {
+    private func mergeNative(_ new: [Item], backlog: Bool = false, hasMore: Bool? = nil, fallback: Bool = false,
+                             authoritative: Bool? = nil, publishUnchangedWindow: Bool = true,
+                             replacedByID: [String: Item] = [:], replacedOpenedFolds: [Item] = []) {
         let new = new.publicRefusals()
         let commitsAuthoritative = !fallback && (authoritative ?? backlog)
         if commitsAuthoritative {
@@ -1085,6 +1855,8 @@ final class ChatStore {
             clearItemsLoadError()
         } else if fallback {
             partial = true
+            if !new.isEmpty { hasFallbackItems = true }
+            cacheSaver.cancel()
         } else if anchored, !new.isEmpty {
             // An incremental push on an already-anchored session clears any transient inline error; while unanchored,
             // a single incremental push must never clear `pageError` or mark the session anchored.
@@ -1102,7 +1874,8 @@ final class ChatStore {
         // Promotion is monotone, including when deduplication or overlapping real work takes a promoted fold's place.
         // Retain it on the replacement items before either kind of overlap removes evidence. Opened folds count too: a repeated
         // folded page can bring authoritative promotion while the UI keeps that work expanded.
-        let evidence = (items + Array(opened.values) + new).filter { $0.supervisionUser == true || $0.fold?.supervisionUser == true }
+        let evidence = (items + Array(opened.values) + Array(replacedByID.values) + replacedOpenedFolds + new)
+            .filter { $0.supervisionUser == true || $0.fold?.supervisionUser == true }
         let promotedIDs = Set(evidence.filter { $0.supervisionUser == true }.map(\.id))
         let promotedFolds = evidence.filter { $0.fold != nil }
         let promotedWork = evidence.filter(\.isWork)
@@ -1123,12 +1896,12 @@ final class ChatStore {
             reindexItems()
         }
         let retained = retainingPromotion(items)
-        var changed = deduplicated || retained != items
+        var changed = !replacedByID.isEmpty || deduplicated || retained != items
         if changed { items = retained; invalidateSettled() }
         var promoted = newestCopies(retainingPromotion(new))
-        let incomingFolds = promoted.filter { $0.fold != nil }
+        let incomingFolds = promoted.filter { $0.fold != nil && $0.fold?.isBackground != true }
         if !incomingFolds.isEmpty {
-            let folds = items.filter { $0.fold != nil } + incomingFolds
+            let folds = items.filter { $0.fold != nil && $0.fold?.isBackground != true } + incomingFolds
             let plans = folds.filter { $0.fold?.planSnapshot != nil }
             if !plans.isEmpty {
                 func merged(_ item: Item) -> Item? {
@@ -1163,6 +1936,7 @@ final class ChatStore {
         let fresh = promoted.filter { it in
             guard !stillOpen(it) else { return false }
             if it.kind == .fold {
+                if it.fold?.isBackground == true { return true }
                 return retainedPlanFolds.contains(where: { $0.id == it.id }) || !batchWork.contains { it.folds($0) }
             }
             return !it.isWork || !retainedPlanFolds.contains { $0.folds(it) }
@@ -1195,8 +1969,15 @@ final class ChatStore {
             if let last = items.last, (it.seq, it.part) < (last.seq, last.part) { inOrder = false }
             itemRevisions[it.id] = rebuildRevision + 1
             items.append(it)
-            added.append(it)
-            if it.isWithdrawn, let id = it.clientMsgID { withdrawn.append(id) }
+            if let previous = replacedByID[it.id] {
+                // Re-read retained or updated an item already shown under the same id: treat it as an in-place
+                // replacement rather than a newly arrived line so pending-message text fallback cannot consume a
+                // newer message with matching text.
+                if it.isWithdrawn, !previous.isWithdrawn, let id = it.clientMsgID { withdrawn.append(id) }
+            } else {
+                added.append(it)
+                if it.isWithdrawn, let id = it.clientMsgID { withdrawn.append(id) }
+            }
             changed = true
         }
         // One message's words and pictures carry the same id: once each.
@@ -1213,6 +1994,9 @@ final class ChatStore {
                 self.hasMore = self.hasMore || hasMore
             } else {
                 self.hasMore = hasMore
+                if !hasMore && reachesStart && !loadingCachedHistory {
+                    hasAuthoritativeStart = true
+                }
             }
         }
         if backlog && !fallback { loadedOnce = true }
@@ -1231,11 +2015,36 @@ final class ChatStore {
         }
         if !pending.isEmpty { // the real message arrived: drop the local copy, one per message
             let before = pending.count
-            var arrived: [PendingMessage] = []
+            var arrived: [PendingMessage] = [], saysSeen = false
+            let priorUserTextsBySlot: [PriorUserSlot: [String]] = replacedByID.isEmpty ? [:] :
+                Dictionary(grouping: replacedByID.values.filter {
+                    $0.role == "user" && $0.kind == .text && Injected.of($0) == nil && MessageSource.of($0) == nil
+                }) { PriorUserSlot(seq: $0.seq, part: $0.part) }
+                    .mapValues { $0.compactMap(\.text) }
             for it in added {
-                if let i = pending.firstIndex(where: { PendingMessage.arrived($0, as: it) }) {
+                // If an already-shown user message without `client_msg_id` was replaced under a new id at the same
+                // `(seq, part)` (live-to-disk switch or same-generation page replace), do not let text fallback
+                // consume a newer pending bubble carrying the same words.
+                if it.clientMsgID == nil,
+                   it.role == "user", it.kind == .text,
+                   Injected.of(it) == nil, MessageSource.of(it) == nil,
+                   let priorTexts = priorUserTextsBySlot[PriorUserSlot(seq: it.seq, part: it.part)],
+                   priorTexts.contains(where: { Self.matchesPriorUserText($0, it) }) {
+                    continue
+                }
+                // One whose words were seen already takes no second line, but its own.
+                if let i = pending.firstIndex(where: {
+                    ($0.wordsSeen != true || PendingMessage.tied(it, to: $0.id) == true) && PendingMessage.arrived($0, as: it)
+                }) {
+                    if it.clientMsgID == nil, pending[i].onlyHere, pending[i].dispatched == true, hubKeepsReceipts?() == true {
+                        pending[i].wordsSeen = true
+                        saysSeen = true
+                        if pending[i].state == .failed { onEchoed?(pending[i]) }
+                        continue
+                    }
                     let p = pending.remove(at: i)
                     arrived.append(p)
+                    if p.state == .sending, it.clientMsgID == nil { onEchoed?(p) }
                     if sendFeedback?.id == p.id { sendFeedback?.echo(sequence: it.seq) }
                     if let at = p.createdAt {
                         if writtenAt.count >= 500 { writtenAt = writtenAt.filter { $0.value > at.addingTimeInterval(-86400) } }
@@ -1253,10 +2062,8 @@ final class ChatStore {
                 }
                 pending.removeAll { p in arrived.contains { $0.id == p.id } }
             }
-            if pending.count != before {
-                onArrived?()
-                onArrivedMessages?(arrived)
-            }
+            if pending.count != before || saysSeen { onArrived?() }
+            if pending.count != before { onArrivedMessages?(arrived) }
         }
         let echoedClientIDs = added.compactMap(\.clientMsgID)
         if !echoedClientIDs.isEmpty { onEchoClientMsgIDs?(echoedClientIDs) }
@@ -1288,7 +2095,7 @@ final class ChatStore {
 
     private func partialPlanFolds(in items: [Item], incoming: [Item], overlappedBy work: [Item]) -> [Item] {
         guard !work.isEmpty else { return [] }
-        let candidates = items.filter { $0.fold?.planSnapshot != nil } + incoming.filter { $0.fold?.planSnapshot != nil }
+        let candidates = (items + incoming).filter { $0.fold?.planSnapshot != nil && $0.fold?.isBackground != true }
         guard !candidates.isEmpty else { return [] }
         let positions = work.lazy.map { ($0.seq, $0.part) }
         guard let start = positions.min(by: { $0 < $1 }), let end = positions.max(by: { $0 < $1 }) else { return [] }
@@ -1305,10 +2112,14 @@ final class ChatStore {
     /// A fold stands for the work in its range: what is here of that work (steps, or the same fold over a shorter
     /// range from an older page) gives way to it.
     private func dropFolded(by new: [Item]) -> Bool {
-        let folds = new.filter { f in f.kind == .fold && !items.contains { $0.id == f.id && $0.fold == f.fold } }
+        let folds = new.filter { f in f.kind == .fold && f.fold?.isBackground != true && !items.contains { $0.id == f.id && $0.fold == f.fold } }
         guard !folds.isEmpty else { return false }
         let before = items.count
-        items.removeAll { it in it.isWork && folds.contains { $0.folds(it) } }
+        items.removeAll { it in
+            let dropped = it.isWork && folds.contains { $0.folds(it) }
+            if dropped, loadingCachedHistory { droppedDuringCachedLoad.insert(it.id) }
+            return dropped
+        }
         guard items.count != before else { return false }
         reindexItems()
         invalidateSettled()
@@ -1319,9 +2130,13 @@ final class ChatStore {
     /// `merge` has already transferred any authoritative promotion to that work.
     private func dropOverlappingFolds(by new: [Item]) -> Bool {
         let work = new.filter { $0.isWork && $0.kind != .fold }
-        guard !work.isEmpty, items.contains(where: { $0.kind == .fold }) else { return false }
+        guard !work.isEmpty, items.contains(where: { $0.kind == .fold && $0.fold?.isBackground != true }) else { return false }
         let before = items.count
-        items.removeAll { it in it.kind == .fold && work.contains { it.folds($0) } }
+        items.removeAll { it in
+            let dropped = it.kind == .fold && it.fold?.isBackground != true && work.contains { it.folds($0) }
+            if dropped, loadingCachedHistory { droppedDuringCachedLoad.insert(it.id) }
+            return dropped
+        }
         guard items.count != before else { return false }
         reindexItems()
         invalidateSettled()
@@ -1368,47 +2183,136 @@ final class ChatStore {
 
     @ObservationIgnored private var settled: SettledRows?
 
-    /// The rows and blocks of everything before the last exchange, reused while items only grow at the end (a live
-    /// session): rebuilding all of them on every event took 30 ms at 1000 exchanges.
+    /// The rows, blocks, and incremental derivations of everything before the last exchange, reused while items only
+    /// grow at the end (a live session): rebuilding all of them on every event took 30 ms at 1000 exchanges.
     nonisolated struct SettledRows: Sendable {
         var count: Int
         var firstID: String
         var lastID: String
         var rows: [ChatRow]
         var blocks: [ChatBlock]
+        var folds: [Item] = []
+        var toolUseIDs: Set<String> = []
+        var planSource: ChatPlan.Latest = .transcript(nil)
+    }
+
+    nonisolated struct RebuildOutput: Sendable {
+        var rows: [ChatRow]
+        var blocks: [ChatBlock]
+        var settled: SettledRows?
+        var derived: ChatStoreDerived
     }
 
     /// `buildRows` + `ChatBlock.build`, redoing only what comes after `settled` when that still holds. An exchange
     /// starts at a prompt and nothing before it changes when items are appended — unless a tool result (or a tool's
     /// image) arrives for a call before it; then everything is built again.
     nonisolated static func rebuild(_ items: [Item], settled: SettledRows?) -> (rows: [ChatRow], blocks: [ChatBlock], settled: SettledRows?) {
+        let out = rebuildWithDerived(items, settled: settled)
+        return (out.rows, out.blocks, out.settled)
+    }
+
+    /// Rebuilds rows, blocks, and derived transcript metadata (`latestComputerCall`, `workflowFoldIndex`,
+    /// `latestPlanSource`) incrementally from `settled` whenever items only grow at the end.
+    nonisolated static func rebuildWithDerived(_ items: [Item], settled: SettledRows?) -> RebuildOutput {
         // Before the cut at the last message: a picture sent with it comes first in its line, and went to the rows
         // before it, already built (`picturesAfterTheirText`). `buildRows` orders each part again, which changes nothing.
-        let items = picturesAfterTheirText(items)
-        func full() -> (rows: [ChatRow], blocks: [ChatBlock], settled: SettledRows?) {
-            let rows = buildRows(items)
-            return (rows, ChatBlock.build(rows), nil)
+        let ordered = picturesAfterTheirText(items)
+        let latestComputerCall = ChatComputerCall.latest(in: items)
+        func full() -> RebuildOutput {
+            let rows = buildRows(ordered)
+            let derived = ChatStoreDerived(
+                latestComputerCall: latestComputerCall,
+                workflowFoldIndex: WorkflowFoldIndex.build(items),
+                latestPlanSource: ChatPlan.newest(in: items)
+            )
+            return RebuildOutput(rows: rows, blocks: ChatBlock.build(rows, ended: ChatBlock.inputsAfterTurnEnd(ordered)), settled: nil, derived: derived)
         }
-        guard var cut = items.lastIndex(where: { $0.role == "user" && $0.kind == .text && $0.queued != true }) else { return full() }
+        // Only the owner's own prompt surely opens a block: an automated input may continue the turn before it (#38608).
+        guard var cut = ordered.lastIndex(where: {
+            $0.role == "user" && $0.kind == .text && $0.queued != true && !ChatBlock.isAutomatedInput($0)
+        }) else { return full() }
         // Several text blocks and images from one input must stay on the same side of the incremental cut.
-        while cut > 0, items[cut - 1].isUserInput, items[cut - 1].entry == items[cut].entry { cut -= 1 }
-        guard cut > 0, standsAlone(items[cut...]) else { return full() }
+        while cut > 0, ordered[cut - 1].isUserInput, ordered[cut - 1].entry == ordered[cut].entry { cut -= 1 }
+        guard cut > 0, standsAlone(ordered[cut...]) else { return full() }
         var base = settled
         // Still the same items up to it: an older page or a sorted-in item moves them.
-        if let b = base, !(b.count <= cut && items.first?.id == b.firstID && items[b.count - 1].id == b.lastID && standsAlone(items[b.count...])) {
+        if let b = base, !(b.count <= cut && ordered.first?.id == b.firstID && ordered[b.count - 1].id == b.lastID && standsAlone(ordered[b.count...])) {
             base = nil
         }
         var rows = base?.rows ?? []
         var blocks = base?.blocks ?? []
+        var settledFolds = base?.folds ?? []
+        var settledToolUseIDs = base?.toolUseIDs ?? []
+        var settledPlanSource = base?.planSource ?? .transcript(nil)
         let start = base?.count ?? 0
         if start < cut {
-            let more = buildRows(Array(items[start..<cut]))
+            let slice = ordered[start..<cut]
+            let more = buildRows(Array(slice))
             rows += more
-            blocks += ChatBlock.build(more)
+            blocks += ChatBlock.build(more, ended: ChatBlock.inputsAfterTurnEnd(Array(slice)))
+            for it in slice {
+                if it.kind == .fold, it.fold != nil { settledFolds.append(it) }
+                else if it.kind == .toolUse, let id = it.toolUseID { settledToolUseIDs.insert(id) }
+            }
+            if let slicePlan = ChatPlan.newestIfPresent(in: slice) {
+                settledPlanSource = slicePlan
+            }
         }
-        let next = SettledRows(count: cut, firstID: items[0].id, lastID: items[cut - 1].id, rows: rows, blocks: blocks)
-        let tail = buildRows(Array(items[cut...]))
-        return (rows + tail, blocks + ChatBlock.build(tail), next)
+        let next = SettledRows(
+            count: cut,
+            firstID: ordered[0].id,
+            lastID: ordered[cut - 1].id,
+            rows: rows,
+            blocks: blocks,
+            folds: settledFolds,
+            toolUseIDs: settledToolUseIDs,
+            planSource: settledPlanSource
+        )
+        let tailSlice = ordered[cut...]
+        let tailArray = Array(tailSlice)
+        let tail = buildRows(tailArray)
+        var allFolds = settledFolds
+        var allToolUseIDs = settledToolUseIDs
+        for it in tailSlice {
+            if it.kind == .fold, it.fold != nil { allFolds.append(it) }
+            else if it.kind == .toolUse, let id = it.toolUseID { allToolUseIDs.insert(id) }
+        }
+        let latestPlanSource = ChatPlan.newestIfPresent(in: tailSlice) ?? settledPlanSource
+        let derived = ChatStoreDerived(
+            latestComputerCall: latestComputerCall,
+            workflowFoldIndex: WorkflowFoldIndex.make(folds: allFolds, presentToolUseIDs: allToolUseIDs),
+            latestPlanSource: latestPlanSource
+        )
+        return RebuildOutput(
+            rows: rows + tail,
+            blocks: blocks + ChatBlock.build(tail, ended: ChatBlock.inputsAfterTurnEnd(tailArray)),
+            settled: next,
+            derived: derived
+        )
+    }
+
+    /// Syncs the session's checklist for older-node `.session` plan sources so `latestPlan` is resolved once per
+    /// checklist change rather than on every `ChatView.body` redraw (#48751).
+    func syncSessionChecklist(_ checklist: SessionChecklist?) {
+        guard sessionChecklist != checklist else { return }
+        sessionChecklist = checklist
+        if case .session = latestPlanSource {
+            updateLatestPlan()
+        }
+    }
+
+    private func updateLatestPlan() {
+        let resolved = latestPlanSource.resolve(sessionChecklist)
+        if resolved != latestPlan { latestPlan = resolved }
+    }
+
+    private func applyDerived(_ derived: ChatStoreDerived) {
+        if derived.latestComputerCall != latestComputerCall { latestComputerCall = derived.latestComputerCall }
+        if derived.workflowFoldIndex != workflowFoldIndex { workflowFoldIndex = derived.workflowFoldIndex }
+        if derived.latestPlanSource != latestPlanSource {
+            latestPlanSource = derived.latestPlanSource
+            updateLatestPlan()
+        }
     }
 
     /// Every tool result and tool image in the slice belongs to a call in it.
@@ -1620,7 +2524,7 @@ final class ChatStore {
                 let items = self.items, settled = self.settled
                 let (built, images, tasks) = await Task.detached(priority: .userInitiated) {
                     // The viewer pages through the pictures drawn: not those of a withdrawn message (#24231).
-                    (ChatStore.rebuild(items, settled: settled), items.compactMap { $0.isWithdrawn ? nil : $0.image }, TaskIndex.build(items))
+                    (ChatStore.rebuildWithDerived(items, settled: settled), items.compactMap { $0.isWithdrawn ? nil : $0.image }, TaskIndex.build(items))
                 }.value
                 guard revision == self.rebuildRevision else { continue }
                 self.rows = built.rows
@@ -1646,6 +2550,7 @@ final class ChatStore {
                 self.settled = built.settled
                 if images.map(\.identity) != self.images.map(\.identity) { self.images = images }
                 if tasks != self.tasks { self.tasks = tasks }
+                self.applyDerived(built.derived)
                 self.version += 1
                 self.rebuildScheduled = false
                 return
@@ -1658,31 +2563,52 @@ final class ChatStore {
     @ObservationIgnored private var keepsCache = true
     /// A continuation from a different history cannot replace the cached tail until a baseline arrives.
     @ObservationIgnored private var awaitsCacheBaseline = false
+    @ObservationIgnored private var pendingSaveAfterFullHistory = false
+    @ObservationIgnored private var pendingFlushAfterFullHistory = false
+    @ObservationIgnored private var hasAuthoritativeStart = false
+    /// IDs removed by live folds/uncommitted drops while `fullHistoryLoadTask` is in flight, so stale cached
+    /// items from `.json` can never reintroduce work that live reconciliation already dropped.
+    @ObservationIgnored private var droppedDuringCachedLoad: Set<String> = []
 
-    func flushCache() { cacheSaver.flush() }
+    func flushCache() {
+        if loadingCachedHistory {
+            if pendingSaveAfterFullHistory { pendingFlushAfterFullHistory = true }
+            return
+        }
+        cacheSaver.flush()
+    }
 
     func stopCaching() {
         keepsCache = false
+        pendingSaveAfterFullHistory = false
+        pendingFlushAfterFullHistory = false
         cacheSaver.cancel()
     }
 
     private func scheduleSave() {
-        guard keepsCache, !awaitsCacheBaseline else { return }
+        guard keepsCache, !awaitsCacheBaseline, !partial, !hasFallbackItems else { return }
+        if loadingCachedHistory {
+            pendingSaveAfterFullHistory = true
+            return
+        }
         cacheSaver.run { [weak self] in
-            guard let self else { return }
+            guard let self, self.keepsCache, !self.awaitsCacheBaseline, !self.partial, !self.hasFallbackItems,
+                  !self.loadingCachedHistory else { return }
             ChatCache.queueSave(key, items: items, hasMore: hasMore, history: history, covered: covered,
-                                clearFloorSeq: clearFloorSeq, in: cacheFolder)
+                                committedToSeq: committedToSeq, clearFloorSeq: clearFloorSeq, in: cacheFolder)
         }
     }
 
-    /// Lazy images learn where to fetch their bytes from, and so do those a fold says its work looked at. Every way
-    /// items come in (a page, a push, the disk cache, the background sync) passes here, so the view feedback goes too.
+    /// Lazy images learn where to fetch their bytes from, and so do those a fold says its work looked at and the HTML pages
+    /// a reply shows. Every way items come in (a page, a push, the disk cache, the background sync) passes here, so the
+    /// view feedback goes too.
     nonisolated static func withImageRefs(_ items: [Item], _ key: SessionKey) -> [Item] {
         let items = withoutViewFeedback(items)
-        guard items.contains(where: { $0.image?.lazy == true || $0.fold?.images?.isEmpty == false }) else { return items }
+        guard items.contains(where: { $0.image?.lazy == true || $0.visualization != nil || $0.fold?.images?.isEmpty == false }) else { return items }
         return items.map { it in
             var it = it
             if it.image?.lazy == true { it.image?.ref = ImageRef.make(key, item: it.id) }
+            it.visualization?.ref = ImageRef.make(key, item: it.id)
             if let images = it.fold?.images {
                 it.fold?.images = images.map { im in
                     var im = im
@@ -1710,40 +2636,81 @@ final class ChatStore {
         let previousHasMore = self.hasMore
         clearPendingReload()
         prefixReplay = nil
-        if !fallback { awaitsCacheBaseline = false }
+        if !fallback {
+            awaitsCacheBaseline = false
+            rereadThrough = nil
+        }
         // Pushes that came in while the page was on its way, past what it holds, stay (the next push finds the hole
-        // between, if any). Not after another history: those seqs belong to the old file.
-        let keep = span.history == nil || span.history == history ? items.filter {
+        // between, if any). Not after another history (those seqs belong to the old file), and not when an
+        // uncommitted synthetic projection shrank on persistence (those higher seqs are obsolete projections).
+        let sameHistory = span.history == nil || span.history == history
+        let hadFallbackItems = hasFallbackItems
+        let priorItemsByID = sameHistory
+            ? Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+            : [:]
+        let priorOpenedFolds = sameHistory ? Array(opened.values) : []
+        let syntheticShrank = !fallback && committedToSeq != nil && span.to.map { $0 < covered } == true
+        let keep = sameHistory ? items.filter {
+            if showingEarlierHistory && $0.seq <= (clearFloorSeq ?? 0) { return true }
+            guard !syntheticShrank, !hadFallbackItems else { return false }
             let through = $0.fold?.planSnapshot != nil ? $0.fold?.throughSeq ?? $0.seq : $0.seq
-            return through > (span.to ?? .max) || (showingEarlierHistory && $0.seq <= (clearFloorSeq ?? 0))
+            return through > (span.to ?? .max)
         } : []
+        cancelCachedFullHistoryLoad()
         resets += 1
         invalidateSettled()
         items = []
         itemRevisions = [:]
         opened = [:]
         branchGroupsByItemID = [:]
+        backgroundFoldStates = [:]
+        if !timelineEntries.isEmpty {
+            timelineEntries = []
+            timelineEntriesVersion &+= 1
+        }
         newestFrom = latest.first.map { ($0.seq, $0.part) }
         if fallback {
             // Degraded fallback pages never claim authoritative anchor, clear page errors, or lock upward paging.
             partial = true
+            hasFallbackItems = true
+            cacheSaver.cancel()
             self.hasMore = previousHasMore || hasMore
+            if !sameHistory {
+                // Switching generations on a degraded fallback must drop old-generation cursors and watermarks so
+                // the next authoritative page cannot evaluate overlap or shrink against the previous history.
+                liveSince = 0
+                covered = 0
+                committedToSeq = nil
+                rereadThrough = nil
+                loadedOnce = false
+                anchored = false
+                awaitsCacheBaseline = true
+            }
         } else {
             partial = false
+            hasFallbackItems = false
             anchored = true
             self.hasMore = hasMore
+            hasAuthoritativeStart = true
             clearItemsLoadError()
         }
         if let h = span.history { history = h }
-        mergeNative(latest, backlog: !fallback && span.clearFloorSeq != nil, fallback: fallback, authoritative: !fallback, publishUnchangedWindow: false)
-        mergeNative(keep, fallback: fallback, authoritative: false, publishUnchangedWindow: false)
+        mergeNative(latest, backlog: !fallback && span.clearFloorSeq != nil, fallback: fallback,
+                    authoritative: !fallback, publishUnchangedWindow: false, replacedByID: priorItemsByID,
+                    replacedOpenedFolds: priorOpenedFolds)
+        if !keep.isEmpty {
+            mergeNative(keep, fallback: fallback, authoritative: false, publishUnchangedWindow: false,
+                        replacedByID: priorItemsByID, replacedOpenedFolds: priorOpenedFolds)
+        }
         if !fallback {
             covered = span.to ?? lastSeq
+            updateCommitted(span.committedToSeq, authoritativeTail: true)
         }
+        let replayThrough = stableCovered
         if self.hasMore, let nextFrom = pendingReplayNext,
            pendingHistory == nil || span.history == nil || pendingHistory == span.history,
-           nextFrom < covered {
-            prefixReplay = (through: covered, nextFrom: nextFrom)
+           nextFrom < replayThrough {
+            prefixReplay = (through: replayThrough, nextFrom: nextFrom)
         }
         syncPromptMarkers()
         if !fallback { scheduleSave() } // also when a replacement page is empty
@@ -1777,8 +2744,95 @@ final class ChatStore {
     }
 
     func prependNative(_ older: [Item], hasMore: Bool) {
+        let changed = self.hasMore != hasMore
         self.hasMore = hasMore
+        hasAuthoritativeStart = true
+        if older.isEmpty {
+            if changed { scheduleSave() }
+            return
+        }
         mergeNative(older)
+    }
+
+    // MARK: Server background fold expansion (session memory)
+
+    func recordTimelineEntries(_ entries: [TimelineEntryMeta]?, replace: Bool = false) {
+        if replace {
+            let next = entries ?? []
+            guard next != timelineEntries else { return }
+            timelineEntries = next
+            timelineEntriesVersion &+= 1
+            return
+        }
+        guard let entries, !entries.isEmpty else { return }
+        var byID = Dictionary(uniqueKeysWithValues: timelineEntries.map { ($0.id, $0) })
+        var order = timelineEntries.map(\.id)
+        var changed = false
+        for entry in entries {
+            if let existing = byID[entry.id] {
+                if existing != entry {
+                    byID[entry.id] = entry
+                    changed = true
+                }
+            } else {
+                byID[entry.id] = entry
+                order.append(entry.id)
+                changed = true
+            }
+        }
+        guard changed else { return }
+        timelineEntries = order.compactMap { byID[$0] }
+        timelineEntriesVersion &+= 1
+    }
+
+    func setBackgroundFoldLoading(_ id: String) {
+        if backgroundFoldStates[id] != .loading { backgroundFoldStates[id] = .loading }
+    }
+
+    func setBackgroundFoldFailed(_ id: String, message: String) {
+        let stem = message.isEmpty ? String(localized: "Failed to load background details [Background Fold]") : message
+        backgroundFoldStates[id] = .failed(stem)
+    }
+
+    /// Applies one lazily fetched page of a server background fold; successive pages append into the same session cache.
+    func applyBackgroundFoldPage(_ id: String, page: ExpandedBackgroundFold, continuation: Bool) {
+        let existing = continuation ? loadedBackgroundFold(id)?.items ?? [] : []
+        let items = Self.mergedBackgroundFoldItems(existing, normalizedBackgroundFoldItems(page.items))
+        backgroundFoldStates[id] = .loaded(ExpandedBackgroundFold(items: items, more: page.more, nextFrom: page.nextFrom))
+    }
+
+    func loadedBackgroundFold(_ id: String) -> ExpandedBackgroundFold? {
+        if case .loaded(let loaded) = backgroundFoldStates[id] { return loaded }
+        return nil
+    }
+
+    /// Replaces an inner work fold inside an expanded server background fold with its fetched work, staying in session memory.
+    @discardableResult
+    func expandBackgroundFoldInner(_ parentID: String, fold: Item, items: [Item]) -> Bool {
+        guard let current = loadedBackgroundFold(parentID) else { return false }
+        let work = normalizedBackgroundFoldItems(items.filter { fold.folds($0) && $0.kind != .fold })
+        guard !work.isEmpty else { return false }
+        let kept = current.items.filter { item in
+            item.id != fold.id && !(item.isWork && fold.folds(item))
+        }
+        let merged = Self.mergedBackgroundFoldItems(kept, work)
+        backgroundFoldStates[parentID] = .loaded(ExpandedBackgroundFold(items: merged, more: current.more, nextFrom: current.nextFrom))
+        return true
+    }
+
+    /// Every normal transcript path keeps items in this normalized form: public refusal words (#4489), no
+    /// `<persona-view-errors>` feedback from older hubs (#4315), and lazy image refs for the chat's hub group (#1555).
+    /// Background fold details live in session memory instead of `items`, so they pass through the same normalization.
+    private func normalizedBackgroundFoldItems(_ items: [Item]) -> [Item] {
+        Self.withImageRefs(items.publicRefusals(), key)
+    }
+
+    private static func mergedBackgroundFoldItems(_ existing: [Item], _ batch: [Item]) -> [Item] {
+        guard !batch.isEmpty else { return existing }
+        var byID: [String: Item] = [:]
+        for item in existing { byID[item.id] = item }
+        for item in batch { byID[item.id] = item }
+        return ordered(Array(byID.values))
     }
 
     /// Live preview: the lines Claude is currently printing, cut above the input box.
@@ -1872,9 +2926,28 @@ final class ChatStore {
         var results: [String: [Item]] = [:]
         var images: [String: [ImagePayload]] = [:]
         var unpairedPlans: Set<String> = []
+        var uses = Set<String>()
+        var ambiguous = Set<String>()
+        var open = Set<String>()
+        var opening: String?
+        var incomplete = Set<String>()
         for it in items {
+            if it.isUserInput || it.kind == .fold {
+                open.removeAll(keepingCapacity: true)
+                opening = it.isUserInput ? it.id : nil
+            }
+            // Ordinary orphan results do not render a row. Preserve the missing pair on
+            // the opening input so projecting a truncated page cannot hide an escalation.
+            if it.kind == .toolResult, let opening, it.toolUseID.map(open.contains) != true {
+                incomplete.insert(opening)
+            }
             guard let tid = it.toolUseID else { continue }
+            if it.kind == .toolUse {
+                if !uses.insert(tid).inserted { ambiguous.insert(tid) }
+                open.insert(tid)
+            }
             if it.kind == .toolResult {
+                if open.remove(tid) == nil { ambiguous.insert(tid) }
                 results[tid, default: []].append(it)
                 if it.planSnapshot != nil { unpairedPlans.insert(tid) }
             }
@@ -1904,6 +2977,7 @@ final class ChatStore {
                 let agent = it.toolName == "Agent" || it.toolName == "Task"
                 var call = ToolCall(use: it, result: deliveries.last, results: agent ? deliveries : [],
                                     agentStatus: deliveries.last(where: { $0.task?.kind == "agent" }).map { $0.task?.status ?? "" })
+                if let id = it.toolUseID, ambiguous.contains(id) { call.use.ambiguousReactionPair = true }
                 call.images = it.toolUseID.flatMap { images[$0] } ?? []
                 call.toolViews = deliveries.flatMap { $0.toolViews ?? [] }
                 run.append(.call(call))
@@ -1911,7 +2985,12 @@ final class ChatStore {
                 pendingThoughts.append(it)
             case .fold:
                 flushThoughts(asRows: run.isEmpty)
-                run.append(.folded(it))
+                if it.fold?.isBackground == true {
+                    flushRun()
+                    rows.append(.backgroundFold(it))
+                } else {
+                    run.append(.folded(it))
+                }
             case .toolResult:
                 if it.planSnapshot != nil, (it.toolUseID.map(unpairedPlans.contains) ?? true) {
                     run.append(.planResult(it))
@@ -1927,10 +3006,14 @@ final class ChatStore {
             default:
                 if run.isEmpty { flushThoughts(asRows: true) } else { flushThoughts(asRows: false); flushRun() }
                 switch it.kind {
-                case .text: rows.append(it.role == "user" ? .user(it) : .assistant(it))
+                case .text:
+                    var item = it
+                    if incomplete.contains(item.id) { item.ambiguousReactionPair = true }
+                    rows.append(item.role == "user" ? .user(item) : .assistant(item))
                 case .notice: rows.append(.notice(it))
                 case .recap: rows.append(.recap(it))
                 case .image: rows.append(.image(it))
+                case .visualization: rows.append(.page(it))
                 default: break
                 }
             }
@@ -2043,6 +3126,8 @@ nonisolated enum ScreenParser {
         /// A permission prompt for a shell command, as the hub reads it (#5266): nil for any other dialog, and from a hub
         /// before it.
         var commandAsk: CommandAsk?
+        /// Warning and live countdown carried on any screen dialog, including generic cards without `command` (#23311).
+        var notice: ScreenNotice?
 
         init(header: String?, question: String, detail: String?, options: [Option]) {
             self.header = header
@@ -2107,6 +3192,11 @@ nonisolated enum ScreenParser {
         for r in rows[(start + 1)...] where r.n == block.last!.n + 1 { block.append(r) }
         guard block.count >= 2 else { return nil }
 
+        // Claude Code draws "Chat about this" last and the free-text field right above it ("Type something." until
+        // something is typed): a choice of the agent's only named like either stays a choice (#38023).
+        let last = block.count - 1
+        let chat = block[last].label.lowercased() == "chat about this"
+        let fieldAt = chat ? last - 1 : last
         var options: [Dialog.Option] = []
         for (k, r) in block.enumerated() {
             let end = k + 1 < block.count ? block[k + 1].i : min(lines.count, r.i + 6)
@@ -2118,7 +3208,8 @@ nonisolated enum ScreenParser {
                 detail.append(t)
             }
             let lower = r.label.lowercased()
-            let kind: Dialog.Kind = lower.hasPrefix("type something") ? .typeSomething : lower.hasPrefix("chat about this") ? .chat : .plain
+            let kind: Dialog.Kind = k == last && chat ? .chat
+                : k == fieldAt && (lower == "type something" || lower == "type something.") ? .typeSomething : .plain
             options.append(Dialog.Option(key: String(r.n), label: r.label, detail: detail.isEmpty ? nil : joinWrapped(detail), kind: kind))
         }
 
@@ -2226,7 +3317,9 @@ nonisolated enum ChatCache {
     /// v26: tool results and folds retain the plan snapshots that came with them.
     /// Bump it whenever the item structure or the text the hub gives an item changes.
     // v27 omits private extension cards from the transcript. Discard pre-filter disk copies.
-    static let folder = "chats-v27"
+    // v28: folds carry optional scope/rounds/categories for server background placeholders (Phase 4A).
+    // v29: the HTML pages a reply shows are items of their own kind (#41217); older copies kept them as unknown ones.
+    static let folder = "chats-v29"
 
     /// Once per launch, before the first copy is read or written (a static let runs once, on whichever thread asks first).
     private static let dropOlder: Void = {
@@ -2255,10 +3348,29 @@ nonisolated enum ChatCache {
 
     /// The default group's copies where they always were; another group's in a folder of its own (docs/protocol/multi-hub.md:
     /// the same machine and session ids can be in two groups).
+    /// Threshold above which `save` also maintains a compact `.tail.json` slice for instant first-frame restore.
+    static let tailThresholdBytes = 256 * 1024
+    /// Minimum recent items kept in `.tail.json` (expanded backward to whole `seq` lines so a line is never cut).
+    static let tailItemLimit = 30
+
     private static func url(_ key: SessionKey, in root: URL?) -> URL? {
         guard let dir = directory(key.group, in: root) else { return nil }
         let safe = "\(key.machineID)_\(key.sessionID)".map { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" ? $0 : "_" }
         return dir.appending(path: String(safe) + ".json")
+    }
+
+    static func tailURL(_ key: SessionKey, in root: URL? = nil) -> URL? {
+        guard let dir = directory(key.group, in: root) else { return nil }
+        let safe = "\(key.machineID)_\(key.sessionID)".map { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" ? $0 : "_" }
+        return dir.appending(path: String(safe) + ".tail.json")
+    }
+
+    /// The last `limit` items aligned to whole `seq` boundaries (never splitting a multi-part transcript line).
+    static func tailSlice(_ items: [Item], limit: Int = tailItemLimit) -> [Item] {
+        guard items.count > limit, limit > 0 else { return items }
+        var start = items.count - limit
+        while start > 0 && items[start].seq == items[start - 1].seq { start -= 1 }
+        return start > 0 ? Array(items[start...]) : items
     }
 
     private static func directory(_ group: String, in root: URL?) -> URL? {
@@ -2273,6 +3385,7 @@ nonisolated enum ChatCache {
 
     /// A group that is gone: its copies go too (the default group's: the files at the top, not the other groups' folders).
     static func removeGroup(_ group: String, in root: URL? = nil) {
+        ChatPrewarmCache.shared.invalidateGroup(group, in: root)
         guard let dir = directory(group, in: root) else { return }
         guard group.isEmpty else { try? FileManager.default.removeItem(at: dir); return }
         let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
@@ -2284,12 +3397,125 @@ nonisolated enum ChatCache {
         let root: URL?
     }
 
+    struct Snapshot: Equatable, Sendable {
+        var items: [Item]
+        var hasMore: Bool
+        var history: String?
+        var covered: Int?
+        var clearFloorSeq: Int? = nil
+    }
+
+    private struct DuplicateUserKey: Hashable, Sendable {
+        let seq: Int
+        let part: Int
+        let clientMsgID: String
+    }
+
+    /// What of a chat may be cached: its committed part only. While a live synthetic projection inflates `covered`
+    /// past persisted history (`committedToSeq`), the items past the watermark are left out and the cursor stays at
+    /// it, so a restart reads that tail again instead of restoring a projection the persisted lines have since
+    /// replaced.
+    static func committedSnapshot(
+        items: [Item], hasMore: Bool, history: String?, covered: Int?,
+        committedToSeq: Int?, clearFloorSeq: Int? = nil
+    ) -> Snapshot {
+        let maxEnd = items.lazy.map { max($0.seq, $0.fold?.throughSeq ?? $0.seq) }.max() ?? 0
+        let upper = max(covered ?? 0, maxEnd)
+        guard let committed = committedToSeq, committed >= 0, committed < upper else {
+            return Snapshot(items: items, hasMore: hasMore, history: history, covered: covered, clearFloorSeq: clearFloorSeq)
+        }
+        // Any fold spanning across `safeCovered` (including a plan-bearing fold whose `retainedFromSeq` sits below the
+        // watermark while `seq` or `throughSeq` exceeds it) carries uncommitted steps; drop it and pull the safe cursor
+        // back before its start until no remaining fold straddles the boundary.
+        let floor = clearFloorSeq ?? 0
+        var safeCovered = committed
+        while true {
+            var nextCovered = safeCovered
+            for item in items {
+                let itemStart = min(item.seq, item.foldStartSeq)
+                let itemEnd = max(item.seq, item.fold?.throughSeq ?? item.seq)
+                if itemStart <= safeCovered && itemEnd > safeCovered {
+                    nextCovered = min(nextCovered, max(floor, itemStart - 1))
+                }
+            }
+            if nextCovered == safeCovered { break }
+            safeCovered = nextCovered
+        }
+        let kept = items.filter { item in
+            let itemStart = min(item.seq, item.foldStartSeq)
+            let itemEnd = max(item.seq, item.fold?.throughSeq ?? item.seq)
+            return itemStart <= safeCovered && itemEnd <= safeCovered
+        }
+        return Snapshot(
+            items: kept,
+            hasMore: hasMore,
+            history: history,
+            covered: safeCovered,
+            clearFloorSeq: clearFloorSeq
+        )
+    }
+
+    /// Repairs a cache an older build wrote with a stale synthetic projection beside the persisted copy of the same
+    /// user message: two user items at one seq and block with the same non-empty `client_msg_id` but different ids.
+    /// Which copy is current cannot be told offline, so the cache is cut before the first such seq and the cursor
+    /// moved back to it: the catch-up read after restore brings that tail back from the hub. Messages with different
+    /// client ids, other blocks of a line and anything else are kept.
+    static func withoutDuplicateUserProjections(
+        items: [Item], hasMore: Bool, history: String?, covered: Int?, clearFloorSeq: Int? = nil
+    ) -> Snapshot? {
+        var seen: [DuplicateUserKey: String] = [:]
+        var cut: Int?
+        for item in items {
+            guard item.role == "user", let clientID = item.clientMsgID, !clientID.isEmpty else { continue }
+            let key = DuplicateUserKey(seq: item.seq, part: item.part, clientMsgID: clientID)
+            if let first = seen[key] {
+                if first != item.id {
+                    cut = cut.map { min($0, item.seq) } ?? item.seq
+                }
+            } else {
+                seen[key] = item.id
+            }
+        }
+        guard let at = cut else {
+            return Snapshot(items: items, hasMore: hasMore, history: history, covered: covered, clearFloorSeq: clearFloorSeq)
+        }
+        let kept = items.filter { $0.seq < at }
+        if kept.isEmpty {
+            guard let floor = clearFloorSeq else { return nil }
+            let floorCovered = min(covered ?? floor, max(floor, at - 1))
+            return Snapshot(items: [], hasMore: hasMore, history: history, covered: floorCovered, clearFloorSeq: floor)
+        }
+        let currentCovered = covered ?? (items.last?.seq ?? 0)
+        let nextCovered = min(currentCovered, max(0, at - 1))
+        return Snapshot(items: kept, hasMore: hasMore, history: history, covered: nextCovered, clearFloorSeq: clearFloorSeq)
+    }
+
+    private static func committedEntry(_ entry: Entry, committedToSeq: Int?) -> Entry {
+        let snap = committedSnapshot(
+            items: entry.items, hasMore: entry.hasMore, history: entry.history,
+            covered: entry.covered, committedToSeq: committedToSeq, clearFloorSeq: entry.clearFloorSeq
+        )
+        return Entry(items: snap.items, hasMore: snap.hasMore, history: snap.history,
+                     covered: snap.covered, clearFloorSeq: snap.clearFloorSeq)
+    }
+
+    private static func repaired(_ entry: Entry) -> Entry? {
+        guard let clean = withoutDuplicateUserProjections(
+            items: entry.items, hasMore: entry.hasMore, history: entry.history,
+            covered: entry.covered, clearFloorSeq: entry.clearFloorSeq
+        ) else { return nil }
+        return Entry(items: clean.items, hasMore: clean.hasMore, history: clean.history,
+                     covered: clean.covered, clearFloorSeq: clean.clearFloorSeq)
+    }
+
     private struct PendingWrite: Sendable {
         let id: UUID
         let entry: Entry
-        let trimsTail: Bool
+        let committedToSeq: Int?
 
-        var snapshot: Entry { trimsTail ? ChatCache.tailEntry(entry) : entry }
+        var snapshot: Entry {
+            ChatCache.windowEntry(ChatCache.committedEntry(entry, committedToSeq: committedToSeq))
+        }
     }
 
     private struct Removal: Sendable {
@@ -2311,12 +3537,13 @@ nonisolated enum ChatCache {
     /// Keep the latest submitted value for a chat that reopens before its write reaches disk. Queued work carries
     /// only the location and id, so superseded snapshots do not pile up behind a slow write.
     @MainActor
-    static func queueSave(_ key: SessionKey, items: [Item], hasMore: Bool, history: String?, covered: Int?, clearFloorSeq: Int? = nil, in root: URL?,
-                          trimsTail: Bool = true) {
+    static func queueSave(_ key: SessionKey, items: [Item], hasMore: Bool, history: String?, covered: Int?,
+                          committedToSeq: Int? = nil, clearFloorSeq: Int? = nil, in root: URL?) {
+        ChatPrewarmCache.shared.invalidate(key, in: root)
         let location = CacheLocation(key: key, root: root)
         let id = UUID()
         let entry = Entry(items: items, hasMore: hasMore, history: history, covered: covered, clearFloorSeq: clearFloorSeq)
-        pending.withLock { $0.writes[location] = PendingWrite(id: id, entry: entry, trimsTail: trimsTail) }
+        pending.withLock { $0.writes[location] = PendingWrite(id: id, entry: entry, committedToSeq: committedToSeq) }
         CacheWrites.enqueue {
             guard let write = pending.withLock({ $0.writes[location] }), write.id == id else { return }
             let entry = write.snapshot
@@ -2335,6 +3562,11 @@ nonisolated enum ChatCache {
     /// Order deletions after submitted writes and hide the old file from a chat opened while deletion is queued.
     @MainActor
     static func queueRemoval(group: String, key: SessionKey? = nil, in root: URL?) {
+        if let key {
+            ChatPrewarmCache.shared.invalidate(key, in: root)
+        } else {
+            ChatPrewarmCache.shared.invalidateGroup(group, in: root)
+        }
         let id = UUID()
         let removal = Removal(root: root, group: group, key: key)
         pending.withLock {
@@ -2347,57 +3579,178 @@ nonisolated enum ChatCache {
         }
     }
 
-    private static func tailEntry(_ entry: Entry) -> Entry {
+    /// Maximum items kept in a session's continuous tail window (Web parity: 2,000).
+    static let maxWindowItems = 2000
+
+    /// One session's bounded contiguous tail window: trims only from the oldest end, keeping whole transcript lines,
+    /// and reports whether anything was dropped so `hasMore` stays true.
+    static func continuousWindow(_ items: [Item], limit: Int = maxWindowItems) -> (items: [Item], trimmed: Bool) {
+        guard items.count > limit, limit > 0 else { return (items, false) }
+        var start = items.count - limit
+        while start < items.count && start > 0 && items[start].seq == items[start - 1].seq { start += 1 }
+        guard start > 0 && start < items.count else { return (items, false) }
+        return (Array(items[start...]), true)
+    }
+
+    private static func windowEntry(_ entry: Entry) -> Entry {
         let current = entry.clearFloorSeq.map { floor in entry.items.filter { $0.seq > floor } } ?? entry.items
-        let items = tail(current, turns: 2)
-        return Entry(items: items, hasMore: entry.hasMore || items.count < current.count,
+        let (items, trimmed) = continuousWindow(current)
+        return Entry(items: items, hasMore: entry.hasMore || trimmed,
                      history: entry.history, covered: entry.covered, clearFloorSeq: entry.clearFloorSeq)
     }
 
+    /// Reads the compact `.tail.json` slice for a large chat when no fresher in-memory write is queued.
+    static func loadTail(_ key: SessionKey, in root: URL? = nil) -> (items: [Item], hasMore: Bool, history: String?, covered: Int?, clearFloorSeq: Int?)? {
+        let location = CacheLocation(key: key, root: root)
+        let (hasWrite, removing) = pending.withLock {
+            ($0.writes[location] != nil, $0.removals.values.contains { $0.matches(location) })
+        }
+        guard !hasWrite, !removing, let url = tailURL(key, in: root), let data = try? Data(contentsOf: url),
+              let entry = try? JSON.decoder.decode(Entry.self, from: data),
+              let clean = repaired(entry) else { return nil }
+        if clean.items.isEmpty, clean.clearFloorSeq == nil { return nil }
+        return (clean.items, clean.hasMore, clean.history, clean.covered, clean.clearFloorSeq)
+    }
+
+    /// Whether a cache file (or queued write not yet removed) exists on disk for `key`, even when `load` returns `nil`
+    /// after repairing a legacy corrupt file.
+    static func hasCacheFile(_ key: SessionKey, in root: URL? = nil) -> Bool {
+        let location = CacheLocation(key: key, root: root)
+        let (hasWrite, removing) = pending.withLock {
+            ($0.writes[location] != nil, $0.removals.values.contains { $0.matches(location) })
+        }
+        if hasWrite { return true }
+        guard !removing, let url = url(key, in: root) else { return false }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
+    /// Optional slow-load telemetry callback (`source`, `start`, `end`, `bytes`, `itemCount`).
+    /// Stored inside a struct (never a bare closure in `OSAllocatedUnfairLock`, #36196).
+    nonisolated private struct SlowLoadObserver: Sendable {
+        var record: (@Sendable (String, Date, Date, Int, Int) -> Void)?
+    }
+
+    private static let slowLoadObserver = OSAllocatedUnfairLock(initialState: SlowLoadObserver())
+    static let slowLoadFloorMS: Double = 16
+
+    static var onSlowLoad: (@Sendable (String, Date, Date, Int, Int) -> Void)? {
+        get { slowLoadObserver.withLock { $0.record } }
+        set { slowLoadObserver.withLock { $0.record = newValue } }
+    }
+
     static func load(_ key: SessionKey, in root: URL? = nil) -> (items: [Item], hasMore: Bool, history: String?, covered: Int?, clearFloorSeq: Int?)? {
+        let observer = slowLoadObserver.withLock { $0.record }
+        let startedAt = observer != nil ? Date() : nil
         let location = CacheLocation(key: key, root: root)
         let (queued, removing) = pending.withLock {
             ($0.writes[location], $0.removals.values.contains { $0.matches(location) })
         }
         if let queued {
             let entry = queued.snapshot
-            if entry.items.isEmpty, entry.clearFloorSeq == nil { return nil }
-            return (entry.items, entry.hasMore, entry.history, entry.covered, entry.clearFloorSeq)
+            guard let clean = repaired(entry) else { return nil }
+            if clean.items.isEmpty, clean.clearFloorSeq == nil { return nil }
+            if let observer, let startedAt {
+                let endedAt = Date()
+                if endedAt.timeIntervalSince(startedAt) * 1000 >= slowLoadFloorMS {
+                    observer("pending", startedAt, endedAt, 0, clean.items.count)
+                }
+            }
+            return (clean.items, clean.hasMore, clean.history, clean.covered, clean.clearFloorSeq)
         }
         guard !removing, let url = url(key, in: root), let data = try? Data(contentsOf: url),
-              let entry = try? JSON.decoder.decode(Entry.self, from: data) else { return nil }
-        return (entry.items, entry.hasMore, entry.history, entry.covered, entry.clearFloorSeq)
+              let entry = try? JSON.decoder.decode(Entry.self, from: data),
+              let clean = repaired(entry) else { return nil }
+        if clean.items.isEmpty, clean.clearFloorSeq == nil { return nil }
+        if let observer, let startedAt {
+            let endedAt = Date()
+            if endedAt.timeIntervalSince(startedAt) * 1000 >= slowLoadFloorMS {
+                observer("disk", startedAt, endedAt, data.count, clean.items.count)
+            }
+        }
+        return (clean.items, clean.hasMore, clean.history, clean.covered, clean.clearFloorSeq)
     }
 
     static func removeAll() {
         _ = dropOlder
+        ChatPrewarmCache.shared.clear()
         guard let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
         try? FileManager.default.removeItem(at: base.appending(path: folder))
     }
 
     static func remove(_ key: SessionKey, in root: URL? = nil) {
-        guard let url = url(key, in: root) else { return }
-        try? FileManager.default.removeItem(at: url)
+        ChatPrewarmCache.shared.invalidate(key, in: root)
+        if let url = url(key, in: root) { try? FileManager.default.removeItem(at: url) }
+        if let tail = tailURL(key, in: root) { try? FileManager.default.removeItem(at: tail) }
     }
 
     static func save(_ key: SessionKey, items: [Item], hasMore: Bool, history: String? = nil, covered: Int? = nil,
-                     clearFloorSeq: Int? = nil, in root: URL? = nil) {
-        guard let url = url(key, in: root), !items.isEmpty || clearFloorSeq != nil else { return }
-        let safe = items.map { item in
+                     committedToSeq: Int? = nil, clearFloorSeq: Int? = nil, in root: URL? = nil) {
+        ChatPrewarmCache.shared.invalidate(key, in: root)
+        let committed = committedSnapshot(
+            items: items, hasMore: hasMore, history: history, covered: covered,
+            committedToSeq: committedToSeq, clearFloorSeq: clearFloorSeq
+        )
+        guard let url = url(key, in: root) else { return }
+        guard !committed.items.isEmpty || committed.clearFloorSeq != nil else {
+            if committedToSeq != nil { remove(key, in: root) }
+            return
+        }
+        let safe = committed.items.map { item in
             var copy = item
             if item.role == "assistant", let text = item.text { copy.text = AssistantCardText.forPersistentCache(text) }
             if let views = item.toolViews { copy.toolViews = views.filter(\.allowsPersistentCache) }
             if let views = item.fold?.toolViews { copy.fold?.toolViews = views.filter { $0.view.allowsPersistentCache } }
             return copy
         }
-        var entry = Entry(items: safe, hasMore: hasMore, history: history, covered: covered, clearFloorSeq: clearFloorSeq)
+        var entry = Entry(items: safe, hasMore: committed.hasMore, history: committed.history,
+                          covered: committed.covered, clearFloorSeq: committed.clearFloorSeq)
         guard var data = try? CacheWrites.encoder.encode(entry) else { return }
         if data.count > maxBytes { // screenshots make turns huge: keep the words, drop the pictures
             entry.items = safe.filter { $0.kind != .image }
             guard let slim = try? CacheWrites.encoder.encode(entry) else { return }
             data = slim
         }
+        if data.count > maxBytes, !entry.items.isEmpty {
+            // Still over budget: trim only from the oldest end, keeping whole lines, and keep paging available.
+            let items = entry.items
+            func alignedStart(_ raw: Int) -> Int {
+                var start = max(0, min(raw, items.count))
+                while start < items.count && start > 0 && items[start].seq == items[start - 1].seq { start += 1 }
+                return start
+            }
+            var low = 1, high = items.count, best: (items: [Item], data: Data)?
+            while low <= high {
+                let mid = (low + high) / 2
+                let start = alignedStart(mid)
+                guard start < items.count else { high = mid - 1; continue }
+                var probe = entry
+                probe.items = Array(items[start...])
+                if let encoded = try? CacheWrites.encoder.encode(probe), encoded.count <= maxBytes {
+                    best = (probe.items, encoded)
+                    high = mid - 1
+                } else {
+                    low = mid + 1
+                }
+            }
+            if let best {
+                entry.items = best.items
+                entry.hasMore = entry.hasMore || best.items.count < items.count
+                data = best.data
+            }
+        }
         CacheWrites.writeIfChanged(data, to: url)
+        if let tailPath = tailURL(key, in: root) {
+            let tailItems = tailSlice(entry.items, limit: tailItemLimit)
+            if data.count > tailThresholdBytes, tailItems.count < entry.items.count {
+                let tailEntry = Entry(items: tailItems, hasMore: true, history: entry.history,
+                                      covered: entry.covered, clearFloorSeq: entry.clearFloorSeq)
+                if let tailData = try? CacheWrites.encoder.encode(tailEntry) {
+                    CacheWrites.writeIfChanged(tailData, to: tailPath)
+                }
+            } else {
+                try? FileManager.default.removeItem(at: tailPath)
+            }
+        }
     }
 
     /// Items from the `turns`-th last user question on; automatic prompts do not consume the budget (never half a transcript line: what a page before
@@ -2430,6 +3783,225 @@ nonisolated enum ChatCache {
         }
         while start > 0 && items[start - 1].seq == items[start].seq { start -= 1 }
         return Array(items[start...])
+    }
+}
+
+/// Bounded LRU cache of pre-decoded & pre-built chat payloads warmed off `@MainActor` so opening a recent
+/// conversation paints its first frame without synchronous disk I/O or row/block/task construction.
+nonisolated final class ChatPrewarmCache: Sendable {
+    static let shared = ChatPrewarmCache()
+
+    struct Prewarmed: Sendable {
+        let items: [Item]
+        let hasMore: Bool
+        let history: String?
+        let covered: Int
+        let clearFloorSeq: Int?
+        let rows: [ChatRow]
+        let blocks: [ChatBlock]
+        let tasks: TaskIndex
+        let derived: ChatStoreDerived
+
+        init(
+            items: [Item],
+            hasMore: Bool,
+            history: String?,
+            covered: Int,
+            clearFloorSeq: Int?,
+            rows: [ChatRow],
+            blocks: [ChatBlock],
+            tasks: TaskIndex,
+            derived: ChatStoreDerived = .empty
+        ) {
+            self.items = items
+            self.hasMore = hasMore
+            self.history = history
+            self.covered = covered
+            self.clearFloorSeq = clearFloorSeq
+            self.rows = rows
+            self.blocks = blocks
+            self.tasks = tasks
+            self.derived = derived
+        }
+    }
+
+    private struct CacheKey: Hashable, Sendable {
+        let key: SessionKey
+        let root: URL?
+    }
+
+    private struct GroupScope: Hashable, Sendable {
+        let group: String
+        let root: URL?
+    }
+
+    private struct State: Sendable {
+        var entries: [CacheKey: Prewarmed] = [:]
+        var order: [CacheKey] = []
+        var totalItems = 0
+        var generation: UInt64 = 0
+        var lastClearGeneration: UInt64 = 0
+        var invalidatedAt: [CacheKey: UInt64] = [:]
+        var groupInvalidatedAt: [GroupScope: UInt64] = [:]
+    }
+
+    let maxEntries: Int
+    let maxTotalItems: Int
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    init(maxEntries: Int = 16, maxTotalItems: Int = 12_000) {
+        self.maxEntries = max(1, maxEntries)
+        self.maxTotalItems = max(1, maxTotalItems)
+    }
+
+    /// Removes and returns a prewarmed entry if present.
+    func take(_ key: SessionKey, in root: URL? = nil) -> Prewarmed? {
+        let cacheKey = CacheKey(key: key, root: root)
+        return state.withLock { s in
+            guard let entry = s.entries.removeValue(forKey: cacheKey) else { return nil }
+            s.order.removeAll { $0 == cacheKey }
+            s.totalItems = max(0, s.totalItems - entry.items.count)
+            return entry
+        }
+    }
+
+    func contains(_ key: SessionKey, in root: URL? = nil) -> Bool {
+        let cacheKey = CacheKey(key: key, root: root)
+        return state.withLock { $0.entries[cacheKey] != nil }
+    }
+
+    var count: Int {
+        state.withLock { $0.entries.count }
+    }
+
+    var totalItemCount: Int {
+        state.withLock { $0.totalItems }
+    }
+
+    var currentGeneration: UInt64 {
+        state.withLock { $0.generation }
+    }
+
+    func store(_ entry: Prewarmed, for key: SessionKey, in root: URL? = nil, expectedGeneration: UInt64? = nil) {
+        guard entry.items.count <= maxTotalItems else { return }
+        let cacheKey = CacheKey(key: key, root: root)
+        let groupScope = GroupScope(group: key.group, root: root)
+        state.withLock { s in
+            if let expectedGeneration {
+                if expectedGeneration < s.lastClearGeneration { return }
+                if let groupInv = s.groupInvalidatedAt[groupScope], expectedGeneration < groupInv { return }
+                if let keyInv = s.invalidatedAt[cacheKey], expectedGeneration < keyInv { return }
+            }
+            if let existing = s.entries.removeValue(forKey: cacheKey) {
+                s.totalItems = max(0, s.totalItems - existing.items.count)
+                s.order.removeAll { $0 == cacheKey }
+            }
+            s.entries[cacheKey] = entry
+            s.order.append(cacheKey)
+            s.totalItems += entry.items.count
+            while s.order.count > maxEntries || s.totalItems > maxTotalItems {
+                let oldest = s.order.removeFirst()
+                if let removed = s.entries.removeValue(forKey: oldest) {
+                    s.totalItems = max(0, s.totalItems - removed.items.count)
+                }
+            }
+        }
+    }
+
+    /// Decodes and prebuilds `keys` off the main actor on a `.utility` detached task.
+    func prewarm(_ keys: [SessionKey], in root: URL? = nil) {
+        guard !keys.isEmpty else { return }
+        var seen = Set<SessionKey>()
+        let unique = keys.filter { seen.insert($0).inserted }.prefix(maxEntries)
+        let startGen = state.withLock { $0.generation }
+        let keysToWarm = Array(unique)
+        Task.detached(priority: .utility) { [self] in
+            for key in keysToWarm {
+                guard !Task.isCancelled else { return }
+                if self.contains(key, in: root) { continue }
+                guard let loaded = ChatCache.load(key, in: root) else { continue }
+                let items = ChatStore.withImageRefs(loaded.items, key)
+                let rows = ChatStore.buildRows(items)
+                let blocks = ChatBlock.build(rows)
+                let tasks = TaskIndex.build(items)
+                let derived = ChatStoreDerived.build(items)
+                let prewarmed = Prewarmed(
+                    items: items,
+                    hasMore: loaded.hasMore,
+                    history: loaded.history,
+                    covered: loaded.covered ?? (items.last?.seq ?? 0),
+                    clearFloorSeq: loaded.clearFloorSeq,
+                    rows: rows,
+                    blocks: blocks,
+                    tasks: tasks,
+                    derived: derived
+                )
+                self.store(prewarmed, for: key, in: root, expectedGeneration: startGen)
+            }
+        }
+    }
+
+    func invalidate(_ key: SessionKey, in root: URL? = nil) {
+        let cacheKey = CacheKey(key: key, root: root)
+        state.withLock { s in
+            s.generation &+= 1
+            s.invalidatedAt[cacheKey] = s.generation
+            if let removed = s.entries.removeValue(forKey: cacheKey) {
+                s.totalItems = max(0, s.totalItems - removed.items.count)
+                s.order.removeAll { $0 == cacheKey }
+            }
+            let limit = maxEntries * 4
+            if s.invalidatedAt.count > limit {
+                // Prune oldest half while advancing `lastClearGeneration` so no older in-flight prewarm can ever slip past.
+                let sorted = s.invalidatedAt.sorted { $0.value < $1.value }
+                let dropCount = s.invalidatedAt.count - limit / 2
+                var prunedMax: UInt64 = 0
+                for (oldKey, gen) in sorted.prefix(dropCount) {
+                    s.invalidatedAt.removeValue(forKey: oldKey)
+                    prunedMax = max(prunedMax, gen)
+                }
+                s.lastClearGeneration = max(s.lastClearGeneration, prunedMax)
+            }
+        }
+    }
+
+    func invalidateGroup(_ group: String, in root: URL? = nil) {
+        let scope = GroupScope(group: group, root: root)
+        state.withLock { s in
+            s.generation &+= 1
+            s.groupInvalidatedAt[scope] = s.generation
+            let matching = s.order.filter { $0.key.group == group && $0.root == root }
+            for cacheKey in matching {
+                s.invalidatedAt[cacheKey] = s.generation
+                if let removed = s.entries.removeValue(forKey: cacheKey) {
+                    s.totalItems = max(0, s.totalItems - removed.items.count)
+                }
+            }
+            s.order.removeAll { $0.key.group == group && $0.root == root }
+            let limit = maxEntries * 4
+            if s.groupInvalidatedAt.count > limit {
+                let sorted = s.groupInvalidatedAt.sorted { $0.value < $1.value }
+                let dropCount = s.groupInvalidatedAt.count - limit / 2
+                var prunedMax: UInt64 = 0
+                for (oldScope, gen) in sorted.prefix(dropCount) {
+                    s.groupInvalidatedAt.removeValue(forKey: oldScope)
+                    prunedMax = max(prunedMax, gen)
+                }
+                s.lastClearGeneration = max(s.lastClearGeneration, prunedMax)
+            }
+        }
+    }
+
+    func clear() {
+        state.withLock { s in
+            s.generation &+= 1
+            s.lastClearGeneration = s.generation
+            s.entries.removeAll()
+            s.order.removeAll()
+            s.totalItems = 0
+            s.invalidatedAt.removeAll()
+            s.groupInvalidatedAt.removeAll()
+        }
     }
 }
 
@@ -2500,11 +4072,26 @@ nonisolated struct PendingMessage: Identifiable, Hashable, Codable, Sendable {
     var waitsForSwitch: Bool? = nil
     /// Persisted once the handoff send has been dispatched to the Hub so reconnect/relaunch checks receipts before retry.
     var switchDispatched: Bool? = nil
+    /// Whether a request with it ever left for the hub. false: never, so nothing in the chat can be it (`arrived`). It turns
+    /// true, on disk too, before the first request leaves, and stays so for a message sent again after an unknown outcome:
+    /// the first try's copy may still come in. nil where it is not known (an outbox saved before this was kept).
+    var dispatched: Bool?
+    /// A line of the chat with its words and no id came in, and nobody knows whether it is this message (a request left, no
+    /// answer came): the hub is asked before it goes again or its bubble does (`AppModel.askAboutSeen`).
+    var wordsSeen: Bool?
 
     private enum CodingKeys: String, CodingKey {
         case id, text, images, state, failure, failureCode, inboxHandOff, createdAt, mayHaveArrived, refused, via, queuedMode, steer, delivery, requiredEffort
         case editGroupID, reuseImagesFromItemID, editClearDraft
-        case switchIntent, waitsForSwitch, switchDispatched
+        case switchIntent, waitsForSwitch, switchDispatched, dispatched, wordsSeen
+    }
+
+    /// The hub refused it with nothing typed, and answers its id with that refusal from then on: it goes again as a message
+    /// that has not been out yet.
+    mutating func renewAfterRefusal() {
+        id = UUID()
+        refused = nil
+        dispatched = false
     }
 
     /// Only on this phone as far as it knows: failed, or waiting for the network. Deleting it (its long press, its mark's
@@ -2514,7 +4101,7 @@ nonisolated struct PendingMessage: Identifiable, Hashable, Codable, Sendable {
 
     /// Comparable form: what the transcript keeps of it — the phone's image note, pasted wrappers and Claude's
     /// "[Image #21]" placeholders removed, whitespace ignored, and a context or file block read under either
-    /// generation's tag name (a hub from before the rename keeps what `HubNaming.outbound` sent it).
+    /// generation's tag name (historical transcripts may keep the previous tag).
     private static let normalized = TextMemo<String>(limit: 512)
 
     static func normalize(_ s: String) -> String {
@@ -2532,9 +4119,12 @@ nonisolated struct PendingMessage: Identifiable, Hashable, Codable, Sendable {
     /// id, whatever its role, kind or words (a rewritten text, the notice `/compact` became), and no other: two "Continue"
     /// each take their own bubble. One it tied to none: a user message that arrived after it was written (two minutes'
     /// slack for the computer's clock), with its text — when the page cut a long one, its start. An older message with
-    /// the same words (a second "Continue") is not it: the bubble of one never sent stayed gone.
+    /// the same words (a second "Continue") is not it: the bubble of one never sent stayed gone. Nor is any item one that
+    /// never left this device (`dispatched`): the same words typed on the computer while the phone was offline took it for
+    /// arrived, and it was never sent. Nor one the hub refused with nothing typed: its bubble is where Retry is.
     static func arrived(_ p: PendingMessage, as item: Item) -> Bool {
         if let tied = tied(item, to: p.id) { return tied }
+        if p.dispatched == false || p.refused == true { return false }
         guard item.role == "user", item.kind == .text, Injected.of(item) == nil, MessageSource.of(item) == nil else { return false }
         if let created = p.createdAt, let ts = item.ts, ts < created.addingTimeInterval(-120) { return false }
         guard item.fullSize != nil else { return same(item.text ?? "", p.text) }

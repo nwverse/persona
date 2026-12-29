@@ -121,12 +121,22 @@ func (slot Installation) matchesRun(runtime *hubExtension) bool {
 // The caller checks manager availability. Keep the reason tied to the same
 // snapshot as the switch, without exposing a raw bootstrap error to clients.
 func (manager *Manager) verifiedInstallation(ctx context.Context, provider *extension.Extension, epoch uint64) (Installation, assistantwire.CapabilityReasonCode) {
+	approved := provider != nil && manager.extensions.reg.ContributionProvider(ctx, provider)
+	if !approved && provider != nil {
+		if policy := manager.claimedModuleFor(provider.Record.ID); policy != nil {
+			// A claimed module is not a generic alias. Its exact enabled target is admitted here so the existing
+			// Resolve/Bind/Current generation checks can serve runtime takeover without joining ExtensionAliases.
+			status, err := manager.moduleProviderStatus(ctx, policy)
+			approved = err == nil && status.Matched && status.Enabled && status.Provider != nil &&
+				status.Provider.InstallationGeneration == provider.Record.InstalledAt.UnixMicro()
+		}
+	}
 	switch {
 	case epoch%2 != 0 || provider == nil:
 		return Installation{}, assistantwire.CapabilityReasonCodeReadFailed
 	case provider.Problem != "":
 		return Installation{}, assistantwire.CapabilityReasonCodeModuleLoadFailed
-	case !manager.extensions.reg.ContributionProvider(ctx, provider):
+	case !approved:
 		return Installation{}, assistantwire.CapabilityReasonCodeOwnerUnverified
 	}
 	return Installation{host: manager, provider: provider, epoch: epoch}, ""
@@ -240,7 +250,7 @@ func (slot Installation) Archive(ctx context.Context, key string, reference func
 	if err != nil || raw == nil {
 		return nil, err
 	}
-	state, err := loadBusinessStorage(raw)
+	state, err := storage.Load(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -252,6 +262,10 @@ func (slot Installation) Dispatch(out http.ResponseWriter, req *http.Request, pa
 }
 
 func (slot *Installation) dispatch(out http.ResponseWriter, req *http.Request, path string) error {
+	if req.Method != http.MethodGet && req.Method != http.MethodHead &&
+		!slot.host.moduleCallAllowed(req.Context(), slot.provider, false) {
+		return storage.ErrDenied
+	}
 	forward, err := slot.host.installationRequest(req, path)
 	if err != nil {
 		return err
@@ -288,7 +302,10 @@ func (slot *Installation) dispatch(out http.ResponseWriter, req *http.Request, p
 	if programs.runtimeAt(row.ID) != runtime || programs.reg.SettingsMoved(row.ID, slot.epoch) || !slot.matchesRun(runtime) {
 		return storage.ErrStale
 	}
-	slot.host.setCallerHeaders(forward)
+	if forward.Context().Value(internalHTTPKey{}) == nil {
+		// Ordinary extension requests retain the authenticated caller; the trusted internal bridge supplies none.
+		slot.host.setCallerHeaders(forward)
+	}
 	runtime.serveExtensionHTTP(out, forward)
 	return nil
 }
@@ -313,13 +330,27 @@ func (manager *Manager) installationRequest(req *http.Request, path string) (*ht
 	}
 	ctx := context.WithValue(withPrincipal(req.Context(), caller), installationHTTP{}, true)
 	forward := req.Clone(ctx)
+	internalRequest, internal := ctx.Value(internalHTTPKey{}).(internalHTTP)
 	forward.URL = &url.URL{Path: path}
+	if internal {
+		// A trusted internal route table has already rebuilt its allowlisted query keys. Ordinary extension dispatch
+		// keeps its previous path handling.
+		forward.URL.RawQuery = req.URL.RawQuery
+	}
 	forward.RequestURI = path
 	lang := manager.requestLang(forward)
 	forward.Header = make(http.Header)
 	forward.Header.Set("Content-Type", "application/json")
 	forward.Header.Set("Accept-Language", string(lang))
-	if condition := req.Header.Get("If-Match"); condition != "" {
+	if internal {
+		// The trusted bridge supplied this explicit protocol header set in its context. Raw request headers, including
+		// client identity, are never copied in internal mode.
+		for key, values := range internalRequest.header {
+			if len(values) > 0 {
+				forward.Header[key] = slices.Clone(values)
+			}
+		}
+	} else if condition := req.Header.Get("If-Match"); condition != "" {
 		forward.Header.Set("If-Match", condition)
 	}
 	forward.Trailer = nil
@@ -372,4 +403,44 @@ func (slot Installation) CallJSON(ctx context.Context, method, path string, data
 		return "", extension.ErrSettingsMoved
 	}
 	return answer.header.Get("ETag"), err
+}
+
+// BindMessaging pins the installed caller and the connector serving GET me.
+// A nil publication only checks ownership, including after a remote read.
+func (slot Installation) BindMessaging(ctx context.Context, id string) (string, func(func() error) error, error) {
+	if !slot.Current(ctx) || slot.runtime.proc.Spec().Wrap == nil || slot.host.connectors == nil {
+		return "", nil, storage.ErrDenied
+	}
+	h, ps := slot.host, slot.host.extensions
+	hp := ps.messagingSource(id)
+	if hp == nil || hp == slot.runtime || hp != ps.ownerOf(h.connectorByID(id)) {
+		return "", nil, storage.ErrDenied
+	}
+	rev, gen := h.connectors.ArchiveRevision(id), hp.proc.Generation()
+	me := messagingIdentity(ctx, hp, id)
+	if strings.TrimSpace(me.UserID) == "" || strings.ContainsAny(me.UserID+me.Account, "\x00") {
+		return "", nil, storage.ErrDenied
+	}
+	return me.Account + "\x00" + me.UserID, func(publish func() error) error {
+		if publish == nil {
+			current := messagingIdentity(ctx, hp, id)
+			if current.UserID != me.UserID || current.Account != me.Account {
+				return storage.ErrStale
+			}
+		}
+		return ps.reg.WithOperationFence(func() error {
+			defer ps.lockRuntime(slot.provider.Record.ID)()
+			if !slot.Current(ctx) || ps.runtimeAt(hp.id) != hp {
+				return storage.ErrStale
+			}
+			return h.connectors.WithArchiveRevision(id, rev, func() error {
+				return hp.proc.WithGeneration(ctx, gen, func() error {
+					if publish == nil {
+						return nil
+					}
+					return slot.runtime.proc.WithGeneration(ctx, slot.generation, publish)
+				})
+			})
+		})
+	}, nil
 }

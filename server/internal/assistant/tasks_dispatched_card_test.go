@@ -14,7 +14,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -59,6 +62,10 @@ func TestAutomaticPlanCardFirstSnapshotIsDispatched(t *testing.T) {
 		t.Fatal("automatic dispatch did not write a plan card")
 	}
 	waitFor(t, "Codex linked after terminal fallback", func() bool { return len(onlyTodo(s).Agents) == 1 })
+	stored, err := s.loadPlan(t.Context(), card.ID)
+	if err != nil || strings.Count(stored.Tasks[0].Why, i18n.T(s.lang(t.Context()), taskapp.CodexRouteNoticeKey)) != 1 {
+		t.Fatalf("the stored card should note the terminal once: %+v %v", stored, err)
+	}
 	starts := startsOf(f)
 	if len(starts) != 2 || starts[1]["codex_effort_fallback"] != proto.CodexFallbackAnnounced {
 		t.Fatalf("wanted one preflight refusal and one terminal start, got %v", starts)
@@ -87,7 +94,7 @@ func TestDispatchedPlanCardRefreshesAnOlderItemInPlace(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.State, p.Tasks[0].TodoID = planStarted, "todo_existing"
-	if ok, err := s.movePlan(ctx, p, planOpen); err != nil || !ok {
+	if ok, err := s.movePlanVersion(ctx, p, planOpen, nil); err != nil || !ok {
 		t.Fatalf("save start: %v %v", ok, err)
 	}
 	since := url.QueryEscape(at.Add(time.Second).Format(time.RFC3339Nano))
@@ -212,11 +219,11 @@ func (st *dispatchAdmissionTestStore) CreateTaskPlan(ctx context.Context, plan d
 
 func TestSamePendingWorkRetryExclusions(t *testing.T) {
 	pending := PlanTask{Title: "Fix login", ReservedTodoID: "todo_reserved", automaticStartFailed: true,
-		Brief:        &TaskBrief{briefRecord: briefRecord{Request: &BriefRequest{Conversation: "conv1", MessageID: "m1"}}},
-		DistinctFrom: []TaskDistinctFrom{{TodoID: "todo_old", Reason: "Earlier work"}}}
+		Brief:        &briefs.TaskBrief{BriefRecord: briefs.BriefRecord{Request: &briefs.BriefRequest{Conversation: "conv1", MessageID: "m1"}}},
+		DistinctFrom: []briefs.TaskDistinctFrom{{TodoID: "todo_old", Reason: "Earlier work"}}}
 	release := pending
 	release.automaticStartFailed = false
-	release.DistinctFrom = []TaskDistinctFrom{{TodoID: "todo_new", Reason: "Independent tests"}, {TodoID: "todo_old", Reason: "Revised reason"}}
+	release.DistinctFrom = []briefs.TaskDistinctFrom{{TodoID: "todo_new", Reason: "Independent tests"}, {TodoID: "todo_old", Reason: "Revised reason"}}
 	if !samePendingWork(pending, release) {
 		t.Error("retry could not add an exclusion while retaining the old one")
 	}
@@ -229,7 +236,7 @@ func TestSamePendingWorkRetryExclusions(t *testing.T) {
 	if samePendingWork(pending, release) {
 		t.Error("retry excluded the pending task itself")
 	}
-	release.DistinctFrom = []TaskDistinctFrom{{TodoID: "todo_new", Reason: "Independent tests"}}
+	release.DistinctFrom = []briefs.TaskDistinctFrom{{TodoID: "todo_new", Reason: "Independent tests"}}
 	if samePendingWork(pending, release) {
 		t.Error("retry dropped the original exclusion")
 	}
@@ -252,7 +259,7 @@ func automaticAdmissionWithLateOverlap(t *testing.T, message string) (*Service, 
 	old, _ = s.todoNow(old.ID)
 	f.setSessions("box", proto.Session{SessionID: oldSession, MachineID: "box", Agent: "claude", Status: proto.StatusIdle, State: proto.StateIdle})
 	f.mu.Lock()
-	f.hello.Locale = "en"
+	f.hello.Locale, f.dispatchMatch = "en", `{}` // at first no usable answer: one that says "none" would stand (#39847)
 	f.mu.Unlock()
 	st.afterCreate = sync.OnceFunc(func() {
 		f.mu.Lock()
@@ -296,7 +303,7 @@ func TestAutomaticAdmissionFailureAndRetrySharePlanCard(t *testing.T) {
 	}
 
 	s.restage(ctx, old.ID, func(stage *todoStage) { stage.Readonly = true })
-	args["distinct_from"] = []TaskDistinctFrom{{TodoID: old.ID, Reason: distinctEvidence}}
+	args["distinct_from"] = []briefs.TaskDistinctFrom{{TodoID: old.ID, Reason: distinctEvidence}}
 	if msg, refused := tool(t, s, "task_plan", briefTask(args)); !refused || !strings.Contains(msg, "needs_user") || !strings.Contains(msg, old.ID) {
 		t.Fatalf("retry did not enforce the read-only gate: %s", msg)
 	}
@@ -307,7 +314,7 @@ func TestAutomaticAdmissionFailureAndRetrySharePlanCard(t *testing.T) {
 	}
 	s.restage(ctx, old.ID, func(stage *todoStage) { stage.Readonly = false })
 	since := time.Now().UTC()
-	args["distinct_from"] = []TaskDistinctFrom{{TodoID: old.ID, Reason: distinctEvidence + " keeps the compiler changes isolated."}}
+	args["distinct_from"] = []briefs.TaskDistinctFrom{{TodoID: old.ID, Reason: distinctEvidence + " keeps the compiler changes isolated."}}
 	args["out_of_bounds"] = []string{"Leave all existing checkouts alone."}
 	started, refused := tool(t, s, "task_plan", briefTask(args))
 	if refused || !strings.Contains(started, "automatic start initiated") || planID(t, started) != failed.ID {
@@ -395,7 +402,7 @@ func TestAutomaticAdmissionRetriesBatchAfterSeparationCheckFails(t *testing.T) {
 			t.Errorf("admission overlap failure was reported as %q", item.Error)
 		}
 	}
-	research["distinct_from"] = []TaskDistinctFrom{{TodoID: old.ID, Reason: "Independent validation in a separate checkout"}}
+	research["distinct_from"] = []briefs.TaskDistinctFrom{{TodoID: old.ID, Reason: "Independent validation in a separate checkout"}}
 	result, refused := tool(t, s, "task_plan", args)
 	if refused || planID(t, result) != failed.ID {
 		t.Fatalf("retry did not recover the same batch: %t %s (previous plan %s)", refused, result, failed.ID)

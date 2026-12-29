@@ -106,6 +106,12 @@ packages:
   MarqueeGlow:
     url: https://github.com/szupzj18/MarqueeGlow
     exactVersion: 0.1.0 # pinned: a new release is taken on purpose, not by the next package resolve
+  # The official Sentry SDK (#35649, docs/apple/ios.md「Sentry SDK」), its release's static framework only (the package's
+  # comment says why not sentry-cocoa itself): started only while the server offers `telemetry_sdk`, sending through the
+  # server. The iOS app only: Vision compiles the same sources and skips it with `#if os(iOS) && canImport(Sentry)`; the
+  # watch, widgets and extensions never see it.
+  SentrySDK:
+    path: Packages/SentrySDK
 settings:
   base:
     SWIFT_VERSION: "6.0"
@@ -154,6 +160,8 @@ targets:
       - package: PersonaCore
       - package: PersonaTerminalVT
       - package: MarqueeGlow
+      - package: SentrySDK
+        product: Sentry
       - package: PersonaScreenKit
       - package: PersonaInputKit
       - package: PersonaModuleAPI
@@ -203,6 +211,11 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         # The commit stamp below reads the repository's .git, which the script sandbox does not let it see.
         ENABLE_USER_SCRIPT_SANDBOXING: NO
+        # Without the sandbox, Xcode also turns this off by default, and every target that imports Persona (PersonaTests)
+        # waits for the whole app to compile, link and run these scripts before compiling a single file. The two scripts
+        # below only edit the built Info.plist after linking and make nothing another target compiles against, so the
+        # dependents may start as soon as Persona's module exists (#34374).
+        EAGER_COMPILATION_ALLOW_SCRIPTS: YES
         # The in-app tunnel core, device builds only and only when config.json app.tunnel_core names one
         # (scripts/persona_config.py, docs/operations/network.md「Connecting to hub through an in-app tunnel」); empty otherwise.
         "SWIFT_INCLUDE_PATHS[sdk=iphoneos*]": "$(inherited) $(PERSONA_TUNNEL_INCLUDE)"
@@ -304,7 +317,7 @@ targets:
         NSLocationWhenInUseUsageDescription: "Persona shares your current location only when you ask, for example to find what time it is where you are or which office you are in."
         # Always, asked only after the owner taps Allow (#13200, docs/apple/phone-tools.md "Location when Persona isn't open").
         NSLocationAlwaysAndWhenInUseUsageDescription: "Persona reads your location only when the assistant needs it to answer you, for example when you ask “How far am I from home?” while Persona isn't open. When you move a long way, iOS may wake Persona in the background, but it doesn't record where you go."
-        NSHealthShareUsageDescription: "Persona can read health summaries when you ask, for example how many steps you walked this week or how long you slept last night. With rolling recording on, Persona also checks heart rate, HRV, steps, workouts and the moods you log, on your iPhone only, to keep the minutes around them. The Health home and widgets show Activity rings, steps and sleep."
+        NSHealthShareUsageDescription: "Persona can read health summaries, and the medications you choose to share with the doses you logged, to answer you or handle things for you, for example how many steps you walked this week or whether you took a dose. With rolling recording on, Persona also checks heart rate, HRV, steps, workouts and the moods you log, on your iPhone only, to keep the minutes around them. The Health home and widgets show Activity rings, steps and sleep."
         # Confirmed AI samples and opt-in water/protein sync; required with the HealthKit entitlement.
         NSHealthUpdateUsageDescription: "Persona saves individual health samples after you confirm them on your iPhone. When you turn on sync, Persona also automatically writes your water and protein records to Apple Health on this iPhone."
         NSPhotoLibraryUsageDescription: "Persona shows your recent photos under the + button so you can attach them to a message, and can look at recent photos when you ask, for example to read a screenshot you took."
@@ -432,6 +445,7 @@ targets:
       - path: Shared/ExtensionSystemLink.swift
       - path: Shared/ExtensionSurfaceStore.swift
       - path: Shared/ExtensionSurfaceClient.swift
+      - path: Shared/ExtensionQuickActionClient.swift
       - path: Shared/RequestClientMetadata.swift
       - path: Shared/ExtensionSurfaceEntities.swift
       - path: Shared/ExtensionSurfaceView.swift
@@ -656,6 +670,7 @@ targets:
       - path: Shared/ExtensionSystemLink.swift
       - path: Shared/ExtensionSurfaceStore.swift
       - path: Shared/ExtensionSurfaceClient.swift
+      - path: Shared/ExtensionQuickActionClient.swift
       - path: Shared/RequestClientMetadata.swift
       - path: Shared/ExtensionSurfaceEntities.swift
       - path: Shared/ExtensionSurfaceView.swift
@@ -701,6 +716,7 @@ targets:
       - path: Shared/ExtensionSystemLink.swift
       - path: Shared/ExtensionSurfaceStore.swift
       - path: Shared/ExtensionSurfaceClient.swift
+      - path: Shared/ExtensionQuickActionClient.swift
       - path: Shared/RequestClientMetadata.swift
       - path: Shared/ExtensionSurfaceEntities.swift
       - path: Shared/ExtensionSurfaceView.swift

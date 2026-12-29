@@ -1,3 +1,5 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
@@ -54,9 +56,7 @@ func TestCodexApprovalCaptureKeepsNativeOwnershipAfterAnswer(t *testing.T) {
 				t.Fatal(err)
 			}
 			rootID := n.registerCodex(home, remoteRaw, "")
-			n.mu.Lock()
-			n.agents[rootID] = host.Agent{Agent: "codex", Cwd: home, PaneID: "w1:p1", AgentStatus: proto.StatusBlocked, ForegroundPID: 7}
-			n.mu.Unlock()
+			seedLiveAgent(n, rootID, host.Agent{Agent: "codex", Cwd: home, PaneID: "w1:p1", AgentStatus: proto.StatusBlocked, ForegroundPID: 7})
 			checkFallback := func(want bool) {
 				t.Helper()
 				cards := n.codexCardsNow(t.Context(), rootID)
@@ -172,11 +172,9 @@ func TestCodexApprovalCaptureKeepsNativeOwnershipAfterAnswer(t *testing.T) {
 				setScreen(overlay)
 				checkOwned(true) // an active request can still draw after the composer was read
 
-				n.mu.Lock()
-				a := n.agents[rootID]
+				a := n.panes.View().Agent(rootID)
 				a.ForegroundPID++
-				n.agents[rootID] = a
-				n.mu.Unlock()
+				seedLiveAgent(n, rootID, a)
 				checkOwned(false) // the replacement occupant does not inherit a stale command
 				answers <- proto.Resolution{Allow: &yes}
 				waitFor(t, "second app-server approval reply", func() bool { return f.replyCount() == 2 })

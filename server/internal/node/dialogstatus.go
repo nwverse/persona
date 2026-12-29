@@ -118,6 +118,7 @@ func (n *Node) readDialogFor(pane string, p *paneDialog, codex bool) {
 			head = d.Question
 		}
 	} else if err == nil {
+		n.terminalEdits().SeeMode(pane, text)
 		n.seePluginAsk(p.session, pane, text) // "Turn on the plugin …?" for this build's plugin (claudeplugin_ask.go)
 		if p.report.State == dialogwire.OSC7501Blocked &&
 			(p.report.Kind == dialogwire.OSC7501Permission || p.report.Kind == dialogwire.OSC7501Question) {
@@ -149,7 +150,7 @@ func (n *Node) readDialogFor(pane string, p *paneDialog, codex bool) {
 	}
 	n.dialogs.mu.Unlock()
 	if changed && n.events != nil {
-		n.events.poke(true) // a list rebuild carries it to the hub
+		n.events.Poke(true) // a list rebuild carries it to the hub
 	}
 }
 
@@ -183,9 +184,7 @@ func (n *Node) waitsOnUser(ctx context.Context, id string) bool {
 	if a.AgentStatus == proto.StatusBlocked {
 		return true
 	}
-	n.mu.Lock()
-	onList := n.onAgentsList[id]
-	n.mu.Unlock()
+	onList := n.panes.View().OnAgentsList(id)
 	if onList || n.isDriving(id) {
 		return false
 	}

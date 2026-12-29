@@ -215,6 +215,8 @@ function runtimeFixture(t, mode, options = {}) {
   const failures = []
   const runtime = createAgyRuntime({
     home: f.directory, agyDir: f.directory, agyBin: f.bin, personadBin: '/missing', env: { HOME: f.directory },
+    // Advance catalog expiry and retry deadlines with the test's mocked Date.
+    workClock: () => Date.now(),
     connect() {
       queueMicrotask(() => client.emit('connect'))
       return client
@@ -404,4 +406,568 @@ test('a long refresh-token expiry stderr preserves sign-in detection across tail
     assert.match(err.message, /agy models failed \(exit code 1\): sign-in required; stderr: …/)
     return true
   })
+})
+
+function acpFallbackFixture(t, { modelsMode = 'eligibility', uniqueSessionIds = false, acpModels = [{ modelId: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (XHigh)' }, { modelId: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen (High)' }], ...options } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-acp-fallback-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const control = join(dir, 'mode')
+  writeFileSync(control, modelsMode)
+  const fake = join(dir, 'agy.mjs')
+  writeFileSync(fake, `
+    import { randomUUID } from 'node:crypto'
+    import { readFileSync } from 'node:fs'
+    import { createInterface } from 'node:readline'
+    const args = process.argv.slice(2)
+    if (args[0] === 'models') {
+      const mode = readFileSync(${JSON.stringify(control)}, 'utf8')
+      if (mode === 'eligibility') {
+        console.error('Error: Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location.')
+        process.exit(1)
+      }
+      if (mode === 'eof') {
+        console.error('EOF')
+        process.exit(1)
+      }
+      if (mode === 'signed-out') {
+        console.error('Please sign in to continue')
+        process.exit(1)
+      }
+      if (mode === 'auth-required') {
+        console.error('Authentication required')
+        process.exit(1)
+      }
+      if (mode === 'unauthenticated') {
+        console.error('401 UNAUTHENTICATED')
+        process.exit(1)
+      }
+      if (mode === 'unauthenticated-long') {
+        console.error('401 UNAUTHENTICATED: ' + 'x'.repeat(220))
+        process.exit(1)
+      }
+      if (mode === 'recovered') {
+        console.log('recovered-high\\tRecovered Model')
+        process.exit(0)
+      }
+      console.log('gemini-4-neon-xhigh\\tGemini 4 Neon (XHigh)')
+      process.exit(0)
+    }
+    if (args[0] === 'acp') {
+      const rl = createInterface({ input: process.stdin })
+      const send = (msg) => process.stdout.write(JSON.stringify(msg) + '\\n')
+      rl.on('line', (line) => {
+        const req = JSON.parse(line)
+        if (req.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'agy', version: '1.6.1' }, authMethods: [{ id: 'oauth-personal' }] } })
+        } else if (req.method === 'session/new') {
+          send({ jsonrpc: '2.0', id: req.id, result: { sessionId: ${uniqueSessionIds ? 'randomUUID()' : JSON.stringify('11111111-2222-3333-4444-555555555555')}, models: { currentModelId: 'gemini-4-neon-xhigh', availableModels: ${JSON.stringify(acpModels)} } } })
+        } else if (req.method === 'session/list') {
+          send({ jsonrpc: '2.0', id: req.id, result: { sessions: [] } })
+        } else {
+          send({ jsonrpc: '2.0', id: req.id, result: {} })
+        }
+      })
+    }
+  `)
+  const bin = join(dir, 'agy')
+  writeFileSync(bin, `#!/bin/sh\nexec '${process.execPath}' '${fake}' "$@"\n`)
+  chmodSync(bin, 0o755)
+  const toRuntime = new PassThrough()
+  const toNode = new PassThrough()
+  const client = Duplex.from({ readable: toRuntime, writable: toNode })
+  const server = Duplex.from({ readable: toNode, writable: toRuntime })
+  const events = new EventEmitter()
+  const hello = once(events, 'hello')
+  const peer = new Peer(server, {
+    onRequest(method) {
+      assert.equal(method, 'runtime.hello')
+      events.emit('hello')
+      return { protocol: 1, hub: false }
+    },
+    onEvent() {},
+  })
+  const runtime = createAgyRuntime({
+    home: dir, agyDir: dir, agyBin: bin, personadBin: '/missing', env: { HOME: dir },
+    connect() {
+      queueMicrotask(() => client.emit('connect'))
+      return client
+    },
+    log() {},
+    ...options,
+  })
+  t.after(async () => { await runtime.stop(); peer.close() })
+  runtime.start()
+  return {
+    dir, hello, peer, runtime,
+    mode: (v) => writeFileSync(control, v),
+    list: (params = {}) => peer.call('launchers.models', params),
+  }
+}
+
+test('eligibility failure falls back to live ACP worker models on normal and refresh calls', { timeout: 5000 }, async (t) => {
+  const f = acpFallbackFixture(t, { modelsMode: 'eligibility' })
+  await f.hello
+  const started = await f.peer.call('session.start', { cwd: f.dir })
+  assert.ok(started.session.session_id)
+
+  const normal = await f.list()
+  assert.deepEqual(normal.models.map((m) => m.id), ['gemini-4-neon-xhigh', 'gemini-4-hydrogen-high'])
+
+  const refreshed = await f.list({ refresh: true })
+  assert.deepEqual(refreshed.models.map((m) => m.id), ['gemini-4-neon-xhigh', 'gemini-4-hydrogen-high'])
+
+  f.mode('eof')
+  const eofRefreshed = await f.list({ refresh: true })
+  assert.deepEqual(eofRefreshed.models.map((m) => m.id), ['gemini-4-neon-xhigh', 'gemini-4-hydrogen-high'])
+})
+
+test('eligibility failure during backoff falls back to live ACP worker models even when catalog is empty', { timeout: 5000 }, async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 10_000 })
+  const f = acpFallbackFixture(t, { modelsMode: 'eligibility', catalogEveryMs: 1000, catalogMaxMs: 60_000 })
+  await f.hello
+  await assert.rejects(f.list(), /Eligibility check failed/)
+
+  const acp = f.runtime._debugAcp()
+  acp.ready = true
+  acp.proc = { pid: 12345 }
+  acp.availableModels = [{ modelId: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (XHigh)' }]
+  t.after(() => { acp.ready = false; acp.proc = null; acp.availableModels = null })
+
+  const duringBackoff = await f.list()
+  assert.deepEqual(duringBackoff.models.map((m) => m.id), ['gemini-4-neon-xhigh'])
+
+  const refreshed = await f.list({ refresh: true })
+  assert.deepEqual(refreshed.models.map((m) => m.id), ['gemini-4-neon-xhigh'])
+})
+
+test('signed-out failure still rejects even when a live ACP worker has availableModels', { timeout: 5000 }, async (t) => {
+  const f = acpFallbackFixture(t, { modelsMode: 'signed-out' })
+  await f.hello
+  await f.peer.call('session.start', { cwd: f.dir })
+
+  await assert.rejects(f.list({ refresh: true }), /Please sign in/)
+})
+
+test('eligibility failure without live ACP worker or catalog still rejects cleanly', { timeout: 5000 }, async (t) => {
+  const f = acpFallbackFixture(t, { modelsMode: 'eligibility' })
+  await f.hello
+
+  await assert.rejects(f.list(), /Eligibility check failed/)
+  await assert.rejects(f.list({ refresh: true }), /Eligibility check failed/)
+})
+
+test('ACP fallback still enforces required native proxy check', { timeout: 5000 }, async (t) => {
+  let available = true
+  const nativeProxy = {
+    check() {
+      if (!available) throw new Error('The configured native AGY proxy is unavailable.')
+    },
+    command: (bin, args, env) => ({ bin, args, env }),
+  }
+  const f = acpFallbackFixture(t, { modelsMode: 'eligibility', nativeProxy })
+  await f.hello
+  await f.peer.call('session.start', { cwd: f.dir })
+  available = false
+  await assert.rejects(f.list({ refresh: true }), /configured native AGY proxy is unavailable/)
+  available = true
+  const recovered = await f.list({ refresh: true })
+  assert.deepEqual(recovered.models.map((m) => m.id), ['gemini-4-neon-xhigh', 'gemini-4-hydrogen-high'])
+})
+
+test('latched sign-out and auth errors never fall back to a live ACP worker', { timeout: 5000 }, async (t) => {
+  const f = acpFallbackFixture(t, { modelsMode: 'auth-required' })
+  await f.hello
+  await f.peer.call('session.start', { cwd: f.dir })
+
+  await assert.rejects(f.list({ refresh: true }), /Authentication required/)
+  f.mode('unauthenticated')
+  await assert.rejects(f.list({ refresh: true }), /401 UNAUTHENTICATED/)
+  f.mode('eof')
+  await assert.rejects(f.list({ refresh: true }), /EOF/, 'a later EOF must not mask a latched sign-out')
+})
+
+test('ACP fallback revalidates worker after async proxy check and ignores invalid/superseded workers', { timeout: 5000 }, async (t) => {
+  let onCheck = () => {}
+  const nativeProxy = {
+    async check() { await onCheck() },
+    command: (bin, args, env) => ({ bin, args, env }),
+  }
+  const f = acpFallbackFixture(t, { modelsMode: 'eligibility', nativeProxy })
+  await f.hello
+  await f.peer.call('session.start', { cwd: f.dir })
+  const acp = f.runtime._debugAcp()
+  const orig = acp.availableModels
+  const origGen = acp.binaryGen
+  const origSpec = acp.channelSpec
+
+  // Invalid entries without id must not produce an empty catalog.
+  acp.availableModels = [{ name: 'missing id' }]
+  await assert.rejects(f.list({ refresh: true }), /Eligibility check failed/)
+  acp.availableModels = orig
+
+  // Superseded binary generation must not be used.
+  acp.binaryGen = origGen - 1
+  await assert.rejects(f.list({ refresh: true }), /Eligibility check failed/)
+  acp.binaryGen = origGen
+
+  // Spoofed non-native channelSpec must not be used.
+  acp.channelSpec = { ...origSpec, env: { PERSONA_AGY_MODEL_PROVIDER: 'gemini' } }
+  await assert.rejects(f.list({ refresh: true }), /Eligibility check failed/)
+  acp.channelSpec = origSpec
+
+  // Worker invalidated during the fallback's proxy check (2nd check; 1st is inside discoverModels).
+  let checks = 0
+  onCheck = () => { if (++checks === 2) { acp.availableModels = null; acp.ready = false } }
+  await assert.rejects(f.list({ refresh: true }), /Eligibility check failed/)
+  assert.equal(checks, 2)
+  acp.availableModels = orig
+  acp.ready = true
+  onCheck = () => {}
+
+  // Worker pending sign-in replacement (acp.troubled) must not be used.
+  acp.troubled = acp.sequence
+  await assert.rejects(f.list({ refresh: true }), /Eligibility check failed/)
+  acp.troubled = undefined
+})
+
+test('truncated 401 UNAUTHENTICATED and ACP-only cache after sign-out never mask sign-out', { timeout: 5000 }, async (t) => {
+  const f = acpFallbackFixture(t, { modelsMode: 'eligibility' })
+  await f.hello
+  await f.peer.call('session.start', { cwd: f.dir })
+  // Populate ACP-only catalog (state.at stays unset).
+  assert.equal((await f.list()).models.length, 2)
+
+  f.mode('unauthenticated-long')
+  await assert.rejects(f.list({ refresh: true }), /sign-in required/i)
+  f.mode('eof')
+  await assert.rejects(f.list({ refresh: true }), /EOF/, 'EOF after truncated 401 must not fall back')
+  await assert.rejects(f.list(), /EOF|sign-in/i, 'ACP-only cache must not be reused after latched sign-out')
+})
+
+test('failed discovery does not trigger recycleForModel worker replacement', { timeout: 5000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-recycle-strict-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const fake = join(dir, 'agy.mjs')
+  const pids = join(dir, 'pids')
+  const modelCalls = join(dir, 'model-calls')
+  writeFileSync(fake, `
+    import { appendFileSync } from 'node:fs'
+    import { createInterface } from 'node:readline'
+    const args = process.argv.slice(2)
+    if (args[0] === 'models') {
+      appendFileSync(${JSON.stringify(modelCalls)}, '1\\n')
+      console.error('Error: Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location.')
+      process.exit(1)
+    }
+    if (args[0] === 'acp') {
+      appendFileSync(${JSON.stringify(pids)}, process.pid + '\\n')
+      const rl = createInterface({ input: process.stdin })
+      const send = (msg) => process.stdout.write(JSON.stringify(msg) + '\\n')
+      rl.on('line', (line) => {
+        const req = JSON.parse(line)
+        if (req.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'agy', version: '1.6.1' }, authMethods: [{ id: 'oauth-personal' }] } })
+        } else if (req.method === 'session/new') {
+          send({ jsonrpc: '2.0', id: req.id, result: { sessionId: '11111111-2222-3333-4444-555555555555', models: { currentModelId: 'gemini-4-neon-xhigh', availableModels: [{ modelId: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (XHigh)' }] } } })
+        } else if (req.method === 'session/set_model') {
+          send({ jsonrpc: '2.0', id: req.id, error: { code: -32000, message: 'Unknown model ID: ' + req.params.modelId } })
+        } else if (req.method === 'session/list') {
+          send({ jsonrpc: '2.0', id: req.id, result: { sessions: [] } })
+        } else {
+          send({ jsonrpc: '2.0', id: req.id, result: {} })
+        }
+      })
+    }
+  `)
+  const bin = join(dir, 'agy')
+  writeFileSync(bin, `#!/bin/sh\nexec '${process.execPath}' '${fake}' "$@"\n`)
+  chmodSync(bin, 0o755)
+  const toRuntime = new PassThrough()
+  const toNode = new PassThrough()
+  const client = Duplex.from({ readable: toRuntime, writable: toNode })
+  const server = Duplex.from({ readable: toNode, writable: toRuntime })
+  const events = new EventEmitter()
+  const hello = once(events, 'hello')
+  const peer = new Peer(server, {
+    onRequest(method) {
+      assert.equal(method, 'runtime.hello')
+      events.emit('hello')
+      return { protocol: 1, hub: false }
+    },
+    onEvent() {},
+  })
+  const runtime = createAgyRuntime({
+    home: dir, agyDir: dir, agyBin: bin, personadBin: '/missing', env: { HOME: dir },
+    connect() {
+      queueMicrotask(() => client.emit('connect'))
+      return client
+    },
+    log() {},
+  })
+  t.after(async () => { await runtime.stop(); peer.close() })
+  runtime.start()
+  await hello
+  await assert.rejects(peer.call('launchers.models', {}), /Eligibility check failed/)
+  const callsBeforeBusy = readFileSync(modelCalls, 'utf8').trim().split('\n').length
+  const other = mkdtempSync(join(tmpdir(), 'agy-recycle-other-'))
+  t.after(() => rmSync(other, { recursive: true, force: true }))
+  // Keep the idle default worker holding a permission request (separate from the cwd: other worker)
+  // so target acpBusy(target, 1) stays false while global turnsBusy() is true.
+  const idleDefault = runtime._debugAcp()
+  idleDefault.permissionRequests = 1
+  t.after(() => { idleDefault.permissionRequests = 0 })
+  await assert.rejects(peer.call('session.start', { cwd: other, model: 'gemini-4-neon-xhigh' }), /Unknown model ID/)
+  const spawned = readFileSync(pids, 'utf8').trim().split('\n')
+  assert.equal(spawned.length, 1, 'deferred ACP-only catalog must not trigger recycleForModel replacement')
+  const callsAfterBusy = existsSync(modelCalls) ? readFileSync(modelCalls, 'utf8').trim().split('\n').length : 0
+  assert.equal(callsAfterBusy, callsBeforeBusy, 'strict discovery must defer agy models while turnsBusy() is true')
+
+  // Even once global turnsBusy() clears, strict discovery refuses ACP fallback and does not replace the worker.
+  idleDefault.permissionRequests = 0
+  await assert.rejects(peer.call('session.start', { cwd: other, model: 'gemini-4-neon-xhigh' }), /Unknown model ID/)
+  assert.equal(readFileSync(pids, 'utf8').trim().split('\n').length, 1, 'strict discovery fallback failure must not replace the ACP worker')
+  const callsAfterIdle = existsSync(modelCalls) ? readFileSync(modelCalls, 'utf8').trim().split('\n').length : 0
+  assert.ok(callsAfterIdle > callsAfterBusy, 'idle strict discovery must run agy models once turnsBusy() clears')
+})
+
+test('ACP-only replacement catalog never reuses prior CLI timestamp after sign-out or concurrent proxy check', { timeout: 5000 }, async (t) => {
+  let holdCheck = null
+  const nativeProxy = {
+    async check() { if (holdCheck) await holdCheck },
+    command: (bin, args, env) => ({ bin, args, env }),
+  }
+  const f = acpFallbackFixture(t, { modelsMode: 'good', nativeProxy })
+  await f.hello
+  assert.deepEqual((await f.list()).models.map((m) => m.id), ['gemini-4-neon-xhigh'])
+
+  // Start a session whose ACP worker advertises a different model; make discovery fail eligibility so ACP replaces catalog.
+  await f.peer.call('session.start', { cwd: f.dir })
+  f.mode('eligibility')
+  const replaced = await f.list({ refresh: true })
+  assert.deepEqual(replaced.models.map((m) => m.id), ['gemini-4-neon-xhigh', 'gemini-4-hydrogen-high'])
+
+  // Sign out while an unforced lookup is suspended inside proxy.check(); the resumed lookup must reject.
+  let releaseCheck
+  holdCheck = new Promise((r) => { releaseCheck = r })
+  const pending = f.list()
+  await new Promise((r) => setTimeout(r, 30))
+  holdCheck = null
+  f.mode('unauthenticated-long')
+  await assert.rejects(f.list({ refresh: true }), /sign-in required/i)
+  releaseCheck()
+  await assert.rejects(pending, /sign-in required/i)
+  await assert.rejects(f.list(), /sign-in required/i, 'ACP-only replacement catalog must not reuse prior CLI timestamp after sign-out')
+})
+
+test('unforced models() invalidates cached catalog when credential stamp switches before any worker exists', { timeout: 5000 }, async (t) => {
+  let stamp = 'account:alpha'
+  const f = acpFallbackFixture(t, {
+    modelsMode: 'good',
+    readCredentialStamp: async () => stamp,
+  })
+  await f.hello
+  assert.deepEqual((await f.list()).models.map((m) => m.id), ['gemini-4-neon-xhigh'])
+
+  // Switch account stamp with no running ACP workers and change CLI catalog to account B's models.
+  stamp = 'account:beta'
+  f.mode('recovered')
+  const switched = await f.list()
+  assert.deepEqual(switched.models.map((m) => m.id), ['recovered-high'], 'unforced models() must not return prior account catalog after stamp switch')
+
+  // Even when a live ACP worker was spawned under account B, switching to account C with eligibility failure
+  // must not leak account B's ACP worker catalog to account C.
+  await f.peer.call('session.start', { cwd: f.dir })
+  stamp = 'account:gamma'
+  f.mode('eligibility')
+  await assert.rejects(f.list(), /Eligibility check failed/, 'old-account ACP worker must not answer for switched account')
+})
+
+test('account switch during fallback proxy check or after unavailable stamp never leaks prior models', { timeout: 5000 }, async (t) => {
+  let stamp = null
+  let holdCheck = null
+  const nativeProxy = {
+    async check() { if (holdCheck) await holdCheck },
+    command: (bin, args, env) => ({ bin, args, env }),
+  }
+  const f = acpFallbackFixture(t, {
+    modelsMode: 'good',
+    nativeProxy,
+    readCredentialStamp: async () => stamp,
+  })
+  await f.hello
+  // Catalog discovered while stamp is unavailable (null) must be invalidated once a known account stamp appears.
+  assert.deepEqual((await f.list()).models.map((m) => m.id), ['gemini-4-neon-xhigh'])
+  stamp = 'account:alpha'
+  f.mode('recovered')
+  assert.deepEqual((await f.list()).models.map((m) => m.id), ['recovered-high'])
+
+  // Start ACP worker on account:alpha, then trigger eligibility fallback paused inside proxy.check() and switch to account:beta.
+  await f.peer.call('session.start', { cwd: f.dir })
+  f.mode('eligibility')
+  let releaseCheck
+  holdCheck = new Promise((r) => { releaseCheck = r })
+  const pending = f.list({ refresh: true })
+  await new Promise((r) => setTimeout(r, 150))
+  stamp = 'account:beta'
+  holdCheck = null
+  releaseCheck()
+  await assert.rejects(pending, /Eligibility check failed/, 'switching account during fallback proxy.check() must not return prior account ACP models')
+
+  // Temporary unavailable stamp (null), a second 401 on "none", or unreadable keychain:cdat: must NOT clear signedOut for same account.
+  stamp = 'account:alpha'
+  f.mode('unauthenticated')
+  await assert.rejects(f.list({ refresh: true }), /401|sign-in/i)
+  stamp = 'none'
+  f.mode('unauthenticated')
+  await assert.rejects(f.list({ refresh: true }), /401|sign-in/i)
+  stamp = 'keychain:cdat:20261201000000Z'
+  f.mode('eof')
+  await assert.rejects(f.list(), /EOF/)
+  stamp = 'account:alpha'
+  await assert.rejects(f.list(), /EOF|sign-in/i, 'none 401 or unreadable keychain date stamp must not clear signedOut for same account')
+})
+
+
+test('eligibility failure on refresh preserves same-stamp ACP catalog only after clean idle retirement', { timeout: 5000 }, async (t) => {
+  let stamp = 'account:alpha'
+  let proxyOk = true
+  const nativeProxy = {
+    check() {
+      if (!proxyOk) throw new Error('The configured native AGY proxy is unavailable.')
+    },
+    command: (bin, args, env) => ({ bin, args, env }),
+  }
+  const f = acpFallbackFixture(t, {
+    modelsMode: 'eligibility',
+    nativeProxy,
+    sharedAcpIdleMs: 40,
+    readCredentialStamp: async () => stamp,
+  })
+  await f.hello
+  await f.peer.call('session.start', { cwd: f.dir })
+  const acp = f.runtime._debugAcp()
+  assert.ok(acp.proc, 'expected live ACP worker after session.start')
+
+  // Wait for the real idle reaper (retireShared with reason='idle') to retire the worker cleanly.
+  await until('clean idle retirement', () => acp.proc === null && !acp.recycling)
+
+  // Both normal and refresh calls still return the cached same-stamp ACP catalog under eligibility failure.
+  assert.deepEqual((await f.list()).models.map((m) => m.id), ['gemini-4-neon-xhigh', 'gemini-4-hydrogen-high'])
+  assert.deepEqual((await f.list({ refresh: true })).models.map((m) => m.id), ['gemini-4-neon-xhigh', 'gemini-4-hydrogen-high'])
+
+  // Non-eligibility failures (such as EOF) must remain observable on explicit refresh when worker is idle.
+  f.mode('eof')
+  await assert.rejects(f.list({ refresh: true }), /EOF/, 'idle ACP fallback must not mask unrelated EOF discovery failures')
+  f.mode('eligibility')
+
+  // Required native proxy check is still enforced.
+  proxyOk = false
+  await assert.rejects(f.list({ refresh: true }), /configured native AGY proxy is unavailable/)
+  proxyOk = true
+
+  // Stale/superseded/troubled idle worker must not be reused.
+  const origTroubled = acp.troubled
+  acp.troubled = acp.sequence
+  await assert.rejects(f.list({ refresh: true }), /Eligibility check failed/)
+  acp.troubled = origTroubled
+
+  const origGen = acp.binaryGen
+  acp.binaryGen = origGen - 1
+  await assert.rejects(f.list({ refresh: true }), /Eligibility check failed/)
+  acp.binaryGen = origGen
+
+  // Auth-generation supersession on the pool rejects the idle worker even if the stamp matches.
+  const origAuthGen = acp.authGen
+  acp.authGen = origAuthGen - 1
+  await assert.rejects(f.list({ refresh: true }), /Eligibility check failed/)
+  acp.authGen = origAuthGen
+
+  // Account switch invalidates the idle ACP catalog immediately.
+  stamp = 'account:beta'
+  await assert.rejects(f.list({ refresh: true }), /Eligibility check failed/)
+})
+
+test('unexpected worker exit and non-idle recycle do not qualify for idle ACP refresh fallback', { timeout: 5000 }, async (t) => {
+  const stamp = 'account:alpha'
+  const f = acpFallbackFixture(t, {
+    modelsMode: 'eligibility',
+    readCredentialStamp: async () => stamp,
+  })
+  await f.hello
+  await f.peer.call('session.start', { cwd: f.dir })
+  const acp = f.runtime._debugAcp()
+  assert.ok(acp.proc, 'expected live ACP worker after session.start')
+
+  // Unexpected crash (SIGKILL) clears proc without clean-idle provenance -> refresh must reject.
+  acp.proc.kill('SIGKILL')
+  await until('unexpected exit', () => acp.proc === null)
+  await assert.rejects(f.list({ refresh: true }), /Eligibility check failed/, 'unexpected crash must not trigger idle ACP fallback')
+
+  // Start fresh worker, then perform a non-idle recycle -> refresh must also reject.
+  await f.peer.call('session.start', { cwd: f.dir })
+  assert.ok(acp.proc)
+  await acp.recycle('stale:sign_in', false, 'stale:sign_in')
+  assert.equal(acp.proc, null)
+  await assert.rejects(f.list({ refresh: true }), /Eligibility check failed/, 'non-idle recycle must not trigger idle ACP fallback')
+})
+
+
+test('crashed assistant worker later reaped on idle timeout does not qualify for idle ACP refresh fallback', { timeout: 5000 }, async (t) => {
+  const stamp = 'account:alpha'
+  const f = acpFallbackFixture(t, {
+    modelsMode: 'eligibility',
+    assistantAcpIdleMs: 40,
+    readCredentialStamp: async () => stamp,
+  })
+  await f.hello
+  const started = await f.peer.call('session.start', { cwd: f.dir, assistant: true })
+  const rawId = started.session.session_id.replace(/^agy-/, '')
+  const asst = f.runtime._debugAcp(rawId)
+  assert.ok(asst && asst.isAsst && asst.proc, 'expected live assistant ACP worker after assistant session.start')
+
+  // Unexpected crash clears proc immediately; wait through the assistant idle-reaper cycle so
+  // retireAssistantAcp(..., "idle") runs while proc is null.
+  asst.proc.kill('SIGKILL')
+  await until('assistant worker process exit', () => asst.proc === null)
+  await until('assistant worker reaped by idle timer', () => asst.closed)
+
+  // Explicit refresh must still reject: crashing before idle retirement must never gain idle provenance.
+  await assert.rejects(f.list({ refresh: true }), /Eligibility check failed/)
+})
+
+
+test('assistant worker retired on idle capacity limit preserves same-stamp ACP catalog on eligibility refresh', { timeout: 5000 }, async (t) => {
+  const stamp = 'account:alpha'
+  const f = acpFallbackFixture(t, {
+    modelsMode: 'eligibility',
+    uniqueSessionIds: true,
+    assistantAcpMaxIdle: 1,
+    assistantAcpIdleMs: 60_000,
+    credentialCheckMs: 20,
+    readCredentialStamp: async () => stamp,
+  })
+  await f.hello
+  const first = await f.peer.call('session.start', { cwd: f.dir, assistant: true })
+  const firstId = first.session.session_id.replace(/^agy-/, '')
+  const asst1 = f.runtime._debugAcp(firstId)
+  assert.ok(asst1 && asst1.isAsst && asst1.proc, 'expected first live assistant ACP worker')
+
+  // Start a second assistant session (higher sequence -> owns defaultCatalog).
+  const second = await f.peer.call('session.start', { cwd: f.dir, assistant: true })
+  const secondId = second.session.session_id.replace(/^agy-/, '')
+  const asst2 = f.runtime._debugAcp(secondId)
+  assert.ok(asst2 && asst2.isAsst && asst2.proc, 'expected second live assistant ACP worker')
+
+  // Mark asst2 older than asst1 so reapAssistants retires asst2 (the catalog owner) on idleCount > assistantAcpMaxIdle ("capacity").
+  asst1.lastUsed = Date.now()
+  asst2.lastUsed = Date.now() - 10_000
+  await until('catalog-owning assistant worker retired on capacity', () => asst2.closed && asst2.proc === null)
+  assert.equal(asst2.idleRetiredSeq, asst2.sequence, 'capacity retirement of live assistant worker must stamp idleRetiredSeq')
+
+  // Kill asst1 unexpectedly so no live ACP worker remains; refresh must rely on capacity-retired asst2.
+  asst1.proc.kill('SIGKILL')
+  await until('first assistant worker exited', () => asst1.proc === null)
+
+  const refreshed = await f.list({ refresh: true })
+  assert.ok(refreshed.models.length > 0, 'explicit refresh should preserve ACP catalog after capacity retirement')
 })

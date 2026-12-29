@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/engineport"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -137,7 +138,7 @@ func (n *Node) startWhenConfigured(ctx context.Context) {
 	go n.herdrAtStart(ctx)
 	go n.pollAgents(ctx)
 	go n.watchCodexCards(ctx)
-	go n.sweepFits(ctx) // a terminal an earlier run left at a phone's size gets its size back (terminal_fit.go)
+	go n.termManager().SweepFits(ctx) // a terminal an earlier run left at a phone's size gets its size back (termhost/fitmgr.go)
 	n.watchEngine(ctx)
 }
 
@@ -310,17 +311,18 @@ func (n *Node) syncExtraEngineHostsLocked(on bool) (changed bool, terms map[stri
 }
 
 // detachHostViews forgets the removed hosts' agents, layouts and terminal streams. A refresh still asking those
-// hosts drops its answer (n.engEpoch).
+// hosts drops its answer (PaneBook.AcceptAnswers).
 func (n *Node) detachHostViews(kinds []string) map[string]*termStream {
 	gone := func(pane string) bool { return slices.Contains(kinds, host.ParsePane(pane).Kind) }
+	resolved := n.resolveCodexRows(nil)
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	n.engEpoch++
 	n.sessionProbeList, n.sessionProbeAt = nil, time.Time{}
 	terms := map[string]*termStream{}
+	v := n.panes.View()
 	for id, s := range n.terms {
 		pane, isPane := strings.CutPrefix(id, panePrefix)
-		if a, ok := n.agents[id]; !isPane && ok {
+		if a, ok := v.AgentOK(id); !isPane && ok {
 			pane = a.PaneID
 		}
 		if pane != "" && gone(pane) {
@@ -328,24 +330,7 @@ func (n *Node) detachHostViews(kinds []string) map[string]*termStream {
 			delete(n.terms, id)
 		}
 	}
-	for _, kind := range kinds {
-		delete(n.hostAgents, kind)
-		delete(n.hostAgyRaw, kind)
-		delete(n.layouts, kind)
-		delete(n.hostLayoutSeq, kind)
-		delete(n.hostAgentsSeq, kind)
-	}
-	for pane := range n.agyCleared {
-		if gone(pane) {
-			delete(n.agyCleared, pane)
-		}
-	}
-	for id, a := range n.agents {
-		if gone(a.PaneID) {
-			delete(n.agents, id)
-			delete(n.onAgentsList, id)
-		}
-	}
+	n.panes.RemoveHosts(n.sweepingGrants(resolved), kinds)
 	return terms
 }
 
@@ -353,7 +338,7 @@ func (n *Node) detachHostViews(kinds []string) map[string]*termStream {
 // new engine's starts, and a fresh session list goes to the hub once built (in the background: the reply does not wait
 // for it). The engine in use already: nothing happens.
 //
-// Switches take turns (n.eng.use). A refresh running meanwhile drops its result (n.engEpoch), and every terminal
+// Switches take turns (n.eng.use). A refresh running meanwhile drops its result (PaneBook.AcceptAnswers), and every terminal
 // stream of the old engine ends with terminal.end, so the phone does not hold one of its panes.
 func (n *Node) useEngine(ctx context.Context, engine string) error {
 	if _, ok := proto.EngineNames[engine]; !ok {
@@ -401,12 +386,11 @@ func (n *Node) useEngineChoice(ctx context.Context, c proto.EngineChoice) error 
 	n.resetSignals()
 	n.eng.name, n.eng.set = engine, &c
 	n.mu.Lock()
-	n.engEpoch++
-	epoch := n.engEpoch
-	n.traexEvidence = nil
-	n.agentsGen++
-	n.hostAgents, n.hostAgyRaw, n.hostLayoutSeq, n.hostAgentsSeq, n.layouts, n.agents, n.panePIDs, n.codexPanePIDs, n.lastList = nil, nil, nil, nil, nil, map[string]host.Agent{}, map[string]panePID{}, nil, ""
-	n.processSessions, n.lastPanes, n.onAgentsList, n.agyBound, n.agyReports, n.agyCleared = nil, nil, nil, nil, nil, nil
+	n.panes.SwitchHosts(n.sweepingGrants(readonlyreport.CodexSessions{})) // no row is left to resolve
+	gen := n.outsideListGen.Add(1)                                        // a list begun before the switch is not published after it
+	n.panePIDs = map[string]panePID{}
+	n.codexPanePIDs, n.lastList = nil, ""
+	n.processSessions = nil
 	n.sessionProbeList, n.sessionProbeAt = nil, time.Time{}
 	terms := n.terms
 	n.terms = nil
@@ -424,19 +408,14 @@ func (n *Node) useEngineChoice(ctx context.Context, c proto.EngineChoice) error 
 	// The new engine's list goes to the hub when it is ready, not before the reply: building it asks the engine, scans
 	// processes and reads every agent's transcript, which on a machine with dozens of agents and cold caches took
 	// longer than the hub's 30 s for engine.use, and the app's engine picker waits on that call (#635). Built outside
-	// n.eng.use, so a list finished after a later switch is dropped: it would cover the newer engine's until the next
-	// poll (the hub would see sessions vanish and finish).
+	// n.eng.use, so a list finished after a later switch is dropped (the hub would see the newer engine's sessions vanish
+	// and finish). Any other move of the generation drops it too; the poll, listing every second, then sends its rows.
 	// On the connection's ctx, not engine.use's: that one ends with the reply (#2645), which is before the list is built.
 	n.engLists.Add(1)
 	go func() {
 		defer n.engLists.Done()
 		list, incomplete := n.sessionListWithCompleteness(rpc.ConnContext(ctx), true)
-		n.mu.Lock()
-		current := n.engEpoch == epoch
-		n.mu.Unlock()
-		if current {
-			n.publish(list, incomplete)
-		}
+		n.publishGen(list, gen, incomplete)
 	}()
 	return nil
 }
@@ -444,9 +423,7 @@ func (n *Node) useEngineChoice(ctx context.Context, c proto.EngineChoice) error 
 // finishTermStreams stops detached streams and tells the hub why. It runs outside the engine and node locks.
 func (n *Node) finishTermStreams(terms map[string]*termStream, why string) {
 	for id, s := range terms {
-		s.mu.Lock()
-		control := s.ctl != nil || s.fit != nil // a fit gives its size back as its drive ends (terminal_fit.go)
-		s.mu.Unlock()
+		control := s.Driver() != nil || s.IsFit() // a fit gives its size back as its drive ends (terminal_fit.go)
 		n.stopTermStream(s)
 		if n.peer != nil {
 			_ = n.peer.Notify("terminal.end", map[string]any{"session_id": id, "error": why, "control": control})

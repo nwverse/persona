@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -52,31 +53,27 @@ func TestStandingAuthorizationConfiguredModelAndFallback(t *testing.T) {
 			setModel(t, e.s, "agent.delegate", ModelBinding{Provider: "launcher.task-judge", Model: "configured-task-judge"})
 			ix := proto.Interaction{ID: "configured-judge-card", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxPlan,
 				ToolName: "ExitPlanMode", Plan: "Merge the pull request, then run local tests.", CreatedAt: decisionNow(), ExpiresAt: time.Now().Add(time.Hour)}
-			p := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-			putPending(e.s, p)
+			p := pendCard(e.s, cardbooktest.Card{Ix: ix})
 			e.s.record(ix)
 			e.s.announce(ix)
 			if calls.Load() == 0 {
 				t.Fatal("standing judge did not use the configured purpose provider")
 			}
 			if available {
-				select {
-				case answer := <-p.done:
-					if answer.Approve == nil || !*answer.Approve || answer.Mode != "default" {
-						t.Fatalf("plan resolution: %+v", answer)
-					}
-				default:
+				answer, heard := cardbooktest.Heard(t, &e.s.fleet.cards, p)
+				if !heard {
 					t.Fatal("configured model did not approve the eligible card")
+				}
+				if answer.Approve == nil || !*answer.Approve || answer.Mode != "default" {
+					t.Fatalf("plan resolution: %+v", answer)
 				}
 				return
 			}
 			if len(decisionsOf(t, database, e.todo.ID)) != 0 {
 				t.Fatal("unavailable model created an automatic decision")
 			}
-			select {
-			case <-p.done:
+			if _, heard := cardbooktest.Heard(t, &e.s.fleet.cards, p); heard {
 				t.Fatal("unavailable model automatically answered the card")
-			default:
 			}
 			waitFor(t, "manual fallback push with no supervisor tick (the card must not wait on a supervisor)", func() bool { return e.pushesOf(ix.ID) == 1 })
 			if e.s.briefingOn() {
@@ -93,31 +90,6 @@ func TestStandingAuthorizationConfiguredModelAndFallback(t *testing.T) {
 				t.Logf("MODEL_UNAVAILABLE_BRIEFING\n%s", plain)
 			}
 		})
-	}
-}
-
-func TestStandingAuthorizationForcePushNeedsDeletionGrant(t *testing.T) {
-	for _, plan := range []string{"Force-push the rebased branch to replace the remote history.", "force push the branch", "Rewrite history, then push the branch.", "git reset --hard HEAD~1 then push", "改写历史并覆盖远端。", "git push --force-with-lease origin feature", "强推变基后的分支覆盖远端历史。"} { // i18n-ignore: synthetic card
-		ix := proto.Interaction{Kind: proto.IxPlan, Plan: plan}
-		m := &standingJudgeTestModel{reply: standingJudgeReply(t, []string{"push"}, nil)}
-		a, err := assessStandingWith(t.Context(), m, ix, "Update the task branch.", "/code/app")
-		if err != nil {
-			t.Fatal(err)
-		}
-		grant := routeStandingGrant()
-		grant.Actions = []string{"push"}
-		if standingAssessmentAllowed(grant, a, ix) {
-			t.Fatal("ordinary push authorization allowed remote history replacement")
-		}
-		grant.Actions = append(grant.Actions, "delete")
-		grant.Reversible = false
-		if standingAssessmentAllowed(grant, a, ix) {
-			t.Fatal("irreversible history replacement was authorized")
-		}
-		grant.Reversible = true
-		if !standingAssessmentAllowed(grant, a, ix) {
-			t.Fatal("explicit reversible history replacement was rejected")
-		}
 	}
 }
 
@@ -139,8 +111,7 @@ func TestStandingAuthorizationSlowJudgeReturnsManualCard(t *testing.T) {
 	e.s.standingJudgeModel = m
 	ix := proto.Interaction{ID: "slow-judge-card", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxPlan,
 		ToolName: "ExitPlanMode", Plan: "Merge the current pull request and verify locally.", CreatedAt: decisionNow(), ExpiresAt: time.Now().Add(time.Hour)}
-	p := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-	putPending(e.s, p)
+	p := pendCard(e.s, cardbooktest.Card{Ix: ix})
 	e.s.record(ix)
 	start := time.Now()
 	e.s.announce(ix)
@@ -149,10 +120,8 @@ func TestStandingAuthorizationSlowJudgeReturnsManualCard(t *testing.T) {
 		t.Fatalf("slow judge blocked manual routing: calls=%d elapsed=%s", m.calls, elapsed)
 	}
 	t.Logf("Slow judge returned to manual routing after %s", elapsed)
-	select {
-	case <-p.done:
+	if _, heard := cardbooktest.Heard(t, &e.s.fleet.cards, p); heard {
 		t.Fatal("timed-out judge answered the card")
-	default:
 	}
 	waitFor(t, "timeout manual fallback push with no supervisor tick (the card must not wait on a supervisor)", func() bool { return e.pushesOf(ix.ID) == 1 })
 	counts := e.s.briefConfirmationsAt(t.Context(), time.Now().Add(time.Second), time.UTC)

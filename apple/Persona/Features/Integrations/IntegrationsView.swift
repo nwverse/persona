@@ -11,30 +11,20 @@ import SwiftUI
 /// - Seamlessly falls back to `/api/v1/assistant/integrations` (v1 projection) or legacy domain collections on older assistants.
 struct IntegrationsView: View {
     @Environment(AppModel.self) private var model
-    @State private var host = IntegrationsHost()
+    @Environment(IntegrationsHost.self) private var sharedHost: IntegrationsHost?
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var fallbackHost = IntegrationsHost()
     @State private var selectedSource: IntegrationSourceFilter = .all
     @State private var selectedCategory: IntegrationCategoryID?
     @State private var selectedFilter: IntegrationCatalogFilter = .all
     @State private var searchQuery = ""
-    @State private var selectedDetail: SelectedDetail?
+    @State private var isVisible = false
+    @State private var splitRoute: IntegrationDetailRoute?
 
-    private enum SelectedDetail: Hashable {
-        case capability(ref: CapabilityRef, title: String)
-        case projection(ref: IntegrationRef, title: String)
-    }
+    private var host: IntegrationsHost { sharedHost ?? fallbackHost }
 
-    private struct SyncKey: Equatable {
-        var scope: IntegrationsHubScope?
-        var manager: IntegrationManagerID
-        var managersRevision: Int
-    }
-
-    private var syncKey: SyncKey {
-        SyncKey(
-            scope: IntegrationsHubScope.current(from: model),
-            manager: IntegrationsHost.selectedManagerID(in: model),
-            managersRevision: model.managersRevision
-        )
+    private var syncKey: IntegrationsSyncKey {
+        IntegrationsSyncKey.current(from: model)
     }
 
     var body: some View {
@@ -43,22 +33,62 @@ struct IntegrationsView: View {
         #endif
         Group {
             if let store = host.store {
-                IntegrationsCatalogContent(
-                    store: store,
-                    selectedSource: $selectedSource,
-                    selectedCategory: $selectedCategory,
-                    selectedFilter: $selectedFilter,
-                    searchQuery: $searchQuery,
-                    onSelectCapability: { item in
-                        selectedDetail = .capability(
-                            ref: item.ref,
-                            title: IntegrationsPresentation.displayTitle(for: item)
+                if horizontalSizeClass == .regular {
+                    DuoMasterDetail(selection: $splitRoute, minSplitWidth: 640, ownsSplitChrome: false) {
+                        IntegrationsCatalogContent(
+                            store: store,
+                            selectedSource: $selectedSource,
+                            selectedCategory: $selectedCategory,
+                            selectedFilter: $selectedFilter,
+                            searchQuery: $searchQuery,
+                            onSelectCapability: { item in
+                                splitRoute = IntegrationDetailRoute(
+                                    target: .capability(item.ref),
+                                    fallbackTitle: IntegrationsPresentation.displayTitle(for: item)
+                                )
+                            },
+                            onSelectProjectedItem: { item in
+                                splitRoute = IntegrationDetailRoute(
+                                    target: .projection(item.ref),
+                                    fallbackTitle: item.name
+                                )
+                            }
                         )
-                    },
-                    onSelectProjectedItem: { item in
-                        selectedDetail = .projection(ref: item.ref, title: item.name)
+                    } detail: { route in
+                        IntegrationDetailView(store: store, target: route.target, fallbackTitle: route.fallbackTitle)
+                            .id(route)
+                    } placeholder: {
+                        SplitPlaceholder(
+                            symbol: Theme.Icon.integrations,
+                            title: String(localized: "Integrations [Settings Entry]"),
+                            message: String(localized: "Choose an integration on the left to inspect or configure it.")
+                        )
                     }
-                )
+                } else {
+                    IntegrationsCatalogContent(
+                        store: store,
+                        selectedSource: $selectedSource,
+                        selectedCategory: $selectedCategory,
+                        selectedFilter: $selectedFilter,
+                        searchQuery: $searchQuery,
+                        onSelectCapability: { item in
+                            model.settingsPath.append(
+                                IntegrationDetailRoute(
+                                    target: .capability(item.ref),
+                                    fallbackTitle: IntegrationsPresentation.displayTitle(for: item)
+                                )
+                            )
+                        },
+                        onSelectProjectedItem: { item in
+                            model.settingsPath.append(
+                                IntegrationDetailRoute(
+                                    target: .projection(item.ref),
+                                    fallbackTitle: item.name
+                                )
+                            )
+                        }
+                    )
+                }
             } else if model.hub == nil {
                 EmptyStateView(
                     symbol: Theme.Icon.integrations,
@@ -75,30 +105,18 @@ struct IntegrationsView: View {
         .task(id: syncKey) {
             await host.sync(model: model)
         }
+        .onAppear {
+            isVisible = true
+            closeStaleDetailIfNeeded()
+        }
+        .onDisappear {
+            isVisible = false
+        }
         .onChange(of: syncKey.manager) { _, _ in
             selectedCategory = nil
             selectedSource = .all
             searchQuery = ""
-        }
-        .navigationDestination(item: $selectedDetail) { target in
-            if let store = host.store {
-                switch target {
-                case let .capability(ref, title):
-                    IntegrationDetailView(store: store, target: .capability(ref), fallbackTitle: title)
-                case let .projection(ref, title):
-                    IntegrationDetailView(store: store, target: .projection(ref), fallbackTitle: title)
-                }
-            }
-        }
-        .onChange(of: selectedDetail) { old, new in
-            if let old, new != old, let store = host.store {
-                switch old {
-                case let .capability(ref, _):
-                    Task { await store.send(.closeCapabilityDetail(ref)) }
-                case let .projection(ref, _):
-                    Task { await store.send(.closeDetail(ref)) }
-                }
-            }
+            splitRoute = nil
         }
         .sheet(isPresented: editorSheetPresented) {
             if let store = host.store, let editor = store.viewState.editor {
@@ -116,9 +134,19 @@ struct IntegrationsView: View {
         }
     }
 
+    private func closeStaleDetailIfNeeded() {
+        guard let store = host.store else { return }
+        if let capRef = store.viewState.capabilityDetail?.ref {
+            Task { await store.send(.closeCapabilityDetail(capRef)) }
+        }
+        if let detailRef = store.viewState.detail?.ref {
+            Task { await store.send(.closeDetail(detailRef)) }
+        }
+    }
+
     private var editorSheetPresented: Binding<Bool> {
         Binding(
-            get: { host.store?.viewState.editor != nil && selectedDetail == nil },
+            get: { host.store?.viewState.editor != nil && isVisible },
             set: { presented in
                 if !presented, let store = host.store, let ref = store.viewState.editor?.ref {
                     Task { await store.send(.closeEditor(ref)) }

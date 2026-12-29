@@ -57,7 +57,7 @@ type AssistantClaudeMD struct {
 	NonClaude          bool
 	CollaborationRoles bool
 	// Direct renders the direct prompt profile's minimal instructions (assistant/direct_claude_md, assistant_direct.go)
-	// from Owner, Language, Machines, StateDir, KnowledgeDir, ExtraDirs and Notes; every other field is ignored, so it
+	// from Owner, Language, Machines, StateDir, KnowledgeDir, ExtraDirs, Notes and the memory policy; every other field is ignored, so it
 	// supersedes PromptRuntimeSlim and NonClaude (one file for every runtime).
 	Direct bool
 
@@ -76,15 +76,15 @@ type AssistantClaudeMD struct {
 
 	// WriteBoundary adds the delegation rule for a protected main conversation.
 	WriteBoundary bool
-	// AutoMemoryOff: manager.json's assistant.auto_memory is false. The memory line tells the assistant not to write
-	// memory and to propose the user's own collaboration rules for lasting preferences instead.
+	// AutoMemoryOff reflects the owner’s local index setting.
 	AutoMemoryOff bool
+	// PrimaryMemoryWriter points durable facts at memory_remember while the primary engine is enabled.
+	PrimaryMemoryWriter bool
 
-	// CompactInstructions selects the compaction block embedded in CLAUDE.md (#32648). Empty mode renders the shipped
-	// template; Custom uses CompactCustom verbatim; None emits no block (the runtime's built-in compact prompt).
-	CompactMode       string
-	CompactCustom     string
-	CompactSizeClause string
+	// CompactMode selects the optional compaction block embedded in CLAUDE.md (#32648, #42266). Default and none emit
+	// nothing so each runtime uses its native compaction; custom emits CompactCustom verbatim.
+	CompactMode   string
+	CompactCustom string
 
 	// LarkCLI: hub.json configures lark-cli (docs/plans/plan-lark-cli.md), on the assistant's PATH.
 	LarkCLI bool
@@ -148,14 +148,7 @@ func UrgentRuleBuiltinIn(id, language string) string {
 }
 
 func RenderAssistantClaudeMD(d AssistantClaudeMD) string {
-	// Callers that build the struct directly (tests, other render paths) get the historical 4 KB clause; the
-	// assistant service always supplies the configured clause explicitly (#32648).
-	if d.CompactMode == "" {
-		d.CompactMode = CompactModeDefault
-	}
-	if d.CompactMode == CompactModeDefault && d.CompactSizeClause == "" {
-		d.CompactSizeClause = CompactSizeClause(d.Language, DefaultCompactMaxBytes)
-	}
+	d.CompactMode = NormalizeCompactMode(d.CompactMode)
 	if d.Direct {
 		return render("assistant/direct_claude_md", d)
 	}
@@ -183,7 +176,7 @@ type AssistantHealthClaudeMD struct {
 }
 
 func RenderAssistantHealthClaudeMD(d AssistantHealthClaudeMD) string {
-	d.AutoCompact.defaults(d.Language)
+	d.AutoCompact.CompactMode = NormalizeCompactMode(d.AutoCompact.CompactMode)
 	return render("assistant/health_claude_md", d)
 }
 
@@ -307,9 +300,11 @@ type SnapshotAsked struct {
 	// AskerMachine/Asker are the asking conversation (not shown); Mine: the snapshot is that conversation's, the one that
 	// judges whether the question was answered or overtaken (#18759). UserSince: the owner wrote in the asking
 	// conversation after it was asked; Irreversible: asked as a decision that cannot be undone, so closing it takes the
-	// owner's confirmation.
+	// owner's confirmation. NeedsRecheck: the lifecycle sweep marked it for revalidation; Outward: an outward
+	// verification question the asker may retire directly with evidence after 24h.
 	AskerMachine, Asker           string
 	Mine, UserSince, Irreversible bool
+	NeedsRecheck, Outward         bool
 }
 
 // SnapshotRoutine is a daily scheduled task (morning brief, evening brief…): its rule, and how its last run went (LastAt zero: it never
@@ -438,6 +433,9 @@ type Snapshot struct {
 	Language           string
 	CollaborationRoles bool
 	Roles              []SnapshotRole
+	// BriefingHints is the compact direct-profile view of roles with a non-default briefing style: one short line
+	// only, so autonomous/direct conversations see brief: outcome/guided without the full role catalog.
+	BriefingHints      []BriefingHint
 	DefaultRole        string // effective role for dispatch without a tier
 	SourceSyncHeading  string
 	SourceSync         []string
@@ -481,6 +479,7 @@ type Snapshot struct {
 	UnstartedHidden int                // unstarted tasks in this scope without a displayed row
 	Plans           []SnapshotPlan     // plan cards in the main conversation waiting for "Start", newest first (at most five)
 	PlansTotal      int
+	RecentPlans     []SnapshotRecentPlan // plans in this conversation recently started or dismissed (live-read)
 
 	FollowingEnabled bool                // Inbox is enabled and available; false leaves the whole section out
 	Following        []SnapshotFollowing // open inbox matters being followed, earliest check first (at most five)
@@ -493,8 +492,9 @@ type Snapshot struct {
 	// node would report as "no longer there" (an empty window is the same, no line).
 	NotifiedUnavailable bool
 	// Asked: the assistant's ask_user questions nobody answered in time, now to-dos waiting for the user's call (#1617),
-	// oldest first.
-	Asked []SnapshotAsked
+	// oldest first; AskedTotal is all of them when the snapshot lists only a bounded selection.
+	Asked      []SnapshotAsked
+	AskedTotal int
 	// Unaccepted: deployed tasks the user has not passed yet (their "Please verify" ask, with a Lark card or without) (#2768), and
 	// supervised tasks' conclusions the user has not answered (#1226), oldest first; the morning briefing brings them up again.
 	Unaccepted      []SnapshotAccept
@@ -609,10 +609,17 @@ type AssistantContext struct {
 	Direct bool
 	// ToneCard: the conversation's tone card (RenderToneCard), "" for none. A section of its own under a fixed heading,
 	// so the node's section diff sends it again only when it changes: Claude keeps a resumed conversation's system
-	// prompt until it is compacted, and this makes a saved card apply from the next message. Language is the owner's
-	// (answerLanguage: "" Chinese, "English", "日本語") and names only that heading.
-	ToneCard string
-	Language string
+	// prompt until it is compacted, and this makes a saved card apply from the next message. ToneCardCleared keeps that
+	// same section heading with an explicit retraction notice when a previously configured tone card set has no active
+	// card for this conversation, so removals override frozen opening cards even after a node restart.
+	// DirectionNotes / DirectionNotesCleared carry a direction leader's (or noted conversation's) live direction notes
+	// under a single deduplicated section heading so edits and removals override frozen opening notes even after restart.
+	// Language is the owner's (answerLanguage: "" Chinese, "English", "日本語") and names only those headings.
+	ToneCard              string
+	ToneCardCleared       bool
+	DirectionNotes        string
+	DirectionNotesCleared bool
+	Language              string
 }
 
 // ContextDirection is one current leader as the main conversation is told of it: its conversation id and name.
@@ -717,7 +724,11 @@ func FormerMorningRoutines() []string {
 	}
 }
 func FormerEveningRoutines() []string {
-	return []string{render("assistant/routine_evening_former1", nil), render("assistant/routine_evening_former2", nil)}
+	return []string{
+		render("assistant/routine_evening_former1", nil),
+		render("assistant/routine_evening_former2", nil),
+		compat.FormerEveningRoutine3(),
+	}
 }
 
 // RenderLostTasks tells an assistant conversation that a restart stopped its background tasks (assistant/lost_tasks).
@@ -816,9 +827,17 @@ func RenderPRFollowupNotice(n PRFollowupNotice) string { return render("assistan
 type RelayRefused struct {
 	Language                       string
 	Tool, ID, Title, Code, Excerpt string
+	Card                           bool // a card the reader raised, which was handed to conversation ID; Excerpt is the card's
+	Held                           bool // not refused for good: it waits there until what Code names is put right
+	Passing                        bool // and that is expected to pass by itself
 }
 
-func RenderRelayRefused(d RelayRefused) string { return render("assistant/relay_refused", d) }
+func RenderRelayRefused(d RelayRefused) string {
+	if d.Held {
+		return render("assistant/relay_held", d)
+	}
+	return render("assistant/relay_refused", d)
+}
 
 // RelayLater is what conversation_send with wake: false kept for a conversation (#11614): it goes in, as a context
 // block, at the start of the next message the hub delivers there for any other reason. Language is the owner's
@@ -942,6 +961,7 @@ type Supervise struct {
 // started, escalated, ask, inbox…).
 type SuperviseEntry struct {
 	ID, Title, Kind string
+	Rewound         bool // AfterRewind
 	Audience        string
 	AgentReply      *DecisionAgentReply // decision_reply: a pending decision's owner message, not an inferred choice
 	Detail          string              // why: the judge's reason, the step it is stuck on, the model service's error, why it did not start
@@ -1013,7 +1033,7 @@ type SuperviseEntry struct {
 	// LastReview: the task's last review, shown only in a Fresh message (#7315): a round that does not see the earlier
 	// ones does not ask or send back the same thing again. nil when it was never reviewed.
 	LastReview *SuperviseLastReview
-	// TodoReady: an open, unstarted dependent to-do whose after prerequisites are all satisfied (#12606).
+	// TodoReady: an open dependent to-do whose after prerequisites are all satisfied (#12606).
 	TodoReady *SuperviseTodoReady
 	// ExternalInfo: new external information received while a needs_user ask is still pending (#13112).
 	ExternalInfo *NeedsUserExternalInfo
@@ -1031,10 +1051,11 @@ type SuperviseEntry struct {
 	DeliveryEvidence string
 }
 
-// SuperviseTodoReady describes an open, unstarted to-do whose prerequisites are settled.
+// SuperviseTodoReady describes an open to-do whose prerequisites are settled.
 type SuperviseTodoReady struct {
-	PartOf string // parent request to-do id (when set)
-	Notes  string // saved notes / launch instructions on the ready to-do
+	ResumeAgent bool   // an existing Agent can continue after its dependency wait
+	PartOf      string // parent request to-do id (when set)
+	Notes       string // saved notes / launch instructions on the ready to-do
 	// Satisfied lists the resolved prerequisites, with any merged PR URLs. When Delivered is true, the entries are
 	// supervisor-accepted but still in owner user_check (Reason "user_check"): an advisory to prepare/advance, never
 	// proof the owner passed verification.
@@ -1049,6 +1070,7 @@ type SupervisePrerequisite struct {
 	Title     string
 	Reason    string // "done", "pr_merged", "user_check", "cancelled", "start_failed", or empty while unresolved
 	MergedPRs []string
+	Summary   string // optional completion reason for a done prerequisite
 }
 
 // SuperviseLastReview is a task's last task_review as a Fresh supervision message repeats it: the verdict, when (local
@@ -1226,9 +1248,10 @@ func RenderRefused(reason string) string { return render("assistant/refused", re
 
 // CodexMemory tells the Codex assistant about the memory it shares with Claude (assistant/codex_memory).
 type CodexMemory struct {
-	Dir       string
-	Index     string // MEMORY.md, trimmed
-	Truncated bool   // Index is the start of a longer one
+	Dir                 string
+	Index               string // MEMORY.md, trimmed
+	Truncated           bool   // Index is the start of a longer one
+	PrimaryMemoryWriter bool
 }
 
 func RenderCodexMemory(m CodexMemory) string { return render("assistant/codex_memory", m) }
@@ -1239,11 +1262,14 @@ func RenderMemoryDream() string { return render("assistant/memory_dream", nil) }
 // RuntimeInstructions is what the assistant on an agent runtime (DSH…) gets with a new conversation's first message
 // (assistant/runtime_instructions): the shared memory, and the skills' gated commands it runs as tools.
 type RuntimeInstructions struct {
+	Standing  bool // The runtime appends a fresh local index to these instructions each turn.
 	Dir       string
 	Index     string // MEMORY.md, trimmed
 	Truncated bool   // Index is the start of a longer one
 	// MemoryTools tells remote runtimes (caps.remote_agent) to read and write shared memory via memory_read / memory_write.
 	MemoryTools bool
+	// PrimaryMemoryWriter routes facts to memory_remember independently of the local preference index.
+	PrimaryMemoryWriter bool
 	// Gates are the skills' gated commands this machine runs as tools (a plugin's assistant.gate with a tool).
 	Gates []RuntimeGate
 }
@@ -1254,7 +1280,7 @@ type RuntimeGate struct {
 }
 
 func RenderRuntimeInstructions(r RuntimeInstructions) string {
-	if r.Dir == "" && len(r.Gates) == 0 {
+	if r.Dir == "" && len(r.Gates) == 0 && !r.PrimaryMemoryWriter {
 		return ""
 	}
 	return render("assistant/runtime_instructions", r)
@@ -1482,6 +1508,7 @@ func RenderTodoDirection(d DirectionNotes) string {
 // SegmentHandoff continues the same logical conversation on a new engine.
 type SegmentHandoff struct {
 	Previous          EngineHandoffTranscript
+	Older             []EngineHandoffTranscript
 	Language          string
 	FromLauncher      string
 	FromModel         string

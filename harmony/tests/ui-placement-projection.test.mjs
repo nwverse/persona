@@ -13,7 +13,7 @@ registerHooks({
   }
 });
 
-const { nativeActionOrder, placementMovePatch, projectUIPlacements } = await import('../entry/src/main/ets/core/UIPlacementProjection.ts');
+const { nativeActionOrder, nativePlacementActions, placementMovePatch, projectUIPlacements } = await import('../entry/src/main/ets/core/UIPlacementProjection.ts');
 const { composerModelEditor, deviceChatToolRows, composerModelVariant, composerModelVariantPatch,
   conversationActionLayout, conversationHeaderLayout, conversationHeaderPatch, conversationHeaderRows,
   conversationPlacementPatch, conversationPlacementReset, conversationPlacementRows } =
@@ -26,6 +26,17 @@ const header = {
   entries: [tasks, voice, 'core/conversation.find'],
   variants: ['standard', 'spacious', 'dense', 'slim'],
 };
+
+test('dormant anchors participate before filtering projected and native actions', () => {
+  const ids = [tasks, voice];
+  const baseline = [{ region_id: header.id, scope: 'global',
+    entries: ids.map(id => ({ id, binding: { hosts: ['harmony'] }, visibility: 'more' })) }];
+  const layout = { baseline, overrides: [{ region_id: header.id, scope: 'compact', order: ['core/conversation.find', tasks] }] };
+  const recommendation = { baseline };
+  const native = nativePlacementActions({ layout, recommendation }, header, 'compact', [], false);
+  const projected = projectUIPlacements(layout, recommendation, header, 'compact');
+  assert.deepEqual([projected.entries.map(e => e.id), nativeActionOrder(ids, native)], [[voice, tasks], [voice, tasks]]);
+});
 
 test('Harmony inherits only its form factor in the shared three-layer upgrade fixture', () => {
   const { input, expected } = cases.find(row => row.name === 'three_layers_resolve_each_sheet_before_applying_the_next');
@@ -135,9 +146,10 @@ const override = (scope, id, visibility) => ({ scope, region_id: header.id, entr
 test('native header defaults match the Harmony recommendation on older, upgraded and fresh Hubs', () => {
   for (const scope of ['compact', 'regular']) {
     const expected = headerEntries.slice(0, scope === 'compact' ? 7 : 5).map(({ id, visibility }) => [id, visibility]);
+    const fixtureIds = new Set(headerEntries.map((entry) => entry.id));
     for (const read of [undefined, headerRead([]), headerRead()]) {
       const layout = conversationHeaderLayout(read, scope);
-      assert.deepEqual([...layout.visibility], expected);
+      assert.deepEqual([...layout.visibility].filter(([id]) => fixtureIds.has(id)), expected);
       assert.deepEqual(layout.pinned, [conversation + 'new-chat']);
     }
   }
@@ -210,7 +222,7 @@ test('layout settings retain acknowledged values during saves and downgrade', ()
   const conflict = conversationHeaderRows(read, 'compact', 'conflict').find(row => row.id === id);
   assert.equal(conflict.visibility, 'hidden');
   assert.ok(conflict.canEdit && conflict.canRestore);
-  assert.equal(conversationHeaderRows(read, 'regular', 'ready').length, 5);
+  assert.equal(conversationHeaderRows(read, 'regular', 'ready').length, 9);
 });
 
 const footerID = 'core/message.footer', composerID = 'core/composer.actions';

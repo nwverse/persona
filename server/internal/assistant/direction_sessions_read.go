@@ -3,27 +3,22 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"maps"
 	"net/http"
 	"slices"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/assistant/sidebar"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const (
-	directionEndedTasksPage    = 20
-	directionEndedTasksMaxPage = 100
-)
-
-const (
 	standingComputerOffline = sidebar.ComputerOffline
-	standingNotListed       = sidebar.NotListed
 	standingComputerRemoved = sidebar.ComputerRemoved
 	standingListUnknown     = sidebar.ListUnknown
 )
@@ -45,30 +40,6 @@ type directionSession struct {
 	Source    string     `json:"source"`
 	At        *time.Time `json:"at"`
 	State     string     `json:"state"`
-}
-
-type directionEndedTask struct {
-	ID          string     `json:"id"`
-	Title       string     `json:"title"`
-	State       string     `json:"state"`
-	DoneAt      *time.Time `json:"done_at,omitempty"`
-	CancelledAt *time.Time `json:"cancelled_at,omitempty"`
-	end         time.Time
-}
-
-type directionReadResult struct {
-	ID         string               `json:"id"`
-	Name       string               `json:"name"`
-	EndedAt    *time.Time           `json:"ended_at,omitempty"`
-	Notes      string               `json:"notes"`
-	NotesAt    *time.Time           `json:"notes_at,omitempty"`
-	Progress   *leaderProgress      `json:"progress,omitempty"`
-	Sessions   []directionSession   `json:"sessions"`
-	EndedTasks []directionEndedTask `json:"ended_tasks"`
-	More       bool                 `json:"more"`
-	// SessionsUnavailable: what places sessions (the filing book, the recorded openers, the deletion record) could not
-	// be read, so Sessions is empty rather than partial; the ended tasks do not depend on it.
-	SessionsUnavailable bool `json:"sessions_unavailable,omitempty"`
 }
 
 type directionCandidate struct {
@@ -94,32 +65,18 @@ func (s *Service) serveDirectionRead(w http.ResponseWriter, r *http.Request) {
 		directionFilingRefusal(w, r, http.StatusServiceUnavailable, "direction_unavailable", errDirectionUnavailable)
 		return
 	}
-	if !current && !known {
-		directionFilingRefusal(w, r, http.StatusNotFound, "direction_not_found", errDirectionNotFound)
-		return
-	}
 	ext := r.Header.Get(RoleHeader) == roleExtension
-	if ext && s.directionHiddenFromExtension(ctx, id, record, known) {
+	if !convpins.CanReadDirection(ext, current, known, record.ConversationOnly, ext && s.directionHiddenFromExtension(ctx, id, record, known), !ext && !current && !known && (s.supervisionRoleOf(ctx, id).IsLeader() || s.ordinarySideEligible(ctx, id))) {
 		directionFilingRefusal(w, r, http.StatusNotFound, "direction_not_found", errDirectionNotFound)
 		return
 	}
-	titles, titlesOK := s.conversationTitles()
+	titles, titlesOK := s.titles.Snapshot()
 	if !titlesOK {
 		directionFilingRefusal(w, r, http.StatusServiceUnavailable, "direction_unavailable", errDirectionUnavailable)
 		return
 	}
+	record.Project = cmp.Or(record.Project, s.directions.projects.Project(ctx, s.store(), id))
 	projects, projectsOK := s.projectNames(ctx, record.Project)
-	name := directionName(nil, titles[id].title, "")
-	if known {
-		name = nameOf(&record, titles[id].title, projects, projectsOK)
-	}
-	out := directionReadResult{ID: id, Name: name, EndedAt: record.EndedAt, Notes: record.Notes, NotesAt: record.NotesAt,
-		Progress: record.Progress, Sessions: []directionSession{}, EndedTasks: []directionEndedTask{}}
-	query := r.URL.Query()
-	limit, _ := strconv.Atoi(query.Get("limit"))
-	if limit <= 0 {
-		limit = directionEndedTasksPage
-	}
 	all := s.treeTodos()
 	if ext && len(all) > 0 {
 		ids := make([]string, len(all))
@@ -130,14 +87,18 @@ func (s *Service) serveDirectionRead(w http.ResponseWriter, r *http.Request) {
 		all = slices.DeleteFunc(slices.Clone(all), func(t listedTodo) bool { return hidden[t.ID] })
 	}
 	tb := s.directionOwners(all)
-	tb.effectiveDirs = tb.resolveEffectiveDirections(all, s.directionNames(ctx, cfg, titles, true))
-	tasks, more, cursorOK := tb.directionEndedTasks(id, query.Get("title"), query.Get("before"), min(limit, directionEndedTasksMaxPage))
-	if !cursorOK {
+	dirs := tb.resolveEffectiveDirections(all, s.directionNames(ctx, cfg, titles, true))
+	out := convpins.NewDirectionRead(id, nameOf(&record, titles[id].Title(), projects, projectsOK), record.Project, record.EndedAt, record.Notes, record.NotesAt, record.AutoReviewPolicy, record.Progress, []directionSession{})
+	for _, row := range tb.todos {
+		if dirs[row.ID] == id && (row.CancelledAt != nil || row.DoneAt != nil && row.closedForGood()) {
+			out.AddEnded(row.ID, row.Title, row.DoneAt, row.CancelledAt, row.Cancelled())
+		}
+	}
+	if !out.Page(r.URL.Query()) {
 		directionFilingRefusal(w, r, http.StatusConflict, "ended_task_not_found", errDirectionEndedTaskCursor)
 		return
 	}
-	out.EndedTasks, out.More = tasks, more
-	if sessions, err := s.directionReadSessions(ctx, cfg, id, ext); err != nil {
+	if sessions, err := s.directionReadSessions(ctx, cfg, id, ext, nil); err != nil {
 		s.logf("direction %s sessions: %v", id, err)
 		out.SessionsUnavailable = true
 	} else if sessions != nil {
@@ -148,7 +109,7 @@ func (s *Service) serveDirectionRead(w http.ResponseWriter, r *http.Request) {
 
 // directionReadSessions are direction id's sessions, quiet ones included: only its own are placed, and only their
 // computers are asked. When ext is true, sessions belonging to spaces hidden from extensions are left out.
-func (s *Service) directionReadSessions(ctx context.Context, cfg Settings, id string, ext bool) ([]directionSession, error) {
+func (s *Service) directionReadSessions(ctx context.Context, cfg Settings, id string, ext bool, private func(string) bool) ([]directionSession, error) {
 	rules, err := s.directionRulesNow(ctx, cfg)
 	if err != nil {
 		return nil, err
@@ -159,13 +120,17 @@ func (s *Service) directionReadSessions(ctx context.Context, cfg Settings, id st
 	}
 	look := newDirectionLook(s, nil)
 	look.EnableDetailReads()
+	look.includeAgent = private != nil
 	placed, err := s.directionPlacements(ctx, rules, records, func(d string) bool { return d == id }, look)
 	if err != nil {
 		return nil, err
 	}
 	rows := look.sessionRows(ctx, placed)[id]
-	if !ext || len(rows) == 0 {
+	if private == nil && !ext {
 		return rows, nil
+	}
+	if ext {
+		private = func(sp string) bool { return s.trackPolicy(ctx, sp).HidesFromExtensions() }
 	}
 	visible := rows[:0]
 	for _, row := range rows {
@@ -173,7 +138,8 @@ func (s *Service) directionReadSessions(ctx context.Context, cfg Settings, id st
 		if c, ok := look.Live(row.MachineID, row.SessionID); ok {
 			live = &c
 		}
-		if s.directionSessionHiddenFromExtension(ctx, row.MachineID, row.SessionID, live) {
+		if (!ext && live != nil && s.hiddenByDirectory(row.MachineID, *live)) ||
+			s.directionSessionHidden(ctx, row.SessionID, live, private) {
 			continue
 		}
 		visible = append(visible, row)
@@ -224,20 +190,20 @@ func (tb *treeBuild) treeConversationNames(ctx context.Context, cfg Settings, or
 	if len(wanted) == 0 {
 		return nil
 	}
-	archived, err := tb.s.archiveSnapshot(ctx)
+	archived, err := tb.s.archive().Snapshot(ctx)
 	if err != nil {
 		tb.result.partial = true
 		return nil
 	}
 	for id := range wanted {
-		if archived[id] != nil {
+		if archived.Has(id) {
 			delete(wanted, id)
 		}
 	}
-	titles, _ := tb.s.conversationTitles()
+	titles, _ := tb.s.titles.Snapshot()
 	machines := []string{cfg.MachineID, cfg.MainMachineID}
 	for _, id := range slices.Sorted(maps.Keys(wanted)) {
-		machines = append(machines, origins[id].MachineID, titles[id].machine)
+		machines = append(machines, origins[id].MachineID, titles[id].MachineID())
 	}
 	for _, id := range tb.leads {
 		if d := tb.s.directionOf(id); d != nil && d.Outside == nil {
@@ -245,11 +211,11 @@ func (tb *treeBuild) treeConversationNames(ctx context.Context, cfg Settings, or
 		}
 	}
 	machines = append(machines, look.ListedMachines()...)
-	for _, m := range tb.s.fleetMachines() {
+	for _, m := range tb.s.listFleetMachines(true) {
 		machines = append(machines, m.ID)
 	}
 	return look.ConversationNames(ctx, wanted, machines, tb.s.canonical,
-		func(machine string) { look.computerState(machine) }, func(id string) string { return titles[id].title })
+		func(machine string) { look.computerState(machine) }, func(id string) string { return titles[id].Title() })
 }
 
 // directionRules is what places sessions besides the book and the recorded openers, read once per answer: the
@@ -341,14 +307,10 @@ func directionKeyOrder(a, b [2]string) int { return convpins.DirectionKeyOrder(a
 // directionDeleted are the deleted assistant conversations, by canonical computer and id: the deletion record read
 // once, whichever computer a conversation was on.
 func (s *Service) directionDeleted(ctx context.Context) (map[[2]string]bool, error) {
-	b := &s.deletedConversations
-	b.mu.Lock()
-	if err := s.loadDeletedConversations(ctx); err != nil {
-		b.mu.Unlock()
+	rows, err := s.deletedConversationRows(ctx)
+	if err != nil {
 		return nil, err
 	}
-	rows := slices.Collect(maps.Values(b.rows))
-	b.mu.Unlock()
 	out := make(map[[2]string]bool, len(rows))
 	for _, row := range rows {
 		out[[2]string{s.canonical(row.Machine), row.ID}] = true
@@ -375,9 +337,9 @@ func (s *Service) directionHeld(ctx context.Context, rules directionRules, recor
 
 type directionLook struct {
 	*sidebar.DirectionLookup
-	s        *Service
-	computer map[string]directionComputer
-	treeRows bool
+	s            *Service
+	computer     map[string]directionComputer
+	includeAgent bool
 }
 
 // directionComputer is how a computer stands for the sessions on it. state is "" when it is one of this manager's
@@ -397,10 +359,10 @@ func newDirectionLook(s *Service, tb *treeBuild) *directionLook {
 	}
 	archived := func(ctx context.Context, machine, id string) bool {
 		row, ok, _ := s.archivedRow(ctx, machine, id)
-		return ok && row.Archived || s.isArchived(id)
+		return ok && row.Archived || s.archive().Has(id)
 	}
 	lookup := sidebar.NewDirectionLookup(rows, listed, s.sessions, s.directionSessionInfo, archived, ErrNoDevice)
-	return &directionLook{DirectionLookup: lookup, s: s, computer: map[string]directionComputer{}, treeRows: tb != nil}
+	return &directionLook{DirectionLookup: lookup, s: s, computer: map[string]directionComputer{}, includeAgent: tb != nil}
 }
 
 // wake is the earliest time after now a computer asked stops being shown as before (zero: none will): what places
@@ -437,6 +399,8 @@ func (s *Service) computerState(machine string) directionComputer {
 		switch {
 		case !ok:
 			c.state = standingComputerRemoved
+		case d.StatusTimedOut && !d.Reachable:
+			c.state = sidebar.ListUnknown
 		case !d.Online && !d.Reachable:
 			c.state = standingComputerOffline
 		}
@@ -449,7 +413,7 @@ func (s *Service) computerState(machine string) directionComputer {
 
 // sessionRows are the placed sessions' rows by direction, in computer and session order.
 func (l *directionLook) sessionRows(ctx context.Context, placed []directionCandidate) map[string][]directionSession {
-	titles, _ := l.s.conversationTitles()
+	titles, _ := l.s.titles.Snapshot()
 	groups := map[string][]directionSession{}
 	for _, c := range placed {
 		state, live, found, deleted := l.Standing(ctx, c.machine, c.session, func(machine string) (string, bool) {
@@ -460,11 +424,11 @@ func (l *directionLook) sessionRows(ctx context.Context, placed []directionCandi
 			continue
 		}
 		if state == "" {
-			state = triageStateOf(live)
+			state = todoruntime.ShownState(live)
 		}
 		at := c.at.UTC()
 		row := directionSession{MachineID: c.machine, SessionID: c.session, Title: c.title, Source: c.source, At: &at, State: state}
-		if l.treeRows {
+		if l.includeAgent {
 			row.Agent = live.Agent
 			row.Assistant = c.source == directionSourceLeader && live.Assistant
 		}
@@ -472,45 +436,12 @@ func (l *directionLook) sessionRows(ctx context.Context, placed []directionCandi
 			row.Title = live.Title
 		}
 		if row.Title == "" {
-			row.Title = titles[c.session].title
+			row.Title = titles[c.session].Title()
 		}
 		groups[c.direction] = append(groups[c.direction], row)
 	}
 	convpins.DirectionSortSessions(groups, func(s directionSession) [2]string { return [2]string{s.MachineID, s.SessionID} })
 	return groups
-}
-
-// directionEndedTasks uses v2 board attribution, including historical directions. A failed start still waiting for
-// its owner is open.
-func (tb *treeBuild) directionEndedTasks(direction, title, before string, limit int) (page []directionEndedTask, more, ok bool) {
-	filter := strings.ToLower(strings.TrimSpace(title))
-	var all []directionEndedTask
-	for _, id := range slices.Sorted(maps.Keys(tb.todos)) {
-		t := tb.todos[id].Todo
-		if tb.effectiveDirs[t.ID] != direction || t.DoneAt == nil && t.CancelledAt == nil || !t.closedForGood() && t.CancelledAt == nil {
-			continue
-		}
-		if filter != "" && !strings.Contains(strings.ToLower(t.Title), filter) {
-			continue
-		}
-		end := t.DoneAt
-		state := "done"
-		if t.Cancelled() {
-			state = "cancelled"
-		}
-		if t.CancelledAt != nil {
-			end = t.CancelledAt
-		}
-		row := directionEndedTask{ID: t.ID, Title: t.Title, State: state, DoneAt: t.DoneAt, CancelledAt: t.CancelledAt}
-		if end != nil {
-			row.end = *end
-		}
-		all = append(all, row)
-	}
-	slices.SortFunc(all, func(a, b directionEndedTask) int {
-		return cmp.Or(b.end.Compare(a.end), cmp.Compare(a.ID, b.ID))
-	})
-	return convpins.DirectionSlicePage(all, before, limit, func(t directionEndedTask) string { return t.ID })
 }
 
 func (tb *treeBuild) directionTreeSessionRows(groups map[string][]directionSession, tree directionTree) {
@@ -531,4 +462,74 @@ func (tb *treeBuild) directionTreeSessionRows(groups map[string][]directionSessi
 		func(s directionSession) [2]string { return [2]string{s.MachineID, s.SessionID} },
 		func(s directionSession) bool { return s.State == proto.StateWorking || s.State == proto.StateNeedsYou },
 	)
+}
+
+func (s *Service) toolDirectionGet(ctx context.Context, self string, args json.RawMessage, allowWorkspaces bool) (string, error) {
+	cfg := s.settings(ctx)
+	id, err := convpins.DirectionGetID(args, self, cfg.Main, func(id string) bool { return s.isLeader(ctx, id) })
+	if err != nil {
+		return "", err
+	}
+	d, known, ok := s.directionSnapshot(ctx, id)
+	if !ok {
+		return "", errDirectionUnavailable
+	}
+	private := func(space string) bool {
+		return s.privateSupervisor(ctx, space) || s.trackPolicy(ctx, space).DeniesMainRead()
+	}
+	seat, _ := s.activeSupervisor(ctx, id)
+	if (!known && !s.isLeader(ctx, id)) || s.directionHidden(ctx, id, d, known, private) ||
+		(seat.IsSpace() && private(seat.Space)) || (d.Outside != nil && s.noticePrivate(ctx, "", id)) {
+		return "", convpins.ErrDirectionDenied
+	}
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return "", err
+	}
+	names := s.todoDirectionLabels(ctx, cfg)
+	project := cmp.Or(d.Project, s.directions.projects.Project(ctx, s.store(), id))
+	name := cmp.Or(names[id], s.leaderNames(ctx, []string{id})[id])
+	out := convpins.NewDirectionOverview(id, name, project, d.Notes, d.AutoReviewPolicy, d.EndedAt)
+	out.SetProgress(d.Progress)
+	if d.Project != "" {
+		if kb, err := s.knowledge.Get(ctx); err == nil && kb != nil {
+			if p, ok := kbProjectBySlug(kb, d.Project); ok {
+				out.ProjectDirs(p.Dirs, private)
+			}
+		}
+	}
+	out.SetProjectWorkspaces(s.knowledge.ProjectWorkspaces(ctx, project, allowWorkspaces))
+	sessions, err := s.directionReadSessions(ctx, cfg, id, false, private)
+	if err != nil {
+		return "", err
+	}
+	for _, r := range sessions {
+		out.AddSession(r.MachineID, r.SessionID, r.Title, r.Agent, r.Assistant, r.State, r.Source)
+	}
+	all := s.directionTreeTodos()
+	tb := s.directionOwners(all)
+	dirs := tb.resolveEffectiveDirections(all, names)
+	var ids []string
+	for _, t := range all {
+		if dirs[t.ID] == id && !t.closedForGood() && !t.Cancelled() {
+			ids = append(ids, t.ID)
+		}
+	}
+	verdicts := s.todoVerdictsFor(ctx, ids, nil, nil, func(p sceneuse.TrackPolicy) bool { return p.DeniesMainRead() || p.HidesFromExtensions() })
+	for _, key := range ids {
+		t := tb.todos[key]
+		if v, ok := verdicts[key]; !ok || v != todoShown {
+			continue
+		}
+		if space, ok := s.anchorTodoSpace(ctx, t.ID); !ok || private(space) {
+			continue
+		}
+		if !out.AddTask(t.ID, t.Title, cmp.Or(string(t.Phase), t.Stage, "unknown"),
+			t.PRURL, string(observedRepositoryTaskLinkState(t.Todo, t.PRURL))) {
+			break
+		}
+	}
+	if err := out.Deliveries(ctx, s.openTodoRepositories, s.listTaskLinks); err != nil {
+		return "", err
+	}
+	return out.Result(ctx, s.schedule(), s.location(ctx), private)
 }

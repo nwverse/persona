@@ -44,7 +44,7 @@ object SpatialDeskPresetsModel {
     /** Ranks active, online, non-archived agent sessions on online machines: NeedsYou -> Working -> most recently updated. */
     fun prioritizedAgentSessions(state: SpatialUiState): List<Session> {
         val pendingRemovals = state.agentLifecycle.pendingRemovals
-        val onlineMachineIds = state.machines.asSequence().filter { it.online }.map { it.id }.toHashSet()
+        val onlineMachineIds = state.onlineMachineIds
         return state.sessions
             .asSequence()
             .filter {
@@ -80,20 +80,39 @@ object SpatialDeskPresetsModel {
             .toList()
     }
 
-    /** Computes the safe spatial desk layout plan for a built-in [preset] against current [state]. */
-    fun planFor(
-        preset: SpatialDeskPresetKind,
-        state: SpatialUiState,
-    ): SpatialDeskPresetPlan {
-        val agents = prioritizedAgentSessions(state)
-        val hasVisibleNeedsYouAgent = state.agentSessions.any(state::isSessionNeedsYou)
-        val onlineMachines = state.machines.filter { it.online }
-        val onlineScreenMachine = state.activeRemoteScreenMachineId
-            ?.let { id -> onlineMachines.firstOrNull { it.id == id } }
-            ?: RemoteScreenTargets.defaultMachine(onlineMachines)
-        val activeAssistantKey = state.activeAssistantSession?.takeIf { !it.archived }?.key
-            ?: state.assistantSessions.firstOrNull { !it.archived }?.key
+    /** The selector previews the same plans as activation, ranking the live roster only once. */
+    internal fun previewPlans(state: SpatialUiState): Map<SpatialDeskPresetKind, SpatialDeskPresetPlan> {
+        val targets = resolveTargets(state)
+        return SpatialDeskPresetKind.entries.associateWith { targets.plan(it) }
+    }
 
+    /** Always resolve again on activation. A preview never authorizes opening a stale session. */
+    fun planFor(preset: SpatialDeskPresetKind, state: SpatialUiState): SpatialDeskPresetPlan =
+        resolveTargets(state).plan(preset)
+
+    private class Targets(
+        val agents: List<Session>,
+        val hasVisibleNeedsYouAgent: Boolean,
+        val onlineScreenMachine: Machine?,
+        val activeAssistantKey: SessionKey?,
+    )
+
+    private fun resolveTargets(state: SpatialUiState) = Targets(
+        agents = prioritizedAgentSessions(state),
+        hasVisibleNeedsYouAgent = state.agentSessions.any(state::isSessionNeedsYou),
+        onlineScreenMachine = if (!state.screenShareAllowed) {
+            null
+        } else {
+            state.activeRemoteScreenMachineId
+                ?.let { id -> state.machineById[id]?.takeIf { it.online } }
+                ?: state.firstOnlineScreenSharingMachine
+                ?: state.firstOnlineMachine
+        },
+        activeAssistantKey = state.activeAssistantSession?.takeIf { !it.archived }?.key
+            ?: state.assistantSessions.firstOrNull { !it.archived }?.key,
+    )
+
+    private fun Targets.plan(preset: SpatialDeskPresetKind): SpatialDeskPresetPlan {
         return when (preset) {
             SpatialDeskPresetKind.Focus -> SpatialDeskPresetPlan(
                 preset = preset,
@@ -138,7 +157,7 @@ object SpatialDeskPresetsModel {
         overviewOpen: Boolean = state.overviewWindowOpen,
     ): SpatialWorkspaceSnapshot {
         val pendingRemovals = state.agentLifecycle.pendingRemovals
-        val onlineMachineIds = state.machines.asSequence().filter { it.online }.map { it.id }.toHashSet()
+        val onlineMachineIds = state.onlineMachineIds
         val validSessionKeys = state.sessions
             .filter {
                 !it.assistant &&
@@ -168,7 +187,7 @@ object SpatialDeskPresetsModel {
             detachedAgentKeys = detached,
             sidebarCollapsed = state.sidebarCollapsed,
             activeAssistantSessionKey = activeAssistantKey,
-            selectedMachineId = state.selectedMachineFilterId?.takeIf { id -> state.machines.any { it.id == id } },
+            selectedMachineId = state.selectedMachineFilterId?.takeIf { id -> id in state.machineById },
             agentFilter = state.agentFilter,
             activePreset = state.activeDeskPreset,
             primaryDestination = state.primaryDestination,

@@ -42,25 +42,25 @@ func (p workspaceOrchestrationPort) Hierarchy(ctx context.Context, task modapi.W
 		return modapi.WorkspaceHierarchy{}, p.readError(err)
 	}
 	id := strings.TrimSpace(task.String())
-	parent, rows, ids := s.todos.workspaceHierarchyRows(id)
+	parent, ids := s.todos.workspaceHierarchyRows(id)
 	if ids == nil {
 		return modapi.WorkspaceHierarchy{}, db.ErrTodoNotFound
 	}
 	out := modapi.WorkspaceHierarchy{
 		WorkspaceHierarchyLink: workspaceHierarchyLink(id, parent),
-		Children:               make([]modapi.WorkspaceTaskID, 0, len(rows)-1),
+		Children:               make([]modapi.WorkspaceTaskID, 0, len(ids)-1),
 	}
-	if len(rows) == 1 {
+	if len(ids) == 1 {
 		return out, nil
 	}
 	cfg, _ := s.settingsLastGood(ctx)
-	rows, err := s.hydrateTodoReadRows(ctx, rows, false, false, ids, zoneOf(cfg.Timezone))
+	rows, err := s.collectTodoReadRows(ctx, false, false, ids, zoneOf(cfg.Timezone))
 	if err != nil {
 		return modapi.WorkspaceHierarchy{}, p.readError(err)
 	}
 	// VisitReadRows clears Steps in visitOwn, so projecting the neighborhood gives projected.tasks
 	// the same per-task Core summaries as GET /api/v1/tasks.
-	projected := s.projectTodoReads(ctx, rows, s.todoViewNow(), s.todoSupersededFor(rows, s.todoViewNow()), cfg, true, false)
+	projected := s.projectTodoReads(ctx, rows, s.viewBook.Now(), s.todoSupersededFor(rows, s.viewBook.Now()), cfg, true, false)
 	if projected.err != nil {
 		return modapi.WorkspaceHierarchy{}, p.readError(projected.err)
 	}
@@ -80,15 +80,14 @@ func (p workspaceOrchestrationPort) Hierarchy(ctx context.Context, task modapi.W
 	return out, nil
 }
 
-func (b *todoBook) workspaceHierarchyRows(id string) (string, []listedTodo, map[string]bool) {
+func (b *todoBook) workspaceHierarchyRows(id string) (string, map[string]bool) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	task := b.todos[id]
 	if task == nil {
-		return "", nil, nil
+		return "", nil
 	}
-	ids := b.todoNeighborIDsLocked(task)
-	return task.PartOf, b.copyTodoReadRowsLocked(ids), ids
+	return task.PartOf, b.todoNeighborIDsLocked(task)
 }
 
 func (p workspaceOrchestrationPort) SetParent(ctx context.Context, task, parent modapi.WorkspaceTaskID) (modapi.WorkspaceHierarchyLink, error) {

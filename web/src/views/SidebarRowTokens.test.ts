@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 // (docs/apple/sidebar.md, #1647): the same size in every language.
 const source = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
 // The sidebar's source is Sidebar.tsx and the files split out of it.
-const sidebar = ["./shell/navigation/Sidebar.tsx", "./SidebarParts.tsx", "./shell/navigation/SidebarRows.tsx", "./SidebarTree.tsx", "./shell/navigation/SidebarRail.tsx"].map(source).join("\n");
+const sidebar = ["./shell/navigation/Sidebar.tsx", "./SidebarAtoms.tsx", "./SidebarParts.tsx", "./shell/navigation/SidebarRows.tsx", "./SidebarTree.tsx", "./shell/navigation/SidebarRail.tsx"].map(source).join("\n");
 const css = source("../styles.css");
 
 // A sidebar row: a row with the sidebar's row corner (rounded-row) and horizontal inset, or one that presses (active:scale): where a fold
@@ -27,7 +27,7 @@ describe("sidebar row tokens", () => {
     const rows = rowClasses.filter((c) => /\bflex\b/.test(c));
     expect(rows.length).toBeGreaterThanOrEqual(6); // the Automatic chats rows went with #4331; the main chat is an icon now
     for (const c of rows) {
-      expect(c, c).toMatch(/\bsidebar-row\b/);
+      expect(c, c).toMatch(/\bsidebar-row(?![\w-])/);
       expect(c, c).not.toMatch(/\bpy-/);
     }
   });
@@ -36,7 +36,7 @@ describe("sidebar row tokens", () => {
     expect(containers.length).toBeGreaterThan(0);
     for (const c of containers) {
       // a touch pointer's min-h-11 is the rows' own tap size; a padding or a height of its own would change the row's
-      expect(c, c).not.toMatch(/(^|\s)(py-|h-\d)|\bsidebar-row\b/);
+      expect(c, c).not.toMatch(/(^|\s)(py-|h-\d)|\bsidebar-row(?![\w-])/);
     }
   });
 

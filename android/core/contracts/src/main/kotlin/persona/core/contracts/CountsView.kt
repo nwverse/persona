@@ -50,6 +50,7 @@ fun parseCountsView(element: JsonElement?): CountsView? {
         if (key !in countsObj) continue
         val entry = countsObj[key] as? JsonObject ?: return null
         if (parseNonNegativeInt(entry["n"]) == null) return null
+        if ("bot_homes" in entry && parseNonNegativeInt(entry["bot_homes"]) == null) return null
         if ("more" in entry && parseNonNegativeInt(entry["more"]) == null) return null
         if ("keys" in entry && entry["keys"] !is JsonArray) return null
         if ("held" in entry && entry["held"] !is JsonArray) return null

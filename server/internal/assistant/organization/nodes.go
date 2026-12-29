@@ -370,6 +370,9 @@ func (b *organizationBuild) machineAvailability(machine string) orgAvailability 
 	}
 	shownUntil := time.Time{}
 	fleet, shownUntil, previousConn, currentConn, sample, silent := b.s.MachineFreshness(machine, device, b.now)
+	if device.StatusTimedOut && !device.Reachable {
+		return orgObserved(orgUnknown, "machine_status_timeout", "devices_list", nil)
+	}
 	if !device.Online && !device.Reachable && shownUntil.IsZero() {
 		return orgObserved(orgOffline, "machine_offline", "devices_list", nil)
 	}
@@ -393,12 +396,19 @@ func (b *organizationBuild) machineAvailability(machine string) orgAvailability 
 	if sample == nil {
 		return orgObserved(orgUnknown, "no_current_node_evidence", "machine_metrics", nil)
 	}
-	at := time.Unix(sample.T, 0)
+	at := sample.ObservedAt()
+	if at.IsZero() {
+		return orgObserved(orgUnknown, "no_current_node_evidence", "machine_metrics", nil)
+	}
 	age := b.now.Sub(at)
 	if age < 0 {
-		return orgObserved(orgUnknown, "metrics_clock_in_future", "machine_metrics", orgTime(at))
+		if !sample.ReceivedAt.IsZero() {
+			age = 0
+		} else {
+			return orgObserved(orgUnknown, "metrics_clock_in_future", "machine_metrics", orgTime(at))
+		}
 	}
-	if at.Unix() <= currentConn.Unix() {
+	if at.Before(currentConn) || sample.ReceivedAt.IsZero() && at.Unix() <= currentConn.Unix() {
 		return orgObserved(orgStale, "metrics_before_current_connection", "machine_metrics", orgTime(at))
 	}
 	if age > admissionSampleFresh {

@@ -6,7 +6,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../i18n";
 import type { LauncherModels } from "./launcher-models";
-import { currentModelRow, defaultRunsName, forgetModel, mainDefault, modelLabel, modelList, pillView, readAssistantLaunchers, readMainDefault, readModels, sessionModelHost, sessionSwitches, type ModelList } from "./session-models";
+import { currentModelRow, defaultRunsName, mainDefault, modelLabel, modelList, pillView, readAssistantLaunchers, readMainDefault, readModels, sessionModelHost, sessionSwitches, type ModelList } from "./session-models";
+import { forgetModel } from "./session-model-more";
 import { pickPlan, sessionPanel, speedStep } from "./session-panel";
 import type { Launcher, Session } from "./types";
 
@@ -147,8 +148,7 @@ describe("the providers of an Agent's chat", () => {
     expect(state.recommended).toEqual(["cx"]);
     expect(state.busy).toBeUndefined();
     expect(pickPlan(s, { provider: "cx", model: "beta/gpt-5-pro", effort: "xhigh" }, () => multiCodex)).toEqual([
-      { model: "beta/gpt-5-pro" },
-      { effort: "xhigh" },
+      { model: "beta/gpt-5-pro", effort: "xhigh" },
     ]);
   });
 });
@@ -525,7 +525,7 @@ describe("reading the lists", () => {
     await flush();
     await answer(path, json({ code: "internal", error: "private detail", user_message: "Gemini HTTP 404" }, 502));
     await first;
-    expect(result()).toEqual({ error: expect.stringContaining("Gemini HTTP 404") });
+    expect(result()).toEqual({ error: expect.stringContaining("Gemini HTTP 404"), errorCode: "internal" });
     const retry = lookup();
     await flush();
     expect(result().loading).toBe(true);
@@ -533,6 +533,24 @@ describe("reading the lists", () => {
     await answer(path, json(list));
     await retry;
     expect(result()).toEqual({ list });
+  });
+
+  it("propagates claude_missing errorCode on a 409 catalog refusal and clears it on success", async () => {
+    const opts = { purpose: "assistant" } as const;
+    const path = "/machines/m-missing/launchers/claude/models";
+    const first = readModels("m-missing", "claude", opts);
+    await flush();
+    await answer(path, json({ code: "claude_missing", error: "这台电脑上还没装 Claude Code。", action: "install_claude", retryable: false }, 409));
+    await first;
+    expect(modelList("m-missing", "claude", "assistant")).toEqual({
+      error: "这台电脑上还没装 Claude Code。",
+      errorCode: "claude_missing",
+    });
+    const retry = readModels("m-missing", "claude", { ...opts, refresh: true });
+    await flush();
+    await answer(path, json(claudeList));
+    await retry;
+    expect(modelList("m-missing", "claude", "assistant")).toEqual({ list: claudeList });
   });
 
   it("keeps the previous list and reports a failed manual refresh", async () => {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/histguard"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
@@ -23,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/timelinewire"
 	"github.com/nwverse/persona/server/internal/transcript"
 	"golang.org/x/sync/singleflight"
 )
@@ -63,6 +65,7 @@ type conversationHistoryBook struct {
 	mu               sync.Mutex
 	now              func() time.Time
 	wake             chan struct{}
+	wakeDiff         conversationhistory.SessionWakeTracker
 	changes, checked map[searchKey]uint64
 	probed           map[searchKey]time.Time
 	retry            map[searchKey]historyRetry
@@ -225,25 +228,36 @@ func (c *Component) historyAfter(ctx context.Context, machine, sid string, after
 // Params are a session.items (and session.item, session.image, assistant.handoff) call's parameters as durable history
 // reads them.
 type Params struct {
-	SessionID          string   `json:"session_id"`
-	ItemID             string   `json:"item_id"`
-	Preview            int      `json:"preview"`
-	IncludeBeforeClear bool     `json:"include_before_clear"`
-	Before             *int     `json:"before_seq"`
-	After              *int     `json:"after_seq"`
-	From               *int     `json:"from_seq"`
-	Through            *int     `json:"through_seq"`
-	Limit              int      `json:"limit"`
-	Turns              int      `json:"turns"`
-	LazyImages         bool     `json:"lazy_images"`
-	SkipBackground     bool     `json:"skip_background"` // assistant.handoff: leave the background rounds out of the recent messages (prompts.BackgroundRounds)
-	FoldWork           bool     `json:"fold_work"`
-	Strict             bool     `json:"strict_read"`
-	UserInputs         bool     `json:"user_inputs"`
-	MetaOnly           bool     `json:"meta_only"`
-	Highlights         bool     `json:"highlights"`
-	PendingToolUseIDs  []string `json:"pending_tool_use_ids,omitempty"`
-	StarredItemIDs     []string `json:"starred_item_ids,omitempty"`
+	SessionID          string `json:"session_id"`
+	ItemID             string `json:"item_id"`
+	Preview            int    `json:"preview"`
+	IncludeBeforeClear bool   `json:"include_before_clear"`
+	Before             *int   `json:"before_seq"`
+	After              *int   `json:"after_seq"`
+	From               *int   `json:"from_seq"`
+	Through            *int   `json:"through_seq"`
+	Limit              int    `json:"limit"`
+	Turns              int    `json:"turns"`
+	LazyImages         bool   `json:"lazy_images"`
+	SkipBackground     bool   `json:"skip_background"` // assistant.handoff: leave the background rounds out of the recent messages (prompts.BackgroundRounds)
+	FoldWork           bool   `json:"fold_work"`
+	FoldBackground     bool   `json:"fold_background"`
+	// TimelineMeta opts this answer into source-authoritative display metadata. FoldClasses is an optional
+	// comma-separated selection; when present, only those independently movable rounds are compressed.
+	TimelineMeta bool   `json:"timeline_meta,omitempty"`
+	FoldClasses  string `json:"fold_classes,omitempty"`
+	// TurnRawLimit is an internal wider raw-item scan budget forwarded by the logical layer when it combines
+	// segments and folds background rounds itself. It is never an HTTP query parameter.
+	TurnRawLimit      int      `json:"turn_raw_limit,omitempty"`
+	Strict            bool     `json:"strict_read"`
+	UserInputs        bool     `json:"user_inputs"`
+	MetaOnly          bool     `json:"meta_only"`
+	Highlights        bool     `json:"highlights"`
+	PendingToolUseIDs []string `json:"pending_tool_use_ids,omitempty"`
+	// ActivePlanIDs are task_plan receipt ids whose plan is still open and awaiting the owner's Start. The manager
+	// injects them from its live plan state; a client-supplied set can only make folding more conservative.
+	ActivePlanIDs  []string `json:"active_plan_ids,omitempty"`
+	StarredItemIDs []string `json:"starred_item_ids,omitempty"`
 }
 
 // Page is a session.items page, as the source answers it and as durable history serves it.
@@ -264,6 +278,10 @@ type Page struct {
 	// Fallback marks durable history served when the machine is offline or the live source read failed.
 	// The page may lag behind live items.
 	Fallback bool `json:"fallback,omitempty"`
+	// TimelineEntries is present only for a negotiated timeline read and is computed before any display folding.
+	TimelineEntries []timelinewire.TimelineEntryMeta `json:"timeline_entries,omitempty"`
+	// TurnOrigin is the authoritative latest-turn user-input summary emitted by newer nodes on latest turns>0 reads.
+	TurnOrigin *proto.TurnOrigin `json:"turn_origin,omitempty"`
 }
 
 func (p Page) endSeq() int {
@@ -290,6 +308,35 @@ type historyHandoffAnswer struct {
 	} `json:"recent,omitempty"`
 }
 
+// backgroundPendingIDs resolves the O(1) active-card set for a background fold from the root-injected fleet
+// enumeration. applyBackgroundActiveBoundaries adds it to any caller-supplied set; with no injection the fold keeps
+// transcript-intrinsic boundaries plus the caller's IDs.
+func (s *Component) backgroundPendingIDs(machine, sid string) []string {
+	if s.pendingInteractions == nil {
+		return nil
+	}
+	return transcript.PendingToolUseIDsFromInteractions(s.pendingInteractions(machine, sid))
+}
+
+// backgroundOpenPlanIDs resolves the open plan-id set for a background fold from the root-injected plan reader. A nil
+// injection leaves the fold with transcript-intrinsic boundaries only.
+func (s *Component) backgroundOpenPlanIDs(ctx context.Context, machine, sid string) []string {
+	if s.openPlanIDs == nil {
+		return nil
+	}
+	return s.openPlanIDs(ctx, machine, sid)
+}
+
+// applyBackgroundActiveBoundaries unions the manager's authoritative live cards and open plans into the fold params.
+// Both sets use the same additive rule, so a partial caller-supplied pending list cannot hide another active card.
+func (s *Component) applyBackgroundActiveBoundaries(ctx context.Context, machine, sid string, p *Params) {
+	if !p.FoldBackground && !timelineRequested(*p) {
+		return
+	}
+	p.PendingToolUseIDs = append(p.PendingToolUseIDs, s.backgroundPendingIDs(machine, sid)...)
+	p.ActivePlanIDs = append(p.ActivePlanIDs, s.backgroundOpenPlanIDs(ctx, machine, sid)...)
+}
+
 // Answer covers both manager-internal reads and hub-proxied node calls. It
 // leaves live execution and strict source exports on the runtime, and serves
 // user-input indexes from durable history only when coverage is complete and fresh.
@@ -297,6 +344,7 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 	if ctx.Value(histguard.SourceKey{}) != nil || histguard.LiveRead(ctx) || ctx.Value(histguard.InlineViewSourceKey{}) != nil {
 		return nil, false, nil
 	}
+	take, ctx := pageTaker(ctx)
 	if method != assistantwire.DeviceSessionItems && method != assistantwire.DeviceAssistantHandoff && method != "session.item" && method != "session.image" && method != proto.MethodSessionInputPreviews {
 		return nil, false, nil
 	}
@@ -307,6 +355,9 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 	var p Params
 	if json.Unmarshal(raw, &p) != nil || p.SessionID == "" || p.Strict {
 		return nil, false, nil
+	}
+	if p.FoldBackground || timelineRequested(p) {
+		s.applyBackgroundActiveBoundaries(ctx, machine, p.SessionID, &p)
 	}
 	defer func() {
 		if handled && err == nil {
@@ -346,11 +397,17 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 		}
 		return nil, false, nil
 	}
+	// During grace the fleet can be online before its first inventory. Decide
+	// before probing an apparently archived AGY session: that probe is itself
+	// a live session.items RPC and waits for the very connection we lack.
+	reconnecting := h != nil && method == assistantwire.DeviceSessionItems && !frozenCovered && !histguard.HasFrozenSegment(ctx) &&
+		p.Turns > 0 && p.LazyImages && newestHistoryRead(p) &&
+		s.reconnectGrace != nil && s.reconnectGrace(machine)
 	var c proto.Session
 	var listed bool
 	if h != nil {
 		c, listed = s.host.ListedSession(ctx, machine, p.SessionID)
-		if !listed && s.archivedAgyChanged(ctx, st, h) {
+		if !listed && !reconnecting && s.archivedAgyChanged(ctx, st, h) {
 			return nil, false, nil
 		}
 	}
@@ -411,7 +468,7 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 	fresh := true
 	offline := false
 	if h != nil {
-		offline = s.MachineOffline(ctx, machine)
+		offline = reconnecting || s.MachineOffline(ctx, machine)
 		if listed {
 			fresh = c.Rev > 0 && h.Revision == c.Rev && !s.dirty(searchKey{machine, p.SessionID})
 		}
@@ -426,14 +483,16 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 			copied.TailSeq = &end
 			pageHistory = &copied
 		}
-		if pageHistory.TailSeq != nil {
-			if out, coveragePartial, payloadIncomplete, ok := s.historyPage(ctx, st, pageHistory, p, fresh || offline, offline && !frozenCovered); ok {
+		if pageHistory.TailSeq != nil || reconnecting {
+			if page, coveragePartial, payloadIncomplete, ok := s.historyPage(ctx, st, pageHistory, p, fresh || offline, offline && !frozenCovered); ok {
 				if offline && !frozenCovered {
-					out = partialHistoryPage(out)
+					page = partialHistoryPage(page)
 					coveragePartial = true
 				}
-				histguard.RecordPageMeta(ctx, coveragePartial, payloadIncomplete)
-				return out, true, nil
+				if out, err := answerPage(take, page); err == nil {
+					histguard.RecordPageMeta(ctx, coveragePartial, payloadIncomplete)
+					return out, true, nil
+				}
 			}
 		}
 		if !fresh && !offline && !frozenCovered && listed && method == assistantwire.DeviceSessionItems &&
@@ -457,9 +516,11 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 						s.noteDeltaSynced(searchKey{machine, p.SessionID}, res.change, res.revision)
 					}
 					s.startDeltaUpgrade(ctx, st, machine, p.SessionID, h, res)
-					if out, coveragePartial, payloadIncomplete, ok := s.historyPage(ctx, st, h, p, true, false); ok {
-						histguard.RecordPageMeta(ctx, coveragePartial, payloadIncomplete)
-						return out, true, nil
+					if page, coveragePartial, payloadIncomplete, ok := s.historyPage(ctx, st, h, p, true, false); ok {
+						if out, err := answerPage(take, page); err == nil {
+							histguard.RecordPageMeta(ctx, coveragePartial, payloadIncomplete)
+							return out, true, nil
+						}
 					}
 				}
 				// Not enough stored turns coverage: read the full source page below.
@@ -478,7 +539,15 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 	}
 	params := map[string]any{}
 	_ = json.Unmarshal(raw, &params)
-	delete(params, "fold_work") // persist source blocks, never display folds
+	delete(params, "fold_work")       // persist source blocks, never display folds
+	delete(params, "fold_background") // persist raw rounds, never display the background placeholder
+	delete(params, timelinewire.MetaQuery)
+	delete(params, timelinewire.FoldClassesQuery)
+	// The source node needs the larger internal raw scan budget to cross dozens of compressed patrol rounds in one
+	// turns request; the manager folds the raw page afterwards. Unknown to older nodes, which keep the 2000 default.
+	if (p.FoldBackground || p.FoldClasses != "") && p.Turns > 0 && p.After == nil && p.Through == nil && p.Before == nil {
+		params["turn_raw_limit"] = transcript.BackgroundRawScanLimit
+	}
 	sourceRevision := int64(0)
 	if current, known := s.host.ListedSession(ctx, machine, p.SessionID); known {
 		sourceRevision = current.Rev
@@ -489,10 +558,11 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 			return nil, true, ctx.Err()
 		}
 		if h != nil && (fresh || offline) {
-			if out, _, payloadIncomplete, ok := s.historyPage(ctx, st, h, p, true, true); ok {
-				out = partialHistoryPage(out)
-				histguard.RecordPageMeta(ctx, true, payloadIncomplete)
-				return out, true, nil
+			if page, _, payloadIncomplete, ok := s.historyPage(ctx, st, h, p, true, true); ok {
+				if out, err := answerPage(take, partialHistoryPage(page)); err == nil {
+					histguard.RecordPageMeta(ctx, true, payloadIncomplete)
+					return out, true, nil
+				}
 			}
 		}
 		if h != nil && !fresh && !offline {
@@ -507,15 +577,85 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 	case <-time.After(historyStoreWait):
 	case <-ctx.Done():
 	}
-	source.Items = FinalizeItems(source.Items, p)
-	out, err := json.Marshal(source)
+	out, err := answerPage(take, FinalizePage(source, p))
 	return out, true, err
 }
 
-// FinalizeItems folds the work and strips the image data of a page's items as p asks.
+// FinalizePage projects timeline metadata from the raw page and then applies the legacy display transforms. The
+// metadata is computed before folding so its anchors still describe the source round. Unnegotiated pages never gain
+// a field or change their item behavior.
+func FinalizePage(page Page, p Params) Page {
+	tailTruncated := pageTailTruncated(page, p)
+	if timelineRequested(p) {
+		opts := backgroundFoldOptions(page.Items, p).WithPageTailTruncated(tailTruncated)
+		page.TimelineEntries = transcript.TimelineEntries(page.Items, opts)
+	}
+	if p.LazyImages && page.TurnOrigin != nil {
+		page.TurnOrigin = withoutTurnOriginImageData(page.TurnOrigin)
+	}
+	page.Items = finalizeItems(page.Items, p, tailTruncated)
+	return page
+}
+
+// pageTailTruncated reports that newer items beyond the loaded page were not part of this read, so its final round
+// cannot claim a stable complete range. A forward cursor is likewise not an ordinary latest-tail read.
+func pageTailTruncated(page Page, p Params) bool {
+	return page.MoreAfter || page.More || p.Before != nil && *p.Before > 0 || p.Through != nil || p.After != nil
+}
+
+func timelineRequested(p Params) bool {
+	return p.TimelineMeta || p.FoldClasses != ""
+}
+
+func backgroundFoldOptions(items []proto.Item, p Params) transcript.BackgroundFoldOptions {
+	return transcript.NewBackgroundFoldOptions(p.PendingToolUseIDs, transcript.TailRoundLive(items)).
+		WithActivePlanIDs(p.ActivePlanIDs)
+}
+
+func selectedFoldClasses(raw string) map[timelinewire.TimelineEntryClass]bool {
+	if raw == "" {
+		return nil
+	}
+	selected := map[timelinewire.TimelineEntryClass]bool{}
+	for _, part := range strings.Split(raw, ",") {
+		class := timelinewire.TimelineEntryClass(strings.TrimSpace(part))
+		if class.Valid() && class != timelinewire.TimelineEntryClassUnknown && class != timelinewire.TimelineEntryClassProtected {
+			selected[class] = true
+		}
+	}
+	return selected
+}
+
+// FinalizeItems folds the work and strips the image data of a page's items as p asks. Background folding runs first
+// across whole rounds, so a background placeholder never leaves nested in-turn folds behind; ordinary real-user
+// turns then go through the existing FoldWork rules unchanged.
 func FinalizeItems(items []proto.Item, p Params) []proto.Item {
+	return finalizeItems(items, p, pageTailTruncated(Page{}, p))
+}
+
+func finalizeItems(items []proto.Item, p Params, tailTruncated bool) []proto.Item {
+	if models := transcript.ReplyTurnModels(items); len(models) > 0 {
+		items = slices.Clone(items)
+		for i := range items {
+			if model := models[items[i].ID]; model != "" {
+				items[i].TurnModel = model
+			}
+		}
+	}
+	latest := p.Before == nil || *p.Before <= 0
+	if (p.FoldBackground || p.FoldClasses != "") && p.After == nil && p.Through == nil && !p.Strict {
+		opts := backgroundFoldOptions(items, p).WithPageTailTruncated(tailTruncated)
+		// A round still running, or cut off by the page's end, may yet finish silently: its latest words stay unmarked.
+		settled := !tailTruncated && !transcript.TailRoundLive(items)
+		if p.FoldClasses != "" {
+			items = transcript.FoldBackgroundSelected(items, opts, selectedFoldClasses(p.FoldClasses))
+		} else {
+			items = transcript.FoldBackground(items, opts)
+		}
+		items = transcript.MarkFormalReplies(items, settled)
+	}
 	if p.FoldWork && p.After == nil && p.Through == nil {
-		if p.Before == nil || *p.Before <= 0 {
+		if latest {
 			items = transcript.FoldWorkLatest(items)
 		} else {
 			items = transcript.FoldWork(items)
@@ -550,6 +690,7 @@ func (c *Component) SharedRead(ctx context.Context, machine string, params map[s
 		return read, err
 	}, func(shared Page) Page {
 		shared.Items = slices.Clone(shared.Items) // folded and stripped per request afterwards
+		shared.TurnOrigin = shared.TurnOrigin.Clone()
 		return shared
 	})
 }
@@ -629,25 +770,22 @@ func (c *Component) MarkChanged(machine, sid string) {
 	c.history.mu.Unlock()
 }
 
-func partialHistoryPage(raw json.RawMessage) json.RawMessage {
-	var page Page
-	if json.Unmarshal(raw, &page) != nil {
-		return raw
-	}
+func partialHistoryPage(page Page) Page {
 	page.Partial = true
 	page.Fallback = true
-	out, err := json.Marshal(page)
-	if err != nil {
-		return raw
-	}
-	return out
+	page.TurnOrigin = nil
+	return page
 }
 
-// MachineOffline says whether machine is neither online nor reachable; false for a machine the hub does not list.
+// MachineOffline says whether machine is neither online nor reachable; false for a machine the hub does not list. A
+// connected machine needs no question to the hub: every durable read of its conversations asks this.
 func (c *Component) MachineOffline(ctx context.Context, machine string) bool {
+	if c.connected != nil && c.connected(machine) {
+		return false
+	}
 	for _, d := range c.host.DeviceList(ctx) {
 		if d.ID == machine {
-			return !d.Online && !d.Reachable
+			return !d.Online && !d.Reachable && !d.StatusTimedOut
 		}
 	}
 	return false
@@ -670,11 +808,11 @@ func historyItem(row logwire.Item, h *db.ConversationHistory) proto.Item {
 	return it
 }
 
-func (c *Component) historyPage(ctx context.Context, st PageStore, h *db.ConversationHistory, p Params, fresh, allowPartial bool) (out json.RawMessage, coveragePartial, payloadIncomplete, ok bool) {
+func (c *Component) historyPage(ctx context.Context, st PageStore, h *db.ConversationHistory, p Params, fresh, allowPartial bool) (page Page, coveragePartial, payloadIncomplete, ok bool) {
 	unknownTail := h.TailSeq == nil
 	if unknownTail {
 		if !fresh || len(h.Coverage) == 0 {
-			return nil, false, false, false
+			return Page{}, false, false, false
 		}
 		copy := *h
 		end := h.Coverage[len(h.Coverage)-1].Through
@@ -684,11 +822,11 @@ func (c *Component) historyPage(ctx context.Context, st PageStore, h *db.Convers
 	// Any source change may be a rewind, even when the file grew. Verify the
 	// generation before using old ranges; offline fallback is explicitly partial.
 	if !fresh {
-		return nil, false, false, false
+		return Page{}, false, false, false
 	}
 	from, through, newest, validWindow := histguard.PageWindow(*h.TailSeq, p.After, p.From, p.Through, p.Before)
 	if !validWindow {
-		return nil, false, false, false
+		return Page{}, false, false, false
 	}
 	var span *logwire.Range
 	for _, r := range h.Coverage {
@@ -701,32 +839,66 @@ func (c *Component) historyPage(ctx context.Context, st PageStore, h *db.Convers
 		}
 	}
 	if span == nil {
-		return nil, false, false, false
+		return Page{}, false, false, false
 	}
 	requestedFrom, requestedThrough := from, through
 	from, through = max(from, span.From), min(through, span.Through)
+	backgroundScan := p.FoldBackground && p.Turns > 0 && newest
 	limit := histguard.LogicalPageLimit(p.Through != nil, p.After != nil, p.Turns, p.Limit)
-	read, cancel := c.DurableRead(ctx)
+	if backgroundScan {
+		// Background compression spends one output slot per whole patrol round, so the internal raw scan needs the
+		// full bounded allowance (up to the store's 10000-row cap) to cross 29+ rounds.
+		limit = transcript.BackgroundRawScanLimit
+		if p.TurnRawLimit > 0 && p.TurnRawLimit <= transcript.BackgroundRawScanLimit {
+			limit = p.TurnRawLimit
+		}
+	}
+	read, cancel := c.DurableRead(logread.WithHistoryPageSource(ctx, logread.HistoryPageSourcePage()))
+	if p.Turns > 0 && newest {
+		// The limit only caps how far back the turns may reach; the rows before them are never answered, so the
+		// store need not read and decode them.
+		read = logread.WithTurnWindow(read, min(p.Turns, 10))
+	}
 	rows, err := st.ConversationItems(read, h.MachineID, h.SessionID, h.History, from, through, limit, newest)
 	cancel()
 	if err != nil {
 		c.historyDurableReadFailed(ctx, read, h, "page", err)
-		return nil, false, false, false
+		return Page{}, false, false, false
 	}
 	windowRows := rows
 	if p.Turns > 0 && newest {
 		start, seen := len(rows), 0
-		for start > 0 && seen < min(p.Turns, 10) {
-			start--
-			if transcript.IsPagePrompt(rows[start].Item) {
-				seen++
+		if backgroundScan {
+			// ConversationItems returns the bounded newest window in ascending seq order; scan it backwards with
+			// the shared raw scanner so background rounds count as one output slot instead of consuming the budget.
+			raw := make([]proto.Item, len(rows))
+			for i := range rows {
+				raw[i] = rows[i].Item
+			}
+			ascStart, promptSeen, capped := transcript.ScanBackgroundTurnWindow(raw, min(p.Turns, 10), transcript.BackgroundRawScanLimit)
+			seen = promptSeen
+			if capped {
+				// The raw scan cap stopped early: keep every bounded raw row as the compressed summary and mark older.
+				start = 0
+			} else {
+				start = ascStart
+			}
+			for start > 0 && rows[start].Item.Seq == rows[start-1].Item.Seq {
+				start--
+			}
+		} else {
+			for start > 0 && seen < min(p.Turns, 10) {
+				start--
+				if transcript.IsPagePrompt(rows[start].Item) {
+					seen++
+				}
+			}
+			for start > 0 && rows[start].Item.Seq == rows[start-1].Item.Seq {
+				start--
 			}
 		}
-		for start > 0 && rows[start].Item.Seq == rows[start-1].Item.Seq {
-			start--
-		}
 		if !allowPartial && seen < min(p.Turns, 10) && len(rows) < limit && from > requestedFrom {
-			return nil, false, false, false
+			return Page{}, false, false, false
 		}
 		windowRows = rows[start:]
 		if start > 0 {
@@ -737,7 +909,7 @@ func (c *Component) historyPage(ctx context.Context, st PageStore, h *db.Convers
 	// it from the source while online; retain partial data when the source fails.
 	if !allowPartial && len(rows) < limit && (p.Turns <= 0 || !newest) {
 		if (newest && from > requestedFrom) || (!newest && through < requestedThrough) {
-			return nil, false, false, false
+			return Page{}, false, false, false
 		}
 	}
 	items := make([]proto.Item, 0, len(windowRows))
@@ -745,7 +917,7 @@ func (c *Component) historyPage(ctx context.Context, st PageStore, h *db.Convers
 		incomplete := !row.Complete || isIncompleteExternalToolRow(row.Item)
 		payloadIncomplete = payloadIncomplete || incomplete
 		if histguard.NeedsLiveImageHydration(h.SessionID, p.LazyImages, row.Complete, row.SourceBytes, logwire.MaxItemBytes, row.Item) {
-			return nil, false, false, false
+			return Page{}, false, false, false
 		}
 		items = append(items, historyItem(row, h))
 	}
@@ -762,6 +934,9 @@ func (c *Component) historyPage(ctx context.Context, st PageStore, h *db.Convers
 	coveragePartial = unknownTail || !logread.Covers(h.Coverage, 0, *h.TailSeq)
 	answer := Page{Items: items, History: h.History, ToSeq: &pageTo,
 		Partial: coveragePartial}
+	if p.Turns > 0 && newest && (p.Before == nil || *p.Before <= 0) && !coveragePartial {
+		answer.TurnOrigin = c.durableTurnOrigin(ctx, st, h, items, from, requestedFrom, len(rows), limit)
+	}
 	if newest {
 		answer.HasMore = &hasMore
 	} else {
@@ -772,9 +947,7 @@ func (c *Component) historyPage(ctx context.Context, st PageStore, h *db.Convers
 		answer.More = pageTo < min(*p.Through, *h.TailSeq)
 		answer.MoreAfter = false
 	}
-	answer.Items = FinalizeItems(answer.Items, p)
-	out, err = json.Marshal(answer)
-	return out, coveragePartial, payloadIncomplete, err == nil
+	return FinalizePage(answer, p), coveragePartial, payloadIncomplete, true
 }
 
 type tailFencedSummaryStore interface {
@@ -910,7 +1083,7 @@ func (s *Component) historyUserInputs(ctx context.Context, st PageStore, h *db.C
 	if !logread.Covers(h.Coverage, 0, end) {
 		return nil, false
 	}
-	read, cancel := s.DurableRead(ctx)
+	read, cancel := s.DurableRead(logread.WithHistoryPageSource(ctx, logread.HistoryPageSourceUserInputs()))
 	defer cancel()
 	if navStore, ok := st.(navigationIndexStore); ok {
 		res, err := navStore.ConversationNavigationIndex(read, h.MachineID, h.SessionID, h.History, end,
@@ -1196,16 +1369,34 @@ func (c *Component) Remember(ctx context.Context, st PageStore, machine, sid str
 	}
 	tail := (p.Before == nil || *p.Before <= 0) && p.Through == nil && !page.MoreAfter && fullyCommitted
 	items := append([]proto.Item(nil), persistItems...)
-	// A watermark-bounded page with no newly committed sequence has nothing durable to write. The full live page
-	// is still shown by the caller; skip the store rather than writing an invalid empty range. Runtimes without a
-	// watermark keep the historical behavior (an empty equal-range page still confirms the tail).
+	// A watermark-bounded page with an uncommitted tail and no newly committed sequence has nothing durable to
+	// write: skip the store rather than writing an invalid empty range (the full live page is still shown by the
+	// caller). When the page's proven end is fully committed, an empty equal-range page confirms tail_seq and
+	// advances revision just as runtimes without a watermark do.
 	//
 	// A generation replacement is the exception: even with an empty committed prefix it must reach
 	// PutConversationPage so the new history atomically replaces the old generation's coverage/items/navigation
 	// (the transaction deletes the old rows). Returning early would leave the previous generation's state live.
 	generationSwitch := previous != nil && page.History != expected
-	if page.CommittedToSeq != nil && (len(items) == 0 || persistThrough <= from) && !generationSwitch {
-		return nil
+	if page.CommittedToSeq != nil && (len(items) == 0 || persistThrough <= from) {
+		if !generationSwitch {
+			if !fullyCommitted {
+				return nil
+			}
+		} else {
+			probeCtx, cancelProbe := context.WithTimeout(persistCtx, historyUpgradeTimeout)
+			generation, err := c.Generation(probeCtx, machine, sid, persistThrough)
+			cancelProbe()
+			if err != nil {
+				return err
+			}
+			if generation == "" {
+				return ErrGenerationUnavailable
+			}
+			if generation != page.History {
+				return db.ErrConversationHistoryChanged
+			}
+		}
 	}
 	through = persistThrough
 	upgradeCtx, cancelUpgrades := context.WithTimeout(persistCtx, historyUpgradeTimeout)
@@ -1249,7 +1440,7 @@ func (c *Component) Handoff(ctx context.Context, st PageStore, h *db.Conversatio
 	if partial && !allowPartial {
 		return nil, false
 	}
-	read, cancel := c.DurableRead(ctx)
+	read, cancel := c.DurableRead(logread.WithHistoryPageSource(ctx, logread.HistoryPageSourceHandoff()))
 	rows, err := st.ConversationItems(read, h.MachineID, h.SessionID, h.History, 0, *h.TailSeq, 500, true)
 	cancel()
 	if err != nil {
@@ -1330,6 +1521,64 @@ func (c *Component) Wake() {
 	}
 }
 
+func historyWakeCandidate(c proto.Session) bool {
+	return c.SessionID != "" && !c.IsDeleted() && c.PaneID == ""
+}
+
+// ObserveSessions wakes the history loop only when machine's listed conversations changed in membership,
+// revision, tail update time, archive/assistant/offline/logical state, or a turn ended.
+func (c *Component) ObserveSessions(machine string, list []proto.Session) bool {
+	if !c.history.wakeDiff.Observe(machine, list, historyWakeCandidate) {
+		return false
+	}
+	c.Wake()
+	return true
+}
+
+// ForgetMachine drops a formally removed machine's wake-diff snapshot.
+func (c *Component) ForgetMachine(machine string) {
+	c.history.wakeDiff.Forget(machine)
+}
+
+// pruneRemovedWakeMachines drops wake-diff snapshots for machines absent from a complete hub device
+// inventory (devices, their physical aliases, and others), retaining snapshots for ordinary offline
+// machines and whenever the inventory is incomplete or unavailable. It returns that inventory's devices for the sweep
+// it is part of, false when it read no complete one.
+func (s *Component) pruneRemovedWakeMachines(ctx context.Context) ([]assistantwire.Device, bool) {
+	if !s.history.wakeDiff.HasMachines() {
+		return nil, false
+	}
+	callCtx, cancel := context.WithTimeout(ctx, historyDurableReadTimeout)
+	defer cancel()
+	var res struct {
+		Devices  []assistantwire.Device `json:"devices"`
+		Complete bool                   `json:"complete"`
+		Others   []string               `json:"others"`
+	}
+	if err := s.host.Call(callCtx, assistantwire.DeviceAll, assistantwire.DeviceDevicesList, map[string]any{}, &res); err != nil || !res.Complete {
+		return nil, false
+	}
+	known := make(map[string]bool, len(res.Devices)+len(res.Others))
+	for _, d := range res.Devices {
+		if d.ID == "" {
+			continue
+		}
+		known[d.ID] = true
+		for _, alias := range s.host.PhysicalAliases(d.ID) {
+			if alias != "" {
+				known[alias] = true
+			}
+		}
+	}
+	for _, id := range res.Others {
+		if id != "" {
+			known[id] = true
+		}
+	}
+	s.history.wakeDiff.RetainMachines(func(machine string) bool { return known[machine] })
+	return res.Devices, true
+}
+
 // Wakes is the channel Wake signals; nil before the first Wake.
 func (c *Component) Wakes() <-chan struct{} {
 	c.history.mu.Lock()
@@ -1370,6 +1619,9 @@ func (c *Component) Signal(machine, event string, raw json.RawMessage) {
 	default:
 		return
 	}
+	if len(keys) == 0 {
+		return
+	}
 	expanded := make([]searchKey, 0, len(keys))
 	for _, k := range keys {
 		for _, alias := range c.host.PhysicalAliases(k.machine) {
@@ -1398,7 +1650,14 @@ func (s *Component) Sweep(ctx context.Context, st PageStore) {
 	}
 	shadowed := s.host.Shadows(ctx)
 	quiet := quietBudget{reads: quietReadsPerSweep, checks: quietChecksPerSweep}
-	for _, machine := range s.host.DeviceList(ctx) {
+	machines, complete := s.pruneRemovedWakeMachines(ctx)
+	if !complete { // the clean-up's list serves the whole round (#40003); without a complete one the sweep reads its own
+		machines = s.host.DeviceList(ctx)
+	}
+	for _, machine := range machines {
+		if ctx.Err() != nil || s.history.pressure.Holding(s.historyNow()) {
+			return
+		}
 		if !machine.Online && !machine.Reachable {
 			continue
 		}
@@ -1408,13 +1667,16 @@ func (s *Component) Sweep(ctx context.Context, st PageStore) {
 		}
 		aliases := strings.Join(s.host.PhysicalAliases(machine.ID), "\x00")
 		for _, c := range list {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || s.history.pressure.Holding(s.historyNow()) {
 				return
 			}
 			if !c.Assistant || c.PaneID != "" || c.IsDeleted() || shadowed(machine.ID, c.SessionID) {
 				continue
 			}
 			s.sweepConversation(ctx, st, machine.ID, aliases, c)
+		}
+		if ctx.Err() != nil || s.history.pressure.Holding(s.historyNow()) {
+			return
 		}
 		s.sweepQuiet(ctx, st, machine.ID, aliases, list, &quiet)
 	}
@@ -1610,11 +1872,7 @@ func (s *Component) Sync(ctx context.Context, st PageStore, machine string, c pr
 			s.history.settled[k] = historySettled{revision: revision, change: change}
 			s.history.mu.Unlock()
 			s.maybePromptNavigationBackfill(st, machine, c.SessionID, h)
-			if hook, ok := s.host.(interface {
-				AfterHistorySync(context.Context, PageStore, string, proto.Session)
-			}); ok {
-				hook.AfterHistorySync(ctx, st, machine, c)
-			}
+			s.notifyAfterHistorySync(ctx, st, machine, c)
 			return nil
 		}
 		after := 0
@@ -1656,11 +1914,7 @@ func (s *Component) Sync(ctx context.Context, st PageStore, machine string, c pr
 		if err := s.host.ObserveLogical(ctx, machine, c.SessionID, prevHistory, page.History, logicalEnd, c.Rev); err != nil {
 			return err
 		}
-		if hook, ok := s.host.(interface {
-			AfterHistorySync(context.Context, PageStore, string, proto.Session)
-		}); ok {
-			hook.AfterHistorySync(ctx, st, machine, c)
-		}
+		s.notifyAfterHistorySync(ctx, st, machine, c)
 		if page.MoreAfter && page.endSeq() <= after {
 			return errors.New("runtime history cursor did not advance")
 		}

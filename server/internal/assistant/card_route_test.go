@@ -10,10 +10,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/inturn"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // chainPermission is an ordinary permission (no owner's word in it) raised by agent box/session.
@@ -24,22 +27,28 @@ func chainPermission(id, session string) proto.Interaction {
 }
 
 // pendingCard puts ix on the fleet as a pending card, as nodeInteraction does before it routes it.
-func pendingCard(s *Service, ix proto.Interaction) *pending {
-	p := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-	s.fleet.mu.Lock()
-	s.ixMapLocked()[ix.ID] = p
-	s.fleet.mu.Unlock()
-	return p
+func pendingCard(s *Service, ix proto.Interaction) *cardbook.Card {
+	return pendCard(s, cardbooktest.Card{Ix: ix})
 }
 
-// chainState reads card p's route under the lock: where it waits, whether it parked, and whether the owner was told.
-func chainState(s *Service, p *pending) (at string, onChain, parked, told bool, reminders int) {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	if p.route != nil {
-		at, onChain, parked, reminders = p.route.at(), p.route.onChain, p.route.parked, p.route.reminders
+// chainState is where card p waits ("" for nowhere) and whether the owner was told of it.
+func chainState(s *Service, p *cardbook.Card) (at string, told bool) {
+	ix, ok := s.fleet.cards.Current(p)
+	if !ok {
+		return "", false
 	}
-	return at, onChain, parked, p.told, reminders
+	v, _ := s.fleet.cards.View(ix.ID)
+	return cardbooktest.RungOf(&s.fleet.cards, ix.ID), v.Told()
+}
+
+// chainAnswers are those of the conversations in selves that may answer card id, none of them as the main conversation.
+func chainAnswers(s *Service, id string, selves ...string) (may []string) {
+	for _, self := range selves {
+		if _, ok := s.fleet.cards.AnswersFrom(id, self, false); ok {
+			may = append(may, self)
+		}
+	}
+	return may
 }
 
 // G3: a dispatched agent's card climbs through its space's lead to main and stops there, never reaching the owner.
@@ -50,11 +59,8 @@ func TestChainCardClimbsToMainAndNeverReachesTheOwner(t *testing.T) {
 	if !s.routeOnChain(ix) {
 		t.Fatal("a dispatched agent's ordinary card did not go on its custody chain")
 	}
-	s.fleet.mu.Lock()
-	ladder := slices.Clone(p.route.ladder)
-	s.fleet.mu.Unlock()
-	if want := []string{"research", "lead", "main"}; !slices.Equal(ladder, want) {
-		t.Fatalf("chain rungs %v, want %v", ladder, want)
+	if may, want := chainAnswers(s, ix.ID, "research", "writing", "lead", "loner", "main"), []string{"research", "lead", "main"}; !slices.Equal(may, want) {
+		t.Fatalf("chain rungs %v, want %v", may, want)
 	}
 	now := time.Now()
 	s.fleet.stateMarks.Set("server", "research", proto.StateWorking, now)
@@ -69,53 +75,113 @@ func TestChainCardClimbsToMainAndNeverReachesTheOwner(t *testing.T) {
 	}
 	seen := []string{"research"}
 	for i := range 3 * (askRemindMax + 3) {
-		at, onChain, _, told, _ := chainState(s, p)
-		if told || !onChain {
-			t.Fatalf("tick %d: the card left its chain (told=%v onChain=%v)", i, told, onChain)
+		at, told := chainState(s, p)
+		// On its chain every rung may still answer, also one the card went past.
+		if below := chainAnswers(s, ix.ID, "research"); told || len(below) == 0 {
+			t.Fatalf("tick %d: the card left its chain (told=%v, its first rung may answer: %v)", i, told, below)
 		}
 		if len(seen) == 0 || seen[len(seen)-1] != at {
 			seen = append(seen, at)
 		}
-		s.fleet.mu.Lock()
-		held := p.route.held
-		s.fleet.mu.Unlock()
-		s.chainCardDelivered(at, ix.ID, held) // shown to its rung
+		held, _ := cardbooktest.RungHeld(t, &s.fleet.cards, ix.ID)
+		if _, ok := s.fleet.cards.NoteDelivered(cardbook.NewWake(ix.ID, at, ix.CreatedAt, held, true), time.Now()); !ok { // shown to its rung
+			t.Fatalf("tick %d: the card's relay does not reach it at %s", i, at)
+		}
 		now = now.Add(askHoldFor + time.Minute)
 		s.askTick(now)
 	}
-	at, _, parked, told, reminders := chainState(s, p)
-	if at != "main" || !parked || told {
-		t.Fatalf("after every hold ran out: at %q parked=%v told=%v, want parked with main and the owner never told", at, parked, told)
+	if at, told := chainState(s, p); at != "main" || told {
+		t.Fatalf("after every hold ran out: at %q told=%v, want kept with main and the owner never told", at, told)
 	}
-	if reminders > askRemindMax {
-		t.Fatalf("main was reminded %d times, more than %d", reminders, askRemindMax)
+	reminders := 0
+	for _, e := range workEventsOf(s, "ask_chain_escalated") {
+		if e["from"] == "main" && e["to"] == "main" {
+			reminders++
+		}
+	}
+	if reminders == 0 || reminders > askRemindMax {
+		t.Fatalf("main was reminded %d times, want at least once and no more than %d", reminders, askRemindMax)
 	}
 	if want := []string{"research", "lead", "main"}; !slices.Equal(seen, want) {
 		t.Fatalf("the card went through %v, want %v", seen, want)
 	}
 	// A turn of main's that ends without acting on the card keeps it with main too.
-	s.fleet.mu.Lock()
-	s.escalateChainCardWakeLocked(p, "main", now)
-	if at, _, _, told, _ := chainState(s, p); at != "main" || told {
+	held, _ := cardbooktest.RungHeld(t, &s.fleet.cards, ix.ID)
+	wake := cardWake{To: "main", Msg: relayMsg{Card: ix.ID, CardCreatedAt: ix.CreatedAt, CardRouted: true, At: held}}
+	if !s.escalateCardWake(context.Background(), "server", wake) {
+		t.Fatal("main's wake that ended without action was not settled")
+	}
+	if len(workEventsOf(s, "ask_chain_parked")) != 1 {
+		t.Fatal("main's wake without action did not leave the card parked with it")
+	}
+	if at, told := chainState(s, p); at != "main" || told {
 		t.Fatalf("a wake without action at main moved the card to %q (told=%v)", at, told)
 	}
 	// ask_escalate at main hands it on only for a card the owner must decide (why_owner).
-	s.fleet.mu.Lock()
-	if _, handled, err := s.escalateChainAskLocked(context.Background(), p, "main", escalation{}); !handled || err == nil ||
-		!strings.Contains(err.Error(), "interaction_answer") {
-		t.Fatalf("ask_escalate at main without why_owner: handled=%v err=%v, want refused", handled, err)
+	escalate := func(why string) error {
+		_, err := s.escalateStandaloneAsk(context.Background(), "main", ix.ID, proto.Delegate{Reason: "it spends money", Recommend: "Allow it"},
+			escalation{whyOwner: why}, "none", "a new fixture")
+		return err
 	}
-	s.fleet.mu.Lock()
-	_, handled, err := s.escalateChainAskLocked(context.Background(), p, "main", escalation{whyOwner: "spends money"})
-	if handled || err != nil {
-		t.Fatalf("ask_escalate at main with why_owner: handled=%v err=%v, want left to the owner's path", handled, err)
+	if err := escalate(""); err == nil || !strings.Contains(err.Error(), "interaction_answer") {
+		t.Fatalf("ask_escalate at main without why_owner: %v, want refused", err)
 	}
-	s.fleet.mu.Unlock()
+	if at, told := chainState(s, p); at != "main" || told {
+		t.Fatalf("the refused ask_escalate moved the card to %q (told=%v)", at, told)
+	}
+	if err := escalate(whyIrreversible); err != nil {
+		t.Fatalf("ask_escalate at main with why_owner: %v, want the owner's", err)
+	}
+	if at, told := chainState(s, p); at != "" || !told {
+		t.Fatalf("ask_escalate at main with why_owner left the card at %q (told=%v), want the owner's", at, told)
+	}
+}
+
+// #38697: a conversation that takes no message at all is passed without a hold and never sent the card; with none left
+// above, the owner gets the card and why, not main for good. One that takes a message again is asked again.
+func TestChainCardPassesConversationsThatTakeNoMessage(t *testing.T) {
+	s := custodyWorld(t)
+	f := s.hub.(*fakeHub)
+	f.mu.Lock()
+	f.known["main"] = true // a conversation the computer has: it takes resume_only messages when it takes any
+	f.mu.Unlock()
+	s.relays.setup.Unreachable().Note("lead", proto.CodeAgyChannelRequired) // it refused a message earlier
+	refuseSendsTo(f, "main", &rpc.Error{Code: proto.CodeAgyChannelRequired, Message: "sign in again"})
+	toLead, ix := relayTries(f, "lead"), chainPermission("ix_dead", "by-research")
+	p := pendingCard(s, ix)
+	if !s.routeOnChain(ix) {
+		t.Fatal("a dispatched agent's ordinary card did not go on its custody chain")
+	}
+	if s.askTick(time.Now().Add(time.Minute)); chainCardAt(s, p) != "research" {
+		t.Fatal("the card did not wait its hold with research, which only had not answered yet")
+	}
+	held, _ := cardbooktest.RungHeld(t, &s.fleet.cards, ix.ID)
+	s.fleet.cards.Unroute(ix)
+	cardbooktest.OnChain("server", []string{"server", "server", "server"}, []string{"research", "lead", "main"}, nil, "todo_w", held)(&s.fleet.cards, ix) // its open review (#38803): the owner's answer is that task's decision
+	s.askTick(time.Now().Add(askHoldFor + time.Minute))
+	waitFor(t, "the owner gets the card main refused", func() bool { _, told := chainState(s, p); return told })
+	owners, _ := s.fleet.cards.View(ix.ID)
+	escalated, _ := s.fleet.cards.EscalationOf(ix.ID, "", time.Now())
+	reason, kept, todo := owners.Ix().Delegate, owners.Ix().Delegating || owners.Routed(), escalated.Todo()
+	if reason == nil || reason.Reason == "" || kept || todo != "todo_w" || len(triesOf(f, toLead)) != 0 {
+		t.Fatalf("delegate %+v, still held %v, task %q, sends to lead %v: want the owner's with a reason and its task, lead never sent it", reason, kept, todo, triesOf(f, toLead))
+	}
+	refuseSendsTo(f, "main", nil)
+	s.relayOrQueue(context.Background(), "main", relayMsg{From: "research", FromTitle: "Research", Tool: "conversation_send", Text: "hello", At: time.Now().UTC()})
+	waitFor(t, "main takes a message again", func() bool { return !s.relays.setup.Unreachable().Has("main") })
+	next := chainPermission("ix_again", "by-research")
+	again := pendingCard(s, next)
+	s.routeOnChain(next)
+	s.askTick(time.Now().Add(askHoldFor + time.Minute))
+	waitFor(t, "the next card passes lead to main", func() bool { return chainCardAt(s, again) == "main" })
+	if _, told := chainState(s, again); told {
+		t.Fatal("main took messages again, yet the next card skipped it")
+	}
 }
 
 // chainCardAt is where chain card p waits.
-func chainCardAt(s *Service, p *pending) string {
-	at, _, _, _, _ := chainState(s, p)
+func chainCardAt(s *Service, p *cardbook.Card) string {
+	at, _ := chainState(s, p)
 	return at
 }
 
@@ -123,16 +189,15 @@ func chainCardAt(s *Service, p *pending) string {
 func TestChainCardsReachABusyRungInItsTurn(t *testing.T) {
 	s := custodyWorld(t)
 	held := time.Now().Add(-10 * time.Minute)
-	var cards []*pending
+	var cards []*cardbook.Card
 	var queue []relayMsg
 	for _, id := range []string{"ix_a", "ix_b"} {
 		ix := chainPermission(id, "by-research")
-		p := pendingCard(s, ix)
-		p.route = &askRoute{machine: "server", ladder: []string{"research", "lead", "main"}, onChain: true, routedAt: held, since: held, held: held}
+		p := pendCard(s, cardbooktest.Card{Ix: ix, Route: cardbooktest.OnChain("server", []string{"server", "server", "server"}, []string{"research", "lead", "main"}, nil, "", held)})
 		msg := routedCardRelay(ix, cardAgentPermission, held, prompts.RoutedCard{})
 		msg.CardRouted = true
 		cards, queue = append(cards, p), append(queue, msg)
-		s.a2aInTurn.Hold("research", "card:"+id, time.Now(), inTurnNote{card: id, at: msg.At, text: "card " + id, relayed: true})
+		s.a2aInTurn.Hold("research", "card:"+id, time.Now(), inTurnNote{Card: id, At: msg.At, Text: "card " + id, Relayed: true})
 	}
 	s.relays.mu.Lock()
 	s.relayLocked(context.Background())
@@ -186,11 +251,8 @@ func TestIntermediateAgentAnswersOnItsA2ATask(t *testing.T) {
 	if !s.routeOnChain(ix) {
 		t.Fatal("the nested agent's card did not go on its chain")
 	}
-	s.fleet.mu.Lock()
-	ladder := slices.Clone(p.route.ladder)
-	s.fleet.mu.Unlock()
-	if want := []string{a.Session, main.Session}; !slices.Equal(ladder, want) {
-		t.Fatalf("rungs %v, want %v", ladder, want)
+	if may, want := chainAnswers(s, ix.ID, a.Session, b.Session, main.Session), []string{a.Session, main.Session}; chainCardAt(s, p) != a.Session || !slices.Equal(may, want) {
+		t.Fatalf("at %q, rungs %v, want %v from its first", chainCardAt(s, p), may, want)
 	}
 	task, _ := decodeA2A(st.A2AGet(ctx, row.ID))
 	if task == nil || task.State != a2aInput || !strings.Contains(task.Events[len(task.Events)-1].Text, "a2a_send") {
@@ -200,7 +262,7 @@ func TestIntermediateAgentAnswersOnItsA2ATask(t *testing.T) {
 	if res := s.a2aTool(ctx, a, "a2a_send", raw); res.IsError {
 		t.Fatalf("agent-a's reply: %s", resultText(res))
 	}
-	if got := answerOf(t, p.done); got.Allow == nil || *got.Allow {
+	if got := cardbooktest.Answer(t, &s.fleet.cards, p); got.Allow == nil || *got.Allow {
 		t.Fatalf("agent-a denied the card, the agent got %+v", got)
 	}
 }
@@ -224,7 +286,7 @@ func TestChainRungDeniesButNeverAllowsTheOwnersOwnCard(t *testing.T) {
 	if _, err := s.answerApprovalCard(ctx, "research", ix, &deny, "not now"); err != nil {
 		t.Fatalf("the dispatching conversation could not deny the owner's own card: %v", err)
 	}
-	if got := answerOf(t, p.done); got.Allow == nil || *got.Allow {
+	if got := cardbooktest.Answer(t, &s.fleet.cards, p); got.Allow == nil || *got.Allow {
 		t.Fatalf("the agent got %+v, want a denial", got)
 	}
 }
@@ -234,23 +296,28 @@ func TestSpaceConversationHandsItsCardUpItsChain(t *testing.T) {
 	s := custodyWorld(t)
 	setSettings(t, s, func(v *Settings) { v.Leaders = nil })
 	ix := chainPermission("ix_todo", "by-writing")
-	p := pendingCard(s, ix)
 	now := time.Now()
-	p.route = &askRoute{todo: "todo_w", ladder: []string{"writing", "main"}, routedAt: now, since: now, held: now}
+	p := pendCard(s, cardbooktest.Card{Ix: ix, Route: cardbooktest.HeldBy("todo_w", "server", []string{"server", "server"}, []string{"writing", "main"}, now)})
 	raw, _ := json.Marshal(map[string]any{"todo_id": "todo_w", "reason": "the lead knows the budget"})
 	if out, err := s.toolAskEscalate(context.Background(), "writing", raw); err != nil || !strings.Contains(out, "lead") {
 		t.Fatalf("ask_escalate: %q %v", out, err)
 	}
-	if at, _, _, told, _ := chainState(s, p); at != "lead" || told {
+	if at, told := chainState(s, p); at != "lead" || told {
 		t.Fatalf("the card is at %q (told=%v), want with the space's supervisor and the owner not told", at, told)
 	}
-	s.fleet.mu.Lock()
-	ladder := slices.Clone(p.route.ladder)
-	s.fleet.mu.Unlock()
-	if want := []string{"writing", "lead", "main"}; !slices.Equal(ladder, want) {
-		t.Fatalf("ladder %v, want %v: past the space's supervisor the card still reaches main", ladder, want)
+	if may, want := chainAnswers(s, ix.ID, "writing", "lead", "main"), []string{"lead", "main"}; !slices.Equal(may, want) {
+		t.Fatalf("%v may answer, want %v: those above who passed it up", may, want)
 	}
-
+	// Past the space's supervisor the card still reaches main, and past main it goes back to the task's own supervisor.
+	seen := []string{"lead"}
+	for range 2 {
+		now = now.Add(askHoldFor + time.Minute)
+		s.askTick(now)
+		seen = append(seen, chainCardAt(s, p))
+	}
+	if want := []string{"lead", "main", "writing"}; !slices.Equal(seen, want) {
+		t.Fatalf("the card went through %v, want %v", seen, want)
+	}
 }
 
 // A task_plan agent's card reaches its space supervisor in turn like a chain card: once at the next tool call, out of the supervision entry, its hold starting when shown even while the conversation works.
@@ -261,13 +328,12 @@ func TestTaskPlanCardReachesItsBusySpaceSupervisorInItsTurn(t *testing.T) {
 	if !s.routeAsk(ix) {
 		t.Fatal("the to-do's card was not routed to its supervisor")
 	}
-	s.fleet.mu.Lock()
-	r := p.route
-	at, todo, machine, onChain := r.at(), r.todo, r.machineAt(), r.onChain
+	at := chainCardAt(s, p)
+	held, machine := cardbooktest.RungHeld(t, &s.fleet.cards, ix.ID)
+	routed, _ := s.fleet.cards.View(ix.ID)
 	s.fleet.stateMarks.Set(machine, "writing", proto.StateWorking, time.Now()) // on a turn
-	s.fleet.mu.Unlock()
-	if at != "writing" || todo != "todo_w" || onChain || machine == "" {
-		t.Fatalf("routed to %q on %q for %q (onChain=%v), want writing for todo_w", at, machine, todo, onChain)
+	if at != "writing" || routed.RouteTodo() != "todo_w" || machine == "" {    // a card on its custody chain has no to-do of its own
+		t.Fatalf("routed to %q on %q for %q, want writing for todo_w", at, machine, routed.RouteTodo())
 	}
 	if s.askTick(time.Now().Add(askHoldFor + time.Minute)); chainCardAt(s, p) != "writing" {
 		t.Fatal("a card not shown yet climbed while its supervisor worked")
@@ -283,20 +349,23 @@ func TestTaskPlanCardReachesItsBusySpaceSupervisorInItsTurn(t *testing.T) {
 	if asks := s.heldAsks("todo_w", "writing"); len(asks) != 0 {
 		t.Fatalf("the supervision entry lists the card shown in the turn again: %+v", asks)
 	}
-	s.fleet.mu.Lock()
-	since, delivered := p.route.since, p.route.delivered
-	s.fleet.mu.Unlock()
-	if !delivered || since.Before(before) {
-		t.Fatalf("its hold did not start when it was shown: delivered=%v since=%v", delivered, since)
+	after := time.Now()
+	if to, unsent, _ := s.fleet.cards.SignalFor(ix.ID, "todo_w"); unsent {
+		t.Fatalf("a fresh signal still goes to %q for the card shown in its turn", to)
 	}
-	s.askTick(since.Add(askHoldFor - time.Minute))
-	if at, _, parked, _, _ := chainState(s, p); at != "writing" || parked {
-		t.Fatalf("the card moved (at %q, parked=%v) before its hold from when it was shown ran out", at, parked)
+	// Its hold started when it was shown (between before and after), not when it was queued.
+	s.askTick(before.Add(askHoldFor - time.Second))
+	if at, _ := chainState(s, p); at != "writing" {
+		t.Fatalf("the card moved to %q before its hold from when it was shown ran out", at)
+	}
+	if again, _ := cardbooktest.RungHeld(t, &s.fleet.cards, ix.ID); !again.Equal(held) {
+		t.Fatalf("the card came back to its supervisor at %v, before its hold from when it was shown ran out", again)
 	}
 	// Its hold ran out though its supervisor still works: it goes up, or past its last rung back to the supervisor.
-	s.askTick(since.Add(askHoldFor + time.Minute))
-	if at, _, parked, told, _ := chainState(s, p); at == "writing" && !parked || told {
-		t.Fatalf("the hold from when it was shown did not run out: at %q, parked=%v, told=%v", at, parked, told)
+	s.askTick(after.Add(askHoldFor + time.Second))
+	at, told := chainState(s, p)
+	if again, _ := cardbooktest.RungHeld(t, &s.fleet.cards, ix.ID); at == "writing" && again.Equal(held) || told {
+		t.Fatalf("the hold from when it was shown did not run out: at %q since %v, told=%v", at, again, told)
 	}
 }
 
@@ -324,16 +393,14 @@ func TestRoutedToFollowsTheCustodyChain(t *testing.T) {
 		{"ix_loner", "lead", false, false}, // loner is not in the lead's space
 		{"ix_loner", "main", true, true},
 	} {
-		if _, ok := s.routedTo(tc.card, tc.self, tc.main); ok != tc.want {
+		if _, ok := s.fleet.cards.AnswersFrom(tc.card, tc.self, tc.main); ok != tc.want {
 			t.Errorf("routedTo(%s, %s) = %v, want %v", tc.card, tc.self, ok, tc.want)
 		}
 	}
-	s.fleet.mu.Lock()
-	if text, handled, err := s.escalateChainAskLocked(context.Background(), p, "research", escalation{}); !handled || err != nil ||
-		!strings.Contains(text, "lead") {
-		t.Fatalf("escalate from research: %q handled=%v err=%v", text, handled, err)
+	if text, err := s.escalateStandaloneAsk(context.Background(), "research", research.ID, proto.Delegate{}, escalation{}, "", ""); err != nil || !strings.Contains(text, "lead") {
+		t.Fatalf("escalate from research: %q %v", text, err)
 	}
-	if at, _, _, told, _ := chainState(s, p); at != "lead" || told {
+	if at, told := chainState(s, p); at != "lead" || told {
 		t.Fatalf("after research handed it up: at %q told=%v, want lead", at, told)
 	}
 }
@@ -403,8 +470,9 @@ func TestCapabilityDecidesBeforeACard(t *testing.T) {
 		{"web read", card("by-main", proto.IxPermission, "WebFetch", `{"url":"https://example.com"}`), true},
 		{"report", card("by-main", proto.IxPermission, "mcp__persona__a2a_report", `{}`), true},
 		{"report with no supervisor", card("by-main", proto.IxPermission, "mcp__persona__report_to_supervisor", `{}`), false},
-		{"read-only command", card("by-main", proto.IxPermission, "Bash", `{"command":"ls"}`), true},
-		{"drifted loop", proto.Interaction{MachineID: "box", SessionID: "by-main", Kind: proto.IxPermission, ToolName: "Bash", Cwd: "other", LoopPathsVerified: true, ToolInput: json.RawMessage(`{"command":"for f in a; do cat $f; done"}`)}, false},
+		{"read-only command", proto.Interaction{MachineID: "box", SessionID: "by-main", Kind: proto.IxPermission, ToolName: "Bash", ReadPathsVerified: true, ToolInput: json.RawMessage(`{"command":"ls"}`)}, true},
+		{"read-only command the computer did not check", card("by-main", proto.IxPermission, "Bash", `{"command":"ls"}`), false},
+		{"drifted loop", proto.Interaction{MachineID: "box", SessionID: "by-main", Kind: proto.IxPermission, ToolName: "Bash", Cwd: "other", LoopPathsVerified: true, ReadPathsVerified: true, ToolInput: json.RawMessage(`{"command":"for f in a; do cat $f; done"}`)}, false},
 		{"unverified command", proto.Interaction{MachineID: "box", SessionID: "by-main", Kind: proto.IxPermission, ToolName: "Bash", Cwd: "project", WorkspaceWriteVerified: true, ToolInput: json.RawMessage(`{"command":"rm file"}`)}, false},
 		{"external claims", proto.Interaction{MachineID: "box", SessionID: "by-main", Kind: proto.IxPermission, Agent: "codex", ToolName: "Edit", Cwd: "project", LoopPathsVerified: true, WorkspaceWriteVerified: true, ToolInput: json.RawMessage(`{"file_path":"draft"}`)}, false},
 		{"verified edit", proto.Interaction{MachineID: "box", SessionID: "by-main", Kind: proto.IxPermission, ToolName: "Edit", Cwd: "project", ToolInput: json.RawMessage(`{"file_path":"a.go"}`), WorkspaceWriteVerified: true}, true},
@@ -412,13 +480,56 @@ func TestCapabilityDecidesBeforeACard(t *testing.T) {
 		{"plan", card("by-main", proto.IxPlan, "ExitPlanMode", `{}`), false},
 		{"started by hand", card("by-hand", proto.IxPermission, "WebFetch", `{"url":"https://example.com"}`), false},
 	} {
-		r, decided, err := s.capabilityDecide(ctx, tc.ix)
+		r, decided, err := s.capabilityDecide(ctx, tc.ix, new(bool))
 		if err != nil || decided != tc.decided {
 			t.Errorf("%s: decided=%v err=%v, want decided=%v", tc.name, decided, err, tc.decided)
 			continue
 		}
 		if decided && (r.Allow == nil || !*r.Allow) {
 			t.Errorf("%s: %+v, want allowed", tc.name, r)
+		}
+	}
+}
+
+// Dispatched full sessions auto-exit only self-entered plan mode; owner-initiated plan mode stays gated.
+func TestAutonomousFullSessionAllowsSelfEnteredPlanExit(t *testing.T) {
+	f, d := newFakeHub().withMachine(), newFleetDevs()
+	d.add("box", "Box")
+	d.setSessions("box", []proto.Session{
+		{MachineID: "box", SessionID: "full-worker", PermissionMode: proto.ModePlan, Cwd: "project"},
+		{MachineID: "box", SessionID: "plan-worker", PermissionMode: proto.ModePlan, Cwd: "project"},
+		{MachineID: "box", SessionID: "readonly-worker", PermissionMode: proto.ModeBypass, Cwd: "project"},
+	})
+	st := todoTestDB(t)
+	s := withSettings(t, f, New(Options{Hub: f, Devices: d, Store: func() Store { return st }, Logf: testLogf(t)}))
+	setSettings(t, s, func(v *Settings) { v.Main = "main" })
+	ctx := t.Context()
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []db.CustodyRow{
+		{ChildMachine: "box", ChildSession: "full-worker", ParentKind: db.CustodyParentConversation, ParentSession: "main", Origin: "todo", ResolvedLaunch: json.RawMessage(`{"machine":"box","runtime":"claude","capability":"full","legacy_mode":"bypassPermissions"}`)},
+		{ChildMachine: "box", ChildSession: "plan-worker", ParentKind: db.CustodyParentConversation, ParentSession: "main", Origin: "todo", ResolvedLaunch: json.RawMessage(`{"machine":"box","runtime":"claude","capability":"workspace","legacy_mode":"plan"}`)},
+		{ChildMachine: "box", ChildSession: "readonly-worker", ParentKind: db.CustodyParentConversation, ParentSession: "main", Origin: "todo", ResolvedLaunch: json.RawMessage(`{"machine":"box","runtime":"claude","capability":"readonly","legacy_mode":"bypassPermissions"}`)},
+	} {
+		if err := st.PutCustody(ctx, row); err != nil {
+			t.Fatalf("PutCustody(%s): %v", row.ChildSession, err)
+		}
+	}
+	for _, tc := range []struct {
+		sid                  string
+		selfEntered, decided bool
+		approve              bool
+	}{
+		{"full-worker", true, true, true},
+		{"full-worker", false, false, false},
+		{"plan-worker", false, false, false},
+		{"readonly-worker", true, true, false},
+	} {
+		ix := proto.Interaction{ID: "ix_" + tc.sid, MachineID: "box", SessionID: tc.sid, Kind: proto.IxPlan, ToolName: "ExitPlanMode", PlanThen: proto.ModeBypass, PlanSelfEntered: tc.selfEntered}
+		r, decided, err := s.capabilityDecide(ctx, ix, new(bool))
+		if err != nil || decided != tc.decided || (decided && (r.Approve == nil || *r.Approve != tc.approve)) {
+			t.Fatalf("%s(self=%v): (%+v, decided=%v, err=%v)", tc.sid, tc.selfEntered, r, decided, err)
 		}
 	}
 }

@@ -1,34 +1,41 @@
 import { useState } from "react";
 import { t } from "../../i18n";
+import { parseAttachedImageOriginals } from "../../lib/original-image-notes";
 import { useStore } from "../../lib/store";
 import type { Item } from "../../lib/types";
-import { SignedImg } from "../../ui/SignedImg";
 import { imageAspectRatio, useIntrinsicImageSize } from "../../ui/use-intrinsic-image-size";
-import { inlineImageSrc, useInlineImageSrc } from "./inline-image-source";
+import { ChatPicture, previewThenOriginal } from "./ChatPicture";
+import { imageSrc, inlineImageSrc, useInlineImageSrc } from "./inline-image-source";
 import { ChatImageViewer } from "./LazyImageViewer";
 import { PhotoGrid, type GridPicture } from "./PhotoGrid";
 
 /** A message's image items and the viewer for the picture chosen. */
-export function MessagePictures({ items, mid, sid }: { items: Item[]; mid: string; sid: string }) {
+export function MessagePictures({ items, raw, mid, sid }: { items: Item[]; raw?: readonly Item[]; mid: string; sid: string }) {
   const [open, setOpen] = useState<Item | null>(null);
-  const sources = useStore((state) => items.map((item) => inlineImageSrc(item, mid, sid, state)));
-  const single = items.length === 1;
-  const metadataRatio = single ? imageAspectRatio(items[0].image) : undefined;
+  const resolvedOriginals = raw ? parseAttachedImageOriginals(raw) : undefined;
+  const boundItems = resolvedOriginals
+    ? items.map((im, i) => (resolvedOriginals[i] && im.image && !im.image.original_path ? { ...im, image: { ...im.image, original_path: resolvedOriginals[i] } } : im))
+    : items;
+  const sources = useStore((state) => boundItems.map((item) => inlineImageSrc(item, mid, sid, state)));
+  const single = boundItems.length === 1;
+  const metadataRatio = single ? imageAspectRatio(boundItems[0].image) : undefined;
   const { size, imageProps } = useIntrinsicImageSize(single && metadataRatio === undefined ? sources[0] : undefined);
-  if (!items.length) return null;
+  if (!boundItems.length) return null;
   const ratio = metadataRatio ?? imageAspectRatio(size);
-  const pictures = items.map((item, i): GridPicture => ({
+  const pictures = boundItems.map((item, i): GridPicture => ({
     key: item.id,
     label: t("chat-steps.view_image"),
     ratio,
     draw: (
-      <SignedImg
-        key={sources[i]}
-        src={sources[i]}
+      <ChatPicture
+        kind="message"
+        mid={item.image?.source_machine ?? mid}
+        sources={previewThenOriginal(sources[i], imageSrc(item, mid, sid))}
         alt=""
         loading="lazy"
         decoding="async"
-        {...(single ? imageProps : undefined)}
+        imgRef={single ? imageProps.ref : undefined}
+        onLoad={single ? imageProps.onLoad : undefined}
         className={single ? "size-full object-contain" : "size-full object-cover"}
       />
     ),
@@ -56,11 +63,22 @@ export function Thumb({ item, mid, sid, size = 132 }: { item: Item; mid: string;
       <button
         type="button"
         onClick={() => setOpen(true)}
-        className="block overflow-hidden rounded-control bg-field shadow-hairline transition-transform duration-150 active:scale-[0.98]"
+        // self-start: a row of pictures would stretch every box to its tallest, and Safari to a height from before loading
+        className="block self-start overflow-hidden rounded-control bg-field shadow-hairline transition-transform duration-150 active:scale-[0.98]"
         style={{ width, maxWidth: "100%", aspectRatio: ratio }}
         aria-label={t("chat-steps.view_image")}
       >
-        <SignedImg key={src} src={src} alt="" loading="lazy" decoding="async" {...imageProps} className="size-full object-contain" />
+        <ChatPicture
+          kind="step"
+          mid={item.image?.source_machine ?? mid}
+          sources={previewThenOriginal(src, imageSrc(item, mid, sid))}
+          alt=""
+          loading="lazy"
+          decoding="async"
+          imgRef={imageProps.ref}
+          onLoad={imageProps.onLoad}
+          className="size-full object-contain"
+        />
       </button>
       {open && <ChatImageViewer item={item} mid={mid} sid={sid} onClose={() => setOpen(false)} />}
     </>

@@ -37,18 +37,28 @@ This configuration only selects existing resources; it does not modify Bundle ID
    Put the App ID in the config's `app_store.app_id`.
 4. `python3 scripts/release/asc_testflight.py setup`: creates the internal group `Internal` (`hasAccessToAllBuilds`) and adds the configured testers.
 5. `NO_UPLOAD=1 ./scripts/release/release.sh` to verify archive + export (works without an app record).
-6. `./scripts/release/release.sh` uploads the first build → `python3 scripts/release/asc_testflight.py wait` waits for processing and adds it to Internal automatically.
+6. For the first upload, follow [Every release](#every-release) using the build number printed by `release.sh`.
 
 Without `app_store.app_id`, `scripts/release/asc_testflight.py` fails right away with a hint.
 
 ## Every release
 
-```sh
-./scripts/release/release.sh                      # build number = yyyymmddHHMM; archive, check, upload, tag testflight/<build number>
-python3 scripts/release/asc_testflight.py status  # recent builds and their processing state
-python3 scripts/release/asc_testflight.py info "What to Test for this build"
-git push --tags
-```
+1. **Upload.** `./scripts/release/release.sh` archives, checks and uploads the build. Keep the printed build number.
+   If `publish.site_url` is configured, the script can also publish `personad`. Use `NO_PUBLISH=1` for TestFlight only.
+   To check the archive and export without uploading, use `NO_UPLOAD=1` as in first-time setup. This can still create or
+   move the local build tag. Skip distribution and tag publication for this check.
+2. **Wait for that build.** Set the shell variable `build` to the printed number and run
+   `python3 scripts/release/asc_testflight.py wait 45 "${build:?}"`. Once that build is valid, this writes the default
+   What to Test text, makes it available to Internal and attempts [external testing](#external-testing-public-link) when configured.
+3. **Verify before reporting.** Check Internal access for that build, then check its external group and Beta App Review
+   status in App Store Connect. A successful `wait` alone does not establish that the build was submitted for review.
+4. **Publish the release tag.** Check that `refs/tags/testflight/$build` points to the released commit.
+   When authorized to publish, push only this tag to the intended remote. Pushing all tags can publish unrelated releases.
+
+`python3 scripts/release/asc_testflight.py status` lists recent builds and their processing states without changing them.
+For custom notes, set `notes` to the intended text. `python3 scripts/release/asc_testflight.py info "${notes:?}"` updates the **newest valid build**
+for the selected platform. It also makes that build available to Internal and attempts external sharing when configured.
+Use it only if that is the intended build. A new upload may still be processing while a previous build is valid.
 
 The build number can also be given by hand: `./scripts/release/release.sh 42`.
 
@@ -75,7 +85,7 @@ What `release.sh` does:
 6. `scripts/release/entitlements.py check`: in the archive (plus the exported ipa with `NO_UPLOAD=1`), every bundle carries its target's keychain groups, and the group name in Info.plist is among them; see "entitlements" below. It also fails when any binary in the app links CallKit; see "No CallKit" below.
 7. `scripts/release/check_mac_imports.py` checks the archived iPhone executable's strong imports against MacOSX.sdk TBD exports, preferring each framework's `System/iOSSupport` copy. An iPhone app on an Apple silicon Mac must not bind a symbol the Mac lacks: dyld otherwise ends its launch before app code. Weak imports pass; libraries with neither a Mac nor an iOS-support stub are outside this comparison. Run it by hand with `python3 scripts/release/check_mac_imports.py <path to Persona.app>/Persona`; findings are printed, a clean check prints nothing.
 8. `scripts/release/upload_symbols.py` uploads the archive's dSYMs to a Sentry-compatible backend when the releasing machine's environment names one (see "Debug symbols"); not with `NO_UPLOAD=1`, and a failed upload is reported without stopping the release.
-9. `git tag -f testflight/<build number>`.
+9. Attempts to create or update the local `testflight/<build number>` tag. A tag failure does not fail the upload.
 
 A build shows up in TestFlight about 10–30 minutes after archiving. `asc_testflight.py wait [minutes] [build number]` checks every 30 seconds until
 `processingState=VALID`, then writes the default What to Test and adds it to the `Internal` group; `INVALID` / `FAILED` exits with an error
@@ -90,6 +100,15 @@ iOS crash reports carry instruction addresses and image UUIDs (#34818); the back
 - The token, address, organization and project reach `sentry-cli` through its environment (`SENTRY_*`), never its arguments; the script prints neither the address nor the token: a failed upload's last lines from `sentry-cli` lose every value the configuration gives (the token, the address, its user information, its host with and without the port, and the addresses the host resolves to), matched as those values, not by a pattern.
 - Not configured, no `sentry-cli`, or no dSYMs in the archive: one line saying so, exit 0. A failed upload exits 1; `release.sh` prints a warning and goes on, so TestFlight never waits for symbols.
 - Another release script (an unattended one with its own archive) runs the same command after its archive.
+- **The web app's source maps** (`scripts/release/upload_sourcemaps.py <maps> web/dist`), so the frames of the web app's
+  errors and profiles read as its source: `scripts/deploy/deploy.sh` and `scripts/release/publish.sh` build the web
+  client with `PERSONA_WEB_SOURCEMAPS` naming a temporary directory, where the build writes each script as served and
+  its map (never into `web/dist` or a binary, and the directory is removed afterwards), then upload them with
+  `sentry-cli releases new` and `sentry-cli sourcemaps upload --url-prefix ~/assets` under the release the page reports,
+  `persona-web@<hash>` (the hash of the entry script that the built web app's `index.html` loads). Same
+  `PERSONA_SYMBOLS_URL`, `_ORG`, token and `_CLI` as above, and `PERSONA_WEB_SYMBOLS_PROJECT`, the project the web
+  app's SDK sends to; the same rules for printing.
+  Not configured: one line, and the deploy or release goes on; a failed upload is one warning.
 
 ## Unattended default-branch releases
 
@@ -174,14 +193,15 @@ The key is the same config as the release scripts above, so configure it once an
    The repo's `.gitignore` ignores `*.p8` and `.asc/`.
 2. **Check**: `python3 scripts/release/asc_cli.py check`. It only reads config locally and sends no requests: lists asc's version and location, the last four characters of the Key ID, the key file and its permissions, and the App ID; the last line is `ok`.
    Anything missing is reported with the environment variable name and config key. To confirm the key is valid on Apple's side, run `python3 scripts/release/asc_cli.py auth status --validate` (sends a request).
-3. **Use**:
-   ```sh
-   UPLOADER=asc ./scripts/release/release.sh                         # archive, export, check the ipa, upload to TestFlight with asc
-   python3 scripts/release/asc_testflight.py wait 45 <build number>           # then as before: into the Internal group, write What to Test, attach the external group
-   python3 scripts/release/asc_cli.py review submit --version <version> --build-number <build number> --dry-run   # before submitting, see which steps it would take; changes nothing
-   python3 scripts/release/asc_cli.py review submit --version <version> --build-number <build number> --confirm   # attach the uploaded build to the App Store version and submit for review
-   python3 scripts/release/asc_cli.py <any asc command>                 # e.g. builds list --output table, review status, validate --version <version>
-   ```
+3. **Upload with asc.** For TestFlight, use `UPLOADER=asc ./scripts/release/release.sh` and follow
+   [Every release](#every-release) with the printed build number.
+
+   App Store review is separate from TestFlight Beta App Review. For a preview, use
+   `python3 scripts/release/asc_cli.py review submit --version "${version:?}" --build-number "${build:?}" --dry-run`
+   with `version` set to the App Store version and `build` set to the uploaded build number.
+   Replacing `--dry-run` with `--confirm` attaches that build to the App Store version and submits it for review.
+   The wrapper also accepts other asc commands such as `builds list --output table` and `review status`.
+
    `UPLOADER=asc` goes through the `NO_UPLOAD=1` export and ipa checks (`aps-environment` is `production`, entitlements), then uploads with `asc builds upload`; when unset, `xcodebuild` still uploads directly at export.
    asc's own help: `python3 scripts/release/asc_cli.py --help`, `… <command> --help` (no key needed).
 
@@ -355,8 +375,10 @@ python3 scripts/release/asc_testflight.py external   # create the group, enable/
 - **Public link = anyone with the link can install**: builds must contain nothing personal (hub address, hostname, email, paths…). Before uploading, `release.sh` runs
   `scripts/release/check_bundle_privacy.py <Persona.app>` (using the same sensitive-word list as `privacy_check.py`, checking binary strings, plists and lzfse metadata;
   bundle ids, team ids and signing data are inherent to every build and don't count). Custom release scripts must run it before uploading too.
-- **No separate command needed for each release**: with `app_store.external` configured, after attaching Internal, `wait` and `info` also attach this build to Friends
-  and submit for review (inviting listed testers if any). A failure here only prints one line (with the retry command `external`) and doesn't fail the release.
+- With `app_store.external` configured, `wait` and `info` attempt to attach their selected build to Friends and
+  submit it for review, inviting listed testers after submission. Missing review contact details can leave it attached
+  but unsubmitted. API errors here print a warning without failing the release. Check before retrying with `external`.
+  It selects the newest valid build and writes the default What to Test text, which can overwrite custom notes.
 - **A new build can't be submitted while another build of the same version is in review** (422 `ANOTHER_BUILD_IN_REVIEW`, "submit after review finishes"), and nothing used to submit it later:
   while Mac 110 was in review, 111–127 were all attached to Friends but stuck in `READY_FOR_BETA_SUBMISSION`; external testers never got them (2026-11-03, #792).
   `asc_testflight.py [--platform mac] catch-up`: if the latest VALID build hasn't been submitted, attach it to Friends and submit (without changing its What to Test);
@@ -437,7 +459,7 @@ curl -fsSL <publish.site_url>/install.sh | sh   # install to ~/.persona/bin/pers
   `PERSONA_CORE_PACKAGES=0` leaves it out. A deploying run uploads it only with `PERSONA_PUBLISH_CORE=1`; the GitHub
   release workflows do not attach it yet ([core-install.md](core-install.md)). `install.sh --core` installs it.
 - `release.sh` runs this after uploading TestFlight. The version is `<commit>-<build number>`, matching that TestFlight release; `NO_PUBLISH=1` only releases TestFlight,
-  and no publish happens without `publish.site_url` in config. Standalone: `./scripts/release/publish.sh`; `NO_DEPLOY=1` only builds and checks (outputs in `build-publish/`). When the tag coordinator supplies `PERSONA_RELEASE_VERSION`, `publish.sh` instead uses that exact tag version, and the coordinator rejects a different manifest version before uploading assets.
+  and no publish happens without `publish.site_url` in config. Standalone: `./scripts/release/publish.sh`; `NO_DEPLOY=1` only builds and checks (outputs in `build-publish/`). A bare semantic version (`X.Y.Z` or `X.Y.Z-beta.N`, with or without the `v` prefix) is still a public release and requires `PERSONA_RELEASE_PLAN` even under `NO_DEPLOY=1`; only build/git-suffixed local and site versions (e.g. `v1.2.3-202612151001`) stay plan-free. The independent `cli-web-release.yml` dispatch generates that plan with `release_pr.py dispatch-plan` (reusing `publication_plan`; it reads `.github/release-prs/<version>.json` when present). Its `bridge` input defaults to `auto`: the committed descriptor's role is adopted when one exists, otherwise `none`; an explicit `none`/`self`/`required` must agree with the descriptor or the step fails closed. When the tag coordinator supplies `PERSONA_RELEASE_VERSION`, `publish.sh` instead uses that exact tag version, and the coordinator rejects a different manifest version before uploading assets.
 - Website-only changes (`site/`): `SITE_ONLY=1 ./scripts/release/publish.sh` skips a new build, fetches the small files of the currently published version (`VERSION`, `SHA256SUMS`, `latest.json`, `SLOT`, `install.sh`) and deploys them with the committed `site/`, leaving archives in R2 unchanged. Afterwards it checks the live small files are unchanged and every archive still exists (`HEAD` size). It refuses if there's no live `dl/SLOT` yet (a release from before R2); do one full publish first. **Don't run `wrangler deploy` directly in `site/`**: it makes `/dl/` and `install.sh` return 404 (`docs/lessons/server.md`).
 - Web dependencies always install from the official npm registry (`npm ci --registry=https://registry.npmjs.org/`, overridable with `PERSONA_NPM_REGISTRY`), ignoring local npm config. `package-lock.json` already points to the official registry; a locally configured mirror may lack packages (on 2026-11-06 it lacked `elkjs`, stopping release before web bundling).
 - **Release checks** run before the builds, not in every `go test ./...`: the runtime packages' size budget,
@@ -445,6 +467,22 @@ curl -fsSL <publish.site_url>/install.sh | sh   # install to ~/.persona/bin/pers
   `cd server && go test -tags releasecheck -count=1 -run '^TestDistBudget$' -v ./internal/runtimepkg`, prints the
   measured size and stops the release when the packages outgrow the budget. The budget only goes down, except by a
   deliberate raise in its own change. `scripts/release/build_hub_release.py` runs the same command after its tests.
+- **Release-policy ledger gate.** Before any build, `publish.sh` runs `cd server && go run ./cmd/personad release policy-check`
+  (the `cli-web-release` workflow runs the same command as an explicit step). It validates the append-only
+  `server/internal/upgrade/testdata/release-ledger.json` evidence (canonical snapshot SHA-256 per verified tag; older tags are
+  explicitly `missing_evidence`, never invented), requires the current compiled policy to match the HEAD projection, and runs
+  a deterministic directed-graph BFS proving every evidence-complete release reaches HEAD through legal edges that never raise
+  the client floor and the database floor/cutover in the same step. The coupled release-PR chain additionally validates the
+  immutable `--plan`; the ledger gate is the plan-free baseline every build path shares. A stable plan pins its baseline from
+  GitHub and never reads the ledger for it. A beta plan has no pinned baseline, so the last verified ledger entry in the
+  beta's own source is its baseline: `release_pr.py` refuses to plan a beta when that entry is older than the latest published
+  stable release. To fix it, append one `verified` entry per missing stable tag, oldest first, without touching existing
+  entries: `commit` is `git rev-parse <tag>^{commit}`, `snapshot_sha256` is the SHA-256 of
+  `git show <tag>:server/internal/upgrade/testdata/release-policy.json` and `policy` is that file's content (a tag without the
+  file goes into `missing_evidence`). Update the expected tags in `server/internal/upgrade/release_graph_test.go`, merge to
+  `main`, then cut the beta from a commit that contains the entries. The CI install harness
+  `scripts/ci/core-install.py` builds `v0.0.0-ci-*` packages and is not a release path, so it intentionally does not run the
+  gate.
 - Build four platforms (linux / darwin × amd64 / arm64), with `-tags "$(cat server/build-tags.txt)" -trimpath -s -w`, embedding `channel=release`, build number (UTC `YYYYMMDDHHMM`) and `updateURL`
   (a non-empty environment `PERSONA_UPDATE_URL`, then the config's `publish.update_url` as written, e.g. a GitHub repository's `releases/latest/download`, else `<publish.site_url>/dl`; the script notes when the binaries look somewhere other than the site it publishes to; a hub's `hub.json` `update.url` replaces it at run time, `docs/operations/hub-update.md` ("Update source")). `install.sh` is rendered from that same update base, so its downloads and the binaries' update checks cannot silently select different feeds. For GitHub's moving Latest base, the installer reads `latest.json` once and pins `SHA256SUMS` and every archive to that version's immutable tag:
   - **Web bundled into the binary** (`server/internal/hub/webdist`, `go:embed`): the hub uses it when the hub machine has no `~/.persona/web`; otherwise it still uses the directory.
@@ -498,6 +536,29 @@ curl -fsSL <publish.site_url>/install.sh | sh   # install to ~/.persona/bin/pers
 4. Only after the post-merge run succeeds does `release-publish.yml` start through `workflow_run`. It rereads the merged PR, resolves its pinned target commit from `.github/release-prs/<version>.json`, requires both the merged release PR commit and its pinned target commit to remain ancestors of the current `main`, and verifies the new plan (`commit` and `merge_commit`) and every artifact digest. Ordinary PRs may merge during that build: they do not replace the release source, and the tag remains bound to the verified pinned target commit, never to a later `main` tip. It then creates the immutable annotated tag once at that exact pinned target commit. An existing tag for another source is a hard failure, never moved. The existing tag-triggered `release.yml` builds the container and creates the stable/prerelease GitHub Release. The publication job uploads the verified artifacts, compares remote SHA-256, independently downloads and compares every artifact, and only then advances the beta pointer. Stable `releases/latest` and stable metadata never come from a beta PR.
 5. TestFlight and release attachments are separate results. A completed release PR does not deploy the production Hub/site, submit an App Store production version or install on a phone. Repeating a failed publication is an administrator-only `release-publish` dispatch for the same merged release PR and its verified merge commit, which must remain an ancestor of current main; it never selects another source.
 
+### Stable release notes for Hubs on v0.25.0 and v0.26.0
+
+Before preparing the next stable release notes, check whether the target commit descends from
+v0.25.0 (`6db17b5246b5`) and v0.26.0 (`badd1b9f41a3`).
+[v0.27.0](https://github.com/nwverse/persona/releases/tag/v0.27.0) was built from `main` and lists neither commit in `ancestors`.
+The **running** Hub decides whether to install automatically. Neither old version reads
+[`supersedes`](hub-update.md#no-regression-2026-11-02-454), so listing those commits there cannot lift the hold.
+
+If the release owner chooses the manual recovery in [#44678](https://github.com/nwverse/persona/issues/44678),
+confirm that the stable target is on `main` and supports a direct upgrade. Include only versions missing
+from `ancestors`. Start the release PR descriptor's `notes` with a notice like this:
+
+> **Persona server v0.25.0 or v0.26.0? Update once by hand.** If you used the installer and follow the
+> stable channel, the update appears but won't install automatically. Open **Settings › Persona server**,
+> select **Check for updates**, then **Update Persona server** (**Update Hub** on some clients).
+> Follow the prompts. After the restart, check that the new version is running. If enabled, automatic
+> updates can resume for later compatible releases.
+
+In the generated `latest.json`, confirm the affected versions against the six-byte entries in the
+base64-decoded `ancestors` list. Check that the notice appears in `notes` after any required
+[bridge instructions](hub-update.md#pin-this-message-first-in-manifestnotes-and-release-notes).
+After publication, verify it in the stable GitHub Release body as well. This checklist does not publish the notice.
+
 ### Protected environment
 
 `persona-release` holds the release-PR token and the signing/build values used by these jobs. `RELEASE_PR_TOKEN` creates release PRs as `chyroc`; after all checks pass, the same protected identity performs the release merge, creates the immutable tag and marks its Release as owned by that PR. The last two operations are required so the tag-triggered `release.yml` can verify its administrator actor and the signing jobs can recognize the verified release-PR artifacts. Prefer a GitHub App installation token for that account, restricted to this repository with only **Contents: read and write** and **Pull requests: read and write**; a short-lived fine-grained token with exactly the same repository and permissions is the alternative. It needs no administration, packages, signing, Actions or organization access. The scheduler exchanges it only through the protected environment and never writes it to the repository or logs. Do not reuse the current interactive `gh` credential as a permanent release token. Android uses `PERSONA_ANDROID_APPLICATION_ID`, `PERSONA_ANDROID_CERTIFICATE_SHA256`, `PERSONA_ANDROID_KEYSTORE_BASE64`, `PERSONA_ANDROID_KEY_ALIAS`, `PERSONA_ANDROID_KEYSTORE_PASSWORD` and `PERSONA_ANDROID_KEY_PASSWORD`; the private `ci_release_config.py` writes a temporary mode-0600 signer configuration and keystore only inside the runner. Apple uses `PERSONA_APPLE_API_KEY`, `PERSONA_APPLE_API_KEY_ID`, `PERSONA_APPLE_API_ISSUER`, `PERSONA_APPLE_APP_ID`, `PERSONA_APPLE_TEAM_ID`, `PERSONA_APP_BUNDLE_ID`, `PERSONA_TESTFLIGHT_FEEDBACK_EMAIL`, `PERSONA_TESTFLIGHT_EXTERNAL_JSON`, `PERSONA_PUSH_RELAY` (the push relay the App registers with, `app.push_relay`: an https URL such as `https://<website domain>/relay`; without a usable one the config step fails, #25892), and optional `PERSONA_APP_GROUP`, `PERSONA_WATCH_APP_GROUP`, `PERSONA_WATCH_WIDGET_BUNDLE_ID`. Windows desktop uses the existing `PERSONA_DESKTOP_APP_ID`, `WIN_CSC_LINK` and `WIN_CSC_KEY_PASSWORD` prerequisites. Never commit these values, put them in PR text, or include the temporary configuration in an artifact.
@@ -548,6 +609,29 @@ The same workflow attaches the Electron desktop packages (`docs/desktop/desktop.
 - Prerelease `vX.Y.Z-beta.N` tags publish signed desktop packages when the same signing prerequisites exist. electron-updater reads the prerelease channel (`beta.yml` / `beta-mac.yml`); stable packages continue to read `latest.yml` / `latest-mac.yml` and never opt into prereleases. The prerelease's own immutable Release owns its metadata. Other prerelease spellings and manual dispatches publish no desktop packages.
 - If a desktop job fails after the Release was created, rerun the failed jobs for the same tag; uploads replace assets of the same name. The hub image and the Release itself are not affected by a desktop failure.
 - After the first signed release, check on a real Mac and a real Windows PC that an installed older version offers "Restart to update" and reopens as the new one. That path is not covered by any automated test (the update test uses an unsigned build and a local feed).
+
+### Update the Homebrew tap after a stable release
+
+When the [macOS packages](getting-started.md#homebrew-on-macos) are available in
+`nwverse/tap`, check out the tap on a new branch. From the Persona repository, use the
+GitHub CLI to prepare a local change for one published stable tag. For example, with
+a tap checkout next to this repository, run
+
+```sh
+python3 scripts/operations/homebrew_release.py v0.28.0 ../homebrew-tap
+git -C ../homebrew-tap diff --check
+git -C ../homebrew-tap diff
+```
+
+The command downloads the universal DMG and both Darwin `personad` archives. To reuse
+the exact downloads, append `--downloads <directory>`. It reads the tag's release metadata
+from GitHub in either case and compares the SHA-256 of each file with its asset digest.
+A missing desktop build, a beta, a downgrade or a changed checksum at the same version
+stops the update before either recipe is written.
+
+Review the version and checksum changes, test the CLI and cask on a Mac and open a PR
+in the tap. The command only edits the local recipes. It needs no write access to GitHub
+and runs independently of publishing Persona.
 
 ### Private version-tag consumers
 

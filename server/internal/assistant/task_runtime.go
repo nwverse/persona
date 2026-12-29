@@ -8,8 +8,10 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -85,7 +87,7 @@ func (s *Service) recordTaskRuntimeReport(ctx context.Context, t Todo, machine, 
 	}
 	var initial assistantwire.TaskPhase
 	if phase == "" {
-		brief, _ := s.committedBriefOfTodo(t.ID)
+		brief, _ := s.tbriefs.CommittedOfTodo(s, t.ID)
 		if deliveryPR != "" || brief.WorkModeNow.Valid() {
 			switch kind {
 			case upReportProgress, upReportQuestion, upReportBlocked:
@@ -163,49 +165,15 @@ func (s *Service) recordTaskRuntimeReport(ctx context.Context, t Todo, machine, 
 	return err
 }
 
-// An explicit PR can name a stored delivery link or a PR whose ownership is
-// independently established by the existing report importer.
 func (s *Service) reportedRuntimeDeliveryPR(ctx context.Context, t Todo, machine, session, raw string) (string, error) {
-	_, link, err := repository.ParseTaskLink(raw)
-	custom := err != nil || link.Kind != "pull_request"
-	pr := raw
-	if !custom {
-		pr = link.CanonicalURL
-	} else if repository.CheckLinkInput(repository.LinkInput{URL: raw}) != nil {
-		return "", fmt.Errorf("%w: delivery_pr must be a full pull request URL", errRuntimeDeliveryAssociation)
-	}
 	rows, ok := s.replyRepositoryBindings(ctx, t.ID)
-	if !ok {
-		return "", errors.New("task repository links could not be read")
-	}
-	for _, row := range rows {
-		for _, saved := range row.Links {
-			if saved.Kind != "pull_request" || saved.CanonicalURL != pr && (custom || !sameReplyPR(saved.CanonicalURL, pr)) {
-				continue
-			}
-			role, _ := repository.NormalizeLinkRole(saved.Role)
-			switch role {
-			case repository.LinkRoleDelivery:
-				return saved.CanonicalURL, nil
-			case repository.LinkRoleReference:
-				return "", fmt.Errorf("%w: delivery_pr is recorded as a reference", errRuntimeDeliveryAssociation)
-			}
+	return s.settings(ctx).PRValidation.ResolveDeliveryPR(raw, t.PRURL, rows, ok, sameReplyPR, func(pr string) (string, error) {
+		links, err := s.importOwnedTaskRepositoryLinks(ctx, t, machine, session, []string{pr}, pr, "", time.Time{}, nil)
+		if err != nil {
+			return "", err
 		}
-	}
-	if custom {
-		return "", fmt.Errorf("%w: delivery_pr must be a full pull request URL", errRuntimeDeliveryAssociation)
-	}
-	if sameReplyPR(t.PRURL, pr) {
-		return t.PRURL, nil
-	}
-	links, err := s.importOwnedTaskRepositoryLinks(ctx, t, machine, session, []string{pr}, pr, "", time.Time{}, nil)
-	if err != nil {
-		return "", err
-	}
-	if accepted := taskReplyAcceptedPR(pr, links); accepted.canonical != "" {
-		return accepted.canonical, nil
-	}
-	return "", fmt.Errorf("%w: delivery_pr needs a bound delivery link or proof from the Agent's checkout: %w", errRuntimeDeliveryAssociation, taskapp.ErrDeliveryUnbound)
+		return taskReplyAcceptedPR(pr, links).canonical, nil
+	})
 }
 
 func (st *todoStage) advanceRuntimeStage() {
@@ -227,7 +195,7 @@ func (s *Service) runtimeInputs(ctx context.Context, id string) (runtimeInputs, 
 	}
 	in := runtimeInputs{checksReason: i18n.T(s.lang(ctx), "assistant-reports.pr_checks_pending")}
 	in.gate = func() string {
-		brief, _ := s.committedBriefOfTodo(id)
+		brief, _ := s.tbriefs.CommittedOfTodo(s, id)
 		settings, _ := s.cachedSettingsRead()
 		return taskapp.EffectiveDeliveryGate(deliveryGateOf(settings), brief.CompletionModeNow)
 	}
@@ -290,12 +258,14 @@ func (st *todoStage) refreshRuntimeFromProviders(at time.Time, in runtimeInputs,
 	return changed
 }
 
-func (s *Service) taskRuntimeWorking(ctx context.Context, t Todo, at time.Time) {
+func (s *Service) taskRuntimeWorking(ctx context.Context, t Todo, at time.Time, recoveryEnd ...time.Time) {
 	if !t.hasTaskRuntime() && t.runtimeBlock == nil {
 		return
 	}
 	if _, err := s.updateTaskRuntime(ctx, t.ID, func(_ Todo, st *todoStage) (bool, error) {
-		if at.Before(st.RuntimeAt) || !st.Phase.Valid() && st.BlockedReport == nil {
+		// A wait declared at or after the recovered end can arrive before this write.
+		if at.Before(st.RuntimeAt) || len(recoveryEnd) > 0 && !st.RuntimeAt.Before(recoveryEnd[0]) ||
+			!st.Phase.Valid() && st.BlockedReport == nil {
 			return false, nil
 		}
 		st.BlockedReport = nil
@@ -314,7 +284,11 @@ func (s *Service) taskRuntimeWorking(ctx context.Context, t Todo, at time.Time) 
 // stage ledger. Failed writes leave both the published task and its saved row intact.
 func (s *Service) updateTaskRuntime(ctx context.Context, id string, update func(Todo, *todoStage) (bool, error)) (bool, error) {
 	var progressEv taskapp.TerminalEvent
+	var syncStage *todoStage
 	defer func() {
+		if syncStage != nil {
+			s.syncTaskRuntimeWork(ctx, id, *syncStage)
+		}
 		if progressEv.Valid() {
 			s.notifyInboxTaskProgress(progressEv)
 		}
@@ -356,6 +330,8 @@ func (s *Service) updateTaskRuntime(ctx context.Context, id string, update func(
 		return false, err
 	}
 	s.publishRuntimeStage(id, st)
+	cp := st
+	syncStage = &cp
 	s.todosChanged(ctx)
 	if !current.Cancelled() && current.ItemType != db.ItemTypePersonal && !current.isConcern() && !isAskTodo(current.ID) {
 		aHasBlock, aBlockReason, aBlockSince := st.BlockedReport != nil, "", time.Time{}
@@ -385,12 +361,12 @@ func (s *Service) keepTodoStageWithClaimLocked(ctx context.Context, id string, s
 	next := maps.Clone(s.reports.stages)
 	next[id] = st
 	if store := s.store(); store != nil {
-		var err error
-		if claim == nil {
-			err = store.PutSetting(ctx, reportStagesKey, next)
-		} else {
-			err = putPRStatusClaim(ctx, store, *claim, next)
-		}
+		err := s.tasks.turns.judging.Write(ctx, func(ctx context.Context) error { // the gate of task supervision's writes (putStages)
+			if claim == nil {
+				return records.SaveStage(ctx, store, id, next, nil)
+			}
+			return putPRStatusClaim(ctx, store, *claim, next)
+		})
 		if err != nil {
 			return fmt.Errorf("save task stage: %w", err)
 		}
@@ -409,6 +385,61 @@ func (s *Service) publishRuntimeStage(id string, st todoStage) {
 		t.PRURL, t.PRs, t.PRStatus, t.OtherPRs = st.PR, st.PRs, st.PRStatus, st.otherPRFacts()
 		s.todos.indexTodoLocked(t, true)
 	}
+}
+
+func (s *Service) syncTaskRuntimeWork(ctx context.Context, id string, st todoStage) {
+	if st.Phase == assistantwire.TaskPhaseWaiting && st.WaitState != nil {
+		return
+	}
+	var keys [][2]string
+	s.todos.mu.RLock()
+	if t := s.todos.todos[id]; t != nil {
+		for _, a := range t.Agents {
+			if a.ReleasedAt == nil && a.DismissedAt == nil && a.SessionID != "" {
+				keys = append(keys, [2]string{a.MachineID, a.SessionID})
+			}
+		}
+	}
+	s.todos.mu.RUnlock()
+	if len(keys) == 0 {
+		return
+	}
+	var doneLine string
+	if st.Phase == assistantwire.TaskPhaseDone {
+		doneLine = i18n.T(s.lang(ctx), "assistant-agents_triage.done")
+	}
+	now := time.Now().UTC()
+	var updated []db.SessionWork
+	s.work.mu.Lock()
+	for _, k := range keys {
+		if e := s.work.entries[k]; agentdelivery.SyncRuntimeExternalWait(e, doneLine, now) {
+			updated = append(updated, *e)
+		}
+	}
+	s.work.mu.Unlock()
+	for _, saved := range updated {
+		s.saveWork(saved)
+	}
+	if len(updated) > 0 {
+		s.publishSoon()
+	}
+}
+
+func (s *Service) staleRuntimeExternalWork(machine, session string, w proto.WorkState) bool {
+	if !agentdelivery.IsRuntimeExternalWait(w) || !w.WakeAt.IsZero() || w.CI != nil {
+		return false
+	}
+	s.todos.mu.RLock()
+	defer s.todos.mu.RUnlock()
+	if !s.todos.loaded {
+		return false
+	}
+	id, open := s.todos.activeBySession[[2]string{machine, session}]
+	if !open {
+		return true
+	}
+	t := s.todos.todos[id]
+	return agentdelivery.IsZombieRuntimeExternalWait(w, t != nil && t.DoneAt == nil && t.Phase == assistantwire.TaskPhaseWaiting && t.WaitState != nil)
 }
 
 func (t Todo) waitReportedInTurn(items []proto.Item) bool {

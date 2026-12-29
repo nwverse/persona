@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -197,6 +198,78 @@ func TestFeedByRef(t *testing.T) {
 	}
 	if rows, err := d.FeedByRef(ctx, "todo_1", []string{"receipt", "message"}, 100); !errors.Is(err, ErrFeedByRefMessage) || rows != nil {
 		t.Fatalf("message cards: %+v, %v", rows, err)
+	}
+}
+
+func TestUnsentFeedByRefs(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	if _, err := d.pool.Exec(ctx, `TRUNCATE assistant_feed`); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Now().UTC().Truncate(time.Microsecond).Add(-time.Hour)
+	for _, r := range []FeedRow{
+		{ID: "m1", Conversation: "c1", At: t0, Kind: "message", Ref: "inbox:1", Body: json.RawMessage(`{"draft":"one"}`)},
+		{ID: "m2", Conversation: "c2", At: t0.Add(time.Minute), Kind: "message", Ref: "inbox:1", Body: json.RawMessage(`{"draft":"two","sent_at":"2026-12-26T10:00:00Z"}`)},
+		{ID: "m3", Conversation: "c1", At: t0.Add(2 * time.Minute), Kind: "message", Ref: "inbox:2", Body: json.RawMessage(`{"draft":"three"}`)},
+		{ID: "r1", Conversation: "c1", At: t0.Add(3 * time.Minute), Kind: "receipt", Ref: "inbox:1", Body: json.RawMessage(`{}`)},
+	} {
+		if err := d.AppendFeed(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := d.UnsentFeedByRefs(ctx, "message", []string{"inbox:1", "inbox:2", "inbox:missing"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 || rows[0].ID != "m1" || rows[1].ID != "m3" {
+		t.Fatalf("unsent rows = %+v, want [m1 m3]", rows)
+	}
+	if empty, err := d.UnsentFeedByRefs(ctx, "message", nil); err != nil || len(empty) != 0 {
+		t.Fatalf("empty refs = %+v %v", empty, err)
+	}
+}
+
+func TestUnsentFeedByRefsUsesUnsentIndex(t *testing.T) {
+	ctx := context.Background()
+	d, err := Open(ctx, migratedDatabase(t, AllSets), AllSets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.Close)
+	if _, err := d.pool.Exec(ctx, `INSERT INTO assistant_feed (id, conversation, at, kind, ref, body, sent_at)
+		SELECT 'f' || n, 'c' || n % 20, $1::timestamptz + n * interval '1 second',
+			(ARRAY['message', 'task', 'plan', 'receipt'])[1 + n % 4], 'inbox:' || n / 4,
+			CASE WHEN n % 8 = 0 THEN jsonb_build_object('sent_at', $1::timestamptz) ELSE '{}' END,
+			CASE WHEN n % 8 = 0 THEN $1::timestamptz END
+		FROM generate_series(0, 7999) n`, time.Now().UTC().Add(-3*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.pool.Exec(ctx, `ANALYZE assistant_feed`); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := d.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, `PREPARE unsent_feed_by_refs (text, text[]) AS `+unsentFeedByRefsSQL); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
+		if _, err := conn.Exec(ctx, `SET plan_cache_mode = `+mode); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := conn.Query(ctx, `EXPLAIN EXECUTE unsent_feed_by_refs ('message', '{inbox:1,inbox:2}')`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(strings.Join(plan, "\n"), "assistant_feed_unsent") {
+			t.Fatalf("%s: UnsentFeedByRefs does not use assistant_feed_unsent:\n%s", mode, strings.Join(plan, "\n"))
+		}
 	}
 }
 
@@ -586,6 +659,37 @@ func TestTaskPlansMadeSince(t *testing.T) {
 			t.Fatalf("row = %+v", r)
 		}
 	}
+	windowed, err := d.TaskPlansMadeSinceWindow(ctx, base, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = nil
+	for _, r := range windowed {
+		if r.Conversation == prefix {
+			got = append(got, strings.TrimPrefix(r.ID, prefix+"_")+":"+r.State)
+		}
+	}
+	if strings.Join(got, ",") != "3:dismissed,4:started" {
+		t.Fatalf("bounded since = %v", got)
+	}
+	recent := TaskPlanRow{ID: prefix + "_old_recent", Conversation: prefix, State: "started", CreatedAt: base.Add(-31 * 24 * time.Hour),
+		UpdatedAt: base.Add(2 * time.Hour), Tasks: json.RawMessage(`[{"title":"Recently started old plan"}]`)}
+	if err := d.CreateTaskPlan(ctx, recent); err != nil {
+		t.Fatal(err)
+	}
+	windowed, err = d.TaskPlansMadeSinceWindow(ctx, base, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = nil
+	for _, r := range windowed {
+		if r.Conversation == prefix {
+			got = append(got, strings.TrimPrefix(r.ID, prefix+"_")+":"+r.State)
+		}
+	}
+	if strings.Join(got, ",") != "old_recent:started" {
+		t.Fatalf("activity window = %v; want the recently started old plan", got)
+	}
 
 	// The queue uses the update window plus durable queue records: the first plan was created before base but updated
 	// inside it. A stale serialized queue survives a long outage; a stale plan without one stays excluded. The open plan
@@ -611,7 +715,7 @@ func TestTaskPlansMadeSince(t *testing.T) {
 			got = append(got, strings.TrimPrefix(r.ID, prefix+"_")+":"+r.State)
 		}
 	}
-	if strings.Join(got, ",") != "stale_queued:started,0:started,1:started,3:dismissed,4:started" {
+	if strings.Join(got, ",") != "stale_queued:started,0:started,1:started,3:dismissed,4:started,old_recent:started" {
 		t.Fatalf("queue candidates = %v", got)
 	}
 }
@@ -836,5 +940,82 @@ func TestTaskPlansHasQueueAndSourceVersion(t *testing.T) {
 	}
 	if forTodo, err := d.TaskPlansQueuedForTodo(ctx, n1Todo); err != nil || len(forTodo) != 1 || forTodo[0].ID != n1ID {
 		t.Fatalf("TaskPlansQueuedForTodo missed N-1 plan: %+v, %v", forTodo, err)
+	}
+}
+
+func TestPendingTaskPlansDeferredPermissions(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	id := fmt.Sprintf("partial_%d", at.UnixNano())
+	task := TaskPlanRow{ID: id, Conversation: id, State: "started", Tasks: json.RawMessage(`[{"todo_id":"running"},{"permission_deferred":true}]`), CreatedAt: at, UpdatedAt: at}
+	if err := d.CreateTaskPlan(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want bool) {
+		t.Helper()
+		plans, err := d.PendingTaskPlans(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, p := range plans {
+			if p.ID == id {
+				found = true
+			}
+		}
+		if found != want {
+			t.Fatalf("pending = %v, want %v", found, want)
+		}
+		items, err := d.FeedPending(ctx, id, at.Add(-time.Minute), at.Add(time.Minute), false, 0, "", 50)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (len(items) == 1 && items[0].PlanID == id) != want {
+			t.Fatalf("pending feed = %+v, want %v", items, want)
+		}
+		if auto, err := d.TaskPlansForAutomaticRelease(ctx, id); err != nil || len(auto) != 0 {
+			t.Fatalf("partial enters automatic release: %v %v", auto, err)
+		}
+	}
+	check(true)
+	ok, err := d.UpdateTaskPlan(ctx, id, "started", "started", json.RawMessage(`[{"todo_id":"running"},{"todo_id":"resumed"}]`), at.Add(time.Second))
+	if err != nil || !ok {
+		t.Fatalf("resume: %v, %v", ok, err)
+	}
+	check(false)
+}
+
+func TestStartedTaskPlansForTodosBatch(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	prefix := fmt.Sprintf("started_batch_%d", at.UnixNano())
+	todoA, todoB, todoAmb, todoMiss := prefix+"_a", prefix+"_b", prefix+"_amb", prefix+"_miss"
+
+	if rows, err := d.StartedTaskPlansForTodos(ctx, nil); err != nil || len(rows) != 0 {
+		t.Fatalf("empty ids = %v, %v; want nil, nil", rows, err)
+	}
+	for _, p := range []TaskPlanRow{
+		{ID: prefix + "_p1", Conversation: "c1", State: "started", Tasks: json.RawMessage(`[{"todo_id":"` + todoA + `"},{"todo_id":"` + todoB + `"},{"todo_id":"` + todoAmb + `"}]`), CreatedAt: at, UpdatedAt: at},
+		{ID: prefix + "_p2", Conversation: "c2", State: "started", Tasks: json.RawMessage(`[{"todo_id":"` + todoAmb + `"}]`), CreatedAt: at, UpdatedAt: at},
+		{ID: prefix + "_open", Conversation: "c3", State: "open", Tasks: json.RawMessage(`[{"todo_id":"` + todoA + `"},{"todo_id":"` + todoMiss + `"}]`), CreatedAt: at, UpdatedAt: at},
+		{ID: prefix + "_dismissed", Conversation: "c4", State: "dismissed", Tasks: json.RawMessage(`[{"todo_id":"` + todoMiss + `"}]`), CreatedAt: at, UpdatedAt: at},
+	} {
+		if err := d.CreateTaskPlan(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rows, err := d.StartedTaskPlansForTodos(ctx, []string{todoA, todoB, todoAmb, todoMiss})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := make([]string, 0, len(rows))
+	for _, r := range rows {
+		ids = append(ids, r.ID)
+	}
+	slices.Sort(ids)
+	want := []string{prefix + "_p1", prefix + "_p2"}
+	if !reflect.DeepEqual(ids, want) {
+		t.Fatalf("StartedTaskPlansForTodos = %v, want %v", ids, want)
 	}
 }

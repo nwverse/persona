@@ -1,102 +1,12 @@
-import { registerSnapshotTaskpool } from './support/session-snapshot-taskpool.mjs';
+import './support/client-model-host.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { registerHooks, stripTypeScriptTypes } from 'node:module';
-import { readFileSync, existsSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
+import { readFileSync } from 'node:fs';
 import { stopClientTimers, testFixture, waitForRequest } from './support/test-resources.mjs';
 import { registerSidebarGroupHost } from './support/sidebar-group-host.mjs';
-import { resolveArkTSImport } from './support/arkts-import.mjs';
 
-registerHooks({
-  resolve(specifier, context, next) {
-    if (context.parentURL?.endsWith('/ClientModel.ets') && specifier === '../core/PhoneInterfaceStyle')
-      return {url:new URL('../core/PhoneInterfaceStyle.ts',context.parentURL).href,shortCircuit:true};
-    if ((context.parentURL?.endsWith('/Compatibility.ets') || context.parentURL?.endsWith('/ClientModel.ets')) && specifier === '../core/ChatForwardWire')
-      return {url:new URL('../core/ChatForwardWire.ts',context.parentURL).href,shortCircuit:true};
-    if (context.parentURL?.endsWith('/ClientModel.ets') && specifier === '../core/Markdown')
-      return {url:new URL('../core/Markdown.ts',context.parentURL).href,shortCircuit:true};
-    if (specifier === '@kit.ArkTS') return {url:'client-boundary:'+specifier,shortCircuit:true};
-    if (specifier === '../core/SessionSnapshot' || context.parentURL?.endsWith('/SessionSnapshot.ts') && specifier === './TranscriptCache' || context.parentURL?.endsWith('/BotmuxSettings.ts') && (specifier === './BotmuxPresentation' || specifier === './UnreadQuietRules') || context.parentURL?.endsWith('/WithdrawnMessages.ts') && specifier === './WireCompatibility') return {url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true};
-    if (specifier === '@kit.ArkTS') return {url:'client-boundary:'+specifier,shortCircuit:true};
-    if (context.parentURL?.endsWith('/ClientModel.ets')) {
-      if (['./Wire', './ClientBootstrap', './AssistantView', './DemoRepository', './NavigationContext', './ChatDraftStore', './HubRepository', './MutationStore', './TaskRouteCompat', './Compatibility', './InteractionDecision', '../core/RequestSource', '../core/ClientLocale', '../core/Domain', '../core/AgentEvents', '../core/ConversationPlan', '../core/ScopePolicy', '../core/StorageOwnership', '../core/MessageContent', '../core/MessageImageGallery', '../core/TranscriptCache', '../core/BackgroundActivity', '../core/ChatSendFeedback', '../core/DictationLanguage', '../core/HubDictationWire', '../core/UnreadQuietRules', './AgentAttention', './SessionArchive', './SessionRelations', '../core/WorkPresentation', '../core/HubModules', '../core/HubCompat', '../core/XiaoYiActions', '../core/NextSuggestions', '../core/RewindEdit', '../core/CardReplyPlace', '../core/SideRequest', '../core/WithdrawnMessages', '../core/InterjectionPlacement', '../core/CountsView', '../core/NotificationSettings', '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation', '../core/IntegrationsV2', '../core/LabsSettings', '../core/MultiComputerLaunch', '../core/ClaudeTakeover', '../core/MeshPairing', '../core/HubRoutePreferences', '../core/AssistantWatches', '../core/SupervisionFleet', '../core/OfflineArchiveSearch', '../core/OfflineOutboxQueue', '../core/TurnChanges', '../core/BotmuxSettings', '../core/ConversationOrder', '../core/ConversationPins', '../core/FollowUpDelivery', '../core/PendingWriteSummary'].includes(specifier)) {
-        const base = new URL(specifier, context.parentURL);
-        return {url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true};
-      }
-      return {url: 'client-boundary:' + specifier, shortCircuit: true};
-    }
-    if (context.parentURL?.endsWith('/AssistantView.ets')) {
-      if (specifier === '@kit.ArkTS') return {url:'client-boundary:'+specifier,shortCircuit:true};
-      if (specifier.startsWith('.')) { const base=new URL(specifier,context.parentURL); return {url:base.href+(existsSync(new URL(base.href+'.ts'))?'.ts':'.ets'),shortCircuit:true}; }
-    }
-    if (context.parentURL?.endsWith('/DemoRepository.ets') || context.parentURL?.endsWith('/DemoTransport.ets') || context.parentURL?.endsWith('/HubRepository.ets') || context.parentURL?.endsWith('/MutationStore.ets')) {
-      if (['./Wire','./TodoViewWire','./IDsWire','./HubRepository','./InteractionDecision','./MutationStore','./DemoTransport','./TaskRouteCompat'].includes(specifier)) return {url:new URL(specifier+'.ets',context.parentURL).href,shortCircuit:true};
-      if (specifier==='../core/StorageOwnership' || specifier==='../core/DemoRichMediaFixtures' || specifier==='../core/ClientLocale' || specifier==='../core/SupervisionFleet') return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
-      return {url:'client-boundary:'+specifier,shortCircuit:true};
-    }
-    if (context.parentURL?.endsWith('/InboxWorkspace.ets') || context.parentURL?.endsWith('/TodoWorkspace.ets') || context.parentURL?.endsWith('/TodoHubView.ets') || context.parentURL?.endsWith('/TodoViewWire.ets') || context.parentURL?.endsWith('/TodoPhoneSections.ets') || context.parentURL?.endsWith('/PhoneTodoDetailEditor.ets') ||
-      context.parentURL?.endsWith('/MessageImage.ets') || context.parentURL?.endsWith('/RemoteDocument.ets')) {
-      if (specifier === '@kit.ArkTS' || specifier === '../platform/HubTransport') return {url:'client-boundary:'+specifier,shortCircuit:true};
-      if (specifier.startsWith('.')) return resolveArkTSImport(specifier, context.parentURL);
-    }
-    if((context.parentURL?.endsWith('/SessionArchive.ets') || context.parentURL?.endsWith('/SessionRelations.ets')||context.parentURL?.endsWith('/NavigationContext.ets')||context.parentURL?.endsWith('/ChatDraftStore.ets')||context.parentURL?.endsWith('/Compatibility.ets'))&&specifier==='./Wire')return {url:new URL('./Wire.ets',context.parentURL).href,shortCircuit:true};
-    if(context.parentURL?.endsWith('/QuestionWorkspace.ets') && specifier==='./Wire')return {url:new URL('./Wire.ets',context.parentURL).href,shortCircuit:true};
-    if (context.parentURL?.endsWith('.ets') && (specifier === '../core/OutboundSenders' || specifier === '../core/ItemsLoadRecovery' || specifier === '../core/SupervisionFleet' || specifier === '../core/DriverDescriptor')) return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
-    if(context.parentURL?.endsWith('/AgentAttention.ets') || context.parentURL?.endsWith('/AgentViews.ets') || context.parentURL?.endsWith('/InteractionDecision.ets')&&specifier.startsWith('.'))return {url:new URL(specifier+'.ets',context.parentURL).href,shortCircuit:true};
-    return next(specifier, context);
-  },
-  load(url, context, next) {
-    if (url.startsWith('client-boundary:')) return {format: 'module', shortCircuit: true, source: `
-      export const hilog={info(){}};
-      export class HttpFailure extends Error { constructor(status=0,codeOrUnknown=false,unknownOrPending=false,pending=false,userMessage='') { super(typeof codeOrUnknown==='string' && codeOrUnknown ? codeOrUnknown : 'synthetic failure'); this.status=status; this.code=typeof codeOrUnknown==='string' && codeOrUnknown ? codeOrUnknown : 'request_failed'; this.userMessage=userMessage; this.resultUnknown=typeof codeOrUnknown==='string'?unknownOrPending:codeOrUnknown; this.resultPending=typeof codeOrUnknown==='string'?pending:unknownOrPending; } }
-      export class HubTransport {constructor(config){globalThis.clientTestTransports?.push(config);} async request(...args){return globalThis.clientTestRequest(...args);} close(){} } export class EndpointConfig {constructor(baseUrl='',hubId='',token='',pin='',managerId='',alternateUrls=[]){Object.assign(this,{baseUrl,hubId,token,pin,managerId,alternateUrls});}} export class CredentialVault {}
-      export class LocalStore { data=new Map(); revision(){return 0;} accepts(){return true;} async put(k,v) {this.data.set(k,v);} async get(k) { return this.data.get(k)||''; } async remove(k){this.data.delete(k);} allowHub() {} async purgeHub(hub) {for(const key of this.data.keys())if(globalThis.clientIsHubStateKey(key,hub))this.data.delete(key);} }
-      export class HubRepository {} export class TranscriptModel { async open() {} close() {} } export class SessionWorkspace {}
-      export class SshTunnel { initialize(){} stop(){} async bind(client){this.client=client;} async acquire(){if(globalThis.clientSshAcquire)return globalThis.clientSshAcquire(this.client);return undefined;} async forget(){} }
-      export class KnowledgeRecording { static async forgetProfile(){} }
-      export const dictationPreference = {choice:"auto",last:"",load(){},remember(){}};
-      export const deviceLook = {async forgetHub(){}};
-      export class Pairing {
-        static async selectRoutes(candidates, _hubId, _manual, admit) {
-          const primary = candidates[0].url;
-          const url = globalThis.clientPairingAddress ? await globalThis.clientPairingAddress(primary) : primary;
-          if (!admit()) throw new Error('request_updated');
-          return { winner: candidates.find(candidate => candidate.url === url), attempts: [] };
-        }
-      } export class PairingTarget {} export class MutationRecord {} export class MutationStore { static forgetHub() {} }
-      export class ChatAttachments { static allowHub() {} static async forgetHub() {} static suppressStoredSnapshot(...args) {globalThis.clientAttachmentSuppressed?.push(args);} static async commitStoredSnapshot(...args) {globalThis.clientAttachmentCommits?.push(args);if(globalThis.clientAttachmentCommitGate)await globalThis.clientAttachmentCommitGate();} }
-      export function clearImagePreviews() {}
-      export const common = {};
-      export const bundleManager = { BundleFlag: { GET_BUNDLE_INFO_DEFAULT: 0 }, getBundleInfoForSelfSync: () => ({ versionCode: 1000000 }) };
-      export const preferences = { async getPreferences(){ return { getSync:()=>'', putSync(){}, async flush(){} }; } };
-      export const replyTranslationStore = { pauseAll(){}, resumeAll(){}, resetAll(){}, async loadLocalPrefs(){}, toggle(){}, retry(){}, async setDefaultReplyMode(){}, async fetchRemotePrefs(){ return { enabled:false, target:'zh-Hans', mail:true }; }, async saveRemotePrefs(){ return true; } };
-      export class ReplyTranslationOwner { constructor(scopeKey='', callDirect=async()=>({}), deviceId=async()=>'') { this.scopeKey=scopeKey; this.callDirect=callDirect; this.deviceId=deviceId; } }
-      export const url = {URL:{parseURL:value=>new URL(value)}};
-      export const util = {TextEncoder:class {static create(){return new this();}encodeInto(value){return new TextEncoder().encode(value);}},generateRandomUUID:()=> 'synthetic-operation-'+(++globalThis.clientTestUUID)};
-      export const tr = key => key; export const Strings = {refresh(){}}; export const i18n = {getSystemLanguage(){return 'zh-CN';},System:{setAppPreferredLanguage(value){globalThis.clientLanguageChanges?.push(value);}}};
-      export const segment = encodeURIComponent;
-      export const withSourceContext = text => text;
-      export const messageDisplay = text => text;
-      export const nativeNotifications = {async clear(){},features(){return ['elicitation'];}};
-      export const nativeLiveView = {async initialize(){},async receiveFleetEvent(){},async syncFromModel(){},async stopNow(){},setForeground(){}};
-      export function decodeContinuationState(){return undefined;}
-      export async function clearWidgetSnapshot(){}
-      export function scheduleWidgetSnapshotSync(){}
-      export const conversationTopicsStore = { forgetHub(){}, invalidate(){}, reconnect(){} };
-      export function parseReplyTokenUsage(){ return undefined; }
-      export class IndexedArchiveStore { allowHub(){} hubEpoch(){return 0;} scopeFor(h,m,e=0){return JSON.stringify([h,m,e]);} isOpen(){return false;} isScopeCurrent(){return true;} async open(){} async close(){} async purgeHub(){} async clearOnDemo(){} async search(){return [];} async indexConversations(){} async indexMessages(){} async indexKnowledge(){} }
-      export class LocalAiBridge { allowHub(){} async initialize(){} async release(){} async purgeHub(){} async indexImage(){return false;} async searchImages(){return [];} async answerFromArchive(){return {query:'',answer:'',engine:'extractive_fallback',citations:[],promptBytes:0,redactionCount:0,rejectedCrossScopeCount:0,truncated:false};} getDiagnostics(){return {localChatModelSupported:false,ragSupported:false,retrievalSupported:false,visionSearchSupported:false,activeRagEngine:'extractive_fallback',indexedImageCount:0,lastError:''};} }
-      export class ConfidentialVault { probeCapability(){return {capability:'SystemCapability.Security.ConfidentialSpace',capabilitySupported:false,enclaveAppConfigured:false,assetStoreReady:false,mode:'asset_store_fallback',lastProbeError:''};} async remove(){} async redactForLocalInference(_h,t){return {redactedText:t,redactionCount:0,categories:[],mode:'asset_store_fallback',enclaveUsed:false,fallbackReason:''};} }
-      export const nativePushKit = { diagnosticsSnapshot(){return {status:'idle',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, async inspectToken(){return {status:'unavailable',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, getTokenForCopy(){return '';} };
-    `};
-    if (url.endsWith('.ets')) return {format:'module', shortCircuit:true, source:stripTypeScriptTypes(readFileSync(new URL(url),'utf8').replace(/@ObservedV2\s*/g,'').replace(/@Trace\s+/g,''))};
-    return next(url, context);
-  }
-});
-registerSnapshotTaskpool();
-const {isHubStateKey}=await import('../entry/src/main/ets/core/StorageOwnership.ts');globalThis.clientIsHubStateKey=isHubStateKey;
 const contextReference=JSON.stringify({kind:'todo',id:'source',title:'Source'});
-globalThis.clientTestUUID=0;
 const { ClientModel } = await import('../entry/src/main/ets/models/ClientModel.ets');
 const createClient = testFixture(ClientModel, stopClientTimers);
 const { HubProfile, ResourceRow, Decision, ChatMessage } = await import('../entry/src/main/ets/models/Wire.ets');
@@ -484,12 +394,14 @@ test('Topics goes through the real repository PATCH to the announced public owne
   const target = { scope: 'harmony:compact', region_id, id };
   const receipt = { layout: { ...layout, revision: 'after', baseline: [{ scope: target.scope, region_id, entries: [entry] }],
     overrides: [{ scope: target.scope, region_id, entries: [{ id, visibility: 'hidden' }] }] } };
+  let serverLayout = layout;
   const requests = [];
   const transport = {
     hello() {},
     async request(requestPath, method, body) {
       requests.push({ path: requestPath, method, body });
-      return JSON.stringify(method === 'GET' ? { layout, recommendation } : receipt);
+      if (method === 'PATCH') serverLayout = receipt.layout;
+      return JSON.stringify(method === 'GET' ? { layout: serverLayout, recommendation } : receipt);
     },
   };
   model.repository = new HubRepository({ managerId: 'personal' }, model.local, () => {}, 'personal', transport);
@@ -505,12 +417,63 @@ test('Topics goes through the real repository PATCH to the announced public owne
         confirmed: [{ target, leaf: 'binding' }] },
       { op: 'set_visibility', target, visibility: 'hidden' },
     ] }) },
+    { path, method: 'GET', body: '' },
   ]);
   assert.deepEqual(model.publicPlacementRead.layout, receipt.layout);
   greet();
   await model.editConversationHeader('regular', id, 'hidden');
   assert.equal(model.publicPlacementEditorStatus, 'legacy');
+  assert.equal(requests.length, 3);
+});
+
+test('features_changed replaces the features and unlocks the layout without a reconnect', async () => {
+  const { HubRepository } = await import('../entry/src/main/ets/models/HubRepository.ets');
+  const { model } = fixture();
+  model.profile.hubId = 'example-hub';
+  model.connected = false;
+  model.features = [];
+  let hydrated = 0, greeted = 0;
+  model.hydrateSessionListAfterHello = async () => { hydrated++; };
+  model.flushNotification = async () => {};
+  model.drainAutoSendOfflineQueue = async () => {};
+  const owner = { kind: 'hub_public', hub_scope: 'example-hub', manager_id: 'layout-carrier' };
+  const requests = [];
+  model.repository = new HubRepository({ managerId: 'personal' }, model.local, () => {}, 'personal', {
+    hello() { greeted++; },
+    async request(path, method) {
+      requests.push([method, path]);
+      return JSON.stringify({ layout: { owner, revision: 'first', baseline: [], overrides: [] }, recommendation: { digest: 'example', baseline: [] } });
+    },
+  });
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const changed = async (...features) => {
+    model.event(JSON.stringify({ type: 'features_changed', features, ui_placements_owner: owner }));
+    await settle();
+  };
+  assert.ok(model.helloFeaturesList().includes('features_changed'));
+  await changed('ui_placements_v1');
+  assert.deepEqual(model.features, [], 'nothing before this connection said hello');
+
+  model.event(JSON.stringify({ type: 'hello', hub_id: owner.hub_scope, features: ['example'], ui_placements_owner: owner }));
+  await settle();
+  assert.equal(model.publicPlacementEditorStatus, 'offline');
+  assert.deepEqual(requests, []);
+
+  await changed('ui_placements_v1', 'terminal_panes');
+  assert.deepEqual(model.features, ['ui_placements_v1', 'terminal_panes']);
+  assert.equal(model.publicPlacementEditorStatus, 'ready');
+  const shown = model.publicPlacementRead;
+  await changed('ui_placements_v1');
+  assert.equal(requests.length, 1);
+
+  await changed();
+  assert.deepEqual(model.features, []);
+  assert.equal(model.publicPlacementEditorStatus, 'offline');
+  assert.equal(model.publicPlacementRead, shown);
+  await changed('ui_placements_v1');
+  assert.equal(model.publicPlacementEditorStatus, 'ready');
   assert.equal(requests.length, 2);
+  assert.deepEqual([hydrated, greeted], [1, 1], 'the socket stayed up: nothing else a hello starts runs again');
 });
 
 test('model style uses the same negotiated public path for GET, set and restore and stops writing on downgrade', async () => {
@@ -527,15 +490,17 @@ test('model style uses the same negotiated public path for GET, set and restore 
   const baseline = [{ scope: 'global', region_id, entries: [{ id, visibility: 'pinned', binding: { hosts: ['harmony'] } }] }];
   const layout = { owner, revision: 'initial', baseline, overrides: [] };
   const recommendation = { digest: 'styles', baseline, entry_choices: [{ ...target, variants: ['full', 'compact'] }] };
+  let serverLayout = layout;
   const requests = [];
   model.repository = new HubRepository({ managerId: 'personal' }, model.local, () => {}, 'personal', {
     hello() {},
     async request(url, method, body) {
       requests.push([url, method, body && JSON.parse(body)]);
-      if (method === 'GET') return JSON.stringify({ layout, recommendation });
+      if (method === 'GET') return JSON.stringify({ layout: serverLayout, recommendation });
       const set = JSON.parse(body).operations[0].op === 'set_entry_variant';
-      return JSON.stringify({ layout: { ...layout, revision: set ? 'changed' : 'restored',
-        overrides: set ? [{ scope, region_id, entries: [{ id, variant: 'compact' }] }] : [] } });
+      serverLayout = { ...layout, revision: set ? 'changed' : 'restored',
+        overrides: set ? [{ scope, region_id, entries: [{ id, variant: 'compact' }] }] : [] };
+      return JSON.stringify({ layout: serverLayout });
     },
   });
   const greet = async features => {
@@ -553,7 +518,9 @@ test('model style uses the same negotiated public path for GET, set and restore 
   assert.deepEqual(requests, [
     [negotiated, 'GET', ''],
     [negotiated, 'PATCH', { owner, revision: 'initial', operations: [{ op: 'set_entry_variant', target, variant: 'compact' }] }],
+    [negotiated, 'GET', ''],
     [negotiated, 'PATCH', { owner, revision: 'changed', operations: [{ op: 'clear_override', target, leaf: 'entry_variant' }] }],
+    [negotiated, 'GET', ''],
     [path, 'GET', ''],
   ]);
 });
@@ -767,6 +734,7 @@ test('opening a transcript starts its history read without waiting for Hub decis
   model.repository.decisions=()=>decisions.promise;
   model.transcriptKey=model.target();
   let reads=0;
+  model.transcriptOwner=()=>true;
   model.transcript={latest(){reads++;return history.promise;},close(){}};
   const loading=model.showConversation(model.selected);
   assert.equal(reads,1);
@@ -794,6 +762,19 @@ test('a cached transcript preview publishes only into the selection that request
   model.selected = first;
   await model.restoreCachedTranscript(first);
   assert.deepEqual(seen, [['Local preview']]);
+});
+
+test('only a locally staged message notifies its composer, before transport starts', async () => {
+  const {model} = fixture();
+  const events = [];
+  const staged = () => { events.push('staged'); throw new Error('view detached'); };
+  model.repository.send = async () => { events.push('transport'); return {ok:true}; };
+  model.prepareMessageText = () => 'x'.repeat(100001);
+  assert.equal(await model.send(undefined, undefined, staged), false);
+  assert.deepEqual(events, []);
+  model.prepareMessageText = text => text;
+  assert.equal(await model.send(undefined, undefined, staged), true);
+  assert.deepEqual(events, ['staged', 'transport']);
 });
 
 test('send feedback belongs to the current input and distinguishes acceptance, transcript echo and actual reply', async () => {
@@ -971,6 +952,7 @@ test('the phone drawer reads current non-quiet open to-dos before opening the li
   const {model} = fixture();
   const reads = [], repo = {todos() { const result = deferred(); reads.push(result); return result.promise; }};
   const row = (id, extra={}) => ResourceRow.from({id,manager:'personal',...extra},'todo');
+  model.repository = repo;
   const refresh = () => model.refreshPhoneList('todo', repo, model.generation, model.scope(), false);
   const first = refresh(), concurrent = refresh();
   assert.equal(reads.length, 1);
@@ -1020,7 +1002,7 @@ function heldDeleteView(model, translate = key => key) {
   assert.ok(method);
   const View = new Function('tr','return '+stripTypeScriptTypes('class HeldView { '+method[0]+' }'))(translate);
   const view = new View();
-  view.model=model; view.sendCurrent=()=>true; view.revisionVisibilityRevision=1;
+  view.model=model; view.sendCurrent=()=>true; view.messages={revisionVisibilityRevision:1};
   view.getUIContext=()=>({showAlertDialog:dialog=>{view.dialog=dialog;}});
   return view;
 }
@@ -1051,7 +1033,7 @@ test('held Agent native delete confirmation rechecks manager state, ownership an
     if(change==='row')update([held('x','failed','Not sent.')]);
     if(change==='removed')update([]);
     if(change==='reconnect')model.generation++;
-    if(change==='hidden-and-shown')view.revisionVisibilityRevision++;
+    if(change==='hidden-and-shown')view.messages.revisionVisibilityRevision++;
     if(change==='route')view.sendCurrent=()=>false;
     if(change==='read-only')update([entry],{read_only:true});
     if(change==='model')view.model=heldFixture().model;
@@ -1184,7 +1166,9 @@ test('composer state reads reuse the current roster row and decoded metadata, an
   let decodes = 0, rosterSearches = 0;
   for (const row of [writable, laptop]) {
     const read = row.data.bind(row);
+    const readZeroCopy = row.readData.bind(row);
     row.data = () => { decodes++; return read(); };
+    row.readData = () => { decodes++; return readZeroCopy(); };
   }
   for (const roster of [model.sessions, model.machines]) {
     for (const method of ['find', 'findIndex']) {
@@ -1712,19 +1696,19 @@ test('a late acknowledged send cannot clear a newly selected conversation draft'
 test('an acknowledged approval cannot reopen after a follow-up read fails',async()=>{
   const {model}=fixture(), request=decision(model); let count=0;
   model.repository.resolve=async()=>{count++;return {};}; model.loadChat=async()=>{throw new Error('read failed');};
-  await model.answer('approve',{},request); await model.answer('approve',{},request);
+  await model.answer('approve',{},request,undefined,true); await model.answer('approve',{},request,undefined,true);
   assert.equal(count,1); assert.equal(request.status,'resolved'); assert.equal(model.operationState,'done');
 });
 test('an accepted pending approval stays disabled until a receipt is known',async()=>{
   const {model}=fixture(), request=decision(model); let count=0;
   model.repository.resolve=async()=>{count++;throw new HttpFailure(202,true,true);};
-  await model.answer('approve',{},request); await model.answer('approve',{},request);
+  await model.answer('approve',{},request,undefined,true); await model.answer('approve',{},request,undefined,true);
   assert.equal(count,1); assert.equal(request.status,'pending'); assert.equal(model.operationState,'pending');
 });
 test('a stale form cannot submit values to a replacement request',async()=>{
   const {model}=fixture(), previous=decision(model); decision(model,'request-two'); let count=0;
   model.repository.resolve=async()=>{count++;return {};};
-  await model.answer('approve',{secret:'synthetic'},previous);
+  await model.answer('approve',{secret:'synthetic'},previous,undefined,true);
   assert.equal(count,0); assert.equal(model.error,'request_updated'); assert.equal(model.decision.status,'open');
 });
 test('a late approval or interrupt failure cannot overwrite another conversation state',async()=>{
@@ -1732,7 +1716,7 @@ test('a late approval or interrupt failure cannot overwrite another conversation
     const {model}=fixture(), request=decision(model), wait=deferred();
     if (action === 'stop') model.selected.state = 'working';
     model.repository.resolve=()=>wait.promise; model.repository.stop=()=>wait.promise;
-    const result=action==='answer'?model.answer('approve',{},request):model.stop();
+    const result=action==='answer'?model.answer('approve',{},request,undefined,true):model.stop();
     model.selected=new ResourceRow('chat-two','Other','session'); model.error=''; model.operationState='';
     wait.reject(new HttpFailure(503,true)); await result;
     assert.equal(model.error,''); assert.equal(model.operationState,'');
@@ -1759,7 +1743,7 @@ test('forgetting the active Hub clears content and retires writes before removin
 test('an approval submits an open immutable request snapshot while its visible form stays pending',async()=>{
  const {model}=fixture(),request=decision(model),wait=deferred();let sent;
  model.repository.resolve=async captured=>{sent=captured;assert.equal(request.status,'pending');assert.equal(captured.status,'open');await wait.promise;return {};};
- const approving=model.answer('approve',{},request);assert.notEqual(sent,request);assert.equal(sent.raw,request.raw);wait.resolve();await approving;assert.equal(request.status,'resolved');
+ const approving=model.answer('approve',{},request,undefined,true);assert.notEqual(sent,request);assert.equal(sent.raw,request.raw);wait.resolve();await approving;assert.equal(request.status,'resolved');
 });
 test('background closes its captured transport even if saving the draft fails',async()=>{
  const {model}=fixture();let closed=0;model.repository.close=()=>closed++;model.persistDraft=async()=>{throw new Error('storage failed');};
@@ -2102,7 +2086,7 @@ test('cancelled credential admission restores the earlier token without selectin
 test('demo answer and stop acknowledgements refresh the selected roster and retain its draft',async()=>{
  const model=createClient();model.useDemo();const review=model.sessions.find(row=>row.id==='demo-agent-review');assert.ok(review);await model.select(review);
  assert.equal(model.decision?.id,'demo-plan-review');model.draft='Keep this draft';model.sourceContext='Keep this source';
- model.loadChat=async()=>{throw new Error('follow-up read failed');};await model.answer('approve',{},model.decision);
+ model.loadChat=async()=>{throw new Error('follow-up read failed');};await model.answer('approve',{},model.decision,undefined,true);
  assert.equal(model.operationState,'done');assert.equal(model.decision.status,'resolved');assert.equal(model.sessions.find(row=>row.id===review.id).state,'working');
  assert.equal(model.selected.state,'working');assert.equal(model.draft,'Keep this draft');assert.equal(model.sourceContext,'Keep this source');
  await model.stop();assert.equal(model.sessions.find(row=>row.id===review.id).state,'idle');assert.equal(model.selected.state,'idle');
@@ -2737,12 +2721,13 @@ test('the sidebar move button saves unavailable page slots within the navigation
     const pages = { order, shown: ['agents'], hidden: ['health'], more: false, assign: { [foreign]: 'u:1' },
       groups: [{ id: 'u:1', title: 'Work' }], future_page_field: { compact: false } };
     const model = createClient();
-    model.profile = new HubProfile('test-hub'); model.connected = true; model.features = ['navigation_sidebar_visibility_v1'];
+    model.profile = new HubProfile('test-hub'); model.connected = true;
+    model.features = ['navigation_sidebar_visibility_v1', 'navigation_sidebar_visibility_v2'];
     const writes = [];
     model.repository = new HubRepository({ hubId: model.profile.id, managerId: 'assistant' }, model.local, () => {}, 'assistant', {
       async request(path, method, body) { writes.push([path, method, JSON.parse(body)]); return body; }
     });
-    model.applyNavigationConfig({ pages, sidebar_omitted: ['agents'], start: 'kb' });
+    model.applyNavigationConfig({ pages, sidebar_omitted: ['agents'], sidebar_enabled: [...defaults], start: 'kb' });
     const editor = Object.assign(new SidebarLayoutSettings(), { model });
     const save = t.mock.method(model, 'saveNavigationPatch'); // call through and await the button handler's fire-and-forget save
     assert.deepEqual(editor.rows.pages.slice(0, 2), ['home', 'projects']);
@@ -2757,6 +2742,141 @@ test('the sidebar move button saves unavailable page slots within the navigation
     assert.deepEqual(writes, [['/api/v1/navigation', 'PUT', { pages: { ...pages, order: expected } }]]);
     assert.deepEqual(model.sidebarPagesConfig().order, expected);
     assert.deepEqual(model.sidebarOmitted(), ['agents']);
+    assert.deepEqual(model.sidebarEnabled(), [...defaults]);
+  });
+
+  await t.test('toggle and reset visibility for built-in pages (including settings) and extension pages', async () => {
+    const model = createClient();
+    model.profile = new HubProfile('test-hub'); model.connected = true;
+    model.features = ['navigation_sidebar_visibility_v1', 'navigation_sidebar_visibility_v2'];
+    const writes = [];
+    let currentEnabled = [];
+    let currentOmitted = ['p:notes/index'];
+    model.repository = new HubRepository({ hubId: model.profile.id, managerId: 'assistant' }, model.local, () => {}, 'assistant', {
+      async request(path, method, body) {
+        const parsed = JSON.parse(body);
+        writes.push([path, method, parsed]);
+        if (method === 'PATCH') {
+          if (parsed.op === 'enable_page') currentEnabled = [...new Set([...currentEnabled, parsed.page])];
+          else if (parsed.op === 'disable_page') currentEnabled = currentEnabled.filter(k => k !== parsed.page);
+          else if (parsed.op === 'omit_page') currentOmitted = [...new Set([...currentOmitted, parsed.page])];
+          else if (parsed.op === 'restore_page') currentOmitted = currentOmitted.filter(k => k !== parsed.page);
+          return JSON.stringify({ sidebar_enabled: currentEnabled, sidebar_omitted: currentOmitted });
+        }
+        currentEnabled = parsed.sidebar_enabled ?? currentEnabled;
+        currentOmitted = parsed.sidebar_omitted ?? currentOmitted;
+        return JSON.stringify({ sidebar_enabled: currentEnabled, sidebar_omitted: currentOmitted });
+      }
+    });
+    model.applyNavigationConfig({ pages: { order: [], shown: [], hidden: [] }, sidebar_omitted: ['p:notes/index'], sidebar_enabled: [] });
+    const editor = Object.assign(new SidebarLayoutSettings(), { model });
+    assert.deepEqual(editor.rows.pages, []);
+    assert.ok(editor.rows.omitted.includes('settings'));
+    assert.ok(editor.rows.omitted.includes('p:notes/index'));
+
+    // Toggle settings on via v2 enable_page PATCH
+    editor.toggleVisibility('settings', true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(model.sidebarEnabled(), ['settings']);
+    assert.deepEqual(editor.rows.pages, ['settings']);
+
+    // Toggle extension page back on via v1 restore_page PATCH
+    editor.toggleVisibility('p:notes/index', true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(model.sidebarOmitted(), []);
+
+    // Reset visibility writes PUT { sidebar_enabled: [], sidebar_omitted: [] }
+    editor.restore();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(model.sidebarEnabled(), []);
+    assert.deepEqual(model.sidebarOmitted(), []);
+    assert.deepEqual(editor.rows.pages, []);
+    assert.deepEqual(writes, [
+      ['/api/v1/navigation', 'PATCH', { op: 'enable_page', page: 'settings' }],
+      ['/api/v1/navigation', 'PATCH', { op: 'restore_page', page: 'p:notes/index' }],
+      ['/api/v1/navigation', 'PUT', { sidebar_enabled: [], sidebar_omitted: [] }]
+    ]);
+  });
+
+  await t.test('legacy hubs without v2 keep built-in pages visible and editable via v1; review-center is selectable when allowed; restoring legacy pages.hidden clears hidden placement', async () => {
+    // 1. Legacy v1-only hub: built-in pages stay shown unless omitted, and toggling works via v1 PATCH.
+    const legacyModel = createClient();
+    legacyModel.profile = new HubProfile('legacy-hub'); legacyModel.connected = true;
+    legacyModel.features = ['navigation_sidebar_visibility_v1'];
+    const legacyWrites = [];
+    let legacyOmitted = ['inbox'];
+    legacyModel.repository = new HubRepository({ hubId: legacyModel.profile.id, managerId: 'assistant' }, legacyModel.local, () => {}, 'assistant', {
+      async request(path, method, body) {
+        const parsed = JSON.parse(body);
+        legacyWrites.push([path, method, parsed]);
+        if (method === 'PATCH') {
+          if (parsed.op === 'omit_page') legacyOmitted = [...new Set([...legacyOmitted, parsed.page])];
+          if (parsed.op === 'restore_page') legacyOmitted = legacyOmitted.filter(k => k !== parsed.page);
+          return JSON.stringify({ sidebar_omitted: legacyOmitted });
+        }
+        return body;
+      }
+    });
+    legacyModel.applyNavigationConfig({ pages: { order: [], shown: [], hidden: [] }, sidebar_omitted: ['inbox'] });
+    const legacyEditor = Object.assign(new SidebarLayoutSettings(), { model: legacyModel });
+    assert.ok(legacyEditor.rows.pages.includes('home'));
+    assert.ok(!legacyEditor.rows.pages.includes('inbox'));
+    assert.deepEqual(legacyEditor.rows.omitted, ['inbox']);
+    assert.equal(legacyEditor.canToggleVisibility('inbox'), true);
+    legacyEditor.toggleVisibility('inbox', true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(legacyModel.sidebarOmitted(), []);
+    assert.ok(legacyEditor.rows.pages.includes('inbox'));
+    assert.deepEqual(legacyWrites, [['/api/v1/navigation', 'PATCH', { op: 'restore_page', page: 'inbox' }]]);
+
+    // 2. v2 hub with external-review allowed + legacy pages.hidden entry:
+    //    - review-center appears in the opt-in catalog and can be enabled.
+    //    - restoring a page present in pages.hidden clears pages.hidden so it becomes shown.
+    const v2Model = createClient();
+    v2Model.profile = new HubProfile('v2-hub'); v2Model.connected = true;
+    v2Model.features = ['modules', 'module.external-review', 'navigation_sidebar_visibility_v1', 'navigation_sidebar_visibility_v2'];
+    const v2Writes = [];
+    let v2Enabled = ['health'];
+    let v2Pages = { order: ['health', 'home'], shown: [], hidden: ['health'] };
+    v2Model.repository = new HubRepository({ hubId: v2Model.profile.id, managerId: 'assistant' }, v2Model.local, () => {}, 'assistant', {
+      async request(path, method, body) {
+        const parsed = JSON.parse(body);
+        v2Writes.push([path, method, parsed]);
+        if (method === 'PATCH' && parsed.op === 'enable_page') {
+          v2Enabled = [...new Set([...v2Enabled, parsed.page])];
+          return JSON.stringify({ sidebar_enabled: v2Enabled });
+        }
+        if (method === 'PUT' && parsed.pages) {
+          v2Pages = parsed.pages;
+          return JSON.stringify({ pages: v2Pages });
+        }
+        return body;
+      }
+    });
+    v2Model.applyNavigationConfig({ pages: v2Pages, sidebar_enabled: v2Enabled, sidebar_omitted: [] });
+    const v2Editor = Object.assign(new SidebarLayoutSettings(), { model: v2Model });
+    assert.equal(sidebarPageTitle('review-center'), 'review_center_title');
+    assert.ok(v2Editor.rows.omitted.includes('review-center'));
+    assert.ok(v2Editor.rows.omitted.includes('health'));
+    assert.ok(!v2Editor.rows.pages.includes('health'));
+
+    // Restore already-enabled but legacy-hidden 'health' -> clears pages.hidden and moves 'health' to shown pages.
+    v2Editor.toggleVisibility('health', true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(v2Model.sidebarPagesConfig().hidden, []);
+    assert.ok(v2Editor.rows.pages.includes('health'));
+    assert.ok(v2Model.arrangedSidebarSpaces(['health']).includes('health'));
+
+    // Enable 'review-center' from the editor catalog.
+    v2Editor.toggleVisibility('review-center', true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(v2Model.sidebarEnabled().includes('review-center'));
+    assert.ok(v2Editor.rows.pages.includes('review-center'));
+    assert.ok(v2Model.arrangedSidebarSpaces(['review_center']).includes('review_center'));
+    assert.deepEqual(v2Writes, [
+      ['/api/v1/navigation', 'PUT', { pages: { order: ['health', 'home'], shown: [], hidden: [] } }],
+      ['/api/v1/navigation', 'PATCH', { op: 'enable_page', page: 'review-center' }]
+    ]);
   });
 });
 
@@ -3133,6 +3253,7 @@ test('a cold archived deep link restores its own family, including after the act
   const root={...child,session_id:'root',parent_session_id:''};
   model.selected=ResourceRow.from(child,'session'); model.selected.group=model.profile.id;
   model.features=['agent_session_archives'];
+  model.transcriptOwner=()=>true;
   model.transcript={latest:async()=>{}}; model.transcriptKey=model.target();
   const reads=[];
   model.repository={

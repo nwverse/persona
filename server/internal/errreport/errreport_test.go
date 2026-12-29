@@ -4,14 +4,18 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 )
@@ -213,6 +217,161 @@ func TestScrubMessageEscapedQuotes(t *testing.T) {
 	}
 }
 
+// A program's own version stays whole in its reports; the same text in an app's report, or anywhere else in its own, does
+// not, and what only resembles a version is scrubbed in both.
+func TestOwnReportKeepsTheBuiltVersion(t *testing.T) {
+	s := NewScrubber("studio-mini")
+	for _, version := range []string{"v0.27.0", "v0.27.0-beta.1", "v0.27.0-beta.1-903-g5ba965eb08e-202612250711", "v0.27.0-beta.1-1321-g202a39ab297-202612260559",
+		"v0.27.0-beta.1-1321-g202a39ab29f-202612260559", "v0.27.0-beta.1-10000-g1234567890-202701010000", "v0.27.0-beta.1-10000-gabcdefabcd-dirty-202701010000",
+		"web-dev-202a39ab297c-202612260559", "master-202a39ab297c-202612260559", "v999.999.999-beta.999-999999-gabcdefabcdefab-dirty-202612312359"} {
+		r := wire.ErrorReport{Release: version, Message: "started " + version}
+		if s.OwnReport(&r); r.Release != version {
+			t.Errorf("%s became %q", version, r.Release)
+		}
+		if want := s.Message("started " + version); r.Message != want {
+			t.Errorf("the message was let through with it: %q, want %q", r.Message, want)
+		}
+	}
+	long := "v0.27.0-beta.1-1321-g202a39ab297-202612260559"
+	if r := (wire.ErrorReport{Release: long}); !strings.Contains(func() string { s.Report(&r); return r.Release }(), Redacted) {
+		t.Errorf("an app's release goes unscrubbed: %q", r.Release)
+	}
+	for _, not := range []string{long + "-studio-mini", "v0.27.0-1321-gsk1234567890abcdef-202612260559", "v0.27.0-beta.1-1321-g202a39ab297-209913991399",
+		"0.27.0-beta.1-1321-g202a39ab297-202612260559", "v0.27.0-beta.1-1321-g202A39AB297-202612260559", long + "\nsecret", " " + long,
+		// more digits than a version has
+		"v0.27.1234-beta.1-1321-g202a39ab297-202612260559", "v0.27.0-beta.1234-1321-g202a39ab297-202612260559",
+		"v0.27.0-beta.1-1234567-g202a39ab297-202612260559", "v0.27.0-beta.1-1321-gabcdefabcdefabc-202612260559",
+		"web-dev-202a39ab297cd-202612260559", "nightly-202a39ab297c-202612260559-studio-mini", "master-202a39ab297c-202612260559123"} {
+		if BuiltVersion(not) {
+			t.Errorf("%q passes for a version", not)
+		}
+		r := wire.ErrorReport{Release: not}
+		if s.OwnReport(&r); r.Release == not {
+			t.Errorf("%q left as it is", not)
+		}
+	}
+	// One step past each limit, asked directly: Report leaves many of these as they are too.
+	for _, not := range []string{"", "v0.27", "v1234.0.0", "v0.1234.0", "v0.0.1234", "v0.27.0-beta.1234", "v0.27.0-1234567-gabcdef0", "v0.27.0-1-gabcdef",
+		"v0.27.0-1-gabcdefabcdefabc", "v0.27.0-1", "v0.27.0-gabcdef0", "v0.27.0-202612260559-dirty", "v0.27.0-20261226055", "v0.27.0-192612260559",
+		"master-202a39ab297c", "master-202a39ab297-202612260559", "web-dev-202a39ab297cd-202612260559", "web-202a39ab297c-202612260559"} {
+		if BuiltVersion(not) || madeByABuild(not) {
+			t.Errorf("%q passes for a version", not)
+		}
+	}
+}
+
+// Whatever a program states as its release: one of the shapes the builds make stays as it is and fits its field, anything
+// else is treated as in any other report, and the rest of the report is never treated differently.
+func TestOwnReportAnyRelease(t *testing.T) {
+	s := NewScrubber("studio-mini")
+	digits := func(t *rapid.T, most int) string {
+		return rapid.StringMatching(fmt.Sprintf(`[0-9]{1,%d}`, most)).Draw(t, "digits")
+	}
+	maybe := func(t *rapid.T, s string) string {
+		if rapid.Bool().Draw(t, "with "+s) {
+			return s
+		}
+		return ""
+	}
+	built := func(t *rapid.T) string {
+		minute := "-" + time.Unix(rapid.Int64Range(1.7e9, 4e9).Draw(t, "time"), 0).UTC().Format("200601021504")
+		if channel := rapid.SampledFrom([]string{"", "", "web-dev-", "master-"}).Draw(t, "channel"); channel != "" {
+			return channel + rapid.StringMatching(`[0-9a-f]{12}`).Draw(t, "commit") + minute
+		}
+		return "v" + digits(t, 3) + "." + digits(t, 3) + "." + digits(t, 3) + maybe(t, "-beta."+digits(t, 3)) +
+			maybe(t, "-"+digits(t, 6)+"-g"+rapid.StringMatching(`[0-9a-f]{7,14}`).Draw(t, "hash")) + maybe(t, "-dirty") + maybe(t, minute)
+	}
+	seen := map[bool]int{}
+	rapid.Check(t, func(t *rapid.T) {
+		release := built(t)
+		switch at := rapid.IntRange(0, len(release)).Draw(t, "at"); rapid.SampledFrom([]string{"as built", "added", "cut", "changed", "anything"}).Draw(t, "how") {
+		case "as built":
+			if !madeByABuild(release) {
+				t.Fatalf("this test takes %q for no version", release)
+			}
+		case "added":
+			release = release[:at] + rapid.SampledFrom([]string{"0", "f", "Z", "-", ".", " ", "\n", "sk", "-studio-mini", "13800138000"}).Draw(t, "more") + release[at:]
+		case "cut":
+			release = release[:at]
+		case "changed":
+			release = release[:at] + rapid.StringMatching(`[0-9a-zA-Z.\- _]`).Draw(t, "other") + release[min(at+1, len(release)):]
+		case "anything":
+			release = rapid.String().Draw(t, "release")
+		}
+		own := wire.ErrorReport{Release: release, Build: release, Commit: release, Message: "at " + release, Tags: map[string]string{"release": release}}
+		any := own
+		any.Tags = maps.Clone(own.Tags)
+		s.OwnReport(&own)
+		s.Report(&any)
+		if BuiltVersion(release) != madeByABuild(release) {
+			t.Fatalf("%q: a version %v, by the parts %v", release, BuiltVersion(release), madeByABuild(release))
+		}
+		if made := madeByABuild(release); made && (own.Release != release || len(release) > FieldMost) {
+			t.Fatalf("%q became %q", release, own.Release)
+		} else if !made && own.Release != any.Release {
+			t.Fatalf("%q is no version and became %q, in any other report %q", release, own.Release, any.Release)
+		} else {
+			seen[made]++
+		}
+		own.Release = any.Release
+		if fmt.Sprint(own) != fmt.Sprint(any) {
+			t.Fatalf("the rest of the report differs:\n%+v\n%+v", own, any)
+		}
+	})
+	if seen[true] == 0 || seen[false] == 0 {
+		t.Errorf("only one kind was tried: %v", seen)
+	}
+}
+
+// madeByABuild reads v part by part, as the build scripts put it together (BuiltVersion does it with one pattern).
+func madeByABuild(v string) bool {
+	parts := strings.Split(v, "-")
+	take := func(ok func(string) bool) bool {
+		if len(parts) == 0 || !ok(parts[0]) {
+			return false
+		}
+		parts = parts[1:]
+		return true
+	}
+	word := func(w string) func(string) bool { return func(p string) bool { return p == w } }
+	number := func(least, most int) func(string) bool {
+		return func(p string) bool {
+			return len(p) >= least && len(p) <= most && strings.Trim(p, "0123456789") == ""
+		}
+	}
+	hash := func(least, most int) func(string) bool {
+		return func(p string) bool {
+			return len(p) >= least && len(p) <= most && strings.Trim(p, "0123456789abcdef") == ""
+		}
+	}
+	minute := func(p string) bool {
+		if !number(12, 12)(p) || p[:2] != "20" {
+			return false
+		}
+		in := func(from, least, most int) bool {
+			n, _ := strconv.Atoi(p[from : from+2])
+			return n >= least && n <= most
+		}
+		return in(4, 1, 12) && in(6, 1, 31) && in(8, 0, 23) && in(10, 0, 59)
+	}
+	if take(word("master")) || len(parts) > 1 && parts[1] == "dev" && take(word("web")) && take(word("dev")) {
+		return take(hash(12, 12)) && take(minute) && len(parts) == 0
+	}
+	if !take(func(p string) bool {
+		n := strings.Split(strings.TrimPrefix(p, "v"), ".")
+		return strings.HasPrefix(p, "v") && len(n) == 3 && number(1, 3)(n[0]) && number(1, 3)(n[1]) && number(1, 3)(n[2])
+	}) {
+		return false
+	}
+	take(func(p string) bool { n, ok := strings.CutPrefix(p, "beta."); return ok && number(1, 3)(n) })
+	if len(parts) > 1 && number(1, 6)(parts[0]) && strings.HasPrefix(parts[1], "g") && hash(7, 14)(parts[1][1:]) {
+		parts = parts[2:]
+	}
+	take(word("dirty"))
+	take(minute)
+	return len(parts) == 0
+}
+
 func TestScrubReportLimits(t *testing.T) {
 	r := wire.ErrorReport{Message: strings.Repeat("x", 5000), Tags: map[string]string{"Bad Key": "v", "screen": "inbox"}}
 	for range 8 {
@@ -232,6 +391,60 @@ func TestScrubReportLimits(t *testing.T) {
 	}
 	if _, ok := r.Tags["Bad Key"]; ok || r.Tags["screen"] != "inbox" {
 		t.Fatalf("tags: %v", r.Tags)
+	}
+}
+
+// The generic device names an iPhone or an iPad is given ("iPhone", "iPad") are no names to hide; a real one still is.
+func TestScrubGenericDeviceNames(t *testing.T) {
+	s := NewScrubber("iPhone", " IPAD ", "studio", "Alices-iPhone")
+	for in, want := range map[string]string{
+		"on iPhone and iPad":      "on iPhone and iPad",
+		"on studio, studio.lan":   "on <machine>, <machine>.lan",
+		"from Alices-iPhone":      "from <machine>",
+		"iPhone19,7 on iPhone OS": "iPhone19,7 on iPhone OS",
+	} {
+		if got := s.Text(in); got != want {
+			t.Errorf("%q: %q, want %q", in, got, want)
+		}
+	}
+}
+
+// A short machine name is not looked for inside what scrubbing already put in: a computer called "Mac" left
+// "<<machine>hine>" where another name had been, one called "red" took "<redacted>" apart.
+func TestScrubNamesLeavePlaceholdersWhole(t *testing.T) {
+	s := NewScrubber("Mac", "studio", "red", "host", "mail")
+	for in, want := range map[string]string{
+		"on Mac and studio":             "on <machine> and <machine>",
+		"studio.lan, Studio, MAC":       "<machine>.lan, <machine>, <machine>",
+		"token=abc123 on red":           "token=<redacted> on <machine>",
+		"https://example.com/x on host": "https://<host>/x on <machine>",
+		"me@example.com by mail":        "<email> by <machine>",
+		"192.0.2.1 then Mac":            "<ip> then <machine>",
+	} {
+		if got := s.Text(in); got != want {
+			t.Errorf("%q: %q, want %q", in, got, want)
+		}
+	}
+}
+
+// A device model that is a hardware model identifier stays whole even when a machine's name is part of it (a computer
+// called "Mac"); any other model is scrubbed as text.
+func TestScrubDeviceModel(t *testing.T) {
+	s := NewScrubber("Mac", "studio")
+	for in, want := range map[string]string{
+		"Mac15,3":                "Mac15,3",
+		"iPhone19,7":             "iPhone19,7",
+		"RealityDevice14,1":      "RealityDevice14,1",
+		"Pixel 9":                "Pixel 9",
+		"Mac mini":               "<machine> mini",
+		"studio 2":               "<machine> 2",
+		"Mac15,3 me@example.com": "<machine>15,3 <email>",
+	} {
+		r := wire.ErrorReport{DeviceModel: in}
+		s.Report(&r)
+		if r.DeviceModel != want {
+			t.Errorf("%q: %q, want %q", in, r.DeviceModel, want)
+		}
 	}
 }
 
@@ -355,6 +568,38 @@ func TestFingerprintFoldsIDsDurationsAndRoutes(t *testing.T) {
 	} {
 		if fp(apart[0]) == fp(apart[1]) {
 			t.Errorf("two problems, one fingerprint:\n%q\n%q", apart[0], apart[1])
+		}
+	}
+}
+
+// A request log line's id and duration leave the message for the tags, so two times of one problem read the same to a
+// backend that groups by the message (Luxray); the rest of the line, and any other line, stays as it was.
+func TestLineTagsWhatVaries(t *testing.T) {
+	b := Build{Source: "hub", Release: "r1"}
+	one := b.Line(`[slot b] 2026/12/21 09:06:41 [e66e2838] POST /api/v1/telemetry/envelope -> 502 (10.004s) client="web/1" trace_id=0af7`)
+	two := b.Line(`[slot b] 2026/12/21 09:06:53 [574641c9] POST /api/v1/telemetry/envelope -> 502 (10.002s) client="web/1" trace_id=0af7`)
+	if one.Message != `POST /api/v1/telemetry/envelope -> 502 client="web/1" trace_id=0af7` || one.Message != two.Message {
+		t.Fatalf("messages:\n%q\n%q", one.Message, two.Message)
+	}
+	if one.Tags["request_id"] != "e66e2838" || one.Tags["duration"] != "10.004s" || two.Tags["request_id"] != "574641c9" || len(one.Tags) != 2 {
+		t.Fatalf("tags: %v %v", one.Tags, two.Tags)
+	}
+	if Fingerprint(&one) != Fingerprint(&two) {
+		t.Fatal("one problem, two fingerprints")
+	}
+	for _, tc := range []struct {
+		line, message string
+		tags          map[string]string
+	}{
+		// a duration in parentheses varies in any line; a component's prefix stays
+		{"assistant: 2026/12/21 04:01:08 todo list cache lookup took (3s)", "assistant: todo list cache lookup took", map[string]string{"duration": "3s"}},
+		{"2026/12/21 04:07:12 rpc call method=launchers.models result=deadline took=3s via=local", "rpc call method=launchers.models result=deadline took=3s via=local", nil},
+		// a bracket that is no request id stays
+		{"[slot a] 2026/12/21 04:07:12 [not-an-id] GET /x -> 500", "[not-an-id] GET /x -> 500", nil},
+	} {
+		r := b.Line(tc.line)
+		if r.Message != tc.message || !maps.Equal(r.Tags, tc.tags) {
+			t.Errorf("%q: %q %v, want %q %v", tc.line, r.Message, r.Tags, tc.message, tc.tags)
 		}
 	}
 }
@@ -650,16 +895,16 @@ func TestTee(t *testing.T) {
 		Sink: func(r wire.ErrorReport) { mu.Lock(); got = append(got, r); mu.Unlock() }}
 	_, _ = tee.Write([]byte("2026/11/06 09:00:00 inbox: round failed: x\n"))
 	on = true
-	_, _ = tee.Write([]byte("2026/11/06 09:00:00 all good\n2026/11/06 09:00:01 [abc] GET /api/v1/x -> 502 (3ms)\n"))
+	_, _ = tee.Write([]byte("2026/11/06 09:00:00 all good\n2026/11/06 09:00:01 [17387d82] GET /api/v1/x -> 502 (3ms)\n"))
 	_, _ = tee.Write([]byte("2026/11/06 09:00:02 mail: sync error: "))
 	_, _ = tee.Write([]byte("refused\n"))
 	_, _ = tee.Write([]byte(Reported + " handler GET /x: panic\nstack error\n"))
 	if !strings.Contains(buf.String(), "all good") || !strings.Contains(buf.String(), "round failed") {
 		t.Fatal("every line goes on")
 	}
-	if len(got) != 2 || got[0].Message != "[abc] GET /api/v1/x -> 502 (3ms)" || got[1].Message != "mail: sync error: refused" ||
-		got[0].Kind != "log" || got[0].Release != "v1" {
-		t.Fatalf("only error lines while on, whole, without the time; a reported write skipped: %+v", got)
+	if len(got) != 2 || got[0].Message != "GET /api/v1/x -> 502" || got[1].Message != "mail: sync error: refused" ||
+		got[0].Tags["request_id"] != "17387d82" || got[0].Tags["duration"] != "3ms" || got[0].Kind != "log" || got[0].Release != "v1" {
+		t.Fatalf("only error lines while on, without the time, the request's id and duration in tags; a reported write skipped: %+v", got)
 	}
 }
 
@@ -885,4 +1130,334 @@ func TestStderrFollowsOsStderr(t *testing.T) {
 	if string(got) != "node: hello\n" {
 		t.Errorf("os.Stderr got %q", got)
 	}
+}
+
+func TestScrubIPv6EmbeddedIPv4AndLeadingDoubleColon(t *testing.T) {
+	s := NewScrubber()
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "nat64_bracketed_with_port",
+			in:   "dial tcp [64:ff9b::198.51.100.20]:443: i/o timeout",
+			want: "dial tcp <ip>:443: i/o timeout",
+		},
+		{
+			name: "nat64_unbracketed",
+			in:   "dial tcp 64:ff9b::198.51.100.20: i/o timeout",
+			want: "dial tcp <ip>: i/o timeout",
+		},
+		{
+			name: "compressed_ipv4_embedded_bracketed",
+			in:   "connect [2001:db8::192.0.2.5]:8443 failed",
+			want: "connect <ip>:8443 failed",
+		},
+		{
+			name: "full_six_group_ipv4_embedded",
+			in:   "peer 2001:db8:0:0:0:ffff:198.51.100.20 refused",
+			want: "peer <ip> refused",
+		},
+		{
+			name: "ipv4_translated_leading_double_colon",
+			in:   "dial [::ffff:0:198.51.100.20]:443 failed",
+			want: "dial <ip>:443 failed",
+		},
+		{
+			name: "ipv4_compatible_leading_double_colon",
+			in:   "peer ::198.51.100.20 refused",
+			want: "peer <ip> refused",
+		},
+		{
+			name: "ipv4_embedded_leading_double_colon_after_word_chars",
+			in:   "host::ffff:1.2.3.4 x::ffff:0:1.2.3.4 x::198.51.100.20",
+			want: "host<ip> x<ip> x<ip>",
+		},
+		{
+			name: "leading_double_colon_bracketed_with_port",
+			in:   "dial tcp [::2001:db8:1]:443: connection refused",
+			want: "dial tcp <ip>:443: connection refused",
+		},
+		{
+			name: "leading_double_colon_unbracketed",
+			in:   "peer ::2001:db8:1 refused",
+			want: "peer <ip> refused",
+		},
+		{
+			name: "unspecified_bracketed_with_port",
+			in:   "listen tcp [::]:5180: address already in use",
+			want: "listen tcp <ip>:5180: address already in use",
+		},
+		{
+			name: "loopback_unbracketed",
+			in:   "dial tcp ::1: connection refused and peer=::1 failed",
+			want: "dial tcp <ip>: connection refused and peer=<ip> failed",
+		},
+		{
+			name: "cpp_and_rust_scopes_untouched",
+			in:   "std::bad_alloc in foo::dead:beef and foo::1 via ::std::io ::cafe at 12:30:45",
+			want: "std::bad_alloc in foo::dead:beef and foo::1 via ::std::io ::cafe at 12:30:45",
+		},
+		{
+			name: "surrounding_brackets_preserved",
+			in:   "[note 2001:db8::1]",
+			want: "[note <ip>]",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := s.Text(tc.in); got != tc.want {
+				t.Errorf("Text(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestScrubHostnameFirstLabelGenericAndRuneMinimum(t *testing.T) {
+	s := NewScrubber("iPhone.local", "iPad.lan", "\u2603.local", "åä.local", "åäö.local")
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"crash on iPhone and iPad", "crash on iPhone and iPad"},
+		{"peer iPhone.local and iPad.lan", "peer <machine> and <machine>"},
+		{"\u2603 and åä stayed", "\u2603 and åä stayed"},
+		{"host \u2603.local and åä.local", "host <machine> and <machine>"},
+		{"host åäö.local and åäö", "host <machine> and <machine>"},
+	}
+	for _, tc := range cases {
+		if got := s.Text(tc.in); got != tc.want {
+			t.Errorf("Text(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestGateNilAndZeroValue(t *testing.T) {
+	now := time.Date(2026, 11, 6, 9, 0, 0, 0, time.UTC)
+	if err := Normalize(nil, now); err == nil {
+		t.Fatal("Normalize(nil) succeeded, want error")
+	}
+	if got := Fingerprint(nil); got != "" {
+		t.Fatalf("Fingerprint(nil) = %q, want empty", got)
+	}
+
+	var nilGate *Gate
+	if nilGate.Admit(&wire.ErrorReport{ID: "1", Fingerprint: "f", Count: 1}, "d") {
+		t.Fatal("nil Gate admitted report")
+	}
+	nilGate.Unsent(&wire.ErrorReport{ID: "1", Fingerprint: "f", Count: 1})
+
+	g := NewGate(func() time.Time { return now })
+	if g.Admit(nil, "d") {
+		t.Fatal("Admit(nil) returned true")
+	}
+	g.Unsent(nil)
+
+	var zeroGate Gate
+	r1 := &wire.ErrorReport{ID: "z1", Fingerprint: "zf", Count: 1}
+	if !zeroGate.Admit(r1, "d") || r1.Count != 1 {
+		t.Fatalf("zero-value Gate did not admit first report: count=%d", r1.Count)
+	}
+	if zeroGate.Admit(&wire.ErrorReport{ID: "z1", Fingerprint: "zf2", Count: 1}, "d") {
+		t.Fatal("zero-value Gate did not dedup repeated id")
+	}
+
+	var zeroUnsent Gate
+	zeroUnsent.Unsent(&wire.ErrorReport{ID: "u1", Fingerprint: "uf", Count: 2})
+	r2 := &wire.ErrorReport{ID: "u2", Fingerprint: "uf", Count: 1}
+	if !zeroUnsent.Admit(r2, "d") || r2.Count != 3 {
+		t.Fatalf("zero-value Gate after Unsent: admitted with count=%d, want 3", r2.Count)
+	}
+}
+
+func TestGateBackwardClockSteps(t *testing.T) {
+	t0 := time.Date(2026, 11, 6, 9, 0, 0, 0, time.UTC)
+	now := t0
+	g := NewGate(func() time.Time { return now })
+	mk := func(id, fp string) *wire.ErrorReport { return &wire.ErrorReport{ID: id, Fingerprint: fp, Count: 1} }
+
+	// Rate-limit window recovers on backward wall-clock jump.
+	for i := range DeviceRate {
+		if !g.Admit(mk(fmt.Sprintf("rl-%d", i), fmt.Sprintf("fp-rl-%d", i)), "dev-a") {
+			t.Fatalf("expected admit at %d", i)
+		}
+	}
+	if g.Admit(mk("rl-over", "fp-rl-over"), "dev-a") {
+		t.Fatal("expected rate limit before clock jump")
+	}
+	now = t0.Add(-5 * time.Minute)
+	if !g.Admit(mk("rl-after-back", "fp-rl-after-back"), "dev-a") {
+		t.Fatal("rate limit stayed stuck after backward clock step")
+	}
+
+	// Fold window recovers on backward wall-clock jump without losing folded count.
+	now = t0
+	if !g.Admit(mk("fold-1", "F"), "dev-b") {
+		t.Fatal("expected initial F admit")
+	}
+	now = t0.Add(10 * time.Second)
+	if g.Admit(mk("fold-2", "F"), "dev-b") {
+		t.Fatal("expected fold within FoldWindow")
+	}
+	now = t0.Add(-2 * time.Minute)
+	r := mk("fold-3", "F")
+	if !g.Admit(r, "dev-b") || r.Count != 2 {
+		t.Fatalf("expected F admitted after backward clock step with count 2, got count=%d", r.Count)
+	}
+	now = now.Add(10 * time.Second)
+	if g.Admit(mk("fold-4", "F"), "dev-b") {
+		t.Fatal("expected fold under new window after backward clock step")
+	}
+
+	// ID dedup and order pruning preserve valid older IDs while expiring future IDs.
+	g2 := NewGate(func() time.Time { return now })
+	now = t0
+	if !g2.Admit(mk("id-a", "fp-a"), "dev-c") {
+		t.Fatal("expected id-a")
+	}
+	now = t0.Add(2 * time.Minute)
+	if !g2.Admit(mk("id-b", "fp-b"), "dev-c") {
+		t.Fatal("expected id-b")
+	}
+	now = t0.Add(1 * time.Minute)
+	if g2.Admit(mk("id-a", "fp-a2"), "dev-c") {
+		t.Fatal("id-a is still within IDWindow and should remain deduplicated")
+	}
+	if !g2.Admit(mk("id-c", "fp-c"), "dev-c") {
+		t.Fatal("expected id-c")
+	}
+	if !slices.Equal(g2.order, []string{"id-a", "id-c"}) || len(g2.ids) != 2 {
+		t.Fatalf("expected future id-b pruned leaving [id-a id-c], got order=%v ids=%d", g2.order, len(g2.ids))
+	}
+	if !g2.Admit(mk("id-b", "fp-b2"), "dev-c") {
+		t.Fatal("future id-b should be admitted again after backward clock step")
+	}
+	now = t0.Add(-1 * time.Minute)
+	if !g2.Admit(mk("id-a", "fp-a3"), "dev-c") {
+		t.Fatal("id-a should be admitted after clock steps before its timestamp")
+	}
+
+	// Fold cap sweep reclaims future-timestamped folds after backward clock step.
+	g3 := NewGate(func() time.Time { return now })
+	now = t0
+	for i := range idsMost {
+		g3.folds[fmt.Sprintf("stale-%d", i)] = &fold{sent: t0}
+	}
+	now = t0.Add(-1 * time.Minute)
+	if !g3.Admit(mk("cap-1", "fp-cap-new"), "dev-d") {
+		t.Fatal("expected cap-1 admitted")
+	}
+	if len(g3.folds) > idsMost {
+		t.Fatalf("expected future-timestamped folds swept at cap, got len=%d", len(g3.folds))
+	}
+}
+
+func TestGateClockRapid(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		now := time.Date(2026, 11, 6, 9, 0, 0, 0, time.UTC)
+		g := NewGate(func() time.Time { return now })
+		steps := rapid.IntRange(20, 80).Draw(t, "steps")
+		var admitted []*wire.ErrorReport
+		seq := 0
+
+		checkInvariants := func(afterRemember bool) {
+			if len(g.ids) != len(g.order) {
+				t.Fatalf("ids/order mismatch: len(ids)=%d len(order)=%d", len(g.ids), len(g.order))
+			}
+			if len(g.order) > idsMost {
+				t.Fatalf("order exceeded idsMost: %d", len(g.order))
+			}
+			seen := make(map[string]struct{}, len(g.order))
+			var prev time.Time
+			for i, id := range g.order {
+				if _, dup := seen[id]; dup {
+					t.Fatalf("duplicate id %q in order", id)
+				}
+				seen[id] = struct{}{}
+				ts, ok := g.ids[id]
+				if !ok {
+					t.Fatalf("id %q in order missing from ids map", id)
+				}
+				if afterRemember {
+					if now.Before(ts) {
+						t.Fatalf("future id %q remained in order: ts=%v now=%v", id, ts, now)
+					}
+					if now.Sub(ts) >= IDWindow {
+						t.Fatalf("expired id %q remained in order: ts=%v now=%v", id, ts, now)
+					}
+				}
+				if i > 0 && ts.Before(prev) {
+					t.Fatalf("order not monotonic at %d: %v < %v", i, ts, prev)
+				}
+				prev = ts
+			}
+			if g.total < 0 || g.total > TotalRate {
+				t.Fatalf("total out of bounds: %d", g.total)
+			}
+			for sender, c := range g.counts {
+				limit := DeviceRate
+				if sender == "hub" {
+					limit = HubRate
+				}
+				if c < 0 || c > limit {
+					t.Fatalf("sender %q count %d out of bounds [0,%d]", sender, c, limit)
+				}
+			}
+		}
+
+		for range steps {
+			afterRemember := false
+			switch rapid.IntRange(0, 4).Draw(t, "op") {
+			case 0: // forward clock step
+				delta := time.Duration(rapid.Int64Range(0, int64(26*time.Hour)).Draw(t, "fwd"))
+				now = now.Add(delta)
+			case 1: // backward clock step + verify fresh report is never stuck blocked
+				delta := time.Duration(rapid.Int64Range(int64(time.Second), int64(2*time.Hour)).Draw(t, "back"))
+				prevMinute := g.minute
+				now = now.Add(-delta)
+				if !prevMinute.IsZero() && now.Before(prevMinute) {
+					seq++
+					fresh := &wire.ErrorReport{
+						ID:          fmt.Sprintf("fresh-%d", seq),
+						Fingerprint: fmt.Sprintf("fresh-fp-%d", seq),
+						Count:       1,
+					}
+					if !g.Admit(fresh, "dev-1") || fresh.Count != 1 {
+						t.Fatalf("fresh report blocked after backward clock jump: count=%d", fresh.Count)
+					}
+					admitted = append(admitted, fresh)
+					afterRemember = true
+				}
+			case 2, 3: // admit with pooled or fresh id/fp
+				var id string
+				if rapid.Bool().Draw(t, "reuse_id") {
+					id = fmt.Sprintf("pool-%d", rapid.IntRange(0, 5).Draw(t, "id_idx"))
+				} else {
+					seq++
+					id = fmt.Sprintf("seq-%d", seq)
+				}
+				fp := fmt.Sprintf("fp-%d", rapid.IntRange(0, 4).Draw(t, "fp_idx"))
+				sender := rapid.SampledFrom([]string{"dev-1", "dev-2", "hub"}).Draw(t, "sender")
+				r := &wire.ErrorReport{ID: id, Fingerprint: fp, Count: 1}
+				if g.Admit(r, sender) {
+					afterRemember = true
+					if r.Count < 1 {
+						t.Fatalf("admitted report has invalid count %d", r.Count)
+					}
+					admitted = append(admitted, r)
+					// Immediate retry at identical timestamp must always be deduplicated.
+					if g.Admit(&wire.ErrorReport{ID: id, Fingerprint: "other-fp", Count: 1}, sender) {
+						t.Fatalf("immediate retry of %q was not deduplicated", id)
+					}
+				}
+			case 4: // unsent a previously admitted report
+				if len(admitted) > 0 {
+					idx := rapid.IntRange(0, len(admitted)-1).Draw(t, "unsent_idx")
+					g.Unsent(admitted[idx])
+				}
+			}
+			checkInvariants(afterRemember)
+		}
+	})
 }

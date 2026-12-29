@@ -222,12 +222,11 @@ final class PortForwarder {
     }
 
     static func connectRequest(_ key: Key, config: ServerConfig) -> URLRequest {
-        var comps = URLComponents(url: config.url, resolvingAgainstBaseURL: false)!
-        var base = comps.percentEncodedPath
-        if base.hasSuffix("/") { base.removeLast() }
-        comps.percentEncodedPath = base + "/api/v1/machines/\(key.machine)/ports/\(key.port)/connect"
-        comps.scheme = config.url.scheme == "https" ? "wss" : "ws"
-        var req = URLRequest(url: HubTransport.resolve(comps.url!, hub: config.url), timeoutInterval: PortForward.handshakeTimeout)
+        let wsURL = WebSocketKeepAlive.webSocketURL(
+            from: config.url,
+            percentEncodedPathSuffix: "/api/v1/machines/\(HubPath.segment(key.machine))/ports/\(key.port)/connect"
+        )!
+        var req = URLRequest(url: HubTransport.resolve(wsURL, hub: config.url), timeoutInterval: PortForward.handshakeTimeout)
         config.authorize(&req)
         req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
         return req
@@ -383,6 +382,8 @@ nonisolated final class PortForward: @unchecked Sendable {
 
     private func listen(_ host: NWEndpoint.Host, _ port: Int) async throws -> NWListener {
         let params = NWParameters.tcp
+        // SO_REUSEADDR lets 127.0.0.1:<p> and [::1]:<p> share one port on Darwin while still rejecting same-family duplicates.
+        params.allowLocalEndpointReuse = true
         params.requiredLocalEndpoint = .hostPort(host: host, port: NWEndpoint.Port(rawValue: UInt16(port)) ?? .any)
         let l = try NWListener(using: params)
         l.newConnectionHandler = { @Sendable [weak self] conn in self?.accept(conn) }
@@ -404,31 +405,32 @@ nonisolated final class PortForward: @unchecked Sendable {
 
     private func accept(_ conn: NWConnection) {
         Task { @MainActor [self] in
-            guard let request = currentRequest() else {
+            guard let cfg = config() else {
                 recordError(.hubUnreachable)
                 conn.cancel() // the group is gone: nothing to carry the bytes to
                 return
             }
+            let request = PortForwarder.connectRequest(key, config: cfg)
             #if DEBUG
             dialedForTests?(request)
             #endif
-            let ws = session.webSocketTask(with: request)
+            let ws = cfg.session(for: request, otherwise: session).webSocketTask(with: request)
             ws.maximumMessageSize = 1 << 20
-            Pump(conn: conn, ws: ws, forward: self, queue: queue).start()
+            Pump(conn: conn, ws: ws, forward: self, queue: queue, sameOriginOnly: cfg.spkiPin != nil).start()
         }
     }
 }
 
-/// Observes WebSocket handshake success or failure while preserving `HubRedirects` (Cloudflare Access + DevMode metrics).
-private nonisolated final class PortWebSocketDelegate: HubRedirects, URLSessionWebSocketDelegate, @unchecked Sendable {
+/// Observes WebSocket handshake success or failure while preserving `HubOriginRedirects` (same-origin pin guard + Cloudflare Access + DevMode metrics).
+private nonisolated final class PortWebSocketDelegate: HubOriginRedirects, URLSessionWebSocketDelegate, @unchecked Sendable {
     private let forward: PortForward
     private let onHandshakeFailure: @Sendable () -> Void
     private let state = OSAllocatedUnfairLock(initialState: (opened: false, reported: false))
 
-    init(forward: PortForward, onHandshakeFailure: @escaping @Sendable () -> Void) {
+    init(forward: PortForward, sameOriginOnly: Bool = false, onHandshakeFailure: @escaping @Sendable () -> Void) {
         self.forward = forward
         self.onHandshakeFailure = onHandshakeFailure
-        super.init()
+        super.init(sameOriginOnly: sameOriginOnly)
     }
 
     var didOpen: Bool { state.withLock { $0.opened } }
@@ -473,18 +475,20 @@ nonisolated private final class Pump: @unchecked Sendable {
     let ws: URLSessionWebSocketTask
     let forward: PortForward
     let queue: DispatchQueue
+    let sameOriginOnly: Bool
     private let done = RunOnce()
     private var delegate: PortWebSocketDelegate?
 
-    init(conn: NWConnection, ws: URLSessionWebSocketTask, forward: PortForward, queue: DispatchQueue) {
+    init(conn: NWConnection, ws: URLSessionWebSocketTask, forward: PortForward, queue: DispatchQueue, sameOriginOnly: Bool = false) {
         self.conn = conn
         self.ws = ws
         self.forward = forward
         self.queue = queue
+        self.sameOriginOnly = sameOriginOnly
     }
 
     func start() {
-        let del = PortWebSocketDelegate(forward: forward) { [self] in
+        let del = PortWebSocketDelegate(forward: forward, sameOriginOnly: sameOriginOnly) { [self] in
             finishLocal()
         }
         delegate = del

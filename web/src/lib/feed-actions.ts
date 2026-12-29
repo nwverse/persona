@@ -4,15 +4,31 @@ import { askConfirm } from "../ui/confirm";
 import { api, ApiError, credentialOwner, enc } from "./api";
 import {
   applyDraftReceipt, cardDismissed, cardFiled, cardSent, clearTaskRoutes, conversationHeaders,
-  currentCard, draftHeaders, field, getFeedState, markDraftSent, receiveFeedItems, recordPlanDecision,
-  routeTodoId, setFeedActionBusy, setRoute, type FeedItem, type PlanStartOptions, type PlanTask, type TaskPlan,
+  currentCard, draftHeaders, field, getFeedState, loadFeed, markDraftSent, receiveFeedItems, recordPlanDecision,
+  routeTodoId, setFeedActionBusy, setRoute, type FeedItem, type PlanPermissionPreview, type PlanStartOptions, type PlanTask, type TaskPlan,
 } from "./feed";
-import { getInbox, itemPath, loadRoutedItem } from "./inbox";
+import { getInbox, itemPath, loadRoutedItem } from "./inbox-more";
 import { MANAGER_HEADER, managerHeaderFor, sameManager, stampedHeaders } from "./manager-choice";
 import { closePanel, getPanel } from "./panel";
 import { apiTaskTwin } from "./task-twin";
 import { getState, putTodo, refreshTodos } from "./store";
-import { deleteTodo, type TaskResultReport, type Todo } from "./todos";
+import type { TaskResultReport, Todo } from "./todos";
+import type { TodoAskAnswerImage } from "./todo-view-wire";
+import { deleteTodo } from "./todo-writes";
+
+function planTaskSelection(edits?: Partial<PlanTask>[], options?: PlanStartOptions) {
+  return {
+    tasks: edits,
+    ...(options?.skipIndices?.length ? { skip_indices: options.skipIndices } : {}),
+    ...(options?.allowOverlapIndices?.length ? { allow_overlap_indices: options.allowOverlapIndices } : {}),
+  };
+}
+
+export async function previewPlanPermissions(plan: Pick<TaskPlan, "id" | "conversation" | "manager">, edits: Partial<PlanTask>[] | undefined, options: PlanStartOptions | undefined, signal: AbortSignal): Promise<PlanPermissionPreview> {
+  return api<PlanPermissionPreview>(`/task-plans/${enc(plan.id)}/permission-preview`, {
+    method: "POST", headers: plan.manager ? stampedHeaders(plan.manager) : conversationHeaders(plan.conversation), json: planTaskSelection(edits, options), signal,
+  });
+}
 
 /** Starts an open plan. `scheduleGrant` (#8045): the owner lets the scheduled task whose run planned it start this kind
  *  of task by itself from now on; sent only when ticked, so a hub before it never sees the key. */
@@ -21,18 +37,18 @@ export async function startPlan(plan: TaskPlan, remember: boolean, edits?: Parti
   if (getFeedState().busy[plan.id]) return;
   setFeedActionBusy(plan.id, true);
   try {
-    const skipIndices = options?.skipIndices?.length ? options.skipIndices : undefined;
-    const allowOverlapIndices = options?.allowOverlapIndices?.length ? options.allowOverlapIndices : undefined;
     const json = {
-      tasks: edits,
+      ...planTaskSelection(edits, options),
       remember,
       ...(scheduleGrant ? { schedule_grant: true } : {}),
-      ...(skipIndices ? { skip_indices: skipIndices } : {}),
-      ...(allowOverlapIndices ? { allow_overlap_indices: allowOverlapIndices } : {}),
+      ...(options?.permissions ? { permissions: options.permissions } : {}),
+      ...(options?.startReadyOnly ? { start_ready_only: true } : {}),
+      ...(options?.confirmUnverified?.length ? { confirm_unverified: options.confirmUnverified } : {}),
     };
     const path = `/task-plans/${enc(plan.id)}`;
-    const headers = conversationHeaders(plan.conversation);
-    const res = await api<{ plan: TaskPlan; auto_covered?: boolean }>(`${path}/start`, { method: "POST", json, headers }).catch(async (err) => {
+    const headers = plan.manager ? stampedHeaders(plan.manager) : conversationHeaders(plan.conversation);
+    const operation = options?.permissions ? "permission-start" : "start";
+    const res = await api<{ plan: TaskPlan; auto_covered?: boolean }>(`${path}/${operation}`, { method: "POST", json, headers }).catch(async (err) => {
       if (err instanceof ApiError && err.code === "plan_overlap") {
         const bodyPlan = err.body.plan;
         if (bodyPlan && typeof bodyPlan === "object" && typeof (bodyPlan as TaskPlan).id === "string" && Array.isArray((bodyPlan as TaskPlan).tasks)) {
@@ -41,6 +57,7 @@ export async function startPlan(plan: TaskPlan, remember: boolean, edits?: Parti
         }
         throw err;
       }
+      if (options?.permissions) throw err;
       // An older hub can refuse a delayed tap, or the response can be lost after admission.
       const current = await api<{ plan: TaskPlan }>(path, { headers }).catch(() => undefined);
       const settled = current?.plan?.state === "started" || (current?.plan?.state === "dismissed" && current?.plan?.resolution === "covered");
@@ -132,7 +149,10 @@ export async function retryTask(todo: Todo, on?: { launcher: string; model?: str
 export async function removeTask(todo: Todo, ask: (message: string) => boolean | Promise<boolean> = askRemoveTask): Promise<boolean> {
   const ran = (todo.agents ?? []).length > 0;
   if (!(await ask(t(ran ? "lib-feed.remove_confirm" : "lib-feed.remove_confirm_unstarted", { title: todo.title })))) return false;
-  await deleteTodo(todo.id);
+  if ((todo.close_guard ?? todo.view?.close_guard)?.code === "investigation_handoff_open") {
+    const { cancelFollowUp } = await import("./owner-cancel");
+    if (!await cancelFollowUp(todo, "DELETE")) return false;
+  } else await deleteTodo(todo.id);
   clearTaskRoutes(todo.id);
   const panel = getPanel();
   if (panel?.kind === "task" && panel.todo === todo.id) closePanel();
@@ -163,15 +183,23 @@ export function draftPlaceholder(text: string): string | undefined {
 }
 
 /** Returns the route's delivery marker, or undefined when the route was unavailable or retired. */
-export async function sendRoutedAnswer(conversation: string, text: string, decision: { todoId: string; askedAt: string; manager?: string; verification?: boolean } | undefined,
+export async function sendRoutedAnswer(conversation: string, text: string, decision: { todoId: string; askedAt: string; manager?: string; verification?: boolean; images?: TodoAskAnswerImage[]; signal?: AbortSignal } | undefined,
   route: string | { todoId: string; askedAt: string }, owner: string, token: string): Promise<string | undefined> {
   if (owner !== credentialOwner()) return undefined;
   const todoId = routeTodoId(route)!;
   const askedAt = typeof route === "object" ? route.askedAt : undefined;
   const res = await api<{ item: FeedItem; delivered?: string }>(`/assistant/conversations/${enc(conversation)}/route`, {
     method: "POST",
-    json: { todo_id: todoId, text, ...(askedAt ? { asked_at: askedAt } : {}), ...(decision?.verification ? { verification: true } : {}) },
+    json: {
+      todo_id: todoId,
+      text,
+      ...(askedAt ? { asked_at: askedAt } : {}),
+      ...(decision?.verification ? { verification: true } : {}),
+      ...(decision?.images?.length ? { images: decision.images } : {}),
+    },
     headers: stampedHeaders(decision?.manager),
+    signal: decision?.signal,
+    timeout: decision?.verification !== undefined ? 20_000 : undefined,
     token,
     tokenOwner: owner,
     isAuthContextCurrent: () => owner === credentialOwner(),
@@ -197,10 +225,13 @@ export async function sendMessage(card: FeedItem, text: string, selectedSender?:
   const blank = draftPlaceholder(text);
   if (blank) throw new Error(t("lib-feed.draft_blank", { blank }));
   setFeedActionBusy(card.id, true);
+  const headers = draftHeaders(card);
   try {
     const { items, history } = getInbox();
     const listed = items.filter((it) => it.id === itemId);
-    const headers = draftHeaders(card, listed.length === 1 ? listed[0].manager : undefined);
+    if (listed.length === 1) {
+      Object.assign(headers, draftHeaders(card, listed[0].manager));
+    }
     const manager = headers[MANAGER_HEADER];
     if (!listed.some((it) => sameManager(it.manager, manager))
       && !history.some((it) => it.id === itemId && sameManager(it.manager, manager))) await loadRoutedItem(itemId, manager);
@@ -219,8 +250,60 @@ export async function sendMessage(card: FeedItem, text: string, selectedSender?:
     if (!alive()) return undefined;
     markDraftSent(card, text);
     return true;
+  } catch (err) {
+    const conflict = replyDraftConflict(err);
+    if (!conflict) throw err;
+    // The task draft was dismissed or the Inbox item was filed/done elsewhere: converge silently instead of a
+    // send-failed toast and a retry loop. The reply route sends no projected item, so this re-reads the feed.
+    if (alive()) await reconcileConflict(card, conflict, headers[MANAGER_HEADER]);
+    return false;
   } finally {
     if (alive()) setFeedActionBusy(card.id, false);
+  }
+}
+
+/** Reads the hub's business code from a 409 body; `code` is canonical, `error_code` covers an older envelope. */
+function conflictCode(err: ApiError): unknown {
+  const body = err.body ?? {};
+  return typeof body.code === "string" ? body.code : body.error_code;
+}
+
+/** The feed card Dismiss/Undo route's `task_draft_stale` 409 (#41321): the draft was filed, sent, dismissed or
+ *  superseded elsewhere. New hubs return the latest projected card in `item`; older hubs omit it. Other 409s stay
+ *  ordinary errors. */
+function draftStaleConflict(err: unknown): ApiError | undefined {
+  if (!(err instanceof ApiError) || err.status !== 409) return undefined;
+  return conflictCode(err) === "task_draft_stale" ? err : undefined;
+}
+
+/** POST /inbox/{ref}/reply terminal 409s: `task_draft_dismissed` (the task draft was dismissed) or
+ *  `inbox_item_done` (the Inbox item was filed/done elsewhere). The reply route never returns `task_draft_stale`;
+ *  sender/target-change conflicts are non-terminal and keep propagating to their existing handling. */
+function replyDraftConflict(err: unknown): ApiError | undefined {
+  if (!(err instanceof ApiError) || err.status !== 409) return undefined;
+  const code = conflictCode(err);
+  return code === "task_draft_dismissed" || code === "inbox_item_done" ? err : undefined;
+}
+
+/** The projected card a conflict carries, only when it is the very message card this action targeted. */
+function projectedConflictItem(err: ApiError, card: FeedItem): FeedItem | undefined {
+  const raw = err.body?.item;
+  if (!raw || typeof raw !== "object") return undefined;
+  const it = raw as Record<string, unknown>;
+  if (it.id !== card.id || it.kind !== "message" || it.conversation !== card.conversation) return undefined;
+  if (!it.body || typeof it.body !== "object") return undefined;
+  return it as unknown as FeedItem;
+}
+
+/** Converge a terminal draft conflict into the feed store the same way an assistant_feed event does, so a card the
+ *  hub already filed/sent/dismissed leaves Needs you instead of looping 409. A conflict that carries the projected
+ *  card merges it directly; one without it (the reply route today, or older hubs) gets one bounded feed re-read. */
+async function reconcileConflict(card: FeedItem, conflict: ApiError, owner: string): Promise<void> {
+  const item = projectedConflictItem(conflict, card);
+  if (item) {
+    applyDraftReceipt(card, currentCard(card).body, item, owner);
+  } else {
+    await loadFeed(card.conversation);
   }
 }
 
@@ -239,6 +322,12 @@ export async function dismissMessage(card: FeedItem): Promise<string | undefined
     if (!alive()) return undefined;
     applyDraftReceipt(card, beforeBody, result.item, headers[MANAGER_HEADER]);
     return result.dismissal_id;
+  } catch (err) {
+    const conflict = draftStaleConflict(err);
+    if (!conflict) throw err;
+    // Filed/sent elsewhere: merge the hub projection (or re-read on old hubs) and stay silent, no error toast/loop.
+    if (alive()) await reconcileConflict(card, conflict, headers[MANAGER_HEADER]);
+    return undefined;
   } finally {
     if (alive()) setFeedActionBusy(card.id, false);
   }
@@ -257,9 +346,14 @@ export async function undoDismissMessage(card: FeedItem, dismissalId: string): P
     });
     if (!alive()) return false;
     applyDraftReceipt(card, beforeBody, result.item, headers[MANAGER_HEADER]);
-    const now = currentCard(card);
-    return !cardDismissed(now) && !cardSent(now) && !cardFiled(now);
+  } catch (err) {
+    const conflict = draftStaleConflict(err);
+    if (!conflict) throw err;
+    if (alive()) await reconcileConflict(card, conflict, headers[MANAGER_HEADER]);
   } finally {
     if (alive()) setFeedActionBusy(card.id, false);
   }
+  if (!alive()) return false;
+  const now = currentCard(card);
+  return !cardDismissed(now) && !cardSent(now) && !cardFiled(now);
 }

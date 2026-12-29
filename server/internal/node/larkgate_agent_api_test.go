@@ -1,3 +1,5 @@
+//go:build !node_shard || node_larkgate
+
 package node
 
 import (
@@ -10,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -160,7 +163,7 @@ func TestGateProxyUsesTheConfiguredAgentAccountBaseline(t *testing.T) {
 	n.editPolicy(func(c *proto.AssistantLark) { c.Gates[0].Env["EXAMPLE_ACCOUNT"] = "2" })
 	p := n.gates()
 
-	call, deny, ok := parseGateCall(n.policyConfig().Gates[0],
+	call, deny, ok := larkgate.ParseGateCall(n.policyConfig().Gates[0],
 		[]string{http.MethodPost, "/conversations/F1/messages", `{}`}, nil, nil, t.TempDir(), nil)
 	if !ok || deny != "" {
 		t.Fatalf("the configured-account call was not parsed: ok=%v deny=%q", ok, deny)

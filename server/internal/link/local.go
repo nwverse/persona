@@ -16,10 +16,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	appidentity "github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 // Endpoint identifies a direct or reverse-proxied hub URL and its route kind.
@@ -37,6 +39,7 @@ type Config struct {
 	HubName     string     `json:"hub_name,omitempty"`
 	MachineName string     `json:"machine_name,omitempty"` // the last display name received from the hub
 	FP          string     `json:"fp"`                     // pins the hub's TLS SubjectPublicKeyInfo by its base64url SHA-256 digest
+	FPNext      string     `json:"fp_next,omitempty"`      // staged next SPKI pin during zero-downtime TLS rotation
 	Trust       string     `json:"trust,omitempty"`        // TrustSystem enables CA and hostname verification only when FP is empty
 	Token       string     `json:"token"`
 	Endpoints   []Endpoint `json:"endpoints"`
@@ -192,6 +195,11 @@ func LockRun(path string) (release func(), err error) {
 		return nil, err
 	}
 	f, err := LockFileHandle(path+".run", false)
+	// A HiShell status reader may briefly hold a shared lock.
+	if errors.Is(err, ErrLocked) && osproc.IsHarmonyOS() {
+		time.Sleep(10 * time.Millisecond)
+		f, err = LockFileHandle(path+".run", false)
+	}
 	if errors.Is(err, ErrLocked) {
 		return nil, ErrRunning
 	}
@@ -305,7 +313,7 @@ func Purge(path string, files ...string) ([]string, error) {
 	return removed, errors.Join(errs...)
 }
 
-// Running observes the daemon's lock without competing with a starting daemon.
+// Running checks the daemon's lock without taking an exclusive lock.
 func Running(path string) bool {
 	f, err := os.Open(path + ".run")
 	if err != nil {

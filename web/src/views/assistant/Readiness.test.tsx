@@ -7,7 +7,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadPages } from "../../lib/lazy-page";
-import type { Machine } from "../../lib/types";
+import type { AssistantInfo, Machine } from "../../lib/types";
 import type { Readiness } from "../../lib/readiness";
 
 vi.hoisted(() => {
@@ -16,12 +16,12 @@ vi.hoisted(() => {
   g.matchMedia = (q: string) => ({ matches: /pointer:\s*fine/.test(q), addEventListener() {}, removeEventListener() {} });
 });
 
-const fake = vi.hoisted(() => ({ machines: [] as Machine[], features: [] as string[] }));
+const fake = vi.hoisted(() => ({ machines: [] as Machine[], features: [] as string[], assistant: null as AssistantInfo | null }));
 vi.mock("../../lib/store", async (importOriginal) => {
   const real = await importOriginal<typeof import("../../lib/store")>();
   return {
     ...real,
-    useStore: <T,>(select: (s: ReturnType<typeof real.getState>) => T) => select({ ...real.getState(), loaded: true, machines: fake.machines, features: fake.features, assistant: null }),
+    useStore: <T,>(select: (s: ReturnType<typeof real.getState>) => T) => select({ ...real.getState(), loaded: true, machines: fake.machines, features: fake.features, assistant: fake.assistant }),
   };
 });
 
@@ -102,6 +102,7 @@ beforeEach(() => {
   readiness = setup;
   fake.features = ["assistant_readiness"];
   fake.machines = [];
+  fake.assistant = null;
   calls.length = 0;
   startReply = () => json({ session: { machine_id: "m", session_id: "s" } });
   vi.stubGlobal("fetch", vi.fn(hub));
@@ -164,7 +165,46 @@ describe("the main conversation's readiness", () => {
     expect(host.textContent).not.toContain("整理今天的会议");
   });
 
+  it("opens the Add Provider wizard instead of ?launcher=claude when clicking connect_model on claude_missing (#48913)", async () => {
+    history.replaceState(null, "", "/");
+    readiness = {
+      ...setup,
+      next: "claude",
+      machine: { id: "m1", name: "小林的 MacBook" },
+      steps: [
+        { id: "computer", state: "ok", machine: "m1" },
+        {
+          id: "claude", state: "problem", code: "claude_missing", machine: "m1", launcher: "claude",
+          title: "还没装 Claude Code", detail: "先安装 Claude Code，或改用 API Key。",
+          action: { id: "install_claude" }, alt_actions: [{ id: "connect_model" }],
+        },
+        { id: "model", state: "unknown", launcher: "claude" },
+        { id: "first_message", state: "todo" },
+      ],
+    };
+    try {
+      await render();
+      await until(() => host.querySelector('[data-testid="readiness-card"]'));
+      // 1. Clicking "Connect a model" directly on the readiness card opens ?add=1.
+      const connectBtn = [...host.querySelectorAll("button")].find((b) => b.textContent === actionLabel("connect_model"))!;
+      expect(connectBtn).toBeTruthy();
+      act(() => connectBtn.click());
+      expect(location.pathname + location.search).toBe("/settings?tab=models&add=1");
+
+      // 2. Clicking "Use an API key instead" inside the install_claude help dialog also opens ?add=1.
+      history.replaceState(null, "", "/");
+      const installBtn = [...host.querySelectorAll("button")].find((b) => b.textContent === actionLabel("install_claude"))!;
+      act(() => installBtn.click());
+      const useKeyBtn = await until(() => [...document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent?.includes("API Key")));
+      act(() => useKeyBtn.click());
+      expect(location.pathname + location.search).toBe("/settings?tab=models&add=1");
+    } finally {
+      history.replaceState(null, "", "/");
+    }
+  });
+
   it("shows how to sign in the CLI, not the desktop app, for a signed-out Claude Code (#9366)", async () => {
+    history.replaceState(null, "", "/");
     readiness = {
       ...setup,
       next: "model",
@@ -177,15 +217,23 @@ describe("the main conversation's readiness", () => {
         { id: "first_message", state: "problem", code: "not_logged_in" },
       ],
     };
-    await render();
-    await until(() => host.querySelector('[data-testid="readiness-card"]'));
-    expect(host.querySelector('[data-testid="readiness-card"]')?.textContent).toContain("Claude 桌面版登录了也不算");
-    const how = [...host.querySelectorAll("button")].find((b) => b.textContent === actionLabel("login_claude"));
-    expect(how).toBeTruthy();
-    act(() => how!.click());
-    const dialog = document.body.querySelector('[role="dialog"]')?.textContent ?? "";
-    expect(dialog).toContain("Persona 使用的是 小林的 MacBook 上的 Claude Code 命令行工具，Claude 桌面版的登录状态并不通用");
-    expect(dialog).toContain("claude auth login");
+    try {
+      await render();
+      await until(() => host.querySelector('[data-testid="readiness-card"]'));
+      expect(host.querySelector('[data-testid="readiness-card"]')?.textContent).toContain("Claude 桌面版登录了也不算");
+      const connectBtn = [...host.querySelectorAll("button")].find((b) => b.textContent === actionLabel("connect_model"))!;
+      act(() => connectBtn.click());
+      expect(location.pathname + location.search).toBe("/settings?tab=models&add=1");
+      history.replaceState(null, "", "/");
+      const how = [...host.querySelectorAll("button")].find((b) => b.textContent === actionLabel("login_claude"));
+      expect(how).toBeTruthy();
+      act(() => how!.click());
+      const dialog = document.body.querySelector('[role="dialog"]')?.textContent ?? "";
+      expect(dialog).toContain("Persona 使用的是 小林的 MacBook 上的 Claude Code 命令行工具，Claude 桌面版的登录状态并不通用");
+      expect(dialog).toContain("claude auth login");
+    } finally {
+      history.replaceState(null, "", "/");
+    }
   });
 
   it("points the model help at a waiting computer, not at adding another", async () => {
@@ -346,5 +394,43 @@ describe("the main conversation's readiness", () => {
     expect(buttons.some((t) => t.includes("如何安装"))).toBe(true);
     act(() => cardRoot.unmount());
     cardHost.remove();
+  });
+
+  it("hides the failed model pill and skips probing claude models while cold-start setup is blocked without usable launchers", async () => {
+    const { setRosterDefault, BUILTIN_MANAGER, resetManagerChoice } = await import("../../lib/manager-choice");
+    setRosterDefault(BUILTIN_MANAGER);
+    fake.assistant = { machine_id: "m-setup", launcher: "claude", main: "", conversations: [] };
+    readiness = {
+      ...setup,
+      next: "claude",
+      machine: { id: "m-setup", name: "Studio" },
+      steps: [
+        { id: "computer", state: "ok", machine: "m-setup" },
+        {
+          id: "claude", state: "problem", code: "claude_missing", machine: "m-setup", launcher: "claude",
+          title: "还没装 Claude Code", detail: "先安装 Claude Code，或改用 API Key。",
+          action: { id: "install_claude" }, alt_actions: [{ id: "connect_model" }],
+        },
+        { id: "model", state: "unknown", launcher: "claude" },
+        { id: "first_message", state: "todo" },
+      ],
+    };
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const path = url.split("?")[0]!;
+      calls.push(`${init?.method ?? "GET"} ${path}`);
+      if (path === "/api/v1/assistant/readiness") return Promise.resolve(json(readiness));
+      if (path === "/api/v1/machines/m-setup/launchers") return Promise.resolve(json({ launchers: [], default: { provider: "claude" }, unavailable: [] }));
+      return Promise.resolve(json({ error: "not found", code: "not_found" }, 404));
+    }));
+    try {
+      await render();
+      await until(blockedButton);
+      await act(async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); });
+      expect(host.querySelector("[data-model-pill]")).toBeNull();
+      expect(calls).not.toContain("GET /api/v1/machines/m-setup/launchers/claude/models");
+    } finally {
+      resetManagerChoice();
+    }
   });
 });

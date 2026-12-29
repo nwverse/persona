@@ -5,10 +5,14 @@
 package sessionauth
 
 import (
+	"context"
 	"path/filepath"
 	"strings"
 	"sync"
 
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistant/sessionauth/sessionprofile"
+	"github.com/nwverse/persona/server/internal/assistant/startops"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -23,72 +27,82 @@ const OriginMeeting = "meeting"
 // space so an older node's first assistant.context call never leaks the main chat's snapshot into a space
 // conversation (#17557). The zero Starts is ready to use.
 type Starts struct {
-	mu        sync.Mutex
-	machines  map[string]int
-	spaces    map[string]map[string]int
-	bySession map[[2]string]map[string]int
+	mu     sync.Mutex
+	starts map[string]map[*pendingStart]struct{}
 	// aside counts the manager's in-flight side-chat starts by source conversation, per machine. The side's runtime
 	// id is not known until its start answers, so the node's first tool discovery under it arrives before the origin
 	// book has that id (aside_policy.go).
 	aside map[string]map[string]int
 	// pageRoutines correlates fresh page-routine starts with their first node discovery.
 	pageRoutines PageRoutineStartBook
+	// profiles stores durable router session profiles and tracks in-flight profile starts.
+	profiles sessionprofile.Book
+	// receipts answers a repeated start op with the conversation its first request opened.
+	receipts startops.Deduper
 }
 
-// Begin records an in-flight assistant start on canonical machine (optional space and pre-assigned sessionID)
-// and returns an idempotent release function.
-func (b *Starts) Begin(machine, space, sessionID string) func() {
+// Receipts returns the start op receipts owned by Starts.
+func (b *Starts) Receipts() *startops.Deduper { return &b.receipts }
+
+// Profiles returns the session profile book owned by Starts.
+func (b *Starts) Profiles() *sessionprofile.Book { return &b.profiles }
+
+// StartCatalog holds the manager's facts about a start for tool listing.
+type StartCatalog struct {
+	space, origin  string
+	owner, outward bool
+}
+
+// NewStartCatalog records the listing facts known before a conversation starts.
+func NewStartCatalog(space, origin string, owner, outward bool) StartCatalog {
+	return StartCatalog{space: space, origin: origin, owner: owner, outward: outward}
+}
+
+func (c StartCatalog) Space() string  { return c.space }
+func (c StartCatalog) Origin() string { return c.origin }
+func (c StartCatalog) Owner() bool    { return c.owner }
+func (c StartCatalog) Outward() bool  { return c.outward }
+
+// trustedNonOutward reports whether this start explicitly identifies an owner or trusted internal
+// origin that may read personal memory before originSet persists its convOrigin record.
+// Unknown or empty origins (including legacy room starts) fail closed.
+func (c StartCatalog) trustedNonOutward() bool {
+	if c.outward {
+		return false
+	}
+	switch c.origin {
+	case "user", "channel", "task", "spawned", "aside", "weekly_review":
+		return true
+	default:
+		return false
+	}
+}
+
+type pendingStart struct {
+	session string
+	catalog StartCatalog
+}
+
+// Begin records an in-flight assistant start on canonical machine, with an optional preassigned sessionID.
+// It returns an idempotent release function.
+func (b *Starts) Begin(machine, sessionID string, catalog StartCatalog) func() {
+	start := &pendingStart{session: sessionID, catalog: catalog}
 	b.mu.Lock()
-	if b.machines == nil {
-		b.machines = map[string]int{}
+	if b.starts == nil {
+		b.starts = make(map[string]map[*pendingStart]struct{})
 	}
-	b.machines[machine]++
-	if b.spaces == nil {
-		b.spaces = map[string]map[string]int{}
+	if b.starts[machine] == nil {
+		b.starts[machine] = make(map[*pendingStart]struct{})
 	}
-	if b.spaces[machine] == nil {
-		b.spaces[machine] = map[string]int{}
-	}
-	b.spaces[machine][space]++
-	var sk [2]string
-	if sessionID != "" {
-		sk = [2]string{machine, sessionID}
-		if b.bySession == nil {
-			b.bySession = map[[2]string]map[string]int{}
-		}
-		if b.bySession[sk] == nil {
-			b.bySession[sk] = map[string]int{}
-		}
-		b.bySession[sk][space]++
-	}
+	b.starts[machine][start] = struct{}{}
 	b.mu.Unlock()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			b.mu.Lock()
-			b.machines[machine]--
-			if b.machines[machine] == 0 {
-				delete(b.machines, machine)
-			}
-			if m := b.spaces[machine]; m != nil {
-				m[space]--
-				if m[space] == 0 {
-					delete(m, space)
-				}
-				if len(m) == 0 {
-					delete(b.spaces, machine)
-				}
-			}
-			if sessionID != "" {
-				if m := b.bySession[sk]; m != nil {
-					m[space]--
-					if m[space] == 0 {
-						delete(m, space)
-					}
-					if len(m) == 0 {
-						delete(b.bySession, sk)
-					}
-				}
+			delete(b.starts[machine], start)
+			if len(b.starts[machine]) == 0 {
+				delete(b.starts, machine)
 			}
 			b.mu.Unlock()
 		})
@@ -100,6 +114,52 @@ func (b *Starts) Active(machine string) bool {
 	return b.Count(machine) > 0
 }
 
+// OutwardPending reports whether an unrecorded session on canonical machine must fail closed as
+// outward while starts are in flight. Exact session matches take precedence; an unmatched session
+// fails closed whenever any in-flight start on machine is outward or lacks a trusted origin.
+func (b *Starts) OutwardPending(machine, sessionID string) bool {
+	if b == nil || machine == "" {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	starts := b.starts[machine]
+	if len(starts) == 0 {
+		return false
+	}
+	if sessionID != "" {
+		matched := false
+		for start := range starts {
+			if start.session == sessionID {
+				matched = true
+				if !start.catalog.trustedNonOutward() {
+					return true
+				}
+			}
+		}
+		if matched {
+			return false
+		}
+	}
+	for start := range starts {
+		if !start.catalog.trustedNonOutward() {
+			return true
+		}
+	}
+	return false
+}
+
+// OutwardPendingForContext reports whether an unrecorded session on canonical machine must fail
+// closed as outward while starts are in flight. Tool calls (without requestrole.WithTrustedStartContext)
+// fail closed on any active start; personal-memory context assembly allows verified non-outward
+// starts while still failing closed on any outward, visitor, guest, or unknown-origin start.
+func (b *Starts) OutwardPendingForContext(ctx context.Context, machine, sessionID string) bool {
+	if !requestrole.TrustedStartContext(ctx) {
+		return b.Active(machine)
+	}
+	return b.OutwardPending(machine, sessionID)
+}
+
 // Count returns how many manager-initiated assistant starts are in flight on canonical machine.
 // A compatibility identity fallback may use it only when exactly one start can own a runtime-chosen session id.
 func (b *Starts) Count(machine string) int {
@@ -108,7 +168,7 @@ func (b *Starts) Count(machine string) int {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.machines[machine]
+	return len(b.starts[machine])
 }
 
 // BeginAside records an in-flight manager-started side chat of parent on canonical machine and returns an idempotent
@@ -187,25 +247,70 @@ func (b *Starts) Space(machine, sessionID string) (space string, known, ambiguou
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if sessionID != "" {
-		if m := b.bySession[[2]string{machine, sessionID}]; len(m) == 1 {
-			for sp := range m {
-				return sp, true, false
+	// As before, exact matches take precedence over the machine-wide fallback.
+	matched := false
+	for start := range b.starts[machine] {
+		if sessionID != "" && start.session == sessionID {
+			if matched && space != start.catalog.space {
+				return "", false, true
 			}
-		} else if len(m) > 1 {
+			space, matched = start.catalog.space, true
+		}
+	}
+	if matched {
+		return space, true, false
+	}
+	for start := range b.starts[machine] {
+		if known && space != start.catalog.space {
 			return "", false, true
 		}
+		space, known = start.catalog.space, true
 	}
-	m := b.spaces[machine]
-	if len(m) == 0 {
-		return "", false, false
+	return space, known, false
+}
+
+// Catalog reports the listing facts of a uniquely identified start. An exact, unique session ID wins.
+// A runtime-chosen ID can use the sole start on its machine. Pending with no known facts means the catalog
+// must withhold tools that need a known origin.
+func (b *Starts) Catalog(machine, sessionID string) (catalog StartCatalog, known, pending bool) {
+	if machine == "" || sessionID == "" {
+		return StartCatalog{}, false, false
 	}
-	if len(m) == 1 {
-		for sp := range m {
-			return sp, true, false
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	starts := b.starts[machine]
+	var match *pendingStart
+	for start := range starts {
+		pending = pending || start.session == ""
+		if start.session == sessionID || start.session == "" && len(starts) == 1 {
+			if match != nil {
+				return StartCatalog{}, false, true
+			}
+			match = start
 		}
 	}
-	return "", false, true
+	if match == nil {
+		return StartCatalog{}, false, pending
+	}
+	if match.catalog.origin == "" {
+		return StartCatalog{}, false, true
+	}
+	return match.catalog, true, true
+}
+
+// HasExact reports whether an active start on machine already bound exact sessionID.
+func (b *Starts) HasExact(machine, sessionID string) bool {
+	if b == nil || machine == "" || sessionID == "" {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for start := range b.starts[machine] {
+		if start.session == sessionID {
+			return true
+		}
+	}
+	return false
 }
 
 // IsMeetingRoomCwd reports whether cwd is a meeting room conversation's working directory (<state dir>/guest-meeting/<id>).
@@ -246,16 +351,14 @@ func IsGuestCwd(cwd, machineHome, machineDataDir string) bool {
 			return true
 		}
 	}
-	for p := clean; ; {
-		if filepath.Base(p) == "guest" && compat.IsStateDir(filepath.Base(filepath.Dir(p))) {
+	// One pass over the path components: walking parents with filepath.Dir re-cleans the whole path at each level.
+	parts := strings.Split(clean, "/")
+	for i := 1; i < len(parts); i++ {
+		if parts[i] == "guest" && compat.IsStateDir(parts[i-1]) {
 			return true
 		}
-		parent := filepath.Dir(p)
-		if parent == p {
-			return false
-		}
-		p = parent
 	}
+	return false
 }
 
 // AllowsStartedCustomCwd reports whether a headless conversation explicitly started by manager on a machine
@@ -291,6 +394,17 @@ func IsAssistantSession(sess *proto.Session, dir, manager string) bool {
 	}
 	// The working directory may go through a symlinked home; runtimes and offline assistants have no host pane.
 	return sess.Cwd == dir || identity.IsAssistantDirOf(sess.Cwd, manager)
+}
+
+// OpenInAssistantDir: sess is one of manager's conversations running in the assistant's own directory (dir, or the same
+// one through a symlinked home), neither deleted nor archived by its node or in archived, the manager's by id. One in
+// the health space's directory, a track's, a guest's or a directory of its own is not.
+func OpenInAssistantDir(sess *proto.Session, dir, manager string, archived map[string]string) bool {
+	if !IsAssistantSession(sess, dir, manager) || sess.Archived || sess.IsDeleted() {
+		return false
+	}
+	_, put := archived[sess.SessionID]
+	return !put && (sess.Cwd == dir || identity.IsMainAssistantDir(sess.Cwd))
 }
 
 // IsStartedAssistantSession reports whether sess is a headless, non-guest conversation explicitly started

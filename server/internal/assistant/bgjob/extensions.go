@@ -29,8 +29,8 @@ func (b *Binding) Bind(provider any) {
 	e, _ := provider.(ExtensionProbes)
 	b.current.Store(&e)
 }
-func WithExtensions(h Host, history History, b *Binding) Module {
-	return Module{host: h, history: history, extensions: b}
+func WithExtensions(h Host, b *Binding, sources ...Source) Module {
+	return Module{host: h, sources: sources, sourceIndex: indexSources(sources), extensions: b, rates: &rateTracker{}}
 }
 func (m Module) probes() ExtensionProbes {
 	if m.extensions != nil {
@@ -83,9 +83,15 @@ func validPart(v string) bool {
 }
 func (m Module) validateProbe(ctx context.Context, c w.Caller, a registration) error {
 	p := a.Spec
+	if p.HealthyRate != 0 {
+		return errInvalid
+	}
 	switch a.Kind {
 	case "builtin":
-		if a.Target != "kb_history" || !validPart(p.Source) || p.Tool != "" || p.JobKey != "" || p.Args != nil {
+		if m.sourceFor(a.Kind, a.Target) == nil {
+			return errInvalid
+		}
+		if !validPart(p.Source) || p.Tool != "" || p.JobKey != "" || p.Args != nil {
 			return errInvalid
 		}
 		return nil

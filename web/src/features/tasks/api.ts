@@ -7,8 +7,9 @@ import { api, apiBlob, ApiError, credentialOwner, enc } from "../../lib/api";
 import { uuid } from "../../lib/format";
 import { currentHeaders, MANAGER_HEADER } from "../../lib/manager-choice";
 import { apiOp, isTransient } from "../../lib/ops";
+import { invalidateDomainDetailCache } from "../../lib/domain-detail-cache";
 import type { Manager, ManagerList } from "../../lib/managers";
-import type { AssistantInfo } from "../../lib/types";
+import { TASK_INCLUDE_OWNER_ROWS } from "../../lib/todo-domain-wire";
 import type {
   TaskAcceptInput,
   TaskAcceptReply,
@@ -66,6 +67,8 @@ export interface TasksListReadOptions {
   manager?: string;
   /** Optional server-side tab filter (`active` | `needs_you` | `closed`); older servers safely ignore it. */
   filter?: TaskListApiFilter;
+  /** Owner-facing lists include standalone questions and concerns. Task pickers use the default projection. */
+  includeOwnerRows?: boolean;
   limit?: number;
   cursor?: string;
   /** The words the managers search titles and notes by (`q`); only where `tasksSearchOnHub` says they take it. */
@@ -97,7 +100,6 @@ export interface TaskReadOptions {
 
 export interface TasksCapabilityInput {
   features?: readonly string[];
-  assistant?: Pick<AssistantInfo, "tasks_kernel"> | null;
   roster?: ManagerList | null;
   targetManager?: string;
 }
@@ -114,12 +116,13 @@ function authFence(owner?: string): (() => boolean) | undefined {
 /**
  * Negotiates Core Task read/write capabilities against the Hub's roster and features.
  * - When `targetManager` is named and present in `roster`, uses that manager's advertised flags.
- * - When evaluating multiple managers without a single target, requires every online manager to advertise support
- *   (falling back to hub `features` / `assistant.tasks_kernel` before the roster arrives).
+ * - When evaluating multiple managers without a single target, requires every online manager to advertise support.
+ * - Before the roster arrives, falls back to the Hub hello's aggregate `tasks_contracts_v1` / `tasks_write_routes_v1`.
+ * The retired `assistant.tasks_kernel` profile switch is no longer consulted: availability comes only from the
+ * contract capabilities the server actually publishes.
  */
 export function resolveTasksCapability({
   features = [],
-  assistant,
   roster,
   targetManager,
 }: TasksCapabilityInput): TaskCapability {
@@ -128,7 +131,7 @@ export function resolveTasksCapability({
     if (target) {
       const entry = roster.managers.find((m) => m.id === target);
       if (entry) {
-        return capabilityOfManager(entry, assistant, target === roster.default);
+        return capabilityOfManager(entry);
       }
     } else {
       const online = roster.managers.filter((m) => m.online);
@@ -141,22 +144,16 @@ export function resolveTasksCapability({
   }
   const hubRead = features.includes(CAPABILITY_TASKS_CONTRACTS);
   const hubWrite = features.includes(CAPABILITY_TASKS_WRITE_ROUTES);
-  const assistantOn = assistant?.tasks_kernel === true;
-  const known = hubRead || typeof assistant?.tasks_kernel === "boolean";
   return {
-    canRead: hubRead || assistantOn,
-    canWrite: hubWrite || assistantOn,
-    known,
+    canRead: hubRead,
+    canWrite: hubWrite,
+    known: hubRead || hubWrite,
   };
 }
 
-function capabilityOfManager(
-  entry: Manager,
-  assistant: Pick<AssistantInfo, "tasks_kernel"> | null | undefined,
-  isDefault: boolean,
-): TaskCapability {
-  const canRead = entry.tasks_contracts_v1 === true || (isDefault && assistant?.tasks_kernel === true && entry.tasks_contracts_v1 !== false);
-  const canWrite = entry.tasks_write_routes_v1 === true || (canRead && entry.tasks_write_routes_v1 !== false && isDefault && assistant?.tasks_kernel === true);
+function capabilityOfManager(entry: Manager): TaskCapability {
+  const canRead = entry.tasks_contracts_v1 === true;
+  const canWrite = canRead && entry.tasks_write_routes_v1 === true;
   return { canRead, canWrite, known: true };
 }
 
@@ -200,6 +197,7 @@ export async function listTasks(opts: TasksListReadOptions = {}): Promise<TasksL
   if (opts.limit !== undefined) query.limit = String(opts.limit);
   if (opts.cursor) query.cursor = opts.cursor;
   if (opts.search?.trim()) query.q = opts.search.trim();
+  if (opts.includeOwnerRows) query.include = TASK_INCLUDE_OWNER_ROWS;
   const headers: Record<string, string> = { ...(managerHeaders(opts.manager) ?? {}) };
   if (opts.etag) headers["If-None-Match"] = opts.etag;
 
@@ -439,11 +437,15 @@ export async function dismissTaskDecision(
   reviewAt: string,
   manager?: string,
 ): Promise<TaskDecisionDismissalReply> {
-  return api<TaskDecisionDismissalReply>(`/tasks/${enc(id)}/decision-dismiss`, {
+  const reply = await api<TaskDecisionDismissalReply>(`/tasks/${enc(id)}/decision-dismiss`, {
     method: "POST",
     headers: managerHeaders(manager),
     json: { review_at: reviewAt },
   });
+  // Dismissal lives outside the task row and does not move updated_at; drop the enriched detail cache so the
+  // following backbone refresh reads the new decision_review instead of the cached pre-write detail (#38691 P2).
+  invalidateDomainDetailCache(id);
+  return reply;
 }
 
 export async function undoDismissTaskDecision(
@@ -452,11 +454,13 @@ export async function undoDismissTaskDecision(
   dismissalId: string,
   manager?: string,
 ): Promise<TaskDecisionDismissalReply> {
-  return api<TaskDecisionDismissalReply>(`/tasks/${enc(id)}/decision-undo-dismiss`, {
+  const reply = await api<TaskDecisionDismissalReply>(`/tasks/${enc(id)}/decision-undo-dismiss`, {
     method: "POST",
     headers: managerHeaders(manager),
     json: { review_at: reviewAt, dismissal_id: dismissalId },
   });
+  invalidateDomainDetailCache(id);
+  return reply;
 }
 
 export async function doneCheckTask(id: string, apply = true, manager?: string): Promise<TaskDoneCheckReply> {

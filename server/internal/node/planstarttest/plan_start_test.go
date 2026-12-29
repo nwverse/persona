@@ -25,7 +25,9 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/node"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/procinfo"
 	"github.com/nwverse/persona/server/internal/proto"
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
@@ -43,6 +45,24 @@ const (
 )
 
 func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == nodekit.VisitorRunCommand {
+		os.Exit(nodekit.RunVisitor(os.Args[2:], os.Stderr))
+	}
+	if ctl := os.Getenv(procCtlEnv); ctl != "" {
+		os.Exit(runTestProcess(ctl))
+	}
+	if os.Getenv("PERSONA_FAKE_AGY_COMPANION") == "1" {
+		os.Exit(runFakeAgyCompanion(os.Args[1:]))
+	}
+	if os.Getenv("PERSONA_FAKE_AGY_CALLER_CWD") == "1" {
+		os.Exit(runFakeAgyCallerCwdCompanion(os.Args[1:]))
+	}
+	if os.Getenv("PERSONA_FAKE_AGY_MCP_WORKER") == "1" {
+		os.Exit(runFakeAgyMCPWorker())
+	}
+	if record := os.Getenv("PERSONA_FAKE_CODEX_SPACE_LOG"); record != "" {
+		os.Exit(runFakeCodexSpaceServer(record))
+	}
 	if sock := os.Getenv(probeSockEnv); sock != "" {
 		if os.Getenv(probeModeEnv) == "mcp_dispatch" {
 			os.Exit(runMCPDispatchProbe(sock, os.Getenv(probeSIDEnv), os.Getenv(probeHomeEnv), os.Getenv(probeCwdEnv)))
@@ -52,6 +72,12 @@ func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == "launch" {
 		// Managed launcher auth probes invoke `<self> launch <name> ... auth status --json`;
 		// answer immediately instead of recursively running the test binary.
+		os.Exit(0)
+	}
+	if len(os.Args) > 1 && os.Args[1] == "runner" {
+		if err := noderunner.Command(context.Background(), os.Args[2:], "fixture"); err != nil {
+			os.Exit(1)
+		}
 		os.Exit(0)
 	}
 	if os.Getenv("PERSONA_NODE_TEST_ENV_CLEAN") == "" {
@@ -179,6 +205,7 @@ type fakeHerdrServer struct {
 	cwd           string
 	agentType     string
 	sessionID     string
+	sessionSource string // who reported sessionID, "" unsaid
 	screen        string
 	started       bool
 	closed        bool
@@ -280,7 +307,7 @@ func (s *fakeHerdrServer) serveConn(c net.Conn) {
 					"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "cwd": s.cwd,
 				}
 				if s.sessionID != "" {
-					agent["agent_session"] = map[string]any{"kind": "id", "value": s.sessionID}
+					agent["agent_session"] = map[string]any{"kind": "id", "value": s.sessionID, "source": s.sessionSource, "agent": kind}
 				}
 				result = map[string]any{
 					"snapshot": map[string]any{
@@ -465,6 +492,31 @@ type planTestHarness struct {
 	peer     *rpc.Peer
 }
 
+// keepTestPATH makes the node's login shell keep the PATH the test sets, so the fake claude in $HOME/.local/bin
+// answers. On macOS the node starts the account's login shell as a login shell (internal/node shellFlagFor), and
+// /etc/zprofile's path_helper puts /etc/paths and /etc/paths.d ahead of that PATH: Homebrew's /opt/homebrew/bin among
+// them, so a claude installed there would answer instead, signed in or not. As internal/node's fakeClaudeHomeFiles
+// does: ~/.zshenv, read before /etc/zprofile, keeps the PATH, and ~/.zprofile, read after, puts it back. Both are dated
+// back, as profiles nobody is editing. Elsewhere the shell is not a login shell, and neither path_helper nor
+// ~/.zprofile runs.
+func keepTestPATH(t *testing.T, home string) {
+	t.Helper()
+	old := time.Now().Add(-time.Hour)
+	for name, text := range map[string]string{
+		".zshenv":   "persona_test_path=$PATH\n",
+		".zprofile": "[[ -n $persona_test_path ]] && PATH=$persona_test_path\n",
+	} {
+		path := filepath.Join(home, name)
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("ZDOTDIR", home)
+}
+
 func newPlanTestHarness(t *testing.T, claudeVersion, cwd string) *planTestHarness {
 	return newPlanTestHarnessWithHub(t, claudeVersion, cwd, nil)
 }
@@ -475,7 +527,12 @@ func newPlanTestHarnessWithHub(t *testing.T, claudeVersion, cwd string, onReq fu
 
 func newPlanTestHarnessWithEvents(t *testing.T, claudeVersion, cwd string, onReq func(context.Context, string, json.RawMessage) (any, error), onEvent func(string, json.RawMessage)) *planTestHarness {
 	t.Helper()
-	rawHome := t.TempDir()
+	// Not t.TempDir: the node may still write there while the test ends, which would fail the test.
+	rawHome, err := os.MkdirTemp("", "plan-home-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(rawHome) })
 	home, err := filepath.EvalSymlinks(rawHome)
 	if err != nil {
 		t.Fatal(err)
@@ -505,10 +562,12 @@ func newPlanTestHarnessWithEvents(t *testing.T, claudeVersion, cwd string, onReq
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
 
+	keepTestPATH(t, home)
 	t.Setenv("HOME", home)
 	t.Setenv("SHELL", "/bin/sh")
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+"/bin"+string(os.PathListSeparator)+"/usr/bin")
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("CODEX_HOME", "")
 	t.Setenv("HERDR_CONFIG_PATH", "")
 	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("HERDR_SOCKET_PATH", fh.sock)
@@ -570,6 +629,8 @@ func newPlanTestHarnessWithEvents(t *testing.T, claudeVersion, cwd string, onReq
 		"machine_id": "test-box",
 		"manager_id": "assistant",
 		"engines":    []string{proto.EngineHerdr},
+		// Discovery walks this user's processes and lists the Codex homes of the computer's own agents.
+		"codex": proto.CodexConfig{Discovery: new(bool)},
 	}, nil); err != nil {
 		t.Fatalf("node.configure: %v", err)
 	}
@@ -889,7 +950,8 @@ func TestReadonlyClaudeStartAvoidsPlanModeAndBlocksEnterPlanMode(t *testing.T) {
 	var mu sync.Mutex
 	var lastPut map[string]any
 	var asked []proto.Interaction
-	h := newPlanTestHarnessWithHub(t, "2.1.332", "", func(_ context.Context, method string, raw json.RawMessage) (any, error) {
+	// Both callbacks are installed before peer.Serve starts reading them.
+	h := newPlanTestHarnessWithEvents(t, "2.1.332", "", func(_ context.Context, method string, raw json.RawMessage) (any, error) {
 		if method == "interaction.create" {
 			var p struct {
 				Interaction proto.Interaction `json:"interaction"`
@@ -902,8 +964,7 @@ func TestReadonlyClaudeStartAvoidsPlanModeAndBlocksEnterPlanMode(t *testing.T) {
 			return proto.Resolution{Allow: &deny, Message: "denied in test"}, nil
 		}
 		return map[string]any{"ok": true}, nil
-	})
-	h.peer.OnEvent = func(event string, raw json.RawMessage) {
+	}, func(event string, raw json.RawMessage) {
 		if event == "state.put" {
 			var p map[string]any
 			_ = json.Unmarshal(raw, &p)
@@ -911,7 +972,7 @@ func TestReadonlyClaudeStartAvoidsPlanModeAndBlocksEnterPlanMode(t *testing.T) {
 			lastPut = p
 			mu.Unlock()
 		}
-	}
+	})
 	cwd := h.herdr.cwd
 
 	h.call(t, "session.start", map[string]any{
@@ -1442,6 +1503,7 @@ func TestReadonlyClaudeSecretTicketSessionClearAndFork(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		keepTestPATH(t, home)
 		t.Setenv("HOME", home)
 		t.Setenv("SHELL", "/bin/sh")
 		t.Setenv("PATH", binDir+string(os.PathListSeparator)+"/bin"+string(os.PathListSeparator)+"/usr/bin")
@@ -1686,13 +1748,13 @@ func TestReadonlyClaudeSecretTicketSessionClearAndFork(t *testing.T) {
 		}
 	})
 
-	t.Run("engine_switch_from_readonly_claude_to_codex_and_back_to_claude", func(t *testing.T) {
+	switchEngines := func(t *testing.T, afterRestart bool) {
 		t.Setenv("PERSONA_NODE_E2E_ALLOW_TEMP_CODEX_HOMES", "1")
 		sid := "15151515-1515-4151-8151-151515151515"
 		codexSID := "16161616-1616-4161-8161-161616161616"
 		var putsMu sync.Mutex
 		puts := map[string]map[string]any{}
-		h := newPlanTestHarnessWithEvents(t, "2.1.332", "", nil, func(method string, raw json.RawMessage) {
+		record := func(method string, raw json.RawMessage) {
 			if method == "state.put" {
 				var p struct {
 					SessionID string         `json:"session_id"`
@@ -1704,16 +1766,33 @@ func TestReadonlyClaudeSecretTicketSessionClearAndFork(t *testing.T) {
 					putsMu.Unlock()
 				}
 			}
-		})
+		}
+		var h *planTestHarness
+		if afterRestart {
+			h = reloadReadonlyClaude(t, sid, record)
+		} else {
+			h = newPlanTestHarnessWithEvents(t, "2.1.332", "", nil, record)
+		}
 		cwd := h.herdr.cwd
 
-		// Install a fake codex binary alongside fake claude so engine switch validates the codex launcher.
-		binDir := filepath.Join(h.home, ".local", "bin")
+		// Install a fake codex alongside fake claude, laid out as npm does: a read-only session starts only a codex the
+		// node can verify, and an engine switch validates the codex launcher.
 		fakeCodex := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.2.0'; exit 0; fi\nexit 0\n"
-		if err := os.WriteFile(filepath.Join(binDir, "codex"), []byte(fakeCodex), 0o700); err != nil {
+		codexJS := filepath.Join(h.home, ".local", "lib", "node_modules", "@openai", "codex", "bin", "codex.js")
+		if err := os.MkdirAll(filepath.Dir(codexJS), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		h.call(t, "launchers.list", map[string]any{"refresh": true})
+		if err := os.WriteFile(codexJS, []byte(fakeCodex), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(codexJS, filepath.Join(h.home, ".local", "bin", "codex")); err != nil {
+			t.Fatal(err)
+		}
+		// The launcher cache is the process's: the first refresh can join a shell read that an earlier subtest's node
+		// began before codex was installed, so the second one is what surely reads the shell after it.
+		for range 2 {
+			h.call(t, "launchers.list", map[string]any{"refresh": true})
+		}
 
 		// Simulate Codex starting up with a completed rollout when codex-start is typed, and Claude taking back over
 		// when switched back to Claude.
@@ -1771,14 +1850,16 @@ func TestReadonlyClaudeSecretTicketSessionClearAndFork(t *testing.T) {
 		}
 		h.herdr.mu.Unlock()
 
-		h.call(t, "session.start", map[string]any{
-			"session_id":       sid,
-			"cwd":              cwd,
-			"launcher":         "claude",
-			"permission_mode":  "plan",
-			"enforce_readonly": true,
-		})
-		h.herdr.waitResumeArgv(t)
+		if !afterRestart {
+			h.call(t, "session.start", map[string]any{
+				"session_id":       sid,
+				"cwd":              cwd,
+				"launcher":         "claude",
+				"permission_mode":  "plan",
+				"enforce_readonly": true,
+			})
+			h.herdr.waitResumeArgv(t)
+		}
 
 		// Seed a completed transcript in the Claude project directory matching cwd so switchCwd and engineHandoff succeed.
 		projName := strings.NewReplacer("/", "-", ".", "-", " ", "-", "_", "-").Replace(cwd)
@@ -1788,7 +1869,7 @@ func TestReadonlyClaudeSecretTicketSessionClearAndFork(t *testing.T) {
 		}
 		now := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339Nano)
 		uLine, _ := json.Marshal(map[string]any{
-			"type": "user", "uuid": "u1", "sessionId": sid, "timestamp": now, "cwd": cwd,
+			"type": "user", "uuid": "u1", "sessionId": sid, "timestamp": now, "cwd": cwd, "permissionMode": proto.ModeDefault,
 			"message": map[string]any{"role": "user", "content": "audit"},
 		})
 		aLine, _ := json.Marshal(map[string]any{
@@ -1845,21 +1926,21 @@ func TestReadonlyClaudeSecretTicketSessionClearAndFork(t *testing.T) {
 			strings.Contains(backClaudeCmd, "--permission-mode bypassPermissions") {
 			t.Fatalf("engine switch back to claude lost readonly default-mode protections: %s", backClaudeCmd)
 		}
+	}
+	t.Run("engine_switch_from_readonly_claude_to_codex_and_back_to_claude", func(t *testing.T) {
+		switchEngines(t, false)
+	})
+	t.Run("engine_switch_after_restart", func(t *testing.T) {
+		switchEngines(t, true)
 	})
 }
 
 func TestReadonlyClaudeDoesNotAttestBypassSourcePermission(t *testing.T) {
 	roSID := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 	rwSID := "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
-	h := newPlanTestHarness(t, "2.1.332", "")
-	h.herdr.mu.Lock()
-	h.herdr.screen = readyBypassClaudeScreen
-	h.herdr.mu.Unlock()
-	cwd := h.herdr.cwd
-
 	var callsMu sync.Mutex
 	seen := map[string]string{}
-	h.peer.OnRequest = func(_ context.Context, method string, raw json.RawMessage) (any, error) {
+	h := newPlanTestHarnessWithHub(t, "2.1.332", "", func(_ context.Context, method string, raw json.RawMessage) (any, error) {
 		if method == "mcp.call" {
 			var p struct {
 				SessionID        string                 `json:"session_id"`
@@ -1872,7 +1953,11 @@ func TestReadonlyClaudeDoesNotAttestBypassSourcePermission(t *testing.T) {
 			return proto.TextResult("ok", false), nil
 		}
 		return map[string]any{"ok": true}, nil
-	}
+	})
+	h.herdr.mu.Lock()
+	h.herdr.screen = readyBypassClaudeScreen
+	h.herdr.mu.Unlock()
+	cwd := h.herdr.cwd
 
 	h.call(t, "session.start", map[string]any{
 		"session_id":       roSID,

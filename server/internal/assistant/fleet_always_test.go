@@ -6,9 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/donealert"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -406,13 +408,13 @@ func TestAGYRuntimeAlwaysAllowLifecycleAndRevocation(t *testing.T) {
 	m, _ := s.fleetMachine("mac")
 	ft.sessions("mac", proto.Session{
 		SessionID: agySid, Agent: "antigravity", AgentLabel: "Antigravity",
-		Cwd: m.assistantCwd(), Status: proto.StatusWorking,
+		Cwd: m.AssistantCwd(), Status: proto.StatusWorking,
 	})
 
 	agyCard := func(id, tool string, keys ...string) proto.Interaction {
 		return proto.Interaction{
 			ID: id, MachineID: "mac", SessionID: agySid, Kind: proto.IxPermission, OutwardWrite: true,
-			Agent: "antigravity", AgentLabel: "Antigravity", Cwd: m.assistantCwd(),
+			Agent: "antigravity", AgentLabel: "Antigravity", Cwd: m.AssistantCwd(),
 			ToolName: tool, ExpiresAt: time.Now().Add(time.Hour), Resumable: true, AlwaysKeys: keys,
 		}
 	}
@@ -485,7 +487,7 @@ func TestAGYRuntimeAlwaysAllowLifecycleAndRevocation(t *testing.T) {
 	}
 	inboxCard := proto.Interaction{
 		ID: "ix_agy_inbox_rt", MachineID: "mac", SessionID: inboxSid, Kind: proto.IxPermission, OutwardWrite: true,
-		Agent: "antigravity", AgentLabel: "Antigravity", Cwd: m.assistantCwd(),
+		Agent: "antigravity", AgentLabel: "Antigravity", Cwd: m.AssistantCwd(),
 		ToolName: "Bash", ExpiresAt: time.Now().Add(time.Hour), Resumable: true,
 		AlwaysKeys: []string{"runtime:antigravity:tool:Bash"},
 	}
@@ -544,7 +546,7 @@ func TestAGYRuntimeAlwaysAllowLifecycleAndRevocation(t *testing.T) {
 	}
 	nonSpaceSibling := proto.Interaction{
 		ID: "ix_agy_nonspace", MachineID: "mac", SessionID: siblingSid, Kind: proto.IxPermission,
-		Agent: "antigravity", AgentLabel: "Antigravity", Cwd: m.assistantCwd(),
+		Agent: "antigravity", AgentLabel: "Antigravity", Cwd: m.AssistantCwd(),
 		ToolName: "Write", ExpiresAt: time.Now().Add(time.Hour), Resumable: true,
 		AlwaysKeys: []string{"tool:Edit(//tmp/work/**)"},
 	}
@@ -554,17 +556,16 @@ func TestAGYRuntimeAlwaysAllowLifecycleAndRevocation(t *testing.T) {
 		t.Fatal("keepAlways persisted a grant from a ConfirmOutbound source card")
 	}
 
-	s.fleet.mu.Lock()
-	mWait := s.ixMapLocked()
-	waitPending := &pending{ix: legacyWaiting, done: make(chan proto.Resolution, 1), resolved: make(chan struct{})}
-	mWait[legacyWaiting.ID] = waitPending
-	s.fleet.mu.Unlock()
+	waiting, err := s.fleet.cards.Await(pendCard(s, cardbooktest.Card{Ix: legacyWaiting}))
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { s.finishInteraction(legacyWaiting.ID) })
 
 	// Trigger keepAlways from a non-space sibling card with the same session & key.
 	s.keepAlways(nonSpaceSibling, proto.Resolution{Allow: &yes, Always: true})
 	select {
-	case <-waitPending.resolved:
+	case <-waiting.Resolved():
 		t.Fatal("keepAlways woke a waiting ConfirmOutbound legacy card")
 	default:
 	}
@@ -624,7 +625,7 @@ func TestReportOnlyStopDedupesWithoutMarkingHooks(t *testing.T) {
 }
 func TestDecorateTodosConversationWork(t *testing.T) {
 	s := &Service{}
-	s.todos.todos = map[string]*Todo{"t1": {Origin: "conv"}}
+	s.accept, s.todos.todos = newAcceptance(s), map[string]*Todo{"t1": {Origin: "conv"}}
 	rows := []proto.Session{{SessionID: "conv", Subagents: []proto.Subagent{{Running: true}}}}
 	s.decorateTodos("machine", rows)
 	s.decorateConversationWork("machine", rows)
@@ -644,4 +645,15 @@ func TestTodosChangedPublishesOriginWork(t *testing.T) {
 	if w.Running != 1 {
 		t.Fatalf("published origin work = %+v, want one running todo", w)
 	}
+}
+
+func (s *Service) completionChildrenRunning(machine string, root proto.Session) bool {
+	return donealert.ChildrenRunning(root, func(keep func(*proto.Session) bool) []proto.Session {
+		running, _ := s.nodeSessionsWhere(machine, keep)
+		return running
+	}, backgroundRunning)
+}
+
+func (s *Service) stopDuplicate(machine, sid string) bool {
+	return s.fleet.done.FinishedDuplicate(machine, proto.Session{SessionID: sid})
 }

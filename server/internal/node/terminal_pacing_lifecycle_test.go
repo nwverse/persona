@@ -10,10 +10,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-var pacingTestHome = termSize{120, 40}
+var pacingTestHome = newTestSize(120, 40)
 
 // pacingLifecycleHost provides both ways to watch a pane without starting an external process.
 type pacingLifecycleHost struct {
@@ -26,7 +27,7 @@ func (h *pacingLifecycleHost) CanObserve() bool { return true }
 func (h *pacingLifecycleHost) CanControl() bool { return true }
 
 func (h *pacingLifecycleHost) PaneSize(context.Context, host.PaneRef) (int, int, error) {
-	return pacingTestHome.cols, pacingTestHome.rows, nil
+	return pacingTestHome.Cols(), pacingTestHome.Rows(), nil
 }
 
 func (h *pacingLifecycleHost) Observe(ctx context.Context, _ host.PaneRef, _, _ int, put func(host.Frame)) error {
@@ -36,7 +37,7 @@ func (h *pacingLifecycleHost) Observe(ctx context.Context, _ host.PaneRef, _, _ 
 }
 
 func (h *pacingLifecycleHost) Control(_ context.Context, _ host.PaneRef, cols, rows int, _ bool, put func(host.Frame)) (host.Control, error) {
-	c := &pacingLifecycleControl{fakeTermControl: fakeTermControl{done: make(chan struct{})}, size: termSize{cols, rows}}
+	c := &pacingLifecycleControl{fakeTermControl: fakeTermControl{done: make(chan struct{})}, size: newTestSize(cols, rows)}
 	c.onClose = func() {
 		// A same-size or restoring resize can emit a final redraw while control releases the pane.
 		put(lifecycleFrame("restoring redraw", true))
@@ -52,7 +53,7 @@ type pacingLifecycleControl struct {
 }
 
 func (c *pacingLifecycleControl) CloseAt(cols, rows int) {
-	c.size = termSize{cols, rows}
+	c.size = newTestSize(cols, rows)
 	c.Close()
 }
 
@@ -68,7 +69,7 @@ func pacingLifecycleWire(t *testing.T) (*pacingLifecycleHost, *rpc.Peer, <-chan 
 		streams:  make(chan func(host.Frame), 2),
 		released: make(chan termSize, 2),
 	}
-	n := &Node{hosts: host.NewRegistry(h), agents: map[string]host.Agent{"s1": {PaneID: "w1:p1"}}, state: newState()}
+	n := &Node{hosts: host.NewRegistry(h), panes: panes.SeededForTest(nil, map[string]host.Agent{"s1": {PaneID: "w1:p1"}}, nil), state: newState()}
 	nodeReads, hubWrites := io.Pipe()
 	hubReads, nodeWrites := io.Pipe()
 	n.peer = rpc.New("node", nodeWrites)
@@ -239,55 +240,4 @@ func TestTerminalPacingConnectionDropRestoresPaneWithPendingFrame(t *testing.T) 
 		}
 		expectNoPacingEvent(t, events)
 	})
-}
-
-func TestTerminalWatchUsesDefaultPaceForLegacyOrUnknownProfile(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		pace string
-	}{
-		{name: "legacy watch"},
-		{name: "unknown profile", pace: "future_profile"},
-		{name: "mobile", pace: "mobile"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				h, hub, events, _ := pacingLifecycleWire(t)
-				params := map[string]string{"session_id": "s1"}
-				if tc.pace != "" {
-					params["pace"] = tc.pace
-				}
-				var res struct {
-					Cols    int  `json:"cols"`
-					Rows    int  `json:"rows"`
-					Control bool `json:"control"`
-				}
-				if err := hub.Call(context.Background(), "terminal.watch", params, &res); err != nil {
-					t.Fatal(err)
-				}
-				if res.Cols != 120 || res.Rows != 40 || res.Control {
-					t.Fatalf("terminal.watch = %+v, want observe at the pane's size", res)
-				}
-				put := <-h.streams
-				started := time.Now()
-				put(lifecycleFrame("screen", true))
-				synctest.Wait()
-				first := nextPacingFrame(t, events, "screen", true, 1)
-				if !first.at.Equal(started) {
-					t.Fatalf("idle frame delayed by %v", first.at.Sub(started))
-				}
-				put(lifecycleFrame("split ", false))
-				<-time.After(29 * time.Millisecond)
-				synctest.Wait()
-				expectNoPacingEvent(t, events)
-				put(lifecycleFrame("diff", false))
-				<-time.After(time.Millisecond)
-				synctest.Wait()
-				diff := nextPacingFrame(t, events, "split diff", false, 2)
-				if diff.Epoch != first.Epoch || diff.at.Sub(first.at) != 30*time.Millisecond {
-					t.Fatalf("diff epoch %q after %v, want epoch %q after 30ms", diff.Epoch, diff.at.Sub(first.at), first.Epoch)
-				}
-			})
-		})
-	}
 }

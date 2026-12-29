@@ -20,7 +20,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
-	"github.com/nwverse/persona/server/internal/node/displays"
+	"github.com/nwverse/persona/server/internal/node/machineops/displays"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -236,7 +236,7 @@ func computerFillCall(ctx context.Context, bin, session, sound string, sec proto
 	if err != nil {
 		return nil, err
 	}
-	fills, err := fill.steps(args, nonce, time.Now())
+	fills, err := fill.steps(args, session, nonce, time.Now())
 	if err != nil {
 		return nil, errors.New("Nothing was filled: " + err.Error())
 	}
@@ -246,6 +246,9 @@ func computerFillCall(ctx context.Context, bin, session, sound string, sec proto
 		computerFillMemory.Remember(session, fillForms(v)...)
 	}
 	playClicks(sound, "run_steps", args)
+	if args["session"] == session { // here, not in the input: that one holds the values and is zeroed after the call
+		args["session"] = cuaNames.of(bin, session)
+	}
 	return fill.run(func(tool string, input []byte) (*proto.ComputerResult, error) {
 		return driver.InvokeFill(ctx, bin, tool, input)
 	},

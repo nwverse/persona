@@ -159,10 +159,10 @@ internal fun SpatialAgentLifecycleTray(
         val currentSession = session ?: return@AnimatedVisibility
         val key = currentSession.key
         val busy = lifecycle.isBusy(key)
-        val pinned = lifecycle.isPinned(currentSession)
-        val muted = lifecycle.isMuted(currentSession)
+        val pinned = state.isSessionPinned(currentSession)
+        val muted = state.isSessionMuted(currentSession)
         // Exact parity with Android Agents: ANY pending interaction (including supervisor-held/mirror) blocks archive.
-        val hasPending = state.pendingInteractions.any { it.sessionKey == key }
+        val hasPending = key in state.rawPendingSessionKeys
         val canRename = SpatialAgentLifecycleModel.canRename(currentSession)
         val canFork = SpatialAgentLifecycleModel.canFork(currentSession)
         val canArchive = SpatialAgentLifecycleModel.canArchive(
@@ -481,8 +481,12 @@ internal fun SpatialAgentLifecycleTray(
                         )
                         Text(
                             text = stringResource(
-                                if (isDelete) R.string.spacepro_agent_delete_confirm_body
-                                else R.string.spacepro_agent_close_confirm_body,
+                                when {
+                                    isDelete -> R.string.spacepro_agent_delete_confirm_body
+                                    SpatialAgentLifecycleModel.isProcessOnlyExternalClose(currentSession) ->
+                                        R.string.spacepro_agent_close_external_claude_confirm_body
+                                    else -> R.string.spacepro_agent_close_confirm_body
+                                },
                             ),
                             style = spatialMetaStyle(),
                             color = PicoTheme.colorScheme.labelPrimary,

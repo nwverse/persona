@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -209,10 +211,7 @@ func TestAllStoppedNeedsUserTaskCard(t *testing.T) {
 	if _, ok := allStoppedSignal(task, view.tasks, view.sessions, now); !ok {
 		t.Fatal("needs_user without a card blocked supervision")
 	}
-	s.accept.mu.Lock()
-	s.accept.loaded = true
-	s.accept.asks = map[string]*acceptAsk{task.ID: {AskedAt: now, Conclusion: true, Outcome: outcomeDecide, Recommend: "Use the smaller change"}}
-	s.accept.mu.Unlock()
+	acceptancetest.PutAll(s.accept, map[string]*acceptance.Ask{task.ID: {AskedAt: now, Conclusion: true, Outcome: acceptance.OutcomeDecide, Recommend: "Use the smaller change"}})
 	view = s.allStoppedGroup(ctx, task, []Todo{task}, machineSessions{})
 	if _, ok := allStoppedSignal(task, view.tasks, view.sessions, now); ok {
 		t.Fatal("an answerable task-decision card was ignored")
@@ -283,16 +282,16 @@ func TestGoldenAllStopped(t *testing.T) {
 		t.Fatal("missing diagnosis")
 	}
 	clause, _, _ = strings.Cut(clause, " (box/leader")
-	facts, action, ok := strings.Cut(clause, " Check each")
+	facts, action, ok := strings.Cut(clause, " Verify waits")
 	if !ok {
 		t.Fatal("missing task-leader action")
 	}
-	action = "Check each" + action
+	action = "verify waits" + action // the policy's sentence follows "`all_stopped`:", so it starts lower-case
 	supervisor := prompts.RenderSupervise(prompts.Supervise{Entries: entries})
 	if !strings.Contains(supervisor, "all participants"+facts) || !strings.Contains(supervisor, entries[0].Detail) {
 		t.Fatalf("supervisor lost the shared diagnosis or member statements: %s", supervisor)
 	}
-	if strings.Contains(supervisor, action) {
+	if strings.Contains(strings.ToLower(supervisor), strings.ToLower(action)) {
 		t.Fatal("supervision event repeated the handling policy")
 	}
 	if !strings.Contains(prompts.RenderSupervisionInstructions(), action) {

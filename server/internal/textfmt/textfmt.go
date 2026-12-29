@@ -22,17 +22,20 @@ import (
 func Clip(s string, n int) string { return textfmt.Clip(s, n) }
 
 // ClipMiddle is s's first and last n runes with an ellipsis line between them: a last answer says what was done first
-// and what is left last. Text of at most 2n runes comes back as it is.
+// and what is left last. Text of at most 2n runes comes back as it is; a budget of 0 or less leaves nothing.
 func ClipMiddle(s string, n int) string {
-	if utf8.RuneCountInString(s) <= 2*n {
+	if n <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s)-n <= n {
 		return s
 	}
 	r := []rune(s)
 	return string(r[:n]) + "\n…\n" + string(r[len(r)-n:])
 }
 
-// ClipBytes is s in at most maxBytes bytes of valid UTF-8: as it is when it fits, else cut at a rune boundary, trimmed
-// and ended with an ellipsis (the ellipsis counted). A budget of 3 bytes or less leaves nothing.
+// ClipBytes is s in at most maxBytes bytes, cut at a rune boundary, trimmed and ended with an ellipsis (the ellipsis
+// counted). A string that fits comes back as it is; a budget of 3 bytes or less leaves nothing.
 func ClipBytes(s string, maxBytes int) string {
 	if len(s) <= maxBytes {
 		return s
@@ -41,7 +44,7 @@ func ClipBytes(s string, maxBytes int) string {
 		return ""
 	}
 	n := maxBytes - 3
-	for n > 0 && !utf8.ValidString(s[:n]) {
+	for n > 0 && !utf8.RuneStart(s[n]) {
 		n--
 	}
 	return strings.TrimSpace(s[:n]) + "…"
@@ -67,6 +70,19 @@ func Cut(s string, n int) string { return textfmt.Cut(s, n) }
 
 // OneLine is s with every run of white space (line breaks among them) one space, trimmed.
 func OneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+// LogIdent is s as a log line's key=value field writes it: bare when it is an identifier (at most 128 letters, digits
+// and ._:/@+-, or empty), quoted otherwise. An error report hides every quoted value as possibly the user's words
+// (errreport.Scrubber), so an identifier such as a purpose or a model id stays readable there, while any other text,
+// and anything that could pass for another field, stays quoted and hidden.
+func LogIdent(s string) string {
+	if len(s) > 128 || strings.ContainsFunc(s, func(r rune) bool {
+		return !(r < utf8.RuneSelf && (r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("._:/@+-", r)))
+	}) {
+		return fmt.Sprintf("%q", s)
+	}
+	return s
+}
 
 // FirstNonEmpty is the first of s with more than white space in it, as given (not trimmed); "" when there is none.
 func FirstNonEmpty(s ...string) string {
@@ -143,7 +159,7 @@ var StateNames = map[string]string{
 }
 
 // AgentLabel is how an agent's session is named: its title (its directory's name while it has none), under its
-// herdr space and slot.
+// herdr space and slot. One called as its space is (an Orca bot's own chat) is named once.
 func AgentLabel(s proto.Session) string {
 	title := s.Title
 	if title == "" || title == "Claude Code" {
@@ -152,9 +168,23 @@ func AgentLabel(s proto.Session) string {
 	if s.SpaceName != "" {
 		slot := s.SlotName
 		if slot == "" || slot == title {
+			if s.SpaceName == title {
+				return title
+			}
 			return s.SpaceName + " › " + title
 		}
 		return s.SpaceName + " › " + slot + "「" + title + "」"
 	}
 	return title
+}
+
+// AppendSection appends a nonempty context section, keeping one line boundary on each side.
+func AppendSection(snapshot, section string) string {
+	if section == "" {
+		return snapshot
+	}
+	if snapshot != "" && !strings.HasSuffix(snapshot, "\n") {
+		snapshot += "\n"
+	}
+	return snapshot + section + "\n"
 }

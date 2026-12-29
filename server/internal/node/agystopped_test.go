@@ -1,3 +1,5 @@
+//go:build !node_shard || node_agy
+
 package node
 
 import (
@@ -9,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -84,44 +87,9 @@ func TestAgyCloseListsItsConversationStopped(t *testing.T) {
 	}
 }
 
-// What the conversation does in the minute after the close is the close's own; after it, work, a change or a live
-// pane says it runs again, and its mark goes. A pane the close did not take away is one after that minute.
-func TestAgyStopMarkGoesWhenItRunsAgain(t *testing.T) {
-	const conv = "agy-" + agyTestID
-	for _, c := range []struct {
-		name    string
-		ago     time.Duration
-		status  string
-		changed bool
-		live    map[string]string
-		stopped bool
-	}{
-		{"done after the close", 0, proto.StatusDone, false, nil, true},
-		{"working in the close's minute", 0, proto.StatusWorking, false, nil, true},
-		{"changed in the close's minute", 0, proto.StatusDone, true, nil, true},
-		{"its pane still there in that minute", 0, proto.StatusDone, false, map[string]string{agyTestRow: conv}, true},
-		{"working after it", 2 * time.Minute, proto.StatusWorking, false, nil, false},
-		{"waiting on the user after it", 2 * time.Minute, proto.StatusBlocked, false, nil, false},
-		{"changed after it", 2 * time.Minute, proto.StatusDone, true, nil, false},
-		{"its pane still there after it", 2 * time.Minute, proto.StatusDone, false, map[string]string{agyTestRow: conv}, false},
-		{"another pane shows it", 0, proto.StatusDone, false, map[string]string{"agy-w1-p2": conv}, false},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			closed := time.Now().Add(-c.ago)
-			n := &Node{agyStopped: map[string]agyStop{agyTestID: {row: agyTestRow, at: closed}}}
-			row := proto.Session{SessionID: conv, Agent: agyAgent, Status: c.status, UpdatedAt: closed.Add(-time.Hour)}
-			if c.changed {
-				row.UpdatedAt = time.Now()
-			}
-			list := []proto.Session{row}
-			n.markAgyStopped(list, c.live)
-			stopped := list[0].Status == proto.StatusOffline && list[0].Capabilities != nil && list[0].Capabilities.StopCause == proto.StopUser
-			if _, kept := n.agyStopped[agyTestID]; stopped != c.stopped || kept != c.stopped {
-				t.Fatalf("stopped %v (row %+v), mark kept %v; want %v", stopped, list[0], kept, c.stopped)
-			}
-		})
-	}
-}
+// Pure grace-window and stop-mark eviction white-box tests live in
+// server/internal/node/agentexec/agy/stopped_test.go. Keep the herdr / runtime
+// Node integration tests here.
 
 // Antigravity keeps no archive of its own: the node says so for an agy row no runtime takes, a pane's or a
 // conversation's, instead of refusing its id (#14520).
@@ -151,41 +119,6 @@ func isUserStoppedRow(s proto.Session) bool {
 	return s.Status == proto.StatusOffline && s.Capabilities != nil && s.Capabilities.StopCause == proto.StopUser
 }
 
-func setRuntimeAnswer(host *fakeRuntime, fn func(string, json.RawMessage) (any, error)) {
-	host.mu.Lock()
-	host.answer = fn
-	host.mu.Unlock()
-}
-
-func dialAgyCompanionForStoppedTest(t *testing.T, n *Node, convRow string, updatedAt time.Time) *fakeRuntime {
-	t.Helper()
-	hello := assistantRuntimeHello()
-	hello["runtime"], hello["agent"], hello["launcher"] = agyAgent, agyAgent, agyAgent
-	caps := hello["caps"].(map[string]any)
-	caps["queue_send_now"] = true
-	host := dialRuntime(t, n, hello)
-	if err := host.peer.Notify("runtime.sessions", map[string]any{
-		"sessions": []map[string]any{{
-			"session_id": convRow,
-			"cwd":        n.home,
-			"status":     proto.StatusDone,
-			"title":      "Stopped conversation",
-			"updated_at": updatedAt.UTC().Format(time.RFC3339Nano),
-			"capabilities": map[string]any{
-				"read":             true,
-				"send":             true,
-				"a2a_wake_on_send": true,
-			},
-		}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, "agy companion session listed", func() bool {
-		return n.runtimes.ownerOf(convRow) != nil
-	})
-	return host
-}
-
 // Continuing a user-stopped agy-<conversation> companion session within agyStopGrace must clear n.agyStopped so the
 // resumed turn is neither masked as StatusOffline (StopUser) nor permanently trapped offline when it finishes inside
 // the grace window. Failed/refused sends and newer concurrent closes must keep the stop mark intact.
@@ -196,7 +129,7 @@ func TestAgyCompanionSendClearsStoppedMark(t *testing.T) {
 		n, hub := runtimeNode(t)
 		closedAt := time.Now()
 		n.mu.Lock()
-		n.agyStopped = map[string]agyStop{agyTestID: {row: agyTestRow, at: closedAt}}
+		n.agyStopped = map[string]agyStop{agyTestID: agy.NewStopMark(agyTestRow, closedAt)}
 		n.mu.Unlock()
 
 		host := dialAgyCompanionForStoppedTest(t, n, convRow, closedAt.Add(-time.Minute))
@@ -274,7 +207,7 @@ func TestAgyCompanionSendClearsStoppedMark(t *testing.T) {
 		n, hub := runtimeNode(t)
 		closedAt := time.Now()
 		n.mu.Lock()
-		n.agyStopped = map[string]agyStop{agyTestID: {row: agyTestRow, at: closedAt}}
+		n.agyStopped = map[string]agyStop{agyTestID: agy.NewStopMark(agyTestRow, closedAt)}
 		n.mu.Unlock()
 
 		host := dialAgyCompanionForStoppedTest(t, n, convRow, closedAt.Add(-time.Minute))
@@ -320,7 +253,7 @@ func TestAgyCompanionSendClearsStoppedMark(t *testing.T) {
 		setRuntimeAnswer(host, func(method string, _ json.RawMessage) (any, error) {
 			if method == "session.send" {
 				n.mu.Lock()
-				n.agyStopped[agyTestID] = agyStop{row: agyTestRow, at: time.Now().Add(time.Second)}
+				n.agyStopped[agyTestID] = agy.NewStopMark(agyTestRow, time.Now().Add(time.Second))
 				n.mu.Unlock()
 			}
 			return map[string]any{"ok": true}, nil
@@ -338,7 +271,7 @@ func TestAgyCompanionSendClearsStoppedMark(t *testing.T) {
 		n, hub := runtimeNode(t)
 		closedAt := time.Now()
 		n.mu.Lock()
-		n.agyStopped = map[string]agyStop{agyTestID: {row: agyTestRow, at: closedAt}}
+		n.agyStopped = map[string]agyStop{agyTestID: agy.NewStopMark(agyTestRow, closedAt)}
 		n.mu.Unlock()
 
 		host := dialAgyCompanionForStoppedTest(t, n, convRow, closedAt.Add(-time.Minute))
@@ -379,7 +312,7 @@ func TestAgyCompanionSendClearsStoppedMark(t *testing.T) {
 		cwd := filepath.Join(n.home, ".persona", "assistant")
 		n.state.put(convRow, sessionState{Launcher: agyAgent, Cwd: cwd})
 		n.mu.Lock()
-		n.agyStopped = map[string]agyStop{agyTestID: {row: agyTestRow, at: closedAt}}
+		n.agyStopped = map[string]agyStop{agyTestID: agy.NewStopMark(agyTestRow, closedAt)}
 		n.mu.Unlock()
 
 		host := dialAgyCompanionForStoppedTest(t, n, convRow, closedAt.Add(-time.Minute))
@@ -410,7 +343,7 @@ func TestAgyCompanionSendClearsStoppedMark(t *testing.T) {
 
 		// Re-mark stopped BEFORE pushing StatusDone so hub.lastList() observes StatusOffline (StopUser) before compact.
 		n.mu.Lock()
-		n.agyStopped[agyTestID] = agyStop{row: agyTestRow, at: time.Now()}
+		n.agyStopped[agyTestID] = agy.NewStopMark(agyTestRow, time.Now())
 		n.mu.Unlock()
 		if err := host.peer.Notify("runtime.sessions", map[string]any{
 			"sessions": []map[string]any{{

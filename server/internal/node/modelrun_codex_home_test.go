@@ -1,3 +1,5 @@
+//go:build !node_shard || node_runtime
+
 package node
 
 import (
@@ -5,12 +7,14 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 )
 
 func TestModelRunCodexHomeIsNotRemembered(t *testing.T) {
 	isolateModelRunCodexEnv(t)
 	node := remoteTestNode(t)
-	home, err := node.codexRunHome(t.TempDir())
+	home, err := modelpool.CodexRunHome(node.dir, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

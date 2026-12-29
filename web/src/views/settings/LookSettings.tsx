@@ -1,12 +1,14 @@
 // Settings › Advanced › Appearance's "Theme color", "Font" and "Sidebar icons" (#13398), and General's "Text size"
 // (ui/look.ts; the app's ThemeColorPicker and StyleSettingsPage's "Text size"), plus General's "Recent chats in the
 // sidebar" (lib/sidebar-recent.ts). Moving the rows changed no component and no browser storage key.
-import { useId, useState, useSyncExternalStore, type ComponentProps, type CSSProperties } from "react";
+import { useContext, useId, useState, useSyncExternalStore, type ComponentProps, type CSSProperties } from "react";
 import { t } from "../../i18n";
 import { Button, cx } from "../../ui/atoms";
 import { pageToken } from "../../ui/extension-theme";
 import { setTone, TONES, toneToken, useTone, type Scheme, type Tone } from "../../ui/tone";
 import { useActiveExtensionTheme } from "../../ui/ExtensionThemePicker";
+import { contentThemeKey } from "../../ui/extension-theme-choice";
+import { PaletteContext } from "../../ui/extension-theme-provider";
 import { Icon } from "../../ui/icons";
 import {
   ACCENT_PRESETS, accentTokens, PRESET_COLORS, setTextSize,
@@ -15,12 +17,16 @@ import {
   TRAY_HEIGHTS, useTrayHeight, type TrayHeight,
   setAccentChoice, setGlassTranslucency, setSurfaceStyle, setTrayHeight,
   CHAT_WIDTHS, CHAT_COMPOSER_WIDTHS, type ChatWidth, type ChatComposerWidth,
+  setReplyHighlight, useReplyHighlight,
 } from "../../ui/look";
 import { saveDisplayEdits, useDisplayLayout, useRecentChatsSetting, useTopicsBarSetting, visibilityEdit } from "../display-placement-edits";
+import { PHONE } from "../../lib/viewport";
+import { webUIPlacementScope } from "../../lib/ui-placements-projection";
+import { uIPlacementID } from "../../lib/ui-placements-wire";
+import { MESSAGE_FOOTER_REGION, resolveMessageFooterPlacements } from "../chat/message-footer-placements";
 import { NAV_SIDEBAR_USAGE, projectSidebarFooter, SIDEBAR_FOOTER_REGION } from "../sidebar-placements";
 import { setChatComposerWidth, setChatWidth, useChatComposerWidth, useChatWidth } from "../../ui/look-chat";
 import { useSidebarConversationTreeEnabled, writeSidebarConversationTreeEnabled } from "../../lib/sidebar-conversation-tree";
-import { DIRECTIONS_MAX_VISIBLE_PRESETS, setDirectionsMaxVisible, useDirectionsMaxVisible } from "../../lib/sidebar-directions";
 import {
   DIRECTIONS_ORDER_OPTIONS,
   setDirectionsOrder,
@@ -60,7 +66,7 @@ import { usePersona } from "../assistant/Persona";
 import { Segmented } from "../assistant/parts";
 import { SegmentedTrack } from "../../ui/Segmented";
 import { Slider } from "../../ui/Slider";
-import { AgentIconPreview, ChatWidthPreview, PhoneNavPreviews, SidebarConversationTreePreview, SidebarIconPreviews, TrayHeightPreview, WindowMaterialPreview } from "./AppearanceVisualPreviews";
+import { AgentIconPreview, ChatWidthPreview, PhoneNavPreviews, ReplyHighlightPreviews, SidebarConversationTreePreview, SidebarIconPreviews, TrayHeightPreview, WindowMaterialPreview } from "./AppearanceVisualPreviews";
 import { CompactRowHints, Row, settingsFieldClass, Switch } from "./SettingsParts";
 import { FONT_FALLBACKS, FONT_PRESETS, FONT_SERIF, fontFamily, quoteFont, setBrowserFonts, useFontSettings, validFontFamily, type FontChoice, type FontKind, type FontPreference } from "../../ui/font-preference";
 import { useFontAvailability } from "../../ui/font-availability";
@@ -137,6 +143,20 @@ export function ThemeColorPicker() {
   );
 }
 
+/** Markdown colors are a reading preference, not part of the interface accent. */
+export function ReplyHighlightRow() {
+  const value = useReplyHighlight();
+  const palette = useContext(PaletteContext);
+  const contentTheme = palette.content.find((theme) => contentThemeKey(theme) === palette.selected);
+  const extension = useActiveExtensionTheme() ?? contentTheme;
+  return (
+    <>
+      <ReplyHighlightPreviews value={value} onChange={setReplyHighlight} />
+      {extension && <p className="px-4 pb-2 text-submeta leading-relaxed text-ink-3">{t("ui-look.reply_highlight_extension_over", { name: extension.name })}</p>}
+    </>
+  );
+}
+
 /** "Text size": "Small" / "Standard" / "Large", the whole page's text (src/lib/text-scale.ts). */
 export function TextSizeRow() {
   const size = useTextSize();
@@ -177,21 +197,6 @@ export function TrayHeightRow() {
       </Row>
       <TrayHeightPreview value={height} onChange={setTrayHeight} />
     </CompactRowHints.Provider>
-  );
-}
-
-/** "Directions in the sidebar": how many pinned directions show before folding overflow (lib/sidebar-directions.ts).
- *  Defaults to 0 (No limit) so untouched profiles show every pinned direction unchanged. */
-export function DirectionsCountRow() {
-  const count = useDirectionsMaxVisible();
-  const options: readonly number[] = (DIRECTIONS_MAX_VISIBLE_PRESETS as readonly number[]).includes(count)
-    ? DIRECTIONS_MAX_VISIBLE_PRESETS
-    : [...DIRECTIONS_MAX_VISIBLE_PRESETS, count].sort((left, right) => left - right);
-  const label = (value: number) => (value === 0 ? t("ui-look.directions_unlimited") : String(value));
-  return (
-    <Row label={t("ui-look.directions_max_visible")} hint={t("ui-look.directions_max_visible_hint")} wrapHint stackOnNarrow anchor="directions-max-visible">
-      <Segmented label={t("ui-look.directions_max_visible")} value={String(count)} options={options.map((value) => ({ v: String(value), label: label(value) }))} onChange={(value) => setDirectionsMaxVisible(Number(value))} />
-    </Row>
   );
 }
 
@@ -817,6 +822,29 @@ export function AssistantTokenSpeedRow() {
       anchor="assistant-token-speed"
     >
       <Switch on={shown} onChange={setAssistantTokenSpeedShown} label={label} describedBy={hintId} />
+    </Row>
+  );
+}
+
+export function MessageReactionsRow() {
+  const layout = useDisplayLayout(PHONE);
+  const [saving, setSaving] = useState(false);
+  const hintId = useId();
+  const entry = "core/message.react";
+  if (!layout?.base.recommendation.baseline.some(bucket => bucket.region_id === MESSAGE_FOOTER_REGION &&
+    bucket.entries?.some(item => item.id === entry && item.binding?.hosts.includes("web")))) return null;
+  const label = t("settings-ui-layout.item_msg_react");
+  const shown = resolveMessageFooterPlacements(layout.base, layout.formFactor).visibility[entry] !== "hidden";
+  const save = (show: boolean) => {
+    setSaving(true);
+    void saveDisplayEdits(layout, (["compact", "regular"] as const).map(form => ({
+      op: "set_visibility", target: { scope: webUIPlacementScope(form), region_id: MESSAGE_FOOTER_REGION, id: uIPlacementID(entry) },
+      visibility: show ? "more" : "hidden",
+    }))).finally(() => setSaving(false));
+  };
+  return (
+    <Row label={label} hint={t("settings-ui-layout.item_msg_react_desc")} hintId={hintId} wrapHint wrapLabel anchor="message-reactions">
+      <Switch on={shown} onChange={save} disabled={saving} label={label} describedBy={hintId} />
     </Row>
   );
 }

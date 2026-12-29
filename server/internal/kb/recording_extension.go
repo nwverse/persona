@@ -45,9 +45,28 @@ func (e *Engine) PutExtensionRecording(w RecordingWrite, extension string, now t
 		return RecordingWriteResult{}, badRecording("id must be a UUID")
 	}
 	w.ID = recordingwire.ID(id)
+	key := strings.TrimSpace(w.IdempotencyKey)
+	if utf8.RuneCountInString(w.IdempotencyKey) > 256 {
+		return RecordingWriteResult{}, badRecording("idempotency_key exceeds 256 characters")
+	}
+	w.IdempotencyKey = ""
+	var keySum string
+	if key != "" {
+		keySum = fmt.Sprintf("%x", sha256.Sum256([]byte(key)))
+	}
+	w.Projects = slices.Clone(w.Projects)
 	segs, err := e.checkRecordingWrite(&w)
 	if err != nil {
 		return RecordingWriteResult{}, err
+	}
+	legacy := w
+	w.StartedAt, w.EndedAt = w.StartedAt.UTC(), w.EndedAt.UTC()
+	w.Title, w.Language = oneLine(w.Title), strings.TrimSpace(w.Language)
+	if w.Minutes != nil {
+		m := *w.Minutes
+		m.Title, m.Where = oneLine(m.Title), oneLine(m.Where)
+		m.Language, m.Markdown = strings.TrimSpace(m.Language), strings.TrimSpace(m.Markdown)
+		w.Minutes = &m
 	}
 	sum, err := recordingWriteSum(w)
 	if err != nil {
@@ -69,8 +88,17 @@ func (e *Engine) PutExtensionRecording(w RecordingWrite, extension string, now t
 	// A previously trimmed recording back within retention (or with forever text retention) must
 	// still restore its transcript when the extension replays the same write.
 	restoringTrimmed := exists && r.Trimmed() && hasTranscript && !pastRetention(w.StartedAt, now, e.RecordingDays())
-	if exists && r.Writer.Sum == sum && !restoringTrimmed {
-		return RecordingWriteResult{ID: recordingwire.ID(id), Revision: r.Revision, Unchanged: true, MinutesVersion: r.MinutesVersion}, nil
+	same := exists && r.Writer.Sum == sum
+	if exists && !same && r.Writer.KeySum == "" {
+		// Older writers hashed the original time offsets and whitespace.
+		oldSum, err := recordingWriteSum(legacy)
+		same = err == nil && r.Writer.Sum == oldSum
+	}
+	if exists && !same && keySum != "" && r.Writer.KeySum == keySum {
+		return RecordingWriteResult{}, badRecording("idempotency_key reused with different content")
+	}
+	if same && !restoringTrimmed {
+		return RecordingWriteResult{ID: recordingwire.ID(id), Revision: r.Revision, Unchanged: true, MinutesVersion: r.MinutesVersion}, st.publishPrivateSummary(KindRecording, id)
 	}
 	if !exists {
 		r = &Recording{ID: recordingwire.ID(id)}
@@ -80,8 +108,11 @@ func (e *Engine) PutExtensionRecording(w RecordingWrite, extension string, now t
 	if !w.EndedAt.IsZero() {
 		end := w.EndedAt.UTC()
 		r.EndedAt, r.Duration = &end, end.Sub(r.StartedAt).Seconds()
-	} else if n := len(segs); n > 0 {
-		r.Duration = segs[n-1].End
+	} else {
+		// Segments are ordered by start. An earlier segment can end last.
+		for _, sg := range segs {
+			r.Duration = max(r.Duration, sg.End)
+		}
 	}
 	r.Title, r.Language, r.Kind, r.Complete = oneLine(w.Title), strings.TrimSpace(w.Language), RecordingMeeting, true
 	r.Segments, r.Chars = len(segs), chars
@@ -92,7 +123,10 @@ func (e *Engine) PutExtensionRecording(w RecordingWrite, extension string, now t
 	// was, and spends no model call of the user's.
 	r.MatchedRev, r.SummarizedRev = r.Revision, r.Revision
 	if w.Meeting != nil {
-		it, _ := st.Item(string(w.Meeting.Kind), string(w.Meeting.ID))
+		it, ok := st.Item(string(w.Meeting.Kind), string(w.Meeting.ID))
+		if !ok {
+			return RecordingWriteResult{ID: recordingwire.ID(id)}, badRecording("no %s item %q", w.Meeting.Kind, w.Meeting.ID)
+		}
 		for _, old := range []*recordingwire.MeetingRef{r.Meeting, r.ImportedMeeting} {
 			if old != nil {
 				r.Items = removeStrings(r.Items, []string{string(old.Kind) + "/" + string(old.ID)})
@@ -106,14 +140,20 @@ func (e *Engine) PutExtensionRecording(w RecordingWrite, extension string, now t
 		}
 		r.Items = addUnique(r.Items, it.Kind+"/"+it.ID)
 	}
+	recRef := KindRecording + "/" + id
 	var link []string
 	for _, slug := range w.Projects {
-		if !slices.Contains(r.Excluded["projects"], slug) { // a link the user removed is theirs to make again
-			link = append(link, slug)
+		p, ok := e.placedProject(slug)
+		if !ok {
+			return RecordingWriteResult{ID: recordingwire.ID(id)}, badRecording("no project %q", slug)
 		}
+		if slices.Contains(r.Excluded["projects"], p.Slug) || slices.Contains(p.Excluded["items"], recRef) {
+			continue // a link the user removed on either side is theirs to make again
+		}
+		link = addUnique(link, p.Slug)
 	}
 	r.Projects = addUnique(r.Projects, link...)
-	r.Writer = &recordingwire.RecordingWriter{By: by, Sum: sum, At: now.UTC()}
+	r.Writer = &recordingwire.RecordingWriter{By: by, KeySum: keySum, Sum: sum, At: now.UTC()}
 	r.Name = e.recordingName(r)
 	r.Updated = now.UTC()
 	var m *Minutes
@@ -128,7 +168,7 @@ func (e *Engine) PutExtensionRecording(w RecordingWrite, extension string, now t
 	if m != nil && r.MinutesState == "" && r.Chars == 0 {
 		r.MinutesState = MinutesReady // minutes without a transcript: they are all there will be
 	}
-	if err := st.commitRecording(r, segs); err != nil {
+	if err := st.saveRecording(r, segs); err != nil {
 		return RecordingWriteResult{ID: recordingwire.ID(id)}, err
 	}
 	if m != nil {
@@ -136,9 +176,12 @@ func (e *Engine) PutExtensionRecording(w RecordingWrite, extension string, now t
 			return RecordingWriteResult{ID: recordingwire.ID(id)}, err
 		}
 	}
+	if err := st.publishPrivateSummary(KindRecording, id); err != nil {
+		return RecordingWriteResult{ID: recordingwire.ID(id)}, err
+	}
 	for _, slug := range link {
-		if p, ok := st.Project(slug); ok && !slices.Contains(p.Items, KindRecording+"/"+id) {
-			p.Items = addUnique(p.Items, KindRecording+"/"+id)
+		if p, ok := st.Project(slug); ok && p.Live() && !slices.Contains(p.Excluded["items"], recRef) && !slices.Contains(p.Items, recRef) {
+			p.Items = addUnique(p.Items, recRef)
 			if err := st.putEntity(KindProject, p.Slug, p, &p.Tagging, false); err != nil {
 				return RecordingWriteResult{ID: recordingwire.ID(id)}, err
 			}
@@ -196,11 +239,9 @@ func (e *Engine) checkRecordingWrite(w *RecordingWrite) ([]RecordingSegment, err
 		return nil, badRecording("at most %d projects", recordingwire.RecordingWriteMaxProjects)
 	}
 	for i, slug := range w.Projects {
-		p, ok := e.Store.Project(slug)
+		p, ok := e.placedProject(slug)
 		if !ok {
-			if p = e.FindProject(slug); p == nil {
-				return nil, badRecording("no project %q", slug)
-			}
+			return nil, badRecording("no project %q", slug)
 		}
 		w.Projects[i] = p.Slug
 	}
@@ -238,8 +279,11 @@ func (e *Engine) extensionMinutes(r *Recording, in *recordingwire.RecordingWrite
 	if m.Title == "" {
 		m.Title = r.Name
 	}
-	m.When = fmt.Sprintf("%s – %s", start.Format("2006-01-02 15:04"), end.Format("15:04"))
-	if old, err := e.Store.ReadMinutes(string(r.ID)); err == nil {
+	m.When = r.DateOnly()
+	if m.When == "" {
+		m.When = fmt.Sprintf("%s – %s", start.Format("2006-01-02 15:04"), end.Format("15:04"))
+	}
+	if old, err := e.Store.storedMinutes(string(r.ID)); err == nil {
 		m.Version = max(m.Version, old.Version+1)
 		todos := map[string]string{} // an action the user made a to-do of keeps it
 		for _, a := range old.Actions {

@@ -97,6 +97,8 @@ const {
   HTML_INLINE_MAX_IMPORT_DEPTH,
   HTML_INLINE_MAX_TOTAL_BYTES,
   inlineHTMLFileResources,
+  mimeTypeForResourcePath,
+  resolveRelativeResourcePath,
   wrapIsolatedHTMLFile
 } = await import('../entry/src/main/ets/core/HTMLFileResources.ts');
 
@@ -241,6 +243,72 @@ test('HTMLFileResources inlines relative siblings, respects depth/file/byte caps
   assert.match(isolated, /name="viewport"/);
 });
 
+test('HTMLFileResources blocks root-dir traversal, comment/pre-head CSP bypass, style @import breakout, and UTF-8 byte loss', async () => {
+  const enc = new TextEncoder();
+  const fetchedPaths = [];
+  const files = new Map([
+    ['/site/sub/b.css', enc.encode('.x { background: url("../shared.png"); }')],
+    ['/site/shared.png', new Uint8Array([1, 2, 3, 4])],
+    ['/site/report%.png', new Uint8Array([5, 6, 7, 8])],
+    ['/site/evil.css', enc.encode('body{color:red}</style><script>alert(1)</script>')],
+    ['/site/bom-bad.css', new Uint8Array([0xef, 0xbb, 0xbf, 0xc3, 0x2f, 0x2a, 0x2a, 0x2f, ...enc.encode('p{color:green}')])],
+    ['/etc/passwd', enc.encode('root:x:0:0')],
+    ['/site-other/secret.txt', enc.encode('SECRET')]
+  ]);
+
+  const html = [
+    '<style>@import "sub/b.css"; @import "evil.css";</style>',
+    '<link rel="stylesheet" href="bom-bad.css">',
+    '<img src="report%25.png">',
+    '<img src="../../../../etc/passwd">',
+    '<img src="..\\..\\etc\\passwd">',
+    '<img src="%2e%2e/site-other/secret.txt">',
+    '<link rel="stylesheet" href="../site-other/secret.txt">'
+  ].join('\n');
+
+  const res = await inlineHTMLFileResources(html, '/site', async (p) => {
+    fetchedPaths.push(p);
+    return files.get(p);
+  });
+
+  // 1. Paths escaping /site must NEVER be fetched or inlined, while in-root siblings (incl. literal %25) still load
+  assert.equal(fetchedPaths.includes('/etc/passwd'), false, 'must not fetch parent traversal /etc/passwd');
+  assert.equal(fetchedPaths.includes('/site-other/secret.txt'), false, 'must not fetch sibling prefix /site-other/secret.txt');
+  assert.equal(res.html.includes('root:x:0:0'), false);
+  assert.equal(res.html.includes('SECRET'), false);
+  assert.equal(fetchedPaths.includes('/site/shared.png'), true, 'in-root ../shared.png from sub/b.css must still load');
+  assert.equal(fetchedPaths.includes('/site/report%.png'), true, 'valid sibling file report%25.png must resolve to /site/report%.png');
+
+  // 2. @import inside inline <style> must escape </style breakout
+  assert.equal(/<\/style><script>/i.test(res.html), false, 'imported CSS must not break out of inline <style>');
+  assert.equal(res.html.includes('<\\/style><script>'), true);
+
+  // 3. UTF-8 BOM stripped & malformed lead byte 0xc3 must not swallow following '/' in '/**/'
+  assert.equal(res.html.includes('\ufeff'), false, 'UTF-8 BOM should be stripped from decoded CSS');
+  assert.equal(res.html.includes('\ufffd/**/p{color:green}'), true, 'malformed lead byte must not swallow valid ASCII');
+
+  // 4. wrapIsolatedHTMLFile must never inject CSP inside an HTML comment or after an earlier <script>
+  const commentHead = '<!-- <head> --><!doctype html><html><head><script>alert(1)</script></head><body>ok</body></html>';
+  const wrappedCommentHead = wrapIsolatedHTMLFile(commentHead, false, false, false);
+  const commentEnd = wrappedCommentHead.indexOf('-->');
+  const cspIdx = wrappedCommentHead.indexOf('Content-Security-Policy');
+  assert.ok(cspIdx > commentEnd, 'CSP meta tag must not be injected inside leading HTML comment');
+
+  const commentHtml = '<!-- <html> --><html><body><p>ok</p></body></html>';
+  const wrappedCommentHtml = wrapIsolatedHTMLFile(commentHtml, false, false, false);
+  assert.ok(
+    wrappedCommentHtml.indexOf('Content-Security-Policy') > wrappedCommentHtml.indexOf('-->'),
+    'CSP meta tag must not be injected inside commented <html>'
+  );
+
+  const preHeadScript = '<script>early()</script><head></head>';
+  const wrappedPreHead = wrapIsolatedHTMLFile(preHeadScript, false, false, false);
+  assert.ok(
+    wrappedPreHead.indexOf('Content-Security-Policy') < wrappedPreHead.indexOf('<script>early()</script>'),
+    'CSP meta tag must precede any script appearing before <head>'
+  );
+});
+
 test('DemoRichMediaFixtures, DemoRepository, RemoteDocument, and 4 locales are complete and consistent', async () => {
   const wav = buildDemoWavBytes();
   assert.equal(String.fromCharCode(...wav.slice(0, 4)), 'RIFF');
@@ -330,4 +398,154 @@ test('DemoRichMediaFixtures, DemoRepository, RemoteDocument, and 4 locales are c
   const htmlViewSrc = readFileSync(new URL('../entry/src/main/ets/components/HTMLFileView.ets', import.meta.url), 'utf8');
   assert.ok(htmlViewSrc.includes('.blockNetwork(!this.networkEnabled)'), 'HTMLFileView keeps network blocked when disabled');
   assert.ok(htmlViewSrc.includes('isAllowedSandboxSubresourceUrl'), 'HTMLFileView filters subresources via allowlist');
+});
+
+test('NotebookFile sanitizes HTML snippets against meta-refresh, active tags, and handlers, and hardens HTML-to-text', () => {
+  const malicious = [
+    '<meta http-equiv="refresh" content="0;url=https://evil.example">',
+    '<base href="https://evil.example/">',
+    '<link rel="stylesheet" href="https://evil.example/x.css">',
+    '<script>alert(1)</script >',
+    '<iframe src="https://evil.example/frame">bad</iframe>',
+    '<object data="https://evil.example/obj">obj</object>',
+    '<embed src="https://evil.example/emb">',
+    '</body></html>',
+    '<a href="javascript:alert(1)" onclick="alert(2)">Click</a>',
+    '<img src="data:image/png;base64,AA==" onerror=alert(3) alt="chart">',
+    '<table><tr><th>Metric</th><td>42</td></tr></table>'
+  ].join('');
+
+  const snippet = buildNotebookHtmlSnippet(malicious, false);
+  const bodyStart = snippet.indexOf('<body>') + '<body>'.length;
+  const bodyEnd = snippet.lastIndexOf('</body>');
+  const body = snippet.slice(bodyStart, bodyEnd);
+
+  assert.equal(/<meta\b/i.test(body), false, 'meta refresh must be stripped from notebook body');
+  assert.equal(/<base\b/i.test(body), false, 'base tag must be stripped');
+  assert.equal(/<link\b/i.test(body), false, 'link tag must be stripped');
+  assert.equal(/<script\b/i.test(body), false, 'script tag must be stripped');
+  assert.equal(body.includes('alert(1)'), false, 'script contents must be stripped');
+  assert.equal(/<iframe\b/i.test(body), false, 'iframe must be stripped');
+  assert.equal(/<object\b/i.test(body), false, 'object must be stripped');
+  assert.equal(/<embed\b/i.test(body), false, 'embed must be stripped');
+  assert.equal(/<\/?(?:html|head|body)\b/i.test(body), false, 'wrapper breakout tags must be stripped');
+  assert.equal(/\bon(?:click|error)\s*=/i.test(body), false, 'inline event handlers must be stripped');
+  assert.equal(/javascript:/i.test(body), false, 'javascript: URLs must be stripped');
+  assert.equal(body.includes('data:image/png;base64,AA=='), true, 'inline data:image should remain');
+  assert.equal(body.includes('<table><tr><th>Metric</th><td>42</td></tr></table>'), true, 'safe table HTML should remain');
+
+  // stripNotebookHtmlToText handles spaced closing tags, unclosed blocks/comments, and quoted '>' in attributes
+  assert.equal(
+    stripNotebookHtmlToText('<p>Hello</p><script>secret()</script ><style>.x{color:red}</style ><img alt="a>b" onerror="x"><p>World</p>'),
+    'Hello\nWorld'
+  );
+  assert.equal(stripNotebookHtmlToText('Visible<script>unclosed_secret()'), 'Visible');
+  assert.equal(stripNotebookHtmlToText('Visible<!-- unclosed comment'), 'Visible');
+});
+
+test('HTMLFileResources handles unquoted self-closing attributes, unnormalized base dir, and decoded MIME paths', async () => {
+  assert.equal(resolveRelativeResourcePath('/workspace/sub/..', 'img/logo.png'), '/workspace/img/logo.png');
+  assert.equal(resolveRelativeResourcePath('/workspace/./sub', '../app.css'), '/workspace/app.css');
+
+  assert.equal(mimeTypeForResourcePath('/assets/logo#1.png'), 'image/png');
+  assert.equal(mimeTypeForResourcePath('/assets/logo?1.png'), 'image/png');
+  assert.equal(mimeTypeForResourcePath('/assets/v1.0/README'), 'application/octet-stream');
+  assert.equal(mimeTypeForResourcePath('/assets/.css'), 'application/octet-stream');
+
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+  const cssBytes = new TextEncoder().encode('body { color: red; }');
+  const files = new Map([
+    ['/workspace/img/logo.png', pngBytes],
+    ['/workspace/img/logo#1.png', pngBytes],
+    ['/workspace/app.css', cssBytes]
+  ]);
+  const html = '<link rel=stylesheet href=app.css/><img src=img/logo.png/><img src="img/logo%231.png?v=2"/>';
+  const res = await inlineHTMLFileResources(html, '/workspace/sub/..', async (path) => files.get(path));
+  assert.equal(res.loaded, 3);
+  assert.equal(res.missing, 0);
+  assert.ok(res.html.includes('<style>\nbody { color: red; }\n</style>'), res.html);
+  assert.ok(res.html.includes('<img src="data:image/png;base64,iVBORw=="/>'), res.html);
+  assert.equal(res.html.match(/data:image\/png;base64,iVBORw==/g)?.length, 2, res.html);
+});
+
+test('HTMLFileResources respects quoted attribute boundaries, preserves stylesheet/import media queries, and supports spaced @import paths', async () => {
+  const enc = new TextEncoder();
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+  const files = new Map([
+    ['/site/real.png', pngBytes],
+    ['/site/wrong.png', new Uint8Array([0, 0, 0, 0])],
+    ['/site/print.css', enc.encode('.only-print { display: block; }')],
+    ['/site/my styles/dark.css', enc.encode('body { background: #111; }')],
+    ['/site/main.css', enc.encode('@import "my styles/dark.css" (prefers-color-scheme: dark); @import url("print.css") print;')]
+  ]);
+
+  const html = [
+    '<link rel="stylesheet" media="print" href="print.css">',
+    '<link rel="stylesheet" href="main.css">',
+    '<img alt="fallback src=\'wrong.png\'" src="real.png">'
+  ].join('\n');
+
+  const res = await inlineHTMLFileResources(html, '/site', async (path) => files.get(path));
+  assert.equal(res.loaded, 4, res.html);
+  assert.equal(res.missing, 0, res.html);
+  // Quoted attribute value containing "src='...'" must remain untouched while the real src is inlined.
+  assert.ok(
+    res.html.includes('<img alt="fallback src=\'wrong.png\'" src="data:image/png;base64,iVBORw==">'),
+    res.html
+  );
+  // <link media="print"> preserves media on the replacement <style> tag.
+  assert.ok(res.html.includes('<style media="print">\n.only-print { display: block; }\n</style>'), res.html);
+  // Quoted @import paths with spaces load and preserve their media query via @media.
+  assert.ok(res.html.includes('@media (prefers-color-scheme: dark) {\nbody { background: #111; }\n}'), res.html);
+  assert.ok(res.html.includes('@media print {\n.only-print { display: block; }\n}'), res.html);
+});
+
+test('HTMLFileResources scans opening tags past quoted > in asset inlining and isolated CSP/viewport wrapping', async () => {
+  const enc = new TextEncoder();
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+  const files = new Map([
+    ['/site/wide.css', enc.encode('.wide { display: grid; }')],
+    ['/site/bg.png', pngBytes],
+    ['/site/chart.png', pngBytes]
+  ]);
+
+  const html = [
+    '<link rel="stylesheet" media="(width > 600px)" href="wide.css">',
+    '<style media="(width > 600px)">.bg { background: url("bg.png"); }</style>',
+    '<img alt="a > b" src="chart.png">'
+  ].join('\n');
+
+  const res = await inlineHTMLFileResources(html, '/site', async (path) => files.get(path));
+  assert.equal(res.loaded, 3, res.html);
+  assert.equal(res.missing, 0, res.html);
+  assert.ok(
+    res.html.includes('<style media="(width &gt; 600px)">\n.wide { display: grid; }\n</style>'),
+    'stylesheet <link> with media query containing > must inline'
+  );
+  assert.ok(
+    res.html.includes('<style media="(width > 600px)">.bg { background: url("data:image/png;base64,iVBORw=="); }</style>'),
+    '<style> with media attribute containing > must inline nested url()'
+  );
+  assert.ok(
+    res.html.includes('<img alt="a > b" src="data:image/png;base64,iVBORw==">'),
+    '<img> with alt containing > must inline src'
+  );
+
+  // wrapIsolatedHTMLFile must inject CSP after true closing > of <html>/<head>, never inside a quoted attribute
+  const quotedDoc =
+    '<html data-note="a > b"><head title="c > d"><meta data-note="e > f" name="viewport" content="width=device-width"></head><body>ok</body></html>';
+  const wrappedQuoted = wrapIsolatedHTMLFile(quotedDoc, false, false, false);
+  const headOpen = '<head title="c > d">';
+  const headEnd = wrappedQuoted.indexOf(headOpen) + headOpen.length;
+  assert.ok(wrappedQuoted.startsWith('<html data-note="a > b">' + headOpen), wrappedQuoted);
+  assert.equal(wrappedQuoted.indexOf('<meta charset="utf-8">'), headEnd, 'CSP/meta must be injected right after <head ...>');
+  assert.equal(wrappedQuoted.match(/name="viewport"/gi)?.length, 1, 'existing viewport meta after quoted > must not be duplicated');
+
+  // Existing meta description mentioning name="viewport" inside content must not suppress viewport injection
+  const descDoc = '<html><head><meta name="description" content="example name=\'viewport\'"></head><body>ok</body></html>';
+  const wrappedDesc = wrapIsolatedHTMLFile(descDoc, false, false, false);
+  assert.ok(
+    wrappedDesc.includes('<meta name="viewport" content="width=device-width,initial-scale=1">'),
+    'quoted viewport text in another meta attribute must not suppress viewport meta injection'
+  );
 });

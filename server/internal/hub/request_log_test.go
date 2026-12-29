@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -170,8 +171,9 @@ func TestRelayedServerErrorStaysOutOfTheLog(t *testing.T) {
 			return ""
 		}
 		eventually(t, 5*time.Second, path+"'s request line", func() bool { return logged() != "" })
-		if line := logged(); !strings.HasSuffix(line, ")") {
-			t.Errorf("%s: %s", path, line)
+		line, _, _ := strings.Cut(logged(), " trace_id=")
+		if !strings.HasSuffix(line, ")") {
+			t.Errorf("%s: %s", path, logged())
 		}
 	}
 	mu.Lock()
@@ -192,7 +194,7 @@ func TestPeerForwardedServerErrorStaysOutOfTheLog(t *testing.T) {
 
 	out := historyLink(h, "neighbor", "member", "current")
 	h.setupPeerHTTP(out)
-	out.proxy.Transport = registrationTransport(func(*http.Request) (*http.Response, error) {
+	out.Proxy.Transport = registrationTransport(func(*http.Request) (*http.Response, error) {
 		header := make(http.Header)
 		header.Set("Content-Type", "application/json; charset=utf-8")
 		return &http.Response{
@@ -201,10 +203,8 @@ func TestPeerForwardedServerErrorStaysOutOfTheLog(t *testing.T) {
 			Body:       io.NopCloser(bytes.NewReader(answer)),
 		}, nil
 	})
-	h.mesh.links["neighbor"] = out
-	h.mesh.view.Store(&meshView{self: "member", hubs: map[string]*viewHub{
-		"primary": {next: "neighbor", reachable: true},
-	}})
+	h.peerComponent().SetLink("neighbor", out)
+	h.mesh.view.Store(federation.NewTopologyView("member", map[string]*federation.ViewHub{"primary": {Next: "neighbor", Reachable: true}}))
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/example", nil)
 	req.Header.Set(hdrPeerTTL, "8")

@@ -1,0 +1,252 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/nwverse/persona/sdk/go/ext"
+)
+
+const (
+	connectorID = "cursorcloud"
+	pageUI      = "cursor-cloud"
+	cardUI      = "cursor-cloud-card"
+)
+
+type config struct {
+	DefaultModel        string `json:"default_model"`
+	DefaultRef          string `json:"default_ref"`
+	DefaultAutoCreatePR *bool  `json:"default_auto_create_pr"`
+	Proxy               string `json:"proxy"`
+}
+
+// autoCreatePR is the configured default; the manifest default is true.
+func (c config) autoCreatePR() bool { return c.DefaultAutoCreatePR == nil || *c.DefaultAutoCreatePR }
+
+type hubNotifier interface{ Invalidate(string) error }
+
+type app struct {
+	mu       sync.RWMutex
+	client   *client
+	cfg      config
+	hub      hubNotifier
+	receipts *writeStore
+	lastOK   time.Time
+	lastErr  error
+	repos    []repository
+	reposAt  time.Time
+}
+
+func newApp() *app {
+	return &app{client: newClient(apiBase, "", ""), receipts: newWriteStore("")}
+}
+
+func (a *app) install(next *client, cfg config, hub *ext.Hub, receipts *writeStore) {
+	if a == nil {
+		return
+	}
+	if next == nil {
+		next = newClient(apiBase, "", "")
+	}
+	if receipts == nil {
+		receipts = newWriteStore("")
+	}
+	var notifier hubNotifier
+	if hub != nil {
+		notifier = hub
+	}
+	a.mu.Lock()
+	prev := a.client
+	a.client = next
+	a.cfg, a.receipts = cfg, receipts
+	a.hub = notifier
+	a.repos, a.reposAt, a.lastOK, a.lastErr = nil, time.Time{}, time.Time{}, next.err
+	a.mu.Unlock()
+	if prev != nil && prev != next {
+		prev.close()
+		if prev.http != nil {
+			prev.http.CloseIdleConnections()
+		}
+	}
+}
+
+func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]any, error) {
+	if a == nil {
+		return nil, errors.New("missing Cursor Cloud Agents initialization parameters")
+	}
+	clearState := func() {
+		a.install(newClient(apiBase, "", ""), config{}, nil, newWriteStore(""))
+	}
+	if in == nil {
+		clearState()
+		return nil, errors.New("missing Cursor Cloud Agents initialization parameters")
+	}
+	var cfg config
+	if err := in.Config(&cfg); err != nil {
+		clearState()
+		return nil, errors.New("invalid Cursor Cloud Agents configuration")
+	}
+	cfg.DefaultModel = strings.TrimSpace(cfg.DefaultModel)
+	cfg.DefaultRef = strings.TrimSpace(cfg.DefaultRef)
+	cfg.Proxy = strings.TrimSpace(cfg.Proxy)
+	store, err := openWriteStore(in.Info().DataDir)
+	if err != nil {
+		clearState()
+		return nil, err
+	}
+	a.install(newClient(apiBase, in.Secrets["api_key"], cfg.Proxy), cfg, hub, store)
+	return nil, nil
+}
+
+func (a *app) api() (*client, config) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.client, a.cfg
+}
+
+func (a *app) store() *writeStore {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.receipts
+}
+
+func (a *app) record(err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.recordLocked(a.client, err)
+}
+
+func (a *app) recordFor(c *client, err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.recordLocked(c, err)
+}
+
+func (a *app) recordLocked(c *client, err error) {
+	if c != nil && a.client != c {
+		return
+	}
+	if err == nil {
+		a.lastOK, a.lastErr = time.Now(), nil
+	} else if !requestOnly(err) && !errors.Is(err, context.Canceled) {
+		a.lastErr = err
+	}
+}
+
+// requestOnly reports an error about one request's target or state (no such agent, no run, a 409 conflict), which says
+// nothing about the connection.
+func requestOnly(err error) bool {
+	var ae *apiError
+	return errors.Is(err, errNotFound) || errors.Is(err, errNoRun) || errors.As(err, &ae) && ae.Status == 409
+}
+
+func (a *app) status() map[string]any {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	out := map[string]any{"state": "ok", "account": "Cursor Cloud Agents"}
+	if a.client.key == "" {
+		out["state"] = "not_configured"
+	}
+	if a.lastErr != nil {
+		out["error"] = clipText(a.client.redact(a.lastErr.Error()), 200)
+		switch {
+		case errors.Is(a.lastErr, errToken):
+			out["state"] = "not_signed_in"
+		case errors.Is(a.lastErr, errRateLimited):
+			out["state"] = "rate_limited"
+		case out["state"] == "ok":
+			out["state"] = "error"
+		}
+	}
+	if st := out["state"]; st == "not_configured" || st == "not_signed_in" {
+		out["guide"], out["guide_url"] = slices.Clone(keyGuide), dashboardURL
+	}
+	if !a.lastOK.IsZero() {
+		out["last_sync"] = a.lastOK
+	}
+	return out
+}
+
+func (a *app) invalidate() {
+	a.mu.RLock()
+	hub := a.hub
+	a.mu.RUnlock()
+	if hub != nil {
+		_ = hub.Invalidate(pageUI)
+		_ = hub.Invalidate(cardUI)
+	}
+}
+
+func (a *app) connector(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	var in struct {
+		Contribution string          `json:"contribution"`
+		Name         string          `json:"name"`
+		Args         json.RawMessage `json:"args"`
+		RequestID    string          `json:"request_id"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, &ext.Error{Code: "invalid", Message: "invalid connector parameters"}
+		}
+	}
+	if in.Contribution != "" && in.Contribution != connectorID {
+		return nil, ext.NoContribution(in.Contribution)
+	}
+	switch method {
+	case "status":
+		return a.status(), nil
+	case "tools.list":
+		return map[string]any{"tools": readTools}, nil
+	case "tools.call":
+		ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		defer cancel()
+		text, err := a.callTool(ctx, in.Name, in.Args)
+		if err != nil {
+			return nil, a.scrub(err)
+		}
+		return map[string]any{"text": text}, nil
+	case "actions.list":
+		return map[string]any{"tools": actionTools}, nil
+	case "actions.describe":
+		out, err := a.describeAction(in.Name, in.Args)
+		return out, a.scrub(err)
+	case "actions.do":
+		if !validReceiptID(in.RequestID) {
+			return nil, errors.New("actions.do needs a nonempty request_id of at most 128 characters")
+		}
+		ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		defer cancel()
+		out, err := a.doAction(ctx, in.RequestID, in.Name, in.Args)
+		return out, a.scrub(err)
+	}
+	return nil, ext.UnknownMethod("connector." + method)
+}
+
+// scrub is the last guard before an error leaves the program: it never carries the key or proxy credentials.
+func (a *app) scrub(err error) error {
+	return a.scrubFor(nil, err)
+}
+
+func (a *app) scrubFor(c *client, err error) error {
+	if err == nil {
+		return nil
+	}
+	orig := err.Error()
+	text := orig
+	if c != nil {
+		text = c.redact(text)
+	}
+	cur, _ := a.api()
+	if cur != nil && cur != c {
+		text = cur.redact(text)
+	}
+	if text == orig {
+		return err
+	}
+	return errors.New(text)
+}

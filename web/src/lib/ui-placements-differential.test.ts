@@ -5,6 +5,11 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import type { PublicPlacements } from "./ui-placements-client";
+import {
+  buildUndoGroupedAdoptionEdit,
+  canReplayPlacementEdits,
+  scopePlacementEdit,
+} from "./ui-placements-edits";
 import { effectiveUIPlacements } from "./ui-placements-effective";
 import { acceptedPlacementOrder, projectUIPlacements, scopeLayers, webUIPlacementScope } from "./ui-placements-projection";
 import {
@@ -75,7 +80,7 @@ function goAvailable(bin: string): boolean {
 // Builds the go test child environment. The package's TestMain
 // (uiplacementsadapt/activation_db_test.go) routes through dbtest.Main, which connects to
 // PERSONA_TEST_DATABASE_URL even when -run filters to the exporter. The exporter only
-// computes pure projections, so drop the database URL (and its legacy JARVIS alias that
+// computes pure projections, so drop the database URL (and its legacy alias that
 // identity.Getenv also consults); with it absent dbtest.Main runs the tests directly and
 // the DB-backed cases skip themselves. The export therefore needs no external database.
 function exporterEnv(outFile: string): NodeJS.ProcessEnv {
@@ -216,6 +221,16 @@ function checkCase(c: DiffCase): void {
   const selected = effectiveUIPlacements(withAggregate, scope);
   expect(canonical(selected), `effective aggregate selection seed=${c.seed}`).toEqual(canonical(aggregateSheet));
   expect(canonical(selected), `effective aggregate vs Project seed=${c.seed}`).toEqual(canonical(c.projection));
+
+  // Protected undo invariant across the Go corpus (#35732).
+  expect(buildUndoGroupedAdoptionEdit(withoutAggregate)).toBeUndefined();
+  const withUndo: PublicPlacements = {
+    ...withoutAggregate,
+    protected_undo: { revision: c.layout.revision, scopes: [scope] },
+  };
+  const undoEdit = buildUndoGroupedAdoptionEdit(withUndo);
+  expect(undoEdit).toEqual({ op: "undo_grouped_adoption", revision: c.layout.revision });
+  expect(canReplayPlacementEdits(withUndo, withUndo, [scopePlacementEdit(undoEdit!, scope)])).toBe(false);
 }
 
 // Pure-Web characterization of the one deliberate selection boundary in

@@ -1,9 +1,11 @@
 package notifylog
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -14,7 +16,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -40,6 +44,7 @@ const (
 	// pendingDeliveryFailureMaxAge bounds how long an early push.delivery_failed event waits in memory for its
 	// corresponding Record call before being swept.
 	pendingDeliveryFailureMaxAge = 10 * time.Minute
+	pendingOutboxResultMaxAge    = 10 * time.Minute
 )
 
 var errNotificationsUnavailable = errors.New("assistant notifications unavailable")
@@ -54,21 +59,31 @@ type pendingDeliveryFailure struct {
 	at      time.Time
 }
 
+type pendingOutboxResult struct {
+	result assistantwire.NotifyResult
+	at     time.Time
+}
+
 type persistedNotifications struct {
 	Items     []assistantwire.NotificationRecord `json:"items"`
 	AckedRuns map[string]time.Time               `json:"acked_runs,omitempty"`
 	// ReopenedRuns are scheduled runs the owner put back to unhandled: a run that needed nothing starts handled.
 	ReopenedRuns map[string]time.Time `json:"reopened_runs,omitempty"`
+	// MainBackgroundSeenAt, MainBackgroundSeenBySession, and RoutinesSeenAt are monotonic cross-device seen watermarks.
+	MainBackgroundSeenAt        time.Time                       `json:"main_background_seen_at,omitzero"`
+	MainBackgroundSeenBySession map[wireids.SessionID]time.Time `json:"main_background_seen_by_session,omitempty"`
+	RoutinesSeenAt              time.Time                       `json:"routines_seen_at,omitzero"`
 }
 
-// notificationView is an immutable copy of the log's records: never changed once published.
+// notificationView is an immutable copy of the log's records and committed seen watermarks: never changed once published.
 type notificationView struct {
-	items []assistantwire.NotificationRecord
+	items          []assistantwire.NotificationRecord
+	backgroundSeen assistantwire.BackgroundSeen
 }
 
-// publishViewLocked makes the log as it is now what lock-free readers see. mu is held.
+// publishViewLocked makes the log's items and committed seen watermarks visible to lock-free readers. mu is held.
 func (c *Component) publishViewLocked() {
-	c.view.Store(&notificationView{items: slices.Clone(*c.items)})
+	c.view.Store(&notificationView{items: slices.Clone(c.items), backgroundSeen: c.publishedBackgroundSeen.Clone()})
 }
 
 // View is the log's records as of its last change, for readers that must not wait on its lock while a Postgres
@@ -80,6 +95,56 @@ func (c *Component) View() (items []assistantwire.NotificationRecord, ok bool) {
 	return nil, false
 }
 
+// Warm ensures the log has been read into memory at least once, deduplicating concurrent warm reads in the
+// background. It waits until the read finishes or ctx expires (a caller timeout lets the shared background load
+// finish off the caller's path) and returns the published view if available.
+func (c *Component) Warm(ctx context.Context) ([]assistantwire.NotificationRecord, bool) {
+	if v, ok := c.View(); ok {
+		return v, true
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if done := c.startWarm(ctx); done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	}
+	return c.View()
+}
+
+func (c *Component) startWarm(ctx context.Context) <-chan struct{} {
+	c.warmMu.Lock()
+	defer c.warmMu.Unlock()
+	if c.view.Load() != nil {
+		return nil
+	}
+	if ch := c.warmCh; ch != nil {
+		return ch
+	}
+	ch := make(chan struct{})
+	c.warmCh = ch
+	baseCtx := context.WithoutCancel(ctx)
+	go func() {
+		loadCtx, cancel := context.WithTimeout(baseCtx, 30*time.Second)
+		defer cancel()
+		c.mu.Lock()
+		err := c.loadLocked(loadCtx)
+		c.mu.Unlock()
+		if err != nil {
+			c.host.Logf("assistant: read notifications for the snapshot: %v", err)
+		}
+		c.warmMu.Lock()
+		if c.warmCh == ch {
+			c.warmCh = nil
+		}
+		c.warmMu.Unlock()
+		close(ch)
+	}()
+	return ch
+}
+
 // ClaimOnce atomically reserves a deterministic external-receipt ID. Existing durable records and claims suppress
 // repeated completion observations; a failed log read fails closed rather than risking a duplicate interruption.
 func (c *Component) ClaimOnce(ctx context.Context, id string) bool {
@@ -88,11 +153,11 @@ func (c *Component) ClaimOnce(ctx context.Context, id string) bool {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err := c.LoadLocked(ctx); err != nil {
+	if err := c.loadLocked(ctx); err != nil {
 		c.host.Logf("assistant: load notifications for receipt claim: %v", err)
 		return false
 	}
-	if slices.ContainsFunc(*c.items, func(rec assistantwire.NotificationRecord) bool { return string(rec.ID) == id }) || c.claims[id] {
+	if slices.ContainsFunc(c.items, func(rec assistantwire.NotificationRecord) bool { return string(rec.ID) == id }) || c.claims[id] {
 		return false
 	}
 	if c.claims == nil {
@@ -102,10 +167,128 @@ func (c *Component) ClaimOnce(ctx context.Context, id string) bool {
 	return true
 }
 
-// Routes serves the log to the apps: the list, and a record's handled state.
-func (c *Component) Routes() {
-	c.host.Handle("GET /api/v1/assistant/notifications", c.listNotifications)
-	c.host.Handle("POST /api/v1/assistant/notifications/{id}/ack", c.ackNotification)
+// ClaimP0Fallback atomically checks whether notification id is eligible for a one-shot P0 fallback and reserves its
+// idempotency key in followups without holding the book lock across any subsequent channel I/O.
+func (c *Component) ClaimP0Fallback(
+	ctx context.Context,
+	id assistantwire.NotificationID,
+	followups *FollowupBook,
+	now time.Time,
+) (rec assistantwire.NotificationRecord, key string, ok bool, err error) {
+	if id == "" {
+		return assistantwire.NotificationRecord{}, "", false, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.loadLocked(ctx); err != nil {
+		c.host.Logf("assistant: load notifications for delivery follow-up: %v", err)
+		return assistantwire.NotificationRecord{}, "", false, err
+	}
+	idx := slices.IndexFunc(c.items, func(x assistantwire.NotificationRecord) bool { return x.ID == id })
+	if idx < 0 {
+		return assistantwire.NotificationRecord{}, "", false, nil
+	}
+	item := c.items[idx]
+	if item.DeliveryFailed && item.PushLevel == assistantwire.LevelP0 && item.FallbackStatus == "" {
+		fbKey := P0FallbackKey(item.ID, item.PushID)
+		if followups != nil && followups.ClaimP0Fallback(fbKey, now) {
+			return item, fbKey, true, nil
+		}
+	}
+	return assistantwire.NotificationRecord{}, "", false, nil
+}
+
+// RecordFallbackOutcome records a P0 fallback attempt's channel, status and reason on notification id, persists the
+// book, and broadcasts NotificationsChanged after releasing the book lock.
+func (c *Component) RecordFallbackOutcome(
+	ctx context.Context,
+	id assistantwire.NotificationID,
+	ch string,
+	status assistantwire.PushFallbackStatus,
+	reason string,
+	now time.Time,
+) {
+	if id == "" {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	c.mu.Lock()
+	if err := c.loadLocked(ctx); err == nil {
+		if i := slices.IndexFunc(c.items, func(x assistantwire.NotificationRecord) bool { return x.ID == id }); i >= 0 {
+			c.items[i].FallbackChannel = ch
+			c.items[i].FallbackStatus = status
+			c.items[i].FallbackReason = reason
+			if err := c.saveLocked(ctx, now); err != nil {
+				c.host.Logf("assistant: save notifications after P0 Feishu fallback: %v", err)
+			}
+		}
+	}
+	c.mu.Unlock()
+	c.host.NotificationsChanged(ctx)
+}
+
+// ClaimDeliveryFollowup atomically marks notification id's originating-conversation follow-up as sent if eligible,
+// persists the mark, broadcasts NotificationsChanged after releasing the book lock, and returns the record snapshot.
+func (c *Component) ClaimDeliveryFollowup(
+	ctx context.Context,
+	id assistantwire.NotificationID,
+	now time.Time,
+) (assistantwire.NotificationRecord, bool) {
+	if id == "" {
+		return assistantwire.NotificationRecord{}, false
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	var (
+		wakeRec    assistantwire.NotificationRecord
+		doFollowup bool
+	)
+	c.mu.Lock()
+	if err := c.loadLocked(ctx); err != nil {
+		c.mu.Unlock()
+		return assistantwire.NotificationRecord{}, false
+	}
+	if idx := slices.IndexFunc(c.items, func(x assistantwire.NotificationRecord) bool { return x.ID == id }); idx >= 0 {
+		r := &c.items[idx]
+		eligible := r.DeliveryFailed &&
+			r.Kind == assistantwire.NotificationKindNotifyUser &&
+			r.SessionID != "" &&
+			!r.DeliveryFollowupSent &&
+			!r.DeliverySuppressWake &&
+			r.FallbackStatus != assistantwire.PushFallbackSent
+		if eligible {
+			r.DeliveryFollowupSent = true
+			wakeRec = *r
+			doFollowup = true
+			if err := c.saveLocked(ctx, now); err != nil {
+				c.host.Logf("assistant: save notifications before delivery follow-up: %v", err)
+			}
+		}
+	}
+	c.mu.Unlock()
+	if !doFollowup {
+		return assistantwire.NotificationRecord{}, false
+	}
+	c.host.NotificationsChanged(ctx)
+	return wakeRec, true
+}
+
+// Routes serves the log to the apps: the list, a record's handled state, and monotonic detached-surface seen watermarks.
+func (c *Component) Routes() { c.RoutesOn(c.host) }
+
+// RoutesOn registers the notification routes through r. Production supplies the kernel-backed route port; component
+// tests keep using their Host.
+func (c *Component) RoutesOn(r platform.Routes) {
+	r.Handle(assistantwire.CardMetadataRoute, c.cardMetadata)
+	r.Handle("GET /api/v1/assistant/notifications", c.listNotifications)
+	r.Handle("POST /api/v1/assistant/notifications/{id}/ack", c.ackNotification)
+	r.Handle(assistantwire.RouteAssistantNotificationsSeen, c.markBackgroundSeen)
 }
 
 func normalizeNotificationAck(ack assistantwire.NotificationAck) assistantwire.NotificationAck {
@@ -118,8 +301,8 @@ func normalizeNotificationAck(ack assistantwire.NotificationAck) assistantwire.N
 	return assistantwire.UnhandledNotificationAck()
 }
 
-// LoadLocked reads persisted notifications from Postgres once per process (retrying after a failed read).
-func (c *Component) LoadLocked(ctx context.Context) error {
+// loadLocked reads persisted notifications from Postgres once per process (retrying after a failed read). mu is held.
+func (c *Component) loadLocked(ctx context.Context) error {
 	if c.loaded {
 		return nil
 	}
@@ -137,31 +320,48 @@ func (c *Component) LoadLocked(ctx context.Context) error {
 		for i := range saved.Items {
 			saved.Items[i].Ack = normalizeNotificationAck(saved.Items[i].Ack)
 		}
-		*c.items = saved.Items
+		c.items = saved.Items
 		if len(saved.AckedRuns) > 0 {
 			c.ackedRuns = saved.AckedRuns
 		}
 		if len(saved.ReopenedRuns) > 0 {
 			c.reopenedRuns = saved.ReopenedRuns
 		}
+		bySession := make(map[wireids.SessionID]time.Time, len(saved.MainBackgroundSeenBySession))
+		for sid, at := range saved.MainBackgroundSeenBySession {
+			if sid != "" && !at.IsZero() {
+				bySession[sid] = at.UTC()
+			}
+		}
+		if len(bySession) == 0 {
+			bySession = nil
+		}
+		c.backgroundSeen = assistantwire.BackgroundSeen{
+			MainSeenAt:        saved.MainBackgroundSeenAt.UTC(),
+			MainSeenBySession: bySession,
+			RoutinesSeenAt:    saved.RoutinesSeenAt.UTC(),
+		}
+		c.publishedBackgroundSeen = c.backgroundSeen.Clone()
 	}
 	c.loaded = true
 	c.publishViewLocked()
 	return nil
 }
 
-// SaveLocked prunes stale entries and persists the bounded notification book.
+// saveLocked prunes stale entries and persists the bounded notification book. mu is held.
 // Refuses to write while unloaded so a failed initial read can never overwrite persisted history.
-func (c *Component) SaveLocked(ctx context.Context, now time.Time) error {
+// Only committed backgroundSeen watermarks are published to lock-free readers so a failed write can never leak
+// a provisional watermark into a monotonic client cache.
+func (c *Component) saveLocked(ctx context.Context, now time.Time) error {
 	if !c.loaded {
 		return errNotificationsUnavailable
 	}
 	cutoff := now.Add(-maxNotificationAge)
-	*c.items = slices.DeleteFunc(*c.items, func(it assistantwire.NotificationRecord) bool {
+	c.items = slices.DeleteFunc(c.items, func(it assistantwire.NotificationRecord) bool {
 		return !it.At.IsZero() && it.At.Before(cutoff)
 	})
-	if len(*c.items) > maxNotificationRecords {
-		*c.items = append([]assistantwire.NotificationRecord(nil), (*c.items)[len(*c.items)-maxNotificationRecords:]...)
+	if len(c.items) > maxNotificationRecords {
+		c.items = append([]assistantwire.NotificationRecord(nil), c.items[len(c.items)-maxNotificationRecords:]...)
 	}
 	for id, at := range c.ackedRuns {
 		if at.Before(cutoff) {
@@ -173,15 +373,45 @@ func (c *Component) SaveLocked(ctx context.Context, now time.Time) error {
 			delete(c.reopenedRuns, id)
 		}
 	}
-	c.publishViewLocked() // before the write: a slow Postgres must not hold back a turn that only reads
-	if c.host.Store() == nil {
+	c.publishViewLocked() // publish updated items with prior committed watermarks; slow Postgres must not block item readers
+	if c.host.Store() != nil {
+		if err := c.host.Store().PutSetting(ctx, notificationsKey, persistedNotifications{
+			Items:                       c.items,
+			AckedRuns:                   c.ackedRuns,
+			ReopenedRuns:                c.reopenedRuns,
+			MainBackgroundSeenAt:        c.backgroundSeen.MainSeenAt,
+			MainBackgroundSeenBySession: c.backgroundSeen.MainSeenBySession,
+			RoutinesSeenAt:              c.backgroundSeen.RoutinesSeenAt,
+		}); err != nil {
+			return err
+		}
+	}
+	c.publishedBackgroundSeen = c.backgroundSeen.Clone()
+	c.outboxDirty = false
+	c.publishViewLocked()
+	return nil
+}
+
+// BackgroundSeen returns the committed monotonic read watermarks for detached background surfaces, or nil if unset.
+// Reads lock-free from the published snapshot once the notification log has loaded.
+func (c *Component) BackgroundSeen(ctx context.Context) *assistantwire.BackgroundSeen {
+	if v := c.view.Load(); v != nil {
+		if v.backgroundSeen.Empty() {
+			return nil
+		}
+		snap := v.backgroundSeen.Clone()
+		return &snap
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.loadLocked(ctx); err != nil {
 		return nil
 	}
-	return c.host.Store().PutSetting(ctx, notificationsKey, persistedNotifications{
-		Items:        *c.items,
-		AckedRuns:    c.ackedRuns,
-		ReopenedRuns: c.reopenedRuns,
-	})
+	if c.publishedBackgroundSeen.Empty() {
+		return nil
+	}
+	snap := c.publishedBackgroundSeen.Clone()
+	return &snap
 }
 
 // scheduledTaskForSession returns the scheduled task (id, title) whose own conversation is session, if any.
@@ -289,7 +519,7 @@ func startingAck(rec assistantwire.NotificationRecord, needsOwner bool) assistan
 }
 
 // Record appends a notify_user or scheduled-task push record to the durable log and broadcasts an update:
-// in is the record as its writer knows it (the root's recordNotification, notifylog_wire.go), and needsOwner says the record
+// in is the record as its writer knows it (the root's recordNotification, push_delivery_followup.go), and needsOwner says the record
 // starts unhandled whatever its kind (startingAck). The ack, the delivery outcome, the follow-up flag and the fallback
 // are the log's own, so in's Ack, DeliveryOutcome, DeliveryFollowupSent and Fallback* are ignored; its DeliveryReason
 // counts only with DeliveryFailed.
@@ -374,10 +604,14 @@ func (c *Component) Record(ctx context.Context, in assistantwire.NotificationRec
 
 	var triggerFollowup bool
 	c.mu.Lock()
-	if err := c.LoadLocked(ctx); err != nil {
+	if err := c.loadLocked(ctx); err != nil {
 		c.mu.Unlock()
 		c.host.Logf("assistant: load notifications: %v", err)
 		return
+	}
+	if pending, ok := c.takePendingOutboxLocked(rec.ID); ok {
+		rec.Held, rec.HeldReason = pending.Held, pending.Reason
+		c.outboxDirty = true
 	}
 	if pending, ok := c.takePendingFailureLocked(rec.ID, rec.PushID, rec.At); ok {
 		if pending.pushID != "" {
@@ -392,8 +626,15 @@ func (c *Component) Record(ctx context.Context, in assistantwire.NotificationRec
 		triggerFollowup = true
 	}
 	rec.Ack = startingAck(rec, needsOwner)
-	if idx := slices.IndexFunc(*c.items, func(x assistantwire.NotificationRecord) bool { return x.ID == rec.ID }); idx >= 0 {
-		existing := (*c.items)[idx]
+	if rec.Ack.State != assistantwire.NotificationAckHandled && rec.RunID != "" && notificationIsFailureForRun(rec) {
+		// Reconcile out-of-order arrival: if the owner already acknowledged synthetic run:<id>
+		// before this real failure push was recorded, keep the run handled instead of reopening it.
+		if ackAt, ok := c.ackedRuns[string(rec.RunID)]; ok {
+			rec.Ack = assistantwire.HandledNotificationAck(ackAt)
+		}
+	}
+	if idx := slices.IndexFunc(c.items, func(x assistantwire.NotificationRecord) bool { return x.ID == rec.ID }); idx >= 0 {
+		existing := c.items[idx]
 		// The owner's (or the first write's) state stays, unless this write learns nobody was told.
 		if !rec.DeliveryFailed || existing.DeliveryFailed {
 			rec.Ack = existing.Ack
@@ -425,11 +666,11 @@ func (c *Component) Record(ctx context.Context, in assistantwire.NotificationRec
 		if rec.DeliveryFailed && (!rec.DeliveryFollowupSent || (rec.PushLevel == assistantwire.LevelP0 && rec.FallbackStatus == "")) {
 			triggerFollowup = true
 		}
-		(*c.items)[idx] = rec
+		c.items[idx] = rec
 	} else {
-		*c.items = append(*c.items, rec)
+		c.items = append(c.items, rec)
 	}
-	if err := c.SaveLocked(ctx, rec.At); err != nil {
+	if err := c.saveLocked(ctx, rec.At); err != nil {
 		c.host.Logf("assistant: save notifications: %v", err)
 	}
 	c.mu.Unlock()
@@ -437,6 +678,86 @@ func (c *Component) Record(ctx context.Context, in assistantwire.NotificationRec
 	if triggerFollowup {
 		c.host.DeliveryFollowUpSoon(ctx, rec.ID)
 	}
+}
+
+// SettleOutbox applies final replay outcomes to records the manager wrote while their pushes were queued. Missing,
+// unknown, and unacknowledged outcomes leave the record unchanged, which is the safe downgrade for an older hub.
+func (c *Component) SettleOutbox(ctx context.Context, results []assistantwire.OutboxNotificationResult) error {
+	c.mu.Lock()
+	if !c.outboxDirty && !slices.ContainsFunc(results, knownReplayOutcome) {
+		c.mu.Unlock()
+		return nil
+	}
+	if err := c.loadLocked(ctx); err != nil {
+		c.mu.Unlock()
+		return fmt.Errorf("load notifications for outbox settlement: %w", err)
+	}
+	now := time.Now().UTC().Round(0)
+	for _, item := range results {
+		if !knownReplayOutcome(item) {
+			continue
+		}
+		res := item.Result
+		idx := slices.IndexFunc(c.items, func(rec assistantwire.NotificationRecord) bool { return rec.ID == item.ID })
+		if idx < 0 {
+			c.rememberPendingOutboxLocked(string(item.ID), res, now)
+			continue
+		}
+		rec := &c.items[idx]
+		if rec.Held != res.Held || rec.HeldReason != res.Reason {
+			rec.Held, rec.HeldReason, c.outboxDirty = res.Held, res.Reason, true
+		}
+	}
+	changed := c.outboxDirty
+	if changed {
+		if err := c.saveLocked(ctx, now); err != nil {
+			c.mu.Unlock()
+			return fmt.Errorf("save notifications after outbox settlement: %w", err)
+		}
+	}
+	c.mu.Unlock()
+	if changed {
+		c.host.NotificationsChanged(ctx)
+	}
+	return nil
+}
+
+func knownReplayOutcome(item assistantwire.OutboxNotificationResult) bool {
+	return item.ID != "" && item.Result.OK && !item.Result.Unknown && !item.Result.Queued
+}
+
+func (c *Component) rememberPendingOutboxLocked(id string, result assistantwire.NotifyResult, now time.Time) {
+	for key, pending := range c.pendingOutbox {
+		if now.Sub(pending.at.Round(0)) > pendingOutboxResultMaxAge {
+			delete(c.pendingOutbox, key)
+		}
+	}
+	if _, exists := c.pendingOutbox[id]; !exists && len(c.pendingOutbox) >= maxNotificationRecords {
+		oldest, oldestAt := "", now
+		for key, pending := range c.pendingOutbox {
+			if oldest == "" || pending.at.Before(oldestAt) {
+				oldest, oldestAt = key, pending.at
+			}
+		}
+		delete(c.pendingOutbox, oldest)
+	}
+	if c.pendingOutbox == nil {
+		c.pendingOutbox = map[string]pendingOutboxResult{}
+	}
+	c.pendingOutbox[id] = pendingOutboxResult{result: result, at: now.Round(0)}
+}
+
+func (c *Component) takePendingOutboxLocked(id assistantwire.NotificationID) (assistantwire.NotifyResult, bool) {
+	key := string(id)
+	pending, ok := c.pendingOutbox[key]
+	if !ok {
+		return assistantwire.NotifyResult{}, false
+	}
+	delete(c.pendingOutbox, key)
+	if time.Now().UTC().Round(0).Sub(pending.at.Round(0)) > pendingOutboxResultMaxAge {
+		return assistantwire.NotifyResult{}, false
+	}
+	return pending.result, true
 }
 
 func pendingFailureKey(prefix, value string) string { return prefix + ":" + value }
@@ -512,17 +833,17 @@ func (c *Component) PushDeliveryFailed(ctx context.Context, ev assistantwire.Pus
 
 	var matchedID assistantwire.NotificationID
 	c.mu.Lock()
-	if err := c.LoadLocked(wctx); err != nil {
+	if err := c.loadLocked(wctx); err != nil {
 		c.mu.Unlock()
 		c.host.Logf("assistant: load notifications for delivery failure: %v", err)
 		return
 	}
 	idx := -1
 	if ev.NotificationID != "" {
-		idx = slices.IndexFunc(*c.items, func(x assistantwire.NotificationRecord) bool { return x.ID == ev.NotificationID })
+		idx = slices.IndexFunc(c.items, func(x assistantwire.NotificationRecord) bool { return x.ID == ev.NotificationID })
 	}
 	if idx < 0 && ev.PushID != "" {
-		idx = slices.IndexFunc(*c.items, func(x assistantwire.NotificationRecord) bool { return x.PushID == ev.PushID })
+		idx = slices.IndexFunc(c.items, func(x assistantwire.NotificationRecord) bool { return x.PushID == ev.PushID })
 	}
 	if idx < 0 {
 		if ev.NotificationID == "" && ev.Level == assistantwire.LevelP0 && (strings.TrimSpace(ev.Title) != "" || strings.TrimSpace(ev.Body) != "") {
@@ -541,9 +862,9 @@ func (c *Component) PushDeliveryFailed(ctx context.Context, ev assistantwire.Pus
 				DeliveryReason:  reason,
 				Ack:             assistantwire.UnhandledNotificationAck(),
 			}
-			*c.items = append(*c.items, rec)
+			c.items = append(c.items, rec)
 			matchedID = id
-			if err := c.SaveLocked(wctx, now); err != nil {
+			if err := c.saveLocked(wctx, now); err != nil {
 				c.host.Logf("assistant: save synthesized P0 notification after delivery failure: %v", err)
 			}
 			c.mu.Unlock()
@@ -574,19 +895,19 @@ func (c *Component) PushDeliveryFailed(ctx context.Context, ev assistantwire.Pus
 		return
 	}
 	if ev.PushID != "" {
-		(*c.items)[idx].PushID = ev.PushID
+		c.items[idx].PushID = ev.PushID
 	}
-	if ev.Level != "" && (*c.items)[idx].PushLevel == "" {
-		(*c.items)[idx].PushLevel = ev.Level
+	if ev.Level != "" && c.items[idx].PushLevel == "" {
+		c.items[idx].PushLevel = ev.Level
 	}
-	if !(*c.items)[idx].DeliveryFailed {
-		(*c.items)[idx].Ack = assistantwire.UnhandledNotificationAck() // nobody was told: it needs the owner now
+	if !c.items[idx].DeliveryFailed {
+		c.items[idx].Ack = assistantwire.UnhandledNotificationAck() // nobody was told: it needs the owner now
 	}
-	(*c.items)[idx].DeliveryFailed = true
-	(*c.items)[idx].DeliveryOutcome = outcome
-	(*c.items)[idx].DeliveryReason = reason
-	matchedID = (*c.items)[idx].ID
-	if err := c.SaveLocked(wctx, now); err != nil {
+	c.items[idx].DeliveryFailed = true
+	c.items[idx].DeliveryOutcome = outcome
+	c.items[idx].DeliveryReason = reason
+	matchedID = c.items[idx].ID
+	if err := c.saveLocked(wctx, now); err != nil {
 		c.host.Logf("assistant: save notifications after delivery failure: %v", err)
 	}
 	c.mu.Unlock()
@@ -618,37 +939,48 @@ func sessionRunBounds(runs []schedule.ScheduleRun, target schedule.ScheduleRun) 
 	return prevAt, nextAt
 }
 
-func notificationCoversRun(items []assistantwire.NotificationRecord, run schedule.ScheduleRun, prevRunAt, nextRunAt time.Time) bool {
-	for _, it := range items {
-		if run.ID != "" && string(it.RunID) == run.ID {
-			return true
-		}
-		// A notification explicitly linked to a different run never masks this run.
-		if it.RunID != "" {
-			continue
-		}
-		if run.SessionID == "" || string(it.SessionID) != run.SessionID || run.At.IsZero() || it.At.IsZero() {
-			continue
-		}
-		if run.MachineID != "" && it.MachineID != "" && string(it.MachineID) != run.MachineID {
-			continue
-		}
-		delta := it.At.Sub(run.At)
-		if delta < -reportLead || delta > runNotificationDedupAfter(run) {
-			continue
-		}
-		if !nextRunAt.IsZero() && !it.At.Before(nextRunAt) {
-			continue
-		}
-		if delta < 0 && !prevRunAt.IsZero() && !it.At.Before(prevRunAt) {
-			continue
-		}
-		return true
-	}
-	return false
+func notificationIsFailureForRun(it assistantwire.NotificationRecord) bool {
+	return it.Kind == assistantwire.NotificationKindRoutinePush &&
+		it.RunStatus == assistantwire.NotificationRunStatusFailed &&
+		(it.Source == "schedule_failed" || it.Source == "schedule_streak" || it.Source == "schedule_run" || it.Source == "brief_fallback")
 }
 
-func runToNotification(run schedule.ScheduleRun, acked, reopened map[string]time.Time) assistantwire.NotificationRecord {
+func notificationCoversRun(items []assistantwire.NotificationRecord, run schedule.ScheduleRun, prevRunAt, nextRunAt time.Time, requireFailureCoverage bool) bool {
+	covered, _ := notificationCoverage(items, run, prevRunAt, nextRunAt, requireFailureCoverage)
+	return covered
+}
+
+func notificationCoverage(items []assistantwire.NotificationRecord, run schedule.ScheduleRun, prevRunAt, nextRunAt time.Time, requireFailureCoverage bool) (covered, anyUnhandled bool) {
+	for _, it := range items {
+		// In the routines attention surface, an intermediate non-failure progress alert (e.g. notify_user
+		// handled before the run failed) must never mask a subsequent terminal failed run.
+		if requireFailureCoverage && run.Status == schedule.RunFailed && !notificationIsFailureForRun(it) {
+			continue
+		}
+		matched := false
+		if run.ID != "" && string(it.RunID) == run.ID {
+			matched = true
+		} else if it.RunID == "" && run.SessionID != "" && string(it.SessionID) == run.SessionID && !run.At.IsZero() && !it.At.IsZero() &&
+			(run.MachineID == "" || it.MachineID == "" || string(it.MachineID) == run.MachineID) {
+			delta := it.At.Sub(run.At)
+			if delta >= -reportLead && delta <= runNotificationDedupAfter(run) &&
+				(nextRunAt.IsZero() || it.At.Before(nextRunAt)) &&
+				(delta >= 0 || prevRunAt.IsZero() || it.At.Before(prevRunAt)) {
+				matched = true
+			}
+		}
+		if matched {
+			covered = true
+			if !it.Ack.Handled() {
+				anyUnhandled = true
+				return true, true
+			}
+		}
+	}
+	return covered, anyUnhandled
+}
+
+func runToNotification(run schedule.ScheduleRun, acked, reopened map[string]time.Time, useCompletedAt bool) assistantwire.NotificationRecord {
 	var ack assistantwire.NotificationAck
 	if at, ok := acked[run.ID]; ok && !at.IsZero() {
 		ack = assistantwire.HandledNotificationAck(at)
@@ -657,13 +989,17 @@ func runToNotification(run schedule.ScheduleRun, acked, reopened map[string]time
 	} else {
 		ack = assistantwire.HandledNotificationAck(run.At) // ran and told nobody anything: nothing to do
 	}
+	at := run.At.UTC()
+	if useCompletedAt && !run.CompletedAt.IsZero() && run.CompletedAt.After(run.At) {
+		at = run.CompletedAt.UTC()
+	}
 	return assistantwire.NotificationRecord{
 		ID:        assistantwire.NotificationID(runNotificationPrefix + run.ID),
 		Kind:      assistantwire.NotificationKindRoutinePush,
 		Source:    "schedule_run",
 		Title:     textfmt.Clip(strings.TrimSpace(run.Title), MaxTitleRunes),
-		Body:      textfmt.Clip(strings.TrimSpace(run.Error), MaxBodyRunes),
-		At:        run.At.UTC(),
+		Body:      textfmt.Clip(strings.TrimSpace(cmp.Or(run.Error, run.Summary)), MaxBodyRunes),
+		At:        at,
 		MachineID: wireids.MachineID(run.MachineID),
 		SessionID: wireids.SessionID(run.SessionID),
 		TaskID:    assistantwire.ScheduledTaskID(run.RefID),
@@ -687,17 +1023,26 @@ func (c *Component) listNotifications(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = min(n, maxNotificationRecords)
 	}
+	// Preserve exact newest-first ordering and run.At timestamps for ordinary Inbox/native consumers.
+	// Only explicit routine-attention callers opt into prioritizing unhandled routine records and CompletedAt ordering.
+	prioritizeRoutines := strings.TrimSpace(r.URL.Query().Get("surface")) == "routines" ||
+		strings.TrimSpace(r.URL.Query().Get("prioritize_routines")) == "1"
 
 	ctx := r.Context()
 	c.mu.Lock()
-	if err := c.LoadLocked(ctx); err != nil {
+	if err := c.loadLocked(ctx); err != nil {
 		c.mu.Unlock()
 		apierr.Write(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	recorded := append([]assistantwire.NotificationRecord(nil), *c.items...)
+	recorded := append([]assistantwire.NotificationRecord(nil), c.items...)
 	ackedRuns := maps.Clone(c.ackedRuns)
 	reopenedRuns := maps.Clone(c.reopenedRuns)
+	var seen *assistantwire.BackgroundSeen
+	if !c.publishedBackgroundSeen.Empty() {
+		snap := c.publishedBackgroundSeen.Clone()
+		seen = &snap
+	}
 	c.mu.Unlock()
 
 	// Merge recent scheduled runs that have no dedicated notification record yet (e.g., historical runs or
@@ -705,7 +1050,9 @@ func (c *Component) listNotifications(w http.ResponseWriter, r *http.Request) {
 	// report (schedule_quiet.go), dashboard routines and busy skips (RunSkipped: the occurrence never ran, and its one
 	// notice, when there is one, is a recorded schedule_skipped row with this run's id). A busy skip listed here would
 	// be a warning-sounding row nobody was ever told, so the newest page of real notices would hold nine of them.
+	var handledFailedRuns []string
 	var runEntries []assistantwire.NotificationRecord
+	scheduleIncomplete := false
 	if sc, err := c.host.LockedSchedule(ctx); err == nil {
 		pageTasks := make(map[string]bool)
 		for _, t := range sc.Tasks {
@@ -722,12 +1069,21 @@ func (c *Component) listNotifications(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			prevAt, nextAt := sessionRunBounds(sc.Runs, run)
-			if notificationCoversRun(recorded, run, prevAt, nextAt) {
+			if covered, anyUnhandled := notificationCoverage(recorded, run, prevAt, nextAt, prioritizeRoutines); covered {
+				if prioritizeRoutines && run.Status == schedule.RunFailed && !anyUnhandled {
+					handledFailedRuns = append(handledFailedRuns, run.ID)
+				}
 				continue
 			}
-			runEntries = append(runEntries, runToNotification(run, ackedRuns, reopenedRuns))
+			entry := runToNotification(run, ackedRuns, reopenedRuns, prioritizeRoutines)
+			if prioritizeRoutines && run.Status == schedule.RunFailed && entry.Ack.Handled() {
+				handledFailedRuns = append(handledFailedRuns, run.ID)
+			}
+			runEntries = append(runEntries, entry)
 		}
 		sc.Mu.Unlock()
+	} else {
+		scheduleIncomplete = true
 	}
 
 	out := make([]assistantwire.NotificationRecord, 0, len(recorded)+len(runEntries))
@@ -756,10 +1112,171 @@ func (c *Component) listNotifications(w http.ResponseWriter, r *http.Request) {
 		}
 		return strings.Compare(string(b.ID), string(a.ID))
 	})
-	if len(out) > limit {
+	unhandledCount := 0
+	unhandledRoutineCount := 0
+	for i := range out {
+		if !out[i].Ack.Handled() {
+			unhandledCount++
+			if isRoutineNotification(out[i]) {
+				unhandledRoutineCount++
+			}
+		}
+	}
+	var handledRunIDs []assistantwire.ScheduleRunID
+	if prioritizeRoutines {
+		if len(out) > limit {
+			out = truncatePreservingUnhandledRoutine(out, limit)
+		}
+		present := make(map[string]bool, len(out))
+		for i := range out {
+			if out[i].RunID != "" && notificationIsFailureForRun(out[i]) {
+				present[string(out[i].RunID)] = true
+			}
+		}
+		seenHandled := make(map[string]bool)
+		addHandled := func(id string) {
+			if id == "" || present[id] || seenHandled[id] {
+				return
+			}
+			seenHandled[id] = true
+			handledRunIDs = append(handledRunIDs, assistantwire.ScheduleRunID(id))
+		}
+		for _, id := range handledFailedRuns {
+			addHandled(id)
+		}
+		// Always emit handled failure run IDs from ackedRuns and recorded notifications (including evicted runs
+		// and correlation-covered records lacking an explicit RunID in out) so clients never resurrect handled
+		// failures across non-truncated responses or mismatched /runs snapshots (Carbon P1-2, R9-13).
+		unhandledFailureRuns := make(map[string]bool)
+		handledFailureRuns := make(map[string]bool)
+		for i := range recorded {
+			if recorded[i].RunID == "" || !notificationIsFailureForRun(recorded[i]) {
+				continue
+			}
+			rid := string(recorded[i].RunID)
+			if recorded[i].Ack.Handled() {
+				handledFailureRuns[rid] = true
+			} else {
+				unhandledFailureRuns[rid] = true
+			}
+		}
+		for rid, at := range ackedRuns {
+			if !at.IsZero() && !unhandledFailureRuns[rid] && reopenedRuns[rid].IsZero() {
+				addHandled(rid)
+			}
+		}
+		for rid := range handledFailureRuns {
+			if !unhandledFailureRuns[rid] && reopenedRuns[rid].IsZero() {
+				addHandled(rid)
+			}
+		}
+		slices.Sort(handledRunIDs)
+	} else if len(out) > limit {
 		out = out[:limit]
 	}
-	apierr.WriteJSON(w, assistantwire.NotificationsResponse{Notifications: out})
+	apierr.WriteJSON(w, assistantwire.NotificationsResponse{
+		Notifications:         out,
+		BackgroundSeen:        seen,
+		UnhandledCount:        unhandledCount,
+		UnhandledRoutineCount: &unhandledRoutineCount,
+		ScheduleIncomplete:    scheduleIncomplete,
+		HandledRunIDs:         handledRunIDs,
+		HandledRunIDsComplete: prioritizeRoutines && !scheduleIncomplete,
+	})
+}
+
+func isRoutineNotification(r assistantwire.NotificationRecord) bool {
+	return r.Kind == assistantwire.NotificationKindRoutinePush || r.TaskID != "" || r.RunID != ""
+}
+
+// truncatePreservingUnhandledRoutine keeps unhandled routine notifications ahead of window truncation so
+// older unacknowledged failures retain their real notification IDs instead of falling back to synthetic run:<id>.
+func truncatePreservingUnhandledRoutine(out []assistantwire.NotificationRecord, limit int) []assistantwire.NotificationRecord {
+	if len(out) <= limit {
+		return out
+	}
+	keep := make([]bool, len(out))
+	kept := 0
+	for i := range out {
+		if !out[i].Ack.Handled() && isRoutineNotification(out[i]) {
+			keep[i] = true
+			kept++
+			if kept == limit {
+				break
+			}
+		}
+	}
+	for i := range out {
+		if kept >= limit {
+			break
+		}
+		if !keep[i] {
+			keep[i] = true
+			kept++
+		}
+	}
+	res := make([]assistantwire.NotificationRecord, 0, limit)
+	for i := range out {
+		if keep[i] {
+			res = append(res, out[i])
+		}
+	}
+	return res
+}
+
+func (c *Component) markBackgroundSeen(w http.ResponseWriter, r *http.Request) {
+	if !userOnly(w, r) {
+		return
+	}
+	if r.Body == nil {
+		apierr.Write(w, http.StatusBadRequest, errors.New("request body is required"))
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1024))
+	if err != nil {
+		apierr.Write(w, http.StatusBadRequest, err)
+		return
+	}
+	var in assistantwire.BackgroundSeenRequest
+	if err := json.Unmarshal(raw, &in); err != nil {
+		apierr.Write(w, http.StatusBadRequest, err)
+		return
+	}
+	ctx := r.Context()
+	now := time.Now().UTC()
+	c.mu.Lock()
+	if err := c.loadLocked(ctx); err != nil {
+		c.mu.Unlock()
+		apierr.Write(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	sessionID := in.SessionID
+	if in.Surface == assistantwire.BackgroundSeenSurfaceMain && strings.TrimSpace(string(sessionID)) == "" {
+		sessionID = wireids.SessionID(strings.TrimSpace(c.host.MainConversation(ctx)))
+	}
+	prev := c.backgroundSeen.Clone()
+	next, changed, err := scheduledrun.AdvanceSeen(prev, in.Surface, sessionID, in.ObservedAt, now)
+	if err != nil {
+		c.mu.Unlock()
+		apierr.Write(w, http.StatusBadRequest, err)
+		return
+	}
+	if changed {
+		nextItems := append([]assistantwire.NotificationRecord(nil), c.items...)
+		nextAcked := maps.Clone(c.ackedRuns)
+		nextReopened := maps.Clone(c.reopenedRuns)
+		if err := c.persistCandidateLocked(ctx, now, nextItems, nextAcked, nextReopened, next); err != nil {
+			c.mu.Unlock()
+			apierr.Write(w, http.StatusServiceUnavailable, err)
+			return
+		}
+	}
+	committed := c.publishedBackgroundSeen.Clone()
+	c.mu.Unlock()
+	if changed {
+		c.host.NotificationsChanged(ctx)
+	}
+	apierr.WriteJSON(w, assistantwire.BackgroundSeenResponse{BackgroundSeen: committed, Changed: changed})
 }
 
 func (c *Component) ackNotification(w http.ResponseWriter, r *http.Request) {
@@ -818,66 +1335,165 @@ func (c *Component) ackNotification(w http.ResponseWriter, r *http.Request) {
 			apierr.Write(w, http.StatusNotFound, errors.New("notification not found"))
 			return
 		}
-		c.mu.Lock()
-		if err := c.LoadLocked(ctx); err != nil {
-			c.mu.Unlock()
-			apierr.Write(w, http.StatusServiceUnavailable, err)
+		rec, status, err := c.applyRunAck(ctx, foundRun, runID, state, now)
+		if err != nil {
+			apierr.Write(w, status, err)
 			return
 		}
-		if c.ackedRuns == nil {
-			c.ackedRuns = map[string]time.Time{}
-		}
-		if c.reopenedRuns == nil {
-			c.reopenedRuns = map[string]time.Time{}
-		}
-		prevAcked, prevReopened := maps.Clone(c.ackedRuns), maps.Clone(c.reopenedRuns)
-		if state == assistantwire.NotificationAckHandled {
-			c.ackedRuns[runID] = now
-			delete(c.reopenedRuns, runID)
-		} else {
-			delete(c.ackedRuns, runID)
-			c.reopenedRuns[runID] = now
-		}
-		if err := c.SaveLocked(ctx, now); err != nil {
-			c.ackedRuns, c.reopenedRuns = prevAcked, prevReopened
-			c.mu.Unlock()
-			apierr.Write(w, http.StatusServiceUnavailable, err)
-			return
-		}
-		rec := runToNotification(foundRun, c.ackedRuns, c.reopenedRuns)
-		c.mu.Unlock()
 		c.host.NotificationsChanged(ctx)
 		apierr.WriteJSON(w, assistantwire.NotificationAckResponse{Notification: rec})
 		return
 	}
 
-	c.mu.Lock()
-	if err := c.LoadLocked(ctx); err != nil {
-		c.mu.Unlock()
-		apierr.Write(w, http.StatusServiceUnavailable, err)
+	rec, status, err := c.applyNotificationAck(ctx, assistantwire.NotificationID(id), state, now)
+	if err != nil {
+		apierr.Write(w, status, err)
 		return
 	}
-	targetID := assistantwire.NotificationID(id)
-	idx := slices.IndexFunc(*c.items, func(x assistantwire.NotificationRecord) bool { return x.ID == targetID })
-	if idx < 0 {
-		c.mu.Unlock()
-		apierr.Write(w, http.StatusNotFound, errors.New("notification not found"))
-		return
-	}
-	prevAck := (*c.items)[idx].Ack
-	if state == assistantwire.NotificationAckHandled {
-		(*c.items)[idx].Ack = assistantwire.HandledNotificationAck(now)
-	} else {
-		(*c.items)[idx].Ack = assistantwire.UnhandledNotificationAck()
-	}
-	rec := (*c.items)[idx]
-	if err := c.SaveLocked(ctx, now); err != nil {
-		(*c.items)[idx].Ack = prevAck
-		c.mu.Unlock()
-		apierr.Write(w, http.StatusServiceUnavailable, err)
-		return
-	}
-	c.mu.Unlock()
 	c.host.NotificationsChanged(ctx)
 	apierr.WriteJSON(w, assistantwire.NotificationAckResponse{Notification: rec})
+}
+
+// persistCandidateLocked prunes cloned candidate state and persists it before mutating in-memory
+// records, ack maps, or backgroundSeen watermarks, preventing partial mutations on write failure.
+func (c *Component) persistCandidateLocked(
+	ctx context.Context,
+	now time.Time,
+	nextItems []assistantwire.NotificationRecord,
+	nextAcked, nextReopened map[string]time.Time,
+	nextSeen assistantwire.BackgroundSeen,
+) error {
+	if !c.loaded {
+		return errNotificationsUnavailable
+	}
+	cutoff := now.Add(-maxNotificationAge)
+	nextItems = slices.DeleteFunc(nextItems, func(it assistantwire.NotificationRecord) bool {
+		return !it.At.IsZero() && it.At.Before(cutoff)
+	})
+	if len(nextItems) > maxNotificationRecords {
+		nextItems = append([]assistantwire.NotificationRecord(nil), nextItems[len(nextItems)-maxNotificationRecords:]...)
+	}
+	for id, at := range nextAcked {
+		if at.Before(cutoff) {
+			delete(nextAcked, id)
+		}
+	}
+	for id, at := range nextReopened {
+		if at.Before(cutoff) {
+			delete(nextReopened, id)
+		}
+	}
+	if c.host.Store() != nil {
+		if err := c.host.Store().PutSetting(ctx, notificationsKey, persistedNotifications{
+			Items:                       nextItems,
+			AckedRuns:                   nextAcked,
+			ReopenedRuns:                nextReopened,
+			MainBackgroundSeenAt:        nextSeen.MainSeenAt,
+			MainBackgroundSeenBySession: nextSeen.MainSeenBySession,
+			RoutinesSeenAt:              nextSeen.RoutinesSeenAt,
+		}); err != nil {
+			return err
+		}
+	}
+	c.items = nextItems
+	c.ackedRuns = nextAcked
+	c.reopenedRuns = nextReopened
+	c.backgroundSeen = nextSeen.Clone()
+	c.publishedBackgroundSeen = c.backgroundSeen.Clone()
+	c.publishViewLocked()
+	return nil
+}
+
+func (c *Component) applyRunAck(
+	ctx context.Context,
+	foundRun schedule.ScheduleRun,
+	runID string,
+	state assistantwire.NotificationAckState,
+	now time.Time,
+) (assistantwire.NotificationRecord, int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.loadLocked(ctx); err != nil {
+		return assistantwire.NotificationRecord{}, http.StatusServiceUnavailable, err
+	}
+	nextAcked := maps.Clone(c.ackedRuns)
+	if nextAcked == nil {
+		nextAcked = map[string]time.Time{}
+	}
+	nextReopened := maps.Clone(c.reopenedRuns)
+	if nextReopened == nil {
+		nextReopened = map[string]time.Time{}
+	}
+	nextItems := append([]assistantwire.NotificationRecord(nil), c.items...)
+	if state == assistantwire.NotificationAckHandled {
+		nextAcked[runID] = now
+		delete(nextReopened, runID)
+	} else {
+		delete(nextAcked, runID)
+		nextReopened[runID] = now
+	}
+	for idx := range nextItems {
+		if string(nextItems[idx].RunID) != runID || !notificationIsFailureForRun(nextItems[idx]) {
+			continue
+		}
+		if state == assistantwire.NotificationAckHandled {
+			nextItems[idx].Ack = assistantwire.HandledNotificationAck(now)
+		} else {
+			nextItems[idx].Ack = assistantwire.UnhandledNotificationAck()
+		}
+	}
+	if err := c.persistCandidateLocked(ctx, now, nextItems, nextAcked, nextReopened, c.backgroundSeen.Clone()); err != nil {
+		return assistantwire.NotificationRecord{}, http.StatusServiceUnavailable, err
+	}
+	return runToNotification(foundRun, c.ackedRuns, c.reopenedRuns, false), http.StatusOK, nil
+}
+
+func (c *Component) applyNotificationAck(
+	ctx context.Context,
+	targetID assistantwire.NotificationID,
+	state assistantwire.NotificationAckState,
+	now time.Time,
+) (assistantwire.NotificationRecord, int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.loadLocked(ctx); err != nil {
+		return assistantwire.NotificationRecord{}, http.StatusServiceUnavailable, err
+	}
+	idx := slices.IndexFunc(c.items, func(x assistantwire.NotificationRecord) bool { return x.ID == targetID })
+	if idx < 0 {
+		return assistantwire.NotificationRecord{}, http.StatusNotFound, errors.New("notification not found")
+	}
+	nextItems := append([]assistantwire.NotificationRecord(nil), c.items...)
+	nextAcked := maps.Clone(c.ackedRuns)
+	if nextAcked == nil {
+		nextAcked = map[string]time.Time{}
+	}
+	nextReopened := maps.Clone(c.reopenedRuns)
+	if nextReopened == nil {
+		nextReopened = map[string]time.Time{}
+	}
+	if state == assistantwire.NotificationAckHandled {
+		nextItems[idx].Ack = assistantwire.HandledNotificationAck(now)
+	} else {
+		nextItems[idx].Ack = assistantwire.UnhandledNotificationAck()
+	}
+	rec := nextItems[idx]
+	if runID := string(rec.RunID); runID != "" && notificationIsFailureForRun(rec) {
+		if state == assistantwire.NotificationAckHandled {
+			hasOtherUnhandled := slices.ContainsFunc(nextItems, func(x assistantwire.NotificationRecord) bool {
+				return string(x.RunID) == runID && notificationIsFailureForRun(x) && x.Ack.State != assistantwire.NotificationAckHandled
+			})
+			if !hasOtherUnhandled {
+				nextAcked[runID] = now
+				delete(nextReopened, runID)
+			}
+		} else {
+			delete(nextAcked, runID)
+			nextReopened[runID] = now
+		}
+	}
+	if err := c.persistCandidateLocked(ctx, now, nextItems, nextAcked, nextReopened, c.backgroundSeen.Clone()); err != nil {
+		return assistantwire.NotificationRecord{}, http.StatusServiceUnavailable, err
+	}
+	return rec, http.StatusOK, nil
 }

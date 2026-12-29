@@ -1,3 +1,5 @@
+//go:build !node_shard || node_runtime
+
 package node
 
 import (
@@ -14,21 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// paseoEngineHello is the Paseo runtime with a launcher per provider, the phone's modes and session takeovers.
-func paseoEngineHello() map[string]any {
-	h := paseoHello()
-	h["caps"] = map[string]any{"start": true, "send": true, "interrupt": true, "rename": true, "close": true, "modes": true, "resume": true}
-	h["launchers"] = []map[string]any{
-		{"name": "paseo-claude", "agent": "claude", "model": "Opus 5.5", "models": []map[string]any{
-			{"id": "claude-opus-5-5", "name": "Opus 5.5", "default": true, "efforts": []string{"low", "high", "max", "turbo"}},
-			{"id": "", "name": "no id"}}},
-		{"name": "paseo-codex", "agent": "paseo", "model": "GPT"},
-		{"name": "bad name!", "agent": "claude"},
-		{"name": "paseo-claude", "agent": "claude"},
-	}
-	return h
-}
 
 // A runtime running several agents offers a launcher for each, with its agent and models; what the form chose with
 // one reaches the runtime when the session starts; runtime.launchers replaces them.
@@ -744,5 +731,30 @@ func TestLiveRuntimeModelsHandlesNonIdentifierLauncherNameWithoutPanic(t *testin
 	}
 	if e := got.Models[0].Efforts; len(e) != 2 || e[0] != "low" || e[1] != "high" {
 		t.Fatalf("efforts = %q, want [low high]", e)
+	}
+}
+
+// A list is asked of the connection that is there now: one that left and came back never answers from before.
+func TestRuntimeModelsFollowReconnectingConnection(t *testing.T) {
+	n, _ := runtimeNode(t)
+	hello := paseoEngineHello()
+	hello["caps"].(map[string]any)["models"] = true
+	enablePaseo(n)
+	for _, id := range []string{"first-model", "second-model"} {
+		rt := dialRuntime(t, n, hello)
+		rt.mu.Lock()
+		rt.answer = func(method string, _ json.RawMessage) (any, error) {
+			if method == "launchers.models" {
+				return proto.LauncherModels{Models: []proto.AgentModel{{ID: id, Name: id}}}, nil
+			}
+			return map[string]any{"ok": true}, nil
+		}
+		rt.mu.Unlock()
+		got, err := n.launcherModels(context.Background(), "paseo-claude", "", true)
+		if err != nil || len(got.Models) != 1 || got.Models[0].ID != id {
+			t.Fatalf("models = %+v err=%v, want %s", got, err, id)
+		}
+		_ = rt.conn.Close()
+		waitFor(t, "paseo disconnected", func() bool { return runtimeGone(n, "paseo") })
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -80,22 +81,13 @@ func TestExtensionEventGoesIntoTheIdleMainConversation(t *testing.T) {
 		t.Errorf("queued as well: %+v", q)
 	}
 	// A warning's answer is pushed whatever its length; an info one's goes by the device's setting.
-	s.fleet.mu.Lock()
-	_, marked := s.fleet.reportSent["conv1"]
-	s.fleet.mu.Unlock()
-	if !marked {
+	if !s.fleet.done.ConsumeReportTurn("conv1", time.Now()) {
 		t.Error("the answer to a warning is not marked to be pushed")
 	}
-	s.fleet.mu.Lock()
-	delete(s.fleet.reportSent, "conv1")
-	s.fleet.mu.Unlock()
 	if _, err := event(s, "example-monitor", `{"key":"disk","title":"Disk fine again"}`); err != nil {
 		t.Fatal(err)
 	}
-	s.fleet.mu.Lock()
-	_, marked = s.fleet.reportSent["conv1"]
-	s.fleet.mu.Unlock()
-	if marked {
+	if s.fleet.done.ConsumeReportTurn("conv1", time.Now()) {
 		t.Error("an info event's answer is marked to be pushed")
 	}
 	if !strings.Contains(f.lastSend(t)["text"].(string), "Severity is info") {
@@ -181,7 +173,7 @@ func TestExtensionEventLeavesTheOneGoingIn(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.relays.mu.Lock()
-	s.relays.draining["conv1"] = true
+	markSending(&s.relays, "conv1")
 	s.relays.mu.Unlock()
 	res, err := event(s, "example-monitor", `{"key":"disk","title":"second"}`)
 	if err != nil || res.Delivery != assistantwire.EventQueued {
@@ -299,8 +291,8 @@ func TestExtensionEventQueuesWhenDeliveryFails(t *testing.T) {
 	}
 	s.relays.mu.Lock()
 	hasTimer := s.relays.holds["conv1"] != nil
-	hasFailedAt := !s.relays.failedAt["conv1"].IsZero()
-	stuckMatch := s.relays.stuck["conv1"] == q[0]
+	hasFailedAt := !relayFacts(s).Failed["conv1"].IsZero()
+	stuckMatch := !relayFacts(s).MsgFail["conv1"][relayMsgID("conv1", q[0])].IsZero()
 	s.relays.mu.Unlock()
 	if !hasTimer || !hasFailedAt || !stuckMatch {
 		t.Fatalf("expected retry timer, failedAt, and stuck head after direct failure (timer=%v, failedAt=%v, stuck=%v)", hasTimer, hasFailedAt, stuckMatch)
@@ -420,13 +412,6 @@ func TestExtensionEventSecondEventDoesNotBypassBackoffForStuckHead(t *testing.T)
 		if res, err := event(s, "example-monitor", `{"key":"disk","title":"Disk 92%"}`); err != nil || res.Delivery != assistantwire.EventQueued {
 			t.Fatalf("%+v %v", res, err)
 		}
-		s.relays.mu.Lock()
-		_, waiting := s.relays.roleChange["conv1"]
-		s.relays.mu.Unlock()
-		if !waiting {
-			t.Fatal("expected roleChange gate after CodeConversationBusy direct failure")
-		}
-
 		f.mu.Lock()
 		f.failAssistant = nil
 		f.mu.Unlock()
@@ -523,7 +508,7 @@ func TestExtensionEventDirectFailureDoesNotStallConcurrentHead(t *testing.T) {
 	}
 	s.relays.mu.Lock()
 	hasTimer := s.relays.holds["conv1"] != nil
-	hasFailedAt := !s.relays.failedAt["conv1"].IsZero()
+	hasFailedAt := !relayFacts(s).Failed["conv1"].IsZero()
 	s.relays.mu.Unlock()
 	if hasTimer || hasFailedAt {
 		t.Fatalf("direct failure with non-head queue wrote backoff state (timer=%v, failedAt=%v)", hasTimer, hasFailedAt)
@@ -569,8 +554,8 @@ func TestExtensionEventSessionsChangedDuringPublishLeavesNoStaleFailedAt(t *test
 	<-pubEntered
 	s.relays.mu.Lock()
 	timerDuringPub := s.relays.holds["conv1"]
-	hasFailedDuringPub := !s.relays.failedAt["conv1"].IsZero()
-	_, hasStuckDuringPub := s.relays.stuck["conv1"]
+	hasFailedDuringPub := !relayFacts(s).Failed["conv1"].IsZero()
+	hasStuckDuringPub := len(relayFacts(s).MsgFail["conv1"]) == 1
 	s.relays.mu.Unlock()
 	if timerDuringPub == nil || !hasFailedDuringPub || !hasStuckDuringPub {
 		close(pubRelease)
@@ -595,13 +580,12 @@ func TestExtensionEventSessionsChangedDuringPublishLeavesNoStaleFailedAt(t *test
 	}
 	s.relays.mu.Lock()
 	timerAfter := s.relays.holds["conv1"]
-	hasFailedAfter := !s.relays.failedAt["conv1"].IsZero()
-	_, hasStuckAfter := s.relays.stuck["conv1"]
-	_, hasRoleAfter := s.relays.roleChange["conv1"]
+	hasFailedAfter := !relayFacts(s).Failed["conv1"].IsZero()
+	hasStuckAfter := len(relayFacts(s).MsgFail["conv1"]) != 0
 	s.relays.mu.Unlock()
-	if len(queueOf(s, "conv1")) != 0 || hasFailedAfter || hasStuckAfter || hasRoleAfter || timerAfter != timerDuringPub {
-		t.Fatalf("stale state left on empty queue (q=%d, failedAt=%v, stuck=%v, roleChange=%v, sameTimer=%v)",
-			len(queueOf(s, "conv1")), hasFailedAfter, hasStuckAfter, hasRoleAfter, timerAfter == timerDuringPub)
+	if len(queueOf(s, "conv1")) != 0 || hasFailedAfter || hasStuckAfter || timerAfter != timerDuringPub {
+		t.Fatalf("stale state left on empty queue (q=%d, failedAt=%v, stuck=%v, sameTimer=%v)",
+			len(queueOf(s, "conv1")), hasFailedAfter, hasStuckAfter, timerAfter == timerDuringPub)
 	}
 }
 
@@ -622,7 +606,7 @@ func TestExtensionEventGoneDoesNotQueueOrArmTimer(t *testing.T) {
 	}
 	s.relays.mu.Lock()
 	hasTimer := s.relays.holds["conv1"] != nil
-	hasFailedAt := !s.relays.failedAt["conv1"].IsZero()
+	hasFailedAt := !relayFacts(s).Failed["conv1"].IsZero()
 	s.relays.mu.Unlock()
 	if hasTimer || hasFailedAt {
 		t.Fatalf("gone conversation armed timer or failedAt (timer=%v, failedAt=%v)", hasTimer, hasFailedAt)
@@ -702,9 +686,11 @@ func TestExtensionEventRoleChangeRefreshesSessionSnapshot(t *testing.T) {
 	t.Cleanup(func() { relayRetryGap = gap })
 	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 
+	var tries atomic.Int64
 	s.hub = &gatedHub{
 		Hub: f,
 		onSend: func(_ context.Context, _ DeviceCall) (json.RawMessage, error, bool) {
+			tries.Add(1)
 			f.setSessions("server", proto.Session{
 				SessionID: "conv1",
 				MachineID: "server",
@@ -720,12 +706,9 @@ func TestExtensionEventRoleChangeRefreshesSessionSnapshot(t *testing.T) {
 	if err != nil || res.Delivery != assistantwire.EventQueued {
 		t.Fatalf("%+v %v", res, err)
 	}
-	s.relays.mu.Lock()
-	sawWork, waiting := s.relays.roleChange["conv1"]
-	s.relays.mu.Unlock()
-	if !waiting || !sawWork {
-		t.Fatalf("expected roleChange[conv1]=true from refreshed session snapshot, got waiting=%v sawWork=%v", waiting, sawWork)
-	}
+	// The work was seen, so the first list without it is its end: the event goes in again inside the gap.
+	s.drainRelays("server", []proto.Session{{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}})
+	waitFor(t, "the try at the end of the work the refreshed snapshot showed", func() bool { return tries.Load() == 2 && drainFinished(s, "conv1") })
 }
 
 // An in-doubt direct delivery preserves TriedAt so a subsequent drain checks the transcript instead of sending twice.
@@ -848,7 +831,7 @@ func TestExtensionEventRefusedForGoodDoesNotClogTheQueue(t *testing.T) {
 	}
 	s.relays.mu.Lock()
 	hasTimer := s.relays.holds["conv1"] != nil
-	hasFailedAt := !s.relays.failedAt["conv1"].IsZero()
+	hasFailedAt := !relayFacts(s).Failed["conv1"].IsZero()
 	s.relays.mu.Unlock()
 	if hasTimer || hasFailedAt {
 		t.Fatalf("permanent refusal armed timer or failedAt (timer=%v, failedAt=%v)", hasTimer, hasFailedAt)
@@ -896,11 +879,6 @@ func TestExtensionEventHoldLockedWaitsForOwnerTurnNotPresenceWindow(t *testing.T
 	dueMsg.Due = now.Add(20 * time.Second)
 	if got, want := b.holdLocked("conv1", dueMsg, now, false), 20*time.Second; got != want {
 		t.Fatalf("rate-limited extension event held %s, want %s", got, want)
-	}
-	// pickLocked skips a rate-limited extension event and picks the ordinary relay behind it at once.
-	b.st.Queue["conv1"] = []relayMsg{dueMsg, ordMsg}
-	if i, wait := b.pickLocked("conv1", false, now, false); i != 1 || wait != 0 {
-		t.Fatalf("pickLocked=%d wait=%s, want index 1 wait 0", i, wait)
 	}
 }
 
@@ -1063,7 +1041,7 @@ func TestExtensionEventRejectsIneligibleAndInvalidConversationID(t *testing.T) {
 		proto.Session{SessionID: "room-1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 		proto.Session{SessionID: "bg-sup-1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 	)
-	if _, err := s.setArchived(ctx, "server", "conv-archived-store", true, "user"); err != nil {
+	if _, err := s.archive().Set(ctx, "server", "conv-archived-store", true, "user"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.guestSet(ctx, "server", "guest-1", []string{"example_tool"}); err != nil {

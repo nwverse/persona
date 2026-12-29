@@ -198,7 +198,7 @@ fun ApproveFirstDialog(
         ApproveState.Nothing -> JDialog(onDismiss, title, text = stringResource(R.string.shortcuts_no_pending),
             confirm = ok to onDismiss, dismiss = null)
         is ApproveState.NeedsApp -> JDialog(onDismiss, title, content = {
-            Request(ShortcutText.needsApp(res, state.request.kind), null, state.where)
+            Request(ShortcutText.needsApp(res, state.request), null, state.where)
         }, confirm = openPersona to { onOpen(state.request) }, dismiss = cancel)
         is ApproveState.Confirm -> JDialog(onDismiss = { if (!state.sending) onDismiss() }, title = title,
             content = {

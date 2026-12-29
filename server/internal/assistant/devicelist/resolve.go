@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/bus"
@@ -30,9 +31,24 @@ func DeviceFromSummary(m devices.Summary) assistantwire.Device {
 		HomeReal:       m.HomeReal,
 		Online:         m.Online,
 		Reachable:      m.Reachable,
+		StatusTimedOut: m.StatusTimedOut,
 		RepoAdapters:   m.RepoAdapters,
 		TodoCreationID: m.TodoCreationID,
 	}
+}
+
+// Reachability omits uncertain readings. Only an explicit negative entry supports an offline finding.
+func Reachability(list []assistantwire.Device, err error) map[string]bool {
+	if err != nil {
+		return nil
+	}
+	out := make(map[string]bool, len(list))
+	for _, d := range list {
+		if d.Reachable || !d.Online && !d.StatusTimedOut {
+			out[d.ID] = d.Reachable
+		}
+	}
+	return out
 }
 
 // IsInventoryTransient reports whether an inventory fetch failure is transient (such as a hub bus
@@ -49,6 +65,20 @@ func IsInventoryTransient(err error) bool {
 		return true
 	}
 	return botcard.IsInboundTransient(err)
+}
+
+// Find returns the device with the given ID from list, preserving any fetch error instead of
+// collapsing a failed inventory query into a missing device.
+func Find(list []assistantwire.Device, id string, fetchErr error) (assistantwire.Device, bool, error) {
+	if fetchErr != nil {
+		return assistantwire.Device{}, false, fetchErr
+	}
+	for _, d := range list {
+		if d.ID == id {
+			return d, true, nil
+		}
+	}
+	return assistantwire.Device{}, false, nil
 }
 
 // Lookup resolves machine id preferring an online/reachable in-process device before falling back
@@ -80,6 +110,9 @@ func Lookup(
 		return localDev, localOK, nil
 	}
 	list, err := fetch(ctx)
+	if apierr.NodeCode(err) == "timeout" || errors.Is(err, context.Canceled) {
+		return assistantwire.Device{}, false, fmt.Errorf("%w: %w", botcard.ErrDeviceInventoryUnavailable, err)
+	}
 	for _, d := range list {
 		if d.ID == id {
 			return d, true, nil
@@ -266,4 +299,23 @@ func ParseExtensionTrackKinds(
 		visit(item.ID, item.Title, item.Extension, item.Config)
 	}
 	return true
+}
+
+// ExtensionTrackKindInstallations indexes the manager-supplied installation generation of extension track kinds by
+// contributing extension and kind id. The manifest never supplies these fields; a missing entry leaves a new track
+// unbound and therefore denied to space tools and extension-origin session actions.
+func ExtensionTrackKindInstallations(raw []byte) map[string]string {
+	var items []struct {
+		ID           string `json:"id"`
+		Extension    string `json:"extension"`
+		Installation string `json:"installation"`
+	}
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil
+	}
+	out := make(map[string]string, len(items))
+	for _, item := range items {
+		out[item.Extension+"/"+item.ID] = item.Installation
+	}
+	return out
 }

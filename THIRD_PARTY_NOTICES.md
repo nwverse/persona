@@ -51,6 +51,10 @@ redrawn.
 | `kimi.svg` and `brand-kimi` | Kimi CLI, agent mark | Simple Icons 16.36.0 `kimi.svg` (CC0 for the file) | Moonshot AI's trademark |
 | `copilot.svg` and `brand-copilot` | GitHub Copilot, agent mark | Simple Icons 16.36.0 `githubcopilot.svg` (CC0 for the file) | GitHub's logo usage terms |
 | `web/src/ui/brands/trae.svg`, `brand-trae`, `brand_trae.xml` | TRAE, agent mark | Simple Icons `trae.svg` (CC0) in official green (`trae-color.svg`, Lobe Icons; light/dark paired) | TRAE's trademark |
+| `web/src/ui/brands/zhipu.svg` | Zhipu GLM, model provider mark in the web client | Lobe Icons 1.107.0 `zhipu-color.svg` (MIT license below; viewBox cropped to the mark) | Zhipu AI's trademark |
+| `web/src/ui/brands/bailian.svg` | Alibaba Cloud Model Studio (Bailian), model provider mark in the web client | Lobe Icons 1.107.0 `bailian-color.svg` (MIT license below; viewBox cropped to the mark) | Alibaba Cloud's trademark |
+| `web/src/ui/brands/minimax.svg` | MiniMax, model provider mark in the web client | Lobe Icons 1.107.0 `minimax-color.svg` (MIT license below; viewBox cropped to the mark) | MiniMax's trademark |
+| `web/src/ui/brands/volcengine.svg` | Volcengine Ark, model provider mark in the web client | Lobe Icons 1.107.0 `volcengine-color.svg` (MIT license below; viewBox cropped to the mark) | Volcengine's trademark |
 | `web/src/ui/engines/orca.svg`, `OrcaGlyph` in `CodingAgentAvatar.swift`, `engine_orca*.xml` | Orca hosting-engine badge | `github.com/stablyai/orca` (`docs/site/public/docs/logo.svg`, MIT license below) | Orca's trademark |
 | `web/src/ui/engines/herdr.svg`, `HerdrGlyph` in `CodingAgentAvatar.swift` | herdr hosting-engine badge | `github.com/herdrdev/herdr` (`assets/logo.svg`, Apache-2.0 license notice below; viewBox cropped to the mark) | Herdr's trademark |
 | `web/src/ui/engines/herdr-core.svg`, `HerdrAppRamGlyph` in `CodingAgentAvatar.swift` | Herdr App hosting-engine badge | `github.com/herdrdev/herdr-app` (`assets/icons/herdr-ui-icon-clean.svg`, Apache-2.0 license notice below; ram path from `github.com/herdrdev/herdr`, monochrome cutout framing) | Herdr's trademark |
@@ -263,7 +267,7 @@ beside it.
 | Manrope | `android/core/designsystem/src/main/res/font/manrope.ttf` | Copyright 2018 The Manrope Project Authors (https://github.com/googlefonts/manrope) | `android/core/designsystem/src/main/assets/licenses/OFL-manrope.txt` |
 | Sora | `android/core/designsystem/src/main/res/font/sora.ttf` | Copyright 2019 The Sora Project Authors (https://github.com/sora-xor/sora-font) | `android/core/designsystem/src/main/assets/licenses/OFL-sora.txt` |
 | Unbounded (the website) | `site/public/fonts/unbounded-latin-800-normal.woff2` | Copyright 2022 The Unbounded Project Authors (https://github.com/googlefonts/unbounded) | `site/public/fonts/OFL-Unbounded.txt` |
-| Noto Serif CJK SC Bold (the website's headlines, a subset made by `scripts/assets/make_site_assets.py`) | `site/public/fonts/persona-serif.woff` | Copyright 2017-2022 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source' (https://github.com/notofonts/noto-cjk) | `site/public/fonts/OFL-NotoSerifCJK.txt` |
+| Noto Serif CJK SC Bold (the website's headlines, a subset made by `scripts/assets/make_site_assets.py`) | `site/public/fonts/persona-serif.woff2` | Copyright 2017-2022 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source' (https://github.com/notofonts/noto-cjk) | `site/public/fonts/OFL-NotoSerifCJK.txt` |
 
 ## KaTeX, Mermaid and Phosphor Icons
 
@@ -676,7 +680,7 @@ open. No code is copied for those. The "on another computer" arc on an Agent's m
 `web/src/ui/AgentMark.tsx`) takes its path and placement from cindy's `components/icons/RemoteSourceMark.tsx`.
 
 The handoff note an Agent session's conversation carries when it switches between Claude Code and Codex
-(`server/internal/node/engine_handoff_build.go`, read by `server/internal/node/engine_handoff.go`, with its words in
+(`server/internal/node/agentexec/modelswitch/handoff.go`, read by `server/internal/node/engine_handoff.go`, with its words in
 `server/internal/prompts/agents/engine_handoff.md`, `engine_handoff_command.md` and `engine_handoff_speaker.md`) is
 ported from cindy's `apps/desktop/src/main/maker-ipc/agentHandoff.ts` with changes: the same sections, framing and
 bounds (the work ledger, the index of earlier turns, the latest turns word for word, the 16000-character cap), read
@@ -719,3 +723,28 @@ what a model costs depends on the provider, plan and prompt size that serve it (
 ## Orca and T3 Code
 
 The hosting-engine badge vector shapes derived from Orca (`github.com/stablyai/orca`) and T3 Code (`github.com/pingdotgg/t3code`) are used under the MIT License (same terms as "Lobe Icons" above). Paseo (`github.com/getpaseo/paseo`), herdr (`github.com/herdrdev/herdr`), Herdr App (`github.com/herdrdev/herdr-app`), and Cindy (`github.com/makecindy/cindy`) artwork are used under the Apache License, Version 2.0 (terms under "cindy" above). Tern (`stencil.so/tern`) artwork remains subject to Stencil's trademark terms.
+
+## goja
+
+The in-process JavaScript sandbox (`server/internal/codemode/`) uses `github.com/dop251/goja`.
+
+https://github.com/dop251/goja
+
+MIT License
+
+Copyright (c) 2016 Dmitry Panov
+
+Copyright (c) 2012 Robert Krimen
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
+Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

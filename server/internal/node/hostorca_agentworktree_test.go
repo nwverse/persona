@@ -1,3 +1,5 @@
+//go:build !node_shard || node_host
+
 package node
 
 import (
@@ -5,42 +7,18 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
-	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
 )
 
 // A new Agent's own worktree on Orca (#17050): Orca makes it as a child of the worktree the folder is, Orca takes it
 // away again, and an SSH target's worktrees get no local actions. A fake Orca runtime (orcaWorktreeNode's, whose
 // worktree.create runs a real `git worktree add`) and a real temp repository; no test here talks to a real Orca.
-
-// orcaListed makes the fake list the source as the project's main checkout and the others as its children, as
-// Orca 1.4.277's worktree.ps does.
-func (w *orcaWorktreeFixture) orcaListed(children ...string) {
-	main := orcarttest.Worktree(w.src, w.repo, "refs/heads/dev")
-	main["isMainWorktree"], main["hostId"] = true, "local"
-	trees := []map[string]any{main}
-	for _, path := range children {
-		c := orcarttest.Worktree("repo1::"+path, path, "refs/heads/"+branchOfPath(path))
-		c["isMainWorktree"], c["hostId"], c["parentWorktreeId"] = false, "local", w.src
-		trees = append(trees, c)
-	}
-	w.o.SetWorktrees(trees...)
-}
-
-// branchOfPath is the branch the fake checked out at path (orcaWorktreeNode's worktree.create).
-func branchOfPath(path string) string {
-	out, err := git(context.Background(), path, "branch", "--show-current")
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(out)
-}
 
 // worktree.add on Orca asks Orca for a child of the folder's worktree, on persona/<the agent's name> from the
 // worktree's branch; the answer names the new worktree, and the first shell Orca opened in it is Persona's to close.
@@ -148,6 +126,21 @@ func TestOrcaAgentWorktreeFallsBackToGit(t *testing.T) {
 	}
 }
 
+func TestOrcaAgentRemovalDoesNotFallBackToGitOnPartialCatalog(t *testing.T) {
+	w := orcaWorktreeNode(t)
+	a, err := w.n.worktreeAdd(t.Context(), "", w.repo, "", "Keep this")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.o.Handle("worktree.ps", func(map[string]any) any {
+		return map[string]any{"worktrees": []any{}, "truncated": true, "totalCount": 2}
+	})
+	_, err = w.n.worktreeRemove(t.Context(), "", a.Path, false, false)
+	if refusalCode(err) != "worktree_failed" || w.o.Count("worktree.rm") != 0 || branchOf(t, a.Path) != a.Branch {
+		t.Fatalf("failed inventory must preserve checkout: %v", err)
+	}
+}
+
 // Closing the Agent: an Orca worktree is Persona's to remove wherever Orca's workspace folder is, and Orca removes it
 // (worktree.rm), keeping the branch unless asked, after the usual guards; an Orca that cannot be told to keep the branch
 // leaves it to git, as before.
@@ -182,7 +175,7 @@ func TestOrcaAgentWorktreeRemovedThroughOrca(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(a.Path, "scratch.txt"), []byte("x\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.n.worktreeRemove(ctx, "", a.Path, false, false); codeOf(err) != "worktree_dirty" || len(removed) != 0 {
+	if _, err := w.n.worktreeRemove(ctx, "", a.Path, false, false); refusalCode(err) != "worktree_dirty" || len(removed) != 0 {
 		t.Fatalf("with a change: %v (%d removals)", err, len(removed))
 	}
 	if err := os.Remove(filepath.Join(a.Path, "scratch.txt")); err != nil {
@@ -190,13 +183,13 @@ func TestOrcaAgentWorktreeRemovedThroughOrca(t *testing.T) {
 	}
 	// an agent still in it
 	w.n.mu.Lock()
-	w.n.agents["live"] = host.Agent{Agent: "claude", Cwd: a.Path, AgentStatus: proto.StatusWorking}
+	seedLiveAgent(w.n, "live", host.Agent{Agent: "claude", Cwd: a.Path, AgentStatus: proto.StatusWorking})
 	w.n.mu.Unlock()
-	if _, err := w.n.worktreeRemove(ctx, "", a.Path, false, false); codeOf(err) != "worktree_in_use" || len(removed) != 0 {
+	if _, err := w.n.worktreeRemove(ctx, "", a.Path, false, false); refusalCode(err) != "worktree_in_use" || len(removed) != 0 {
 		t.Fatalf("in use: %v", err)
 	}
 	w.n.mu.Lock()
-	delete(w.n.agents, "live")
+	deleteLiveAgent(w.n, "live")
 	w.n.mu.Unlock()
 
 	r, err := w.n.worktreeRemove(ctx, "", a.Path, false, false)

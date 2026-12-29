@@ -46,6 +46,34 @@ export interface FoldAdaptiveLayout {
   readonly cardColumns: number;
 }
 
+export const NARROW_STACK_MAX_WIDTH_VP = 560;
+/** Minimum chat pane width on vertical-hinge book mode (`book_half_open`) so the chat/inspector seam aligns cleanly to the 50% physical crease without starving the composer (`>= Tokens.composerNarrowActions`). */
+export const BOOK_HALF_OPEN_DETAIL_MIN_VP = 280;
+
+/**
+ * Snaps the Live Inspector width on half-folded vertical-hinge book mode (`book_half_open`,
+ * e.g. Mate X7 at 736vp / 707vp) to the physical 50% hinge midpoint so the chat column and
+ * composer never straddle the fold crease, while safely clamping to valid pane bounds.
+ */
+export function resolveBookModeInspectorWidthVp(
+  windowWidthVp: number,
+  railWidthVp: number = 64,
+  detailMinVp: number = BOOK_HALF_OPEN_DETAIL_MIN_VP,
+  inspectorMinVp: number = 240,
+  inspectorMaxVp: number = 640
+): number {
+  const winW = Number.isFinite(windowWidthVp) && windowWidthVp > 0 ? Math.floor(windowWidthVp) : 0;
+  if (winW <= 0) return 352;
+  const rail = Number.isFinite(railWidthVp) && railWidthVp > 0 ? Math.round(railWidthVp) : 64;
+  const chatMin = Number.isFinite(detailMinVp) && detailMinVp > 0 ? Math.round(detailMinVp) : BOOK_HALF_OPEN_DETAIL_MIN_VP;
+  const minInsp = Number.isFinite(inspectorMinVp) && inspectorMinVp > 0 ? Math.round(inspectorMinVp) : 240;
+  const maxInsp = Number.isFinite(inspectorMaxVp) && inspectorMaxVp >= minInsp ? Math.floor(inspectorMaxVp) : 640;
+  const maxAllowed = Math.min(maxInsp, Math.max(0, winW - rail - chatMin));
+  if (maxAllowed < minInsp) return maxAllowed;
+  const hingeHalf = Math.floor(winW / 2);
+  return Math.max(minInsp, Math.min(maxAllowed, hingeHalf));
+}
+
 // HarmonyOS API 26 `display.FoldStatus` values
 export const FOLD_STATUS_UNKNOWN = 0;
 export const FOLD_STATUS_EXPANDED = 1;
@@ -65,6 +93,41 @@ export const FOLD_DISPLAY_MODE_MAIN = 2;
 export const FOLD_DISPLAY_MODE_SUB = 3;
 export const FOLD_DISPLAY_MODE_COORDINATION = 4;
 export const FOLD_DISPLAY_MODE_GLOBAL_FULL = 5;
+
+export const ALL_FOLD_STATUSES: readonly number[] = [
+  FOLD_STATUS_UNKNOWN,
+  FOLD_STATUS_EXPANDED,
+  FOLD_STATUS_FOLDED,
+  FOLD_STATUS_HALF_FOLDED,
+  FOLD_STATUS_EXPANDED_WITH_SECOND_EXPANDED,
+  FOLD_STATUS_FOLDED_WITH_SECOND_EXPANDED,
+  FOLD_STATUS_HALF_FOLDED_WITH_SECOND_EXPANDED,
+  FOLD_STATUS_EXPANDED_WITH_SECOND_HALF_FOLDED,
+  FOLD_STATUS_FOLDED_WITH_SECOND_HALF_FOLDED,
+  FOLD_STATUS_HALF_FOLDED_WITH_SECOND_HALF_FOLDED
+];
+
+export const ALL_FOLD_DISPLAY_MODES: readonly number[] = [
+  FOLD_DISPLAY_MODE_UNKNOWN,
+  FOLD_DISPLAY_MODE_FULL,
+  FOLD_DISPLAY_MODE_MAIN,
+  FOLD_DISPLAY_MODE_SUB,
+  FOLD_DISPLAY_MODE_COORDINATION,
+  FOLD_DISPLAY_MODE_GLOBAL_FULL
+];
+
+export type TriFoldScreenTier = 'single' | 'dual' | 'triple';
+
+export interface TriFoldMatrixDescriptor {
+  readonly foldStatus: number;
+  readonly foldDisplayMode: number;
+  readonly screenTier: TriFoldScreenTier;
+  readonly posture: FoldPostureKind;
+  readonly hingeCount: number;
+  readonly activeHingeHalfFolded: boolean;
+  readonly preservesInspector: boolean;
+  readonly supportsDualSplitMemory: boolean;
+}
 
 export function isHalfFoldedStatus(foldStatus: number): boolean {
   return (
@@ -90,7 +153,7 @@ export function isTriFoldAngledStatus(foldStatus: number): boolean {
 
 export function widthClassFromBreakpoint(bp: number): FoldWidthClass {
   // ArkUI WidthBreakpoint: 0=XS, 1=SM, 2=MD, 3=LG, 4=XL
-  if (bp <= 0) return 'xs';
+  if (!Number.isFinite(bp) || bp <= 0) return 'xs';
   if (bp === 1) return 'sm';
   if (bp === 2) return 'md';
   if (bp === 3) return 'lg';
@@ -99,8 +162,13 @@ export function widthClassFromBreakpoint(bp: number): FoldWidthClass {
 
 export function classifyFoldPosture(input: FoldPostureInput): FoldPostureKind {
   const width = Number.isFinite(input.windowWidthVp) ? Math.max(0, input.windowWidthVp) : 0;
+  // Zero is the SDK's unmeasured sentinel (coordination mode can arrive first).
+  // A corrupt sample, unlike that sentinel, must never opt into a wide layout.
+  if (!Number.isFinite(input.windowWidthVp) || input.windowWidthVp < 0) {
+    return input.isFoldable ? 'cover' : 'straight';
+  }
   // Narrow split-screen or floating windows must stay compact stack even when hardware reports tri-fold.
-  if (width > 0 && width < 560) {
+  if (width > 0 && width < NARROW_STACK_MAX_WIDTH_VP) {
     return input.isFoldable ? 'cover' : 'straight';
   }
   if (input.isFoldable && isTriFoldAngledStatus(input.foldStatus) && width >= 820) {
@@ -110,7 +178,7 @@ export function classifyFoldPosture(input: FoldPostureInput): FoldPostureKind {
     if (input.nativeHoverAvailable) {
       return 'hover_tabletop';
     }
-    if (width >= 560) {
+    if (width >= NARROW_STACK_MAX_WIDTH_VP) {
       return 'book_half_open';
     }
   }
@@ -127,6 +195,13 @@ export function classifyFoldPosture(input: FoldPostureInput): FoldPostureKind {
   }
   if (input.isFoldable) {
     if (
+      (input.foldStatus === FOLD_STATUS_FOLDED_WITH_SECOND_EXPANDED ||
+        input.foldDisplayMode === FOLD_DISPLAY_MODE_COORDINATION) &&
+      (width === 0 || width >= NARROW_STACK_MAX_WIDTH_VP)
+    ) {
+      return 'dual_unfolded';
+    }
+    if (
       width === 0 &&
       (input.foldStatus === FOLD_STATUS_FOLDED ||
         input.foldDisplayMode === FOLD_DISPLAY_MODE_MAIN ||
@@ -138,6 +213,40 @@ export function classifyFoldPosture(input: FoldPostureInput): FoldPostureKind {
   }
   if (input.widthClass === 'md' && width >= 640) return 'dual_unfolded';
   return 'straight';
+}
+
+const DUAL_AXIS_FOLD_STATUSES: ReadonlySet<number> = new Set<number>([
+  FOLD_STATUS_EXPANDED_WITH_SECOND_EXPANDED,
+  FOLD_STATUS_FOLDED_WITH_SECOND_EXPANDED,
+  FOLD_STATUS_HALF_FOLDED_WITH_SECOND_EXPANDED,
+  FOLD_STATUS_EXPANDED_WITH_SECOND_HALF_FOLDED,
+  FOLD_STATUS_FOLDED_WITH_SECOND_HALF_FOLDED,
+  FOLD_STATUS_HALF_FOLDED_WITH_SECOND_HALF_FOLDED
+]);
+
+/**
+ * Produces a complete diagnostic descriptor across all 10 API 26 `display.FoldStatus` values
+ * and all 6 `display.FoldDisplayMode` values for Mate XT / Mate X7 / Mate 90 Pro layouts.
+ * `screenTier` reflects the adaptive pane layout tier (`single` / `dual` / `triple`).
+ */
+export function resolveTriFoldMatrixEntry(input: FoldPostureInput): TriFoldMatrixDescriptor {
+  const layout = resolveFoldLayout(input);
+  const screenTier: TriFoldScreenTier = (layout.posture === 'trifold_unfolded' || layout.posture === 'trifold_angled')
+    ? 'triple'
+    : (layout.navigationMode === 'split' ? 'dual' : 'single');
+  const dualAxis = DUAL_AXIS_FOLD_STATUSES.has(input.foldStatus) ||
+    input.foldDisplayMode === FOLD_DISPLAY_MODE_GLOBAL_FULL;
+  const hingeCount = !input.isFoldable ? 0 : (dualAxis ? 2 : 1);
+  return {
+    foldStatus: input.foldStatus,
+    foldDisplayMode: input.foldDisplayMode,
+    screenTier,
+    posture: layout.posture,
+    hingeCount,
+    activeHingeHalfFolded: input.isFoldable && isHalfFoldedStatus(input.foldStatus),
+    preservesInspector: layout.supportsInspector,
+    supportsDualSplitMemory: layout.navigationMode === 'split'
+  };
 }
 
 /**
@@ -192,11 +301,14 @@ export function resolveFoldLayout(input: FoldPostureInput): FoldAdaptiveLayout {
     };
   }
 
-  if (posture === 'dual_unfolded' || posture === 'book_half_open' || (hoverMode && width >= 600)) {
+  if (posture === 'dual_unfolded' || posture === 'book_half_open' || (hoverMode && width >= NARROW_STACK_MAX_WIDTH_VP)) {
     // Mate X7 unfolded (~707vp) and Mate XT 2-screen (~680vp):
     // True HarmonyOS dual-pane split (master 268vp + live detail 439vp) with toggleable inspector.
-    // When half-folded as a book, align the split to the 50% hinge crease.
-    const masterWidth = posture === 'book_half_open'
+    // When half-folded as a book, 2-pane uses up to 48% (344vp cap) for master while 3-pane snaps
+    // the chat/inspector seam cleanly to the physical 50% vertical hinge crease.
+    const isBook = posture === 'book_half_open';
+    const masterMax = width === 0 ? 360 : Math.min(360, Math.round(width * 0.48), Math.floor(width) - 320);
+    const masterWidth = isBook
       ? Math.min(344, Math.round(width * 0.48))
       : width >= 760
         ? 296
@@ -205,14 +317,17 @@ export function resolveFoldLayout(input: FoldPostureInput): FoldAdaptiveLayout {
       posture: posture,
       navigationMode: 'split',
       isFoldableSplit: input.isFoldable,
-      masterWidth: masterWidth,
-      masterMin: 244,
-      masterMax: Math.min(360, Math.round(width * 0.48)),
-      detailMin: 320,
-      supportsInspector: width >= 660,
+      masterWidth: Math.min(masterWidth, masterMax),
+      masterMin: Math.min(244, masterMax),
+      masterMax: masterMax,
+      detailMin: isBook ? BOOK_HALF_OPEN_DETAIL_MIN_VP : 320,
+      // Keep capability through small resizes of an open foldable. The pane
+      // budget already hides it when rail + chat + inspector cannot fit;
+      // dropping capability here also clears the workstation's open intent.
+      supportsInspector: input.isFoldable ? width >= NARROW_STACK_MAX_WIDTH_VP : width >= 660,
       autoShowInspector: false,
       collapseRailForInspector: true,
-      inspectorWidth: 268,
+      inspectorWidth: isBook ? resolveBookModeInspectorWidthVp(width) : 268,
       readingMaxWidth: 720,
       hoverMode: hoverMode,
       cardColumns: 2
@@ -246,7 +361,7 @@ export function resolveFoldLayout(input: FoldPostureInput): FoldAdaptiveLayout {
 export function compactTreeInset(level: number, windowWidthVp: number, controlScale: number): number {
   const clamped = Math.max(0, Math.min(3, Math.floor(level)));
   const scale = Number.isFinite(controlScale) && controlScale > 0 ? controlScale : 1;
-  if (windowWidthVp > 0 && windowWidthVp < 560) {
+  if (windowWidthVp > 0 && windowWidthVp < NARROW_STACK_MAX_WIDTH_VP) {
     // 14, 18, 22, 28 vp (vs legacy 14, 36, 58, 80 vp — saves 36vp on session rows!)
     const compactSteps: number[] = [14, 18, 22, 28];
     return Math.round(compactSteps[clamped] * Math.min(scale, 1.15));
@@ -261,29 +376,80 @@ export interface HoverSplitGeometry {
   readonly bottomPaneHeightVp: number;
 }
 
+export interface FoldCreaseRect {
+  readonly left: number;
+  readonly top: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface HorizontalFoldCrease {
+  readonly valid: boolean;
+  readonly isHorizontal: boolean;
+  readonly topPx: number;
+  readonly heightPx: number;
+}
+
 /**
- * Computes crease-aware top/bottom split heights for half-folded hover tabletop mode.
- * Returns `active: false` unless both the upper reading pane (>= 180vp) and lower control deck
- * (>= 140vp) fit cleanly on either side of the physical hinge crease.
+ * Validates fold crease rectangles and selects the widest horizontal hinge crease (`width >= height`).
+ * Returns `isHorizontal: false` when only vertical book-fold creases exist so top/bottom hover
+ * tabletop splitting never activates on a side-by-side hinge.
  */
+export function selectHorizontalFoldCrease(
+  rects: readonly FoldCreaseRect[] | undefined | null
+): HorizontalFoldCrease {
+  if (!Array.isArray(rects) || rects.length === 0) {
+    return { valid: false, isHorizontal: false, topPx: 0, heightPx: 0 };
+  }
+  let best: FoldCreaseRect | null = null;
+  for (let i = 0; i < rects.length; i++) {
+    const r = rects[i];
+    if (
+      !r ||
+      !Number.isFinite(r.left) ||
+      !Number.isFinite(r.top) ||
+      !Number.isFinite(r.width) ||
+      !Number.isFinite(r.height) ||
+      r.left < 0 || r.top < 0 ||
+      !Number.isFinite(r.left + r.width) || !Number.isFinite(r.top + r.height) ||
+      r.width <= 0 ||
+      r.height <= 0
+    ) {
+      return { valid: false, isHorizontal: false, topPx: 0, heightPx: 0 };
+    }
+    if (r.width >= r.height && (best === null || r.width > best.width)) {
+      best = r;
+    }
+  }
+  if (best === null) {
+    return { valid: true, isHorizontal: false, topPx: 0, heightPx: 0 };
+  }
+  return { valid: true, isHorizontal: true, topPx: best.top, heightPx: best.height };
+}
+
+/** Round both edges outwards. A fractional top must not expose the last pixel
+ * of the hinge. Even when the deck cannot fit, overlays need the physical band. */
+export function clampHoverCrease(windowHeightVp: number, creaseTopVp: number, creaseHeightVp: number): HoverSplitGeometry {
+  const height = Number.isFinite(windowHeightVp) ? Math.max(0, Math.floor(windowHeightVp)) : 0;
+  if (!Number.isFinite(creaseTopVp) || creaseTopVp < 0 || creaseTopVp >= height ||
+      !Number.isFinite(creaseHeightVp) || creaseHeightVp <= 0) {
+    return { active: false, topPaneHeightVp: height, creaseBandVp: 0, bottomPaneHeightVp: 0 };
+  }
+  const top = Math.floor(creaseTopVp);
+  const end = Math.min(height, Math.max(top + 12, Math.ceil(creaseTopVp + creaseHeightVp)));
+  return { active: true, topPaneHeightVp: top, creaseBandVp: end - top, bottomPaneHeightVp: height - end };
+}
+
+/** Require a usable reading pane and control deck before enabling the split. */
 export function resolveHoverSplitGeometry(
   windowHeightVp: number,
   creaseTopVp: number,
   creaseHeightVp: number
 ): HoverSplitGeometry {
-  if (
-    !Number.isFinite(windowHeightVp) ||
-    !Number.isFinite(creaseTopVp) ||
-    !Number.isFinite(creaseHeightVp) ||
-    windowHeightVp <= 0 ||
-    creaseTopVp < 180 ||
-    creaseHeightVp <= 0
-  ) {
-    return { active: false, topPaneHeightVp: 0, creaseBandVp: 0, bottomPaneHeightVp: 0 };
-  }
-  const topPaneHeightVp = Math.floor(creaseTopVp);
-  const creaseBandVp = Math.max(12, Math.ceil(creaseHeightVp));
-  const bottomPaneHeightVp = Math.floor(windowHeightVp - topPaneHeightVp - creaseBandVp);
+  const band = clampHoverCrease(windowHeightVp, creaseTopVp, creaseHeightVp);
+  const topPaneHeightVp = band.topPaneHeightVp;
+  const creaseBandVp = band.creaseBandVp;
+  const bottomPaneHeightVp = band.bottomPaneHeightVp;
   if (topPaneHeightVp < 180 || bottomPaneHeightVp < 140) {
     return { active: false, topPaneHeightVp: 0, creaseBandVp: 0, bottomPaneHeightVp: 0 };
   }
@@ -417,4 +583,34 @@ export function deduplicateAgentPlace(title: string, place: string): string {
     .filter((part: string) => !!part);
 
   return dotParts.join(' · ');
+}
+
+/** Canonical reading column widths matching iOS #45424 (`ChatView.swift`). */
+export const READABLE_WIDTH_VP = 760;
+export const DUO_READABLE_WIDTH_VP = 880;
+export const WIDE_READABLE_WIDTH_VP = 1024;
+
+/**
+ * Wide Width (1024 vp) only applies on regular non-phone screens (tablet / wide unfolded canvas).
+ * Slab phones and foldable cover screens stay at or below `DUO_READABLE_WIDTH_VP` (880 vp), so
+ * showing the Wide Width toggle on phones would be a dead no-op.
+ */
+export function showsWideWidthToggle(isRegular: boolean, isPhone: boolean): boolean {
+  return isRegular && !isPhone;
+}
+
+/**
+ * Resolves the effective reading column maximum width in vp, enabling `WIDE_READABLE_WIDTH_VP`
+ * only when the layout supports the toggle and the user opted in.
+ */
+export function resolveReadingMaxWidth(
+  baseMaxVp: number,
+  isRegular: boolean,
+  isPhone: boolean,
+  wideEnabled: boolean
+): number {
+  if (wideEnabled && showsWideWidthToggle(isRegular, isPhone)) {
+    return Math.max(baseMaxVp, WIDE_READABLE_WIDTH_VP);
+  }
+  return baseMaxVp;
 }

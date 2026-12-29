@@ -4,6 +4,7 @@ package assistant
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/assistant/relayfold"
 	"slices"
 	"testing"
 	"time"
@@ -97,12 +98,12 @@ func TestALeadAHandoverWentIntoStartsItsPlans(t *testing.T) {
 			d.f.setItems(ownerItem("m-owner", quotedWords))
 			d.send(t, d.mainID, d.leaderID, `"text":"please fix the export","quote":"latest"`)
 			h := &d.s.handovers
-			h.mu.Lock()
-			for id, e := range h.m {
-				e.At = e.At.Add(-handoverMemory - time.Hour)
-				h.m[id] = e
+			h.Mu.Lock()
+			for id, e := range h.M {
+				e.At = e.At.Add(-relayfold.HandoverMemory - time.Hour)
+				h.M[id] = e
 			}
-			h.mu.Unlock()
+			h.Mu.Unlock()
 			d.setStatus("", "")
 			drainRelayTest(t, d.s, d.idle(d.leaderID))
 			d.f.setItems(received(t, d.f, d.mainID))
@@ -152,7 +153,7 @@ func TestAHandoverInDoubtHoldsTheTurnItOpened(t *testing.T) {
 	refuseSendsTo(d.f, d.leaderID, context.DeadlineExceeded) // written, then no answer in time
 	d.f.setItems(ownerItem("m-owner", quotedWords))
 	d.send(t, d.mainID, d.leaderID, `"text":"please fix the export","quote":"latest"`)
-	if e := onlyHandover(t, d.s); e.State != handoverQueued {
+	if e := onlyHandover(t, d.s); e.State != relayfold.HandoverQueued {
 		t.Fatalf("in doubt: %+v", e)
 	}
 	d.f.setItems(proto.Item{ID: "r1", Seq: 2, Role: "user", Kind: proto.KindText, Text: sent,
@@ -182,8 +183,8 @@ func TestARefusedHandoverLeavesNoMark(t *testing.T) {
 			}
 			refuseSendsTo(d.f, d.leaderID, &rpc.Error{Code: proto.CodeNodeOutdated, Message: "update Persona on this computer"})
 			d.f.setItems(ownerItem("m-owner-2", "and the import as well"))
-			if res := d.tool(t, d.mainID, "conversation_send", `{"id":"`+d.leaderID+`","text":"and the import","quote":"latest"}`); !res.IsError {
-				t.Fatalf("the refused send went: %s", res.Content[0].Text)
+			if res := d.tool(t, d.mainID, "conversation_send", `{"id":"`+d.leaderID+`","text":"and the import","quote":"latest"}`); res.IsError || d.s.queuedFor(d.leaderID) != 1 {
+				t.Fatalf("the refused send: %s", res.Content[0].Text)
 			}
 			refuseSendsTo(d.f, d.leaderID, nil)
 			if got := d.s.handedOver(d.leaderID); got != before {
@@ -275,7 +276,7 @@ func TestAContinuationStartsTheCurrentRelayedWordsAtOnce(t *testing.T) {
 		t.Fatal("the original plan on the owner's direct words waits for Start")
 	}
 	todo := onlyTodo(d.s)
-	before, ok := d.s.briefOfTodo(todo.ID)
+	before, ok := d.s.tbriefs.OfTodo(d.s, todo.ID)
 	if !ok || before.Request == nil || before.Request.MessageID != "m-earlier" {
 		t.Fatalf("original brief = %+v", before)
 	}
@@ -299,7 +300,7 @@ func TestAContinuationStartsTheCurrentRelayedWordsAtOnce(t *testing.T) {
 	if continued == nil || !continued.Tasks[0].UserRequested {
 		t.Fatalf("continuation = %+v", continued)
 	}
-	after, ok := d.s.briefOfTodo(todo.ID)
+	after, ok := d.s.tbriefs.OfTodo(d.s, todo.ID)
 	if !ok || after.ID != before.ID || after.Request == nil || after.Request.MessageID != before.Request.MessageID {
 		t.Fatalf("continuation replaced the original brief: before %+v, after %+v", before, after)
 	}
@@ -342,6 +343,22 @@ func TestWhatStillWaitsWithTheHandOverMark(t *testing.T) {
 		d.f.setItems(taskReport())
 		if d.planIn(t, d.leaderID, map[string]any{"user_requested": false, "owner_step": step}) {
 			t.Fatalf("a marked lead's %s task started without the owner's Start", step)
+		}
+	}
+}
+
+func TestLegacyWriterRefusalReleasesOnlyNewHandover(t *testing.T) {
+	for _, before := range []bool{false, true} {
+		d := newStartRuleHarness(t, nil)
+		stopHolds(t, d.s)
+		if before {
+			d.handOver(t)
+		}
+		refuseSendsTo(d.f, d.leaderID, &rpc.Error{Code: "-32600", Message: "codex: thread example already has an active writer"})
+		d.f.setItems(ownerItem("m-owner-2", "and the import as well"))
+		d.send(t, d.mainID, d.leaderID, `"text":"and the import","quote":"latest"`)
+		if d.s.handedOver(d.leaderID) != before || d.s.queuedFor(d.leaderID) != 1 {
+			t.Fatalf("writer refusal changed prior hold=%v or lost queued handover", before)
 		}
 	}
 }

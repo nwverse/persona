@@ -13,8 +13,8 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/host"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
-	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
 )
 
 func (n *Node) worktreeAdd(ctx context.Context, kind, cwd, branch, nameHint string) (proto.WorktreeAdded, error) {
@@ -140,7 +140,11 @@ func (n *Node) worktreeRemove(ctx context.Context, kind, path string, deleteBran
 	var forget func()
 	if h, _ := n.hostOfKind(kind); h != nil {
 		if o, ok := h.(*orcaHost); ok {
-			if w := o.agentWorktreeAt(ctx, st.Path); w != nil {
+			w, lookupErr := o.AgentWorktreeAt(ctx, st.Path)
+			if lookupErr != nil {
+				return res, refusal("worktree_failed", lookupErr.Error(), nil)
+			}
+			if w != nil {
 				if project := o.orcaProjectRootAt(ctx, w); project != "" {
 					if len(w.ChildWorktreeIDs) > 0 {
 						return res, refusal("worktree_failed", composerError(ctx, "children").Error(), nil)
@@ -168,18 +172,22 @@ func (n *Node) agentRunsIn(dir string) bool {
 
 // agentRunningIn returns a live agent's session id and directory when it runs in dir or inside it.
 func (n *Node) agentRunningIn(dir string) (string, string, bool) {
+	id, cwd, _ := n.workspaceAgent(dir)
+	return id, cwd, cwd != ""
+}
+
+func (n *Node) workspaceAgent(dir string) (string, string, string) {
 	d := realPath(filepath.Clean(dir))
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	for id, a := range n.agents {
+	agents := n.panes.View().AgentsSnapshot()
+	for id, a := range agents {
 		if a.AgentStatus == proto.StatusOffline {
 			continue
 		}
 		for _, cwd := range []string{a.Cwd, a.ForegroundCwd} {
 			if cwd != "" && within(realPath(filepath.Clean(cwd)), d) {
-				return id, cwd, true
+				return id, cwd, firstOf(a.Name, a.Title)
 			}
 		}
 	}
-	return "", "", false
+	return "", "", ""
 }

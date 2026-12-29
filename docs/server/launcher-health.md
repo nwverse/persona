@@ -13,6 +13,10 @@ checks consistent with its normal sessions when the node's SSH login shell has d
 The node passes the existing check prompt and a temporary workspace, removes that workspace afterward, and preserves
 runtime errors. Shell launchers, managed launchers and older runtimes keep their existing shell-based checks.
 
+When the devices manager's check context ends, it sends `rpc.cancel` for that request to the node. The node
+forwards cancellation to the runtime so it can stop the probe and clean up without waiting for its own
+deadline. A check can make a model request, so it still uses the ordinary device call route (#48971).
+
 - It reuses "Test availability" (`docs/integrations/launchers.md`): the node's `launchers.check` runs `claude -p … --max-turns 1` / `codex exec` once in an empty directory, with a 90-second timeout, spending a few tokens.
 - **The check leaves nothing behind** (#2959): it runs with `--no-session-persistence` (Codex: `--ephemeral`), and removes the empty projects directory Claude Code keeps for its temp directory even so; a CLI without the flag is retried without it. A check a hundred times a day used to leave that many transcripts, filling the 80 newest offline sessions the session list keeps and pushing the user's Agents out of it. The list also skips the check's transcripts on its own — its temp directory is gone, which is what tells them from the user's own work in a directory with a similar name (an older node's name included) — and only sessions it lists count toward the 80: one in a blocked directory or a wordless probe no longer takes a slot.
 - **Interactive-readiness pre-check for Claude** (#2018): before spending that request, the node reads `hasCompletedOnboarding` from Claude Code's global config (`.claude.json`, located by Claude Code's own rule, including a `CLAUDE_CONFIG_DIR` the login shell exports).
@@ -54,6 +58,7 @@ runtime errors. Shell launchers, managed launchers and older runtimes keep their
   The main chat's conversations count as well (they run the computer's launcher under the same sign-in). Each turn a background task wakes meets the same limit again; it is recorded once.
 - Stored in the settings key `launchers.health` (Postgres), one entry per computer × launcher: success / failure, error text (redacted, truncated), error category,
   check time, consecutive failure count, repair log, state. It survives hub restarts.
+- **A `model_route` failure blocks its model, not the launcher** (#35897): the record keeps the model that could not be routed (`route_model`, from the result's model or the words after `Unknown model ID:`). A start that names another model (an explicit model, a preset's model) passes the health gates (`Component.LauncherUnusableFor`, `LauncherUnusableNowFor`, the launch resolver's unhealthy flags, the presets' `unavailable`), and the model's known aliases on the launcher count as that model. A start on the launcher's default, which is what a check runs, a failure that names no model, a second different model that cannot be routed, and every other kind (sign-in, the process, the channel) still block the whole launcher.
 - **Clean error text** (`internal/textfmt`): the check's output and a start's error arrive with the terminal's colour codes and prompt records (iTerm2 shell integration,
   zsh's `PROMPT_SP`) and with the shell's own startup noise (a gitstatus restart line, `Console output during zsh initialization`). The node strips the escapes before anything
   reads the text, then redacts and summarizes it to its error line, so a URL or IP that an escape wrapped is still redacted and the category is read off the error, not off a banner
@@ -175,7 +180,10 @@ local sign-in, nothing broken, so it is never `failing`, never repaired and neve
 an explicit sign-in check found it signed out within the last hour (`LauncherHealth.SignedOut`, `HealthSignedOutTrust`):
 the node's zero-model sign-in pre-check (`claude auth status --json`, Codex's login status, Antigravity's token file; a
 check's `not_logged_in` flag; Codex's login status only for an OpenAI model provider, since it knows nothing of a custom
-provider's `env_key` or `auth` command, #32720) or a start the node refused by code (`claude_not_logged_in`, `codex_not_logged_in`). The
+provider's `env_key` or `auth` command, #32720), a start the node refused by code (`claude_not_logged_in`, `codex_not_logged_in`),
+or a native launcher's `model.run` RPC refused by the node with `model_run_logged_out` (#41475). Model configuration
+shows this confirmed state for API purposes on that computer and launcher. A successful later run clears the sign-in
+record. Neither result supersedes a newer check, and an error inferred from answer text never confirms sign-out. The
 check's time is kept with the records (`signed_out` in the stored book), never on the wire. A `not_logged_in` read off
 an error's words alone (a turn's or a start's "Not logged in · Please run /login", an older node's check) hides nothing
 and keeps no work off the channel until such a check confirms it, and a check that cannot tell (a timeout, a CLI too old
@@ -363,7 +371,7 @@ limit of 50.0 GiB"). If the line is enabled and the sample carries no valid writ
 pinned one waits in the queue and is retried. It is the measured free space, not a reservation, so starts in flight do
 not lower it. Without the line (or on a computer explicitly opted out with `0`), nothing changes, and read-only disks are never listed.
 
-Dedicated-machine capability isolation is also optional (`machines.<id>.dedicated_capabilities`, empty by default; up to 16 trimmed, lowercased, deduplicated tags of at most 64 characters each, rejecting blank entries). A computer with non-empty `dedicated_capabilities` is skipped by automatic placement (including hub fallback), external scheduler assignments (`force_machine` does not bypass this kernel hard constraint), admission reroutes and fixed-refusal recommendations, health detours (including `agent_start`), machine/dispatch recommendations, and channel auto-selection unless the task requests at least one matching capability (case-insensitive intersection unlock) or explicitly targets that computer (directly via `machine` or by listing it in `placement_constraints.candidate_machines`). When no eligible computer remains, tasks stay queued with localized per-computer reasons. Shared computers with empty `dedicated_capabilities` keep their existing behavior.
+Dedicated-machine capability isolation is also optional (`machines.<id>.dedicated_capabilities`, empty by default; up to 16 trimmed, lowercased, deduplicated tags of at most 64 characters each, rejecting blank entries). A computer with non-empty `dedicated_capabilities` is skipped by automatic placement, external scheduler assignments (`force_machine` does not bypass this kernel hard constraint), admission reroutes and fixed-refusal recommendations, health detours (including `agent_start`), machine/dispatch recommendations, and channel auto-selection unless the task requests at least one matching capability (case-insensitive intersection unlock) or explicitly targets that computer (directly via `machine` or by listing it in `placement_constraints.candidate_machines`). When no eligible computer remains, tasks stay queued with localized per-computer reasons. Shared computers with empty `dedicated_capabilities` keep their existing behavior.
 
 Automatic placement ranking also accounts for reported free disk headroom alongside available memory and active
 workload (deprioritizing computers with tight or low free disk space behind healthy-disk hosts and breaking memory ties
@@ -388,7 +396,7 @@ resolved estimate as `free_slots` in `headroom`; the legacy ratio used by other 
 otherwise allowed to move: explicit `flexible` tasks and non-local tasks whose stored `machine_policy` is omitted.
 Explicit `fixed`, local-bound, Space, prepared and other pinned work never spills. On the spill-only path, a task that
 named a dedicated source computer is not moved to an ordinary computer; ordinary explicit-flexible rerouting keeps its
-existing rules. Dedicated target isolation, Hub exclusion, OS/capability, launcher, runtime-pool and directory checks still run.
+existing rules. Dedicated target isolation, `require_hub`, OS/capability, launcher, runtime-pool and directory checks still run.
 
 The persistence detail matters for older plans: plans saved before the omitted-policy distinction was introduced have
 `machine_policy: "fixed"` and therefore stay on their named machine under `on_refusal`. New non-local plans may store
@@ -644,6 +652,29 @@ When the manager releases a task, it checks the saved to-do while committing a l
 cancelled, or already linked task leaves the queue. If a restart or disconnect leaves the launch outcome unknown, the card asks the
 owner to check the computer and Persona does not replay the launch automatically.
 
+#### Bind an extension usage source
+
+`quota_pool.source` also takes a direct usage source that an installed extension contributes
+(`docs/extensions/extensions.md`, "Usage extensions"). Its ID is `extension:<extension>/<contribution>`: the
+extension's manifest `id` and the `id` of its `usage` item with `direct: true`. Each part has 1 to 32 characters from
+`a-z`, `0-9`, `_` and `-`, starting with a letter or digit.
+
+```json
+{"quota_pool": {"source": "extension:example-usage/team_pool", "provider": "claude"}}
+```
+
+`provider` is `claude`, `codex`, `antigravity` or `auto` (the launcher's own provider), and must match the provider the
+extension reports for the accounts. A channel's `quota` takes the same source and provider. Any other source with `:`, `/` or a
+space is refused.
+
+An extension source has no account list, so the 30-minute wait above does not apply to it: that wait
+supports `relay` sources only. Its accounts' windows feed the check before every plan task start instead
+(`docs/assistant/model-profiles.md`, "Plan task dispatch"). When every account of the provider has a fresh window at 100% use with
+a known reset, the task stays unstarted and reports the earliest recovery. It can start when any account has room, has no
+usable reading, or has an out-of-date one: more than 6 hours old, including one over 3 days old that the usage bars no
+longer list, or from a source whose last read failed. A launcher with no binding does not
+read the source, unless it uses the same gateway address as a bound one.
+
 ## Not done
 
 - An Agent that starts but fails on its first turn (the gateway rejecting the model name; `session.start` succeeded) is not recorded from the session; periodic checks find it. Only a usage limit with a known reset is recorded from the session.
@@ -656,13 +687,25 @@ Assistant model selection keeps subscription-exhausted launchers visible but uns
 
 An Antigravity quota failure is evidence about the answering model, not every model on that launcher. Health keeps exact model IDs as `model:<id>` limit keys, preserves each known reset, and never guesses shared tier membership. An older error without a model does not disable the entire Antigravity launcher. Estimated reset timestamps are display metadata only; neither passing that time nor a future estimate determines availability. Authentication and other launcher failures retain their existing behavior.
 
-The model-list response optionally supplies `unavailable_models` (model ID to reset timestamp, or null if unknown). Only those rows are disabled; the launcher and other models remain selectable. The same evidence guards model admission. A successful probe or settled idle reply corrects its answering model; it does not erase another model's known quota. Periodic recovery probes request the failed model explicitly. Sidebar quota defaults and collection are unchanged.
+The model-list response optionally supplies `unavailable_models` (model ID to reset timestamp, or null if unknown). Only those rows are disabled; the launcher and other models remain selectable, and dispatch health folding (`ExecDecl.foldDispatchHealth`) leaves the launcher usable for unaffected models. The same evidence guards model admission. A successful probe or settled idle reply corrects its answering model (and any cached catalog alias of the same model row); it does not erase another model's known quota. Periodic recovery probes request the failed model explicitly. Explicit task starts and main-chat sends that hit an active Antigravity per-model limit run one single-flight, model-targeted on-demand probe (`Component.ModelQuotaUnavailableNow`, #38518) once that model's evidence is at least 30 seconds (`HealthRecheckThrottle`) old, sharing the same 30-second throttle per `(machine, launcher, model)` so concurrent starts coalesce into one probe; a passing probe clears the model and admits the start, a renewed quota failure keeps the block and advances that model's cooldown, and a transient non-quota error keeps the cached block. Sidebar quota defaults and collection are unchanged.
 
 ### Antigravity quota cooldown
 
 Each failed model has a persisted cooldown: 5 minutes after its first quota failure, then 10, 20 and at most 30 minutes after subsequent failed probes. General health rounds skip it during cooldown and probe the earliest due model after expiry, even when general scans are disabled. The loop wakes at an earlier model cooldown boundary instead of adding another general five-minute tick. Actual completion still requires the computer to be online and the probe to finish. A successful probe or actual settled reply immediately clears that model's failure and backoff, including before an estimated reset or during cooldown. Other models' successes do not postpone it. Explicit user-requested tests remain available during cooldown.
 
 `resets_at` and per-model reset hints are estimates only: they neither hold a model until that date nor restore it at that date. Even a failure with an already-passed estimate remains evidence until a real success corrects it. Older records without cooldown metadata begin from their recorded check time; reading an old failed session does not restart its cooldown.
+
+A quota belongs to the account that used it up (#36260). The node folds the signed-in account into the native `agy` launcher's `quota_scope` (`server/internal/node/quota_scope.go`), so another OAuth account, or a switch between OAuth and a Gemini API key, changes the scope `launchers.list` reports. Each native Antigravity record remembers three things about the account:
+
+- `account_scope`: the account it last knew. This is the listed scope or, before any listing, the scope of the record's first evidence. A record stored before this field existed takes the native `quota_scope` it already carried. Evidence never moves it, because the node labels a republished old turn with the scope in force when it publishes it.
+- `account_seen_at`: the latest moment the hub knows that account was signed in. This is when the hub asked for a listing that named it, or the time of a usage-limit turn the hub read under that label.
+- `account_since`: the same moment for the account before. A turn no newer than it belongs to an earlier account, whatever scope it carries now.
+
+When the hub reads a list whose native scope differs from that account (`forgetPreviousAgyAccountQuota`), the switch happened after the previous account's `account_seen_at` and no later than this listing. The record takes the new account and scope, the old `account_seen_at` becomes `account_since`, and the record's revision advances, healthy or not, so a check that began before the switch cannot bring the previous account's answer in. A quota failure's model limits, resets and cooldowns are dropped, unless the new account met the limit itself: its evidence already carries the listed scope and is newer than `account_since`. Each model's success time is kept.
+
+A turn is an earlier account's (`earlierAgyAccountTurn`) when it is no newer than `account_since`, or when it carries another account's label and is no newer than `account_seen_at`. Such a turn neither restores a block nor counts as a live limit for automatic pulls (`QuotaRecoveredForSession`). A newer turn under the new label is the new account's own, even when the hub read it before the listing that showed the switch. A record whose account is unknown only learns the listed one, an unchanged account keeps its failures, and switching back does not bring an earlier account's failures back. Managed `agy@<id>` profiles already have a scope of their own.
+
+Two limits remain, because the node does not say which account ran a turn. When nothing dates the previous account (a record stored before `account_seen_at`, or one a check created since the last listing), `account_since` is the listing that showed the switch, and a limit the new account met before that listing is recorded only when it fails again. A turn of the previous account that the hub first reads after the switch, already relabelled and newer than `account_seen_at`, counts as the new account's.
 
 
 ### Manual quota query and recheck

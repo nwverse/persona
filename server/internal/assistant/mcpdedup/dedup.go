@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 const (
@@ -62,6 +63,7 @@ type Outcome struct {
 	err       error
 	retryable bool
 	uncertain bool
+	external  bool // the result is third-party content (ExternalData)
 }
 
 // Done constructs a terminal Outcome whose ToolResult is cached as done (when !IsError) or failed (when IsError).
@@ -148,10 +150,11 @@ type Deduper struct {
 	cleanupEvery time.Duration
 	logFn        func(string, ...any)
 
-	mu       sync.Mutex
-	inflight map[opKey]*flight
-	mem      *MemStore
-	started  bool
+	mu        sync.Mutex
+	inflight  map[opKey]*flight
+	mem       *MemStore
+	started   bool
+	codeWrite atomic.Bool
 }
 
 // New constructs a Deduper with optional overrides.
@@ -171,13 +174,16 @@ type flight struct {
 	outcome   Outcome
 	hasResult bool
 
-	mu          sync.Mutex
-	waiters     int
-	execCancel  context.CancelFunc
-	detachGrace time.Duration
-	detachTimer *time.Timer
-	detachGen   uint64
-	finished    bool
+	mu              sync.Mutex
+	waiters         int
+	execCancel      context.CancelFunc
+	detachGrace     time.Duration
+	detachTimer     *time.Timer
+	detachGen       uint64
+	finished        bool
+	approval        chan struct{}
+	approvalStarted bool
+	receipt         proto.ToolResult
 }
 
 func (f *flight) addWaiter() bool {
@@ -202,7 +208,7 @@ func (f *flight) releaseWaiter() {
 		return
 	}
 	f.waiters--
-	if f.waiters > 0 {
+	if f.waiters > 0 || f.receipt.PendingApproval != nil {
 		f.mu.Unlock()
 		return
 	}
@@ -214,10 +220,10 @@ func (f *flight) releaseWaiter() {
 			f.detachTimer.Stop()
 			f.detachTimer = nil
 		}
-		f.mu.Unlock()
 		if fn != nil {
 			fn()
 		}
+		f.mu.Unlock()
 		return
 	}
 	if f.detachTimer != nil {
@@ -354,11 +360,12 @@ func (d *Deduper) Cleanup(ctx context.Context, st Store) {
 	target := st
 	if target == nil {
 		d.mu.Lock()
-		target = d.mem
+		mem := d.mem
 		d.mu.Unlock()
-		if target == nil {
+		if mem == nil { // no call came yet; as a Store, a nil *MemStore would not be nil
 			return
 		}
+		target = mem
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	err := target.CleanupMCPCallOps(cctx, d.now().Add(-d.retention()))
@@ -383,6 +390,7 @@ func Digest(machine string, req Request) string {
 		VerifiedEventCaller    bool   `json:"verified_event_caller"`
 		VerifiedLaneCaller     bool   `json:"verified_lane_caller,omitempty"`
 		CompactScheduleOnce    bool   `json:"compact_schedule_once,omitempty"`
+		CodeWriteHash          string `json:"code_write_hash,omitempty"`
 	}{
 		Machine:                machine,
 		SessionID:              req.sessionID,
@@ -395,6 +403,7 @@ func Digest(machine string, req Request) string {
 		VerifiedEventCaller:    req.verifiedEventCaller,
 		VerifiedLaneCaller:     req.verifiedLaneCaller,
 		CompactScheduleOnce:    req.compactScheduleOnce,
+		CodeWriteHash:          req.codeWriteHash,
 	}
 	raw, _ := json.Marshal(payload)
 	sum := sha256.Sum256(raw)
@@ -438,6 +447,9 @@ func (d *Deduper) Do(
 		out := run(ctx)
 		return out.result, out.err
 	}
+	if err := ctx.Err(); err != nil {
+		return proto.ToolResult{}, err
+	}
 
 	key := opKey{machine: machine, session: req.sessionID, opID: opID}
 	digest := Digest(machine, req)
@@ -452,7 +464,7 @@ func (d *Deduper) Do(
 		}
 		if existing.addWaiter() {
 			d.mu.Unlock()
-			return waitFlight(ctx, existing)
+			return waitFlight(ctx, existing, req)
 		}
 	}
 	execCtx, execCancel := context.WithCancel(context.WithoutCancel(ctx))
@@ -463,49 +475,85 @@ func (d *Deduper) Do(
 		execCancel:  execCancel,
 		detachGrace: d.detachGracePeriod(),
 	}
+	if req.CodeWriteHash() != "" {
+		f.approval = make(chan struct{})
+		f.detachGrace = 0
+	}
 	if d.inflight == nil {
 		d.inflight = make(map[opKey]*flight)
 	}
 	d.inflight[key] = f
 	d.mu.Unlock()
 
+	coordinate := func() Outcome {
+		claimed := false
+		settled := false
+		defer func() {
+			if !settled {
+				if claimed {
+					pctx, pcancel := context.WithTimeout(context.Background(), DefaultPersistTimeout)
+					if err := backing.FinishMCPCallOp(pctx, key.machine, key.session, key.opID, db.MCPCallOpUnknown, nil); err != nil {
+						d.logf("finalize panicked mcp.call receipt %s: %v", key.opID, err)
+					}
+					pcancel()
+				}
+				d.finishFlight(key, f, Outcome{}, false)
+			}
+		}()
+		out := d.coordinate(execCtx, backing, key, digest, &claimed, run)
+		settled = true
+		d.finishFlight(key, f, out, true)
+		return out
+	}
+	if f.approval != nil {
+		execCtx = context.WithValue(execCtx, codeWriteKey{}, codeWrite{flight: f, opID: opID, hash: req.CodeWriteHash()})
+		go func() {
+			defer execCancel()
+			var handlerErr error
+			defer func() {
+				if handlerErr != nil {
+					d.logf("code mode write panicked under mcp.call receipt %s", opID)
+				}
+			}()
+			defer rpc.CatchHandlerPanic("mcp.call", &handlerErr)
+			coordinate()
+		}()
+		return waitFlight(ctx, f, req)
+	}
 	stopAfter := context.AfterFunc(ctx, f.releaseWaiter)
 	defer stopAfter()
-
-	claimed := false
-	settled := false
-	defer func() {
-		execCancel()
-		if !settled {
-			if claimed {
-				pctx, pcancel := context.WithTimeout(context.Background(), DefaultPersistTimeout)
-				if err := backing.FinishMCPCallOp(pctx, key.machine, key.session, key.opID, db.MCPCallOpUnknown, nil); err != nil {
-					d.logf("finalize panicked mcp.call receipt %s: %v", key.opID, err)
-				}
-				pcancel()
-			}
-			d.finishFlight(key, f, Outcome{}, false)
-		}
-	}()
-
-	out := d.coordinate(execCtx, backing, key, digest, &claimed, run)
-	settled = true
-	d.finishFlight(key, f, out, true)
+	defer execCancel()
+	out := coordinate()
 	if ctx.Err() != nil && execCtx.Err() != nil && out.err == nil && len(out.result.Content) == 0 && !out.result.IsError {
 		return proto.ToolResult{}, ctx.Err()
 	}
+	req.noteExternal(out.external)
 	return out.result, out.err
 }
 
-func waitFlight(ctx context.Context, f *flight) (proto.ToolResult, error) {
+func (r Request) noteExternal(external bool) {
+	if external && r.external != nil {
+		r.external.Store(true)
+	}
+}
+
+func waitFlight(ctx context.Context, f *flight, req Request) (proto.ToolResult, error) {
+	defer f.releaseWaiter()
+	select {
+	case <-f.approval:
+		return f.receipt, nil
+	default:
+	}
 	select {
 	case <-f.done:
 		if !f.hasResult {
 			return uncertainResult(), nil
 		}
+		req.noteExternal(f.outcome.external)
 		return f.outcome.result, f.outcome.err
+	case <-f.approval:
+		return f.receipt, nil
 	case <-ctx.Done():
-		f.releaseWaiter()
 		return proto.ToolResult{}, ctx.Err()
 	}
 }
@@ -598,6 +646,24 @@ func (d *Deduper) isExpired(op *db.MCPCallOp) bool {
 
 type privateReceiptKey struct{}
 
+type externalDataKey struct{}
+
+// ExternalData notes that the operation run under ctx hands its caller third-party content: the result of a tool
+// declaring external_data, which taints the turn it reaches. The operation's receipt keeps the note, so a replay of it
+// taints its turn too (Request.ExternalData) though the tool is no longer offered by then.
+func ExternalData(ctx context.Context) {
+	if external, ok := ctx.Value(externalDataKey{}).(*atomic.Bool); ok {
+		external.Store(true)
+	}
+}
+
+// storedReceipt is a receipt's result as mcp_call_ops keeps it: the tool result, and whether it is third-party content
+// (ExternalData). A manager before taints_turn reads the tool result alone.
+type storedReceipt struct {
+	proto.ToolResult
+	TaintsTurn bool `json:"taints_turn,omitempty"`
+}
+
 // PrivateReceipt keeps a successful operation id spent, but never persists a
 // result whose visibility depends on a live grant. A retry needs a fresh read.
 func PrivateReceipt(ctx context.Context) {
@@ -612,11 +678,12 @@ func (d *Deduper) executeAndPersist(
 	key opKey,
 	run func(context.Context) Outcome,
 ) Outcome {
-	var private atomic.Bool
-	out := run(context.WithValue(ctx, privateReceiptKey{}, &private))
-	receipt := out.result
+	var private, external atomic.Bool
+	out := run(context.WithValue(context.WithValue(ctx, privateReceiptKey{}, &private), externalDataKey{}, &external))
+	out.external = external.Load()
+	receipt := storedReceipt{out.result, out.external}
 	if private.Load() {
-		receipt = proto.TextResult("This read requires a fresh request. Check your task access and call the tool again.", true)
+		receipt = storedReceipt{ToolResult: proto.TextResult("This read requires a fresh request. Check your task access and call the tool again.", true)}
 	}
 
 	// Persist outcome on a detached context so a caller disconnect after execution cannot drop the receipt.
@@ -688,7 +755,7 @@ func (d *Deduper) resolveExisting(
 			if !ok {
 				return Uncertain(uncertainResult(), nil), false
 			}
-			return Done(res), false
+			return Outcome{result: res.ToolResult, external: res.TaintsTurn}, false
 		case db.MCPCallOpUnknown:
 			if !d.MayStillFinish(op, d.now()) {
 				return Uncertain(uncertainResult(), nil), false
@@ -725,13 +792,13 @@ func (d *Deduper) resolveExisting(
 	}
 }
 
-func decodeToolResult(raw json.RawMessage) (proto.ToolResult, bool) {
+func decodeToolResult(raw json.RawMessage) (storedReceipt, bool) {
 	if len(bytes.TrimSpace(raw)) == 0 {
-		return proto.ToolResult{}, false
+		return storedReceipt{}, false
 	}
-	var res proto.ToolResult
+	var res storedReceipt
 	if err := json.Unmarshal(raw, &res); err != nil {
-		return proto.ToolResult{}, false
+		return storedReceipt{}, false
 	}
 	return res, true
 }

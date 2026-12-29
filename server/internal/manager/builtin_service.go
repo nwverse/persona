@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
+	"github.com/nwverse/persona/server/internal/memguard"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/update"
 )
@@ -36,10 +37,15 @@ import (
 // update.SplitEnv 0 when splitOff. Exit status 2 is a configuration mistake (not bound, another one running):
 // restarting cannot fix it.
 func builtinUnit(bin, home string, splitOff bool) string {
+	return builtinUnitForSystemd(bin, home, splitOff, 0)
+}
+
+func builtinUnitForSystemd(bin, home string, splitOff bool, systemdVersion int) string {
 	keep := ""
 	if splitOff {
 		keep = "Environment=" + update.SplitEnv + "=0\n"
 	}
+	protect := strings.Join(memguard.ControlPlaneUnitLines(memguard.ManagerMemoryLow, systemdVersion), "\n") + "\n"
 	return `# Written by personad manager install --builtin (personad hub setup runs it); personad manager uninstall
 # --builtin removes it (docs/assistant/managers.md "The built-in manager as its own service").
 [Unit]
@@ -55,7 +61,7 @@ Environment=PATH=%h/.local/bin:%h/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin:
 RestartSec=5
 RestartPreventExitStatus=2
 TimeoutStopSec=20
-
+` + protect + `
 [Install]
 WantedBy=default.target
 `
@@ -367,7 +373,7 @@ func (e *env) builtinBinding(ctx context.Context, home string, j builtinJoin) (b
 		if j.hub == "" || j.code == "" {
 			return b, false, nil
 		}
-		c := &assistant.ManagerConfig{ID: assistantwire.AssistantID, Hub: b.Hub, Token: b.Token, Fingerprint: b.Fingerprint}
+		c := &managerconf.ManagerConfig{ID: assistantwire.AssistantID, Hub: b.Hub, Token: b.Token, Fingerprint: b.Fingerprint, FingerprintNext: b.FingerprintNext}
 		if probeToken(ctx, c) == nil {
 			return b, false, nil // the code stays unspent and runs out
 		}
@@ -431,7 +437,11 @@ func (e *env) builtinService(ctx context.Context, home, bin string, bounce bool)
 	case "linux":
 		path := e.unitPath(id)
 		unit := e.compatUnit(id)
-		want := e.compatUnitText(id, builtinUnit(bin, home, e.splitOff()))
+		sdVer := 0
+		if out, err := e.run(ctx, "systemctl", "--version"); err == nil {
+			sdVer = memguard.ParseSystemdVersion(out)
+		}
+		want := e.compatUnitText(id, builtinUnitForSystemd(bin, home, e.splitOff(), sdVer))
 		before, _ := os.ReadFile(path)
 		changed := string(before) != want
 		if changed {
@@ -540,12 +550,15 @@ func cmdUninstallBuiltin(ctx context.Context, e *env, args []string) error {
 			return errUsage
 		}
 	}
-	if err := e.removeService(ctx, &assistant.ManagerConfig{ID: assistantwire.AssistantID}); err != nil {
+	if err := e.removeService(ctx, &managerconf.ManagerConfig{ID: assistantwire.AssistantID}); err != nil {
 		return err
 	}
 	fmt.Fprintf(e.stdout, "Its binding and its data stay (%s). While the hub has assistant.mode service nothing runs the "+
 		"built-in manager now: %s manager install --builtin puts the service back, or the hub starts it itself again "+
 		"after persona-hub manager-mode child and persona-hub switch.\n", managerconf.DefaultDir(dataDir()), e.self())
+	if n := e.builtinNode(); n.file != "" && fileExists(n.file) {
+		fmt.Fprint(e.stdout, i18n.T(e.l(), "manager-cli.node_kept", i18n.Args{"service": n.service}))
+	}
 	return nil
 }
 
@@ -571,6 +584,7 @@ func (e *env) builtinStatus(ctx context.Context, always bool) {
 	}
 	fmt.Fprintf(e.stdout, "Built-in manager (%s)\n  Directory: %s\n  Binding: %s\n  Service: %s\n", id,
 		managerconf.DefaultDir(home), binding, service)
+	fmt.Fprint(e.stdout, i18n.T(e.l(), "manager-cli.status_node", i18n.Args{"state": e.nodeState(ctx, e.builtinNode())}))
 }
 
 // --- a new binary ---------------------------------------------------------------------------------------------------
@@ -707,11 +721,11 @@ func (w *binaryWatch) confirmedReplacement(ctx context.Context) bool {
 	if err != nil || filepath.Dir(w.path) != bin {
 		return true
 	}
-	pending := update.PendingPath(filepath.Join(w.hostDataDir, "update"))
-	if _, err := os.Lstat(pending); !errors.Is(err, os.ErrNotExist) {
+	updateDir := filepath.Join(w.hostDataDir, "update")
+	if update.HasPendingRecovery(updateDir) { // not confirmed, or claimed by the Edge or watchdog that goes back
 		return false
 	}
-	if _, err := os.Lstat(update.DevelopmentAdoptionPath(filepath.Dir(pending))); !errors.Is(err, os.ErrNotExist) {
+	if update.AdoptionUnresolved(updateDir) {
 		return false
 	}
 	control := filepath.Join(w.hostDataDir, "run", "hub-edge.sock")
@@ -992,6 +1006,41 @@ func (w *binaryWatch) prepareExitForNew(ctx context.Context) bool {
 	return true
 }
 
+// execHotHandover validates the replacement binary and execs it in place carrying PERSONA_MANAGER_HANDOVER=spec.
+// Returning an error triggers RunParentHandover's automatic TakeBack so the parent resumes with zero 503s.
+func (w *binaryWatch) execHotHandover(ctx context.Context, env []string, spec string) error {
+	if restart == nil {
+		return errors.New("in-place exec restart unavailable")
+	}
+	fi, err := os.Stat(w.path)
+	switch {
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case !w.confirmedReplacement(ctx):
+		return errors.New("replacement binary not confirmed")
+	case err != nil:
+		return fmt.Errorf("new binary %s unavailable: %w", w.path, err)
+	case sameFile(fi, w.seen):
+		return fmt.Errorf("binary %s unchanged", w.path)
+	case w.loopGuarded(fi):
+		w.seen = fi
+		return fmt.Errorf("restart onto %s blocked by restart-loop guard", w.path)
+	}
+	if err := checkBinary(ctx, w.path); err != nil {
+		if ctx.Err() == nil {
+			w.seen = fi
+		}
+		return fmt.Errorf("new binary %s failed check: %w", w.path, err)
+	}
+	w.recordRestartAttempt(fi)
+	fmt.Fprintf(w.out, "%s: hot-handover exec onto new %s (%s)\n", w.prefix(), w.path, spec)
+	if err := restart(assistantwire.WithHandoverEnv(env, spec)); err != nil {
+		w.seen = fi
+		return fmt.Errorf("hot-handover exec %s: %w", w.path, err)
+	}
+	return nil
+}
+
 // restartOnNew starts this process again in place on the new file (the manager stopped). It checks the file once
 // more first; a file that does not run then, or an exec that fails, leaves it running the code it has (RunBuiltin
 // runs the manager again), and that file is not tried again. Tests (restart nil): as though it had started again.
@@ -1036,7 +1085,7 @@ func BindBuiltin(ctx context.Context, home, hub string, code func(context.Contex
 	b, err := managerconf.ReadBinding(home)
 	switch {
 	case err == nil:
-		c := &assistant.ManagerConfig{ID: assistantwire.AssistantID, Hub: b.Hub, Token: b.Token, Fingerprint: b.Fingerprint}
+		c := &managerconf.ManagerConfig{ID: assistantwire.AssistantID, Hub: b.Hub, Token: b.Token, Fingerprint: b.Fingerprint, FingerprintNext: b.FingerprintNext}
 		if probeToken(ctx, c) == nil {
 			return false, nil
 		}

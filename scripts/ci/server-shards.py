@@ -18,7 +18,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/test"))
 import go_partitions  # noqa: E402  (the partitioned packages' split, shared with the release build)
-SHARDS = ("node", "managers", "other")
+SHARDS = ("node", "managers", "managers-large", "other")
 # scripts/ci/affected.sh: the packages a change affects (--packages-file), not a fixed shard.
 AFFECTED = "affected"
 
@@ -35,9 +35,8 @@ GROUP_KILL_CONFIRM_SECONDS = 5.0
 # The conventional timeout exit status: run_grouped returns it after the group has been reaped.
 GROUP_TIMEOUT_EXIT = 124
 # The warm pre-compile covers only the non-partitioned ("rest") packages; the partitioned giant packages are warmed
-# by their own concurrent `go test -list` calls. The defaults grew with the package tree (the managers shard held 169
-# packages on 2026-12-07: 166 rest plus internal/assistant, internal/hub and internal/modules/voice), and both budgets
-# are overridable with validated positive-integer environment variables for slower gate runners.
+# by their own serial `go test -list` calls. Both budgets are overridable with validated positive-integer environment
+# variables for slower gate runners.
 DEFAULT_WARM_TIMEOUT_SECONDS = 1200
 DEFAULT_LISTING_TIMEOUT_SECONDS = 900
 WARM_TIMEOUT_ENV = "PERSONA_SERVER_WARM_TIMEOUT_SECONDS"
@@ -76,7 +75,7 @@ LISTING_TIMEOUT_SECONDS = listing_timeout_seconds()
 # compiled, and the package's run waits for it: for internal/assistant that is on the test build's critical path.
 # --vetted is the caller saying that its job also runs a full `go vet` over the same packages, test files included,
 # for the same GOOS and with no build tag: scripts/ci/affected.sh, and scripts/ci/server.sh with every lane or as a
-# lane of a scripts/ci/full.sh run with server-build. Their warm, listing and test commands then pass -vet=off.
+# lane of a scripts/ci/full.sh or hosted run with the build lane. Their listing and test commands then pass -vet=off.
 # internal/assistant's shard tags only leave test files out (docs/operations/testing.md, "Shard tags for the assistant
 # root package's tests"), so each of its groups compiles files that vet has read. go test keeps its vet for --guards'
 # packages that are not among them, for every package under --race (the race tag adds files, race_test.go), and when
@@ -91,7 +90,7 @@ def go_test_vet_off(vetted, race=False):
 
 
 def build_flags(race=False, vet_off=False):
-    """The flags a shard's warm, listing and test commands add for --race and for go_test_vet_off."""
+    """The flags a shard's listing and test commands add for --race and for go_test_vet_off."""
     return (("-race",) if race else ()) + (("-vet=off",) if vet_off else ())
 
 # Lane-log phase markers are deliberately plain key=value lines so a memory sample can be aligned to the second:
@@ -254,36 +253,48 @@ def reap_group(process, grace=GROUP_TERM_GRACE_SECONDS):
     """Terminate a process started by spawn_group together with its whole group.
 
     POSIX: SIGTERM the group, then wait until EVERY group member is gone up to grace (not just the direct child);
-    if members remain, SIGKILL the group and poll until the group is confirmed empty. Non-POSIX hosts degrade to
-    terminate()/kill() on the direct child. Returns the direct child exit code and is safe to call on an
-    already-reaped process.
+    if members remain, SIGKILL the group and poll until the group is confirmed empty. Safe even when the direct child
+    already exited while descendants remain in its group. Non-POSIX hosts degrade to terminate()/kill() on the direct
+    child. Returns the direct child exit code and is safe to call on an already-reaped process.
     """
     try:
-        if process.poll() is not None:
-            return process.returncode
         if os.name == "posix":
-            pgid = process.pid  # start_new_session makes the direct child the group leader with PGID == PID
-            try:
-                os.killpg(pgid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            if not _wait_group_empty(process, pgid, time.monotonic() + grace):
+            pgid = getattr(process, "pid", None)  # start_new_session makes the direct child group leader (PGID == PID)
+            if process.poll() is not None and (pgid is None or not group_has_members(pgid)):
+                return process.returncode
+            if pgid is not None:
                 try:
-                    os.killpg(pgid, signal.SIGKILL)
-                except ProcessLookupError:
+                    os.killpg(pgid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError):
                     pass
-                _wait_group_empty(process, pgid, time.monotonic() + GROUP_KILL_CONFIRM_SECONDS)
+                if not _wait_group_empty(process, pgid, time.monotonic() + grace):
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                    _wait_group_empty(process, pgid, time.monotonic() + GROUP_KILL_CONFIRM_SECONDS)
             try:
-                process.wait()
+                process.wait(timeout=GROUP_KILL_CONFIRM_SECONDS)
             except subprocess.TimeoutExpired:
                 pass
             return process.returncode
-        process.terminate()
+        if process.poll() is not None:
+            return process.returncode
+        try:
+            process.terminate()
+        except (ProcessLookupError, PermissionError):
+            pass
         try:
             return process.wait(timeout=grace)
         except subprocess.TimeoutExpired:
-            process.kill()
-            return process.wait()
+            try:
+                process.kill()
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                return process.wait(timeout=GROUP_KILL_CONFIRM_SECONDS)
+            except subprocess.TimeoutExpired:
+                return process.returncode
     finally:
         _unregister_process(process)
 
@@ -402,7 +413,11 @@ def shard_for(package):
     for name in ("node", "hub", "voice", "modules/voice", "assistant"):
         suffix = "/internal/" + name
         if package.endswith(suffix) or suffix + "/" in package:
-            return "node" if name == "node" else "managers"
+            if name == "node":
+                return "node"
+            # The partitioned packages (internal/assistant, internal/hub and internal/modules/voice) have a shard of their
+            # own: beside the 600 other packages, their partitions ran into Go's ten-minute limit on 4 CPUs.
+            return "managers-large" if go_partitions.is_partitioned(package) else "managers"
     return "other"
 
 
@@ -447,9 +462,11 @@ def list_patterns(package, database_file, race=False, vet_off=False):
                                        run_listing=run_listing)
 
 
-def warm_packages(packages, shard, database_file, race=False, timeout=None, vet_off=False):
-    """Pre-compile a large non-partitioned package set with go test -list ^$ through server_test_env.py so
+def warm_packages(packages, shard, database_file, race=False, timeout=None):
+    """Pre-compile a large non-partitioned package set with go list -export -test through server_test_env.py so
     cold-GOCACHE runs do not duplicate dependency builds or thrash parallel compilers across concurrent rest batches.
+    It compiles the packages and their tests as go test does and links nothing: Go never caches a test binary, so the
+    links of a `go test -list` here were all made again by the test runs. -e: one broken package stops no other.
 
     Only the non-partitioned ("rest") packages belong here: the partitioned giant packages are compiled by the
     serial listing calls in run_main with the same wrapper and flags, so warming them here too compiled each giant
@@ -467,9 +484,10 @@ def warm_packages(packages, shard, database_file, race=False, timeout=None, vet_
     # phase below the giant-package peak. This does not change the test-runner -p in go_test().
     workers = {"node": 1, "managers": 2, "other": 4, AFFECTED: 3}[shard]
     command = server_test_env(database_file) + [
-        "go", "test", *build_flags(race, vet_off), "-p", str(workers), "-list", "^$", *packages]
+        "go", "list", "-e", "-export", "-test", *build_flags(race), "-p", str(workers), "-f", "{{.ImportPath}}",
+        *packages]
     with tempfile.TemporaryFile(prefix="persona-warm-") as warm_log:
-        status = run_grouped(command, label="warm-packages go test -list", timeout=timeout,
+        status = run_grouped(command, label="warm-packages go list -export", timeout=timeout,
                              cwd=ROOT / "server", stdout=warm_log, stderr=subprocess.STDOUT)
         if status == GROUP_TIMEOUT_EXIT:
             warm_log.seek(0)
@@ -482,7 +500,7 @@ def warm_packages(packages, shard, database_file, race=False, timeout=None, vet_
 
 def go_test(shard, database_file, race=False, vet_off=False):
     """The go test command line a shard's processes start with, before their packages."""
-    workers = {"node": 1, "managers": 3, "other": 4, AFFECTED: 3}[shard]
+    workers = {"node": 1, "managers": 3, "managers-large": 3, "other": 4, AFFECTED: 3}[shard]
     command = [sys.executable, str(ROOT / "scripts/test/server_test_env.py"), "--database-file", database_file,
                "--", "go", "test", "-json", "-p", str(workers), "-count=1", "-timeout=10m"]
     command.extend(build_flags(race, vet_off))
@@ -549,9 +567,9 @@ def affected_budgets(packages, guards=False):
 
 def commands(packages, shard, database_file, partitions=None, race=False, vet_off=False):
     """The go test processes a shard runs at once: one or more batches for its other packages, and one more per
-    partition of each partitioned package it has (go_partitions: internal/node in the node shard, internal/assistant
-    and internal/hub in the managers shard, internal/devices, internal/extmgr and internal/db in the other shard; the
-    same split as the release build). partitions maps such a package to its -run patterns or to tag-group partitions.
+    partition of each partitioned package it has (go_partitions: internal/node in the node shard, internal/assistant,
+    internal/hub and internal/modules/voice in the managers-large shard, internal/devices, internal/extmgr and
+    internal/db in the other shard; the same split as the release build). partitions maps such a package to its -run patterns or to tag-group partitions.
     Each process keeps -p and -timeout; a tag-group process also gets its merged -tags value."""
     prefix = go_test(shard, database_file, race=race, vet_off=vet_off)
     rest, parts = go_partitions.split(packages)
@@ -679,62 +697,292 @@ def affected_commands(packages, database_file, partitions, guards, race=False, v
     return runs
 
 
-def run_commands(runs, results, max_procs=0):
+PANIC_FOLLOW_UPS = 3
+_PANIC_MARKER = "panic: "
+_PANIC_HUNG = re.compile(r"panic: test timed out: ((?:Test|Example|Fuzz)\w*)")
+_PANIC_GOROUTINE = re.compile(r"panic: (?:Fail|Log|Skip)(?:f|Now)? in goroutine after ((?:Test|Example|Fuzz)\w*)")
+_PANIC_RUNNING = re.compile(r"^\s+((?:Test|Example|Fuzz)\w*) \(")
+
+
+def _split_go_test_command(command):
+    """Split a shard command into (prefix_before_go, go_test_flags, run_pattern, packages)."""
+    try:
+        go_idx = command.index("go")
+    except ValueError:
+        return None
+    if go_idx + 1 >= len(command) or command[go_idx + 1] != "test":
+        return None
+    prefix = list(command[:go_idx])
+    rest = list(command[go_idx + 2:])
+    flags = []
+    packages = []
+    run_pattern = None
+    value_flags = {"-p", "-tags", "-run", "-skip", "-timeout", "-count", "-vet", "-gcflags", "-ldflags"}
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "-run" and i + 1 < len(rest):
+            run_pattern = rest[i + 1]
+            i += 2
+            continue
+        if tok.startswith("-run="):
+            run_pattern = tok[len("-run="):]
+            i += 1
+            continue
+        if tok in value_flags and i + 1 < len(rest):
+            flags.extend((tok, rest[i + 1]))
+            i += 2
+            continue
+        if tok.startswith("-"):
+            flags.append(tok)
+            i += 1
+            continue
+        packages.append(tok)
+        i += 1
+    return prefix, flags, run_pattern, packages
+
+
+def _exact_list_tests(pattern):
+    if pattern and pattern.startswith("^(") and pattern.endswith(")$"):
+        body = pattern[2:-2]
+        return body.split("|") if body else []
+    return None
+
+
+def _build_listing_flags(flags):
+    """Keep only build-affecting flags for `go test -list .* <pkg>`."""
+    keep_value = {"-tags", "-gcflags", "-ldflags", "-vet"}
+    keep_bool = {"-race", "-trimpath"}
+    out = []
+    i = 0
+    while i < len(flags):
+        tok = flags[i]
+        name = tok.split("=", 1)[0]
+        if "=" not in tok and name in keep_value and i + 1 < len(flags):
+            out.extend((tok, flags[i + 1]))
+            i += 2
+            continue
+        if name in keep_value or name in keep_bool:
+            out.append(tok)
+        i += 1
+    return out
+
+
+def _list_package_tests_for_command(command, package):
+    parts = _split_go_test_command(command)
+    if parts is None:
+        return []
+    prefix, flags, _, _ = parts
+    list_flags = _build_listing_flags(flags)
+    cmd = [*prefix, "go", "test", *list_flags, "-list", ".*", package]
+    output = capture_grouped(cmd, timeout=listing_timeout_seconds(), cwd=ROOT / "server",
+                             label=f"list tests of {package} after panic")
+    return go_partitions.names(output)
+
+
+def _chunked_patterns(remaining, package):
+    count = 1
+    while True:
+        try:
+            return go_partitions.patterns(remaining, count, package)
+        except ValueError as err:
+            if "too long" not in str(err) or count >= len(remaining):
+                raise
+            count += 1
+
+
+def _follow_up_commands(command, panicked_packages, list_tests):
+    """Build fresh-process follow-up commands for every package in command that panicked with unrun tests."""
+    parts = _split_go_test_command(command)
+    if parts is None:
+        return []
+    prefix, flags, run_pattern, _ = parts
+    listed_from_run = _exact_list_tests(run_pattern)
+    follow_ups = []
+    for pkg, (done, culprits) in sorted(panicked_packages.items()):
+        if listed_from_run is not None:
+            all_tests = listed_from_run
+        else:
+            try:
+                all_tests = list_tests(command, pkg)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError):
+                continue
+        remaining = [name for name in all_tests if name not in done and name not in culprits]
+        if not remaining:
+            continue
+        for pat in _chunked_patterns(remaining, pkg):
+            follow_ups.append([*prefix, "go", "test", *flags, "-run", pat, pkg])
+    return follow_ups
+
+
+def _record_panic_event(pkg_states, event):
+    pkg = event.get("Package", "")
+    if not pkg:
+        return
+    state = pkg_states.setdefault(pkg, {
+        "started": set(), "done": set(), "culprits": set(),
+        "saw_panic": False, "running": False, "failed": False, "build_failed": False,
+        "ended": False, "last": "",
+    })
+    test = event.get("Test", "")
+    action = event.get("Action", "")
+    if not test and action in ("pass", "fail", "skip"):
+        state["ended"] = True
+    if test and "/" not in test:
+        if action == "run":
+            state["started"].add(test)
+            state["last"] = test
+        elif action in ("pass", "fail", "skip"):
+            state["done"].add(test)
+    elif action == "fail" and not test:
+        state["failed"] = True
+        if event.get("FailedBuild"):
+            state["build_failed"] = True
+    text = event.get("Output", "")
+    if text:
+        if _PANIC_MARKER in text:
+            state["saw_panic"] = True
+        state["culprits"].update(_PANIC_HUNG.findall(text))
+        state["culprits"].update(_PANIC_GOROUTINE.findall(text))
+        if "running tests:" in text:
+            state["running"] = True
+        elif state["running"] and _PANIC_RUNNING.match(text):
+            state["culprits"].add(_PANIC_RUNNING.match(text).group(1))
+
+
+def _vanished_events(pkg_states):
+    """The events to add for each package whose test process exited 0 in the middle of a test, usually because the test
+    really exec'd another program. go test calls that ok, and test2json gives the final "pass" to the test that was
+    running, so the only sign is that the package itself has no result. The added failure makes the shard fail and its
+    tests that never ran run in a fresh process, as after a panic. It names the last test started, because
+    Results.failures leaves out a package's own failure once one of its tests failed."""
+    for pkg, state in pkg_states.items():
+        if state["started"] and not state["ended"]:
+            where = {"Package": pkg, "Test": state["last"]} if state["last"] else {"Package": pkg}
+            yield {**where, "Action": "output", "Output":
+                   f"{_PANIC_MARKER}{pkg}'s test process exited 0 without a package result (did a test exec another "
+                   f"program?); the last test it started: {state['last'] or 'unknown'}\n"}
+            if state["last"]:
+                yield {**where, "Action": "fail", "Elapsed": 0}
+            yield {"Action": "fail", "Package": pkg, "Elapsed": 0}
+
+
+def _panicked_packages(pkg_states):
+    out = {}
+    for pkg, state in pkg_states.items():
+        if not state["failed"] or state["build_failed"]:
+            continue
+        unfinished_started = state["started"] - state["done"]
+        if not state["saw_panic"] and not unfinished_started:
+            continue
+        out[pkg] = (state["done"], state["culprits"] | unfinished_started)
+    return out
+
+
+def run_commands(runs, results, max_procs=0, list_tests=None):
     """Execute go test command lines, streaming JSON events into results. max_procs=0 runs all commands at once; a
     positive value caps concurrent go test processes (useful for high-partition -race runs on shared hosts). Every
-    worker is its own process group and every exit/error/interrupt path reaps the whole group."""
+    worker is its own process group and every exit/error/interrupt path reaps the whole group.
+
+    If any package run (partitioned or non-partitioned) ends early with a panic, its tests that never ran are
+    executed in fresh processes up to PANIC_FOLLOW_UPS rounds so one panic never hides later test results, while
+    keeping the overall exit status non-zero. A test process that exits 0 mid-test (_vanished_events) counts as one."""
     if not runs:
         return 0
+    list_tests = list_tests or _list_package_tests_for_command
     lock = threading.Lock()
     active = set()
+    process_counter = 0
 
-    def execute(item):
-        index, command = item
-        process = spawn_group(command, cwd=ROOT / "server", stdout=subprocess.PIPE, text=True)
-        with lock:
-            active.add(process)
-        try:
-            for line in process.stdout:
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    with lock:
-                        print(line, end="", flush=True)
-                    continue
+    def execute_wave(wave_runs):
+        nonlocal process_counter
+        wave_states = [{} for _ in wave_runs]
+
+        def execute(item):
+            wave_idx, proc_idx, command = item
+            process = spawn_group(command, cwd=ROOT / "server", stdout=subprocess.PIPE, text=True)
+            with lock:
+                active.add(process)
+
+            def take(event):
+                _record_panic_event(wave_states[wave_idx], event)
                 with lock:
-                    text = results.take(event, index)
+                    text = results.take(event, proc_idx)
                     if text is not None:
                         print(text, end="", flush=True)
-            return process.wait()
-        finally:
-            process.stdout.close()
-            # reap_group is idempotent: on a normal exit it only unregisters the tracked process; on a still-live
-            # worker it TERM/KILLs the whole group. This runs on every exit path, including a worker exception.
-            reap_group(process)
-            with lock:
-                active.discard(process)
 
-    workers = len(runs) if max_procs <= 0 else min(max_procs, len(runs))
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
-    try:
+            try:
+                for line in process.stdout:
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        with lock:
+                            print(line, end="", flush=True)
+                        continue
+                    take(event)
+                code = process.wait()
+                # 1: another package of the same go test failed. Any other code is a go test that did not finish (a
+                # signal, the outer timeout), which leaves packages without a result for that reason.
+                vanished = list(_vanished_events(wave_states[wave_idx])) if code in (0, 1) else []
+                for event in vanished:
+                    take(event)
+                return 1 if vanished else code
+            finally:
+                process.stdout.close()
+                # reap_group is idempotent: on a normal exit it only unregisters the tracked process; on a still-live
+                # worker it TERM/KILLs the whole group. This runs on every exit path, including a worker exception.
+                reap_group(process)
+                with lock:
+                    active.discard(process)
+
+        indexed = []
+        for wave_idx, command in enumerate(wave_runs):
+            indexed.append((wave_idx, process_counter, command))
+            process_counter += 1
+
+        workers = len(wave_runs) if max_procs <= 0 else min(max_procs, len(wave_runs))
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
         try:
-            codes = list(pool.map(execute, enumerate(runs)))
-        except BaseException:
-            # Ctrl-C or a worker failure must reap the still-running shard groups now; the pool's default shutdown
-            # would wait on the workers while their go test trees keep running.
+            try:
+                codes = list(pool.map(execute, indexed))
+            except BaseException:
+                # Ctrl-C or a worker failure must reap the still-running shard groups now; the pool's default shutdown
+                # would wait on the workers while their go test trees keep running.
+                with lock:
+                    remaining = list(active)
+                for process in remaining:
+                    reap_group(process)
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+            pool.shutdown(wait=True)
+            return next((code for code in codes if code), 0), wave_states
+        finally:
             with lock:
                 remaining = list(active)
             for process in remaining:
                 reap_group(process)
-            pool.shutdown(wait=False, cancel_futures=True)
-            raise
-        pool.shutdown(wait=True)
-        return next((code for code in codes if code), 0)
-    finally:
-        with lock:
-            remaining = list(active)
-        for process in remaining:
-            reap_group(process)
+
+    status, wave_states = execute_wave(runs)
+    current_runs = runs
+    for _ in range(PANIC_FOLLOW_UPS):
+        next_runs = []
+        for command, states in zip(current_runs, wave_states):
+            panicked = _panicked_packages(states)
+            if panicked:
+                next_runs.extend(_follow_up_commands(command, panicked, list_tests))
+        if not next_runs:
+            break
+        remaining_tests = sum(
+            len(_exact_list_tests(_split_go_test_command(c)[2]) or ())
+            for c in next_runs if _split_go_test_command(c) is not None
+        )
+        print(f"server-shards: a panic ended {len(next_runs)} package run(s) early; "
+              f"running their {remaining_tests} test(s) that never ran in fresh processes", flush=True)
+        more_status, wave_states = execute_wave(next_runs)
+        if status == 0 and more_status != 0:
+            status = more_status
+        current_runs = next_runs
+    return status
 
 
 def run_main():
@@ -790,7 +1038,7 @@ def run_main():
         # listings below with the same wrapper and flags; warming them here too was a second, contention-heavy
         # compile of the same test binaries that the old 600s warm budget could not cover for the managers shard.
         with phase_span("warm") as phase:
-            warm_status = warm_packages(rest, args.shard, args.database_file, race=args.race, vet_off=vet_off)
+            warm_status = warm_packages(rest, args.shard, args.database_file, race=args.race)
             if warm_status == GROUP_TIMEOUT_EXIT:
                 phase["status"] = "timeout"
                 print(f"Server shard {args.shard}: package warming timed out and its process group was reaped; "

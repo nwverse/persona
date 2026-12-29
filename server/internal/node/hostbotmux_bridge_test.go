@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -30,45 +29,34 @@ const (
 	bmxApp = "cli_test_app"
 )
 
-// sidD..sidG are shared with the herdr/hostorca/retire/panes fixtures; they used to live in the moved botmux test file.
+// sidD..sidF are shared with the herdr/hostorca/retire/panes fixtures; they used to live in the moved botmux test file.
 const (
 	sidD = "0d000000-0000-4000-8000-00000000000d"
 	sidE = "0d000000-0000-4000-8000-00000000000e"
 	sidF = "0d000000-0000-4000-8000-00000000000f"
-	sidG = "0d000000-0000-4000-8000-000000000010"
 )
 
 const bmxOwner proto.BotmuxOwnerUnionID = "on_testowner0000000000000000000000"
-
-// bmxPrompt is one Prompt call the fake recorded.
-type bmxPrompt struct {
-	pane host.PaneRef
-	text string
-}
 
 // bmxStubHost is the node-side stand-in for the module's *botmuxhost.Host. It implements the full strong port and
 // records the node wiring: owner hand-down, caps refresh, structured-turn reads and prompts.
 type bmxStubHost struct {
 	mu sync.Mutex
 
-	agents    []host.Agent
-	agentsErr error
+	agents []host.Agent
+
 	block     chan struct{} // Agents/Snapshot waits on it while non-nil (refresh-gating test)
 	entered   chan struct{} // closed once the first blocked Snapshot/Agents enters
 	enterOnce sync.Once
-	observes  int
 
-	promptErr error
-	prompts   []bmxPrompt
+	prompts []string
 
 	owner  proto.BotmuxOwnerUnionID
 	notice proto.BotmuxExternalTriggerReason
 
-	capsFor  []string
-	turns    map[string][]transcript.BotmuxTurn
-	cached   map[string][]transcript.BotmuxTurn
-	async    int
-	asyncSeq []string
+	capsFor []string
+	turns   map[string][]transcript.BotmuxTurn
+	cached  map[string][]transcript.BotmuxTurn
 }
 
 var (
@@ -77,43 +65,25 @@ var (
 	_ host.TextTyper        = (*bmxStubHost)(nil)
 )
 
-func (h *bmxStubHost) Kind() string { return host.Botmux }
-func (h *bmxStubHost) Version(context.Context) string {
-	return ""
-}
-func (h *bmxStubHost) PaneEnv() string { return botmuxPaneEnv }
-func (h *bmxStubHost) PlainScreen() bool {
-	return true
-}
-func (h *bmxStubHost) CanDriveScreen() bool { return false }
-func (h *bmxStubHost) CanTypeText() bool    { return false }
+func (h *bmxStubHost) Kind() string                   { return host.Botmux }
+func (h *bmxStubHost) Version(context.Context) string { return "" }
+func (h *bmxStubHost) PaneEnv() string                { return botmuxPaneEnv }
+func (h *bmxStubHost) PlainScreen() bool              { return true }
+func (h *bmxStubHost) CanDriveScreen() bool           { return false }
+func (h *bmxStubHost) CanTypeText() bool              { return false }
 
 func (h *bmxStubHost) Snapshot(ctx context.Context) (*host.Layout, error) {
-	h.mu.Lock()
-	agents := slices.Clone(h.agents)
-	block := h.block
-	entered := h.entered
-	h.mu.Unlock()
-	if entered != nil {
-		h.enterOnce.Do(func() { close(entered) })
-	}
-	if block != nil {
-		select {
-		case <-block:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+	agents, err := h.Agents(ctx)
+	if err != nil {
+		return nil, err
 	}
 	return &host.Layout{Agents: agents, Panes: slices.Clone(agents)}, nil
 }
 
 func (h *bmxStubHost) Agents(ctx context.Context) ([]host.Agent, error) {
 	h.mu.Lock()
-	h.observes++
-	block := h.block
-	err := h.agentsErr
+	block, entered := h.block, h.entered
 	agents := slices.Clone(h.agents)
-	entered := h.entered
 	h.mu.Unlock()
 	if entered != nil {
 		h.enterOnce.Do(func() { close(entered) })
@@ -124,9 +94,6 @@ func (h *bmxStubHost) Agents(ctx context.Context) ([]host.Agent, error) {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-	}
-	if err != nil {
-		return nil, err
 	}
 	return agents, nil
 }
@@ -144,13 +111,13 @@ func (h *bmxStubHost) Agent(_ context.Context, pane host.PaneRef) (*host.Agent, 
 }
 
 func (h *bmxStubHost) Read(context.Context, host.PaneRef, host.ReadOpts) (string, error) {
-	return "", host.ErrUnsupported
+	return "", fmt.Errorf("%w: messages only", host.ErrUnsupported)
 }
 func (h *bmxStubHost) SendText(context.Context, host.PaneRef, string) error {
 	return host.ErrUnsupported
 }
 func (h *bmxStubHost) SendKeys(context.Context, host.PaneRef, ...string) error {
-	return host.ErrUnsupported
+	return fmt.Errorf("%w: messages only", host.ErrUnsupported)
 }
 func (h *bmxStubHost) PaneProcesses(context.Context, host.PaneRef) ([]int, error) {
 	return nil, nil
@@ -159,8 +126,8 @@ func (h *bmxStubHost) PaneProcesses(context.Context, host.PaneRef) ([]int, error
 func (h *bmxStubHost) Prompt(_ context.Context, pane host.PaneRef, text string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.prompts = append(h.prompts, bmxPrompt{pane: pane, text: text})
-	return h.promptErr
+	h.prompts = append(h.prompts, text)
+	return nil
 }
 
 func (h *bmxStubHost) SetOwner(id proto.BotmuxOwnerUnionID) {
@@ -194,24 +161,15 @@ func (h *bmxStubHost) SessionTurns(_ context.Context, id string) ([]transcript.B
 	return h.turns[id], true
 }
 func (h *bmxStubHost) RefreshSessionTurnsAsync(_ context.Context, id string, onChange func([]transcript.BotmuxTurn)) {
-	h.mu.Lock()
-	h.async++
-	h.asyncSeq = append(h.asyncSeq, id)
-	prev := h.cached[id]
-	h.mu.Unlock()
 	if onChange != nil {
-		onChange(prev)
+		onChange(h.CachedSessionTurns(id))
 	}
 }
 
 func (h *bmxStubHost) promptTexts() []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	out := make([]string, 0, len(h.prompts))
-	for _, p := range h.prompts {
-		out = append(out, p.text)
-	}
-	return out
+	return slices.Clone(h.prompts)
 }
 func (h *bmxStubHost) caps() []string {
 	h.mu.Lock()
@@ -223,14 +181,8 @@ func (h *bmxStubHost) caps() []string {
 // listing/send wiring. The raw JSON parsing itself is covered in botmuxhost's own tests.
 func bmxAgent(id, agent string, status string) host.Agent {
 	return host.Agent{
-		Agent:        agent,
-		Name:         "t-" + id[:8],
-		Title:        "t-" + id[:8],
-		Cwd:          bmxCwd,
-		WorkspaceID:  workspacePrefixNode + bmxCwd,
-		PaneID:       "botmux:" + id,
-		AgentSession: &host.AgentSession{Kind: "id", Value: id},
-		AgentStatus:  status,
+		Agent: agent, Name: "t-" + id[:8], Title: "t-" + id[:8], Cwd: bmxCwd, WorkspaceID: workspacePrefixNode + bmxCwd,
+		PaneID: "botmux:" + id, AgentSession: &host.AgentSession{Kind: "id", Value: id}, AgentStatus: status,
 	}
 }
 
@@ -242,7 +194,7 @@ func bmxBridgeNode(t *testing.T) (*Node, *bmxStubHost, *fakeHerdr, string) {
 	n, fh, home := herdrNode(t)
 	stub := &bmxStubHost{}
 	n.hosts = host.NewRegistry(stub)
-	withSubmitGrace(t, time.Millisecond)
+	n.claudeTiming.Grace = time.Millisecond
 	return n, stub, fh, home
 }
 
@@ -300,7 +252,6 @@ func swapBotmuxSeams(t *testing.T, svc engineport.Botmux, ok bool) {
 	t.Helper()
 	oldSvc := botmuxServiceFor
 	oldBin := botmuxBin
-	oldNew := newBotmux
 	botmuxServiceFor = func() (engineport.Botmux, bool) { return svc, ok }
 	botmuxBin = func() string {
 		if !ok || svc == nil {
@@ -308,13 +259,7 @@ func swapBotmuxSeams(t *testing.T, svc engineport.Botmux, ok bool) {
 		}
 		return svc.FindBin()
 	}
-	newBotmux = func(bin string, logf func(string, ...any)) host.Host {
-		if !ok || svc == nil {
-			return nil
-		}
-		return svc.OpenHost(bin, logf)
-	}
-	t.Cleanup(func() { botmuxServiceFor, botmuxBin, newBotmux = oldSvc, oldBin, oldNew })
+	t.Cleanup(func() { botmuxServiceFor, botmuxBin = oldSvc, oldBin })
 }
 
 // nodeHostsFor mounts botmux only when the switch wants it and the port supplies a binary and host.
@@ -437,54 +382,85 @@ func TestBotmuxUseOffOnAndPending(t *testing.T) {
 // come back. The block channel makes the race deterministic (no polling sleep).
 func TestBotmuxOffDuringARefreshDropsLateAnswer(t *testing.T) {
 	n, stub, _, _ := bmxBridgeNode(t)
-	stub.mu.Lock()
-	stub.agents = []host.Agent{bmxAgent(sidA, "claude", proto.StatusIdle)}
-	block := make(chan struct{})
-	entered := make(chan struct{})
-	stub.block = block
-	stub.entered = entered
-	stub.mu.Unlock()
-
-	done := make(chan struct{})
+	block, entered, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	stub.agents, stub.block, stub.entered = []host.Agent{bmxAgent(sidA, "claude", proto.StatusIdle)}, block, entered
 	go func() {
 		_ = n.refreshHosts(context.Background())
 		close(done)
 	}()
-	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the refresh never entered the botmux snapshot")
-	}
-
+	<-entered
 	n.useBotmux(false, false)
 	close(block)
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the blocked refresh did not finish after release")
+	<-done
+	if _, ok := byID(listSessions(t, n))[sidA]; ok || n.outsideListGen.Load() == 0 {
+		t.Fatal("a refresh or list from before off can bring botmux's session back")
 	}
-	if _, ok := byID(listSessions(t, n))[sidA]; ok {
-		t.Fatal("a refresh from before off brought botmux's session back")
+}
+
+// A list being built reads onAgentsList after n.mu is released (sessionListIn). Removing a host or turning botmux off
+// meanwhile replaces that map and never edits the one the build holds; under -race an edit is reported.
+func TestHostRemovalDuringAListBuild(t *testing.T) {
+	for name, remove := range map[string]func(*Node){
+		"host removed": func(n *Node) { n.detachHostViews([]string{host.Botmux}) },
+		"botmux off":   func(n *Node) { n.useBotmux(false, false) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			n, stub, _, _ := bmxBridgeNode(t)
+			var held map[string]bool
+			for range 50 {
+				held = map[string]bool{sidA: true}
+				n.hosts.Set(stub)
+				n.eng.botmux = nil
+				seedLiveAgents(n, map[string]host.Agent{sidA: bmxAgent(sidA, "claude", proto.StatusIdle)})
+				setAgentsListMarker(n, sidA, true)
+				started, done := make(chan struct{}), make(chan struct{})
+				go func() { close(started); n.sessionList(t.Context(), false); close(done) }()
+				<-started
+				remove(n)
+				<-done
+			}
+			if !held[sidA] || n.panes.View().OnAgentsList(sidA) {
+				t.Fatalf("the map a build held was edited (%v), or the row stayed listed (%v)", held, n.panes.View().OnAgentsList(sidA))
+			}
+		})
 	}
 }
 
 // A session list asks the host for its external-trigger notice and refreshes capabilities.
 func TestBotmuxSessionNoticeAndCaps(t *testing.T) {
-	n, stub, _, _ := bmxBridgeNode(t)
-	stub.mu.Lock()
-	stub.agents = []host.Agent{bmxAgent(sidA, "claude", proto.StatusIdle)}
+	n, stub, _, home := bmxBridgeNode(t)
+	writeRollout(t, home, sidC, bmxCwd, time.Now(), time.Now(), `{"text":"<session_id>`+sidB+`</session_id>"}`)
+	stub.agents = []host.Agent{bmxAgent(sidA, "claude", proto.StatusIdle), bmxAgent(sidB, "codex", proto.StatusBlocked)}
 	stub.notice = proto.BotmuxTriggerOwnerUnset
-	stub.mu.Unlock()
 
-	s := byID(listSessions(t, n))[sidA]
+	rows := byID(listSessions(t, n))
+	s := rows[sidA]
 	if s.PaneID != "botmux:"+sidA || s.SpaceKind != host.Botmux || s.SpaceID != workspacePrefixNode+bmxCwd {
 		t.Fatalf("botmux session not shaped: %+v", s)
+	}
+	for _, id := range []string{sidA, sidC} {
+		c := rows[id].Capabilities
+		if c == nil || !c.Read || !c.Send || c.Terminal || c.Interrupt || c.Approve || c.Attach || c.Modes == nil || *c.Modes || c.Model == nil || *c.Model || c.Rewind == nil || *c.Rewind {
+			t.Fatalf("%s: expected a message-only session, got %+v", id, c)
+		}
 	}
 	if !s.BotmuxExternalTrigger() || s.BotmuxExternalTriggerReason() != proto.BotmuxTriggerOwnerUnset {
 		t.Fatalf("external trigger not carried: %+v", s)
 	}
+	for _, method := range []string{"session.screen", "session.screen.before", "session.keys"} {
+		_, err := request(t, n, method, map[string]any{"session_id": sidA, "format": "ansi", "keys": []string{"enter"}})
+		code, data := refusalOf(t, err)
+		if code != "unsupported" || data["retryable"] != false || data["reason"] != "terminal_unsupported" || !strings.Contains(err.Error(), "messages only") {
+			t.Errorf("%s: unexpected refusal %v (%v)", method, err, data)
+		}
+	}
 	if caps := stub.caps(); !slices.Contains(caps, sidA) {
 		t.Fatalf("caps refresh for %s not requested: %v", sidA, caps)
+	}
+	writeClaudeProc(t, home, os.Getppid(), map[string]any{"sessionId": sidA, "cwd": bmxCwd, "kind": "interactive", "entrypoint": "cli", "status": "idle", "parkedJobId": "0d0000aa"})
+	parked := byID(listSessions(t, n))[sidA]
+	if c := parked.Capabilities; c == nil || !c.Read || c.Send || c.Terminal || parked.ReadOnlyReason == claudeAgentsList {
+		t.Fatalf("a parked message-only session must not offer the terminal: %+v", c)
 	}
 }
 
@@ -492,9 +468,7 @@ func TestBotmuxSessionNoticeAndCaps(t *testing.T) {
 func TestBotmuxDeliveryRefusalSeams(t *testing.T) {
 	base := fmt.Errorf("%w: botmux refused", host.ErrNotDelivered)
 
-	oldKind := botmuxOwnerRefusalKind
-	botmuxOwnerRefusalKind = func(error) (string, bool) { return engineport.BotmuxCodeOwnerMismatch, true }
-	t.Cleanup(func() { botmuxOwnerRefusalKind = oldKind })
+	swapBotmuxSeams(t, &bmxService{refusalKind: func(error) (string, bool) { return engineport.BotmuxCodeOwnerMismatch, true }}, true)
 	r := deliveryRefusal(base)
 	var re *rpc.Error
 	if !errors.As(r, &re) || re.Code != notDelivered {
@@ -506,80 +480,10 @@ func TestBotmuxDeliveryRefusalSeams(t *testing.T) {
 		t.Fatalf("reason data = %v", data)
 	}
 
-	botmuxOwnerRefusalKind = func(error) (string, bool) { return "", false }
-	oldDown := botmuxDaemonDown
-	botmuxDaemonDown = func(error) (string, string, bool) { return "cli_test_app", "daemon offline", true }
-	t.Cleanup(func() { botmuxDaemonDown = oldDown })
+	swapBotmuxSeams(t, &bmxService{daemonDown: func(error) (string, string, bool) { return "cli_test_app", "daemon offline", true }}, true)
 	if r := deliveryRefusal(base); r == nil {
 		t.Fatal("daemon-down error must become a refusal")
 	}
-}
-
-// botmuxIDsIn reads only the head of a rollout once and finds the botmux session ids, including escaped JSON.
-func TestBotmuxIDsInReadsTheHeadOnce(t *testing.T) {
-	root := filepath.Join(t.TempDir(), ".codex")
-	p := bmxRollout(t, root, bmxThreadA, bmxCwd, sidA, time.Now())
-	if got := botmuxIDsIn(p); !slices.Equal(got, []string{sidA}) {
-		t.Fatalf("ids %v", got)
-	}
-	tail := `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"<session_id>` + sidB + `</session_id>"}]}}}` + "\n"
-	fh, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := fh.WriteString(tail); err != nil {
-		t.Fatal(err)
-	}
-	if fh.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if got := botmuxIDsIn(p); !slices.Equal(got, []string{sidA}) {
-		t.Fatalf("after a later prompt: %v", got)
-	}
-	big := bmxRollout(t, filepath.Join(t.TempDir(), ".codex"), bmxThreadB, bmxCwd, "", time.Now(),
-		`{"type":"event_msg","payload":{"text":"`+strings.Repeat("y", botmuxHeadMax)+`"}}`, strings.TrimSpace(tail))
-	if got := botmuxIDsIn(big); len(got) != 0 {
-		t.Fatalf("an id past the head: %v", got)
-	}
-	escaped := bmxRollout(t, filepath.Join(t.TempDir(), ".codex"), bmxThreadE, bmxCwd, "", time.Now(),
-		`{"type":"event_msg","payload":{"text":"<session_id>`+sidE+`</session_id>"}}`)
-	if got := botmuxIDsIn(escaped); !slices.Equal(got, []string{sidE}) {
-		t.Fatalf("escaped: %v", got)
-	}
-}
-
-const (
-	bmxThreadA = "0c000000-0000-4000-8000-00000000000a"
-	bmxThreadB = "0c000000-0000-4000-8000-00000000000b"
-	bmxThreadE = "0c000000-0000-4000-8000-00000000000e"
-)
-
-// bmxRollout writes a Codex/Traex rollout whose first prompt opens with botmux's session id.
-func bmxRollout(t *testing.T, root, thread, cwd, botmuxID string, written time.Time, events ...string) string {
-	t.Helper()
-	day := time.Now()
-	dir := filepath.Join(root, "sessions", day.Format("2006"), day.Format("01"), day.Format("02"))
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	prompt := "hello"
-	if botmuxID != "" {
-		prompt = "<session_id>" + botmuxID + "</session_id>\n<user_message>do it</user_message>"
-	}
-	p, _ := json.Marshal(prompt)
-	lines := []string{
-		`{"timestamp":"2026-01-01T00:00:00Z","type":"session_meta","payload":{"id":"` + thread + `","cwd":"` + cwd + `","instructions":"` + strings.Repeat("x", 30<<10) + `"}}`,
-		`{"timestamp":"2026-01-01T00:00:01Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u1","content":[{"type":"text","text":` + string(p) + `}]}}}`,
-	}
-	lines = append(lines, events...)
-	path := filepath.Join(dir, "rollout-"+day.Format("2006-01-02T15-04-05")+"-"+thread+".jsonl")
-	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(path, written, written); err != nil {
-		t.Fatal(err)
-	}
-	return path
 }
 
 // decorateBotmuxTurns is the node bridge to the shared transcript decorator; the wiring keeps its output.
@@ -606,18 +510,11 @@ func TestBotmuxNonBotmuxSessionNotDecorated(t *testing.T) {
 	ctx := context.Background()
 	n, _, home := herdrNode(t)
 	plainSID := "11111111-1111-4111-8111-111111111111"
-	p := filepath.Join(home, ".claude", "projects", "proj", plainSID+".jsonl")
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	lines := []string{
+	writeTranscript(t, home, bmxCwd, plainSID, time.Now(),
 		`{"type":"user","uuid":"u1","timestamp":"2026-11-19T01:00:00Z","message":{"role":"user","content":"<user_message>\nhello from normal chat\n</user_message>"}}`,
 		`{"type":"assistant","uuid":"a1","timestamp":"2026-11-19T01:00:01Z","message":{"role":"assistant","id":"m1","content":[{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"botmux send 'manual test'"}}]}}`,
 		`{"type":"user","uuid":"r1","timestamp":"2026-11-19T01:00:02Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":"{\"ok\":true}"}]}}`,
-	}
-	if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	)
 	rawResp, err := n.handle(ctx, "session.items", bmxMustJSON(map[string]any{"session_id": plainSID, "limit": 50}))
 	if err != nil {
 		t.Fatalf("session.items: %v", err)
@@ -637,18 +534,31 @@ func TestBotmuxNonBotmuxSessionNotDecorated(t *testing.T) {
 	}
 }
 
-// A send to a botmux session routes through the registered port host's Prompt (no concrete type assertion).
+// A send to a botmux session routes through the registered port host's Prompt (no concrete type assertion). So does a
+// steer (the assistant's agent_send), idle or working: botmux has no screen to read for it, nor Escape (#36072).
 func TestBotmuxSendRoutesThroughPort(t *testing.T) {
-	n, stub, _, home := bmxBridgeNode(t)
-	stub.mu.Lock()
-	stub.agents = []host.Agent{bmxAgent(sidA, "claude", proto.StatusIdle)}
-	stub.mu.Unlock()
-	writeTranscript(t, home, bmxCwd, sidA, time.Now().Add(-time.Minute), `{"type":"user","message":{"role":"user","content":"hi"}}`)
-	listSessions(t, n)
-	if err := n.send(context.Background(), sidA, "继续", nil, sendOpts{}); err != nil {
-		t.Fatal(err)
-	}
-	if got := stub.promptTexts(); !slices.Equal(got, []string{"继续"}) {
-		t.Fatalf("prompts %v", got)
+	for _, c := range []struct {
+		status string
+		opts   sendOpts
+		asks   bool // a question of the session waits: botmux queues the message behind it, no dialog takes it
+	}{{proto.StatusIdle, sendOpts{}, false}, {proto.StatusIdle, sendOpts{Steer: true}, false}, {proto.StatusWorking, sendOpts{Steer: true}, false},
+		{proto.StatusWorking, sendOpts{}, true}} {
+		n, stub, _, home := bmxBridgeNode(t)
+		stub.agents = []host.Agent{bmxAgent(sidA, "claude", c.status)}
+		writeTranscript(t, home, bmxCwd, sidA, time.Now().Add(-time.Minute), `{"type":"user","message":{"role":"user","content":"hi"}}`)
+		listSessions(t, n)
+		if c.asks {
+			n.activeAskTable().Enter(t.Context(), proto.Interaction{SessionID: sidA})
+		}
+		if err := n.send(context.Background(), sidA, "继续", nil, c.opts); err != nil {
+			t.Fatalf("%s steer=%v: %v", c.status, c.opts.Steer, err)
+		}
+		if got := stub.promptTexts(); !slices.Equal(got, []string{"继续"}) {
+			t.Fatalf("%s steer=%v: prompts %v", c.status, c.opts.Steer, got)
+		}
+		// A send that must read the box still cannot: refused, its read's class said (#36072).
+		if _, data := refusalOf(t, n.checkPaneFor(t.Context(), "botmux:"+sidA, "claude", sendOpts{readBox: true})); data["read_error"] != "unsupported" {
+			t.Errorf("botmux read refusal %v, want read_error unsupported", data)
+		}
 	}
 }

@@ -4,6 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/db/dbtest"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -13,12 +18,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/db/dbtest"
-	"github.com/nwverse/persona/server/internal/extwire"
 )
 
 func taskHTTP(t *testing.T, mux http.Handler, method, path, token, manager, op, body string, status int) string {
@@ -39,7 +38,6 @@ func taskHTTP(t *testing.T, mux http.Handler, method, path, token, manager, op, 
 	}
 	return w.Body.String()
 }
-
 func TestCoreTaskWritesRouteByManager(t *testing.T) {
 	h := newTestHub(t)
 	h.bus.idents = newMemManagerStore()
@@ -176,6 +174,10 @@ func TestCoreTaskWritesRouteByManager(t *testing.T) {
 		t.Fatalf("Inbox link did not reach the selected Manager: %s", got)
 	}
 	taskHTTP(t, mux, http.MethodPost, inboxPath, extensionToken, team, "", linkInbox, http.StatusForbidden)
+	h.noteTodoOwner("restored-team", team)
+	if got := taskHTTP(t, mux, http.MethodPut, "/api/v1/tasks/restored-team/restored", h.cfg.Token, "", "", "{}", http.StatusOK); !strings.Contains(got, `"manager":"`+team+`"`) {
+		t.Fatalf("restore did not reach owner %s: %s", team, got)
+	}
 	if err := current.call(assistantwire.MethodSnapshot, assistantwire.Snapshot{Epoch: "inbox-writer", Seq: 2}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -185,8 +187,23 @@ func TestCoreTaskWritesRouteByManager(t *testing.T) {
 	if got := taskHTTP(t, mux, http.MethodPost, core, h.cfg.Token, team, createOp, title, http.StatusOK); got != created {
 		t.Fatalf("opt-out changed the accepted receipt: %s", got)
 	}
+	// Reply-image capability downgrade still replays completed op-id receipts and fails closed on new image writes.
+	const answerPath, op1, op2 = path + "/asks/todo:decision@2026-12-28T08:00:00Z/answer", "d0000000-0000-4000-8000-000000045841", "d0000000-0000-4000-8000-000000045842"
+	const imgBody = `{"text":"see mock","images":[{"mime":"image/png","data":"AAAA"}]}`
+	connect(team, teamToken, "reply-img", true, &teamCalls, assistantwire.CapabilityDecisionReplyImages)
+	nBefore := teamCalls.Load()
+	first := taskHTTP(t, mux, http.MethodPost, answerPath, h.cfg.Token, team, op1, imgBody, http.StatusOK)
+	connect(team, teamToken, "legacy-img", true, &teamCalls)
+	if got := taskHTTP(t, mux, http.MethodPost, answerPath, h.cfg.Token, team, op1, imgBody, http.StatusOK); got != first || teamCalls.Load() != nBefore+1 {
+		t.Fatalf("op replay after reply-image downgrade: %s vs %s, calls %d", got, first, teamCalls.Load())
+	}
+	if out := taskHTTP(t, mux, http.MethodPost, answerPath, h.cfg.Token, team, op2, imgBody, http.StatusNotImplemented); !strings.Contains(out, `"decision_reply_images_unsupported"`) || !strings.Contains(out, `"delivered":"none"`) {
+		t.Fatalf("expected 501 delivered=none on legacy manager: %s", out)
+	}
+	if out := taskHTTP(t, mux, http.MethodPost, answerPath, h.cfg.Token, team, "", `{"text":"ok","images":"bad"}`, http.StatusBadRequest); !strings.Contains(out, `"delivered":"none"`) || teamCalls.Load() != nBefore+1 {
+		t.Fatalf("expected 400 delivered=none on non-array images: %s", out)
+	}
 }
-
 func TestCoreTaskWriteReceiptsAndLegacyClientsOverPostgres(t *testing.T) {
 	base := os.Getenv(dbtest.Env)
 	if base == "" {
@@ -274,7 +291,6 @@ func TestCoreTaskWriteReceiptsAndLegacyClientsOverPostgres(t *testing.T) {
 		t.Fatalf("legacy edit changed the create receipt: %s", again)
 	}
 	assertReceipt(coreOp, first)
-
 	// HarmonyOS's text-only create with an op ID still returns the legacy todo
 	// envelope. iOS image creates keep their original durable replay.
 	const textOp = "d0000000-0000-4000-8000-000000000022"
@@ -298,7 +314,6 @@ func TestCoreTaskWriteReceiptsAndLegacyClientsOverPostgres(t *testing.T) {
 		t.Fatalf("legacy image replay changed the receipt: %s", again)
 	}
 	assertReceipt(imageOp, image)
-
 	// Either client can restore a decision deferred by the other using the same receipt.
 	round := fmt.Sprintf(`{"round_at":%q}`, now.Format(time.RFC3339Nano))
 	laterPath := "/" + askTask + "/decision-later"

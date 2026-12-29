@@ -140,11 +140,11 @@ test('ambiguous or missing locators cannot jump, even if the payload is present'
 const conversation=src('components/Conversation.ets');
 const gauge=src('components/ContextUsageGauge.ets');
 const locate=gauge.slice(gauge.indexOf('export function contextLocations'),gauge.indexOf('@ComponentV2')).replace('export function','function');
-const jump=conversation.slice(conversation.indexOf('  private jumpToCardLine('),conversation.indexOf('  private toggleBubbleFold('));
+const jump=conversation.slice(conversation.indexOf('  private jumpToCardLine('),conversation.indexOf('  private openReplyCost('));
 const body=gauge.slice(gauge.indexOf('  private composerOwnerKey()'),gauge.indexOf('  @Builder contextInspectorBuilder()'))
   .replace(/^\s*@Monitor\(.*\)$/gm,'');
 const Host = new Function('ContextInspection','buildContextInspector','registerContextLine','Wire','ScrollAlign','hidesBotmuxSentinel',
-  stripTypeScriptTypes(locate+'class Host {\n'+body+jump+'\nonLocations(){return contextLocations(this.model,this.lines,this.hiddenProcessAnchors)}\nonLocate(id){this.jumpToCardLine(id)}\n}')+'\nreturn Host;')(ContextInspection,buildContextInspector,registerContextLine,
+  stripTypeScriptTypes(locate+'class Host {\n'+body+jump+'\nonLocations(){return contextLocations(this.model,this.lines,this.messages.hiddenProcessAnchors)}\nonLocate(id){this.jumpToCardLine(id)}\n}')+'\nreturn Host;')(ContextInspection,buildContextInspector,registerContextLine,
   {bool:(o,k)=>o[k]===true,number:(o,k)=>o[k]||0},{CENTER:'center'},s=>s==='hidden-marker');
 
 function host() {
@@ -157,14 +157,24 @@ function host() {
   const messages=[message('u'),message('answer',{role:'assistant'}),message('work',{role:'work',itemId:'',work:{inspectionSteps:steps}}),
     message('b',{ownerTarget:'another'}),message('c',{text:'hidden-marker'}),message('d')];
   c.model={selected,connected:true,transcriptVersion:1,revisionSessionRow:()=>selected,transcriptItems:()=>{reads++;return data;},
+    transcriptHistory:()=>false,owns:(g,s)=>g===c.model.generation&&s===c.model.scope(),
     messages,target:()=> 'thread',repo:()=>{throw new Error('No transport allowed')}};
+  c.revisions={selectedBranchId:''};
   c.lines=messages.map(m=>({id:'row-'+m.id,message:m}));
-  c.lineIndexCache={get:(lines,v,mode,id)=>lines.findIndex(l=>l.id===id)};
-  c.hiddenProcessAnchors=new Map();
-  c.scroller={scrollToIndex:(...args)=>scrolls.push(args)};
+  c.messages={lineIndexCache:{get:(lines,v,mode,id)=>lines.findIndex(l=>l.id===id)},hiddenProcessAnchors:new Map(),revisionVisibilityRevision:0};
+  c.reading={atEnd:true,scroller:{scrollToIndex:(...args)=>scrolls.push(args)},readingPrefix:()=>2,readingEpoch:0,readingMotion:0,
+    lastHighlight:undefined,
+    requestLineJump(hint,_id,current,landed,align,highlight){
+      if(!current())return;
+      const smooth=!c.environment.reduceMotion;
+      this.lastHighlight=highlight;
+      this.scroller.scrollToIndex(hint+this.readingPrefix(),smooth,align);
+      landed();
+      this.atEnd=false;
+    }};
   c.mounted=true;c.active=true;c.model.manager='owner';c.model.generation=1;
   c.model.scope=()=>c.model.manager;c.model.connectionGeneration=()=>c.model.generation;
-  c.environment={reduceMotion:true};c.readingPrefix=()=>2;
+  c.environment={reduceMotion:true};
   return {c,scrolls,reads:()=>reads};
 }
 test('open is explicit, scoped and single-shot; jumps use the current message index and reading prefix',()=>{
@@ -177,6 +187,8 @@ test('open is explicit, scoped and single-shot; jumps use the current message in
   c.lines.unshift({id:'inserted'});
   c.jumpToContextSource(v.top[0]);
   assert.deepEqual(scrolls,[[5,false,'center']]);
+  assert.equal(c.reading.atEnd,false);
+  assert.equal(c.reading.lastHighlight,false);
   assert.equal(c.contextOpen,false);assert.equal(c.contextView.top.length,0);
   c.jumpToContextSource(v.top[0]);assert.equal(scrolls.length,1);
 });
@@ -184,7 +196,7 @@ test('open is explicit, scoped and single-shot; jumps use the current message in
 test('the tool locator uses a visible process header, never a stale or removed line',()=>{
   const {c,scrolls}=host();
   c.lines[2]={id:'process:answer'};
-  c.hiddenProcessAnchors.set('message:work','process:answer');
+  c.messages.hiddenProcessAnchors.set('message:work','process:answer');
   c.openContextInspector();
   const tool=c.contextView.top[0];assert.equal(tool.lineId,'process:answer');
   c.lines.splice(2,1);
@@ -285,7 +297,7 @@ for(const kind of ['collaboration','next_step']){
     assert.doesNotMatch(payloads(c.contextView),/private-receipt|Shown in the next-step box/);
     assert.equal(c.contextView.top[0],entries[0]);
     c.jumpToContextSource(entries[0]);
-    assert.deepEqual(scrolls,[[c.readingPrefix()+c.lines.indexOf(card),false,'center']]);
+    assert.deepEqual(scrolls,[[c.reading.readingPrefix()+c.lines.indexOf(card),false,'center']]);
   });
 
   test('a removed, historical or foreign '+kind+' card cannot supply a jump',()=>{

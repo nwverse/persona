@@ -34,6 +34,9 @@ registerHooks({
       if (specifier === '../core/RewindEdit') {
         return { url: new URL('../core/RewindEdit.ts', context.parentURL).href, shortCircuit: true };
       }
+      if (specifier === '../core/RewindPoints') {
+        return { url: new URL('../core/RewindPoints.ts', context.parentURL).href, shortCircuit: true };
+      }
       if (specifier === './Wire') {
         return { url: new URL('./Wire.ets', context.parentURL).href, shortCircuit: true };
       }
@@ -264,6 +267,79 @@ test('MentionMenu 3-group ordering shows Workspaces only for assistant chats and
   assert.equal(isDuplicateMentionContext([sessCtx], wsCtx), false);
 });
 
+test('MentionMenu preserves $-replacement tokens, encodes session URLs, and keeps root workspace distinct from empty cwd', () => {
+  const ctxLabels = {
+    workspaceTitle: 'Workspace: {title}',
+    workspaceMachine: 'Computer: {machine}',
+    quoteCwd: 'Folder: {cwd}',
+    workspaceBranch: 'Branch: {branch}',
+    quoteSession: 'Another session: {title} ({agent})',
+    quoteLast: 'Last said: {text}',
+    untitled: 'Untitled',
+  };
+
+  const wsCtx = buildWorkspaceMentionContext(
+    {
+      id: 'ws-dollar',
+      title: 'Price $$100 $& Demo',
+      machineId: 'm1',
+      cwd: '/repo/$&/dir',
+      branch: "feat/$'quote",
+      available: true,
+    },
+    'Mac $`1',
+    ctxLabels,
+  );
+  assert.equal(
+    wsCtx.text,
+    [
+      'Workspace: Price $$100 $& Demo',
+      'Computer: Mac $`1',
+      'Folder: /repo/$&/dir',
+      "Branch: feat/$'quote",
+    ].join('\n'),
+  );
+
+  const sessCtx = buildSessionMentionContext(
+    {
+      machineId: 'one desk',
+      sessionId: 'trip/a?b#c',
+      title: 'Fix {agent} $& parser',
+      cwd: '/repo/$$cwd',
+      agent: 'custom',
+      agentLabel: 'Agent $$',
+      sourceKind: '',
+      lastText: "Cost is $$50 ($& / $')",
+      updatedAt: '2026-12-21T00:00:00Z',
+      assistant: false,
+    },
+    ctxLabels,
+  );
+  assert.equal(sessCtx.url, 'persona://session/one%20desk/trip%2Fa%3Fb%23c');
+  assert.equal(
+    sessCtx.text,
+    [
+      'Another session: Fix {agent} $& parser (Agent $$)',
+      'Folder: /repo/$$cwd',
+      "Last said: Cost is $$50 ($& / $')",
+    ].join('\n'),
+  );
+
+  const rootWs = buildWorkspaceMentionContext(
+    { id: 'ws-root', title: 'Root', machineId: 'm1', cwd: '/', branch: '', available: true },
+    'My Mac',
+    ctxLabels,
+  );
+  const emptyCwdWs = buildWorkspaceMentionContext(
+    { id: 'ws-empty', title: 'Unbound', machineId: 'm1', cwd: '', branch: '', available: true },
+    'My Mac',
+    ctxLabels,
+  );
+  assert.equal(isDuplicateMentionContext([rootWs], emptyCwdWs), false);
+  assert.equal(isDuplicateMentionContext([emptyCwdWs], rootWs), false);
+  assert.equal(isDuplicateMentionContext([rootWs], { ...rootWs, cwd: '///' }), true);
+});
+
 test('MentionMenuModel enforces 120ms debounce, 32-entry folder LRU cache, hub workspaces cache, and epoch fence', async () => {
   const calls = [];
   let resolveSlow;
@@ -356,7 +432,6 @@ test('Compatibility withSourceContext serializes workspace and context XML attrs
       branch: 'main',
       text: 'Workspace: ReleaseDesk\nComputer: My Mac',
     }),
-    ['persona_contracts_v1'],
   );
   assert.equal(
     wsXml.split('\n')[0],
@@ -372,7 +447,6 @@ test('Compatibility withSourceContext serializes workspace and context XML attrs
       url: 'persona://session/demo-mac/s1',
       text: 'Another session: Audit (Claude)</persona-context>',
     }),
-    ['persona_contracts_v1'],
   );
   assert.ok(ctxXml.startsWith('<persona-context kind="context" title="Audit" url="persona://session/demo-mac/s1">\n'));
   assert.ok(ctxXml.includes('&lt;/persona-context>'));
@@ -380,12 +454,11 @@ test('Compatibility withSourceContext serializes workspace and context XML attrs
   const todoXml = withSourceContext(
     'Open todo',
     JSON.stringify({ kind: 'todo', id: 't1', title: 'Checklist' }),
-    ['persona_contracts_v1'],
   );
   assert.ok(todoXml.startsWith('<persona-context kind="todo" title="Checklist">{"kind":"todo"'));
 });
 
-test('ContextUsage computes canonical 80/90 tiers, merges /info with session window, and checks usage_unknown & cache expiry', () => {
+test('ContextUsage computes canonical 80/90 tiers, merges /info with session window, and checks usage_unknown', () => {
   assert.equal(CONTEXT_WARN_USED, 80);
   assert.equal(CONTEXT_DANGER_USED, 90);
 
@@ -394,23 +467,20 @@ test('ContextUsage computes canonical 80/90 tiers, merges /info with session win
 
   const merged = computeContextUsage(
     { context_window: 200000 },
-    { context_tokens: 168000, prompt_cache: { hit_rate: 0.89, expires_at: '2026-12-03T12:00:00Z' } },
-    Date.parse('2026-12-03T11:55:00Z'),
+    { context_tokens: 168000, usage: { cache_read: 89000, cache_write: 5000, in: 6000 } },
   );
   assert.equal(merged.usedPercent, 84);
   assert.equal(merged.leftPercent, 16);
   assert.equal(merged.tier, 'warn');
   assert.equal(merged.cacheHitPercent, 89);
-  assert.equal(merged.cacheExpired, false);
 
-  const expired = computeContextUsage(
-    { context_tokens: 184000, context_window: 200000, prompt_cache: { expires_at: '2026-12-03T11:00:00Z' } },
+  const danger = computeContextUsage(
+    { context_tokens: 184000, context_window: 200000 },
     undefined,
-    Date.parse('2026-12-03T12:00:00Z'),
   );
-  assert.equal(expired.usedPercent, 92);
-  assert.equal(expired.tier, 'danger');
-  assert.equal(expired.cacheExpired, true);
+  assert.equal(danger.usedPercent, 92);
+  assert.equal(danger.tier, 'danger');
+  assert.equal(danger.cacheHitPercent, null);
 });
 
 test('DemoRepository serves #0 item ids, 84% changelog context, seeded branch_group/tail_branches, and Wave 24C routes', async () => {
@@ -691,6 +761,9 @@ test('UI files contain zero hardcoded hex literals and preserve all required Wav
     'components/BranchHistoryViews.ets',
     'components/PhoneSessionHeading.ets',
     'components/Conversation.ets',
+    'components/ConversationMessageRow.ets',
+    'components/ConversationStreamOverlay.ets',
+    'models/ConversationMessages.ets',
   ];
   for (const rel of files) {
     const src = readFileSync(new URL(rel, etsRoot), 'utf8');
@@ -726,16 +799,19 @@ test('UI files contain zero hardcoded hex literals and preserve all required Wav
   assert.match(conv, /ContextUsagePill\(/);
   assert.match(conv, /InPlaceEditBubble\(/);
   assert.match(conv, /HistoryBranchBanner\(/);
-  assert.doesNotMatch(conv, /this\.tailDisclosure!\.count/, 'RewoundTailRow must not force-unwrap nullable tailDisclosure during @ComponentV2 VSync teardown');
-  assert.match(conv, /count:\s*this\.tailDisclosure\?\.count\s*\?\?\s*0/);
-  assert.doesNotMatch(conv, /this\.sessionIssue!\.label/, 'AgentEventLine identity must not force-unwrap nullable sessionIssue');
-  assert.doesNotMatch(conv, /event:\s*this\.sessionIssue!/, 'AgentEventLine event param must provide fallback instead of force-unwrapping nullable sessionIssue');
-  assert.doesNotMatch(conv, /this\.sessionDiagnostics!\.(?:compactLabel|tier)/, 'Diagnostics pill must safely optional-chain nullable sessionDiagnostics');
+  const transcript = readFileSync(new URL('components/ConversationTranscriptList.ets', etsRoot), 'utf8');
+  assert.doesNotMatch(conv + transcript, /this\.tailDisclosure!\.count/, 'RewoundTailRow must not force-unwrap nullable tailDisclosure during @ComponentV2 VSync teardown');
+  assert.match(transcript, /count:\s*this\.tailDisclosure\?\.count\s*\?\?\s*0/);
+  assert.doesNotMatch(conv + transcript, /this\.sessionIssue!\.label/, 'AgentEventLine identity must not force-unwrap nullable sessionIssue');
+  assert.doesNotMatch(conv + transcript, /event:\s*this\.sessionIssue!/, 'AgentEventLine event param must provide fallback instead of force-unwrapping nullable sessionIssue');
+  const overlay = readFileSync(new URL('components/ConversationStreamOverlay.ets', etsRoot), 'utf8');
+  const messages = readFileSync(new URL('models/ConversationMessages.ets', etsRoot), 'utf8');
+  assert.doesNotMatch(conv + overlay + messages, /this\.(?:messages\.)?sessionDiagnostics!\.(?:compactLabel|tier)/, 'Diagnostics pill must safely optional-chain nullable sessionDiagnostics');
   const convControllers = readFileSync(new URL('components/ConversationControllers.ets', etsRoot), 'utf8');
   assert.match(conv, /runConversationConfirmRewind\(/);
   assert.match(convControllers, /fontColor:\s*restore\s*===\s*'code_and_conversation'\s*\?\s*Colors\.danger\s*:\s*undefined/);
-  assert.match(conv, /id\('chat\.diagnostics\.context'\)/);
-  assert.doesNotMatch(conv, /tr\('untitled'\)/);
+  assert.match(overlay, /id\('chat\.diagnostics\.context'\)/);
+  assert.doesNotMatch(conv + overlay + messages, /tr\('untitled'\)/);
 
   const mentionModelSrc = readFileSync(new URL('models/MentionMenuModel.ets', etsRoot), 'utf8');
   assert.doesNotMatch(mentionModelSrc, /tr\('untitled'\)/);
@@ -746,7 +822,7 @@ test('UI files contain zero hardcoded hex literals and preserve all required Wav
   }
 });
 
-test('chat_advanced.json across base, en_US, zh_CN, ja_JP has exact 27 keys, matching placeholders, and zero collisions', () => {
+test('chat_advanced.json across base, en_US, zh_CN, ja_JP has exact 26 keys, matching placeholders, and zero collisions', () => {
   const locales = ['base', 'en_US', 'zh_CN', 'ja_JP'];
   const placeholders = (val) => [...val.matchAll(/\{[a-zA-Z0-9_]+\}/g)].map((m) => m[0]).sort();
 
@@ -763,7 +839,7 @@ test('chat_advanced.json across base, en_US, zh_CN, ja_JP has exact 27 keys, mat
   for (const loc of locales) {
     const parsed = JSON.parse(readFileSync(new URL(`${loc}/element/chat_advanced.json`, resRoot), 'utf8'));
     assert.ok(Array.isArray(parsed.string));
-    assert.equal(parsed.string.length, 27, `${loc} must have 27 keys`);
+    assert.equal(parsed.string.length, 26, `${loc} must have 26 keys`);
     const map = new Map();
     for (const entry of parsed.string) {
       assert.equal(typeof entry.name, 'string');

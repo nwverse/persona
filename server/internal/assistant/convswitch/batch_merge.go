@@ -27,6 +27,7 @@ func (c *Component) update(ctx context.Context, state *ConversationSwitchState, 
 	book := &c.conversationSwitches
 	start := book.revision()
 	var wrote bool
+	var commitSeq uint64
 	var current ConversationSwitchState
 	saved, err := store.UpdateSetting(ctx, conversationSwitchesKey, func(raw json.RawMessage) (json.RawMessage, error) {
 		if len(raw) != 0 {
@@ -39,6 +40,7 @@ func (c *Component) update(ctx context.Context, state *ConversationSwitchState, 
 			return nil, err
 		}
 		wrote = true
+		commitSeq = book.nextCommitSeq()
 		return json.Marshal(current)
 	})
 	if err == nil {
@@ -49,7 +51,11 @@ func (c *Component) update(ctx context.Context, state *ConversationSwitchState, 
 			if json.Unmarshal(saved, &stored) == nil {
 				current = stored
 			}
-			book.remember(start, current, true)
+			cleared, resync := book.remember(start, commitSeq, current, true)
+			c.notifyPendingCleared(ctx, cleared)
+			if resync {
+				c.Wake()
+			}
 		}
 		*state = current
 	}
@@ -116,6 +122,18 @@ func (c *Component) Submit(ctx context.Context, state *ConversationSwitchState, 
 		if !unchanged(*current) {
 			return false, db.ErrConversationSwitchBusy
 		}
+		if batch.MachineFallback != nil {
+			limit, window := c.conversationSwitches.machineFallbackRate.limits()
+			recent := countRecentMachineFallbacks(*current, batch.CreatedAt, window)
+			if recent >= limit {
+				if machineFallbackRateObserve() {
+					c.host.Logf("machine fallback rate limit (observe/commit): %d/%d in %s; allowing batch %s", recent, limit, window, batch.ID)
+				} else {
+					c.host.Logf("machine fallback rate limit (enforce/commit): %d/%d in %s; rejecting batch %s", recent, limit, window, batch.ID)
+					return false, ErrMachineFallbackRateLimited
+				}
+			}
+		}
 		current.Batches = append(current.Batches, batch)
 		return true, nil
 	})
@@ -152,11 +170,15 @@ func (c *Component) Refresh(ctx context.Context) (ConversationSwitchState, error
 	book := &c.conversationSwitches
 	start := book.revision()
 	state, _, err := c.Load(ctx)
+	var preCleared []string
 	if err == nil {
+		preCleared = book.syncLoadedPending(start, state)
 		err = c.Advance(ctx, &state)
 	}
 	if err == nil {
-		book.remember(start, state, false)
+		cleared, _ := book.remember(start, 0, state, false)
+		c.notifyPendingCleared(ctx, preCleared)
+		c.notifyPendingCleared(ctx, cleared)
 	}
 	return state, err
 }
@@ -328,7 +350,7 @@ func (c *Component) SummaryTarget(ctx context.Context, machine, id, operation st
 	if err == nil && operation != "" {
 		for _, b := range state.Batches {
 			for _, item := range b.Items {
-				if !item.Cancel && item.Machine == machine && item.ConversationID == id && item.OperationID == operation && item.pending() {
+				if !item.Cancel && item.ConversationID == id && item.OperationID == operation && item.pending() && c.sameMachine(item.Machine, machine) {
 					return item.step(b.ID)
 				}
 			}

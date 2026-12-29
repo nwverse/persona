@@ -1,7 +1,13 @@
+//go:build !node_shard || node_agy
+
 package node
 
 import (
 	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,10 +23,12 @@ func TestAgyPaneListUsesCurrentNativeTurnEvidence(t *testing.T) {
 		a["agent_status"] = status
 		seedAgents(t, n, f, a)
 	}
+	middle := strings.Repeat("example ", 1024)
+	prompt := "Read " + middle + "carefully"
 	report := func(event string, extra map[string]any) {
 		t.Helper()
 		extra["conversationId"] = agyTestID
-		extra["lastUserInput"] = "Read the example"
+		extra["lastUserInput"] = prompt
 		raw, _ := json.Marshal(extra)
 		rep, ok := nodeclient.ParseAgyReport(event, raw)
 		if !ok {
@@ -33,29 +41,39 @@ func TestAgyPaneListUsesCurrentNativeTurnEvidence(t *testing.T) {
 	}
 	assert := func(status string, verified bool, lastText string) {
 		t.Helper()
-		for _, row := range listSessions(t, n) {
-			if row.SessionID != agyTestRow {
-				continue
-			}
-			data, _ := json.Marshal(row)
-			var wire struct {
-				Verified bool `json:"native_turn_verified"`
-			}
-			_ = json.Unmarshal(data, &wire)
-			if row.Status != status || wire.Verified != verified || row.LastText != lastText {
-				t.Fatalf("got status %q, verified %v, reply %q; want %q, %v, %q",
-					row.Status, wire.Verified, row.LastText, status, verified, lastText)
-			}
-			return
+		row := agyTestPaneRow(t, n)
+		data, _ := json.Marshal(row)
+		var wire struct {
+			Verified bool `json:"native_turn_verified"`
 		}
-		t.Fatal("missing AGY pane row")
+		_ = json.Unmarshal(data, &wire)
+		if row.Status != status || wire.Verified != verified || row.LastText != lastText {
+			t.Fatalf("got status %q, verified %v, reply %q; want %q, %v, %q",
+				row.Status, wire.Verified, row.LastText, status, verified, lastText)
+		}
 	}
 	seed(proto.StatusWorking)
 	assert(proto.StatusWorking, false, "")
-	const input = `{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2025-01-01T00:00:00Z","content":"<USER_REQUEST>\nRead the example\n</USER_REQUEST>"}` + "\n"
+	const record = `{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2025-01-01T00:00:00Z",` +
+		`"content":"<USER_REQUEST>\nRead %scarefully\n</USER_REQUEST>"%s}`
+	preview := fmt.Sprintf(`\n<truncated %d bytes>\n`, len(middle))
+	input := fmt.Sprintf(record, preview, `,"truncated_fields":["content"]`) + "\n"
+	full := fmt.Sprintf(record, middle, "")
 	const reply = `{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2025-01-01T00:00:01Z","content":"Example verified."}` + "\n"
 	file := agyTestFile(t, n.agyDataRoot(), agyTestID, input)
+	// Keep the compact export cacheable while only the full export changes.
+	past := time.Now().Add(-time.Minute)
+	if err := os.Chtimes(file, past, past); err != nil {
+		t.Fatal(err)
+	}
+	fullPath := filepath.Join(n.agyDataRoot(), "brain", agyTestID, agyFullTranscriptPath)
 	report("PreInvocation", map[string]any{"initialNumSteps": 1})
+	assert(proto.StatusWorking, false, "")
+	agyTestWrite(t, fullPath, strings.Replace(full, "00:00:00Z", "00:00:01Z", 1)+"\n")
+	assert(proto.StatusWorking, false, "") // Same prompt, different step identity.
+	agyTestWrite(t, fullPath, full)
+	assert(proto.StatusWorking, false, "") // The final line is incomplete.
+	agyTestAppend(t, fullPath, "\n")
 	assert(proto.StatusWorking, true, "")
 	agyTestAppend(t, file, reply)
 	seed(proto.StatusDone)
@@ -66,9 +84,13 @@ func TestAgyPaneListUsesCurrentNativeTurnEvidence(t *testing.T) {
 	assert(proto.StatusDone, false, "Example verified.")
 	report("Stop", map[string]any{"fullyIdle": true, "terminationReason": "NO_TOOL_CALL"})
 	assert(proto.StatusDone, true, "Example verified.")
+	if err := os.Remove(fullPath); err != nil {
+		t.Fatal(err)
+	}
+	assert(proto.StatusDone, false, "Example verified.")
 
 	// Typing the same prompt again cannot reuse a Stop from the previous turn.
-	agyTestAppend(t, file, `{"step_index":2,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2025-01-01T00:00:02Z","content":"Read the example"}`+"\n")
+	agyTestAppend(t, file, `{"step_index":2,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2025-01-01T00:00:02Z","content":"`+prompt+`"}`+"\n")
 	assert(proto.StatusDone, false, "")
 
 	// A cancelled ERROR_MESSAGE clears stale tool activity and drops NativeTurnVerified on Working without a Stop hook.
@@ -78,10 +100,8 @@ func TestAgyPaneListUsesCurrentNativeTurnEvidence(t *testing.T) {
 	assert(proto.StatusWorking, true, "")
 	agyTestAppend(t, file, `{"step_index":4,"type":"ERROR_MESSAGE","source":"MODEL","status":"CANCELLED","created_at":"2025-01-01T00:00:04Z","error":"Cancelled"}`+"\n")
 	assert(proto.StatusWorking, false, "")
-	for _, row := range listSessions(t, n) {
-		if row.SessionID == agyTestRow && row.Activity != "" {
-			t.Fatalf("cancelled turn retained stale Activity %q", row.Activity)
-		}
+	if row := agyTestPaneRow(t, n); row.Activity != "" {
+		t.Fatalf("cancelled turn retained stale Activity %q", row.Activity)
 	}
 }
 
@@ -213,28 +233,9 @@ func TestAgyPaneListReportsTranscriptErrorMessageAndClearsOnNextTurn(t *testing.
 		t.Fatalf("recovered pane row = (%q, %q, lastText=%q), want cleared error and final text",
 			recovered.TurnError, recovered.TurnErrorKind, recovered.LastText)
 	}
-	if got := classifyAgyTurnErrorKind("⚠ Verification Required"); got != proto.TurnErrorUser {
-		t.Fatalf("classifyAgyTurnErrorKind(Verification Required) = %q, want %q", got, proto.TurnErrorUser)
-	}
 }
 
-func TestClassifyAgyTurnErrorKindQuotaAndTransient(t *testing.T) {
-	cases := []struct{ name, text, want string }{
-		{"individual quota with RESOURCE_EXHAUSTED 429", "⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 2h30m.", proto.TurnErrorUsageLimit},
-		{"account budget exhausted with RESOURCE_EXHAUSTED 429", "⚠ RESOURCE_EXHAUSTED (code 429): Account budget exhausted. Resets in 30m.", proto.TurnErrorUsageLimit},
-		{"third-party quota without warning icon", "RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Resets in 48h.", proto.TurnErrorUsageLimit},
-		{"signed-out UNAUTHENTICATED status", "⚠ UNAUTHENTICATED (code 401): Please sign in again.", proto.TurnErrorUser},
-		{"503 UNAVAILABLE remains transient", "⚠ UNAVAILABLE (code 503): Slow down.", proto.TurnErrorTransient},
-		{"generic 429 rate limit remains transient", "API Error: 429 Too Many Requests", proto.TurnErrorTransient},
-		{"inline media budget is user", "resolving message[261] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824", proto.TurnErrorUser},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := classifyAgyTurnErrorKind(tc.text); got != tc.want {
-				t.Fatalf("classifyAgyTurnErrorKind(%q) = %q, want %q", tc.text, got, tc.want)
-			}
-		})
-	}
+func TestAgyPaneListQuotaAndMediaBudgetErrors(t *testing.T) {
 	// End-to-end pane list checks:
 	// - quota 429 -> usage_limit; mediaresolve after tool work -> user + media_budget_exceeded + afterWork.
 	checkPane := func(lines, wantKind, wantCode string, wantAfterWork bool) {
@@ -262,27 +263,4 @@ func TestClassifyAgyTurnErrorKindQuotaAndTransient(t *testing.T) {
 		`{"step_index":2,"type":"GENERIC","status":"DONE","created_at":"2025-01-01T00:00:02Z","content":"duration=8.2s"}`+"\n"+
 		`{"step_index":3,"type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE","created_at":"2025-01-01T00:00:03Z","error":"resolving message[261] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824"}`+"\n",
 		proto.TurnErrorUser, proto.TurnErrorMediaBudgetExceeded, true)
-}
-
-func TestAgySummarizeSteeredInputResetsCompactAndSkipsTurns(t *testing.T) {
-	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	step := func(index int, typ, source, status, content string, steered bool) agyStep {
-		i := index
-		return *newAgyStep().SetIndex(&i).SetType(typ).SetSource(source).SetStatus(status).SetCreatedAt(at.Add(time.Duration(index) * time.Second).Format(time.RFC3339)).SetContent(content).SetSteered(steered).SetSeq(index + 1)
-	}
-	steps := []agyStep{step(0, "USER_INPUT", "USER_EXPLICIT", "DONE", "/compact", false), step(1, "CHECKPOINT", "SYSTEM", "DONE", "summary", false), step(2, "USER_INPUT", "USER_EXPLICIT", "DONE", "Follow up after compact", true), step(3, "PLANNER_RESPONSE", "MODEL", "DONE", "Real latest reply.", false)}
-	if got := summarizeAgyTurn(steps).LastText(); got != "Real latest reply." {
-		t.Fatalf("lastText after compact and steered follow-up = %q, want the real latest reply", got)
-	}
-	cx := []agyStep{step(0, "USER_INPUT", "USER_EXPLICIT", "CORTEX_STEP_STATUS_DONE", "Ask", false), step(1, "PLANNER_RESPONSE", "MODEL", "CORTEX_STEP_STATUS_DONE", "Done.", false)}
-	if got := summarizeAgyTurn(cx); got.FinalSeq() != 2 {
-		t.Fatalf("summarizeAgyTurn(CORTEX_STEP_STATUS_DONE).finalSeq = %d, want 2", got.FinalSeq())
-	}
-	if got := summarizeAgyTurn(append(cx, step(2, "CORTEX_STEP_TYPE_SYSTEM_MESSAGE", "SYSTEM", "CORTEX_STEP_STATUS_DONE", "Wake", false))); got.FinalSeq() != 0 {
-		t.Fatalf("summarizeAgyTurn(CORTEX_STEP_TYPE_SYSTEM_MESSAGE).finalSeq = %d, want 0", got.FinalSeq())
-	}
-	usage := extractAgyUsage([]agyStep{step(0, "USER_INPUT", "USER_EXPLICIT", "DONE", "Owner", false), step(1, "USER_INPUT", "USER_EXPLICIT", "DONE", "Steered", true), step(2, "USER_INPUT", "USER_EXPLICIT", "DONE", "Next", false)})
-	if usage.Turns() != 2 {
-		t.Fatalf("extractAgyUsage turns = %d, want 2 (steered input excluded)", usage.Turns())
-	}
 }

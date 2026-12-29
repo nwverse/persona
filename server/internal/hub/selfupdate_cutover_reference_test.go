@@ -25,12 +25,13 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
-	"github.com/nwverse/persona/server/internal/hub/upgradetest"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram/upgradetest"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/operations/backup"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
 	installupgrade "github.com/nwverse/persona/server/internal/upgrade"
+	"github.com/nwverse/persona/server/internal/upgrade/cutovertrace"
 )
 
 const (
@@ -198,7 +199,7 @@ func runReferenceManager(ctx context.Context, stop context.CancelFunc, build upd
 		compatibility = referenceSplitCompatibility(db.ManagerMigrationTrack())
 		table = "upgrade_drill_bodies"
 	}
-	d, err := db.Open(ctx, target.URL, db.ManagerSet, db.WithMigrationCompatibility(compatibility))
+	d, err := upgradetest.OpenManager(ctx, target.URL, compatibility, build.Version == "v2.0.0")
 	if err != nil {
 		return err
 	}
@@ -264,7 +265,7 @@ func TestReferenceHubBuiltinSplitTableCutover(t *testing.T) {
 			// Publishing a launcher keeps the release fixture small even when the test program has race instrumentation.
 			// The launcher execs the candidate Hub in the same process that the real Edge or Watchdog starts.
 			launcher := []byte("#!/bin/sh\nexport " + cutoverFixture + "=" + cutoverNext + " GORACE=atexit_sleep_ms=0\nexport " +
-				cutoverPolicy + "='" + drillRequirements(tc.hub) + "'\nexec '" + strings.ReplaceAll(exe, "'", "'\"'\"'") + "' \"$@\"\n")
+				cutoverPolicy + "='" + upgradetest.DrillRequirements(tc.hub) + "'\nexec '" + strings.ReplaceAll(exe, "'", "'\"'\"'") + "' \"$@\"\n")
 			digest := fmt.Sprintf("%x", sha256.Sum256(launcher))
 			runSplitTableDrill(t, base, previous, gz(launcher), digest, tc.hub, tc.dumpFails, tc.assertFails, tc.noEdge)
 		})
@@ -294,6 +295,8 @@ func requireDrillClients(t *testing.T, base string) {
 
 func runSplitTableDrill(t *testing.T, base string, previous, compressed []byte, digest string, includeHub, dumpFails, assertFails, noEdge bool) {
 	t.Helper()
+	trace := cutovertrace.Open(fmt.Sprintf("hub_ref_hub%d_dump%d_assert%d_edge%d", cutovertrace.BoolInt(includeHub), cutovertrace.BoolInt(dumpFails), cutovertrace.BoolInt(assertFails), cutovertrace.BoolInt(!noEdge)))
+	defer trace.Close()
 	policy := db.CurrentCompatibility(db.HubMigrationTrack())
 	policy.Write.Min = policy.Write.Max
 	hubURL, hubID := upgradetest.Database(t, base, db.HubSet, db.WithMigrationCompatibility(policy))
@@ -337,7 +340,9 @@ func runSplitTableDrill(t *testing.T, base string, previous, compressed []byte, 
 		if err := os.Mkdir(bindir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(bindir, "pg_dump"), []byte("#!/bin/sh\nexit 17\n"), 0o700); err != nil {
+		// The preflight client check must pass so the failure still happens in the stopped backup.
+		script := "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    --exclude-schema=*) exit 0 ;;\n  esac\ndone\nexit 17\n"
+		if err := os.WriteFile(filepath.Join(bindir, "pg_dump"), []byte(script), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		env[2] = "PATH=" + bindir + string(os.PathListSeparator) + os.Getenv("PATH")
@@ -367,6 +372,7 @@ func runSplitTableDrill(t *testing.T, base string, previous, compressed []byte, 
 		if status, err := state.Inspect(); err != nil || status.Phase() != installupgrade.NoAttempt() {
 			t.Fatalf("rollback left an active intent: %s %v", status.Phase(), err)
 		}
+		trace.Seed("Pair", "resolved", "old", "end", "rollback")
 		if manifests, _ := filepath.Glob(filepath.Join(state.BackupRoot(), "*", "manifest.json")); len(manifests) != 0 {
 			t.Fatalf("published %d incomplete archives", len(manifests))
 		}
@@ -394,6 +400,7 @@ func runSplitTableDrill(t *testing.T, base string, previous, compressed []byte, 
 		if !ok || receipt.Generation != 2 {
 			t.Fatalf("receipt = %+v, %t", receipt, ok)
 		}
+		trace.Seed("Pair", "resolved", "new", "end", "none")
 		return
 	}
 
@@ -416,9 +423,11 @@ func runSplitTableDrill(t *testing.T, base string, previous, compressed []byte, 
 	}
 	upgradetest.CheckDatabases(t, manifest, expected)
 	if assertFails {
+		trace.Seed("Pair", "commit_unknown", "", "off", "")
 		upgradetest.CheckOldRows(t, managerURL)
 		return
 	}
+	trace.Seed("Pair", "committed", "", "off", "")
 
 	// Try the previous Hub while the fence is still active. It must refuse before opening or serving its database.
 	refused := exec.CommandContext(t.Context(), target+".prev", "hub", "run")
@@ -437,17 +446,10 @@ func runSplitTableDrill(t *testing.T, base string, previous, compressed []byte, 
 	waitDrillFile(t, filepath.Join(root, "manager-v1.0.0"), "first,last")
 }
 
-func drillRequirements(includeHub bool) string {
-	if includeHub {
-		return fmt.Sprintf(`{"format":1,"hub_from_generation":%d,"manager_from_generation":1}`, db.CurrentCompatibility(db.HubMigrationTrack()).Write.Max)
-	}
-	return `{"format":1,"manager_from_generation":1}`
-}
-
 func drillPublisher(t *testing.T, includeHub bool, compressed []byte, digest string) string {
 	t.Helper()
 	build := referenceBuild(cutoverNext)
-	requirements := drillRequirements(includeHub)
+	requirements := upgradetest.DrillRequirements(includeHub)
 	file := update.File{Name: "personad-linux-" + runtime.GOARCH + ".gz", Size: int64(len(compressed)),
 		SHA256: fmt.Sprintf("%x", sha256.Sum256(compressed)), BinarySHA256: digest}
 	file.Served = update.ThisEdition.Served(file.Name)

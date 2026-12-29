@@ -9,6 +9,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -37,7 +39,7 @@ func (a *taskStartAttempt) KeyString() string {
 }
 
 func (s *Service) nodeCapability(m Device, cap string, fallback bool) bool {
-	if physical := s.physicalDevices(); physical != nil && physical.Has(m.ID) {
+	if physical := s.logicalHistory().PhysicalDevices(); physical != nil && physical.Has(m.ID) {
 		if d, ok := physical.(nodeAnnouncer); ok {
 			return d.NodeAnnounced(m.ID, cap)
 		}
@@ -50,6 +52,9 @@ func (s *Service) supportsStartIdempotency(m Device) bool {
 func (s *Service) supportsTodoCreationID(m Device) bool {
 	return s.nodeCapability(m, nodeproto.TodoCreationID, m.TodoCreationID)
 }
+func (s *Service) supportsBoundaryConstraints(m Device) bool {
+	return s.nodeCapability(m, nodeproto.BoundaryConstraints, m.BoundaryConstraints)
+}
 
 func (t PlanTask) canWaitForReconnect() bool {
 	return t.planID != "" && t.TodoID != "" && t.Machine != "" &&
@@ -59,7 +64,7 @@ func (t PlanTask) canWaitForReconnect() bool {
 func (s *Service) ensureStartAttempt(ctx context.Context, t *PlanTask, machine, launcher string) error {
 	existingMatches := t.startAttempt != nil && startfailure.AttemptMatchesBinding(t.startAttempt.Machine, machine, t.startAttempt.Launcher, launcher)
 	var persisted *taskStartAttempt
-	var persistedOpID string
+	var persistedOpID, persistedActionKey string
 	err := startfailure.EnsureAttempt(t.startAttempt != nil, existingMatches, func() (bool, error) {
 		candidate := &taskStartAttempt{Key: proto.NewStartIdempotencyKey(time.Now()), Machine: machine, Launcher: launcher, Since: t.startSince}
 		if t.CloseTabOnAccept {
@@ -70,15 +75,16 @@ func (s *Service) ensureStartAttempt(ctx context.Context, t *PlanTask, machine, 
 			if pt.TodoID == t.TodoID {
 				if pt.startAttempt == nil {
 					pt.startAttempt, pt.StartOpID, pt.Machine, pt.run = candidate, string(candidate.Key), machine, t.run
+					pt.dispatchActionKey = t.dispatchActionKey
 				}
-				persisted, persistedOpID = pt.startAttempt, pt.StartOpID
+				persisted, persistedOpID, persistedActionKey = pt.startAttempt, pt.StartOpID, pt.dispatchActionKey
 				saved = startfailure.AttemptMatchesBinding(pt.startAttempt.Machine, machine, pt.startAttempt.Launcher, launcher)
 			}
 		})
 		return saved, err
 	})
 	if err == nil && persisted != nil {
-		t.startAttempt, t.StartOpID = persisted, persistedOpID
+		t.startAttempt, t.StartOpID, t.dispatchActionKey = persisted, persistedOpID, persistedActionKey
 	}
 	return err
 }
@@ -115,7 +121,7 @@ func unconfirmedStartFailure(err error) bool {
 }
 
 func definiteRecordedStartFailure(err error) bool {
-	return startfailure.AutoRetryClearsRecordedAttempt(true, startfailure.RecordedStartFailure(err), unconfirmedStartFailure(err))
+	return permconfirm.IsUnstartable(err) || startfailure.AutoRetryClearsRecordedAttempt(true, startfailure.RecordedStartFailure(err), unconfirmedStartFailure(err))
 }
 
 func (s *Service) parkReconnectStart(ctx context.Context, t PlanTask, retry bool) bool {
@@ -137,13 +143,13 @@ func (s *Service) parkReconnectStart(ctx context.Context, t PlanTask, retry bool
 }
 
 func todoWaitsForStart(todo Todo, since time.Time) bool {
-	return startfailure.TodoWaitsForStart(todo.Origin, todo.StartError, todo.DoneAt != nil, todo.Cancelled(), todoHasActiveAgent(todo), todo.ReopenedAt, since)
+	return startfailure.TodoWaitsForStart(todo.Origin, todo.StartError, todo.DoneAt != nil, todo.Cancelled(), db.TodoPutOff(todo.SomedayUntil), todoHasActiveAgent(todo), todo.ReopenedAt, since)
 }
 
 func (s *Service) checkReconnectTodo(ctx context.Context, t PlanTask) error {
 	todo, ok := s.todoNow(t.TodoID)
 	return startfailure.CheckReconnectTodo(ok && todoWaitsForStart(todo, t.Queue.QueuedAt),
-		func() error { _, err := s.queueTodoRun(ctx, t.TodoID, false, t.run); return err },
+		func() error { _, err := taskapp.StartTodoRun(ctx, s.store(), t.TodoID, t.run, false); return err },
 		db.ErrTodoNotFound, db.ErrTodoRunChanged, db.ErrTodoStateConflict, db.ErrTodoCompleted)
 }
 
@@ -160,7 +166,7 @@ func (s *Service) reconnectStartMachine(ctx context.Context, t PlanTask) (Device
 	if !ok || t.startAttempt != nil && m.ID != target {
 		return Device{}, false
 	}
-	if physical := s.physicalDevices(); physical != nil && physical.Has(m.ID) {
+	if physical := s.logicalHistory().PhysicalDevices(); physical != nil && physical.Has(m.ID) {
 		m.Reachable = slices.Contains(physical.ConnectedNodeIDs(), m.ID)
 	}
 	return m, true
@@ -191,7 +197,7 @@ func (s *Service) retryReconnectStarts(ctx context.Context, machine string) {
 }
 
 func (s *Service) dispatchReconnectStart(ctx context.Context, p *TaskPlan, i int, t PlanTask) bool {
-	st, claimed := s.claimTaskStart(t.TodoID)
+	st, claimed := s.tasks.starts.Claim(t.TodoID)
 	if !claimed {
 		return false
 	}
@@ -199,16 +205,17 @@ func (s *Service) dispatchReconnectStart(ctx context.Context, p *TaskPlan, i int
 	q := *t.Queue
 	q.Claimed = true
 	if todo, ok := s.todoNow(t.TodoID); !ok || !todoWaitsForStart(todo, t.Queue.QueuedAt) || !s.replaceTaskQueue(ctx, t, &q, queueDispatch) {
-		s.endTaskStart(t.TodoID, st, proto.Session{})
+		s.tasks.starts.Finish(st, proto.Session{}, false)
 		return false
 	}
 	s.todosChanged(ctx)
 	t.Queue, t.reconnectReplay, t.Machine = &q, true, q.ReconnectMachine
+	t.startClaim = st
 	s.taskStarting.Add(1)
 	go func() {
 		defer s.taskStarting.Add(-1)
 		s.runPlanTaskStart(p.ID, p.Conversation, i, t, q.Retry, func(final PlanTask) {
-			defer s.endTaskStart(t.TodoID, st, proto.Session{})
+			defer s.tasks.starts.Finish(st, proto.Session{}, false)
 			t.startAttempt, t.run = final.startAttempt, final.run
 			s.releaseReconnectClaim(s.runCtx(), t)
 		})
@@ -253,7 +260,7 @@ func (s *Service) retryReconnectStart(ctx context.Context, p *TaskPlan, i int) (
 	t := p.Tasks[i]
 	m, ok := s.reconnectStartMachine(ctx, t)
 	started, err := startfailure.RetryReconnect(ok, m.Reachable, t.Queue.Claimed, time.Now().Before(t.Queue.NextAt),
-		machineOffline(m.Name), errTaskNotRetryable, func() bool { return s.dispatchReconnectStart(ctx, p, i, t) })
+		machineUnavailable(m), errTaskNotRetryable, func() bool { return s.dispatchReconnectStart(ctx, p, i, t) })
 	if err != nil {
 		return nil, false, err
 	}
@@ -287,12 +294,12 @@ func (s *Service) expiredStartSession(ctx context.Context, t PlanTask, m Device)
 		t.startAttempt.Machine == m.ID && s.supportsStartIdempotency(m) && s.currentConnectionListed(m.ID),
 		unknown,
 		func() (proto.StartStatus, error) { return s.keyedStartStatus(ctx, m.ID, t.startAttempt.Key) },
-		func(sid string) (proto.Session, bool, bool, bool, error) {
-			a := TodoAgent{MachineID: m.ID, SessionID: sid}
-			row, stopped, listed, err := s.todoAgentStopPresenceRow(ctx, a)
-			if err != nil || !s.currentConnectionListed(m.ID) {
-				return proto.Session{}, false, false, false, unknown
-			}
-			return row, stopped, listed, !listed && s.todoAgentConfirmedMissing(ctx, a), nil
-		})
+		func(sid string) (proto.Session, bool) { return s.startedSession(ctx, m.ID, sid) })
+}
+
+// startedSession is taskapp.StartedRow for session sid on machine.
+func (s *Service) startedSession(ctx context.Context, machine, sid string) (row proto.Session, stopped bool) {
+	list, err := s.sessions(ctx, machine)
+	return taskapp.StartedRow(list, err == nil && s.currentConnectionListed(machine), sid, stoppedAgent,
+		func() bool { return s.todoAgentConfirmedMissing(ctx, TodoAgent{MachineID: machine, SessionID: sid}) })
 }

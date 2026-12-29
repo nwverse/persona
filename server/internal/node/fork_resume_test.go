@@ -29,19 +29,9 @@ func handTypedSession(t *testing.T, name string, screen string) (n *Node, f *fak
 	n.setPath(startID, path)
 	n.claudeV.set("2.1.320")
 	writeFile(t, filepath.Join(n.hooksPlugin("claude"), "hooks", "hooks.json"), `{"hooks":{}}`)
-	n.mu.Lock()
-	n.agents[startID] = host.Agent{Agent: "claude", AgentStatus: proto.StatusDone, PaneID: "w1:p1", Cwd: cwd}
-	n.mu.Unlock()
+	seedLiveAgent(n, startID, host.Agent{Agent: "claude", AgentStatus: proto.StatusDone, PaneID: "w1:p1", Cwd: cwd})
 	const url = "https://own.example.com"
-	launcherCache.Lock()
-	oldAt, oldList := launcherCache.at, launcherCache.list
-	launcherCache.at, launcherCache.list = time.Now(), []proto.Launcher{{Name: name, BaseURL: url}}
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.at, launcherCache.list = oldAt, oldList
-		launcherCache.Unlock()
-	})
+	shellLaunchersOf(t, proto.Launcher{Name: name, BaseURL: url})
 	knownProbes(t, name)
 	n.cdirs = &claudeDirs{byPID: map[int]string{}, bySession: map[string]procEnv{startID: {BaseURL: url, ConfigDir: profile}},
 		scanned: time.Now(), scan: func() map[int]procEnv { return nil }}

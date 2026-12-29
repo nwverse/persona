@@ -130,6 +130,20 @@ func TestComposerBehaviorAcrossAvailabilityChanges(t *testing.T) {
 	}
 }
 
+func withoutStoredProtectedUndo(t *testing.T, raw json.RawMessage) json.RawMessage {
+	t.Helper()
+	var row map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &row); err != nil {
+		t.Fatal(err)
+	}
+	delete(row, "protected_undo")
+	out, err := json.Marshal(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
 func matchJSON(t *testing.T, got, want json.RawMessage) {
 	t.Helper()
 	decode := func(raw json.RawMessage) any {
@@ -174,7 +188,9 @@ func TestWireFixtureAppliesEveryNamedOperation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			matchJSON(t, got.Stored, want)
+			// The stored row additionally carries the server-private protected-undo record (pre-image), which is
+			// never part of the wire layout. Compare the layout envelope after removing that internal member.
+			matchJSON(t, withoutStoredProtectedUndo(t, got.Stored), want)
 		})
 	}
 }
@@ -331,6 +347,68 @@ func TestActivationFixturesKeepTheFirstBaseline(t *testing.T) {
 					t.Fatal(err)
 				}
 				matchJSON(t, got, c.Expected.SecondRead)
+			}
+		})
+	}
+}
+
+// releasedRows serves a fixture's released places. Its cases use no Web template.
+type releasedRows map[assistantwire.UIPlacementHost][]assistantwire.UIPlacementResolvedBucket
+
+func (rows releasedRows) ReleasedForHost(host assistantwire.UIPlacementHost) []assistantwire.UIPlacementResolvedBucket {
+	return rows[host]
+}
+func (releasedRows) OrderGroups() map[assistantwire.UIPlacementRegionID][][]assistantwire.UIPlacementID {
+	return nil
+}
+func (releasedRows) WebTemplate(assistantwire.UIPlacementTemplate) []assistantwire.UIPlacementBucket {
+	return nil
+}
+func (releasedRows) LegacyFoldTarget() *assistantwire.UIPlacementTarget { return nil }
+
+func TestShippedPlaceFixturesKeepTheReleasedPlaceInEveryScope(t *testing.T) {
+	type hostRows struct {
+		Host     assistantwire.UIPlacementHost
+		Resolved []assistantwire.UIPlacementResolvedBucket
+	}
+	type shippedPlaceCase struct {
+		Name  string
+		Input struct {
+			Layout         json.RawMessage
+			Recommendation assistantwire.UIPlacementRecommendation
+			Released       []hostRows
+			Steps          []struct {
+				Request      assistantwire.UIPlacementPatch
+				NextRevision assistantwire.UIPlacementRevision `json:"next_revision"`
+			}
+		}
+		Expected struct {
+			Views    []projectionFixture
+			Resolved []hostRows
+		}
+	}
+	for _, c := range fixtures[shippedPlaceCase](t, "shipped-place") {
+		t.Run(c.Name, func(t *testing.T) {
+			released := releasedRows{}
+			for _, rows := range c.Input.Released {
+				released[rows.Host] = rows.Resolved
+			}
+			current := uiplacementsadapt.Record{Stored: c.Input.Layout, Templates: released}
+			for i, step := range c.Input.Steps {
+				got, err := uiplacementsadapt.Patch(current, c.Input.Recommendation, step.Request, step.NextRevision)
+				if err != nil || got.Rejection != nil {
+					t.Fatalf("step %d: rejection %v, error %v", i, got.Rejection, err)
+				}
+				current.Stored = got.Stored
+			}
+			for _, want := range c.Expected.Resolved {
+				got, err := uiplacementsadapt.ReadResolved(current, c.Input.Recommendation, want.Host, released)
+				if err != nil || !reflect.DeepEqual(got.Resolved, want.Resolved) {
+					t.Errorf("%s resolves to %+v, error %v, want %+v", want.Host, got.Resolved, err, want.Resolved)
+				}
+			}
+			for _, view := range c.Expected.Views {
+				view.check(t, current, c.Input.Recommendation)
 			}
 		})
 	}

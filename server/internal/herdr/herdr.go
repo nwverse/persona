@@ -124,7 +124,7 @@ func (c *Client) ReloadConfig(ctx context.Context) error {
 // %APPDATA%\herdr on Windows; another session's is sessions/<name> below it). On Windows the socket is a named pipe
 // named after this path (dialSocket); the path itself is not a file.
 func SocketPath() string {
-	if p := os.Getenv("HERDR_SOCKET_PATH"); p != "" {
+	if p := socketOverride(); p != "" {
 		return p
 	}
 	return sessionSocket(Session())
@@ -227,6 +227,10 @@ func serverNotRunning(err error) bool {
 	var he *Error
 	return errors.As(err, &he) && he.Code == "server_not_running"
 }
+
+// SaysNoServer reports whether err is herdr saying that no server runs, or herdr not being installed. It is not proof:
+// herdr says so too of a server that lost its socket file (HeldSockets).
+func SaysNoServer(err error) bool { return serverNotRunning(err) || errors.Is(err, exec.ErrNotFound) }
 
 // cliBackoff is how long the CLI is not run again after it found no server: the gap doubles from cliBackoffFirst to
 // cliBackoffMax with each such answer, and err is that answer, returned meanwhile.
@@ -1133,19 +1137,30 @@ func (c *Client) PaneReportResume(ctx context.Context, pane, source, agent, sess
 	return err
 }
 
+// ServerStartedAt returns when the server listening on c's socket bound it (the socket file's modification time in
+// UTC), or the zero Time when there is no socket or it cannot be stated. Every server start (a restart, a live
+// handoff, an upgrade) binds the socket anew.
+func (c *Client) ServerStartedAt() time.Time {
+	if c.Socket == "" {
+		return time.Time{}
+	}
+	fi, err := os.Stat(c.Socket)
+	if err != nil {
+		return time.Time{}
+	}
+	return fi.ModTime().UTC()
+}
+
 // ServerID names the server instance listening on c's socket: every server start (a restart, a live handoff, an
 // upgrade) binds the socket anew, so its modification time changes. "" when there is no socket. A reporter compares it
 // to the one it reported to: state a server keeps only in memory (or an older herdr ignored, such as resume_argv
 // before 0.9.2) has to be reported again to a new one.
 func (c *Client) ServerID() string {
-	if c.Socket == "" {
+	at := c.ServerStartedAt()
+	if at.IsZero() {
 		return ""
 	}
-	fi, err := os.Stat(c.Socket)
-	if err != nil {
-		return ""
-	}
-	return strconv.FormatInt(fi.ModTime().UnixNano(), 10)
+	return strconv.FormatInt(at.UnixNano(), 10)
 }
 
 // ReportSeq orders a reporter's reports (herdr drops one older than the last it took); tests fix it.

@@ -554,7 +554,7 @@ func TestMessagingOutboundWhitelistDispatchIdempotencyAndZeroFallback(t *testing
 					return connector.OutboundPrepareResult{Supported: true}, nil
 				}
 				return connector.OutboundPrepareResult{
-					Supported: true,
+					InlineTags: true, Supported: true,
 					Options: []connector.OutboundOption{
 						{OptionKey: "bot", Label: "Bot", Identity: connector.OutboundIdentityBot, ChatScope: connector.OutboundChatScopeGroup, ResolvedTarget: req.Target},
 						{OptionKey: "user", Label: "Me", Identity: connector.OutboundIdentityUser, ChatScope: connector.OutboundChatScopeGroup, ResolvedTarget: req.Target},
@@ -738,7 +738,7 @@ func TestMessagingOutboundWhitelistDispatchIdempotencyAndZeroFallback(t *testing
 
 func TestMessagingOutboundMentionSmugglingProseOnlyAndCrossChannelThreadGuard(t *testing.T) {
 	// Deliberately build a buggy plugin that fails to disable itself on cross-channel thread replies,
-	// proving enforceMessagingCrossChannelThreadGuard disables it fail-closed before SentAsUser insert.
+	// proving the thread guard disables it fail-closed before SentAsUser insert.
 	larkPlug := &recallableOutboundConnector{
 		testOutboundConnector: &testOutboundConnector{
 			id: "lark", name: "Lark Plugin",
@@ -775,7 +775,7 @@ func TestMessagingOutboundMentionSmugglingProseOnlyAndCrossChannelThreadGuard(t 
 					return connector.OutboundPrepareResult{Supported: true}, nil
 				}
 				return connector.OutboundPrepareResult{
-					Supported: true,
+					InlineTags: true, Supported: true,
 					Options: []connector.OutboundOption{{
 						OptionKey:      "user",
 						Label:          "Me (lark-cli)",
@@ -1157,6 +1157,13 @@ func TestMessagingOutboundIsolatesBotScopeAndBotOptionKeyFromPipelineVersion(t *
 						ChatScope:      connector.OutboundChatScopeGroup,
 						ResolvedTarget: req.Target,
 					},
+					{
+						OptionKey:      "bot_invite",
+						Label:          "Bot invite option key",
+						Identity:       connector.OutboundIdentityUser,
+						ChatScope:      connector.OutboundChatScopeGroup,
+						ResolvedTarget: req.Target,
+					},
 				},
 			}, nil
 		},
@@ -1177,6 +1184,7 @@ func TestMessagingOutboundIsolatesBotScopeAndBotOptionKeyFromPipelineVersion(t *
 	}{
 		{"bot_dm chat scope", "extim:user", "cid-botdm"},
 		{"bot-prefixed option key", "extim:bot:acct1", "cid-botkey"},
+		{"bot_invite option key", "extim:bot_invite", "cid-botinvite"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			code, out := call(t, mux, "POST", "/api/v1/messaging/extim/conversations/c_1/outbound", phone,

@@ -55,6 +55,7 @@
     <string name="chat_chrome_actions_title">会话操作</string>
     <string name="chat_chrome_todo">待办 · %1$s</string>
     <string name="chat_chrome_terminal">终端</string>
+    <string name="chat_chrome_git">Git</string>
     <string name="chat_chrome_resume_in_terminal">在终端里恢复</string>
     <string name="chat_chrome_resume_no_engine">%1$s 未启用终端引擎</string>
     <string name="chat_chrome_search">搜索</string>
@@ -113,7 +114,6 @@
     <string name="chat_composer_attachment_gone">附件读不了了（文件没了或没权限）。移除后重新选一次</string>
     <string name="chat_composer_upload_failed">上传失败，请重试；输入已保留</string>
     <string name="chat_composer_add">添加附件和快捷指令</string>
-    <string name="chat_composer_hide_keyboard">收起键盘</string>
     <string name="chat_composer_dictate">听写</string>
     <string name="chat_composer_interrupt_requested">已请求中断，排队消息仍会保留</string>
     <string name="chat_composer_interrupt_unknown">中断结果待确认，请查看终端后再操作</string>
@@ -194,6 +194,21 @@
     <string name="chat_request_read_only">已处理或已撤回，仅查看历史</string>
     <string name="chat_request_uncertain">请先核对请求或到终端查看</string>
     <string name="chat_answer_queued">回答已排队，待 Agent 空闲时送达。</string>
+    <string name="chat_answer_wait_checking">正在检查回答投递方式。</string>
+    <string name="chat_answer_wait_working">当前轮次仍在运行，暂时无法安全插入回答。</string>
+    <string name="chat_answer_wait_delivery">正在向此 Agent 投递另一条消息。</string>
+    <string name="chat_answer_wait_record">暂时无法读取会话记录。</string>
+    <string name="chat_answer_wait_native">无法安全识别原生提问界面。</string>
+    <string name="chat_answer_wait_changed">原生问题在提交前发生了变化。</string>
+    <string name="chat_answer_wait_draft">原生回答编辑器中有本机草稿。</string>
+    <string name="chat_answer_wait_protocol">此 Codex 版本不支持轮内回答。</string>
+    <string name="chat_answer_wait_older">Agent 所在电脑上的 Persona 需要更新，才能安全地在轮内回答。</string>
+    <string name="chat_answer_wait_compacting">Agent 正在压缩会话。</string>
+    <string name="chat_answer_wait_multiple">当前有多道问题，无法安全确定原生回答目标。</string>
+    <string name="chat_answer_wait_connection">与 Codex 的连接暂时无法接收轮内回答。</string>
+    <string name="chat_answer_wait_claude_hook">此问题没有已确认的轮内回答通道，使用现有通道会打断当前轮次。</string>
+    <string name="chat_answer_wait_elapsed">已等待 %1$d 秒。</string>
+    <string name="chat_interrupt_deliver">打断并送达</string>
     <string name="chat_answer_draft">终端里有草稿。请在终端发送或清空草稿，再提交回答。</string>
     <string name="chat_answer_dialog">终端正在等待选择。请在终端处理后，再提交回答。</string>
     <string name="chat_request_busy">正在回传你的选择…</string>
@@ -302,6 +317,7 @@
     <string name="chat_dictation_stop">结束语音输入</string>
     <string name="chat_dictation_listening">正在聆听…</string>
     <string name="chat_dictation_slide">向左滑动取消</string>
+    <string name="chat_dictation_transcribing">转写中…</string>
     <string name="chat_dictation_stopped">听写已停止。请重试。</string>
     <string name="chat_dictation_permission">请允许使用麦克风以进行听写。</string>
     <string name="chat_dictation_prompt">说吧，说完会放进输入框</string>
@@ -328,7 +344,7 @@
     <string name="chat_extension_event_fallback">扩展事件</string>
     <string name="chat_injected_view_request">看任务的要求</string>
     <string name="chat_read_only_history">历史会话只读，请先继续这个会话</string>
-    <string name="chat_modes_default">默认权限</string>
+    <string name="chat_modes_default">逐项确认</string>
     <string name="chat_modes_default_detail">改文件、跑命令前都先问你</string>
     <string name="chat_modes_accept_edits">允许编辑</string>
     <string name="chat_modes_accept_edits_detail">改文件不问，跑命令还会问</string>
@@ -421,7 +437,7 @@
     <string name="chat_queue_send_now_message_persona">%1$s 将立即收到这些消息，无需等待下一步。当前步骤将会停止（可后台执行的任务将转至后台继续），随后结合你的消息重新开始。</string>
     <string name="chat_queue_count">排队中 %1$d 条</string>
     <string name="chat_queue_relayed_from">来自「%1$s」：%2$s</string>
-    <string name="chat_queue_relayed_note_no_wake">随下一轮消息送达</string>
+    <string name="chat_queue_relayed_note_no_wake">未自动唤醒，你下次发消息时带上</string>
     <plurals name="chat_queue_relayed_summary">
         <item quantity="other">还有 %1$d 条别的对话在排队</item>
     </plurals>

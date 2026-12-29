@@ -156,6 +156,20 @@ The assistant's two tools (descriptions in `server/internal/prompts/mcp/computer
     comes 5 minutes or more after that restart with no word from the owner since. That call is taken for an
     idled-out session.
   - The node takes `start_session` only for the call's own label and with no other arguments.
+- **A session name this connection cannot use (`modules/computer-use/nodecua/cua_session.go`, #38687)**: Cua Driver ties a
+  name to the connection that used it. Each `cua-driver mcp` child is one connection; the one-shot calls share another.
+  When the child goes (reaped after 5 idle minutes, crashed, the node restarted), its names end, and in 0.38.0 and later
+  releases without trycua/cua#7083 no other connection may start them again: `start_session` answers "session is not
+  available to this transport" until the daemon restarts. The node keeps a name behind each label for this:
+  | What Cua Driver answers | What the node does |
+  | --- | --- |
+  | `start_session` refused, for the hub's or the node's own label | Starts `<label>-<random>` instead and uses it for every later call under that label |
+  | A call refused because another connection holds the live name | The same, then the call once more: the refused call did nothing, and a session the user stopped answers "session has ended" first |
+  | "session has ended" under a conversation's label | Passes it to the manager, as before: only the manager knows whether that was the user's Stop |
+  - The hub, the screenshot diff and the scrubbing of filled values keep the label; only Cua Driver sees the other name.
+  - The cursor and the element tokens of an ended session are gone whichever name it is started under, so a fresh name
+    costs nothing more: Cua Driver draws the new session's cursor, and the user's Stop works on it the same way.
+  - The suffix is random, not a counter, so a restarted node never picks a name its earlier process used up.
 - **Resident `cua-driver mcp` pool and daemon health cache (`modules/computer-use/nodecua/cua_mcp.go`, `modules/computer-use/nodecua/computer.go`)**:
   - Instead of spawning `cua-driver status` + `cua-driver call` on every step and round-tripping PNGs through temp files, the node caches daemon liveness for a short TTL (invalidated immediately on any failure) and reuses a resident `cua-driver mcp` stdio JSON-RPC client per binary (auto-initializing, recovering on crash, and reaping after idle timeout).
   - Older `cua-driver` binaries that lack `mcp` or fail `initialize` fall back automatically to stateless `cua-driver call --screenshot-out-file`, retaining the old transport. After a disconnect, only read-only tools can be replayed. Secret fills always use the one-shot transport.
@@ -372,6 +386,14 @@ Only through the hub tunnel, no new externally exposed port:
   computer in the App's tab title too (`onMachineTitle`).
 - **Tests**: `clipboard.test.ts`, `title.test.ts`, `ScreenView.clipboard.test.tsx`.
 
+### HarmonyOS client and the module switch
+
+The HarmonyOS app speaks RFB itself (`harmony/entry/src/main/ets/models/ComputerScreen.ets`). Its live screen follows
+`module.screen-share` of the hub the computer belongs to, by the rule every default-on module uses (`isHubModuleAllowed`
+in `harmony/entry/src/main/ets/core/HubModules.ts`): only a hub that sends `modules` without that flag hides it, an older
+hub keeps it. With the module off the entries in a chat, a computer's page, settings and the window controls go. A page
+already open ends the stream and says that screen sharing is turned off on the Persona server, and the small window closes.
+
 ### Native client in the App (#1343, `apple/Modules/ScreenShare/`, the `screen-share` module)
 
 Picture in Picture (`AVSampleBufferDisplayLayer`) needs access to each frame, which noVNC in a WebView can't provide, so the App speaks RFB itself. The web still uses noVNC.
@@ -461,7 +483,7 @@ Where the layout comes from (`VNCDisplays`), most trusted first:
 1. **The server's screens**: the client asks for ExtendedDesktopSize (-308); a server that supports it sends every screen's rectangle in
    framebuffer pixels with the first full update and on changes. Used when it lists two or more screens that lie on the framebuffer.
 2. **The node's arrangement**: macOS's server is not known to send ExtendedDesktopSize, so while Screen Sharing answers the node reads
-   `NSScreen` through `osascript -l JavaScript` (about 0.2 s; `server/internal/node/displays/displays.go`) and reports `displays` in
+   `NSScreen` through `osascript -l JavaScript` (about 0.2 s; `server/internal/node/machineops/displays/displays.go`) and reports `displays` in
    `computer.status` / `browser.status`: id (macOS's display number), x, y, width, height in points in the global display space (origin
    at the main display's top-left corner, y down), `main`. No display names. The app scales the arrangement's bounding box onto the
    framebuffer; when the box's aspect ratio is more than 2% off the framebuffer's (a display changed since the last status, or a server
@@ -573,7 +595,10 @@ picture (from #3067's frames: 0.27–0.31 Mbit/s as HEVC at SSIM ≥ 0.98, again
 input, the clipboard and as the fallback; only the picture moves to video. The iPhone offers it for a Mac whose node
 advertises `screen_video`, which a node does once it has the helper (the picture switcher in ⋯ stays hidden
 otherwise). The web plays it too (Chrome, Edge and Safari as HEVC, Firefox as H.264; "Browser" below). The Mac app and
-Android don't decode video yet: they keep RFB and show no switcher.
+Android don't decode video yet: they keep RFB and show no switcher. A Windows computer offers the same channel
+through the Rust helper in `native/persona-screen` (DXGI, Windows.Graphics.Capture or GDI capture + Media
+Foundation encoding), on the same wire ("Linux and
+Windows desktops" below).
 
 - **Persona Screen** (`apple/PersonaLink/Sources/PersonaScreen`, `apple/Packages/PersonaScreenCore`): a Swift helper app inside
   Persona Link.app (`Contents/Helpers/Persona Screen.app`, bundle id `<link id>.screen`) that captures one display
@@ -742,7 +767,7 @@ Android don't decode video yet: they keep RFB and show no switcher.
     (#7842), a 3 Mbit/s cap steps down once, to 1.5×30, frames read one at a time or several together, and back to 2×60
     20.5 s after the cap lifts.
   - **The app** (`ScreenVideoTiers`, `ScreenVideoStream`, `ScreenVideoLink`): when the helper's `hello` lists `tiers`
-    with the display's points and pixels and this app has them (`ScreenTiers.appSupported`), the stream starts a policy
+    with the display's points and pixels, the stream starts a policy
     and sends its first tier as an `update` (`scale`, `fps`, `min_kbps`, `max_kbps`, `target_kbps`) once the first frame
     arrives: on `hello` the helper's capture hasn't really started, and ScreenCaptureKit drops a configuration change
     made then, so capture stayed at 60 fps (#7842). Every tier change waits the same way after `hello` and after
@@ -771,9 +796,8 @@ Android don't decode video yet: they keep RFB and show no switcher.
   signed in, shows its pictures in a layer over RFB's on the same display (`hello.rect`, else the display shown; RFB's layer is
   hidden meanwhile, so a picture of another shape leaves black, not a stale frame), and holds RFB's update requests while
   they show; the request held goes out when video stops, so RFB's picture catches up.
-  Video is chosen by default on a Mac that offers it (⋯ › Picture, kept per Mac; ⋯ › Quality appears only once the
-  helper's `hello.features` has `tiers` and the app has its side of them too, `ScreenTiers.appSupported`, since one
-  release carries both and before #6396's iPhone policy the choice would change nothing) and runs only while one display is
+  Video is chosen by default on a Mac that offers it (⋯ › Picture, kept per Mac; ⋯ › Quality appears once the
+  helper's `hello.features` has `tiers`, `ScreenTiers.offered(helperHasTiers:)`) and runs only while one display is
   shown: the Mac's only one, or one picked from several the node numbered; all of several displays at once stay RFB.
   It pauses while Picture in Picture shows the screen or the app is in the background (RFB carries the picture then).
   When VNC shows instead, a line under the bars says why in plain words: the video stopped, the Mac is locked, the
@@ -949,8 +973,8 @@ hub's relays and the node's direct routes; the iPhone's side comes next.
 - **The iPhone** (`apple/Modules/ScreenShare/ScreenLinkRoutes.swift`): on since the acceptance before real devices passed
   (a simulator on a real hub and a Mac on the same LAN: the direct route within a second, back on the relay 2.6 s after
   it went silent and 1.1 s after it broke, direct again 39 s after it recovered, every typed byte once). Still to check
-  on a real iPhone: the Tailscale route, the local network question, and Wi-Fi to cellular. `ScreenRoutes.releaseEnabled`
-  false turns it off in the next build; the hub's `screen_link_off` keeps every live screen on its relays at once.
+  on a real iPhone: the Tailscale route, the local network question, and Wi-Fi to cellular. The hub's `screen_link_off`
+  keeps every live screen on its relays at once.
   **Settings › This Device › Live Screen** (`LiveScreenSettingsView`, shown when a computer offers its live screen)
   has one switch, "Choose the Fastest Route Automatically", on by default; turned off, the
   phone asks for no session (everything through the hub, as before) and live sessions move back to their relays at
@@ -1007,9 +1031,8 @@ On a direct route (same network or Tailscale), the live screen's video can ride 
 connection, so a lost packet delays only the frame it belongs to, usually by no round trip, and never slows the stream
 by itself ([#7873](https://github.com/nwverse/persona/issues/7873) has the design and the shaped-link numbers it rests
 on). The node's end is `internal/modules/screen-share/screenlink` (`udp.go`, `udp_wire.go`, `rs.go`); the shared cases are
-`spec/fixtures/screen-udp`. In place: the node's side, offered in `paths` as `"udp": 1`, and the iPhone's, on in
-release builds since the live check against a real Mac (`ScreenRoutes.udpReleaseEnabled` turns it off again; a DEBUG
-build launched with -showScreenUDP has it either way). No setting of its own: the Settings switch for direct routes
+`spec/fixtures/screen-udp`. In place: the node's side, offered in `paths` as `"udp": 1`, and the iPhone's, shipped on
+for direct routes (`ScreenRoutes.udpEnabled`). No setting of its own: the Settings switch for direct routes
 covers it.
 
 - **What rides it**: only the video channel's bytes from the node to the phone, plus the phone's acknowledgements,
@@ -1364,20 +1387,23 @@ keeps its notice, `THIRD_PARTY_NOTICES.md`).
   yet. With displays of mixed scales chained away from the main display, RFB may still not find the virtual display
   (video captures it by id either way).
 
-## Linux desktops
+## Linux and Windows desktops
 
-A Linux computer's own desktop can be viewed and controlled from the app over VNC (#18142), independently of Cua
-Driver and the plugins `cua` and `ego`, and without any of a Mac's controls (no displays, video channel, Phone Screen,
-pixel scrolling, clipboard extras or unlock).
+A Linux or Windows computer's own desktop can be viewed and controlled from the app over VNC, independently of Cua
+Driver and the plugins `cua` and `ego`, and without any of a Mac's controls (no displays, Phone Screen,
+pixel scrolling, clipboard extras or unlock). A Windows computer with the Persona Screen helper also offers the
+hardware video channel ("Windows video channel" below).
 
 - **Capability report (node).** `desktop.status` reads the RFB handshake of a server on the node's loopback: its
   greeting and the security types it offers. It never chooses a type, signs in, keeps a credential or opens a
   listener (`server/internal/node/desktop.go`). The port is configurable: `PERSONA_DESKTOP_VNC_PORT` in the node's
   environment names it, and only it is checked; without it the node checks 5900 (the documented default, display
   `:0`) then 5901-5909 (displays `:1`-`:9`, where TigerVNC's `vncserver` puts a desktop) and reports the first that
-  greets, with its `port`.
-- **Projection (manager, hub).** While the `screen-share` module is on, the manager asks each online Linux node when
-  it connects and when the machine page asks (`GET /api/v1/machines/{mid}/desktop`), and reports
+  greets, with its `port`. On Windows the node runs in the signed-in user's session (`persona-link install`'s
+  scheduled task), so the same loopback probe reaches a VNC server installed there (TightVNC, TigerVNC or UltraVNC,
+  5900 by default).
+- **Projection (manager, hub).** While the `screen-share` module is on, the manager asks each online Linux or Windows
+  node when it connects and when the machine page asks (`GET /api/v1/machines/{mid}/desktop`), and reports
   `proto.Machine.desktop` `{vnc, port?, version?, security_types?, checked?}` (`server/internal/extmgr/desktop.go`).
   An offline computer reports no VNC. A server that greeted sets the report's `screen_port`, so the hub's existing
   port relay (`…/ports/{port}/connect`, a full device only) opens that one port and no other for the computer
@@ -1392,8 +1418,36 @@ pixel scrolling, clipboard extras or unlock).
   can do (the first type noVNC knows in the server's order; XVP counts as unsupported, since noVNC also wants a
   target the form does not ask for); the setup or unsupported line otherwise. `/screen/<mid>` asks the node again (`GET …/desktop`) and opens the
   hub's port relay on the reported port (5900 only when none is reported) with the page's own token, drawn by noVNC
-  with no displays menu or video channel. A server that asks for a password only (VNC Authentication) gets no
+  with no displays menu, and a video channel only where the desktop advertises one. A server that asks for a
+  password only (VNC Authentication) gets no
   account field; the account is guessed from `/home/<name>` when one is asked for.
+- **Windows.** The VNC server's own sign-in is in front of the picture, as on Linux: VNC Authentication (type 2, a
+  password) or no authentication (type 1) are the sign-ins every client can do, so the server should offer one of
+  them and listen on loopback or the LAN only. The Windows node is a user-session process with no administrator
+  rights, so the desktop is reachable while the user stays signed in, and the secure desktop (UAC prompts, the lock
+  screen, Ctrl+Alt+Del) is outside what a VNC server running as that user can show or control. Without the
+  Persona Screen helper (below) the picture is the VNC server's own encoding, drawn by the app's RFB client and
+  by noVNC on the web. This path has not been checked on a real Windows machine.
+- **Windows video channel.** A Windows node whose screen-share module finds the Persona Screen helper
+  (`native/persona-screen`: `persona-screen.exe` next to the node's executable or in `~/.persona/bin`;
+  `PERSONA_SCREEN_HELPER` names it) advertises `screen_video` in `desktop.status`, and the hub projects it in
+  `Machine.desktop.screen_video`. The helper is installed by the hub: the release publishes it as a helper program,
+  and while the computer is online with the module on, the hub hands the node the addresses and hashes and the node
+  verifies and installs it into `~/.persona/bin` (`server/internal/extmgr/desktop_helper.go`); a helper named by
+  `PERSONA_SCREEN_HELPER` is the user's own and the hub never replaces it. A helper placed next to the node's own
+  executable is the user's own as well: the node refuses the hub's install (`externally_managed`) and the state
+  endpoint shows `external` until that file is removed. The helper captures the desktop with DXGI desktop duplication
+  (or with Windows.Graphics.Capture, or GDI, where the desktop has no DXGI output), scales and converts to NV12 with
+  the D3D11 video processor, and encodes with the Media Foundation hardware encoder (H.264 High, HEVC Main where the
+  GPU offers one) in low-latency mode. It speaks the same video wire as the Mac's Persona Screen, so the node joins it
+  to the pair's screen session (`screenhelper_stream.go`), the phone and the browser decode it as they do a Mac's, and
+  the tier and adaptation rules are the same. Input, clipboard and the fallback picture stay on RFB (the VNC server
+  above), and the helper pauses with `locked` on the secure desktop. **Not checked end to end on a real Windows machine
+  yet**: the helper's portable core is covered by tests and its Windows backends type-check for
+  `x86_64-pc-windows-msvc`; on a real Windows 11 machine `--diagnose`, `--preflight` and `--bench 10` ran (Media
+  Foundation encoded 1080p HEVC and H.264 in hardware, and Windows.Graphics.Capture captured real pixels from a moving
+  window), but that machine's desktop had no display attached, so its monitor capture, DXGI desktop duplication and the
+  node-to-hub-to-client path have not been seen with real pixels.
 
 The node's report is a tested RFB handshake, not an authenticated session: whether the sign-in and the first frame
 work is only known once the live screen connects with the user's password.
@@ -1521,7 +1575,7 @@ Flags used:
     - **keys**: keys aimed at an app (a pid, a window, an element token, a named app, or a step's inherited window) are judged by that app. Keys with no target are refused only while System Settings is the frontmost app (`list_apps` `active`);
     - **scripts** don't run while System Settings is on the screen, because what a script will click can't be checked beforehand. Steps can be used instead;
     - **anything that can't be placed** (a pixel point in no known window, a tool whose target isn't known) is refused. Browser page tools, the clipboard and the agent cursor go.
-  - **Not checked**: windows that can't be read stop the call ("could not be read", nothing done). A script whose apps can't all be read is refused (they were asked about every time before): it could open one under a computed name. The model is told to name them literally.
+  - **Not checked**: windows that can't be read stop the call ("could not be read", nothing done). The node's gate for the Agents' own Cua Driver adds what Cua Driver said to that refusal and to its log. A script whose apps can't all be read is refused (they were asked about every time before): it could open one under a computed name. The model is told to name them literally.
   - Steps naming no app (they act on whatever has the focus) normally run one `run_steps` call at a time, each checked just before it runs, so a prompt that an earlier step brought up stops the rest. The answer lists each step's own answer (`one_by_one`).
   - **Bound observations and actions.** The manager can send a sequence of scroll or cursor movements and an optional final click or text edit together if every action uses a token from the same snapshot. It checks the window list for this request and rechecks after an approval wait. Coordinates, inherited focus, keyboard shortcuts, different snapshots, unreadable windows and a listed protected window disable this shortcut. A token identifies a snapshot, and the driver still resolves it. Screen state can change during a call.
   - **Input checks** (`server/internal/protectedapps/input_guard.go`). The manager checks before asking for approval and before dispatch. The node checks direct driver calls at its existing hook. These checks look for disguised app names, suspicious input assembled across calls, and paste risks when a copy source or content is known. They do not monitor the system clipboard. Approved secret references keep their existing ticket path.

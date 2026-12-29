@@ -2,7 +2,8 @@ import { LengthMetrics } from '@kit.ArkUI';
 import {
   computeVoiceBarLine,
   computeVoiceBarStatus,
-  formatCallElapsed
+  formatCallElapsed,
+  voiceBarSummaryBasisVp
 } from '../core/VoiceBarLogic';
 import type {
   VoiceBarAction,
@@ -23,7 +24,6 @@ import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
 import { ClientModel } from '../models/ClientModel';
 import { DeviceFeatures, DeviceVoiceLine, DeviceVoiceRun, deviceFeatures } from '../models/DeviceFeatures';
-import { SpeechSetupSheet } from './SpeechSetupSheet';
 import { Decision, ResourceRow, Wire } from '../models/Wire';
 import { Haptics } from '../platform/Haptics';
 import { HttpFailure } from '../platform/HubTransport';
@@ -91,10 +91,11 @@ export struct VoiceOrb {
     .height(Tokens.touch)
     .padding(0)
     .responseRegion(ButtonStyles.touchRegion(Tokens.touch))
+    .accessibilityLevel(this.phase === 'speaking' ? 'yes' : 'no')
     .accessibilityText(tr(this.phase === 'speaking' ? 'voicebar_interrupt_speech' : 'voicebar_orb_label'))
     .onClick(() => {
-      Haptics.tap();
       if (this.phase === 'speaking') {
+        Haptics.tap();
         this.onInterrupt();
       }
     })
@@ -116,7 +117,6 @@ export struct VoiceBar {
   @Local private typedLine: string = '';
   @Local private captionsSheetOpen: boolean = false;
   @Local private timbreSheetOpen: boolean = false;
-  @Local private speechSetupOpen: boolean = false;
 
   private ticker: number = -1;
 
@@ -373,23 +373,6 @@ export struct VoiceBar {
     .id('voicebar.captions.sheet')
   }
 
-  @Builder speechSetupSheetContent() {
-    if (this.device.voiceCallsOffer) {
-      SpeechSetupSheet({
-        offer: this.device.voiceCallsOffer,
-        onSubmit: async (key: string): Promise<void> => {
-          await this.device.submitCallsSpeechSetup(key);
-        },
-        onDone: () => {
-          this.speechSetupOpen = false;
-        },
-        onClose: () => {
-          this.speechSetupOpen = false;
-        }
-      })
-    }
-  }
-
   @Builder timbreSheetContent() {
     Column({ space: Tokens.gap }) {
       PersonaSheetHeader({
@@ -477,115 +460,126 @@ export struct VoiceBar {
   }
 
   build() {
-    Column({ space: Tokens.spaceS }) {
-      // Top control row: Mute, Animated VoiceOrb, Status + Timer, Interrupt, More, End
-      Row({ space: Tokens.spaceXs }) {
-        Button({ type: ButtonType.Circle }) {
-          SymbolGlyph(IconActions.symbol(this.device.voiceMuted ? 'voice_unmute' : 'voice_mute'))
-            .fontSize(Tokens.symbolFont)
-            .fontColor([this.device.voiceMuted ? Colors.link : Colors.ink])
-        }
-        .buttonStyle(ButtonStyleMode.TEXTUAL)
-        .width(Tokens.touch)
-        .height(Tokens.touch)
-        .padding(0)
-        .backgroundColor(this.device.voiceMuted ? Colors.selection : Color.Transparent)
-        .responseRegion(ButtonStyles.touchRegion(Tokens.touch))
-        .accessibilityText(tr(this.device.voiceMuted ? 'voice_unmute' : 'voice_mute'))
-        .onClick(() => {
-          Haptics.tap();
-          this.device.setVoiceMuted(!this.device.voiceMuted);
-        })
-        .id('voicebar.mute')
-
-        VoiceOrb({
-          phase: this.barStatus.orbPhase,
-          audioLevel: this.activeAudioLevel(this.barStatus),
-          pulseStep: this.pulseStep,
-          onInterrupt: () => this.device.interrupt()
-        })
-
-        Column({ space: 2 }) {
-          Text(this.formattedStatusText(this.barStatus))
-            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('secondary'))
-            .maxFontScale(Tokens.typeMaxScale('secondary'))
-            .fontWeight(FontWeight.Medium)
-            .fontColor(Colors.ink)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .id('voicebar.status')
-          Text(formatCallElapsed(this.elapsedSeconds))
-            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('caption'))
-            .maxFontScale(Tokens.typeMaxScale('caption'))
-            .fontFeature(Tokens.tabularNumerals)
-            .fontColor(Colors.secondary)
-            .maxLines(1)
-            .id('voicebar.timer')
-        }
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Start)
-
-        if (this.device.voiceSpeaking) {
+    Column() {
+      // Let the trailing controls wrap together at the actual pane width, not the window breakpoint.
+      Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.End, alignItems: ItemAlign.Center,
+        alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
+        Row({ space: Tokens.spaceXs }) {
           Button({ type: ButtonType.Circle }) {
-            SymbolGlyph(IconActions.symbol('voice_interrupt'))
-              .fontSize('15vp')
+            SymbolGlyph(IconActions.symbol(this.device.voiceMuted ? 'voice_unmute' : 'voice_mute'))
+              .fontSize(Tokens.symbolFont)
               .fontColor([Colors.ink])
           }
           .buttonStyle(ButtonStyleMode.TEXTUAL)
           .width(Tokens.touch)
           .height(Tokens.touch)
           .padding(0)
-          .backgroundColor(Colors.control)
+          .backgroundColor(this.device.voiceMuted ? Colors.selection : Color.Transparent)
           .responseRegion(ButtonStyles.touchRegion(Tokens.touch))
-          .accessibilityText(tr('voice_interrupt'))
+          .accessibilityText(tr(this.device.voiceMuted ? 'voice_unmute' : 'voice_mute'))
           .onClick(() => {
             Haptics.tap();
-            this.device.interrupt();
+            this.device.setVoiceMuted(!this.device.voiceMuted);
           })
-          .id('voicebar.interrupt')
-        }
+          .accessibilitySelected(this.device.voiceMuted)
+          .id('voicebar.mute')
 
-        Button({ type: ButtonType.Circle }) {
-          Row({ space: 3 }) {
-            Circle().width(4).height(4).fill(Colors.ink)
-            Circle().width(4).height(4).fill(Colors.ink)
-            Circle().width(4).height(4).fill(Colors.ink)
+          VoiceOrb({
+            phase: this.barStatus.orbPhase,
+            audioLevel: this.activeAudioLevel(this.barStatus),
+            pulseStep: this.pulseStep,
+            onInterrupt: () => this.device.interrupt()
+          })
+
+          Column({ space: Tokens.spaceXxs }) {
+            Text(this.formattedStatusText(this.barStatus))
+              .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Colors.ink)
+              .maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .id('voicebar.status')
+            Text(formatCallElapsed(this.elapsedSeconds))
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontFeature(Tokens.tabularNumerals)
+              .fontColor(Colors.secondary)
+              .maxLines(1)
+              .id('voicebar.timer')
           }
-          .accessibilityLevel('no')
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+          .accessibilityGroup(true)
         }
-        .buttonStyle(ButtonStyleMode.TEXTUAL)
-        .width(Tokens.touch)
-        .height(Tokens.touch)
-        .padding(0)
-        .backgroundColor(Color.Transparent)
-        .responseRegion(ButtonStyles.touchRegion(Tokens.touch))
-        .accessibilityText(tr('more'))
-        .bindMenu(this.moreMenu)
-        .id('voicebar.more')
+        .flexBasis(voiceBarSummaryBasisVp(Tokens.effectiveFontVp('caption', this.env.fontScale, this.env.isCompactSlab),
+          Tokens.touch, Tokens.spaceXs, this.device.voiceSpeaking))
+        .flexGrow(1)
+        .constraintSize({ maxWidth: '100%' })
 
-        Button({ type: ButtonType.Circle }) {
-          SymbolGlyph(IconActions.symbol('voice_end'))
-            .fontSize('18vp')
-            .fontColor([Colors.onAction])
+        Row({ space: Tokens.spaceXs }) {
+          if (this.device.voiceSpeaking) {
+            Button({ type: ButtonType.Circle }) {
+              SymbolGlyph(IconActions.symbol('voice_interrupt'))
+                .fontSize('15vp')
+                .fontColor([Colors.ink])
+            }
+            .buttonStyle(ButtonStyleMode.TEXTUAL)
+            .width(Tokens.touch)
+            .height(Tokens.touch)
+            .padding(0)
+            .backgroundColor(Colors.control)
+            .responseRegion(ButtonStyles.touchRegion(Tokens.touch))
+            .accessibilityText(tr('voice_interrupt'))
+            .onClick(() => {
+              Haptics.tap();
+              this.device.interrupt();
+            })
+            .id('voicebar.interrupt')
+          }
+
+          Button({ type: ButtonType.Circle }) {
+            Row({ space: 3 }) {
+              Circle().width(4).height(4).fill(Colors.ink)
+              Circle().width(4).height(4).fill(Colors.ink)
+              Circle().width(4).height(4).fill(Colors.ink)
+            }
+            .accessibilityLevel('no')
+          }
+          .buttonStyle(ButtonStyleMode.TEXTUAL)
+          .width(Tokens.touch)
+          .height(Tokens.touch)
+          .padding(0)
+          .backgroundColor(Color.Transparent)
+          .responseRegion(ButtonStyles.touchRegion(Tokens.touch))
+          .accessibilityText(tr('more'))
+          .bindMenu(this.moreMenu)
+          .id('voicebar.more')
+
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph(IconActions.symbol('voice_end'))
+              .fontSize('18vp')
+              .fontColor([Colors.surface])
+          }
+          .buttonStyle(ButtonStyleMode.EMPHASIZED)
+          .backgroundColor(Colors.danger)
+          .width(Tokens.touch)
+          .height(Tokens.touch)
+          .padding(0)
+          .responseRegion(ButtonStyles.touchRegion(Tokens.touch))
+          .accessibilityText(tr('voice_end'))
+          .onClick(() => {
+            Haptics.warning();
+            this.device.endVoice().catch(() => {});
+            this.onEnd();
+          })
+          .id('voicebar.end')
         }
-        .buttonStyle(ButtonStyleMode.EMPHASIZED)
-        .backgroundColor(Colors.danger)
-        .width(Tokens.touch)
-        .height(Tokens.touch)
-        .padding(0)
-        .responseRegion(ButtonStyles.touchRegion(Tokens.touch))
-        .accessibilityText(tr('voice_end'))
-        .onClick(() => {
-          Haptics.warning();
-          this.device.endVoice().catch(() => {});
-          this.onEnd();
-        })
-        .id('voicebar.end')
+        .flexShrink(0)
       }
       .width('100%')
-      .alignItems(VerticalAlign.Center)
 
       // Second line: live run/conversation status + voiceRuns action buttons
       Column({ space: Tokens.spaceXs }) {
@@ -613,29 +607,14 @@ export struct VoiceBar {
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .width('100%')
             .id('voicebar.notice')
-          if (!this.device.canStartVoice() && !this.model.demo && this.device.voiceCallsOffer) {
-            Button(tr('speech_setup_button').replace('{service}', this.device.voiceCallsOffer.name), { type: ButtonType.Capsule })
-              .constraintSize({ minHeight: 34 })
-              .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: 6, bottom: 6 })
-              .responseRegion(ButtonStyles.barTouchRegion(34))
-              .backgroundColor(Colors.selection)
-              .fontColor(Colors.link)
-              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('caption'))
-              .maxFontScale(Tokens.typeMaxScale('caption'))
-              .fontWeight(FontWeight.Medium)
-              .onClick(() => {
-                Haptics.tap();
-                this.speechSetupOpen = true;
-              })
-              .id('voicebar.notice.speech_setup')
-          } else if (this.device.voiceSettingsDestination()) {
+          if (this.device.voiceSettingsDestination()) {
             Button(tr('open_settings'), { type: ButtonType.Capsule })
-              .constraintSize({ minHeight: 34 })
-              .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: 6, bottom: 6 })
-              .responseRegion(ButtonStyles.barTouchRegion(34))
+              .constraintSize({ minWidth: Tokens.controlBar, minHeight: Tokens.controlBar, maxWidth: '100%' })
+              .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceSm, bottom: Tokens.spaceSm })
+              .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlBar))
+              .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
               .backgroundColor(Colors.selection)
-              .fontColor(Colors.link)
+              .fontColor(Colors.ink)
               .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -647,23 +626,6 @@ export struct VoiceBar {
               })
               .id('voicebar.notice.settings')
           }
-        } else if (!this.device.canStartVoice() && !this.model.demo && this.device.voiceCallsOffer &&
-          this.device.voiceStatus === 'voice_needs_setup') {
-          Button(tr('speech_setup_button').replace('{service}', this.device.voiceCallsOffer.name), { type: ButtonType.Capsule })
-            .constraintSize({ minHeight: 34 })
-            .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: 6, bottom: 6 })
-            .responseRegion(ButtonStyles.barTouchRegion(34))
-            .backgroundColor(Colors.selection)
-            .fontColor(Colors.link)
-            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('caption'))
-            .maxFontScale(Tokens.typeMaxScale('caption'))
-            .fontWeight(FontWeight.Medium)
-            .onClick(() => {
-              Haptics.tap();
-              this.speechSetupOpen = true;
-            })
-            .id('voicebar.offer.speech_setup')
         }
 
         if (this.barLine.actions.length > 0) {
@@ -675,15 +637,15 @@ export struct VoiceBar {
                   : tr(action.labelKey),
                 { type: ButtonType.Capsule }
               )
-                .constraintSize({ minHeight: 34 })
-                .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: 6, bottom: 6 })
-                .responseRegion(ButtonStyles.barTouchRegion(34))
+                .constraintSize({ minWidth: Tokens.controlBar, minHeight: Tokens.controlBar, maxWidth: '100%' })
+                .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceSm, bottom: Tokens.spaceSm })
+                .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                 .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('caption'))
                 .maxFontScale(Tokens.typeMaxScale('caption'))
                 .fontWeight(FontWeight.Medium)
                 .backgroundColor(action.kind === 'stop_agent' ? Colors.dangerWash : action.kind === 'dismiss' ? Colors.control : Colors.selection)
-                .fontColor(action.kind === 'stop_agent' ? Colors.danger : action.kind === 'dismiss' ? Colors.secondary : Colors.link)
+                .fontColor(action.kind === 'stop_agent' ? Colors.danger : Colors.ink)
                 .onClick(() => this.performAction(action))
                 .id('voicebar.action.' + action.kind)
             }, (action: VoiceBarAction) => action.id + ':' + action.kind)
@@ -692,7 +654,7 @@ export struct VoiceBar {
         }
       }
       .width('100%')
-      .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
+      .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs })
 
       // Inline "Type a Line" (`say()`) input row
       if (this.typingOpen) {
@@ -704,7 +666,8 @@ export struct VoiceBar {
             .minFontScale(Tokens.typeMinScale('bodyUi'))
             .maxFontScale(Tokens.typeMaxScale('bodyUi'))
             .fontColor(Colors.ink)
-            .placeholderColor(Colors.tertiary)
+            .placeholderColor(Colors.secondary)
+            .accessibilityText(tr('voicebar_type_a_line'))
             .backgroundColor(Colors.control)
             .borderRadius(Tokens.radiusCapsule)
             .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
@@ -721,7 +684,7 @@ export struct VoiceBar {
           .id('voicebar.type.send')
         }
         .width('100%')
-        .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs })
+        .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs, top: Tokens.spaceS })
       }
 
       // Dedicated zero-size sheet hosts (never chained .bindSheet)
@@ -741,22 +704,16 @@ export struct VoiceBar {
         backgroundColor: Colors.sheetBackground,
         onDisappear: () => { this.timbreSheetOpen = false; }
       })
-      Column().width(0).height(0).bindSheet($$this.speechSetupOpen, this.speechSetupSheetContent(), {
-        height: SheetSize.LARGE,
-        showClose: false,
-        backgroundColor: Colors.sheetBackground,
-        onDisappear: () => { this.speechSetupOpen = false; }
-      })
     }
     .width('100%')
     .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceS, bottom: Tokens.spaceS })
     .backgroundColor(Colors.surface)
     .backgroundBlurStyle(Colors.styleID === 'glass' ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
-    .borderRadius(25)
+    .borderRadius(Tokens.capsule)
     .border({
       width: PhoneStyle.surfaceEdgeWidth(0.75),
       color: PhoneStyle.floatingBorder(this.env.dark),
-      radius: 25
+      radius: Tokens.capsule
     })
     .shadow(PhoneStyle.floatingElevation(this.env.dark))
     .id('voicebar.root')

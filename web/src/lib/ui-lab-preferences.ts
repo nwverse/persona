@@ -4,8 +4,9 @@ import { sameManager, shownManager } from "./manager-choice";
 import { getState, subscribe, useStore } from "./store";
 
 export function writeLocalUILab(id: UILabId, enabled: boolean | null) {
-  // The sidebar trial stores an explicit opt-out separately from a reset.
-  const value = enabled ? "1" : id === "sidebar_keep_place" && enabled === false ? "0" : null;
+  // The sidebar trials store an explicit opt-out separately from a reset: their unset default is on.
+  const explicitOff = id === "sidebar_keep_place" || id === "sidebar_derived_click_popover";
+  const value = enabled ? "1" : explicitOff && enabled === false ? "0" : null;
   try {
     if (value === null) localStorage.removeItem(key(id));
     else localStorage.setItem(key(id), value);

@@ -11,9 +11,11 @@ import (
 )
 
 const (
-	PurposeMain      = "assistant.main"
-	PurposeSupervise = "assistant.supervise"
-	PurposeAgent     = "inbox.agent"
+	PurposeMain            = "assistant.main"
+	PurposeSupervise       = "assistant.supervise"
+	PurposeAgent           = "inbox.agent"
+	PurposeScheduleDefault = "schedule.default"
+	PurposeWorkoutReport   = "health.workout"
 )
 
 // Start options and purpose eligibility are independent. For example, TRAE
@@ -75,7 +77,16 @@ func LarkAgentAllowed(agent string, runtime, assistant bool) bool {
 
 func UsesChatModes(agent string) bool { return profile(agent).chatModes }
 
-func StartTakesModes(agent string) bool  { return len(profile(agent).modes) > 0 }
+func StartTakesModes(agent string) bool { return StartTakesModesFor(agent, 0) }
+
+// StartTakesModesFor reports whether a start passes a permission mode for the launcher's advertised set.
+// Built-in profiles keep their fixed defaults when listed is zero; an external runtime list can opt an
+// otherwise mode-less agent (for example pi) into the modes it actually accepts.
+func StartTakesModesFor(agent string, listed proto.PermissionModeSet) bool {
+	p := profile(agent)
+	return !p.refuseMode && len(p.supportedModes(listed)) > 0
+}
+
 func StartTakesEffort(agent string) bool { return profile(agent).effort }
 
 // StartModesRefused is the refusal of a permission mode or effort the caller named for a launcher whose agent the node
@@ -118,7 +129,16 @@ func (p launcherProfile) supportedModes(listed proto.PermissionModeSet) []string
 }
 
 func TraexChatPurpose(id string) bool {
-	return id == "assistant" || id == PurposeMain || id == PurposeSupervise || id == "schedule" || strings.HasPrefix(id, "task.") || id == assistantwire.PurposeOwnerWordsProgress
+	return id == "assistant" || id == PurposeMain || id == PurposeSupervise || id == "schedule" ||
+		id == PurposeScheduleDefault || id == PurposeWorkoutReport ||
+		strings.HasPrefix(id, "task.") || id == assistantwire.PurposeOwnerWordsProgress
+}
+
+// CursorAssistantPurpose reports the assistant purposes that a capability-advertising Cursor node may serve.
+// Phase 1 scopes Cursor assistant strictly to Main Chat (assistant / assistant.main), excluding Inbox, Lark,
+// Meeting Room, Supervisor, and scheduled/task execution.
+func CursorAssistantPurpose(id string) bool {
+	return id == "assistant" || id == PurposeMain
 }
 
 func PermissionModeSupported(agent string, listed proto.PermissionModeSet, mode string) bool {

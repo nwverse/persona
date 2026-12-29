@@ -1,7 +1,8 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -14,39 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func remoteAssistantTestNode(t *testing.T) *Node {
-	t.Helper()
-	n := remoteTestNode(t)
-	if _, err := request(t, n, "node.configure", map[string]any{"machine_id": "box", "manager_id": "assistant"}); err != nil {
-		t.Fatal(err)
-	}
-	return n
-}
-
-func writeOfflineAssistantHeader(t *testing.T, base, raw, cwd string, data map[string]any) string {
-	t.Helper()
-	now := time.Now()
-	writeRollout(t, base, raw, cwd, now, now)
-	path := rolloutPath(filepath.Join(base, ".codex"), raw)
-	writeOfflineAssistantHeaderAt(t, path, raw, cwd, data)
-	return path
-}
-
-func writeOfflineAssistantHeaderAt(t *testing.T, path, raw, cwd string, data map[string]any) {
-	t.Helper()
-	payload := map[string]any{"id": raw, "cwd": cwd, "originator": codexAssistantClient}
-	for key, value := range data {
-		payload[key] = value
-	}
-	header, err := json.Marshal(map[string]any{"type": "session_meta", "payload": payload})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, append(header, '\n'), 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestOfflineCodexAssistantRejectsUnprovenOwnership(t *testing.T) {
 	const id = "019a0000-2000-7000-8000-333333333303"
 	cases := []struct {
@@ -56,7 +24,7 @@ func TestOfflineCodexAssistantRejectsUnprovenOwnership(t *testing.T) {
 	}{
 		{name: "bare rollout", alter: func(_ *testing.T, n *Node, _ string) { n.state.delete(id) }},
 		{name: "stored pane", alter: func(_ *testing.T, n *Node, _ string) { n.state.setPane(id, "pane") }},
-		{name: "live agent", alter: func(_ *testing.T, n *Node, _ string) { n.agents[id] = host.Agent{PaneID: "pane"} }},
+		{name: "live agent", alter: func(_ *testing.T, n *Node, _ string) { seedLiveAgent(n, id, host.Agent{PaneID: "pane"}) }},
 		{name: "live rollout", alter: func(_ *testing.T, n *Node, path string) {
 			n.codices.liveRollouts = map[string]string{id: path}
 		}},

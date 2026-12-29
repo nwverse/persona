@@ -9,11 +9,16 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/assistant/spacework"
 	"github.com/nwverse/persona/server/internal/assistant/spacework/spaceretain"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// spaceOf/runSpace are the state-independent space helpers in spacework, kept as root aliases for the call sites.
+func spaceOf(c proto.Session) string  { return spacework.SpaceOf(c) }
+func runSpace(c proto.Session) string { return spacework.RunSpace(c) }
 
 type conversationSpaceStore interface {
 	NoteConversationSpaces(ctx context.Context, rows []db.ConversationSpace) error
@@ -26,6 +31,7 @@ type conversationDeletionsStore interface {
 
 var (
 	_ conversationSpaceStore     = (*db.DB)(nil)
+	_ spacework.RefNoteReader    = (*db.DB)(nil)
 	_ conversationDeletionsStore = (*db.DB)(nil)
 )
 
@@ -49,11 +55,27 @@ func (b *convSpaceBook) learnLocked(id, space string) {
 	}
 }
 
+// conversationTopicNoteSpace notes the space machine's conversation id runs in: an assistant conversation's run space,
+// from its row as its machine lists it (listed), or the main conversation's. False when it is neither, and nothing
+// was noted.
+func (s *Service) conversationTopicNoteSpace(ctx context.Context, machine, id string, row proto.Session, listed bool) bool {
+	if listed && !row.LogicalPlaceholder && s.isAssistantRow(row) {
+		s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: machine, SessionID: id, Space: runSpace(row)}})
+		return true
+	}
+	cfg := s.settings(ctx)
+	if id == cfg.Main && machine == cfg.mainRouteMachine() {
+		s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: machine, SessionID: id, Space: ""}})
+		return true
+	}
+	return false
+}
+
 func (s *Service) noteConversationSpaces(ctx context.Context, rows []db.ConversationSpace) {
 	rows = slices.DeleteFunc(slices.Clone(rows), func(r db.ConversationSpace) bool {
 		return r.SessionID == "" || r.MachineID == "" || !s.trackKnown(ctx, r.Space)
 	})
-	rank := func(space string) int { return s.trackPolicy(ctx, space).strictness() }
+	rank := func(space string) int { return s.trackPolicy(ctx, space).Strictness() }
 	slices.SortStableFunc(rows, func(a, b db.ConversationSpace) int { return rank(b.Space) - rank(a.Space) })
 	b := &s.convSpaces
 	b.mu.Lock()
@@ -95,6 +117,7 @@ func (s *Service) noteConversationSpaces(ctx context.Context, rows []db.Conversa
 		}
 	}
 	b.mu.Unlock()
+	s.fleet.told.Noted(toldHost{s}, fresh)
 	if written && durable {
 		s.invalidateSpaceCatalog()
 		s.adoptSpaceConversations(ctx, st, fresh)
@@ -156,7 +179,7 @@ func (s *Service) lookupRegisteredConversations(ctx context.Context, id string) 
 }
 
 func (s *Service) adoptSyncedSpaceConversation(ctx context.Context, store any, machine string, c proto.Session) {
-	if _, index := s.logicalIndexCached(); index != nil {
+	if _, index := s.logicalHistory().LogicalIndexCached(); index != nil {
 		if current := index[[2]string{s.canonical(machine), c.SessionID}]; current != nil {
 			return
 		}
@@ -170,27 +193,26 @@ func (s *Service) adoptSyncedSpaceConversation(ctx context.Context, store any, m
 
 func (s *Service) adoptSpaceConversations(ctx context.Context, store any, rows []db.ConversationSpace) {
 	launcher := s.settings(ctx).Launcher
-	spaceretain.Adopt(ctx, store, rows, func() string { return randomHex(16) },
-		func(machine, session string) string {
-			if row, known := s.historySession(ctx, machine, session); known {
-				if agent := sessionEngineAgent(row); models.AssistantKind(agent) != "" {
-					return proto.AssistantExecutionIdentity(agent, row.SourceKind, row.SourceInstanceID, row.Launcher)
-				}
+	spaceretain.Adopt(ctx, store, rows, func() string { return randomHex(16) }, func(machine, session string) string {
+		if row, known := s.historySession(ctx, machine, session); known {
+			if agent := sessionEngineAgent(row); models.AssistantKind(agent) != "" {
+				return proto.AssistantExecutionIdentity(agent, row.SourceKind, row.SourceInstanceID, row.Launcher)
 			}
-			machine = s.canonical(machine)
-			agent := s.models().LauncherAgent(ctx, machine, launcher)
-			if models.AssistantKind(agent) == "" {
-				agent = "claude"
-			}
-			return proto.AssistantExecutionIdentity(agent, "", "", launcher)
-		}, s.physicalAliases, s.logf, s.logicalChanged)
+		}
+		machine = s.canonical(machine)
+		agent := s.models().LauncherAgent(ctx, machine, launcher)
+		if models.AssistantKind(agent) == "" {
+			agent = "claude"
+		}
+		return proto.AssistantExecutionIdentity(agent, "", "", launcher)
+	}, s.physicalAliases, s.logf, s.logicalHistory().LogicalChanged)
 }
 
 func (s *Service) listedSpace(c proto.Session) (string, bool) {
 	if c.SessionID == "" || c.IsDeleted() || !s.isAssistantRow(c) {
 		return "", false
 	}
-	if s.isLogicalOfflineRow(c) && c.Space == "" && c.Cwd == "" {
+	if s.logicalHistory().IsLogicalOfflineRow(c) && c.Space == "" && c.Cwd == "" {
 		return "", false
 	}
 	return runSpace(c), true
@@ -238,7 +260,7 @@ func (s *Service) conversationSpacesListed(machine string, list []proto.Session)
 	if !trustedMachine {
 		var needOrigin []string
 		for _, e := range entries {
-			if s.trackPolicy(ctx, e.space) != strictPolicy {
+			if s.trackPolicy(ctx, e.space) != sceneuse.StrictPolicy() {
 				needOrigin = append(needOrigin, e.sess.SessionID)
 			}
 		}
@@ -248,7 +270,7 @@ func (s *Service) conversationSpacesListed(machine string, list []proto.Session)
 	}
 	accepted := make([]listedEntry, 0, len(entries))
 	for _, e := range entries {
-		if trustedMachine || s.trackPolicy(ctx, e.space) == strictPolicy || s.sameMachine(machine, far[e.sess.SessionID]) {
+		if trustedMachine || s.trackPolicy(ctx, e.space) == sceneuse.StrictPolicy() || s.sameMachine(machine, far[e.sess.SessionID]) {
 			accepted = append(accepted, e)
 		}
 	}
@@ -297,6 +319,7 @@ func (s *Service) conversationSpacesListed(machine string, list []proto.Session)
 	start := !b.writing
 	b.writing = true
 	b.mu.Unlock()
+	s.fleet.told.Learned(toldHost{s}, rows)
 	if start {
 		go s.writeListedSpaces()
 	}
@@ -334,43 +357,30 @@ func (s *Service) notedSpaces(ctx context.Context, ids []string) map[string]stri
 }
 
 func (s *Service) readNotedSpaces(ctx context.Context, ids []string) (map[string]string, error) {
-	out := make(map[string]string, len(ids))
-	var miss []string
-	b := &s.convSpaces
-	b.mu.Lock()
-	for _, id := range ids {
-		if space, ok := b.known[id]; ok {
-			out[id] = space
-		} else {
-			miss = append(miss, id)
-		}
-	}
-	b.mu.Unlock()
-	st, ok := s.store().(conversationSpaceStore)
-	if !ok || len(miss) == 0 {
-		return out, nil
-	}
-	got, err := st.ConversationSpaces(ctx, miss)
+	reader, _ := s.store().(spacework.NoteReader)
+	return spacework.Notes(ctx, ids, &s.convSpaces.known, &s.convSpaces.mu, reader)
+}
+
+// notedRefSpaces reads exact (machine, session) notes: the pair book first, one batch DB read for misses; it returns the read error so ResolveHandoffs fails closed rather than treating a failed read as no note.
+func (s *Service) notedRefSpaces(ctx context.Context, refs [][2]string) (map[[2]string]string, error) {
+	reader, _ := s.store().(spacework.RefNoteReader)
+	out, err := spacework.RefNotes(ctx, refs, &s.convSpaces.noted, &s.convSpaces.mu, reader)
 	if err != nil {
-		return out, err
+		s.logf("conversation spaces: read %d refs: %v", len(refs), err)
 	}
-	b.mu.Lock()
-	for id, space := range got {
-		b.learnLocked(id, space)
-		out[id] = b.known[id]
-	}
-	b.mu.Unlock()
-	return out, nil
+	return out, err
 }
 
 type spaceTold struct {
-	space string
-	known bool
+	space  string
+	known  bool
+	spaces []string // every linked space of a machine/session ref; the blocker judges all, hidden wins (#35958)
 }
 
 func (s *Service) conversationSpaces(ctx context.Context, ids []string) map[string]spaceTold {
 	out := make(map[string]spaceTold, len(ids))
 	plain := map[string]bool{}
+	handoffs := map[string][2]string{}
 	for _, c := range ids {
 		if _, ok := out[c]; ok || plain[c] {
 			continue
@@ -379,12 +389,14 @@ func (s *Service) conversationSpaces(ctx context.Context, ids []string) map[stri
 			out[c] = spaceTold{known: true}
 			continue
 		}
-		if machine, sid, ok := parseLeaderRef(c); ok && s.isLeaderSession(machine, sid) {
-			space, known := s.leaderSpace(ctx, s.canonical(machine), sid)
-			out[c] = spaceTold{space, known}
+		if machine, sid, ok := parseLeaderRef(c); ok { // resolve the composite ref on its own machine
+			handoffs[c] = [2]string{s.canonical(machine), sid}
 			continue
 		}
 		plain[c] = true
+	}
+	for c, h := range spacework.ResolveHandoffs(ctx, handoffs, s.notedRefSpaces, s.leaderSpaces) {
+		out[c] = spaceTold{space: h.Space(), known: h.Known(), spaces: h.Spaces()}
 	}
 	if len(plain) == 0 {
 		return out
@@ -398,7 +410,7 @@ func (s *Service) conversationSpaces(ctx context.Context, ids []string) map[stri
 	rest = slices.DeleteFunc(rest, func(c string) bool {
 		space, ok := noted[c]
 		if ok {
-			out[c] = spaceTold{space, true}
+			out[c] = spaceTold{space: space, known: true}
 		}
 		return ok
 	})
@@ -410,9 +422,9 @@ func (s *Service) conversationSpaces(ctx context.Context, ids []string) map[stri
 		switch {
 		case out[id].known && out[id].space != "": // a row of a space under the id: whatever else is listed
 		case runSpace(l) != "":
-			out[id] = spaceTold{runSpace(l), true}
-		case s.isAssistantRow(l) && !(s.isLogicalOfflineRow(l) && l.Space == "" && l.Cwd == ""):
-			out[id] = spaceTold{spaceOf(l), true}
+			out[id] = spaceTold{space: runSpace(l), known: true}
+		case s.isAssistantRow(l) && !(s.logicalHistory().IsLogicalOfflineRow(l) && l.Space == "" && l.Cwd == ""):
+			out[id] = spaceTold{space: spaceOf(l), known: true}
 		default:
 			return false
 		}
@@ -463,7 +475,7 @@ func (s *Service) conversationSpaces(ctx context.Context, ids []string) map[stri
 	deleted := s.deletedConversationsOf(ctx, set.MachineID, rest, far)
 	for _, c := range rest {
 		if row, ok := deleted[c]; ok {
-			out[c] = spaceTold{row.Space, true}
+			out[c] = spaceTold{space: row.Space, known: true}
 		} else {
 			out[c] = spaceTold{}
 		}
@@ -472,6 +484,9 @@ func (s *Service) conversationSpaces(ctx context.Context, ids []string) map[stri
 }
 
 func (s *Service) deletedConversationsOf(ctx context.Context, machine string, ids []string, far map[string]string) map[string]deletedConversation {
+	if rows, ok := cachedDeletedConversationsFor(s, ctx, machine, ids, far); ok {
+		return rows
+	}
 	store, _ := s.store().(conversationDeletionsStore)
 	return spacework.CollectDeleted(ctx, machine, ids, far, store, s.deletedConversation, s.logf)
 }

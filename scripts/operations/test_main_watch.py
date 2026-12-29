@@ -221,6 +221,79 @@ class MainWatchTests(unittest.TestCase):
             number, ownership = self.watch.prepare_issue(self.head, [check()])
         self.assertEqual((number, ownership), (123, "claimed"))
 
+    def test_prepare_issue_preserves_file_line_diagnostics_and_dedupes_across_heads(self):
+        self.watch.config["publish"] = True
+        first_item = check(
+            output="/private/worktrees/main-" + "a" * 16 + "/server_test.go:108: got 3, want 4\nHOME=/private/user\n"
+        )
+        moved_item = check(
+            output="/private/worktrees/main-" + "b" * 16 + "/server_test.go:115: got 3, want 4\n"
+        )
+        expected_digest = main_watch.normalized_failed_checks([first_item])[1]
+        self.assertEqual(expected_digest, main_watch.normalized_failed_checks([moved_item])[1])
+
+        created = {}
+
+        def fake_checked(argv, **kwargs):
+            if argv[:3] == ["gh", "issue", "create"]:
+                created["title"] = argv[argv.index("--title") + 1]
+                created["body"] = argv[argv.index("--body") + 1]
+                return "https://github.com/owner/repository/issues/456\n"
+            raise AssertionError(f"unexpected command: {argv}")
+
+        with mock.patch("main_watch.gh_json", return_value=[]), \
+                mock.patch("main_watch.check_public_text"), \
+                mock.patch("main_watch.checked", side_effect=fake_checked), \
+                mock.patch("main_watch.github_post"), \
+                mock.patch.object(self.watch, "existing_pr", return_value=None), \
+                mock.patch.object(self.watch, "claim_conflict", return_value=False):
+            number, ownership = self.watch.prepare_issue(self.head, [first_item])
+
+        self.assertEqual((number, ownership), (456, "owned"))
+        self.assertIn("server_test.go:108: got 3, want 4", created["body"])
+        self.assertNotIn("/private/worktrees", created["body"])
+        self.assertNotIn("HOME=/private/user", created["body"])
+        self.assertIn(f"<!-- {main_watch.MARKER}:{expected_digest} -->", created["body"])
+
+        existing = {
+            "number": 456,
+            "state": "OPEN",
+            "title": created["title"],
+            "body": created["body"],
+            "comments": [],
+        }
+        with mock.patch("main_watch.gh_json", side_effect=[[existing], existing]), \
+                mock.patch("main_watch.checked", side_effect=AssertionError("must not create duplicate issue")), \
+                mock.patch("main_watch.github_post"), \
+                mock.patch.object(self.watch, "existing_pr", return_value=None), \
+                mock.patch.object(self.watch, "claim_conflict", return_value=False):
+            reused_number, reused_ownership = self.watch.prepare_issue("b" * 40, [moved_item])
+        self.assertEqual((reused_number, reused_ownership), (456, "owned"))
+
+    def test_prepare_issue_embeds_matching_marker_for_keyword_diagnostic(self):
+        self.watch.config["publish"] = True
+        item = check()
+        expected_digest = main_watch.normalized_failed_checks([item])[1]
+        created = {}
+
+        def fake_checked(argv, **kwargs):
+            if argv[:3] == ["gh", "issue", "create"]:
+                created["title"] = argv[argv.index("--title") + 1]
+                created["body"] = argv[argv.index("--body") + 1]
+                return "https://github.com/owner/repository/issues/457\n"
+            raise AssertionError(f"unexpected command: {argv}")
+
+        with mock.patch("main_watch.gh_json", return_value=[]), \
+                mock.patch("main_watch.check_public_text"), \
+                mock.patch("main_watch.checked", side_effect=fake_checked), \
+                mock.patch("main_watch.github_post"), \
+                mock.patch.object(self.watch, "existing_pr", return_value=None), \
+                mock.patch.object(self.watch, "claim_conflict", return_value=False):
+            number, ownership = self.watch.prepare_issue(self.head, [item])
+
+        self.assertEqual((number, ownership), (457, "owned"))
+        self.assertIn(f"<!-- {main_watch.MARKER}:{expected_digest} -->", created["body"])
+
     def init_repository(self):
         subprocess.run(["git", "init", "-q", str(self.checkout)], check=True)
         subprocess.run(["git", "-C", str(self.checkout), "config", "user.name", "Test"], check=True)
@@ -467,6 +540,108 @@ class MainWatchTests(unittest.TestCase):
             ["gh", "api", "--method", "DELETE", "repos/owner/repository/issues/comments/7336000002"],
             timeout=90,
         )
+
+    def test_existing_pr_matches_exact_issue_number_and_handles_null_body(self):
+        prs = [
+            {"number": 900, "body": None},
+            {"number": 901, "body": "Fixes #123\n\nUnrelated longer issue number."},
+            {"number": 902, "body": "Closes #120\n\nAnother prefix collision."},
+        ]
+        with mock.patch.object(self.watch, "open_prs", return_value=prs):
+            self.assertIsNone(self.watch.existing_pr(12))
+            self.assertEqual(self.watch.existing_pr(123)["number"], 901)
+            self.assertEqual(self.watch.existing_pr(120)["number"], 902)
+
+        with mock.patch.object(self.watch, "open_prs", return_value=[{"number": 903, "body": "fixes #12\n"}]):
+            self.assertEqual(self.watch.existing_pr(12)["number"], 903)
+
+    def test_claim_conflict_clears_superseded_claims_on_takeover_before_mine(self):
+        branch = "fix/123-main-" + self.head[:12] + "-abc"
+        # Worker A claims, Worker B takes over and then abandons; the issue is free when we claim.
+        comments = [
+            {"id": "1", "createdAt": "2026-01-01T00:00:00Z", "body": "Claim: a\nAgent: yes (other-a / fix/123-a)",
+             "author": {"login": "worker-a"}},
+            {"id": "2", "createdAt": "2026-01-01T01:00:00Z", "body": "Take over: b\nAgent: yes (other-b / fix/123-b)",
+             "author": {"login": "worker-b"}},
+            {"id": "3", "createdAt": "2026-01-01T02:00:00Z", "body": "Abandon: done",
+             "author": {"login": "worker-b"}},
+            {"id": "4", "createdAt": "2026-01-01T03:00:00Z", "body": "Claim: mine\nAgent: yes (test-machine / " + branch + ")",
+             "author": {"login": "me"}},
+        ]
+        self.assertFalse(self.watch.issue_claimed({"comments": comments[:-1]}))
+        with mock.patch("main_watch.gh_json", return_value={"comments": comments}):
+            self.assertFalse(self.watch.claim_conflict(123, branch))
+
+        # A takeover posted *after* our claim must not erase an earlier live claim that beat us.
+        post_mine_takeover = [
+            {"id": "1", "createdAt": "2026-01-01T00:00:00Z", "body": "Claim: a\nAgent: yes (other-a / fix/123-a)",
+             "author": {"login": "worker-a"}},
+            {"id": "2", "createdAt": "2026-01-01T01:00:00Z", "body": "Claim: mine\nAgent: yes (test-machine / " + branch + ")",
+             "author": {"login": "me"}},
+            {"id": "3", "createdAt": "2026-01-01T02:00:00Z", "body": "Take over: b\nAgent: yes (other-b / fix/123-b)",
+             "author": {"login": "worker-b"}},
+        ]
+        with mock.patch("main_watch.gh_json", return_value={"comments": post_mine_takeover}):
+            self.assertTrue(self.watch.claim_conflict(123, branch))
+
+    def test_claim_conflict_agrees_with_issue_claimed_under_seeded_sequences(self):
+        import random
+        from datetime import datetime, timedelta, timezone
+
+        rng = random.Random(20261228)
+        branch = "fix/123-main-" + self.head[:12] + "-seed"
+        actors = [("worker-a", "other-a"), ("worker-b", "other-b"), ("me", "test-machine")]
+        for _ in range(120):
+            base_time = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+            comments = []
+            # Maintain a single-owner sequential history (no concurrent races before our claim).
+            owner = None
+            t = base_time
+            for step in range(rng.randint(1, 8)):
+                t += timedelta(hours=rng.choice([1, 2, 12, 30]))
+                ts = t.isoformat().replace("+00:00", "Z")
+                if owner is None:
+                    login, machine = rng.choice(actors)
+                    comments.append({
+                        "id": str(step + 1),
+                        "createdAt": ts,
+                        "body": f"Claim: work\nAgent: yes ({machine} / fix/123-s{step})",
+                        "author": {"login": login},
+                    })
+                    owner = (login, machine)
+                else:
+                    action = rng.choice(["progress", "abandon", "takeover"])
+                    if action == "progress":
+                        comments.append({"id": str(step + 1), "createdAt": ts, "body": "Progress: tick",
+                                         "author": {"login": owner[0]}})
+                    elif action == "abandon":
+                        comments.append({"id": str(step + 1), "createdAt": ts, "body": "Abandon: done",
+                                         "author": {"login": owner[0]}})
+                        owner = None
+                    else:
+                        login, machine = rng.choice(actors)
+                        comments.append({
+                            "id": str(step + 1),
+                            "createdAt": ts,
+                            "body": f"Take over: work\nAgent: yes ({machine} / fix/123-t{step})",
+                            "author": {"login": login},
+                        })
+                        owner = (login, machine)
+            t += timedelta(hours=1)
+            mine_ts = t.isoformat().replace("+00:00", "Z")
+            mine = {
+                "id": "999",
+                "createdAt": mine_ts,
+                "body": f"Claim: mine\nAgent: yes (test-machine / {branch})",
+                "author": {"login": "me"},
+            }
+            with mock.patch("main_watch.datetime") as fake_dt:
+                fake_dt.now.return_value = t
+                fake_dt.fromisoformat.side_effect = datetime.fromisoformat
+                claimed_before = self.watch.issue_claimed({"comments": comments})
+            with mock.patch("main_watch.gh_json", return_value={"comments": [*comments, mine]}):
+                conflict = self.watch.claim_conflict(123, branch)
+            self.assertEqual(conflict, claimed_before, f"history={comments}")
 
     def test_protected_check_or_existing_test_change_cannot_fake_green(self):
         self.assertFalse(main_watch.allowed_repair_path("scripts/ci/guards.sh", False))

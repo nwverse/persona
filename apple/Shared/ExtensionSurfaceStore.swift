@@ -15,6 +15,13 @@ nonisolated struct ExtensionSurfaceCredential: Codable, Hashable, Sendable {
     var capabilities: [String]? = nil
     /// The hub's Cloudflare Access service token (`ServerConfig.access`), sent to `url`'s origin only.
     var access: HubAccess? = nil
+    /// The hub's self-signed SPKI pin(s) (`ServerConfig.spkiPin` / `spkiPinNext`), scoped to `url`'s origin.
+    var spkiPin: SPKIPin? = nil
+    var spkiPinNext: SPKIPin? = nil
+
+    var spkiPinSet: SPKIPinSet? {
+        spkiPin.map { SPKIPinSet(primary: $0, next: spkiPinNext) }
+    }
 
     var isAnswerOnly: Bool {
         #if os(watchOS)
@@ -37,15 +44,13 @@ nonisolated struct ExtensionSurfaceKey: Codable, Hashable, Sendable {
 
     /// JSON gives a reversible identity without delimiter collisions, including the default group.
     var id: String {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        return (try? encoder.encode(self)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        (try? JSON.sortedEncoder.encode(self)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
     }
     init(group: String, owner: String, contribution: String) {
         self.group = group; self.owner = owner; self.contribution = contribution
     }
     init?(id: String) {
-        guard let data = id.data(using: .utf8), let key = try? JSONDecoder().decode(Self.self, from: data) else { return nil }
+        guard let data = id.data(using: .utf8), let key = try? JSON.plainDecoder.decode(Self.self, from: data) else { return nil }
         self = key
     }
 }
@@ -201,7 +206,7 @@ nonisolated struct ExtensionSurfaceStore: Sendable {
         let file = root.appendingPathComponent("snapshot.json")
         // An unreadable protected file is not an empty snapshot and must never be overwritten.
         var snapshot: ExtensionSurfaceSnapshot
-        if fm.fileExists(atPath: file.path) { snapshot = try JSONDecoder().decode(ExtensionSurfaceSnapshot.self, from: Data(contentsOf: file)) }
+        if fm.fileExists(atPath: file.path) { snapshot = try JSON.plainDecoder.decode(ExtensionSurfaceSnapshot.self, from: Data(contentsOf: file)) }
         else { snapshot = ExtensionSurfaceSnapshot() }
         // Evict private answers from older installations before they can be read or written back.
         let migrate = snapshot.cacheVersion == nil
@@ -217,7 +222,7 @@ nonisolated struct ExtensionSurfaceStore: Sendable {
             #if os(iOS) || os(watchOS) || os(visionOS)
             options.insert(.completeFileProtectionUntilFirstUserAuthentication)
             #endif
-            try JSONEncoder().encode(snapshot).write(to: file, options: options)
+            try JSON.plainEncoder.encode(snapshot).write(to: file, options: options)
             try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         }
         return result

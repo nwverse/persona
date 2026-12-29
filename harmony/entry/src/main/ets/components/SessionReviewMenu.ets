@@ -20,6 +20,14 @@ export interface ChatActionEntry extends SheetInfo {
 
 export const CHAT_MENU_GROUPS: ChatMenuGroup[] = ['workspace', 'controls', 'chat'];
 
+const REVIEW_OVERFLOW_REGION = 'core/conversation.header-overflow';
+const REVIEW_SESSION_ID = 'core/conversation.review-session';
+const REVIEW_WITH_ID = 'core/conversation.review-session-with';
+
+function reviewEntryVisible(model: ClientModel, id: string): boolean {
+  return model.placementRegionActionVisible(REVIEW_OVERFLOW_REGION, id);
+}
+
 export function chatMenuGroupTitle(group: ChatMenuGroup): string {
   if (group === 'workspace') return tr('chat_menu_group_workspace');
   if (group === 'controls') return tr('chat_menu_group_controls');
@@ -37,14 +45,33 @@ export function sessionActionsChooserHeights(
   fontScale: number
 ): number[] {
   const scale = Math.max(1, fontScale);
-  const extra = sessionActionsExtraRowHeights(
-    reviewMenu.eligible(model),
-    reviewMenu.disabledReason(model).length > 0,
-    reviewMenu.showPicker(model),
-    reviewMenu.reviewers(model).length,
-    Tokens.input * scale,
-    Tokens.touch * scale
-  );
+  let extra: number[] = [];
+  if (reviewMenu.eligible(model)) {
+    const sessionVisible = reviewEntryVisible(model, REVIEW_SESSION_ID);
+    const withVisible = reviewMenu.showPicker(model) && reviewEntryVisible(model, REVIEW_WITH_ID);
+    if (sessionVisible) {
+      extra = sessionActionsExtraRowHeights(
+        true,
+        reviewMenu.disabledReason(model).length > 0,
+        withVisible,
+        reviewMenu.reviewers(model).length,
+        Tokens.input * scale,
+        Tokens.touch * scale
+      );
+    } else if (withVisible) {
+      // The shared helper reserves the first row for "Review this work"; drop
+      // it when that entry is hidden while "Review with..." stays visible.
+      const withRows = sessionActionsExtraRowHeights(
+        true,
+        false,
+        true,
+        reviewMenu.reviewers(model).length,
+        Tokens.input * scale,
+        Tokens.touch * scale
+      );
+      extra = withRows.slice(1);
+    }
+  }
   const combined: number[] = baseHeights.concat(extra);
   return combined.length > 0 ? combined : [Tokens.input * scale];
 }
@@ -79,7 +106,11 @@ export struct TitleSessionActionsMenu {
   @Require @Param reviewMenu: SessionReviewMenuState;
   @Require @Param actions: ChatActionEntry[];
   @Require @Param revision: number;
+  @Param grouped: boolean = true;
+  @BuilderParam flatItems: () => void = this.emptyFlatItems;
   @Local private env: NativeEnvironment = nativeEnvironment;
+
+  @Builder emptyFlatItems() {}
 
   @Builder chatMenuGroupHeader(group: ChatMenuGroup) {
     Text(chatMenuGroupTitle(group))
@@ -90,29 +121,34 @@ export struct TitleSessionActionsMenu {
 
   build() {
     Menu() {
-      ForEach(this.actions.filter((item: ChatActionEntry) => item.identity === 'chat.actions.share'), (share: ChatActionEntry) => {
-        MenuItem({ content: share.title, symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.share')) })
-          .constraintSize({ minHeight: Tokens.touch }).onClick(() => share.action()).id('chat.actions.share')
-      }, (share: ChatActionEntry) => String(this.revision) + ':' + share.title)
-      ForEach(CHAT_MENU_GROUPS, (group: ChatMenuGroup) => {
-        if (chatMenuItemsForGroup(this.actions, group).length > 0) {
-          MenuItemGroup({ header: (): void => this.chatMenuGroupHeader(group) }) {
-            ForEach(chatMenuItemsForGroup(this.actions, group), (item: ChatActionEntry) => {
-              MenuItem({ content: item.title, symbolStartIcon: item.symbol ? new SymbolGlyphModifier(item.symbol) : undefined })
-                .constraintSize({ minHeight: Tokens.touch }).onClick(() => item.action()).id(item.identity || '')
-            }, (item: ChatActionEntry, index: number) => String(this.revision) + ':' + group + ':' + String(index) +
-              ':' + (item.identity || '') + ':' + item.title + ':' + String(item.symbol?.id))
+      if (this.grouped) {
+        ForEach(this.actions.filter((item: ChatActionEntry) => item.identity === 'chat.actions.share'), (share: ChatActionEntry) => {
+          MenuItem({ content: share.title, symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.share')) })
+            .constraintSize({ minHeight: Tokens.touch }).onClick((): void => { share.action(); }).id('chat.actions.share')
+        }, (share: ChatActionEntry) => String(this.revision) + ':' + share.title)
+        ForEach(CHAT_MENU_GROUPS, (group: ChatMenuGroup) => {
+          if (chatMenuItemsForGroup(this.actions, group).length > 0) {
+            MenuItemGroup({ header: (): void => this.chatMenuGroupHeader(group) }) {
+              ForEach(chatMenuItemsForGroup(this.actions, group), (item: ChatActionEntry) => {
+                MenuItem({ content: item.title, symbolStartIcon: item.symbol ? new SymbolGlyphModifier(item.symbol) : undefined })
+                  .constraintSize({ minHeight: Tokens.touch }).onClick((): void => { item.action(); }).id(item.identity || '')
+              }, (item: ChatActionEntry, index: number) => String(this.revision) + ':' + group + ':' + String(index) +
+                ':' + (item.identity || '') + ':' + item.title + ':' + String(item.symbol?.id))
+            }
           }
-        }
-      }, (group: ChatMenuGroup) => String(this.revision) + ':' + group)
+        }, (group: ChatMenuGroup) => String(this.revision) + ':' + group)
+      } else {
+        this.flatItems()
+      }
       if (this.reviewMenu.eligible(this.model)) {
-        MenuItemGroup() {
+        if (this.model.placementRegionActionVisible(REVIEW_OVERFLOW_REGION, REVIEW_SESSION_ID)) {
           MenuItem({ content: tr('session_review_this_work'), labelInfo: this.reviewMenu.disabledReason(this.model), symbolStartIcon: new SymbolGlyphModifier(Symbols.document) })
-            .constraintSize({ minHeight: Tokens.touch }).enabled(this.reviewMenu.canTrigger(this.model)).onClick(() => { void this.reviewMenu.startReview(this.model); }).id('chat.actions.session_review')
-          if (this.reviewMenu.showPicker(this.model)) {
-            MenuItem({ content: tr('session_review_with'), symbolStartIcon: new SymbolGlyphModifier(Symbols.agents), builder: (): void => this.sessionReviewSubmenu() })
-              .constraintSize({ minHeight: Tokens.touch }).enabled(this.reviewMenu.canTrigger(this.model)).id('chat.actions.session_review_with')
-          }
+            .constraintSize({ minHeight: Tokens.touch }).enabled(this.reviewMenu.canTrigger(this.model)).onClick((): void => { void this.reviewMenu.startReview(this.model); }).id('chat.actions.session_review')
+        }
+        if (this.reviewMenu.showPicker(this.model) &&
+          this.model.placementRegionActionVisible(REVIEW_OVERFLOW_REGION, REVIEW_WITH_ID)) {
+          MenuItem({ content: tr('session_review_with'), symbolStartIcon: new SymbolGlyphModifier(Symbols.agents), builder: (): void => this.sessionReviewSubmenu() })
+            .constraintSize({ minHeight: Tokens.touch }).enabled(this.reviewMenu.canTrigger(this.model)).id('chat.actions.session_review_with')
         }
       }
     }
@@ -129,37 +165,21 @@ export struct SessionActionsMenu {
   @Param actionItems: SheetInfo[] = [];
   @Param actionsRequest: number = 0;
 
-  @Builder reviewerSubmenu() {
-    SessionReviewerSubmenu({ model: this.model, reviewMenu: this.reviewMenu })
+  @Builder private renderFlatItems() {
+    ForEach(this.actionItems, (item: SheetInfo) => {
+      MenuItem({ content: item.title }).constraintSize({ minHeight: Tokens.touch }).onClick((): void => { item.action(); })
+    }, (_item: SheetInfo, index: number) => String(this.actionsRequest) + ':' + String(index))
   }
 
   build() {
-    Menu() {
-      ForEach(this.actionItems, (item: SheetInfo) => {
-        MenuItem({ content: item.title }).constraintSize({ minHeight: Tokens.touch }).onClick(() => item.action())
-      }, (_item: SheetInfo, index: number) => String(this.actionsRequest) + ':' + String(index))
-      if (this.reviewMenu.eligible(this.model)) {
-        MenuItem({
-          content: tr('session_review_this_work'),
-          labelInfo: this.reviewMenu.disabledReason(this.model),
-          symbolStartIcon: new SymbolGlyphModifier(Symbols.document)
-        })
-          .constraintSize({ minHeight: Tokens.touch })
-          .enabled(this.reviewMenu.canTrigger(this.model))
-          .onClick(() => { void this.reviewMenu.startReview(this.model); })
-          .id('chat.actions.session_review')
-        if (this.reviewMenu.showPicker(this.model)) {
-          MenuItem({
-            content: tr('session_review_with'),
-            symbolStartIcon: new SymbolGlyphModifier(Symbols.agents),
-            builder: (): void => this.reviewerSubmenu()
-          })
-            .constraintSize({ minHeight: Tokens.touch })
-            .enabled(this.reviewMenu.canTrigger(this.model))
-            .id('chat.actions.session_review_with')
-        }
-      }
-    }
+    TitleSessionActionsMenu({
+      model: this.model,
+      reviewMenu: this.reviewMenu,
+      actions: [],
+      revision: this.actionsRequest,
+      grouped: false,
+      flatItems: (): void => this.renderFlatItems()
+    })
   }
 }
 
@@ -203,6 +223,7 @@ export struct SessionActionsChooserList {
       }, (_item: SheetInfo, index: number) => 'action:' + String(index))
 
       if (this.reviewMenu.eligible(this.model)) {
+        if (this.model.placementRegionActionVisible(REVIEW_OVERFLOW_REGION, REVIEW_SESSION_ID)) {
         ListItem() {
           Row({ space: Tokens.inset }) {
             SymbolGlyph(Symbols.document)
@@ -239,8 +260,10 @@ export struct SessionActionsChooserList {
           void this.reviewMenu.startReview(this.model);
         })
         .id('chat.action.choice.session_review')
+        }
 
-        if (this.reviewMenu.showPicker(this.model)) {
+        if (this.reviewMenu.showPicker(this.model) &&
+          this.model.placementRegionActionVisible(REVIEW_OVERFLOW_REGION, REVIEW_WITH_ID)) {
           ListItem() {
             Row({ space: Tokens.inset }) {
               SymbolGlyph(Symbols.agents)

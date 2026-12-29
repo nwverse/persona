@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -221,13 +222,12 @@ func (b *JournalBook) Start(ctx context.Context, st settingStore, ix proto.Inter
 		}
 		return nil
 	}
+	before := slices.Clone(b.list)
 	b.list = append(b.list, JournalEntry{ID: ix.ID, MachineID: ix.MachineID, SessionID: ix.SessionID,
 		CreatedAt: createdAt, Fingerprint: fingerprint, Kind: ix.Kind, Summary: summary, Private: ix.Private, WaitingUntil: waitingUntil,
 		UpdatedAt: time.Now().UTC(), Live: true})
 	if err := b.Save(ctx, st); err != nil {
-		b.list = slices.DeleteFunc(b.list, func(a JournalEntry) bool {
-			return a.Matches(ix) && a.Result == ""
-		})
+		b.list = before
 		return fmt.Errorf("keep the clarification result journal: %w", err)
 	}
 	return nil
@@ -237,17 +237,21 @@ func (b *JournalBook) Start(ctx context.Context, st settingStore, ix proto.Inter
 // restart in this state has an uncertain outcome, never a fabricated cancellation
 // or success. The journal must already be loaded.
 func (b *JournalBook) Applying(ctx context.Context, st settingStore, ix proto.Interaction, createdAt time.Time, fingerprint string) error {
+	before := slices.Clone(b.list)
 	a, _ := b.UpsertOccurrenceLocked(ix, createdAt, fingerprint)
 	a.Live = true
 	if a.Result != "" {
-		if a.Status == "failed" {
-			return fmt.Errorf("%w: %s", ErrExecutionUncertain, a.Result)
+		res, status := a.Result, a.Status
+		b.list = before
+		if status == "failed" {
+			return fmt.Errorf("%w: %s", ErrExecutionUncertain, res)
 		}
 		return errors.New("the approval already has a terminal result")
 	}
 	a.Status = "applying"
 	a.UpdatedAt = time.Now().UTC()
 	if err := b.Save(ctx, st); err != nil {
+		b.list = before
 		return fmt.Errorf("save approval execution state: %w", err)
 	}
 	return nil
@@ -264,8 +268,13 @@ func (b *JournalBook) Aborted(ctx context.Context, st settingStore, ix proto.Int
 
 // Finished records the one live claim's honest terminal result. An honest result
 // supersedes an unfinished journal's restart-generated cancellation. It returns
-// the persisted entry copy and the save error (the root logs and keeps going).
+// the entry copy and the save error (the root logs and keeps going). A save the
+// store refused because the writer lease was lost rolls the book back to what is
+// durable: that manager must not deliver a result from memory that contradicts
+// the one the next manager recovers from the store. After any other failed save
+// (a busy pool, a dropped connection) the book keeps the result, to deliver it.
 func (b *JournalBook) Finished(ctx context.Context, st settingStore, ix proto.Interaction, createdAt time.Time, fingerprint string, status, text string, finalized bool) (JournalEntry, error) {
+	before, wasHandled := slices.Clone(b.list), b.handled[ix.ID]
 	a, prevSummary := b.UpsertOccurrenceLocked(ix, createdAt, fingerprint)
 	if !a.Finalized {
 		// The one live claim's honest execution result supersedes an unfinished
@@ -282,9 +291,15 @@ func (b *JournalBook) Finished(ctx context.Context, st settingStore, ix proto.In
 	}
 	a.Finalized = a.Finalized || finalized
 	b.MarkHandled(ix.ID)
-	saveErr := b.Save(ctx, st)
 	entry := *a
-	return entry, saveErr
+	err := b.Save(ctx, st)
+	if errors.Is(err, db.ErrWriterLeaseLost) {
+		b.list = before
+		if !wasHandled {
+			delete(b.handled, ix.ID)
+		}
+	}
+	return entry, err
 }
 
 // RetireResult removes exactly the delivered occurrence and persists when the
@@ -315,7 +330,7 @@ func (b *JournalBook) Finalized(ctx context.Context, st settingStore, entry Jour
 
 // AdoptRecoveredTerminal reconciles a stale restart-delivery entry with the
 // terminal outcome already durable for the same occurrence. The caller holds the
-// fleet mutex and has no matching live claimed card.
+// cards' lock and has no matching live claimed card.
 func (b *JournalBook) AdoptRecoveredTerminal(ctx context.Context, st settingStore, entry JournalEntry, ix proto.Interaction, status string, resolution *proto.Resolution) (JournalEntry, error) {
 	journalStatus := cardpolicy.RecoveredTerminalStatus(ix, status, resolution)
 	text := "The terminal outcome already recorded for this exact approval was preserved; restart recovery did not replace it."
@@ -323,11 +338,13 @@ func (b *JournalBook) AdoptRecoveredTerminal(ctx context.Context, st settingStor
 	if i < 0 {
 		return JournalEntry{}, errors.New("the recovered approval journal entry disappeared")
 	}
+	prev := b.list[i]
 	b.list[i].Status = journalStatus
 	b.list[i].Result = cardpolicy.ApprovalResultText(ix.ID, journalStatus, text)
 	b.list[i].Continuation = ix.Detachable && journalStatus == "approved"
 	b.list[i].UpdatedAt = time.Now().UTC()
 	if err := b.Save(ctx, st); err != nil {
+		b.list[i] = prev
 		return JournalEntry{}, fmt.Errorf("adopt the durable approval outcome: %w", err)
 	}
 	return b.list[i], nil

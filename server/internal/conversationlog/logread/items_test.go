@@ -144,3 +144,72 @@ func TestBoundErrors(t *testing.T) {
 		t.Fatalf("invalid tool input returned %v", err)
 	}
 }
+
+func TestBoundPreservesOwnerProvenanceInSkeleton(t *testing.T) {
+	// B11: oversized durable user inputs must retain OwnerQuoted, OwnerSubscribed, Push, and ScheduleRunID.
+	big := proto.Item{
+		ID: "u-big", Seq: 1, Role: "user", Kind: proto.KindText,
+		Text: strings.Repeat("q", 70000),
+		Source: &proto.MessageSource{
+			Kind: proto.SourceConversation, ConversationID: "side-1", Title: "Lead",
+			Push: "asked", ScheduleRunID: "run-9", OwnerQuoted: true, OwnerSubscribed: true,
+		},
+	}
+	row, err := Bound(big)
+	if err != nil {
+		t.Fatalf("Bound: %v", err)
+	}
+	if row.Complete || row.Item.Source == nil || !row.Item.Source.OwnerQuoted || !row.Item.Source.OwnerSubscribed ||
+		row.Item.Source.Push != "asked" || row.Item.Source.ScheduleRunID != "run-9" {
+		t.Fatalf("B11: Bound dropped owner provenance on oversized skeleton: complete=%v source=%+v", row.Complete, row.Item.Source)
+	}
+}
+
+func TestBoundInputGeneration(t *testing.T) {
+	const generation = "0123456789abcdef0123456789abcdef"
+	item := proto.Item{ID: "8#0", Seq: 8, Role: "user", Kind: proto.KindText, InputGeneration: generation,
+		Text: strings.Repeat("x", logwire.MaxItemBytes)}
+	if row, err := Bound(item); err != nil || row.Complete || row.Item.InputGeneration != generation {
+		t.Fatal("a clipped item lost its input generation")
+	}
+	item.InputGeneration += "f"
+	if row, err := Bound(item); err != nil || row.Item.InputGeneration != "" {
+		t.Fatal("an invalid input generation was truncated into a usable one")
+	}
+}
+
+func TestBoundSourceFingerprint(t *testing.T) {
+	const digest = "0123456789abcdef0123456789ABCDEF"
+	const scoped = "segment:MiXeD-2:"
+	large := strings.Repeat("x", logwire.MaxItemBytes)
+	// The segment prefix can fill all but the positional suffix of a 512-byte ID.
+	long := proto.SegmentItemID(strings.Repeat("S", 512-len("segment::line1#0")), "")
+	for _, tc := range []struct {
+		name, id, text, fingerprint, want string
+		complete                          bool
+	}{
+		{"bare", "line1#0", large, digest, digest, false},
+		{"segmented", scoped + "line1#0", large, scoped + digest, scoped + digest, false},
+		{"longest ID", long + "line1#0", large, long + digest, long + digest, false},
+		{"wrong segment", scoped + "line1#0", large, "segment:mixed-2:" + digest, "", false},
+		{"non-hex", "line1#0", large, strings.Repeat("z", 32), "", false},
+		{"oversized proof", "line1#0", "short", digest + strings.Repeat("a", 2<<20), "", false},
+		{"complete", "line1#0", "short", digest, digest, true},
+		{"complete legacy", "line1#0", "short", "legacy", "legacy", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			it := proto.Item{ID: tc.id, Seq: 1, Role: "user", Kind: proto.KindText, Text: tc.text, SourceFingerprint: tc.fingerprint}
+			row, err := Bound(it)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(row.Item)
+			if err != nil || len(raw) > logwire.MaxItemBytes || row.Complete != tc.complete {
+				t.Fatalf("bytes=%d complete=%v err=%v", len(raw), row.Complete, err)
+			}
+			if got := row.Item.SourceFingerprint; got != tc.want {
+				t.Fatalf("fingerprint = %.64q (%d bytes), want %q", got, len(got), tc.want)
+			}
+		})
+	}
+}

@@ -1,6 +1,7 @@
 package dispatchcap
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -94,6 +95,29 @@ func TestEchoLaunchPermission(t *testing.T) {
 	}
 }
 
+// A named full is Allow all on every runtime, Codex's too, whose own default is not Allow all: left to the defaults, a
+// capability=full task on Codex used to settle the hub's default mode instead. An explicit caller mode, read-only and
+// a read-only launch keep theirs.
+func TestNamedFullSettlesAllowAll(t *testing.T) {
+	for _, runtime := range []string{"codex", "claude", "agy", "cursor"} {
+		r := assistantwire.ResolvedLaunchWire{Capability: "full", Runtime: runtime, LegacyMode: proto.ModeBypass}
+		if got := TaskWorkspaceMode(" Full ", r, nil, false); got != proto.ModeBypass {
+			t.Errorf("%s: capability=full settled %q", runtime, got)
+		}
+	}
+	r := assistantwire.ResolvedLaunchWire{Capability: "full", Runtime: "codex"}
+	caller := proto.ModeDefault
+	if got := TaskWorkspaceMode("full", r, &caller, false); got != "" {
+		t.Errorf("explicit caller mode overridden with %q", got)
+	}
+	if got := TaskWorkspaceMode("full", r, nil, true); got != "" {
+		t.Errorf("read-only overridden with %q", got)
+	}
+	if got := TaskWorkspaceMode("full", assistantwire.ResolvedLaunchWire{Capability: "readonly"}, nil, false); got != "" {
+		t.Errorf("read-only launch overridden with %q", got)
+	}
+}
+
 func TestWorkspaceSettlement(t *testing.T) {
 	r := assistantwire.ResolvedLaunchWire{Capability: "workspace", Runtime: "claude", LegacyMode: "acceptEdits"}
 	for _, source := range []string{"explicit", "preset", "space_default"} {
@@ -111,13 +135,144 @@ func TestWorkspaceSettlement(t *testing.T) {
 	}
 }
 
+// Every proto.PermissionModes member is explicitly ranked; "auto" is never treated as "plan" and unknown modes fail
+// closed (moved from the assistant root's a2a subagent test).
+func TestPermissionModeRank(t *testing.T) {
+	for _, m := range proto.PermissionModes {
+		rank, ok := PermissionModeRank(m)
+		if !ok {
+			t.Fatalf("proto.PermissionModes entry %q missing from a2aPermissionRank", m)
+		}
+		if (m == "plan") != (rank == 0) {
+			t.Fatalf("mode %q rank=%d, only plan may have rank 0", m, rank)
+		}
+	}
+	if _, ok := PermissionModeRank("unknown_mode"); ok {
+		t.Fatal("unknown permission mode must fail closed")
+	}
+}
+
+func TestBashInspection(t *testing.T) {
+	bash := func(command string) proto.Interaction {
+		raw, _ := json.Marshal(map[string]string{"command": command})
+		return proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", Cwd: "/code/app", ToolInput: raw}
+	}
+	gated := bash("git status")
+	gated.GatedCommand = &proto.GatedCommandSummary{}
+	loop := "for f in a b; do cat $f; done"
+	for _, c := range []struct {
+		name                         string
+		ix                           proto.Interaction
+		loop, read                   bool
+		inspection, ask, unconfirmed bool
+	}{
+		{"proven inspection", bash("git status"), false, true, true, false, false},
+		{"inspection its computer did not prove", bash("git status"), false, false, false, true, true},
+		{"proven loop", bash(loop), true, true, true, false, false},
+		{"loop without its operands proven", bash(loop), false, true, false, false, false},
+		{"no command", bash("  "), true, true, false, true, false},
+		{"write", bash("rm -rf build"), true, true, false, false, false},
+		{"unproven write", bash("rm -rf build"), false, false, false, false, false},
+		{"gated", gated, true, true, false, false, false},
+	} {
+		inspection, ask, unconfirmed := BashInspection(c.ix, c.loop, c.read)
+		if inspection != c.inspection || ask != c.ask || unconfirmed != c.unconfirmed {
+			t.Errorf("%s: inspection=%v ask=%v unconfirmed=%v, want %v %v %v", c.name, inspection, ask, unconfirmed, c.inspection, c.ask, c.unconfirmed)
+		}
+	}
+}
+
 func TestOnlyNativePermissionClaims(t *testing.T) {
 	for _, ix := range []proto.Interaction{
 		{Kind: proto.IxPlan}, {Kind: proto.IxPermission, Agent: "codex"}, {Kind: proto.IxPermission, OutwardWrite: true}, {Kind: proto.IxPermission, GatedCommand: &proto.GatedCommandSummary{}}, {Kind: proto.IxPermission, MCPServerName: "external"},
 	} {
-		ix.ToolName, ix.LoopPathsVerified, ix.WorkspaceWriteVerified = "Bash", true, true
-		if loop, write := NativeClaims(ix); loop || write {
+		ix.ToolName, ix.LoopPathsVerified, ix.WorkspaceWriteVerified, ix.ReadPathsVerified, ix.ExternalReadVerified = "Bash", true, true, true, true
+		if loop, write, read, externalRead := NativeClaims(ix); loop || write || read || externalRead {
 			t.Fatalf("trusted external claim: %+v", ix)
 		}
+	}
+	if _, _, read, _ := NativeClaims(proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ReadPathsVerified: true}); !read {
+		t.Fatal("dropped a native read proof")
+	}
+	if _, _, read, _ := NativeClaims(proto.Interaction{Kind: proto.IxPermission, ToolName: "Read", ReadPathsVerified: true}); read {
+		t.Fatal("trusted a read proof on a tool other than Bash")
+	}
+	if _, _, _, externalRead := NativeClaims(proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ExternalReadVerified: true}); !externalRead {
+		t.Fatal("dropped a native external command proof")
+	}
+	if _, _, _, externalRead := NativeClaims(proto.Interaction{Kind: proto.IxPermission, ToolName: "Read", ExternalReadVerified: true}); externalRead {
+		t.Fatal("trusted an external command proof on a tool other than Bash")
+	}
+}
+
+// A named workspace settles accept-edits on Antigravity, as on Claude Code: it is the workspace mode both starts pass
+// explicitly (agy --mode accept-edits). Its default is agy's local settings, which the card cannot confirm.
+func TestWorkspaceSettlesAcceptEditsOnAgy(t *testing.T) {
+	for _, runtime := range []string{"agy", "claude"} {
+		if got := TaskWorkspaceMode("workspace", assistantwire.ResolvedLaunchWire{Capability: "workspace", Runtime: runtime, LegacyMode: proto.ModeDefault}, nil, false); got != "acceptEdits" {
+			t.Errorf("%s: capability=workspace settled %q, want acceptEdits", runtime, got)
+		}
+	}
+	if got := TaskWorkspaceMode("workspace", assistantwire.ResolvedLaunchWire{Capability: "workspace", Runtime: "codex", LegacyMode: proto.ModeDefault}, nil, false); got != proto.ModeDefault {
+		t.Errorf("codex: capability=workspace settled %q, want default", got)
+	}
+}
+
+func TestAutonomousFullPreservation(t *testing.T) {
+	levelOf := func(capability, legacyMode string) string {
+		if capability != "" {
+			return capability
+		}
+		if legacyMode == proto.ModeBypass {
+			return "full"
+		}
+		return "workspace"
+	}
+	for _, tc := range []struct {
+		name   string
+		launch *assistantwire.ResolvedLaunchWire
+		want   bool
+	}{
+		{"nil", nil, false},
+		{"explicit full bypass", &assistantwire.ResolvedLaunchWire{Capability: "full", LegacyMode: proto.ModeBypass}, true},
+		{"canonical full default", &assistantwire.ResolvedLaunchWire{Capability: "full", LegacyMode: proto.ModeDefault}, true},
+		{"plan legacy stays deferred", &assistantwire.ResolvedLaunchWire{Capability: "full", LegacyMode: proto.ModePlan}, false},
+		{"workspace capability", &assistantwire.ResolvedLaunchWire{Capability: "workspace", LegacyMode: proto.ModeBypass}, false},
+		{"readonly capability", &assistantwire.ResolvedLaunchWire{Capability: "readonly", LegacyMode: proto.ModeBypass}, false},
+		{"legacy bypass only", &assistantwire.ResolvedLaunchWire{LegacyMode: proto.ModeBypass}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := LinkAutonomousFull(tc.launch, levelOf); got != tc.want {
+				t.Fatalf("LinkAutonomousFull(%+v) = %v, want %v", tc.launch, got, tc.want)
+			}
+			var raw []byte
+			if tc.launch != nil {
+				raw, _ = json.Marshal(tc.launch)
+			}
+			if got := CustodyRowAutonomousFull(raw, levelOf); got != tc.want {
+				t.Fatalf("CustodyRowAutonomousFull(%s) = %v, want %v", raw, got, tc.want)
+			}
+		})
+	}
+	fullRaw, _ := json.Marshal(assistantwire.ResolvedLaunchWire{Capability: "full", LegacyMode: proto.ModeBypass})
+	readonlyRaw, _ := json.Marshal(assistantwire.ResolvedLaunchWire{Capability: "readonly", LegacyMode: proto.ModeBypass})
+	for _, tc := range []struct {
+		name, mode     string
+		ix             proto.Interaction
+		raw            []byte
+		wantMode       string
+		wantRO, wantOK bool
+	}{
+		{"self entered plan exits at full", proto.ModePlan, proto.Interaction{Kind: proto.IxPlan, PlanSelfEntered: true}, fullRaw, proto.ModeBypass, false, true},
+		{"owner set plan defers", proto.ModePlan, proto.Interaction{Kind: proto.IxPlan}, fullRaw, "", false, false},
+		{"non-plan keeps full", proto.ModePlan, proto.Interaction{Kind: proto.IxPermission}, fullRaw, proto.ModeBypass, false, true},
+		{"readonly always promotes", proto.ModeBypass, proto.Interaction{Kind: proto.IxPlan, PlanSelfEntered: true}, readonlyRaw, "", true, true},
+	} {
+		t.Run("override_"+tc.name, func(t *testing.T) {
+			mode, ro, ok := SessionOverride(tc.ix, tc.mode, "todo", tc.raw, nil, levelOf)
+			if mode != tc.wantMode || ro != tc.wantRO || ok != tc.wantOK {
+				t.Fatalf("SessionOverride = (%q, %v, %v), want (%q, %v, %v)", mode, ro, ok, tc.wantMode, tc.wantRO, tc.wantOK)
+			}
+		})
 	}
 }

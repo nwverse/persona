@@ -216,16 +216,17 @@ func historyConv(chat string, n int, start time.Time, step time.Duration, mine .
 }
 
 type historyTest struct {
-	t       *testing.T
-	d       *historyDriver
-	driver  *Driver
-	e       *testAssets
-	src     *fakeHistory
-	clock   *historyClock
-	cfg     *history.KBHistory
-	data    string
-	notices []string
-	sel     atomic.Pointer[testSelection] // the engine's selection (the defaults to begin with)
+	t          *testing.T
+	d          *historyDriver
+	driver     *Driver
+	e          *testAssets
+	src        *fakeHistory
+	clock      *historyClock
+	cfg        *history.KBHistory
+	data       string
+	notices    []string
+	sel        atomic.Pointer[testSelection] // the engine's selection (the defaults to begin with)
+	pressureFn func(context.Context) pressureSnapshot
 }
 
 // selection changes the engine's selection (a new copy, as the manager does).
@@ -255,6 +256,10 @@ func (ht *historyTest) item(id, mode string) {
 
 const testSource = "chat"
 
+func testDriver(h Host, instance string) *Driver {
+	return NewDriver(h, NewControls(h, instance))
+}
+
 func newHistoryTest(t *testing.T, src *fakeHistory) *historyTest {
 	t.Helper()
 	data := filepath.Join(t.TempDir(), "data")
@@ -269,7 +274,7 @@ func newHistoryTest(t *testing.T, src *fakeHistory) *historyTest {
 	f := false
 	ht := &historyTest{t: t, src: src, clock: clock, data: data, e: &testAssets{dir: data, chats: map[string]*testChat{}},
 		cfg: &history.KBHistory{Enabled: true, Sources: []history.KBHistorySource{{Name: testSource, Profile: "standard", NeedsSearchIndex: &f, PageLimit: 10}}}}
-	ht.driver = NewDriver(testHost{src, ht}, "test-1")
+	ht.driver = testDriver(testHost{src, ht}, "test-1")
 	ht.d = ht.driver.newRun(data)
 	ht.d.now, ht.d.sleep = clock.Now, clock.Sleep
 	ht.d.rng = mrand.New(mrand.NewPCG(1, 2))
@@ -584,6 +589,7 @@ func positionalSource(chat string, msgs []history.SourceMessage, anchors ...int)
 // before or after until covered, merged where they overlap, nothing read twice; the gaps get omission lines counted
 // from positions (between windows and below the oldest, none above the newest).
 func TestHistoryPositionalWindows(t *testing.T) {
+	t.Parallel()
 	const n = 1000
 	start := recentStart(n, 10*time.Minute)
 	msgs := historyConv("g", n, start, 10*time.Minute, 100, 160, 600)
@@ -637,6 +643,7 @@ func TestHistoryPositionalWindows(t *testing.T) {
 // A year the search found nothing in is not covered: its part of each anchor chat is read backwards through the
 // filter, that year only.
 func TestHistoryUncoveredYearFallsBack(t *testing.T) {
+	t.Parallel()
 	// A fixed day late in the year, so this year has months of messages whenever the test runs.
 	now := time.Date(2026, 11, 7, 12, 0, 0, 0, time.UTC)
 	y := now.Year()
@@ -673,6 +680,7 @@ func TestHistoryUncoveredYearFallsBack(t *testing.T) {
 
 // An unreadable chat keeps only the anchors' own messages the search returned, and is not a failure.
 func TestHistoryUnreadableChatKeepsTheHits(t *testing.T) {
+	t.Parallel()
 	msgs := historyConv("gone", 300, recentStart(300, time.Hour), time.Hour, 120)
 	src := positionalSource("gone", msgs, 120)
 	delete(src.convs, "gone") // every read answers unreadable
@@ -1094,7 +1102,7 @@ func TestHistoryOneRequestInFlight(t *testing.T) {
 	go func() {
 		defer close(done)
 		<-tool
-		if _, err := ht.driver.ListChats(t.Context(), ht.data, testSource); err != nil {
+		if _, err := ht.driver.control.ListChats(t.Context(), ht.data, testSource); err != nil {
 			t.Error(err)
 		}
 	}()
@@ -1206,5 +1214,88 @@ func TestHistoryVerySlowCallsStop(t *testing.T) {
 	st := ht.d.status(testSource)
 	if st.State != "stopped" || st.LastSlow == nil || st.LastStop == nil || st.RemoteLastSlow == nil || st.RemoteLastSlow.Code != "very_slow_twice" {
 		t.Fatalf("status %+v", st)
+	}
+}
+
+func TestLogKeyConcurrentCreationIsAtomicAndRecoversShortKey(t *testing.T) {
+	data := t.TempDir()
+	const workers = 16
+	start := make(chan struct{})
+	keys := make([][]byte, workers)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			keys[idx], errs[idx] = logKey(data)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	disk, err := os.ReadFile(filepath.Join(Dir(data), "log.key"))
+	if err != nil || len(disk) != 32 {
+		t.Fatalf("log.key on disk: len=%d err=%v", len(disk), err)
+	}
+	for i := range workers {
+		if errs[i] != nil {
+			t.Fatalf("worker %d error: %v", i, errs[i])
+		}
+		if !slices.Equal(keys[i], disk) {
+			t.Fatalf("worker %d key diverged from disk", i)
+		}
+	}
+	entries, err := os.ReadDir(Dir(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".log.key.") {
+			t.Fatalf("leftover temp key file %q", e.Name())
+		}
+	}
+
+	// A corrupted short log.key is atomically replaced with a fresh 32-byte key.
+	if err := os.WriteFile(filepath.Join(Dir(data), "log.key"), []byte("short"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := logKey(data)
+	if err != nil || len(recovered) != 32 {
+		t.Fatalf("recovered key len=%d err=%v", len(recovered), err)
+	}
+	disk2, err := os.ReadFile(filepath.Join(Dir(data), "log.key"))
+	if err != nil || !slices.Equal(recovered, disk2) {
+		t.Fatalf("recovered key does not match disk: err=%v", err)
+	}
+}
+
+func TestHistoryToolCallRejectsMalformedOrWrongTypedArgs(t *testing.T) {
+	ht := newHistoryTest(t, directChat(2))
+	ht.plan(false, nil) // unapproved plan
+	if err := writeStop(ht.e, stopRecord{At: ht.clock.Now(), historyReason: NewReason("asked"), By: "tool"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wrong type for slow ("true" instead of true) must return an error without removing STOP or approving.
+	if _, err := ht.driver.control.Call(context.Background(), "kb_history_resume", []byte(`{"source":"chat","slow":"true"}`)); err == nil {
+		t.Fatal("kb_history_resume accepted string slow without error")
+	}
+	if _, stopped := readStop(ht.e); !stopped {
+		t.Fatal("invalid kb_history_resume removed STOP")
+	}
+	if p, _, _ := ht.e.LoadPlan(testSource); p == nil || p.ApprovedAt() != nil {
+		t.Fatal("invalid kb_history_resume approved plan")
+	}
+	if _, err := ht.driver.control.Call(context.Background(), "kb_history_status", []byte(`{bad json`)); err == nil {
+		t.Fatal("kb_history_status accepted malformed JSON")
+	}
+	if _, err := ht.driver.control.Call(context.Background(), "kb_history_stop", []byte(`{"reason":123}`)); err == nil {
+		t.Fatal("kb_history_stop accepted non-string reason")
+	}
+	// Empty / nil args remain valid for parameterless tool calls.
+	if out, err := ht.driver.control.Call(context.Background(), "kb_history_status", nil); err != nil || out == "" {
+		t.Fatalf("kb_history_status(nil) = %q, %v", out, err)
 	}
 }

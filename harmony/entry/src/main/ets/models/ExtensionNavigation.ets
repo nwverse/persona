@@ -44,6 +44,7 @@ export class ExtensionNavigation {
   private client: ClientModel | undefined;
   private owner: string = '';
   private sequence: number = 0;
+  private sidePanelSequence: number = 0;
   private generation: number = -1;
   private eventsOff: (() => void) | undefined;
   private timer: number = -1;
@@ -80,7 +81,7 @@ export class ExtensionNavigation {
       }
     });
   }
-  private invalidate(): void { this.sequence++; this.ready = false; this.loading = false; }
+  private invalidate(): void { this.sequence++; this.sidePanelSequence++; this.ready = false; this.loading = false; }
   private stopPoll(): void { if (this.pollTimer !== -1) clearTimeout(this.pollTimer); this.pollTimer = -1; }
   private schedulePoll(): void {
     this.stopPoll();
@@ -121,7 +122,7 @@ export class ExtensionNavigation {
     if (!hasExtensionSlots(this.negotiatedFeatures)) { this.entries = []; this.visible = false; return; }
     this.loading = true;
     try {
-      const result = await client.repo().call(extensionSlotsPath(this.negotiatedFeatures));
+      const result = await client.repo().call(extensionSlotsPath());
       if (request !== this.sequence || client !== this.client || owner !== this.owner || !client.owns(generation, scope)) return;
       if (!Array.isArray(result['ui'])) throw new Error('failed');
       const next: ExtensionNavigationEntry[] = [], seen: Set<string> = new Set<string>();
@@ -146,17 +147,18 @@ export class ExtensionNavigation {
     } finally { if (request === this.sequence && client === this.client && owner === this.owner) { this.loading = false; this.schedulePoll(); } }
   }
   async refreshSidePanels(): Promise<void> {
+    const request = ++this.sidePanelSequence;
     const client = this.client;
     if (!client || !client.connected) { this.sidePanels = []; return; }
     const generation = client.connectionGeneration(), scope = client.scope(), owner = this.owner;
     const features = client.features.length ? client.features : this.negotiatedFeatures;
     if (!hasExtensionSlots(features)) { this.sidePanels = []; return; }
     try {
-      const result = await client.repo().call(extensionSidePanelSlotsPath(features));
-      if (client !== this.client || owner !== this.owner || !client.owns(generation, scope)) return;
+      const result = await client.repo().call(extensionSidePanelSlotsPath());
+      if (request !== this.sidePanelSequence || client !== this.client || !client.connected || owner !== this.owner || !client.owns(generation, scope)) return;
       this.sidePanels = parseSidePanelPlaces(Wire.rows(result, 'ui'), owner);
     } catch (_) {
-      if (client === this.client && owner === this.owner && client.owns(generation, scope)) {
+      if (request === this.sidePanelSequence && client === this.client && client.connected && owner === this.owner && client.owns(generation, scope)) {
         this.sidePanels = [];
       }
     }

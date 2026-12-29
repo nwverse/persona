@@ -57,6 +57,7 @@ func (s *Store) recoverRecordingLocked(id string) error {
 			return err
 		}
 	}
+	s.journalVersion++
 	if err := os.Remove(s.path(KindRecording, id, recordingJournal)); err != nil {
 		return err
 	}
@@ -71,11 +72,23 @@ func (s *Store) recoverRecordings() error {
 		if err := s.recoverRecordingLocked(id); err != nil {
 			return err
 		}
+		// A KBDoc commit group may have crashed with its own journal left.
+		if err := s.recoverKBDocGroupLocked(id); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func (s *Store) commitRecording(r *Recording, segs []RecordingSegment) (err error) {
+func (s *Store) commitRecording(r *Recording, segs []RecordingSegment) error {
+	if err := s.saveRecording(r, segs); err != nil {
+		return err
+	}
+	return s.publishPrivateSummary(KindRecording, string(r.ID))
+}
+
+// Multi-file callers publish only after the outer commit has succeeded.
+func (s *Store) saveRecording(r *Recording, segs []RecordingSegment) (err error) {
 	s.recFilesMu.Lock()
 	s.metaMu.Lock()
 	defer func() { s.metaMu.Unlock(); s.recFilesMu.Unlock() }()
@@ -125,6 +138,7 @@ func (s *Store) commitRecording(r *Recording, segs []RecordingSegment) (err erro
 		write = writeRecordingFile
 	}
 	// Journal writes use the same seam, with the production durable implementation.
+	s.journalVersion++
 	journal := s.path(KindRecording, string(r.ID), recordingJournal)
 	if s.recordingWrite == nil {
 		err = archiveWrite(journal, undo)
@@ -152,6 +166,8 @@ func (s *Store) commitRecording(r *Recording, segs []RecordingSegment) (err erro
 		return err
 	}
 	syncRecordingDir(s.path(KindRecording, string(r.ID)))
+	s.bumpMutationVersion()
+	s.bumpCountsVersion()
 	conv := r.Conv // meeting.json's, never in meta.json
 	*r = Recording{}
 	_ = json.Unmarshal(meta, r)

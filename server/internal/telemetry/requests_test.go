@@ -1,12 +1,16 @@
 package telemetry
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
@@ -129,6 +133,58 @@ func TestTracedRequestsAreBoundedPerDevice(t *testing.T) {
 	}
 }
 
+// A sampled request over its device's limit is served untraced and counted; one its page did not sample is not counted,
+// as it would leave no span anyway.
+func TestSampledRequestsOverTheLimitAreCounted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) { // the minute stands still
+		traced(t, sdktrace.AlwaysSample())
+		count := counted(t, current.Load())
+		ask := func(flags string) bool {
+			in := pageRequest("00-" + pageTrace + "-" + pageSpan + "-" + flags)
+			out, done := Request(in, "device-1", sendRoute)
+			done(http.StatusOK)
+			return out != in
+		}
+		for i := range requestsMost {
+			if !ask("01") {
+				t.Fatalf("request %d not traced", i)
+			}
+		}
+		if n := count(metricRequestsOver); n != 0 {
+			t.Errorf("%d counted within the limit", n)
+		}
+		if ask("01") || ask("01") || ask("00") {
+			t.Error("traced over the limit")
+		}
+		if n := count(metricRequestsOver); n != 2 {
+			t.Errorf("%d counted over the limit, want 2", n)
+		}
+	})
+}
+
+// counted gives r instruments of its own and reads a counter's sum from them.
+func counted(t *testing.T, r *Run) func(metricDef) int64 {
+	t.Helper()
+	reader := sdkmetric.NewManualReader()
+	r.inst = newInstruments(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)).Meter(scopeName))
+	return func(d metricDef) (sum int64) {
+		var rm metricdata.ResourceMetrics
+		if err := reader.Collect(context.Background(), &rm); err != nil {
+			t.Fatal(err)
+		}
+		for _, sm := range rm.ScopeMetrics {
+			for _, m := range sm.Metrics {
+				if data, ok := m.Data.(metricdata.Sum[int64]); ok && m.Name == d.name {
+					for _, p := range data.DataPoints {
+						sum += p.Value
+					}
+				}
+			}
+		}
+		return sum
+	}
+}
+
 func hasAttr(kvs []attribute.KeyValue, want attribute.KeyValue) bool {
 	for _, kv := range kvs {
 		if kv == want {
@@ -136,4 +192,33 @@ func hasAttr(kvs []attribute.KeyValue, want attribute.KeyValue) bool {
 		}
 	}
 	return false
+}
+
+func TestItemsReadTagsOnlyATracedRequestsSpan(t *testing.T) {
+	const itemsRoute = "GET /api/v1/sessions/{mid}/{sid}/items"
+	exp := traced(t, sdktrace.ParentBased(sdktrace.TraceIDRatioBased(0)))
+	r, done := Request(pageRequest("00-"+pageTrace+"-"+pageSpan+"-01"), "device-1", itemsRoute)
+	ItemsRead(r.Context(), "latest", "rev")
+	done(http.StatusOK)
+	r, done = Request(pageRequest("00-"+pageTrace+"-"+pageSpan+"-01"), "device-1", itemsRoute)
+	ItemsRead(r.Context(), "navigation", "")
+	done(http.StatusOK)
+	ItemsRead(pageRequest().Context(), "latest", "hit") // not traced: nothing to tag, nothing breaks
+
+	spans := exp.GetSpans()
+	if len(spans) != 2 {
+		t.Fatalf("spans = %d, want 2", len(spans))
+	}
+	first, second := spans[0].Attributes, spans[1].Attributes
+	if !hasAttr(first, attribute.String("persona.items.read", "latest")) || !hasAttr(first, attribute.String("persona.items.cache", "rev")) {
+		t.Fatalf("the first read's span: %v", first)
+	}
+	if !hasAttr(second, attribute.String("persona.items.read", "navigation")) {
+		t.Fatalf("the navigation read's span: %v", second)
+	}
+	for _, kv := range second {
+		if kv.Key == "persona.items.cache" {
+			t.Fatalf("a read the cache never sees carries no cache answer: %v", second)
+		}
+	}
 }

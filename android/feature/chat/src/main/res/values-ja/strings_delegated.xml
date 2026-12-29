@@ -31,4 +31,9 @@
     <string name="chat_delegate_recommended">アシスタントのおすすめ</string>
     <string name="chat_delegate_supervisor_held">監督者が対応中</string>
     <string name="chat_delegate_supervisor_held_hint">このカードはタスクの監督者が判断します。あなたの判断が必要なときは回されます。</string>
+    <string name="chat_card_answer_in_app">このリクエストには %1$s でのみ回答できます。パソコンかスマートフォンで %1$s を開いてください。</string>
+    <string name="chat_card_terminal_only">このセッションはここでは回答できません。コンピューターで回答してください。</string>
+    <string name="chat_card_terminal_only_hooks">元の Codex ターミナルでフックを確認してください。</string>
+    <string name="chat_card_questions_title">エージェントからいくつか質問があります</string>
+    <string name="chat_card_stop">停止</string>
 </resources>

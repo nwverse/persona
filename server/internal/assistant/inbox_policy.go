@@ -12,7 +12,7 @@ import (
 // Inbox bypass merely because this policy was written before it. kb_update is the documented internal-memory exception;
 // it cannot send to another person. Suggestions and drafts remain available, and their confirmed execution uses runTool.
 var inboxReadOnlyTools = map[string]bool{
-	"inbox_suggest": true, "inbox_draft": true, "inbox_folders": true,
+	"inbox_suggest": true, "inbox_draft": true, "inbox_folders": true, "inbox_list": true, "inbox_get": true,
 	"kb_search": true, "kb_list": true, "kb_get": true, "kb_update": true, "kb_history_status": true,
 	"machines_list": true, "agents_list": true, "agent_read": true,
 	"conversations_list": true, "conversation_read": true, "view_get": true, "task_scope": true,
@@ -29,8 +29,10 @@ var inboxReadOnlyPhoneTools = map[string]bool{
 	"phone_contacts_search": true, "phone_calendar_events": true, "phone_reminders_list": true,
 	"phone_location_current": true, "phone_location_search": true, "phone_maps_search_nearby": true, "phone_maps_route": true,
 	"phone_health_summary": true, "phone_workouts_recent": true, "phone_workout_detail": true,
-	"phone_health_types": true, "phone_health_samples": true, "phone_health_sources": true,
-	"phone_photos_recent": true, "phone_photo_get": true, "phone_device_info": true, "phone_clipboard_get": true,
+	"phone_health_types": true, "phone_health_samples": true, "phone_health_sources": true, "phone_medications": true,
+	"phone_photos_recent": true, "phone_photo_get": true, "phone_photos_albums": true,
+	"phone_photos_contact_sheet": true, "phone_photos_review_status": true,
+	"phone_device_info": true, "phone_clipboard_get": true,
 	"phone_alarms_list": true, "phone_shortcuts_list": true, "phone_music_snapshot": true, "phone_home_list": true,
 	"phone_notifications_list": true, "phone_write_queue_list": true,
 }
@@ -45,15 +47,7 @@ func (s *Service) inboxHasAgentSession(ctx context.Context, session string) (boo
 	if err := s.inboxReady(ctx); err != nil {
 		return false, err
 	}
-	b := &s.inbox
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for _, it := range b.items {
-		if it != nil && it.Agent != nil && it.Agent.SessionID == session {
-			return true, nil
-		}
-	}
-	return false, nil
+	return s.inbox.HasAgentSession(session), nil
 }
 
 // isInboxModelCall uses the node's attested origin first, covering the window before assistant.send returns and the
@@ -63,16 +57,13 @@ func (s *Service) isInboxModelCall(ctx context.Context, machine, session, origin
 	if originHint == OriginInbox {
 		return true
 	}
-	b := &s.origins
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.originsLocked(ctx) {
+	inbox, known := s.inboxOrigin(ctx, machine, session)
+	if !known {
 		// An unreadable origin book is not evidence of an ordinary conversation. In particular, an older node without an
 		// origin hint must not turn a persisted Inbox handling session into an unrestricted one during a store outage.
 		return true
 	}
-	o := b.m[session]
-	return o != nil && o.Origin == OriginInbox && (o.MachineID == "" || s.sameMachine(machine, o.MachineID))
+	return inbox
 }
 
 // managerOriginDecision returns the only origin attestation a node may trust. A new conversation carries the manager's
@@ -81,32 +72,23 @@ func (s *Service) managerOriginDecision(ctx context.Context, machine, session, s
 	if newConversation {
 		return startOrigin, true
 	}
-	b := &s.origins
-	b.mu.Lock()
-	if !s.originsLocked(ctx) {
-		b.mu.Unlock()
+	o, known := s.originOf(ctx, session)
+	if !known {
 		return "", false
 	}
-	o := b.m[session]
 	if o == nil {
-		b.mu.Unlock()
 		// Backfill is asynchronous. A missing record is not positive evidence of an ordinary conversation: a legacy
 		// Inbox handling chat can reach this path before its first backfill completes. A current guest registration is
 		// separate manager-owned evidence; guests never share the assistant's origin book.
 		_, guest, err := s.guestOf(ctx, machine, session)
-		if err != nil {
+		return "", err == nil && guest
+	}
+	if o.Origin == OriginInbox || o.Origin == OriginAside {
+		// Keep the side's source identity across node reloads; Inbox policy remains independently enforced.
+		if o.MachineID != "" && !s.sameMachine(machine, o.MachineID) {
 			return "", false
 		}
-		return "", guest
-	}
-	origin, originMachine := o.Origin, o.MachineID
-	b.mu.Unlock()
-	if origin == OriginInbox || origin == OriginAside {
-		// Keep the side's source identity across node reloads; Inbox policy remains independently enforced.
-		if originMachine == "" || s.sameMachine(machine, originMachine) {
-			return origin, true
-		}
-		return "", false
+		return o.Origin, true
 	}
 	return "", true
 }
@@ -116,10 +98,8 @@ func (s *Service) managerOriginDecision(ctx context.Context, machine, session, s
 func (s *Service) inboxModelRefusal(ctx context.Context, machine, session, originHint, name string) (proto.ToolResult, bool) {
 	originUnknown := false
 	if originHint != OriginInbox {
-		b := &s.origins
-		b.mu.Lock()
-		originUnknown = !s.originsLocked(ctx)
-		b.mu.Unlock()
+		_, known := s.originOf(ctx, session)
+		originUnknown = !known
 	}
 	if !s.isInboxModelCall(ctx, machine, session, originHint) {
 		return proto.ToolResult{}, false

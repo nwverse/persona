@@ -4,7 +4,10 @@ import "./inbox-row-focus.css";
 // "Section bar", #9053), filters by source and kind, search, then the section chosen; under All every section stacked,
 // Needs you (agents waiting on you first), In progress, FYI, Collapsed and Done, each opening / closing from its title.
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
-import { agentDraft, conversationRoute, interactionAsk, interactionTitle, isDone, isLark, isStaleAction, itemKey, itemRoute, liveStaleActionItems, muteItem, sameItem, markInbox, reloadInbox, sendReply, setAllDone, setDone, STALE_ACTION_DAYS, useInbox, type InboxItem, type InboxMute, type SectionKey, loadOlderDone } from "../../lib/inbox";
+import { conversationRoute, interactionAsk, interactionTitle, isDone, itemKey, itemRoute, sameItem, markInbox, reloadInbox, STALE_ACTION_DAYS, useInbox, type InboxItem, type InboxMute, type SectionKey } from "../../lib/inbox";
+import { agentDraft, isLark, isStaleAction, liveStaleActionItems, setDone, loadOlderDone } from "../../lib/inbox-more";
+import { muteItem, retryFailedItems, sendReply, setAllDone } from "../../lib/inbox-writes";
+import { canRetryHandling } from "../../lib/inbox-events";
 import { loadDoneDays, loadDoneGroup, inboxSourceLabelFilter, matches, sections, TIERS, waitingAgents, doneWithHistory } from "../../lib/inbox-list";
 import { lineSummary, markdownInSummary, withoutMarks } from "../../lib/inbox-markdown";
 import { canAddInboxTodo, canLinkInboxTask, readPersonalTodoSections, singleManagerOf, useInboxWorkScope } from "../../lib/inbox-work";
@@ -34,7 +37,8 @@ import { directoryVisibleCards } from "../../lib/sessions";
 import type { Interaction } from "../../lib/types";
 import { t } from "../../i18n";
 import { When } from "../../ui/When";
-import { cardState, requestRoute } from "../../lib/card-focus";
+import { cardState } from "../../lib/card-focus";
+import { requestRoute } from "../../lib/request-route";
 import { useDirectionName } from "../../lib/direction-names";
 import { resolveInteractionFallbackTitle } from "../../lib/interaction-title";
 import { requestHome, requestHomeMachine } from "../../lib/child-sessions";
@@ -242,7 +246,7 @@ export function InboxList({ selected, routed, picked: requestedPick = null, onPi
   // Clean up all over many items asks first; the items are the ones shown when it was asked.
   const [confirm, setConfirm] = useState<{ items: InboxItem[]; scope: string } | null>(null);
   // Needs you's "Mark {days}d+ as done" (explicit, scoped exception to group-clear.ts's no-batch-on-Needs-you rule;
-  // see lib/inbox.ts isStaleAction): unlike Clean up all, asks every time, however few items, since this is a
+  // see lib/inbox-more.ts isStaleAction): unlike Clean up all, asks every time, however few items, since this is a
   // standing button on an open-ended section rather than a one-off count the user just chose.
   const [staleConfirm, setStaleConfirm] = useState<{ items: InboxItem[] } | null>(null);
 
@@ -444,6 +448,8 @@ export function InboxList({ selected, routed, picked: requestedPick = null, onPi
   const shownOpen = kind === "agent" ? [] : layout.flatMap(({ group, tiers }) => tiers.filter(({ tier }) => sectionOpen(group, tier.key))
     .flatMap(({ tier, list, groups, titled }) => (titled ? groups.filter((g) => groupOpen(group, tier.key, g.key)).flatMap((g) => g.items) : list)));
   const chosen = picking ? openInView.filter((it) => picked.has(itemKey(it))) : [];
+  const [retrying, setRetrying] = useState(false);
+  const retryTargets = picking && complete && !failed && !bulkHeld ? (picked.size ? chosen : shownOpen).filter(canRetryHandling) : [];
   const shownKeys = new Set(shownOpen.map(itemKey));
   const chosenFolded = chosen.filter((it) => !shownKeys.has(itemKey(it))).length;
   // picked rows under another choice are out of sight as a folded group's are; the bar says so in other words
@@ -711,7 +717,6 @@ export function InboxList({ selected, routed, picked: requestedPick = null, onPi
                   <Icon name="search" size={13} stroke={2} className="shrink-0 text-ink-3" />
                   <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("inbox-inboxlist.search_placeholder")} aria-label={t("inbox-inboxlist.search_label")} className="min-w-0 flex-1 bg-transparent text-[12.5px] text-ink outline-none placeholder:text-ink-3" />
                   {query &&
-                    // clears the current search field
                     <IconButton icon="x" label={t("inbox-inboxlist.clear")} size={20} iconSize={11} onClick={() => setQuery("")} />}
                 </label>
               );
@@ -750,16 +755,12 @@ export function InboxList({ selected, routed, picked: requestedPick = null, onPi
             items={[
               // keeps bulk cleanup in Inbox overflow
               { key: "clean-all", label: t("inbox-inboxlist.clean_all"), hint: scope || undefined, icon: "check", disabled: cleanAllDisabled, onSelect: runBulk },
-              // opens Inbox mute settings
               { key: "muted", label: t("inbox-inboxlist.muted_list"), icon: "bellOff", divider: true, onSelect: () => setMutesOpen(true) },
-              // opens Inbox rule settings
               { key: "rules", label: t("inbox-inboxlist.rules_list"), icon: "target", onSelect: () => setRulesOpen(true) },
-              // opens Inbox folder settings
               { key: "folders", label: t("inbox-folders.settings_menu"), icon: "folder", onSelect: () => setFoldersOpen(true) },
               // source subscriptions (#2041): every subscription, with the Inbox's other settings
               // with inbox_sources (#5278): every source of the Inbox, Settings' Inbox Sources (one home for them)
               ...(subscriptionsShown ? [
-                // opens Inbox source management
                 { key: "subscriptions", label: sourcesShown ? t("inbox-inboxlist.sources") : t("inbox-inboxlist.subscriptions"), icon: "loop" as const,
                 onSelect: () => navigate(sourcesShown ? integrationHref({ kind: "data-flow" }) : subscriptionsHref()) }] : []),
             ]} />
@@ -832,7 +833,6 @@ export function InboxList({ selected, routed, picked: requestedPick = null, onPi
             {/* a chosen section's: where the rest are, or (Done) what comes to it */}
             {(emptyKind !== "section" || choice !== "all") && <p className={cx("text-[12.5px] text-ink-3", emptyKind !== "caught_up" && "max-w-80")} data-inbox-empty-hint>{emptyKind === "scoped" ? t("inbox-scopes.empty_hint") : t(emptyKind === "section" ? (choice === "done" ? "inbox-inboxlist.empty_done_hint" : "inbox-inboxlist.empty_section_hint") : emptyKind === "caught_up" ? emptyDoneHint : emptyKind === "filtered" ? "inbox-inboxlist.empty_filtered_hint" : "inbox-inboxlist.empty_no_match_hint")}</p>}
             {emptyCleared &&
-              // clears narrowing from the filtered empty state
               <Button tone="secondary" onClick={clearFilters} className="mt-2 touch-hit">{t(emptyKind === "filtered" ? "inbox-inboxlist.clear_filters" : "inbox-inboxlist.clear_search")}</Button>}
             {emptyKind === "scoped" &&
               // returns to all channels from the scoped empty state
@@ -879,7 +879,7 @@ export function InboxList({ selected, routed, picked: requestedPick = null, onPi
                 if (!sectionBar.shown.includes(tier.key)) return null;
                 const clear = tier.key === "fyi" ? t("inbox-inboxlist.clear_fyi") : tier.key === "noise" ? t("inbox-inboxlist.clear_noise") : undefined;
                 // Needs you's own "Mark {days}d+ as done" (explicit, scoped exception to group-clear.ts, which still
-                // withholds every other batch action from this tier): stale items only (lib/inbox.ts isStaleAction),
+                // withholds every other batch action from this tier): stale items only (lib/inbox-more.ts isStaleAction),
                 // always asked first (staleConfirm), never silent like Clean up all under BULK_CONFIRM_AT. Shown
                 // (disabled, not hidden) even with none stale, like Clean up all's own button elsewhere on this page.
                 const staleItems = tier.key === "action" ? list.filter((it) => isStaleAction(it, now)) : [];
@@ -949,13 +949,11 @@ export function InboxList({ selected, routed, picked: requestedPick = null, onPi
           { key: "merge", label: t("inbox-inboxlist.merge"), icon: "merge" as const, onSelect: mergeChosen },
         ] : []),
         ...(offerTaskLinkBulk ? [
-          // links the selected items to an existing task
+          // Cancel keeps the selection. The dialogs clear it on completion.
           { key: "link-task", label: t("inbox-task-link.menu_link_existing"), icon: "link" as const, onSelect: () => openLinkTaskDialog(chosen, clearSelection) },
-          // creates a task from the selected items
           { key: "create-task", label: t("inbox-task-link.menu_create_task"), icon: "plus" as const, onSelect: () => openCreateTaskDialog(chosen, clearSelection) },
         ] : []),
         ...(offerTodo ? [
-          // creates a to-do from the selected items
           { key: "todo", label: t("inbox-inboxlist.todo_add_short"), icon: "todo" as const, onSelect: todoChosen },
         ] : []),
         // exits Inbox selection mode
@@ -972,6 +970,12 @@ export function InboxList({ selected, routed, picked: requestedPick = null, onPi
               narrower bar. By the bar's own width, not the window's: beside an item the bar is the list column's
               width (380 px) in a wide window, and labels there pushed Mark as done past the column's edge, under
               the item's pane, where a click did nothing. */}
+          {retryTargets.length > 0 && <IconButton data-ui-placement={INBOX_SELECTION_ACTIONS} icon="retry" disabled={retrying} size={32}
+            label={t(retrying ? "inbox-inboxlist.retrying" : "inbox-inboxlist.retry_failed")}
+            onClick={() => {
+              setRetrying(true);
+              void retryFailedItems(retryTargets).finally(() => setRetrying(false));
+            }} />}
           {/* merges items in the active Inbox selection */}
           <Button tone="secondary" icon="merge" disabled={!mergeable} onClick={mergeChosen} className="@max-2xl/pick-bar:hidden">{t("inbox-inboxlist.merge")}</Button>
           {/* merges selected Inbox items on narrow screens */}
@@ -1019,9 +1023,8 @@ export function InboxList({ selected, routed, picked: requestedPick = null, onPi
             )}
           </>}
           {offerTodo && <>
-            {/* creates a to-do from the current selection */}
+            {/* The narrow bar uses an icon for the same bulk to-do dialog. */}
             <Button tone="secondary" icon="todo" disabled={!chosen.length} onClick={todoChosen} className="@max-2xl/pick-bar:hidden">{t("inbox-inboxlist.todo_add_short")}</Button>
-            {/* creates a to-do from the current selection on narrow screens */}
             <IconButton icon="todo" label={t("inbox-inboxlist.todo_add_short")} disabled={!chosen.length} onClick={todoChosen} size={32} className="@2xl/pick-bar:hidden" />
           </>}
           {/* completes the active Inbox selection */}
@@ -1167,7 +1170,6 @@ function Group({ id, title, count, more, open, onToggle, pick, clear, children }
     <div data-group={id}>
       <div className="sticky top-0 z-10 -mx-1 flex items-center gap-1.5 bg-page/95 px-2 pt-2 pb-0.5 backdrop-blur-sm">
         {pick && (
-          // selects the rows in this group
           <button type="button" role="checkbox" aria-checked={pick.state === "all" ? true : pick.state === "some" ? "mixed" : false} aria-label={t("inbox-inboxlist.pick_group", { name: title })} onClick={pick.run} className="touch-hit flex shrink-0 items-center">
             <GroupTick state={pick.state} />
           </button>
@@ -1385,7 +1387,6 @@ const ItemRow = memo(function ItemRow({ it, stack, selected, showAccount, folder
       className={cx(ROW, "inbox-item-row group scroll-my-3 transition-[background-color,box-shadow,opacity] duration-150", pick && "after:left-[74px]", off && "opacity-45",
         filled ? "bg-accent/10 after:hidden" : !off && "hover:bg-hover")}>
       {pick ? (
-        // toggles the current row in selection mode
         <button type="button" role="checkbox" aria-checked={picked} className={cx(lines, "w-full text-left outline-offset-[-2px]")}>{head}</button>
       ) : off ? (
         <div inert className={lines}>{head}</div>
@@ -1536,24 +1537,20 @@ export function rowMenu(it: InboxItem, done: boolean, folders = false, select?: 
   ];
   if (offerTaskLink) {
     items.push(
-      // links the current Inbox item to an existing task
+      // These dialogs act on this row alone.
       { key: "link-task", label: t("inbox-task-link.menu_link_existing"), icon: "link", onSelect: () => openLinkTaskDialog([it]) },
-      // creates a task from the current Inbox item
       { key: "create-task", label: t("inbox-task-link.menu_create_task"), icon: "plus", onSelect: () => openCreateTaskDialog([it]) },
     );
   }
   if (!done && offerTodo) items.push(
-    // creates a to-do from the current Inbox item
     { key: "todo", label: t("inbox-inboxlist.todo_add_short"), icon: "todo", onSelect: () => openTodoDialog([it]) });
   (it.mutes ?? []).forEach((m, i) => items.push({ key: `mute:${m.tag}:${m.value}`, label: muteTitle(m), detail: muteShortName(m), icon: "bellOff", divider: i === 0, onSelect: () => void muteItem(it, m) }));
   // then a rule for each (docs/assistant/inbox.md "Policies"): the tier its items get, what the AI twin does with them
   (it.mutes ?? []).forEach((m, i) => items.push({ key: `policy:${m.tag}:${m.value}`, label: policyMenuTitle(m), detail: muteShortName(m), icon: "target", divider: i === 0, onSelect: () => openPolicyDialog({ item: it, option: m, source: it.source }) }));
   if (folders) items.push(
-    // opens the folder dialog for the current item
     { key: "folder", label: t("inbox-folders.move_menu"), hint: it.folder, icon: "folder", divider: true, onSelect: () => openFolderDialog(it) });
   // "Select": several rows at once, starting with this one (the list's own menu only)
   if (select) items.push(
-    // starts selecting from the current item
     { key: "select", label: t("inbox-inbox.select"), icon: "square", divider: true, onSelect: select });
   return items;
 }
@@ -1610,7 +1607,6 @@ function MutesDialog({ onClose }: { onClose: () => void }) {
           <span className="block truncate text-meta text-ink" title={m.name}>{m.name}</span>
           <span className="mt-0.5 block truncate text-submeta text-ink-3">{muteLine(m)}</span>
         </span>
-        {/* removes one mute inside the mutes dialog */}
         <Button tone="quiet" busy={busy === key} disabled={busy !== null && busy !== key} onClick={() => void unmute(m)}>
           {t("inbox-inboxlist.unmute")}
         </Button>
@@ -1622,7 +1618,6 @@ function MutesDialog({ onClose }: { onClose: () => void }) {
   const empty = managers ? shownGroups?.length === 0 : list?.length === 0;
   return (
     <Dialog open onClose={onClose} title={t("inbox-inboxlist.muted_list")} width={420} footer={
-      // closes the Inbox mutes dialog
       <Button tone="primary" onClick={onClose}>{t("inbox-inboxlist.close")}</Button>}>
       {failed ? (
         <div className="flex flex-col items-start gap-2">
@@ -1672,7 +1667,11 @@ const IX_GLYPH: Record<Interaction["kind"], GlyphName | "list" | "terminal"> = {
 const AgentRow = memo(function AgentRow({ ix, off = false }: { ix: Interaction; off?: boolean }) {
   // a child session's card opens its parent's page, where it is answered (#5120); a side session's its parent's page
   // with the side shown (#7944, requestRoute)
-  const to = useStore((s) => ix.session_id === "" || ix.folded_as === "side" || ix.folded_side ? requestRoute(ix) : conversationRoute(requestHomeMachine(ix), requestHome(ix), s.sessions, s.assistant));
+  const to = useStore((s) => {
+    const route = ix.session_id === "" || ix.folded_as === "side" || ix.folded_side ? requestRoute(ix) : conversationRoute(requestHomeMachine(ix), requestHome(ix), s.sessions, s.assistant);
+    // An approval or question must not open in the terminal remembered for this Agent.
+    return route.name === "session" ? { ...route, view: "chat" as const } : route;
+  });
   const persona = to.name === "persona";
   const where = useStore((s) => (persona ? "Persona" : machineWithHub(ix.machine_id, s.machines)));
   const directionName = useDirectionName(ix.session_id);
@@ -1723,7 +1722,6 @@ function BulkConfirm({ confirm, onClose }: { confirm: { items: InboxItem[]; scop
       width={380}
       footer={
         <>
-          {/* cancels the bulk cleanup confirmation */}
           <Button tone="quiet" onClick={onClose}>{t("common.cancel")}</Button>
           {/* confirms bulk cleanup for the named items */}
           <Button
@@ -1766,7 +1764,6 @@ function StaleActionConfirm({ confirm, now, onClose }: { confirm: { items: Inbox
       width={380}
       footer={
         <>
-          {/* cancels the stale selection confirmation */}
           <Button tone="quiet" onClick={onClose}>{t("common.cancel")}</Button>
           {/* confirms the Inbox action for the remaining items */}
           <Button

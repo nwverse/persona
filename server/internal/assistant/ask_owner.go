@@ -2,9 +2,9 @@ package assistant
 
 import (
 	"context"
-	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -25,34 +25,20 @@ import (
 // background supervisor, a scheduled or hub-opened conversation: #18619, #18719), ask_user, confirm-outbound, extension
 // and manager-tool approvals keep their routes in every scope, because their reviewer is part of their safety boundary.
 
-// The scopes of Settings.AgentCardSupervision, in picker order.
+// The scopes of Settings.AgentCardSupervision.
 const (
-	agentCardSupervisionOff        = "off"
-	agentCardSupervisionMainOnly   = "main_only"
-	agentCardSupervisionSupervised = "supervised"
-	agentCardSupervisionAll        = "all"
+	agentCardSupervisionOff        = cardpolicy.SupervisionOff
+	agentCardSupervisionMainOnly   = cardpolicy.SupervisionMainOnly
+	agentCardSupervisionSupervised = cardpolicy.SupervisionSupervised
+	agentCardSupervisionAll        = cardpolicy.SupervisionAll
 )
-
-var agentCardSupervisionScopes = []string{
-	agentCardSupervisionOff,
-	agentCardSupervisionMainOnly,
-	agentCardSupervisionSupervised,
-	agentCardSupervisionAll,
-}
 
 // askOwnerLookup bounds ownerKeepsAgentCard's lookups, as the routes it precedes bound theirs.
 var askOwnerLookup = 3 * time.Second
 
-// agentCardSupervisionOf resolves the effective scope from Settings: an explicit valid AgentCardSupervision wins;
-// otherwise an explicit legacy AgentCardsToOwner=true resolves to "off", and an untouched profile defaults to "main_only".
+// agentCardSupervisionOf resolves the effective scope from Settings.
 func agentCardSupervisionOf(v Settings) string {
-	if slices.Contains(agentCardSupervisionScopes, v.AgentCardSupervision) {
-		return v.AgentCardSupervision
-	}
-	if v.AgentCardsToOwner != nil && *v.AgentCardsToOwner {
-		return agentCardSupervisionOff
-	}
-	return agentCardSupervisionMainOnly
+	return cardpolicy.SupervisionScope(v.AgentCardSupervision, v.AgentCardsToOwner)
 }
 
 // agentCardsToOwnerOf projects the scope to the legacy boolean: true only when scope is "off".
@@ -185,16 +171,7 @@ func (s *Service) releaseOwnerAgentCards(ctx context.Context) {
 	if s.agentCardSupervision(ctx) == agentCardSupervisionAll {
 		return
 	}
-	var held []proto.Interaction
-	todos := map[string]string{}
-	s.fleet.mu.Lock()
-	for id, p := range s.fleet.interactions {
-		if p.route != nil && !p.claimed && !p.told && !p.ix.Private { // a private card keeps its App-only boundary
-			held = append(held, p.ix)
-			todos[id] = p.route.todo
-		}
-	}
-	s.fleet.mu.Unlock()
+	held, todos := s.fleet.cards.HeldFrom()
 	byTodo := map[string][]string{}
 	for _, ix := range held {
 		if s.ownerKeepsAgentCard(ctx, ix) {

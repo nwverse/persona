@@ -71,6 +71,23 @@ data class Fold(
     @SerialName("tool_views") val toolViews: List<FoldToolView> = emptyList(),
     /** The `botmux send` replies folded into this run, in order ([Botmux]); older nodes omit it. */
     val botmux: List<Botmux> = emptyList(),
+    /**
+     * The fold's scope (#35466): `"background"` is a server-side cross-turn summary of non-user background activity;
+     * absent (or `"work"`) is the ordinary folded work run. Older hubs omit it and decode as the work semantics.
+     */
+    val scope: String? = null,
+    /** How many background rounds this placeholder summarizes; absent/zero falls back to [categories] or one. */
+    val rounds: Int = 0,
+    /** Category counts of the summarized background activity (proto.FoldCategoryCount); unknown kinds stay tolerant. */
+    val categories: List<FoldCategoryCount> = emptyList(),
+)
+
+/** One category count inside a server-side background fold (`fold.categories`, #35466). */
+@Serializable
+data class FoldCategoryCount(
+    /** A client-known category (`supervision`, `patrol`, `settled_approval`, …) or a forward-compatible unknown kind. */
+    val kind: String = "unknown",
+    val count: Int = 0,
 )
 
 /** A connector's declarative view carried with its tool identity in a folded work run. */
@@ -135,6 +152,8 @@ data class ItemsResponse(
     val fallback: Boolean = false,
     /** Stable persisted watermark when a live synthetic projection inflated [toSeq] past durable history. */
     @SerialName("committed_to_seq") val committedToSeq: Int? = null,
+    /** Source-authoritative timeline display metadata returned on negotiated `timeline_meta=1` reads (#37328). */
+    @SerialName("timeline_entries") val timelineEntries: List<persona.core.contracts.generated.TimelineEntryMeta> = emptyList(),
 )
 
 /** Response of `GET /api/v1/inbox/{id}/senders` and `GET /api/v1/messaging/{source}/conversations/{id}/senders`. */

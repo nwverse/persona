@@ -12,8 +12,9 @@ contribution points today).
 > Persona. Writing `server/extensions/<id>` in this repository is the **exception** for a
 > hard requirement an external package cannot meet (offline first use, startup before
 > install, migration of an existing install); it needs Core approval and a
-> `builtin_standard` allowlist entry. Adding code under `server/internal/` is the last
-> resort and goes through the Core change gate. See
+> `builtin_standard` allowlist entry. A built-in module must meet the three conditions in
+> [How to add a module](../architecture/core-and-modules.md#how-to-add-a-module). Adding any
+> other code under `server/internal/` is the last resort. Both go through the Core change gate. See
 > [Extension admission](extensions.md#extension-admission).
 
 ## 30-second decision
@@ -38,7 +39,7 @@ unix socket.
 
 | Point | Use it when… | Runtime |
 | --- | --- | --- |
-| `mcp_tools` | The assistant needs callable tools with JSON schema, `read`/`write`/`mixed` access and sensitivity. Methods `mcp_tools.*` | RPC |
+| `mcp_tools` | The assistant needs callable tools with JSON schema, `read`/`write`/`mixed` access and sensitivity; a `human_external` write takes the owner's own answer, and an `external_data` read taints its turn. Methods `mcp_tools.*` | RPC |
 | `mcp_servers` | Ship a declarative MCP server command installed on the assistant computer; tools appear as `mcp__<id>__*` | D |
 | `assistant` | Add skills directories (`SKILL.md`), an instructions `.md`, or one command gate | D / RPC for credentials |
 | `skills` | Deliver `SKILL.md` folders, optionally `programs` per OS and `agents: true` to reach every computer's Agents | D |
@@ -87,7 +88,7 @@ unix socket.
 
 | Point | Use it when… | Runtime |
 | --- | --- | --- |
-| `ui` | Pages, cards, sections, widgets and watch faces. Placements: `extension_page`, `nav_page`, `launcher_section`, `overview_card`, `capsule_card`, `machine_section`, `inbox_item`, `widget`, `side_panel` (UI v18) | RPC (or static web bundle) |
+| `ui` | Pages, cards, sections, widgets and watch faces. Placements: `extension_page`, `nav_page`, `launcher_section`, `overview_card`, `capsule_card`, `machine_section`, `inbox_item`, `widget`, `side_panel`, `meetings_section` (UI v18) | RPC (or static web bundle) |
 | `themes` | Ship light/dark role colors and optional Settings v2 tokens | D |
 | `looks` | Add a Persona avatar/identity package (images, colors, dot, app icon) | D |
 | `web_shells` | Provide a custom full web/desktop shell as a bounded static `index.html` bundle | D |
@@ -227,6 +228,12 @@ Read the [extension admission](extensions.md#extension-admission) ladder and the
 guard [`public_contract_two_domain_test.go`](../../server/internal/archguard/public_contract_two_domain_test.go).
 Every new stable SDK method, hub RPC, permission scope or contribution key must be registered
 in `two_domain.txt` with production consumers in two independent domains; the frozen
-`public_contract.txt` only shrinks. Single-domain needs reuse an existing point or a
+`public_contract.txt` only shrinks. The scan also covers SDK surface declared in Go without a
+schema entry: `Program` methods that return `Program` (for example `WithScopedMemory`) and
+exported `sdk/go/ext` string constants ending in `Method` (for example `memory.retain`); schema
+declarations stay canonical. A namespace registered to a handler function that dispatches the
+method name inside its body (`ext.DeployNamespace: v.handleDeploy`) counts too; registering the
+namespace without dispatching the method, or a one-call forwarding shell, does not. Contracts with only one production domain live in the shrinking
+`single_consumer_contract.txt` until a second domain registers them. Single-domain needs reuse an existing point or a
 Core-approved controlled seam that adds no new guarded stable contract, with the business
 logic in the extension and a promotion/removal plan.

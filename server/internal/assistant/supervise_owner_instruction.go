@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -109,6 +110,9 @@ func (s *Service) updateOwnerWork(ctx context.Context, id string, change func(*S
 	b.writeMu.Lock()
 	defer b.writeMu.Unlock()
 
+	if err := s.todos.warm(ctx, id); err != nil {
+		return err
+	}
 	t, ok := s.todoNow(id)
 	if !ok || t.Supervision == nil {
 		return nil
@@ -118,7 +122,7 @@ func (s *Service) updateOwnerWork(ctx context.Context, id string, change func(*S
 		return nil
 	}
 	if st := s.supervisionDB(); st != nil && s.todoDB() != nil {
-		if err := st.PutTodoSupervision(ctx, v.row(id)); err != nil {
+		if err := records.SaveReviews(ctx, st, v.row(id), &v.Reviews); err != nil {
 			return err
 		}
 	}
@@ -130,7 +134,7 @@ func (s *Service) updateOwnerWork(ctx context.Context, id string, change func(*S
 		}
 		cur.Supervision = next
 	}
-	s.todos.mu.Unlock()
+	s.todos.unlockMutated(id)
 	s.todosChanged(ctx)
 	return nil
 }

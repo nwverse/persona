@@ -19,6 +19,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/telemetry"
 	"github.com/nwverse/persona/server/internal/webasset"
 )
 
@@ -88,7 +90,7 @@ func webFromWithIdentity(dir string, embedded fs.FS, identity func(*http.Request
 		}
 		name := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
 		file := name
-		asset, hidden := strings.HasPrefix(name, "assets/"), strings.HasPrefix(path.Base(name), ".")
+		asset, hidden := strings.HasPrefix(name, "assets/"), httpauth.HasHiddenPathSegment(name)
 		extensionZip := name == "browser-extension.zip"
 		kept := asset || name == webasset.Licenses // a file the build may keep gzipped (webasset.Precompressible)
 		// In the built-in copy an asset's .gz is how another asset is stored, never a file of its own (Vite makes none);
@@ -97,9 +99,9 @@ func webFromWithIdentity(dir string, embedded fs.FS, identity func(*http.Request
 		storedForm := builtIn && (asset && strings.HasSuffix(name, webasset.Suffix) || name == webasset.Licenses+webasset.Suffix) ||
 			asset && strings.HasSuffix(name, webasset.BrotliSuffix)
 		stored := false // file is kept as file + webasset.Suffix
-		if name == "" || hidden || storedForm || !isFile(site, name) {
+		if name == "" || hidden || storedForm || !httpauth.IsStaticFile(site, name) {
 			switch {
-			case builtIn && kept && !hidden && !storedForm && isFile(site, name+webasset.Suffix):
+			case builtIn && kept && !hidden && !storedForm && httpauth.IsStaticFile(site, name+webasset.Suffix):
 				stored = true
 			case asset || extensionZip: // missing downloads and hashed assets are not app routes
 				http.NotFound(w, r)
@@ -250,12 +252,6 @@ func setETag(w http.ResponseWriter, r *http.Request, tag string, size int64, nam
 		tag = "W/" + tag
 	}
 	w.Header().Set("ETag", tag)
-}
-
-// isFile: name is in site and not a directory.
-func isFile(site fs.FS, name string) bool {
-	st, err := fs.Stat(site, name)
-	return err == nil && !st.IsDir()
 }
 
 // serveStored serves the file name that site keeps as name + webasset.Suffix. A request gzipResponses would
@@ -413,7 +409,10 @@ func serveIndex(w http.ResponseWriter, r *http.Request, site fs.FS, builtIn bool
 		mod = st.ModTime()
 	}
 	w.Header().Add("Vary", "X-Forwarded-Prefix")
-	prefix := forwardedPrefix(r)
+	if telemetry.EnvelopesOn() { // the web app's Sentry SDK may profile its own page (docs/web/web.md "Sentry SDK")
+		w.Header().Set("Document-Policy", "js-profiling")
+	}
+	prefix := webasset.ForwardedPrefix(r)
 	body := withBase(b, prefix)
 	if identity != nil {
 		w.Header().Add("Vary", "Accept-Language")
@@ -434,35 +433,6 @@ func serveIndex(w http.ResponseWriter, r *http.Request, site fs.FS, builtIn bool
 		}
 	}
 	http.ServeContent(w, r, "index.html", mod, bytes.NewReader(body))
-}
-
-// maxPrefix bounds X-Forwarded-Prefix: a proxy's sub-path is a few short segments.
-const maxPrefix = 256
-
-// forwardedPrefix is the sub-path a reverse proxy serves the hub under, from its X-Forwarded-Prefix ("/persona",
-// trailing slashes dropped), or "" at the root. Only plain path segments count: no dot segments, nothing that could
-// leave the attribute (quotes, angle brackets, spaces, control characters, percent escapes); anything else is ignored.
-func forwardedPrefix(r *http.Request) string {
-	v := r.Header.Get("X-Forwarded-Prefix")
-	if v == "" || len(v) > maxPrefix || v[0] != '/' {
-		return ""
-	}
-	p := strings.TrimRight(v, "/")
-	if p == "" {
-		return ""
-	}
-	for _, seg := range strings.Split(p[1:], "/") {
-		if seg == "" || seg == "." || seg == ".." {
-			return ""
-		}
-		for i := 0; i < len(seg); i++ {
-			c := seg[i]
-			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.' || c == '~') {
-				return ""
-			}
-		}
-	}
-	return p
 }
 
 // baseTag is index.html's <base> as web/index.html writes it (and Vite keeps it).

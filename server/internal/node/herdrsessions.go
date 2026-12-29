@@ -12,34 +12,20 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Blocked named herdr sessions (#14898, node.configure herdr_sessions_blocked, nodeproto.HerdrSessionsBlocked):
-// named herdr sessions (`herdr --session <name>`) kept out of Persona on this computer.
-//
-// When a named session is blocked:
-// - herdrHost skips it in session discovery, snapshots, workspaces, lookups, and event streams;
-// - hooks, standby replay, Claude Code plugin permissions, outside Claude process scans, Codex process/rollout scans,
-//   and runtime rows carrying that session are skipped, and their session IDs are mapped to the session name so their
-//   transcripts on disk do not fall through to the offline list either;
-// - unblocking a session name immediately restores both live driving and remembered session IDs;
-// - the assistant's own conversations and kept sessions remain exempt.
-
-const (
-	blockedHerdrSessionsFile = "herdr-sessions-blocked.json"
-	maxHerdrBlockedIDs       = 2000
-)
-
-type blockedHerdrSessionsDisk struct {
-	Blocked  []string          `json:"blocked"`
-	Sessions map[string]string `json:"sessions,omitempty"`
-}
+// Blocked named herdr sessions (#14898, node.configure herdr_sessions_blocked) stay out of Persona; the disk
+// codec/trimming/filtering are in termhost/herdr/blocked_sessions.go. This file keeps Node state, stream teardown
+// and the herdr.sessions.list RPC; blocked panes are skipped and their IDs remembered so transcripts stay off the
+// offline list; assistant and kept sessions are exempt.
 
 // setBlockedHerdrSessions applies the hub's blocked named herdr sessions list.
 func (n *Node) setBlockedHerdrSessions(names []string) {
 	clean := proto.CleanBlockedHerdrSessions(names)
 	n.mu.Lock()
+	v := n.panes.View()
 	before := n.herdrSessionsBlocked
 	newlyBlocked := map[string]bool{}
 	for _, name := range clean {
@@ -47,23 +33,22 @@ func (n *Node) setBlockedHerdrSessions(names []string) {
 			newlyBlocked[name] = true
 		}
 	}
-	// Remember live sessions currently bound to newly blocked named herdr sessions so their transcripts on disk do not
-	// immediately fall through to the offline list once herdrHost stops listing their panes.
+	// Remember live sessions bound to newly blocked named sessions so their on-disk transcripts do not fall through to the offline list once herdrHost stops listing their panes.
 	if len(newlyBlocked) > 0 {
 		if n.herdrBlockedIDs == nil {
 			n.herdrBlockedIDs = map[string]string{}
 		}
-		for sid, a := range n.agents {
+		for sid, a := range v.Agents() {
 			if sess := n.paneHerdrSession(a.PaneID); newlyBlocked[sess] {
 				n.herdrBlockedIDs[sid] = sess
 			}
 		}
-		for pane, sid := range n.panes {
+		for pane, sid := range v.All() {
 			if sess := n.paneHerdrSession(pane); newlyBlocked[sess] && sid != "" {
 				n.herdrBlockedIDs[sid] = sess
 			}
 		}
-		trimHerdrBlockedIDsLocked(n.herdrBlockedIDs)
+		termherdr.TrimBlockedIDs(n.herdrBlockedIDs)
 	}
 	n.herdrSessionsBlocked = clean
 	changed := !slices.Equal(before, clean)
@@ -97,6 +82,7 @@ func (n *Node) syncHerdrHostBlocked() {
 
 func (n *Node) endBlockedHerdrStreams(blocked map[string]bool) {
 	n.mu.Lock()
+	v := n.panes.View()
 	var toEnd []struct {
 		id string
 		s  *termStream
@@ -105,7 +91,7 @@ func (n *Node) endBlockedHerdrStreams(blocked map[string]bool) {
 		sess := ""
 		if pane, ok := strings.CutPrefix(id, "pane:"); ok {
 			sess = n.paneHerdrSession(pane)
-		} else if a, ok := n.agents[id]; ok {
+		} else if a, ok := v.AgentOK(id); ok {
 			sess = n.paneHerdrSession(a.PaneID)
 		} else if mapped := n.herdrBlockedIDs[id]; mapped != "" {
 			sess = mapped
@@ -120,9 +106,7 @@ func (n *Node) endBlockedHerdrStreams(blocked map[string]bool) {
 	}
 	n.mu.Unlock()
 	for _, item := range toEnd {
-		item.s.mu.Lock()
-		control := item.s.ctl != nil
-		item.s.mu.Unlock()
+		control := item.s.Driver() != nil
 		n.stopTermStream(item.s)
 		if n.peer != nil {
 			_ = n.peer.Notify("terminal.end", map[string]any{
@@ -180,14 +164,13 @@ func (n *Node) noteHerdrSessionID(sid, sess string) {
 		return
 	}
 	n.herdrBlockedIDs[sid] = sess
-	trimHerdrBlockedIDsLocked(n.herdrBlockedIDs)
+	termherdr.TrimBlockedIDs(n.herdrBlockedIDs)
 	n.mu.Unlock()
 	n.saveBlockedHerdrSessions()
 	forgetOfflineScan()
 }
 
-// herdrSessionIDBlocked reports whether session sid is known to belong to a currently blocked named herdr session,
-// preserving exemptions for assistant conversations and kept sessions.
+// herdrSessionIDBlocked reports whether sid belongs to a currently blocked named herdr session, preserving assistant/kept exemptions.
 func (n *Node) herdrSessionIDBlocked(sid string) bool {
 	if sid == "" {
 		return false
@@ -223,44 +206,24 @@ func (n *Node) claudeProcHerdrSession(c claudeProc) string {
 	return herdr.EnvSession(func(name string) string { return env[name] })
 }
 
-func trimHerdrBlockedIDsLocked(m map[string]string) {
-	if len(m) <= maxHerdrBlockedIDs {
-		return
-	}
-	for k := range m {
-		delete(m, k)
-		if len(m) <= maxHerdrBlockedIDs {
-			return
-		}
-	}
-}
-
 func (n *Node) loadBlockedHerdrSessions() {
 	if n.dir == "" {
 		return
 	}
-	b, err := os.ReadFile(filepath.Join(n.dir, blockedHerdrSessionsFile))
+	b, err := os.ReadFile(filepath.Join(n.dir, termherdr.BlockedSessionsFile))
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			n.logger.Printf("blocked herdr sessions: %v", err)
 		}
 		return
 	}
-	var disk blockedHerdrSessionsDisk
+	var disk termherdr.BlockedSessionsDisk
 	if err := json.Unmarshal(b, &disk); err != nil {
 		n.logger.Printf("blocked herdr sessions: %v", err)
 		return
 	}
 	n.mu.Lock()
-	n.herdrSessionsBlocked = proto.CleanBlockedHerdrSessions(disk.Blocked)
-	if len(disk.Sessions) > 0 {
-		n.herdrBlockedIDs = make(map[string]string, len(disk.Sessions))
-		for sid, sess := range disk.Sessions {
-			if name, ok := proto.CleanHerdrSessionName(sess); ok && sid != "" {
-				n.herdrBlockedIDs[sid] = name
-			}
-		}
-	}
+	n.herdrSessionsBlocked, n.herdrBlockedIDs = termherdr.CleanBlockedDisk(disk)
 	n.mu.Unlock()
 }
 
@@ -269,7 +232,7 @@ func (n *Node) saveBlockedHerdrSessions() {
 		return
 	}
 	n.mu.Lock()
-	disk := blockedHerdrSessionsDisk{
+	disk := termherdr.BlockedSessionsDisk{
 		Blocked:  slices.Clone(n.herdrSessionsBlocked),
 		Sessions: make(map[string]string, len(n.herdrBlockedIDs)),
 	}
@@ -281,22 +244,16 @@ func (n *Node) saveBlockedHerdrSessions() {
 		disk.Blocked = []string{}
 	}
 	b, _ := json.Marshal(disk)
-	if err := writeFileAtomic(filepath.Join(n.dir, blockedHerdrSessionsFile), b); err != nil {
+	if err := writeFileAtomic(filepath.Join(n.dir, termherdr.BlockedSessionsFile), b); err != nil {
 		n.logger.Printf("blocked herdr sessions: %v", err)
 	}
 }
 
-// The herdr.sessions.list node RPC: configurable named herdr sessions on this computer (#14898). Not bound to a
-// session, so it is answered from the method table (node_methods.go), not a case in Node.handleMethod.
+// The herdr.sessions.list node RPC: configurable named sessions on this computer (#14898), answered from the method table (node_methods.go), not Node.handleMethod.
 func init() { nodeRPC("herdr.sessions.list", (*Node).listHerdrSessions) }
 
-// listHerdrSessions answers the herdr.sessions.list node RPC: every configurable named herdr session known to herdr on
-// this computer (excluding default and persona-* data-directory sessions), sorted by name. It takes no params.
+// listHerdrSessions answers herdr.sessions.list: every configurable named herdr session (excluding default and persona-* data-dir sessions), sorted by name; no params.
 func (n *Node) listHerdrSessions(ctx context.Context, _ json.RawMessage) (any, error) {
-	type item struct {
-		Name    string `json:"name"`
-		Running bool   `json:"running"`
-	}
 	var c *herdr.Client
 	if n.hosts != nil {
 		if h, ok := n.hosts.Get(host.Herdr).(*herdrHost); ok && h.Client() != nil {
@@ -312,25 +269,10 @@ func (n *Node) listHerdrSessions(ctx context.Context, _ json.RawMessage) (any, e
 	if err != nil {
 		return nil, err
 	}
-	out := make([]item, 0, len(infos))
+	names := make([]termherdr.NamedSessionInfo, 0, len(infos))
 	for _, info := range infos {
-		if info.Default || herdr.IsOwnSession(info.Name) {
-			continue
-		}
-		name, ok := proto.CleanHerdrSessionName(info.Name)
-		if !ok {
-			continue
-		}
-		out = append(out, item{Name: name, Running: info.Running})
+		names = append(names, termherdr.NamedSessionInfo{Name: info.Name, Default: info.Default, Running: info.Running})
 	}
-	slices.SortFunc(out, func(a, b item) int {
-		if a.Name < b.Name {
-			return -1
-		}
-		if a.Name > b.Name {
-			return 1
-		}
-		return 0
-	})
+	out := termherdr.FilterNamedSessions(names, herdr.IsOwnSession)
 	return map[string]any{"sessions": out}, nil
 }

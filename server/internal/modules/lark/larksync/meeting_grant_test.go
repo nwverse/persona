@@ -108,11 +108,11 @@ func TestAskOwnerOneAuthorizationBindsWithoutSync(t *testing.T) {
 
 	told := make(chan struct{}, 2)
 	tell := func() { told <- struct{}{} }
-	link, err := w.svc.AskOwner(ctx, "ou_owner", MeetingScope, tell)
+	link, err := w.svc.AskOwner(ctx, "ou_owner", [][]string{{MeetingScope}}, tell)
 	if err != nil || link != "https://accounts.example.com/device?code=UC" {
 		t.Fatalf("AskOwner = %q, %v", link, err)
 	}
-	link2, err := w.svc.AskOwner(ctx, "ou_owner", MeetingScope, tell)
+	link2, err := w.svc.AskOwner(ctx, "ou_owner", [][]string{{MeetingScope}}, tell)
 	if err != nil || link2 != link {
 		t.Fatalf("second AskOwner = %q, %v; want the same page", link2, err)
 	}
@@ -165,7 +165,7 @@ func TestAskOwnerKeepsTheSyncsScopes(t *testing.T) {
 	var begun atomic.Int32
 	var scopes []string
 	w.svc.userAuth = &countingUserAuth{fakeUserAuth: w.ua, begun: &begun, scopes: &scopes}
-	if _, err := w.svc.AskOwner(ctx, "ou_owner", MeetingScope, nil); err != nil {
+	if _, err := w.svc.AskOwner(ctx, "ou_owner", [][]string{{MeetingScope}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Contains(scopes, MeetingScope) || !slices.Contains(scopes, scopeOffline) {
@@ -187,7 +187,7 @@ func TestAskOwnerWithoutDeviceFlow(t *testing.T) {
 	w.ua.mu.Lock()
 	w.ua.deviceErr = &larksyncwire.Error{Kind: larksyncwire.ErrKindOther, Op: "device", Msg: "not offered"}
 	w.ua.mu.Unlock()
-	if link, err := w.svc.AskOwner(context.Background(), "ou_owner", MeetingScope, nil); err == nil || link != "" {
+	if link, err := w.svc.AskOwner(context.Background(), "ou_owner", [][]string{{MeetingScope}}, nil); err == nil || link != "" {
 		t.Fatalf("AskOwner = %q, %v; want an error", link, err)
 	}
 	w.svc.ownerMu.Lock()
@@ -222,10 +222,12 @@ func (c *countingUserAuth) DeviceBegin(ctx context.Context, app larksyncwire.App
 // The extension manager finds the owner's grant by these methods (extmgr ownerGrants).
 var _ interface {
 	OwnerToken(ctx context.Context, ownerOpenID, scope, refused string) (string, bool, error)
-	AskOwner(ctx context.Context, ownerOpenID, scope string, done func()) (string, error)
+	AskOwner(ctx context.Context, ownerOpenID string, sets [][]string, done func()) (string, error)
 	AwaitOwner(ctx context.Context, ownerOpenID string, done func()) bool
 	CanAskOwner(ctx context.Context) bool
-	OwnerAskLink(ctx context.Context, ownerOpenID, scope string) (string, bool)
+	CanAskOwnerInBrowser(ctx context.Context) bool
+	AskOwnerInBrowser(ctx context.Context, ownerOpenID, redirect string, sets [][]string) (string, error)
+	OwnerAskLink(ctx context.Context, ownerOpenID string, sets [][]string) (string, bool)
 } = (*Service)(nil)
 
 // newOwnerWorld is a service world whose device authorizations are polled every few milliseconds and counted.
@@ -252,7 +254,7 @@ func TestAskOwnerAsksOnlyTheOwnersScopes(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.svc.AskOwner(t.Context(), "ou_owner", MeetingScope, nil); err != nil {
+	if _, err := w.svc.AskOwner(t.Context(), "ou_owner", [][]string{{MeetingScope}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(*scopes, []string{MeetingScope, scopeOffline}) {
@@ -269,7 +271,7 @@ func TestAskOwnerRefusesAnotherAccountsGrant(t *testing.T) {
 		RefreshToken: "ref-other", ExpiresAt: w.now().Add(2 * time.Hour), OpenID: "ou_colleague", TenantKey: "t1"}}}
 	w.ua.mu.Unlock()
 	var told atomic.Int32
-	if _, err := w.svc.AskOwner(t.Context(), "ou_owner", MeetingScope, func() { told.Add(1) }); err != nil {
+	if _, err := w.svc.AskOwner(t.Context(), "ou_owner", [][]string{{MeetingScope}}, func() { told.Add(1) }); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "the authorization to end", func() bool {
@@ -294,10 +296,10 @@ func TestAskOwnerStopsWithTheLastMeeting(t *testing.T) {
 	w, begun, _, polls := newOwnerWorld(t)
 	first, endFirst := context.WithCancel(t.Context())
 	second, endSecond := context.WithCancel(t.Context())
-	if _, err := w.svc.AskOwner(first, "ou_owner", MeetingScope, nil); err != nil {
+	if _, err := w.svc.AskOwner(first, "ou_owner", [][]string{{MeetingScope}}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.svc.AskOwner(second, "ou_owner", MeetingScope, nil); err != nil {
+	if _, err := w.svc.AskOwner(second, "ou_owner", [][]string{{MeetingScope}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if begun.Load() != 1 {
@@ -329,7 +331,7 @@ func TestAwaitOwnerAfterARestart(t *testing.T) {
 	w, begun, _, _ := newOwnerWorld(t)
 	w.svc.ownerPoll = time.Hour // the first hub never gets to poll
 	before, stop := context.WithCancel(t.Context())
-	link, err := w.svc.AskOwner(before, "ou_owner", MeetingScope, nil)
+	link, err := w.svc.AskOwner(before, "ou_owner", [][]string{{MeetingScope}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -372,11 +374,11 @@ func TestAwaitOwnerAfterARestart(t *testing.T) {
 func TestAskOwnerReplacesOneAboutToRunOut(t *testing.T) {
 	w, begun, _, _ := newOwnerWorld(t)
 	w.svc.ownerPoll = time.Hour
-	if _, err := w.svc.AskOwner(t.Context(), "ou_owner", MeetingScope, nil); err != nil {
+	if _, err := w.svc.AskOwner(t.Context(), "ou_owner", [][]string{{MeetingScope}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	w.advance(3*time.Minute + time.Second) // the fake's authorizations last 300 s: 119 s left, under two minutes
-	if _, err := w.svc.AskOwner(t.Context(), "ou_owner", MeetingScope, nil); err != nil {
+	if _, err := w.svc.AskOwner(t.Context(), "ou_owner", [][]string{{MeetingScope}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if begun.Load() != 2 {
@@ -452,7 +454,7 @@ func waitFor(t *testing.T, what string, ok func() bool) {
 func TestAskOwnerJoinWhileTheLastOtherMeetingEnds(t *testing.T) {
 	w, _, _, _ := newOwnerWorld(t)
 	first, endFirst := context.WithCancel(t.Context())
-	if _, err := w.svc.AskOwner(first, "ou_owner", MeetingScope, nil); err != nil {
+	if _, err := w.svc.AskOwner(first, "ou_owner", [][]string{{MeetingScope}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	waiters := func() int {
@@ -493,5 +495,147 @@ func TestAskOwnerJoinWhileTheLastOtherMeetingEnds(t *testing.T) {
 	case <-told:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the meeting that joined was never told the grant came in")
+	}
+}
+
+type openSecretHookHost struct {
+	*fakeHost
+	onOpen func()
+	once   atomic.Bool
+}
+
+func (h *openSecretHookHost) OpenSecret(sealed string) (string, error) {
+	if h.onOpen != nil && h.once.CompareAndSwap(false, true) {
+		h.onOpen()
+	}
+	return h.fakeHost.OpenSecret(sealed)
+}
+
+// A restarted joinOwnerAsk that read a persisted pending authorization before a newer AskOwner replaced it must join
+// the newer live authorization instead of clobbering s.ownerAsk back to the stale persisted one.
+func TestJoinOwnerAskDoesNotClobberNewerAsk(t *testing.T) {
+	w, auth := newTwoCodeWorld(t)
+	w.svc.ownerPoll = time.Hour
+	before, stop := context.WithCancel(t.Context())
+	oldLink, err := w.svc.AskOwner(before, "ou_owner", [][]string{{MeetingScope}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	waitFor(t, "the first hub's polling to stop", func() bool {
+		w.svc.ownerMu.Lock()
+		defer w.svc.ownerMu.Unlock()
+		return w.svc.ownerAsk == nil
+	})
+
+	calTold := make(chan struct{}, 1)
+	meetTold := make(chan struct{}, 1)
+	var newLink string
+	var askErr error
+	hook := &openSecretHookHost{fakeHost: w.host}
+	again := NewService(hook)
+	again.userAuth, again.now, again.ownerPoll = auth, w.now, 5*time.Millisecond
+	w.ua.openedScopes = calendarAskSets[1]
+	hook.onOpen = func() {
+		w.advance(time.Second)
+		newLink, askErr = again.AskOwner(t.Context(), "ou_owner", calendarAskSets, func() { calTold <- struct{}{} })
+	}
+
+	gotLink, ok := again.joinOwnerAsk(t.Context(), "ou_owner", [][]string{{MeetingScope}}, func() { meetTold <- struct{}{} }, 0)
+	if askErr != nil {
+		t.Fatalf("concurrent AskOwner failed: %v", askErr)
+	}
+	if !ok || gotLink != newLink || newLink == oldLink {
+		t.Fatalf("joinOwnerAsk = %q (%v), want newer ask %q (old %q)", gotLink, ok, newLink, oldLink)
+	}
+	if calLink, ok := again.OwnerAskLink(t.Context(), "ou_owner", calendarAskSets); !ok || calLink != newLink {
+		t.Fatalf("OwnerAskLink(calendar) = %q (%v), want %q (live ownerAsk was clobbered)", calLink, ok, newLink)
+	}
+	if n := auth.pollsOf("device_1"); n != 0 {
+		t.Fatalf("stale device_1 was polled %d times", n)
+	}
+	auth.complete("device_2")
+	for name, ch := range map[string]chan struct{}{"calendar": calTold, "meeting": meetTold} {
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("the %s waiter was never notified when the newer authorization completed", name)
+		}
+	}
+}
+
+// AwaitOwner must serialize with AskOwner via ownerBegin so restart recovery cannot race past an in-flight AskOwner
+// replacement and resurrect the stale persisted authorization.
+func TestAwaitOwnerSerializesWithAskOwner(t *testing.T) {
+	w, auth := newTwoCodeWorld(t)
+	w.svc.ownerPoll = time.Hour
+	before, stop := context.WithCancel(t.Context())
+	if _, err := w.svc.AskOwner(before, "ou_owner", [][]string{{MeetingScope}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	waitFor(t, "the first hub's polling to stop", func() bool {
+		w.svc.ownerMu.Lock()
+		defer w.svc.ownerMu.Unlock()
+		return w.svc.ownerAsk == nil
+	})
+
+	reading, release := make(chan struct{}), make(chan struct{})
+	heldAuth := &heldScopeListAuth{twoCodeAuth: auth, reading: reading, release: release}
+	w.ua.openedScopes = calendarAskSets[1]
+	again := NewService(w.host)
+	again.userAuth, again.now, again.ownerPoll = heldAuth, w.now, 5*time.Millisecond
+
+	calTold := make(chan struct{}, 1)
+	meetTold := make(chan struct{}, 1)
+	type askResult struct {
+		link string
+		err  error
+	}
+	askDone := make(chan askResult, 1)
+	go func() {
+		link, err := again.AskOwner(t.Context(), "ou_owner", calendarAskSets, func() { calTold <- struct{}{} })
+		askDone <- askResult{link: link, err: err}
+	}()
+	select {
+	case <-reading:
+	case <-time.After(5 * time.Second):
+		t.Fatal("AskOwner never reached scope selection")
+	}
+
+	awaitDone := make(chan bool, 1)
+	go func() {
+		awaitDone <- again.AwaitOwner(t.Context(), "ou_owner", func() { meetTold <- struct{}{} })
+	}()
+
+	select {
+	case <-awaitDone:
+		close(release)
+		<-askDone
+		t.Fatal("AwaitOwner completed while AskOwner still held ownerBegin")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+	res := <-askDone
+	if res.err != nil {
+		t.Fatalf("AskOwner failed: %v", res.err)
+	}
+	if ok := <-awaitDone; !ok {
+		t.Fatal("AwaitOwner returned false after AskOwner established the replacement authorization")
+	}
+	if calLink, ok := again.OwnerAskLink(t.Context(), "ou_owner", calendarAskSets); !ok || calLink != res.link {
+		t.Fatalf("OwnerAskLink(calendar) = %q (%v), want %q", calLink, ok, res.link)
+	}
+	if n := auth.pollsOf("device_1"); n != 0 {
+		t.Fatalf("stale device_1 was polled %d times", n)
+	}
+	auth.complete("device_2")
+	for name, ch := range map[string]chan struct{}{"calendar": calTold, "meeting": meetTold} {
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("the %s waiter was never notified when the replacement authorization completed", name)
+		}
 	}
 }

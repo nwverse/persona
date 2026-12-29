@@ -29,7 +29,8 @@ import { navigate } from "../../lib/router";
 import { isResumed } from "../../lib/reconnect";
 import { appSocketReady, onAppSocket, onHubEvent, useStore } from "../../lib/store";
 import { wideView } from "../../lib/code-view";
-import { evalBindableBoolean, evaluateActionValues } from "../../lib/view-expr";
+import { evalBindableBoolean } from "../../lib/view-expr";
+import { evaluateActionValues } from "../../lib/view-expr-data";
 import { runCopyAction } from "../../lib/extension-copy";
 import { composerKey, isFormStackView, refreshedEdits, RefreshAnchor, resolveViewBindings, useExtensionModel } from "../extensions/extension-refresh";
 import { ExtensionSheet } from "../extensions/ExtensionSheet";
@@ -248,7 +249,7 @@ export function ExtensionUI({ client, manager, webBundlePlace, onFullViewport, .
   );
 }
 
-function ExtensionView({ remember, target, partition, ...props }: ExtensionUIProps & { target?: string; partition: string }) {
+function ExtensionView({ remember, target, partition, onView: onViewProp, ...props }: ExtensionUIProps & { target?: string; partition: string }) {
   const supported = useStore((s) => canTryUIStream(s.features));
   const known = useStore((s) => s.features.length > 0);
   const group = useStore((s) => s.mesh?.find((h) => h.self)?.hub_id) ?? (typeof location !== "undefined" ? location.origin : "offline");
@@ -293,7 +294,8 @@ function ExtensionView({ remember, target, partition, ...props }: ExtensionUIPro
   const placeholder = kept ? <KeptView view={kept.view} native={Boolean(kept.key.native)} compact={props.compact} bare={props.bare} title={props.title} onWide={props.onWide} onTitle={props.onTitle} /> : undefined;
   const onView = useCallback((view: UIView, version: number, manager?: string, ui = page.ui, native = false) => {
     if (remember || view.no_cache) keepView({ ...page, ui, version, manager, ...(native ? { native: true } : {}) }, view, scope, rememberState);
-  }, [page, scope, remember, rememberState]);
+    onViewProp?.(view, version, manager, ui, native);
+  }, [page, scope, remember, rememberState, onViewProp]);
   const onRememberedStateFailed = useCallback((manager?: string) => {
     if (!rememberState) return;
     const mgr = manager ?? target;

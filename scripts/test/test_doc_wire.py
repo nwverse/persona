@@ -164,6 +164,20 @@ def feature_appends(sources):
     return found
 
 
+def imported_package(package, qualifier):
+    """The directory under server/internal that package's non-test files import as qualifier (the import path's last
+    element, or the name written before it), so pkg.Name finds a package that is not directly under server/internal
+    (#35646 put sessioncache under hub). Without such an import, the directory server/internal/<qualifier>."""
+    spec = re.compile(r'^\s*(?:(\w+)\s+)?"github\.com/nwverse/persona/' + INTERNAL + r'/([\w./-]+)"', re.M)
+    for source in sorted((ROOT / INTERNAL / package).glob("*.go")):
+        if source.name.endswith("_test.go"):
+            continue
+        for alias, path in spec.findall(source.read_text()):
+            if (alias or path.rsplit("/", 1)[-1]) == qualifier:
+                return path
+    return qualifier
+
+
 def resolve(element, package):
     """The value of a string or integer literal, or of a constant (Name in package, or pkg.Name) defined in a
     non-test file of that package under server/internal, followed through constants defined as other constants."""
@@ -172,7 +186,8 @@ def resolve(element, package):
     if element.isdigit():
         return int(element)
     if "." in element:
-        package, element = element.split(".", 1)
+        qualifier, element = element.split(".", 1)
+        package = imported_package(package, qualifier)
     if not re.fullmatch(r"[A-Za-z_]\w*", element):
         raise AssertionError(f"cannot resolve {element!r}: not a literal or a constant name")
     # `Name = value` or `const Name type = value` at the start of a line: a constant, alone or in a const ( … ) group.
@@ -193,6 +208,8 @@ def local_slice(body, name, opening):
     name (a second :=, `name = nil`, an append to another slice, a spread, an element written) cannot be read and
     fails."""
     values, declared = [], 0
+    ranged = {variable: split_arguments(elements) for variable, elements in re.findall(
+        r"\bfor\s+(?:\w+\s*,\s*)?(\w+)\s*:?=\s*range\s+\[\]string\{([^\n]*)\}", body)}
     left = r"(?<![\w.])" + re.escape(name)
     if re.search(left + r"\s*\[[^\n]*?\]\s*=(?!=)|" + left + r"\s*,[^\n]*?:?=(?!=)|,\s*" + re.escape(name) +
                  r"\s*:?=(?!=)", body):
@@ -212,7 +229,8 @@ def local_slice(body, name, opening):
         if not arguments or arguments[0] != name or any(a.endswith("...") for a in arguments):
             raise AssertionError(f"{opening!r}: {name} = append({', '.join(arguments)}) cannot be read: append each "
                                  f"value to {name} as a constant or a string")
-        values += arguments[1:]
+        for argument in arguments[1:]:
+            values += ranged.get(argument, [argument])
     if declared != 1:
         raise AssertionError(f"{opening!r} returns {name}, declared {declared} times as := []string{{…}}: it cannot "
                              "be read")
@@ -261,7 +279,10 @@ def returned_subpackage(package, qualifier, function):
     moved into a focused subpackage (e.g. taskcaps.Features) so the doc coverage still reads every capability name."""
     directory = ROOT / INTERNAL / package / qualifier
     if not directory.is_dir():
-        raise AssertionError(f"no subpackage {package}/{qualifier} for {qualifier}.{function}")
+        directory = ROOT / INTERNAL / imported_package(package, qualifier)
+    if not directory.is_dir():
+        raise AssertionError(f"no subpackage {package}/{qualifier} or {imported_package(package, qualifier)} "
+                             f"for {qualifier}.{function}")
     signature = re.compile(r"func\s+" + re.escape(function) + r"\([^)]*\)\s*\[\]string\s*\{")
     for source in sorted(directory.glob("*.go")):
         if source.name.endswith("_test.go"):
@@ -300,10 +321,22 @@ def appended(code, function, package):
         for argument in arguments[1:]:
             spread = re.fullmatch(r"h\.(\w+)\(\)\.\.\.", argument)
             all_mgrs = re.fullmatch(r"h\.allManagersFeature\((.+)\)\.\.\.", argument)
+            concat = re.fullmatch(r"slices\.Concat\((.+)\)\.\.\.", argument)
+            qualified = re.fullmatch(r"([A-Za-z_]\w*)\.([A-Za-z_]\w*)\([^()]*\)\.\.\.", argument)
             if spread:
                 found |= returned(package, spread.group(1))
             elif all_mgrs:
                 found |= {resolve(el, package) for el in split_arguments(all_mgrs.group(1))}
+            elif concat:
+                for element in split_arguments(concat.group(1)):
+                    method = re.fullmatch(r"h\.(\w+)\(\)", element)
+                    found |= returned(package, method.group(1)) if method else {resolve(element, package)}
+            elif qualified:
+                # The generic ManagerFeatures rule derives its catalog from the assistantwire declaration table,
+                # which manager_feature_declarations() reads directly; its runtime body is not a static name list.
+                if qualified.group(1) == "assistantwire" and qualified.group(2) == "ManagerFeatures":
+                    continue
+                found |= returned_subpackage(package, qualified.group(1), qualified.group(2))
             elif argument not in ranged:
                 found.add(resolve(argument, package))
     return found
@@ -427,13 +460,27 @@ def documented_features():
     return documented
 
 
+def manager_feature_declarations():
+    """The Feature names in assistantwire's manager-feature declaration table. The Hub derives these at run time,
+    so the static flag catalog the protocol docs describe is read from the table rather than the derivation body."""
+    path = ROOT / INTERNAL / "assistantwire" / "manager_features.go"
+    if not path.exists():
+        return set()
+    code = path.read_text()
+    found = set()
+    for match in re.finditer(r"\bFeature\s*:\s*([A-Za-z_]\w*)", code):
+        found.add(resolve(match.group(1), "assistantwire"))
+    return found
+
+
 def features():
     """proto.Features (its literal, and the flags the domains' files append to it) and every feature the hub's
     features() appends to them (those the managers report at run time aside)."""
     proto = {p.name: p.read_text() for p in (ROOT / INTERNAL / "proto").glob("*.go") if not p.name.endswith("_test.go")}
     written = slice_elements(proto["proto.go"], "Features") + feature_appends(proto)
     found = {resolve(element, "proto") for element in written}
-    return found | appended(read(f"{INTERNAL}/hub/extensions_link.go"), "func (h *Hub) features() []string {", "hub")
+    return (found | appended(read(f"{INTERNAL}/hub/extensions_link.go"), "func (h *Hub) features() []string {", "hub")
+            | manager_feature_declarations())
 
 
 def points():
@@ -550,6 +597,26 @@ class ParserTests(unittest.TestCase):
                 for unknown in ("featureT", "featureZ", "h.more()"):
                     with self.assertRaises(AssertionError):
                         resolve(unknown, "hub")
+
+    def test_resolve_follows_the_import_to_a_subpackage(self):
+        # #35646: hub's alias of a constant in server/internal/hub/sessioncache, not server/internal/sessioncache. The
+        # import decides, even with a same-named package directly under server/internal; an alias names it too.
+        with tempfile.TemporaryDirectory(prefix="doc-wire-") as directory:
+            root = Path(directory)
+            for package in ("hub/sessioncache", "hub/other", "sessioncache"):
+                (root / INTERNAL / package).mkdir(parents=True)
+            (root / INTERNAL / "hub/a.go").write_text(
+                'package hub\n\nimport (\n\t"github.com/nwverse/persona/server/internal/hub/sessioncache"\n'
+                '\tsc2 "github.com/nwverse/persona/server/internal/hub/other"\n)\n\n'
+                'const (\n\tfeatureS = sessioncache.FeatureS\n\tfeatureO = sc2.FeatureO\n)\n')
+            (root / INTERNAL / "hub/sessioncache/f.go").write_text('package sessioncache\n\nconst FeatureS = "s"\n')
+            (root / INTERNAL / "hub/other/f.go").write_text('package other\n\nconst FeatureO = Base\n\nconst Base = "o"\n')
+            (root / INTERNAL / "sessioncache/f.go").write_text('package sessioncache\n\nconst FeatureS = "decoy"\n')
+            with patch(__name__ + ".ROOT", root):
+                self.assertEqual("s", resolve("featureS", "hub"))
+                self.assertEqual("s", resolve("sessioncache.FeatureS", "hub"))
+                self.assertEqual("o", resolve("featureO", "hub"))
+                self.assertEqual("decoy", resolve("sessioncache.FeatureS", "other"))  # no import: server/internal/<pkg>
 
     def test_appended(self):
         features = ('package hub\n\nconst (\n\tfeatureA = "a"\n\tfeatureB = "b"\n\tfeatureC = "c"\n)\n\n'

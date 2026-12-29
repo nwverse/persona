@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/secrets"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -59,11 +61,52 @@ type nodeAnnouncer interface {
 	NodeAnnounced(id, capability string) bool
 }
 
-// errHandoffElsewhere: an approval of a hand-off card that did not come from a device the hub vouched for.
-var errHandoffElsewhere = i18n.Err("hub-secret_handoff.approve_elsewhere")
-
 // handoffCardWait is how long a hand-off card waits for its answer.
 var handoffCardWait = 10 * time.Minute
+
+// secretRunCardWait is how long the password card waits to be filled in once seen (a variable so tests shorten it;
+// owner_card_expiry.go reads it too).
+var secretRunCardWait = 10 * time.Minute
+
+// secretCards is the Service's password and 1Password cards. Their one state is the Service's storeApprovals, which
+// New is handed, so each use makes them on the Service, a Service a test builds as a literal too.
+func (s *Service) secretCards() *secrets.Component {
+	return assembly.NewSecrets(s, &s.storeApprovals, assembly.SecretsPorts{
+		AskSecretForm: func(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
+			return s.ask(withCard(ctx, cardSecretForm), ix)
+		},
+		HandoffApprover: func(id string) (string, bool) {
+			claim, ok := s.takeHandoffClaim(id)
+			return claim.approver.DeviceID, ok
+		},
+		OwnerCardMaxWait: func() time.Duration { return ownerCardMaxWait },
+		HandoffCardWait:  func() time.Duration { return handoffCardWait },
+		RunCardWait:      func() time.Duration { return secretRunCardWait },
+		KnowsMachine: func(machine string) bool {
+			return s.devs != nil && s.devs.Has(machine)
+		},
+		MachineByName:   s.machineByName,
+		MachineIDs:      s.machineIDs,
+		MachineName:     s.machineName,
+		VerifySession:   s.verifySecretSession,
+		AssistantCaller: s.assistantCaller,
+		IsGuestSession: func(ctx context.Context, machine, session string) (bool, error) {
+			_, guest, err := s.guestOf(ctx, machine, session)
+			return guest, err
+		},
+		Refs: func() models.LauncherSecrets { return s.refs },
+	})
+}
+
+// toolSecretRun is the secret_run tool (tools.go).
+func (s *Service) toolSecretRun(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
+	return s.secretCards().Run(ctx, machine, self, args)
+}
+
+// toolSecretStoreFor is the secret_store tool (fleet_tools.go and its root tests).
+func (s *Service) toolSecretStoreFor(ctx context.Context, machine, session string, raw json.RawMessage, asAssistant bool) proto.ToolResult {
+	return s.secretCards().Store(ctx, machine, session, raw, asAssistant)
+}
 
 // handoffVar is one variable to hand over.
 type handoffVar struct {
@@ -106,7 +149,7 @@ func (s *Service) handoffPrepare(ctx context.Context, machine, machineName strin
 	if !s.hello(ctx).SecretHandoffGate {
 		return nil, errors.New("the hub is older than secret hand-offs (it does not check who approves them): update the hub first")
 	}
-	nodes, _ := s.physicalDevices().(nodeAnnouncer)
+	nodes, _ := s.logicalHistory().PhysicalDevices().(nodeAnnouncer)
 	if s.devs == nil || !s.devs.Has(machine) || nodes == nil {
 		return nil, fmt.Errorf("%s is not connected by this manager: secrets can be handed only to an Agent on one of its own computers", machineName)
 	}
@@ -151,7 +194,7 @@ func (s *Service) handoffPrepare(ctx context.Context, machine, machineName strin
 func (s *Service) handoffLauncher(ctx context.Context, machine, machineName, launcher string, nodes nodeAnnouncer) (proto.HandoffLauncherKind, string, error) {
 	refuse := fmt.Errorf("secrets can be handed only to Claude Code started by a provider Persona manages, plain claude, "+
 		"a launcher script or a function or alias of the computer's shell, not %q", launcher)
-	if l, managed := s.models().ManagedNamed(ctx, launcher); managed {
+	if l, managed := s.models().ManagedOn(ctx, machine, launcher); managed {
 		if l.AgentType() != "claude" {
 			return "", "", refuse
 		}
@@ -177,10 +220,6 @@ func (s *Service) handoffLauncher(ctx context.Context, machine, machineName, lau
 			"or start with a provider Persona manages or plain claude", machineName)
 	}
 	return kind, shown, nil
-}
-
-func handoffStarts(l i18n.Lang, h *secretHandoff) string {
-	return sharedelegation.HandoffStarts(l, h.launcherKind, h.launcherShown)
 }
 
 // handoffApprove has the hand-off approved: by Always rules that cover every variable, else on its card. approvedBy is
@@ -211,8 +250,8 @@ func (s *Service) handoffApprove(ctx context.Context, convMachine, self string, 
 	// Where it runs and what it is asked, for the card itself: never in the summary, which is also the push's text.
 	input.Agent, input.MachineName, input.Cwd, input.Prompt = agent, h.machineName, cwd, clip(oneLine(prompt), 200)
 	input.Launcher, input.LauncherKind = h.launcherShown, h.launcherKind
-	summary := handoffSummary(l, len(names), agent, h.machineName)
-	if starts := handoffStarts(l, h); starts != "" {
+	summary := sharedelegation.HandoffSummary(l, len(names), agent, h.machineName)
+	if starts := sharedelegation.HandoffStarts(l, h.launcherKind, h.launcherShown); starts != "" {
 		sep := ""
 		if l == i18n.En {
 			sep = " "
@@ -249,10 +288,6 @@ func (s *Service) handoffApprove(ctx context.Context, convMachine, self string, 
 		}
 	}
 	return approvedBy, "", nil
-}
-
-func handoffSummary(l i18n.Lang, count int, agent, machine string) string {
-	return sharedelegation.HandoffSummary(l, count, agent, machine)
 }
 
 func (s *Service) handoffUserTurn(ctx context.Context, machine, self string) bool {
@@ -354,7 +389,7 @@ func (s *Service) recordTaskPlanShareOrigin(ctx context.Context, planID, issuer,
 		_ = st.PutTaskPlanShareOrigin(ctx, planID, issuer, subject)
 	}
 }
-func (s *Service) issuePlanShareGrants(ctx context.Context, p *TaskPlan, ownerClicked bool) {
+func (s *Service) issuePlanShareGrants(ctx context.Context, p *TaskPlan, ownerClicked bool, excluded map[int]bool) {
 	if !ownerClicked || p == nil || p.ID == "" || assistantwire.SharePlanStartProofOf(ctx) == "" {
 		return
 	}
@@ -365,7 +400,7 @@ func (s *Service) issuePlanShareGrants(ctx context.Context, p *TaskPlan, ownerCl
 	}
 	var items []assistantwire.SharePlanStartItem
 	for i, task := range p.Tasks {
-		if !task.Skipped && task.TodoID != "" && task.Error == "" && task.Continues == "" && task.ReuseTodo == "" {
+		if !excluded[i] && !task.Skipped && task.TodoID != "" && task.Error == "" && task.Continues == "" && task.ReuseTodo == "" {
 			items = append(items, assistantwire.SharePlanStartItem{TaskIndex: i, TodoID: wireids.TodoID(task.TodoID)})
 		}
 	}
@@ -583,9 +618,11 @@ type handoffClaim struct {
 	at       time.Time
 }
 
-// claimHandoffLocked records, under s.fleet.mu as hand-off card id is claimed with r, whether r is an approval from a
+// noteHandoffClaim records, once hand-off card id is claimed with r and before that is told, whether r is an approval from a
 // device the hub vouched for. Claims left behind by a tool that stopped waiting go after an hour.
-func (s *Service) claimHandoffLocked(id string, r proto.Resolution, approver *assistantwire.HandoffApprover) {
+func (s *Service) noteHandoffClaim(id string, r proto.Resolution, approver *assistantwire.HandoffApprover) {
+	s.fleet.mu.Lock()
+	defer s.fleet.mu.Unlock()
 	if !approver.AllowsHandoff() || !proto.SecretHandoffApproves(r) || r.AnsweredBy != "" || r.Remembered {
 		delete(s.fleet.handoffBy, id)
 		return
@@ -646,10 +683,6 @@ func (s *Service) takeHandoffPush(id string) (handoffPushOutcome, bool) {
 	o, ok := s.fleet.handoffPush[id]
 	delete(s.fleet.handoffPush, id)
 	return o, ok
-}
-
-func handoffExpiredMessage(waited time.Duration, push handoffPushOutcome, pushed bool) string {
-	return sharedelegation.HandoffExpiredMessage(waited, push.err, push.res.Held, push.res.Reason, push.res.Devices, pushed)
 }
 
 // handoffValues are a hand-off's resolved values, in memory until the start is sent: stage seals them for one start,
@@ -728,9 +761,6 @@ func (h *secretHandoff) granted(approvedBy string) string {
 }
 
 func checkSecretEnvArg(args json.RawMessage) error { return sharedelegation.CheckSecretEnvArg(args) }
-func withoutSecretEnv(args json.RawMessage) json.RawMessage {
-	return sharedelegation.WithoutSecretEnv(args)
-}
 func refusedWith(err error, code string) bool {
 	var re *rpc.Error
 	return errors.As(err, &re) && re.Code == code

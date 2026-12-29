@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"slices"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -30,7 +31,7 @@ func (s *Service) restage(ctx context.Context, id string, mark func(*todoStage))
 	b := &s.reports
 	b.stageWriting.Lock()
 	defer b.stageWriting.Unlock()
-	brief, hasBrief := s.committedBriefOfTodo(id)
+	brief, hasBrief := s.tbriefs.CommittedOfTodo(s, id)
 	var boundRepository bool
 	var repoErr error
 	if brief.WorkModeNow == assistantwire.WorkModeExecute {
@@ -67,15 +68,13 @@ func (s *Service) restage(ctx context.Context, id string, mark func(*todoStage))
 		cur.Kind = "general"
 	}
 	if cur.Kind == was.Kind && cur.Readonly == was.Readonly && cur.ReadonlyOrigin == was.ReadonlyOrigin &&
-		cur.ReadonlyAt.Equal(was.ReadonlyAt) && cur.Change == was.Change {
+		cur.ReadonlyAt.Equal(was.ReadonlyAt) && slices.Equal(cur.NoReportChannelSessions, was.NoReportChannelSessions) && cur.Change == was.Change {
 		b.mu.Unlock()
 		return
 	}
 	b.stages[id] = cur
-	if st := s.store(); st != nil {
-		if err := st.PutSetting(ctx, reportStagesKey, b.stages); err != nil {
-			s.logf("task %s: stage kind: %v", id, err)
-		}
+	if err := s.putStages(ctx, id, b.stages); err != nil {
+		s.logf("task %s: stage kind: %v", id, err)
 	}
 	b.mu.Unlock()
 	if cur.Kind == was.Kind {

@@ -3,9 +3,9 @@
 // & approval routing, device-local outward action confirmations (LocalApprovalSettings), exact approval
 // replies, outbound message policy (lazy OutboundMessages), and standing authorizations (lazy
 // StandingAuthorizations) — preserving every safety confirmation, warning, and lazy chunk boundary.
-import { Suspense, useCallback, useEffect, useId, useState, useSyncExternalStore } from "react";
+import { Suspense, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
-import { api, credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
+import { api, credentialOwner, isAbort, subscribeCredentialOwner } from "../../lib/api";
 import { lazyPage } from "../../lib/lazy-page";
 import { MANAGER_HEADER } from "../../lib/manager-choice";
 import { Button, cx, Loading, toast } from "../../ui/atoms";
@@ -14,17 +14,31 @@ import { PageBoundary } from "../PageBoundary";
 import { LocalApprovalSettings } from "../settings/LocalApprovalSettings";
 import { ConfigurationManager } from "../settings/ConfigurationManager";
 import { SafetyApprovalsSettings } from "../settings/SafetyApprovalsSettings";
-import { Group, Row, settingsFieldClass, Switch } from "../settings/SettingsParts";
+import { Group, Pill, Row, settingsFieldClass, Switch } from "../settings/SettingsParts";
+import { SETTINGS_TOC_REVEAL_EVENT } from "../settings/SettingsToc";
+import { AgentApprovalRouting, type AgentRoutingProfile } from "./AgentApprovalRouting";
+import { plainErrorText } from "./plain-error-text";
+
+/** A profile read may apply only while mounted, not aborted, and no /assistant mutation landed after it started. */
+export function permissionsReadAllowed(
+  readSeq: number,
+  mutationSeq: number,
+  state: { aborted: boolean; mounted: boolean },
+): boolean {
+  return state.mounted && !state.aborted && readSeq === mutationSeq;
+}
 
 const OutboundMessages = lazyPage(() => import("../settings/OutboundMessages").then((m) => m.OutboundMessages));
 const StandingAuthorizations = lazyPage(() => import("../settings/StandingAuthorizations").then((m) => m.StandingAuthorizations));
 
-interface PermissionsProfile {
+interface PermissionsProfile extends AgentRoutingProfile {
   manager?: string;
   readonly_mode?: "sandbox" | "prompt";
   approval_mirror_main?: boolean;
   approval_inline_preview?: boolean;
   approval_inline_preview_max_chars?: number;
+  /** Cards may suggest a standing rule; absent from older managers (row hidden). */
+  rule_suggestions_enabled?: boolean;
   owner_reply_approval?: boolean;
   persistent_owner_action_cards?: boolean;
   owner_reply_approval_phrases?: string[];
@@ -39,25 +53,60 @@ export function PermissionsPage({ manager }: PermissionsPageProps) {
   return (
     <ConfigurationManager manager={manager}>
       {(target) => (
-        <PermissionsPageInner key={JSON.stringify([target, owner])} manager={target} />
+        <PermissionsPageInner key={JSON.stringify([target, owner])} manager={target} owner={owner} />
       )}
     </ConfigurationManager>
   );
 }
 
-function PermissionsPageInner({ manager }: { manager: string }) {
+function PermissionsPageInner({ manager, owner }: { manager: string; owner: string }) {
   const [info, setInfo] = useState<PermissionsProfile | null>(null);
   const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
   const [reload, setReload] = useState(0);
+  const mountedRef = useRef(true);
+  const ownerApprovalGroupRef = useRef<HTMLSpanElement>(null);
+  const readonlyBusyRef = useRef(false);
+  const mirrorBusyRef = useRef(false);
+  const inlinePreviewBusyRef = useRef(false);
+  const ruleSuggestionsBusyRef = useRef(false);
+  const ownerApprovalBusyRef = useRef(false);
+  // Monotonic fence for /assistant reads: a GET captured before a newer mutation must not overwrite it.
+  // The component remounts on assistant/credential change (keyed in PermissionsPage), resetting the sequence.
+  const profileMutationSeqRef = useRef(0);
+  const bumpProfileMutation = useCallback(() => {
+    profileMutationSeqRef.current += 1;
+  }, []);
   const [readonlyBusy, setReadonlyBusy] = useState(false);
   const [mirrorBusy, setMirrorBusy] = useState(false);
   const [inlinePreviewBusy, setInlinePreviewBusy] = useState(false);
+  const [ruleSuggestionsBusy, setRuleSuggestionsBusy] = useState(false);
   const [inlinePreviewMaxCharsDraft, setInlinePreviewMaxCharsDraft] = useState("");
   const [inlinePreviewMaxCharsError, setInlinePreviewMaxCharsError] = useState("");
   const [ownerApprovalBusy, setOwnerApprovalBusy] = useState(false);
   const [outboundRevision, setOutboundRevision] = useState(0);
   const readonlyHintId = useId();
   const changed = useCallback(() => setOutboundRevision((n) => n + 1), []);
+
+  const isCurrent = useCallback(() => mountedRef.current && credentialOwner() === owner, [owner]);
+
+  const revealOwnerApprovalGroup = useCallback(() => {
+    ownerApprovalGroupRef.current
+      ?.closest<HTMLElement>('[data-settings-group="owner-reply-approval"]')
+      ?.dispatchEvent(new Event(SETTINGS_TOC_REVEAL_EVENT));
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      readonlyBusyRef.current = false;
+      mirrorBusyRef.current = false;
+      inlinePreviewBusyRef.current = false;
+      ruleSuggestionsBusyRef.current = false;
+      ownerApprovalBusyRef.current = false;
+    };
+  }, []);
 
   const scopedApi: typeof api = useCallback(
     (path, init) => api(path, { ...init, headers: { ...Object.fromEntries(new Headers(init?.headers)), [MANAGER_HEADER]: manager } }),
@@ -66,13 +115,33 @@ function PermissionsPageInner({ manager }: { manager: string }) {
 
   useEffect(() => {
     const controller = new AbortController();
-    setError("");
+    const readSeq = profileMutationSeqRef.current;
+    setLoading(true);
+    // Keep a previous error banner mounted while a retry is in flight; the Retry button shows busy state.
     scopedApi<PermissionsProfile>("/assistant", { signal: controller.signal }).then(
-      (r) => { if (!controller.signal.aborted) setInfo(r); },
-      (e) => { if (!controller.signal.aborted) setError(errorText(e)); },
+      (r) => {
+        if (!permissionsReadAllowed(readSeq, profileMutationSeqRef.current, {
+          aborted: controller.signal.aborted,
+          mounted: isCurrent(),
+        })) return;
+        setInfo(r);
+        setError("");
+        setLoading(false);
+      },
+      (e) => {
+        if (isAbort(e)) return;
+        if (!permissionsReadAllowed(readSeq, profileMutationSeqRef.current, {
+          aborted: controller.signal.aborted,
+          mounted: isCurrent(),
+        })) return;
+        setError(plainErrorText(e));
+        setLoading(false);
+      },
     );
-    return () => controller.abort();
-  }, [scopedApi, reload]);
+    return () => {
+      controller.abort();
+    };
+  }, [scopedApi, reload, isCurrent]);
 
   useEffect(() => {
     if (typeof info?.approval_inline_preview_max_chars === "number") {
@@ -82,53 +151,95 @@ function PermissionsPageInner({ manager }: { manager: string }) {
   }, [info?.approval_inline_preview_max_chars]);
 
   const setReadonlyMode = async (mode: "sandbox" | "prompt") => {
-    if (readonlyBusy) return;
+    if (readonlyBusyRef.current || !isCurrent()) return;
+    readonlyBusyRef.current = true;
     setReadonlyBusy(true);
+    bumpProfileMutation();
     try {
       const r = await scopedApi<PermissionsProfile>("/assistant", { method: "PUT", json: { readonly_mode: mode } });
+      if (!isCurrent()) return;
       if (r.manager !== manager || r.readonly_mode !== mode) {
         throw new Error(t("settings-assistantsettings.readonly_mode_unconfirmed"));
       }
       setInfo((cur) => (cur ? { ...cur, readonly_mode: r.readonly_mode } : cur));
     } catch (e) {
-      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+      if (!isCurrent()) return;
+      toast(t("settings-assistantsettings.save_failed", { error: plainErrorText(e) }), "error");
     } finally {
-      setReadonlyBusy(false);
+      readonlyBusyRef.current = false;
+      bumpProfileMutation();
+      if (isCurrent()) setReadonlyBusy(false);
     }
   };
 
   const setApprovalMirror = async (on: boolean) => {
-    if (mirrorBusy) return;
+    if (mirrorBusyRef.current || !isCurrent()) return;
+    const prev = info?.approval_mirror_main;
+    mirrorBusyRef.current = true;
     setMirrorBusy(true);
+    bumpProfileMutation();
     setInfo((cur) => (cur ? { ...cur, approval_mirror_main: on } : cur));
     try {
       const r = await scopedApi<PermissionsProfile>("/assistant", { method: "PUT", json: { approval_mirror_main: on } });
+      if (!isCurrent()) return;
       setInfo((cur) => (cur ? { ...cur, approval_mirror_main: r.approval_mirror_main ?? on } : cur));
     } catch (e) {
-      setInfo((cur) => (cur ? { ...cur, approval_mirror_main: !on } : cur));
-      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+      if (!isCurrent()) return;
+      setInfo((cur) => (cur ? { ...cur, approval_mirror_main: prev ?? !on } : cur));
+      toast(t("settings-assistantsettings.save_failed", { error: plainErrorText(e) }), "error");
     } finally {
-      setMirrorBusy(false);
+      mirrorBusyRef.current = false;
+      bumpProfileMutation();
+      if (isCurrent()) setMirrorBusy(false);
     }
   };
 
   const setApprovalInlinePreview = async (on: boolean) => {
-    if (inlinePreviewBusy) return;
+    if (inlinePreviewBusyRef.current || !isCurrent()) return;
+    const prev = info?.approval_inline_preview;
+    inlinePreviewBusyRef.current = true;
     setInlinePreviewBusy(true);
+    bumpProfileMutation();
     setInfo((cur) => (cur ? { ...cur, approval_inline_preview: on } : cur));
     try {
       const r = await scopedApi<PermissionsProfile>("/assistant", { method: "PUT", json: { approval_inline_preview: on } });
+      if (!isCurrent()) return;
       setInfo((cur) => (cur ? { ...cur, approval_inline_preview: r.approval_inline_preview ?? on } : cur));
     } catch (e) {
-      setInfo((cur) => (cur ? { ...cur, approval_inline_preview: !on } : cur));
-      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+      if (!isCurrent()) return;
+      setInfo((cur) => (cur ? { ...cur, approval_inline_preview: prev ?? !on } : cur));
+      toast(t("settings-assistantsettings.save_failed", { error: plainErrorText(e) }), "error");
     } finally {
-      setInlinePreviewBusy(false);
+      inlinePreviewBusyRef.current = false;
+      bumpProfileMutation();
+      if (isCurrent()) setInlinePreviewBusy(false);
+    }
+  };
+
+  const setRuleSuggestions = async (on: boolean) => {
+    if (ruleSuggestionsBusyRef.current || !isCurrent()) return;
+    const prev = info?.rule_suggestions_enabled;
+    ruleSuggestionsBusyRef.current = true;
+    setRuleSuggestionsBusy(true);
+    bumpProfileMutation();
+    setInfo((cur) => (cur ? { ...cur, rule_suggestions_enabled: on } : cur));
+    try {
+      const r = await scopedApi<PermissionsProfile>("/assistant", { method: "PUT", json: { rule_suggestions_enabled: on } });
+      if (!isCurrent()) return;
+      setInfo((cur) => (cur ? { ...cur, rule_suggestions_enabled: r.rule_suggestions_enabled ?? on } : cur));
+    } catch (e) {
+      if (!isCurrent()) return;
+      setInfo((cur) => (cur ? { ...cur, rule_suggestions_enabled: prev ?? !on } : cur));
+      toast(t("settings-assistantsettings.save_failed", { error: plainErrorText(e) }), "error");
+    } finally {
+      ruleSuggestionsBusyRef.current = false;
+      bumpProfileMutation();
+      if (isCurrent()) setRuleSuggestionsBusy(false);
     }
   };
 
   const saveApprovalInlinePreviewMaxChars = async () => {
-    if (inlinePreviewBusy || !info) return;
+    if (inlinePreviewBusyRef.current || !info || !isCurrent()) return;
     const raw = inlinePreviewMaxCharsDraft.trim();
     const parsed = Number(raw);
     if (!/^\d+$/.test(raw) || !Number.isInteger(parsed) || parsed < 200 || parsed > 16000) {
@@ -137,57 +248,78 @@ function PermissionsPageInner({ manager }: { manager: string }) {
     }
     setInlinePreviewMaxCharsError("");
     if (parsed === info.approval_inline_preview_max_chars) return;
+    inlinePreviewBusyRef.current = true;
     setInlinePreviewBusy(true);
+    bumpProfileMutation();
     try {
       const r = await scopedApi<PermissionsProfile>("/assistant", {
         method: "PUT",
         json: { approval_inline_preview_max_chars: parsed },
       });
+      if (!isCurrent()) return;
       const next = r.approval_inline_preview_max_chars ?? parsed;
       setInfo((cur) => (cur ? { ...cur, approval_inline_preview_max_chars: next } : cur));
       setInlinePreviewMaxCharsDraft(String(next));
     } catch (e) {
-      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+      if (!isCurrent()) return;
+      toast(t("settings-assistantsettings.save_failed", { error: plainErrorText(e) }), "error");
     } finally {
-      setInlinePreviewBusy(false);
+      inlinePreviewBusyRef.current = false;
+      bumpProfileMutation();
+      if (isCurrent()) setInlinePreviewBusy(false);
     }
   };
 
   const setOwnerApproval = async (field: "owner_reply_approval" | "persistent_owner_action_cards", on: boolean) => {
-    if (ownerApprovalBusy) return;
+    if (ownerApprovalBusyRef.current || !isCurrent()) return;
     const before = info;
+    ownerApprovalBusyRef.current = true;
     setOwnerApprovalBusy(true);
+    bumpProfileMutation();
     setInfo((cur) => (cur ? { ...cur, [field]: on } : cur));
     try {
       const r = await scopedApi<PermissionsProfile>("/assistant", { method: "PUT", json: { [field]: on } });
+      if (!isCurrent()) return;
       if (r.manager !== manager || r[field] !== on) {
         throw new Error(t("settings-assistantsettings.owner_approval_unconfirmed"));
       }
       setInfo((cur) => (cur ? { ...cur, [field]: r[field] } : cur));
     } catch (e) {
+      if (!isCurrent()) return;
       setInfo((cur) => (cur && before ? { ...cur, [field]: before[field] } : cur));
-      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+      revealOwnerApprovalGroup();
+      toast(t("settings-assistantsettings.save_failed", { error: plainErrorText(e) }), "error");
     } finally {
-      setOwnerApprovalBusy(false);
+      ownerApprovalBusyRef.current = false;
+      bumpProfileMutation();
+      if (isCurrent()) setOwnerApprovalBusy(false);
     }
   };
 
   const setOwnerApprovalPhrases = async (phrases: string[]) => {
+    if (ownerApprovalBusyRef.current || !isCurrent()) return;
+    ownerApprovalBusyRef.current = true;
     setOwnerApprovalBusy(true);
+    bumpProfileMutation();
     try {
       const r = await scopedApi<PermissionsProfile>("/assistant", {
         method: "PUT",
         json: { owner_reply_approval_phrases: phrases },
       });
+      if (!isCurrent()) return;
       if (r.manager !== manager || JSON.stringify(r.owner_reply_approval_phrases) !== JSON.stringify(phrases)) {
         throw new Error(t("settings-assistantsettings.owner_approval_unconfirmed"));
       }
       setInfo((cur) => (cur ? { ...cur, owner_reply_approval_phrases: r.owner_reply_approval_phrases } : cur));
     } catch (e) {
-      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+      if (!isCurrent()) return;
+      revealOwnerApprovalGroup();
+      toast(t("settings-assistantsettings.save_failed", { error: plainErrorText(e) }), "error");
       throw e;
     } finally {
-      setOwnerApprovalBusy(false);
+      ownerApprovalBusyRef.current = false;
+      bumpProfileMutation();
+      if (isCurrent()) setOwnerApprovalBusy(false);
     }
   };
 
@@ -197,7 +329,17 @@ function PermissionsPageInner({ manager }: { manager: string }) {
     <>
       {/* 1. Default permissions, plain-language explanations & per-purpose overrides */}
       <div id="default-permissions">
-        <SafetyApprovalsSettings manager={manager} />
+        <SafetyApprovalsSettings manager={manager} approvalRouting={info && (
+          <AgentApprovalRouting
+            info={info}
+            manager={manager}
+            scopedApi={scopedApi}
+            onSaved={(patch) => {
+              bumpProfileMutation();
+              setInfo((cur) => cur && { ...cur, ...patch });
+            }}
+          />
+        )} />
       </div>
 
       {/* 2. Read-only protection & approval routing */}
@@ -209,12 +351,18 @@ function PermissionsPageInner({ manager }: { manager: string }) {
           wrapHint
           wrapLabel
         />
-        {!info && !error ? (
+        {loading && !info && !error ? (
           <div className="px-4 py-3"><Loading /></div>
         ) : error ? (
           <div className="flex items-center gap-3 px-4 py-3">
             <p role="alert" className="min-w-0 flex-1 break-words text-label text-red">{error}</p>
-            <Button tone="secondary" size="sm" icon="retry" onClick={() => setReload((n) => n + 1)}>
+            <Button
+              tone="secondary"
+              size="sm"
+              icon="retry"
+              busy={loading}
+              onClick={() => setReload((n) => n + 1)}
+            >
               {t("settings-assistantsettings.retry")}
             </Button>
           </div>
@@ -308,6 +456,21 @@ function PermissionsPageInner({ manager }: { manager: string }) {
                 )}
               </>
             )}
+            {typeof info.rule_suggestions_enabled === "boolean" && (
+              <Row
+                anchor="rule-suggestions"
+                label={t("settings-assistantsettings.rule_suggestions")}
+                hint={t("settings-assistantsettings.rule_suggestions_hint")}
+                wrapHint
+              >
+                <Switch
+                  on={info.rule_suggestions_enabled}
+                  disabled={ruleSuggestionsBusy || readOnly}
+                  onChange={(on) => void setRuleSuggestions(on)}
+                  label={t("settings-assistantsettings.rule_suggestions")}
+                />
+              </Row>
+            )}
           </>
         )}
       </Group>
@@ -323,7 +486,18 @@ function PermissionsPageInner({ manager }: { manager: string }) {
             anchor="owner-reply-approval"
             title={t("settings-assistantsettings.owner_approval_title")}
             footer={t("settings-assistantsettings.owner_approval_footer")}
+            collapsible
+            reveal={info.owner_reply_approval || info.persistent_owner_action_cards}
+            right={
+              <Pill
+                tone={info.owner_reply_approval ? "accent" : undefined}
+                data-owner-approval-summary={info.owner_reply_approval ? "on" : "off"}
+              >
+                {t(info.owner_reply_approval ? "settings-v2.copy_value_on" : "settings-v2.copy_value_off")}
+              </Pill>
+            }
           >
+            <span ref={ownerApprovalGroupRef} hidden />
             <Row
               label={t("settings-assistantsettings.owner_approval_switch")}
               hint={t("settings-assistantsettings.owner_approval_switch_hint")}
@@ -400,6 +574,15 @@ function OwnerApprovalPhrasesField({
   const hintId = useId();
   const [draft, setDraft] = useState(value.join("\n"));
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      savingRef.current = false;
+    };
+  }, []);
   useEffect(() => {
     if (!saving) setDraft(value.join("\n"));
   }, [value, saving]);
@@ -408,13 +591,16 @@ function OwnerApprovalPhrasesField({
   const changed = JSON.stringify(phrases) !== JSON.stringify(value);
 
   const save = async () => {
+    if (disabled || savingRef.current || !mountedRef.current || !changed || phrases.length === 0) return;
+    savingRef.current = true;
     setSaving(true);
     try {
       await onSave(phrases);
     } catch {
       // Parent displays the confirmed state and error toast.
     } finally {
-      setSaving(false);
+      savingRef.current = false;
+      if (mountedRef.current) setSaving(false);
     }
   };
 

@@ -16,7 +16,9 @@ import type {
   TaskPageCursor,
   TaskSummary,
   TaskTitle,
+  TaskWritten,
   UnknownCoreTaskPhase,
+  TaskPlannedRun,
 } from "../../lib/task-core-wire";
 import type {
   TaskExternalRun,
@@ -35,6 +37,7 @@ import type {
 } from "../../lib/task-wait-wire";
 import type {
   AskResponse,
+  PRFacts,
   TaskResultReport,
   TodoAgent,
   TodoAsk,
@@ -61,6 +64,7 @@ export type {
   TaskPageCursor,
   TaskSummary,
   TaskTitle,
+  TaskWritten,
   UnknownCoreTaskPhase,
 };
 
@@ -113,6 +117,8 @@ export const CODE_TASKS_CONTRACTS_UNAVAILABLE = "tasks_contracts_unavailable";
 export const CODE_TASK_REVISION_UNAVAILABLE = "task_revision_unavailable";
 /** The hub would not pass a search on: a manager it would ask does not search (#25604). */
 export const CODE_TASK_SEARCH_UNAVAILABLE = "task_search_unavailable";
+/** The hub refused a conversation-scoped list because a manager it asked cannot filter (#34745). */
+export const CODE_TASK_CONVERSATION_UNAVAILABLE = "task_conversation_filter_unavailable";
 export const CODE_ASSISTANT_OFFLINE = "assistant_offline";
 
 export type TaskLinkRole = "delivery" | "reference" | "context";
@@ -375,10 +381,11 @@ export interface TaskStartFailure {
 }
 
 /** Full detail row returned inside GET /api/v1/tasks/{id} (`taskDetails.task`). */
-export interface TaskDetailRow extends Omit<TaskSummary, "done_at" | "cancelled_at"> {
+export interface TaskDetailRow extends Omit<TaskSummary, "done_at" | "cancelled_at" | "reopened_at" | "seen_at" | "origin" | "supervisor"> {
   notes: string;
   created_at: string;
   origin?: string;
+  supervisor?: string;
   plan_id?: string;
   done_at: string | null;
   done_by?: string;
@@ -393,6 +400,8 @@ export interface TaskDetailRow extends Omit<TaskSummary, "done_at" | "cancelled_
   start_failure?: TaskStartFailure | null;
   /** The other launchers of its computer a Retry may start it with ("Use … instead", #10365). */
   retry_with?: string[];
+  /** Who its plan names while no Agent has worked on it (#38647); absent otherwise, and from an older manager. */
+  planned_run?: TaskPlannedRun;
   quiet: boolean;
   agents: TodoAgent[];
   images?: TodoImage[];
@@ -406,6 +415,11 @@ export interface TaskDetailRow extends Omit<TaskSummary, "done_at" | "cancelled_
   result_report?: TaskResultReport | null;
   stage?: string;
   stage_kind?: string;
+  /** Observed PR/MR facts, optional for older managers. */
+  pr_url?: string;
+  pr_status?: PRFacts | null;
+  other_prs?: PRFacts[];
+  stage_done?: boolean;
   runtime_phase?: string;
   wait_state?: TaskWaitState | null;
   external_run?: TaskExternalRun | null;
@@ -426,20 +440,11 @@ export interface TaskDetailsResponse {
   handoffs?: TaskContextHandoff[];
 }
 
-/** Committed task row returned by Core write endpoints (`assistantwire.TaskWritten`). */
-export interface TaskWritten {
-  id: TaskID;
-  manager: TaskManagerID;
-  title: TaskTitle;
-  notes: string;
-  created_at: string;
-  updated_at: string;
-  done_at?: string;
-  reopened_at?: string;
-  seen_at?: string;
-  quiet: boolean;
-  external_run?: TaskExternalRun | null;
-}
+/**
+ * Committed task row returned by Core write endpoints (`assistantwire.TaskWritten`). It is the schema-generated
+ * contract from `schema/wire/task-core.schema.json` (re-exported in the type block above), so the closed priority set
+ * and the v2 scalars cannot drift from the server's wire shape (#34745, W2-S5b review P3).
+ */
 
 export interface TaskWriteReply {
   task: TaskWritten;
@@ -474,6 +479,8 @@ export interface TaskEditInput {
 export interface TaskAcceptInput {
   asked_at: string;
   option?: string;
+  execution_mode?: string;
+  execution_revision?: string;
   response?: AskResponse;
   answers?: Record<string, string>;
 }
@@ -488,6 +495,8 @@ export interface TaskAcceptReply {
 
 export interface TaskAskAnswerInput {
   option?: string;
+  execution_mode?: string;
+  execution_revision?: string;
   response?: AskResponse;
   text?: string;
   outcome?: "later" | "decline" | "undo";

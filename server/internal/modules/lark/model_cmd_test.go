@@ -34,8 +34,8 @@ func TestModelCommand(t *testing.T) {
 	for _, text := range []string{
 		"／模型 ULTRA @connection-one m1 Claude -- high  value\nnext", // i18n-ignore: command input
 		"/model claude m1 via:connection-one ultra\nhigh  value\nnext",
-		"/fable ultra claude " + channelSelector(want.Channel) + " -- high  value\nnext",
-		"/model ultra opus channel:" + channelSelector(want.Channel) + " -- high  value\nnext",
+		"/fable ultra claude " + botcard.ChannelSelector(want.Channel) + " -- high  value\nnext",
+		"/model ultra opus channel:" + botcard.ChannelSelector(want.Channel) + " -- high  value\nnext",
 	} {
 		c, ok := modelCommandFor(text, cat)
 		if !ok || c.problem != "" || c.patch != want || c.body != "high  value\nnext" {
@@ -358,6 +358,23 @@ func TestModelAliasChannels(t *testing.T) {
 	}
 	if c, _ := modelCommandFor("/opus @connection-two", cat); c.problem != conflictingModel {
 		t.Fatal(c)
+	}
+}
+
+func TestModelAgyAlias(t *testing.T) {
+	cat := sampleCatalog()
+	cat.Aliases = append(cat.Aliases, assistantwire.ChatModelAlias{
+		Name: "agy",
+		Spec: proto.ExecutionSpec{Runtime: "agy", Channel: proto.NativeChannel("agy"), Model: "gemini-4-neon-high"},
+	})
+	for _, text := range []string{"/agy do the task", "/AGY do the task"} {
+		c, ok := modelCommandFor(text, cat)
+		if !ok || c.problem != "" {
+			t.Fatalf("%s: ok=%v problem=%q", text, ok, c.problem)
+		}
+		if c.patch.Runtime != "agy" || c.patch.Model != "gemini-4-neon-high" || c.body != "do the task" {
+			t.Fatalf("%s: %+v", text, c)
+		}
 	}
 }
 

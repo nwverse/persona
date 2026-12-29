@@ -32,6 +32,7 @@ const (
 
 // Standard runtime.sock RPC method names (dot-delimited).
 const (
+	MethodRuntimeCheckIdle  = "runtime.check_idle"
 	MethodRuntimeHello      = "runtime.hello"
 	MethodRuntimePackage    = "runtime.package"
 	MethodSessionStart      = "session.start"
@@ -196,6 +197,7 @@ type CodexClaim struct {
 
 // HelloCaps declares the operations supported by the runtime connection.
 type HelloCaps struct {
+	CheckIdle                bool `json:"check_idle,omitempty"`
 	Start                    bool `json:"start"`
 	Send                     bool `json:"send"`
 	Steer                    bool `json:"steer,omitempty"`
@@ -213,6 +215,7 @@ type HelloCaps struct {
 	SupervisionPolicyRotates bool `json:"supervision_policy_rotates,omitempty"`
 	InboxPolicy              bool `json:"inbox_policy,omitempty"`
 	GuestIsolation           bool `json:"guest_isolation,omitempty"`
+	RouterIsolation          bool `json:"router_isolation,omitempty"`
 	AssistantEnvironment     bool `json:"assistant_environment,omitempty"`
 	AssistantWriteBoundary   bool `json:"assistant_write_boundary,omitempty"`
 	AssistantWriteProfiles   bool `json:"assistant_write_profiles,omitempty"`
@@ -313,6 +316,7 @@ type SessionRow struct {
 	ParentSessionID  string               `json:"parent_session_id,omitempty"`
 	Archived         bool                 `json:"archived,omitempty"`
 	Deleted          bool                 `json:"deleted,omitempty"`
+	RouterIsolated   bool                 `json:"router_isolated,omitempty"`
 }
 
 // SessionsEvent is the payload of a runtime.sessions notification.
@@ -426,6 +430,10 @@ type SendRequest struct {
 	AssistantSandbox         []string `json:"assistant_sandbox,omitempty"`
 	AssistantWriteGeneration int64    `json:"assistant_write_generation,omitempty"`
 
+	// Router session isolation fields forwarded when session_profile == "router".
+	SessionProfile string   `json:"session_profile,omitempty"`
+	BuiltinTools   []string `json:"builtin_tools,omitempty"`
+
 	// RawParams is the complete original node payload. It is populated on
 	// decode as an escape hatch for fields not modeled above and is never
 	// serialized back by ordinary JSON marshaling.
@@ -472,6 +480,7 @@ type ChannelSpec struct {
 	ID       string            `json:"id"`
 	AuthMode string            `json:"auth_mode"`
 	Rev      string            `json:"rev,omitempty"`
+	Migrate  bool              `json:"migrate,omitempty"`
 	Env      map[string]string `json:"env,omitempty"`
 }
 
@@ -484,9 +493,11 @@ type SendOrchestrator struct {
 
 // SendResult is the runtime → node reply for session.send and session.send_unseen.
 type SendResult struct {
-	OK           bool `json:"ok"`
-	Queued       bool `json:"queued,omitempty"`
-	ContextReset bool `json:"context_reset,omitempty"`
+	OK             bool                 `json:"ok"`
+	Queued         bool                 `json:"queued,omitempty"`
+	ContextReset   bool                 `json:"context_reset,omitempty"`
+	PermissionMode DriverPermissionMode `json:"permission_mode,omitempty"`
+	RouterIsolated bool                 `json:"router_isolated,omitempty"`
 }
 
 // SendErrorData is the optional structured RPCError.Data on a failed session.send.
@@ -543,6 +554,7 @@ type DriverModelsResult struct {
 
 // DriverInvokeRequest is the optional request payload for driver.invoke.
 type DriverInvokeRequest struct {
+	Launcher  string            `json:"launcher,omitempty"`
 	Model     string            `json:"model,omitempty"`
 	Prompt    string            `json:"prompt"`
 	System    string            `json:"system,omitempty"`

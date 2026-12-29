@@ -84,7 +84,7 @@ registerHooks({
     if (specifier === '../platform/SessionSnapshotWorker') return { url: 'w34b-stub:snapshot-worker', shortCircuit: true };
     if (context.parentURL?.endsWith('/ClientModel.ets')) {
       const realTargets = [
-        './Wire', './ClientBootstrap', './AssistantView', './DemoRepository', './NavigationContext', './ChatDraftStore',
+        './Wire', './ClientBootstrap', './ClientConnectionObserver', './AssistantView', './DemoRepository', './NavigationContext', './ChatDraftStore',
         './HubRepository', './MutationStore', './TaskRouteCompat', './Compatibility', './InteractionDecision',
         './AgentAttention', './SessionArchive', './SessionRelations',
         '../platform/IndexedArchiveStore', '../platform/HubTransport', '../platform/LocalStore',
@@ -165,6 +165,7 @@ registerHooks({
                 async querySql(sql, args = []) {
                   let rows = [];
                   if (sql === 'SELECT key FROM client_state') rows = Array.from(data.keys()).map(k => [k]);
+                  else if (sql.startsWith('SELECT COALESCE')) rows = [[data.get('profiles') || '', data.get('selection_epoch') || '0']];
                   else if (sql.startsWith('SELECT value FROM client_state WHERE key = ?')) {
                     if (data.has(args[0])) rows = [[data.get(args[0])]];
                   }
@@ -202,6 +203,18 @@ registerHooks({
           };
         `
       };
+    }
+    if (url === 'w34b-kit:@kit.CoreFileKit') {
+      return { format: 'module', shortCircuit: true, source: `const files = new Map(); let nextFd = 1; const fdPath = new Map();
+        export const fileIo = { OpenMode: { READ_ONLY: 0, WRITE_ONLY: 1, CREATE: 64, TRUNC: 512, NOFOLLOW: 131072 },
+        async stat(fd) { const p = typeof fd === 'string' ? fd : fdPath.get(fd); const b = files.get(p); return { size: b ? b.byteLength : 0 }; },
+        async open(path, flags = 0) { if (path.endsWith('.epoch') && !(flags & 64) && !files.has(path)) { const err = new Error('ENOENT'); err.code = 13900002; throw err; } const fd = nextFd++; fdPath.set(fd, path); return { fd, async lock() {}, unlock() {} }; },
+        async read(fd, buf) { const b = files.get(fdPath.get(fd)); if (!b) return 0; const n = Math.min(b.byteLength, buf.byteLength); new Uint8Array(buf).set(b.subarray(0, n)); return n; },
+        async write(fd, data, opts) { const src = typeof data === 'string' ? new TextEncoder().encode(data) : new Uint8Array(data, 0, opts?.length); files.set(fdPath.get(fd), src.slice()); return src.byteLength; },
+        async fsync() {},
+        async rename(oldPath, newPath) { if (files.has(oldPath)) { files.set(newPath, files.get(oldPath)); files.delete(oldPath); } },
+        async unlink(path) { files.delete(path); },
+        async close(file) { const id = typeof file === 'number' ? file : file?.fd; if (id !== undefined) fdPath.delete(id); } };` };
     }
     if (url === 'w34b-kit:@kit.AssetStoreKit') {
       return {
@@ -377,6 +390,9 @@ registerHooks({
           export const deviceLook = { async forgetHub() {} };
           export class ChatAttachments { static allowHub() {} static async forgetHub() {} static suppressStoredSnapshot() {} static async commitStoredSnapshot() {} }
           export function clearImagePreviews() {}
+          export function getCachedVersionCode() { return 1000000; }
+          export function getCachedBundleInfo() { return { name: 'com.persona.test', versionName: '1.0.0', versionCode: 1000000 }; }
+          export function isDebugBundle() { return false; }
           export const nativeNotifications = { async initialize() {}, async clear() {}, features() { return ['elicitation']; }, receive() {} };
           export const nativeLiveView = { async initialize() {}, async receiveFleetEvent() {}, async syncFromModel() {}, async stopNow() {}, setForeground() {} };
           export function clearWidgetSnapshot() {}
@@ -386,7 +402,7 @@ registerHooks({
           export class ReplyTranslationOwner {}
           export class SessionWorkspace {}
           export class TranscriptModel { async open() {} close() {} }
-          export const nativePushKit = { diagnosticsSnapshot(){return {status:'idle',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, async inspectToken(){return {status:'unavailable',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, getTokenForCopy(){return '';} };
+          export const nativePushKit = { forgetHub() {}, diagnosticsSnapshot(){return {status:'idle',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, async inspectToken(){return {status:'unavailable',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, getTokenForCopy(){return '';} };
         `
       };
     }
@@ -582,6 +598,146 @@ test('LocalRagEngine: vision scope <=32 alphanumeric, 4000-byte bound, secret re
   assert.equal(rankedVisual[1].imagePath, '/cache/a/notes.png');
   assert.equal(rankedVisual[1].source, 'fallback_metadata');
   assert.equal(rankedVisual.some((h) => h.imagePath.includes('/cache/b/')), false);
+});
+
+test('LocalRagEngine redacts quoted multi-word/JSON secrets, keeps peak VisionKit scores, and avoids UTF-16 surrogate splits', () => {
+  // 1. Quoted multi-word secrets and JSON key-value secrets must be redacted without swallowing sibling JSON fields
+  const redacted = ragCore.redactSecretsForLocalInference(
+    'password="correct horse battery" secret=\'two words here\' {"api_key": "my secret value", "ok": true}'
+  );
+  assert.equal(redacted.redactedText.includes('correct horse battery'), false);
+  assert.equal(redacted.redactedText.includes('two words here'), false);
+  assert.equal(redacted.redactedText.includes('my secret value'), false);
+  assert.equal(redacted.redactedText.includes('"ok": true'), true);
+  assert.equal(redacted.redactionCount, 3);
+
+  // synthesizeExtractiveAnswer must scrub secrets from the returned query field too
+  const scopeA = archiveCore.buildArchiveScope('hubA', 'mgrA', 0);
+  const ans = ragCore.synthesizeExtractiveAnswer({
+    query: 'deploy password="my secret passphrase"',
+    hits: [
+      {
+        scope: scopeA,
+        kind: 'message',
+        refId: 'm-sec',
+        chatKey: archiveCore.encodeArchiveChatKey('conversation', 'm1', 'chat-1'),
+        title: 'a'.repeat(78) + '🚀' + 'tail',
+        body: 'deploy checklist ' + 'b'.repeat(302) + '🚀' + 'tail',
+        timestamp: 2000,
+        score: 80,
+        snippet: 'deploy checklist',
+        ranges: []
+      }
+    ],
+    hubId: 'hubA',
+    managerId: 'mgrA',
+    expectedEpoch: 0
+  });
+  assert.equal(ans.query.includes('my secret passphrase'), false);
+  // Title (max 80) and excerpt (max 320) must not end in a lone high surrogate before '…'
+  const loneHigh = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])/;
+  assert.equal(loneHigh.test(ans.citations[0].title), false);
+  assert.equal(loneHigh.test(ans.citations[0].excerpt), false);
+
+  // normalizeVisualQuery must not split a surrogate pair at index 100
+  const normQuery = ragCore.normalizeVisualQuery('a'.repeat(99) + '🚀tail');
+  assert.equal(loneHigh.test(normQuery), false);
+  assert.ok(normQuery.length <= 100);
+
+  // 2. Duplicate visionHits for the same imagePath must keep the highest similarity score
+  const vScope = ragCore.toAlphanumericVisionScope('hubA', 'mgrA');
+  const rankedDup = ragCore.rankVisualSearchHits({
+    query: 'diagram',
+    visionHits: [
+      { imagePath: '/cache/a/arch.jpg', scope: vScope, similarity: 0.91 },
+      { imagePath: '/cache/a/arch.jpg', scope: vScope, similarity: 0.35 }
+    ],
+    manifestEntries: [
+      {
+        imagePath: '/cache/a/arch.jpg',
+        scope: vScope,
+        hubId: 'hubA',
+        managerId: 'mgrA',
+        sessionId: 'chat-1',
+        machineId: 'm1',
+        itemId: 'item-1',
+        title: 'Arch',
+        caption: 'diagram',
+        updatedAt: 1000
+      }
+    ],
+    hubId: 'hubA',
+    managerId: 'mgrA'
+  });
+  assert.equal(rankedDup.length, 1);
+  assert.equal(rankedDup[0].similarity, 0.91);
+});
+
+test('LocalRagEngine redacts prefixed env/JSON secrets, non-HTTP DSN credentials, and truncated PEM keys without URL false positives', () => {
+  // 1. Prefixed env vars, snake_case, kebab-case, and camelCase credential assignments must be redacted
+  //    while non-secret keys like token_count / password_hint stay intact.
+  const envAndJson = [
+    'DB_PASSWORD=my_db_pass_1234',
+    'AUTH_TOKEN=tok_live_987654',
+    'JWT_SECRET="jwt_sign_secret_val"',
+    'SERVICE_API_KEY=custom_key_val_55',
+    'AWS_ACCESS_KEY=my_access_val_99',
+    'SSH_PRIVATE_KEY=priv_key_val_77',
+    'OAUTH_CLIENT_SECRET=oauth_sec_val_88',
+    '{"dbPassword": "camel secret pass", "x-api-key": "header_secret_42", "token_count": 4096, "password_hint": "blue bike"}'
+  ].join('\n');
+  const envRes = ragCore.redactSecretsForLocalInference(envAndJson);
+  for (const leaked of [
+    'my_db_pass_1234',
+    'tok_live_987654',
+    'jwt_sign_secret_val',
+    'custom_key_val_55',
+    'my_access_val_99',
+    'priv_key_val_77',
+    'oauth_sec_val_88',
+    'camel secret pass',
+    'header_secret_42'
+  ]) {
+    assert.equal(envRes.redactedText.includes(leaked), false, `expected ${leaked} to be redacted`);
+  }
+  assert.equal(envRes.redactedText.includes('"token_count": 4096'), true, 'token_count must not false-positive');
+  assert.equal(envRes.redactedText.includes('"password_hint": "blue bike"'), true, 'password_hint must not false-positive');
+  assert.equal(envRes.redactionCount, 9);
+
+  // 2. Non-HTTP URI credentials (including empty-username Redis DSN) must be redacted,
+  //    while query/fragment emails after a host:port must not false-positive.
+  const urls = [
+    'postgres://admin:pg_secret_99@db.example.com:5432/app',
+    'redis://:redis_secret_88@cache.example.com:6379/0',
+    'mongodb+srv://svc:mongo_secret_77@cluster.example.com/main',
+    'https://example.com:8080?email=user@example.com'
+  ].join('\n');
+  const urlRes = ragCore.redactSecretsForLocalInference(urls);
+  assert.equal(urlRes.redactedText.includes('pg_secret_99'), false);
+  assert.equal(urlRes.redactedText.includes('redis_secret_88'), false);
+  assert.equal(urlRes.redactedText.includes('mongo_secret_77'), false);
+  assert.equal(urlRes.redactedText.includes('redis://:[REDACTED:url_credential]@cache.example.com:6379/0'), true);
+  assert.equal(
+    urlRes.redactedText.includes('https://example.com:8080?email=user@example.com'),
+    true,
+    'query parameter email after port must not be redacted as url_credential'
+  );
+  assert.equal(urlRes.redactionCount, 3);
+
+  // 3. Truncated PEM private keys missing an END footer must still be redacted without swallowing later paragraphs.
+  const truncatedPem = [
+    'Key excerpt:',
+    '-----BEGIN OPENSSH PRIVATE KEY-----',
+    'b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAlwAAAAdzc2gtcn',
+    'NhAAAAAwEAAQAAAIEAt5truncatedkeybody1234567890',
+    '',
+    'Follow-up note stays visible.'
+  ].join('\n');
+  const pemRes = ragCore.redactSecretsForLocalInference(truncatedPem);
+  assert.equal(pemRes.redactedText.includes('b3BlbnNzaC1rZXktdjE'), false, 'truncated PEM body must be redacted');
+  assert.equal(pemRes.redactedText.includes('truncatedkeybody1234567890'), false, 'second line of truncated PEM must be redacted');
+  assert.equal(pemRes.redactedText.includes('[REDACTED:private_key]'), true);
+  assert.equal(pemRes.redactedText.includes('Follow-up note stays visible.'), true, 'paragraph after blank line must remain');
 });
 
 test('LocalAiBridge: 2in1 localChatModel/rag vs phone/tablet extractive fallback + per-hub vision deleteImage (never clearData)', async () => {
@@ -856,7 +1012,7 @@ test('LocalAiBridge: 2in1 localChatModel/rag vs phone/tablet extractive fallback
 
 test('ConfidentialVault & CredentialVault: AssetStoreKit lifecycle, ConfidentialSpace enclave vs deterministic redaction fallback', async () => {
   mockEnv.assetStore.clear();
-  const credVault = new CredentialVault({});
+  const credVault = new CredentialVault({ getApplicationContext: () => ({ filesDir: 'sandbox' }) });
   await credVault.put('hubA', 'device-tok-1');
   assert.equal(await credVault.get('hubA'), 'device-tok-1');
 
@@ -948,7 +1104,7 @@ test('ClientModel: askLocalArchive, searchVisualArchive, scope generation fencin
 
   const model = new ClientModel();
   try {
-    await model.initialize({});
+    await model.initialize({ getApplicationContext: () => ({ filesDir: 'sandbox' }) });
     const profileA = new HubProfile('hubA', 'Hub A', 'https://huba.example.test');
     profileA.hubId = 'hubA';
     profileA.manager = 'mgrA';

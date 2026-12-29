@@ -4,7 +4,7 @@
 import type { PendingCard } from "./card-actions-wire";
 import type { TodoCardLink } from "./card-links-wire";
 import type { ConversationID, MachineID, SessionID, TodoID } from "./ids-wire";
-import type { TodoStillRunning, TodoSummary } from "./todo-view-wire";
+import type { TodoExecutionPermission, TodoStillRunning, TodoSummary } from "./todo-view-wire";
 import type { TodoBlockerID, TodoPrimaryWait, TodoRepositoryID } from "./todo-wait-wire";
 
 /**
@@ -370,6 +370,14 @@ export interface TodoDecisionOption {
   label: string;
   leads_to: string;
   grants_execute?: boolean;
+  execution_permission?: TodoExecutionPermission;
+  /** Investigation finding IDs this option drops only on an explicit owner press. */
+  drops_findings?: string[];
+  /**
+   * Exact localized fallback prefixed to leads_to and appended to question for clients without structured scope
+   * rendering.
+   */
+  finding_drop_notice?: string;
   /**
    * The owner's explicit option confirms an external deployment or release is live; used as an owner-attested
    * deployment proof for the delivery gate.

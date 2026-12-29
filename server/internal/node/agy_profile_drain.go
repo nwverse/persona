@@ -7,7 +7,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/agy/profile"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/profile"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -104,12 +104,7 @@ func (n *Node) drainAgyProfile(id string) error {
 			return ctx.Err()
 		}
 	}
-	n.mu.Lock()
-	pool := n.agyModelPool
-	n.mu.Unlock()
-	if pool != nil {
-		pool.stopProfile(id)
-	}
+	n.agyRuns().stopProfile(id)
 	if n.runtimes == nil {
 		return nil
 	}
@@ -120,19 +115,4 @@ func (n *Node) drainAgyProfile(id string) error {
 		}
 	}
 	return profile.DrainPeers(ctx, peers, agyProfilePrefix+id)
-}
-
-func (pool *agyModelRunPool) stopProfile(id string) {
-	pool.mu.Lock()
-	var workers []*agyWarmWorker
-	for key, slot := range pool.slots {
-		if key.launcherKey == agyProfileScope(id) {
-			workers = append(workers, slot.worker)
-			pool.dropSlotLocked(key, slot)
-		}
-	}
-	pool.mu.Unlock()
-	for _, worker := range workers {
-		worker.destroy()
-	}
 }

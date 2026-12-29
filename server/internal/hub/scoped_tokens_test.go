@@ -13,6 +13,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -157,7 +158,7 @@ func TestScopedDeviceToken(t *testing.T) {
 				ID string `json:"id"`
 			} `json:"items"`
 		}
-		if json.Unmarshal(raw, &event) != nil || !scopedSocketEvent(event.Type) || strings.Contains(string(raw), "owner push") ||
+		if json.Unmarshal(raw, &event) != nil || !httpauth.ScopedSocketEvent(event.Type) || strings.Contains(string(raw), "owner push") ||
 			strings.Contains(string(raw), `"health"`) || strings.Contains(string(raw), "/private-dir") {
 			t.Fatalf("unexpected event: %s", raw)
 		}
@@ -178,7 +179,7 @@ func TestScopedDeviceToken(t *testing.T) {
 		{SessionID: "s1", Title: "Changed title", Cwd: "/private-dir", Status: proto.StatusWorking},
 		{SessionID: "health", Space: "health"},
 	}})
-	h.toSubscribers("m1", "s1", map[string]any{"type": "items", "machine_id": "m1", "session_id": "s1",
+	h.toSubscribers("m1", "s1", map[string]any{"type": "items", "machine_id": "m1", "session_id": "s1", "fallback": true, "partial": true, "stale": true,
 		"items": []proto.Item{
 			{ID: "chat", Kind: "text", Role: "assistant", Text: "Visible reply", From: "private sender"},
 			{ID: "tool", Kind: "tool_result", Role: "tool", Text: "private result", ToolInput: json.RawMessage(`{"data":"private data"}`)},
@@ -201,7 +202,7 @@ func TestScopedDeviceToken(t *testing.T) {
 		case "sessions":
 			gotSessions = len(event.Sessions) == 1 && event.Sessions[0].Title == "Changed title"
 		case "items":
-			gotItems = len(event.Items) == 2 && event.Items[0].Text == "Visible reply" && event.Items[1].ID == "tool" && event.Items[1].Text == ""
+			gotItems = len(event.Items) == 2 && event.Items[0].Text == "Visible reply" && event.Items[1].ID == "tool" && event.Items[1].Text == "" && strings.Contains(string(raw), `"fallback":true`) && strings.Contains(string(raw), `"partial":true`) && strings.Contains(string(raw), `"stale":true`)
 		}
 	}
 	if code, out := call(t, mux, "DELETE", "/api/v1/auth/tokens/"+readID, master, ""); code != http.StatusOK {

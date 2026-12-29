@@ -8,7 +8,11 @@ import {
   navigationCrumb,
   osOf,
   requestCrumb,
+  opCrumb,
+  reportBoundary,
+  reportError,
   setReporterForTest,
+  setSdkReporter,
   parseStack,
   pathPattern,
   QUEUE_KEY,
@@ -131,6 +135,20 @@ describe("scrubbing", () => {
     expect(pathPattern("/sessions/my-box/0b5c-11/items/abc/full")).toBe("/sessions/:id/:id/items/:id/full");
     expect(pathPattern("/machines/box1/panes?x=1")).toBe("/machines/:id/panes");
     expect(pathPattern("/api/v1/todos/123")).toBe("/todos/:id");
+    expect(pathPattern("/api/v1/modules/task-workspace/board")).toBe("/modules/task-workspace/board");
+    expect(pathPattern("/api/v1/modules/personal-todos/items/td-99")).toBe("/modules/personal-todos/items/:id");
+    expect(pathPattern("/api/v1/tasks/revision")).toBe("/tasks/revision");
+    expect(pathPattern("/api/v1/assistant/directions/tree")).toBe("/assistant/directions/tree");
+    expect(pathPattern("/api/v1/assistant/conversations/conv-9/segments")).toBe("/assistant/conversations/:id/segments");
+    expect(pathPattern("/api/v1/assistant/conversations/conv-9/swarm")).toBe("/assistant/conversations/:id/swarm");
+    expect(pathPattern("/api/v1/assistant/conversations/conv-9/feed")).toBe("/assistant/conversations/:id/feed");
+    expect(pathPattern("/api/v1/deliverables/del-1")).toBe("/deliverables/:id");
+    expect(pathPattern("/api/v1/model-roles")).toBe("/model-roles");
+    expect(pathPattern("/api/v1/display-settings")).toBe("/display-settings");
+    expect(pathPattern("/api/v1/quotas")).toBe("/quotas");
+    expect(pathPattern("/api/v1/mode-changes")).toBe("/mode-changes");
+    expect(pathPattern("/api/v1/agy-profiles")).toBe("/agy-profiles");
+    expect(pathPattern("/api/v1/recordings/rec-42/stop")).toBe("/recordings/:id/stop");
   });
   it("tells the system coarsely", () => {
     expect(osOf("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit")).toEqual({ os: "macos", os_version: "10" });
@@ -377,5 +395,33 @@ describe("the page's breadcrumbs", () => {
       ["http", "GET /machines/:id/files 502", "error"],
       ["http", "POST /todos network", "error"],
     ]);
+  });
+});
+
+describe("while the Sentry SDK runs", () => {
+  it("hands it the page's errors, boundaries and operations once, and keeps a frozen page in the error reports", () => {
+    const { r } = setup();
+    setReporterForTest(r);
+    r.setFeatures(["error_reports"]);
+    const captured: { message: string; how: unknown }[] = [];
+    const crumbs: string[] = [];
+    setSdkReporter({
+      capture: (e, how) => captured.push({ message: (e as Error).message, how }),
+      crumb: (category, message, level) => crumbs.push(`${category} ${message} ${level}`),
+    });
+    reportError(err("boom"), "onerror");
+    reportBoundary(err("render"), "app", false, "at Composer");
+    opCrumb("chat.send", "failed");
+    expect(reportFreeze({ durationMs: 5234, mechanism: "long-animation-frame", frames: [] })).toBe(true);
+    setSdkReporter(null);
+    reportError(err("after"), "onerror");
+    setReporterForTest(null);
+
+    expect(captured).toEqual([
+      { message: "boom", how: { mechanism: "onerror" } },
+      { message: "render", how: { level: "fatal", mechanism: "app", componentStack: "at Composer" } },
+    ]);
+    expect(crumbs).toEqual(["ui.op chat.send failed warning"]);
+    expect(r.pending().map((p) => (p.kind === "anr" ? "anr" : p.message))).toEqual(["anr", "Error: after"]);
   });
 });

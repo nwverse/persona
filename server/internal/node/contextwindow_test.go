@@ -33,6 +33,7 @@ func TestContextWindowOf(t *testing.T) {
 		{"Gemini text model", "gemini-2.5-pro", 0, 5_000, 1_048_576},
 		{"Antigravity Flash with effort", "gemini-3.8-flash-medium", 0, 5_000, 1_048_576},
 		{"routed Gemini with effort", "route/google/Gemini-4-Neon-XHigh", 0, 5_000, 1_048_576},
+		{"Gemini Helium with effort", "gemini-helium-high", 0, 5_000, 1_048_576},
 		{"orchestrator", "gemini-pro-orchestrator-argon", 0, 5_000, 1_048_576},
 		{"GPT-OSS uses its own limit", "openai/gpt-oss-120b-medium", 0, 250_000, 131_072},
 		{"an unknown Gemini variant", "gemini-3.8-flash-custom-high", 0, 250_000, 0},
@@ -312,10 +313,10 @@ func TestTerminalSessionManagedLauncherContextWindow(t *testing.T) {
 	// Prime the offline cache before the launcher catalog arrives, verifying setCatalog invalidates it.
 	n.state.put(liveID, sessionState{Launcher: "gw-ag", Cwd: cwd, Model: "gemini-4-carbon", StartedAt: time.Now()})
 	n.state.put(offlineID, sessionState{Launcher: "gw-ag", Cwd: cwd, Model: "gemini-4-carbon", StartedAt: time.Now()})
-	n.agents = map[string]host.Agent{
+	seedLiveAgents(n, map[string]host.Agent{
 		liveID:     {Agent: "claude", PaneID: "w1:p1", Cwd: cwd, AgentStatus: proto.StatusWorking},
 		inferredID: {Agent: "claude", PaneID: "w1:p2", Cwd: cwd, AgentStatus: proto.StatusIdle},
-	}
+	})
 	n.cdirs = &claudeDirs{
 		byPID:     map[int]string{},
 		bySession: map[string]procEnv{inferredID: {BaseURL: gwURL, Model: "gemini-4-carbon[1m]"}},
@@ -420,19 +421,6 @@ func TestRuntimeSessionManagedLauncherContextWindow(t *testing.T) {
 	}
 	if s := got["paseo-over"]; s.ContextWindow != 200_000 {
 		t.Fatalf("paseo-over overload fallback window=%d, want 200000", s.ContextWindow)
-	}
-}
-
-func TestClaudeDesktopUsesProcessCompactionBudget(t *testing.T) {
-	s := proto.Session{ContextTokens: 180000, ContextWindow: 1000000}
-	env := pickedEnv("CLAUDE_CODE_AUTO_COMPACT_WINDOW=500000 CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000")
-	setClaudeProcessWindow(&s, env)
-	if s.ContextWindow != 500000 || s.ContextTokens != 180000 {
-		t.Fatal(s.ContextWindow, s.ContextTokens)
-	}
-	setClaudeProcessWindow(&s, nil)
-	if s.ContextWindow != 500000 {
-		t.Fatal("unknown override erased the budget")
 	}
 }
 

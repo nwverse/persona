@@ -15,7 +15,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
+	"pgregory.net/rapid"
 )
 
 type testHost struct {
@@ -31,6 +34,8 @@ type testHost struct {
 	roleQueries []string
 	linkEntered chan struct{}
 	linkGate    chan struct{}
+	visitors    map[string]bool // sessions in a private-chat visitor's tree, or whose cannot be told
+	convSources map[string]modelhttp.Source
 }
 
 func newTestHost(t *testing.T) *testHost {
@@ -38,9 +43,23 @@ func newTestHost(t *testing.T) *testHost {
 	return &testHost{FakeBase: platformtest.NewBase(t), rewind: true, allowed: true}
 }
 
-func (h *testHost) LabsOn(context.Context) (bool, bool)                  { return h.rewind, h.roles }
-func (h *testHost) CanonicalMachine(machine string) string               { return machine }
-func (h *testHost) ForkToolAllowed(context.Context, string, string) bool { return h.allowed }
+func (h *testHost) LabsOn(context.Context) (bool, bool)    { return h.rewind, h.roles }
+func (h *testHost) CanonicalMachine(machine string) string { return machine }
+func (h *testHost) ConversationModelSource(_ context.Context, machine, session string) modelhttp.Source {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.convSources != nil {
+		if src, ok := h.convSources[machine+"/"+session]; ok {
+			return src
+		}
+	}
+	return modelhttp.Source{}
+}
+func (h *testHost) Forks(_ context.Context, _, session string) (bool, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.allowed, !h.visitors[session]
+}
 func (h *testHost) ResolveRoleLaunch(_ context.Context, machine, role string) (RoleLaunch, error) {
 	h.mu.Lock()
 	h.roleQueries = append(h.roleQueries, machine+"|"+role)
@@ -107,6 +126,20 @@ func (n *fakeNode) handle(ctx context.Context, target, method string, params any
 		list := append([]assistantwire.CheckpointTurn{}, n.checkpoints[string(p.SessionID)]...)
 		n.mu.Unlock()
 		return map[string]any{"checkpoints": list}, nil
+	case assistantwire.DeviceCheckpointPreview:
+		var p assistantwire.CheckpointPreviewRequest
+		_ = json.Unmarshal(raw, &p)
+		return assistantwire.CheckpointPreviewResponse{
+			Turn:         p.Turn,
+			Ref:          fmt.Sprintf("refs/persona/checkpoints/%s/%d", p.SessionID, p.Turn),
+			Hash:         fmt.Sprintf("hash%d", p.Turn),
+			RestoreCount: 2,
+			RemoveCount:  1,
+			RestoreFiles: []string{"a.go", "b.go"},
+			RemoveFiles:  []string{"tmp.log"},
+			Limit:        50,
+			Truncated:    false,
+		}, nil
 	case assistantwire.DeviceCheckpointFork:
 		var p assistantwire.CheckpointForkNodeRequest
 		_ = json.Unmarshal(raw, &p)
@@ -192,9 +225,9 @@ func fixture(t *testing.T, turns ...int64) (*testHost, *fakeNode) {
 	return h, n
 }
 
-func register(t *testing.T, h *testHost) {
+func register(t *testing.T, h *testHost) *Component {
 	t.Helper()
-	Routes(func(pattern string, fn http.HandlerFunc) { h.Handle(pattern, fn) }, h)
+	return Routes(func(pattern string, fn http.HandlerFunc) { h.Handle(pattern, fn) }, h)
 }
 
 func do(t *testing.T, h *testHost, pattern, method, path string, pathValues map[string]string, body string, headers map[string]string) *httptest.ResponseRecorder {
@@ -218,8 +251,8 @@ func do(t *testing.T, h *testHost, pattern, method, path string, pathValues map[
 func TestRoutesRequireFullDeviceAndSwitch(t *testing.T) {
 	h, n := fixture(t)
 	register(t, h)
-	if got := h.Patterns(); len(got) != 4 {
-		t.Fatalf("registered patterns = %v, want 4", got)
+	if got := h.Patterns(); len(got) != 5 {
+		t.Fatalf("registered patterns = %v, want 5", got)
 	}
 	// Full device, then the switch is off: conflict before any node call.
 	h.rewind = false
@@ -242,6 +275,7 @@ func TestRoutesRequireFullDeviceAndSwitch(t *testing.T) {
 	h.rewind = true
 	for _, tc := range []struct{ pattern, method, path string }{
 		{assistantwire.RouteSessionCheckpoints, http.MethodGet, "/api/v1/sessions/mac/s1/checkpoints"},
+		{assistantwire.RouteSessionCheckpointPreview, http.MethodGet, "/api/v1/sessions/mac/s1/checkpoints/preview?turn=1"},
 		{assistantwire.RouteSessionCheckpointFork, http.MethodPost, "/api/v1/sessions/mac/s1/checkpoints/fork"},
 		{assistantwire.RouteSessionCheckpointForkResolve, http.MethodPost, "/api/v1/sessions/mac/cand-1/checkpoints/fork/resolve"},
 		{assistantwire.RouteSessionCheckpointForkRead, http.MethodGet, "/api/v1/sessions/mac/cand-1/checkpoints/fork"},
@@ -253,6 +287,73 @@ func TestRoutesRequireFullDeviceAndSwitch(t *testing.T) {
 	}
 	if len(n.methods()) != 0 {
 		t.Fatalf("read-only requests made node calls: %v", n.methods())
+	}
+}
+
+func TestPreviewHandlerValidatesAndDegradesGracefully(t *testing.T) {
+	h, n := fixture(t, 1)
+	register(t, h)
+	h.rewind = true
+	preview := func(query string) *httptest.ResponseRecorder {
+		return do(t, h, assistantwire.RouteSessionCheckpointPreview, http.MethodGet, "/api/v1/sessions/mac/s1/checkpoints/preview"+query, map[string]string{"mid": "mac", "sid": "s1"}, "", nil)
+	}
+	if w := preview(""); w.Code != http.StatusBadRequest {
+		t.Fatalf("missing turn = %d %s, want 400", w.Code, w.Body)
+	}
+	if w := preview("?turn=0"); w.Code != http.StatusBadRequest {
+		t.Fatalf("zero turn = %d %s, want 400", w.Code, w.Body)
+	}
+	w := preview("?turn=1")
+	if w.Code != http.StatusOK {
+		t.Fatalf("preview = %d %s, want 200", w.Code, w.Body)
+	}
+	var got assistantwire.CheckpointPreviewResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Turn != 1 || got.RestoreCount != 2 || got.RemoveCount != 1 || len(got.RestoreFiles) != 2 || len(got.RemoveFiles) != 1 {
+		t.Fatalf("preview body = %+v", got)
+	}
+	// Older nodes that do not implement checkpoint.preview answer 501 checkpoint_preview_unsupported.
+	n.fail[assistantwire.DeviceCheckpointPreview] = &rpc.Error{Message: "unknown method checkpoint.preview"}
+	if w := preview("?turn=1"); w.Code != http.StatusNotImplemented || !strings.Contains(w.Body.String(), `"code":"checkpoint_preview_unsupported"`) {
+		t.Fatalf("old node = %d %s, want 501 checkpoint_preview_unsupported", w.Code, w.Body)
+	}
+	// Non-git or removed folder maps to 409 checkpoint_not_found.
+	n.fail[assistantwire.DeviceCheckpointPreview] = &rpc.Error{Code: proto.CodeNotGit, Message: "not a Git repository"}
+	if w := preview("?turn=1"); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"checkpoint_not_found"`) {
+		t.Fatalf("not git = %d %s, want 409 checkpoint_not_found", w.Code, w.Body)
+	}
+	n.fail[assistantwire.DeviceCheckpointPreview] = &rpc.Error{Code: proto.CodeCheckpointsUnreadable, Message: "could not read the checkpoints"}
+	if w := preview("?turn=1"); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"checkpoints_unreadable"`) {
+		t.Fatalf("unreadable = %d %s, want 409 checkpoints_unreadable", w.Code, w.Body)
+	}
+}
+
+// A session whose folder is outside Git has no checkpoints: the list is empty, not a 502; any other failure still
+// fails (#35821).
+func TestListOfASessionOutsideGitIsEmpty(t *testing.T) {
+	h, n := fixture(t)
+	register(t, h)
+	h.rewind = true
+	list := func() *httptest.ResponseRecorder {
+		return do(t, h, assistantwire.RouteSessionCheckpoints, http.MethodGet, "/api/v1/sessions/mac/s1/checkpoints", map[string]string{"mid": "mac", "sid": "s1"}, "", nil)
+	}
+	n.fail[assistantwire.DeviceCheckpointList] = &rpc.Error{Code: proto.CodeNotGit, Message: "not a Git repository"}
+	if w := list(); w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"checkpoints":[]}` {
+		t.Fatalf("outside Git = %d %s, want 200 and an empty list", w.Code, w.Body)
+	}
+	n.fail[assistantwire.DeviceCheckpointList] = &rpc.Error{Code: proto.CodeNoFolder, Message: "folder is not there"}
+	if w := list(); w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"checkpoints":[]}` {
+		t.Fatalf("folder gone = %d %s, want 200 and an empty list (#36558)", w.Code, w.Body)
+	}
+	n.fail[assistantwire.DeviceCheckpointList] = &rpc.Error{Code: proto.CodeCheckpointsUnreadable, Message: "could not read the checkpoints: for-each-ref failed"}
+	if w := list(); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"checkpoints_unreadable"`) {
+		t.Fatalf("Git could not read them = %d %s, want 409 checkpoints_unreadable (#36558)", w.Code, w.Body)
+	}
+	n.fail[assistantwire.DeviceCheckpointList] = errors.New("checkpoint.list timed out")
+	if w := list(); w.Code == http.StatusOK {
+		t.Fatalf("another failure answered 200: %s", w.Body)
 	}
 }
 
@@ -544,6 +645,36 @@ func TestForkStartFailureCleansWorktree(t *testing.T) {
 	}
 }
 
+// A session in a private-chat visitor's tree, or one whose tree cannot be told, is not forked: nothing is asked of its
+// node, by the app's route or the workspace_fork tool; the owner's own session forks.
+func TestForkRefusesAVisitorsSession(t *testing.T) {
+	h, n := fixture(t, 1)
+	forks := register(t, h)
+	h.mu.Lock()
+	h.visitors = map[string]bool{"s1": true}
+	h.mu.Unlock()
+	w := do(t, h, assistantwire.RouteSessionCheckpointFork, http.MethodPost, "/api/v1/sessions/mac/s1/checkpoints/fork",
+		map[string]string{"mid": "mac", "sid": "s1"}, `{"turn":1}`, nil)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"visitor_session"`) {
+		t.Fatalf("fork of a visitor's session = %d %s", w.Code, w.Body)
+	}
+	if _, err := forks.Tool(t.Context(), "mac", "s1", json.RawMessage(`{"action":"fork","turn":1}`)); err == nil ||
+		!strings.Contains(err.Error(), "visitor") {
+		t.Fatalf("workspace_fork of a visitor's session = %v", err)
+	}
+	if got := n.methods(); len(got) != 0 {
+		t.Fatalf("node calls for a visitor's session = %v", got)
+	}
+	h.mu.Lock()
+	h.visitors = nil
+	h.mu.Unlock()
+	w = do(t, h, assistantwire.RouteSessionCheckpointFork, http.MethodPost, "/api/v1/sessions/mac/s1/checkpoints/fork",
+		map[string]string{"mid": "mac", "sid": "s1"}, `{"turn":1}`, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("the owner's own fork = %d %s", w.Code, w.Body)
+	}
+}
+
 func TestToolForkAdoptDiscard(t *testing.T) {
 	h, n := fixture(t)
 	register(t, h)
@@ -621,6 +752,7 @@ type durableStore struct {
 	byID          map[string]assistantwire.CheckpointFork
 	claims        map[string]storeClaim
 	insertBarrier *sync.WaitGroup
+	failUpdate    map[string]error
 }
 
 type storeClaim struct {
@@ -742,6 +874,10 @@ func (s *durableStore) PutCheckpointFork(_ context.Context, rec assistantwire.Ch
 	current, ok := s.byID[string(rec.ID)]
 	if !ok || current.Revision != expectedRevision {
 		return nil, db.ErrCheckpointForkConflict
+	}
+	if err := s.failUpdate[string(rec.ID)]; err != nil {
+		delete(s.failUpdate, string(rec.ID))
+		return nil, err
 	}
 	rec.Revision = current.Revision + 1
 	s.byID[string(rec.ID)] = rec
@@ -964,4 +1100,397 @@ func TestConcurrentForkIdempotencyReturnsWinnerSession(t *testing.T) {
 	if len(discards) != 1 || strings.Contains(discards[0].Raw, first.Fork.WorktreePath) {
 		t.Fatalf("lost candidate discards = %+v, winner worktree = %s", discards, first.Fork.WorktreePath)
 	}
+}
+
+func TestResolveClaimBoundariesOnTransientPutError(t *testing.T) {
+	t.Run("adopt releases claim on transient put error", func(t *testing.T) {
+		store := &durableStore{MemStore: &platformtest.MemStore{}, failUpdate: map[string]error{}}
+		h, _ := fixture(t, 1)
+		h.SetStore(store)
+		comp := New(h)
+
+		created, err := comp.Fork(t.Context(), "mac", "s1", assistantwire.CheckpointForkRequest{Turn: 1})
+		if err != nil {
+			t.Fatalf("Fork: %v", err)
+		}
+		store.mu.Lock()
+		store.failUpdate[string(created.Fork.ID)] = errors.New("transient store failure")
+		store.mu.Unlock()
+
+		if _, err := comp.Resolve(t.Context(), "mac", string(created.Fork.CandidateSessionID), assistantwire.CheckpointForkResolveRequest{
+			Action: assistantwire.CheckpointForkResolveAdopt,
+		}); err == nil {
+			t.Fatal("first adopt succeeded despite transient put error")
+		}
+		// Immediate retry must succeed rather than hitting 409 checkpoint_fork_conflict for 10 minutes.
+		got, err := comp.Resolve(t.Context(), "mac", string(created.Fork.CandidateSessionID), assistantwire.CheckpointForkResolveRequest{
+			Action: assistantwire.CheckpointForkResolveAdopt,
+		})
+		if err != nil {
+			t.Fatalf("retry adopt after transient put error failed: %v", err)
+		}
+		if got.Fork.State != assistantwire.CheckpointForkAdopted {
+			t.Fatalf("adopted state = %q, want %q", got.Fork.State, assistantwire.CheckpointForkAdopted)
+		}
+	})
+
+	t.Run("discard keeps destroyed candidate unadoptable on transient put error", func(t *testing.T) {
+		store := &durableStore{MemStore: &platformtest.MemStore{}, failUpdate: map[string]error{}}
+		h, n := fixture(t, 1)
+		h.SetStore(store)
+		comp := New(h)
+
+		created, err := comp.Fork(t.Context(), "mac", "s1", assistantwire.CheckpointForkRequest{Turn: 1})
+		if err != nil {
+			t.Fatalf("Fork: %v", err)
+		}
+		store.mu.Lock()
+		store.failUpdate[string(created.Fork.ID)] = errors.New("transient store failure")
+		store.mu.Unlock()
+
+		if _, err := comp.Resolve(t.Context(), "mac", string(created.Fork.CandidateSessionID), assistantwire.CheckpointForkResolveRequest{
+			Action: assistantwire.CheckpointForkResolveDiscard,
+		}); err == nil {
+			t.Fatal("discard succeeded despite transient put error")
+		}
+		if len(n.callsOf(assistantwire.DeviceCheckpointDiscard)) != 1 {
+			t.Fatalf("expected worktree to have been discarded before put failure")
+		}
+		// Once worktree cleanup ran, a subsequent adopt must remain blocked rather than adopting destroyed work.
+		_, err = comp.Resolve(t.Context(), "mac", string(created.Fork.CandidateSessionID), assistantwire.CheckpointForkResolveRequest{
+			Action:       assistantwire.CheckpointForkResolveAdopt,
+			ParentTodoID: "todo-after-discard",
+		})
+		if !isResolutionConflict(err) {
+			t.Fatalf("adopt after destroyed discard put error = %v, want checkpoint_fork_conflict", err)
+		}
+		if len(h.linked) != 0 {
+			t.Fatalf("adopt linked a to-do for destroyed candidate: %v", h.linked)
+		}
+		rec, err := comp.GetForSession(t.Context(), "mac", string(created.Fork.CandidateSessionID))
+		if err != nil || rec == nil || rec.State == assistantwire.CheckpointForkAdopted {
+			t.Fatalf("destroyed candidate state = %+v, err=%v", rec, err)
+		}
+	})
+
+	t.Run("discard_sibling keeps destroyed sibling unadoptable on transient put error", func(t *testing.T) {
+		store := &durableStore{MemStore: &platformtest.MemStore{}, failUpdate: map[string]error{}}
+		h, n := fixture(t, 1)
+		h.SetStore(store)
+		comp := New(h)
+
+		first, err := comp.Fork(t.Context(), "mac", "s1", assistantwire.CheckpointForkRequest{Turn: 1, Title: "one"})
+		if err != nil {
+			t.Fatalf("first Fork: %v", err)
+		}
+		second, err := comp.Fork(t.Context(), "mac", "s1", assistantwire.CheckpointForkRequest{Turn: 1, Title: "two"})
+		if err != nil {
+			t.Fatalf("second Fork: %v", err)
+		}
+		store.mu.Lock()
+		store.failUpdate[string(second.Fork.ID)] = errors.New("transient sibling store failure")
+		store.mu.Unlock()
+
+		adopted, err := comp.Resolve(t.Context(), "mac", string(first.Fork.CandidateSessionID), assistantwire.CheckpointForkResolveRequest{
+			Action:          assistantwire.CheckpointForkResolveAdopt,
+			DiscardSiblings: true,
+		})
+		if err != nil {
+			t.Fatalf("adopt with discard_siblings: %v", err)
+		}
+		if adopted.Fork.State != assistantwire.CheckpointForkAdopted {
+			t.Fatalf("adopted state = %q", adopted.Fork.State)
+		}
+		if len(n.callsOf(assistantwire.DeviceCheckpointDiscard)) != 1 {
+			t.Fatalf("expected sibling worktree discard call")
+		}
+		// Because the sibling's worktree was already removed, adopting it must fail closed.
+		_, err = comp.Resolve(t.Context(), "mac", string(second.Fork.CandidateSessionID), assistantwire.CheckpointForkResolveRequest{
+			Action:       assistantwire.CheckpointForkResolveAdopt,
+			ParentTodoID: "todo-after-sibling-discard",
+		})
+		if !isResolutionConflict(err) {
+			t.Fatalf("adopt of destroyed sibling = %v, want checkpoint_fork_conflict", err)
+		}
+		if len(h.linked) != 0 {
+			t.Fatalf("adopt linked a to-do for destroyed sibling: %v", h.linked)
+		}
+	})
+
+	t.Run("discard worktree failure releases claim for retry or adopt", func(t *testing.T) {
+		store := &durableStore{MemStore: &platformtest.MemStore{}, failUpdate: map[string]error{}}
+		h, n := fixture(t, 1)
+		h.SetStore(store)
+		comp := New(h)
+
+		created, err := comp.Fork(t.Context(), "mac", "s1", assistantwire.CheckpointForkRequest{Turn: 1})
+		if err != nil {
+			t.Fatalf("Fork: %v", err)
+		}
+		n.mu.Lock()
+		n.fail[assistantwire.DeviceCheckpointDiscard] = errors.New("worktree busy")
+		n.mu.Unlock()
+		if _, err := comp.Resolve(t.Context(), "mac", string(created.Fork.CandidateSessionID), assistantwire.CheckpointForkResolveRequest{
+			Action: assistantwire.CheckpointForkResolveDiscard,
+		}); err == nil {
+			t.Fatal("discard succeeded despite worktree error")
+		}
+		n.mu.Lock()
+		delete(n.fail, assistantwire.DeviceCheckpointDiscard)
+		n.mu.Unlock()
+		// Worktree is still intact, so adopting must succeed immediately.
+		got, err := comp.Resolve(t.Context(), "mac", string(created.Fork.CandidateSessionID), assistantwire.CheckpointForkResolveRequest{
+			Action: assistantwire.CheckpointForkResolveAdopt,
+		})
+		if err != nil {
+			t.Fatalf("adopt after failed discardWorktree failed: %v", err)
+		}
+		if got.Fork.State != assistantwire.CheckpointForkAdopted {
+			t.Fatalf("state = %q, want %q", got.Fork.State, assistantwire.CheckpointForkAdopted)
+		}
+	})
+
+	t.Run("adopt keeps claim after LinkTodoAgent succeeds on transient put error", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			forkTodo    assistantwire.CheckpointForkTodoID
+			resolveTodo assistantwire.CheckpointForkTodoID
+		}{
+			{name: "explicit parent_todo_id", resolveTodo: "todo-explicit"},
+			{name: "inherited parent_todo_id", forkTodo: "todo-inherited"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				store := &durableStore{MemStore: &platformtest.MemStore{}, failUpdate: map[string]error{}}
+				h, n := fixture(t, 1)
+				h.SetStore(store)
+				comp := New(h)
+
+				linkedCand, err := comp.Fork(t.Context(), "mac", "s1", assistantwire.CheckpointForkRequest{
+					Turn:         1,
+					Title:        "linked-cand",
+					ParentTodoID: tc.forkTodo,
+				})
+				if err != nil {
+					t.Fatalf("Fork linked candidate: %v", err)
+				}
+				sibling, err := comp.Fork(t.Context(), "mac", "s1", assistantwire.CheckpointForkRequest{
+					Turn:  1,
+					Title: "sibling-cand",
+				})
+				if err != nil {
+					t.Fatalf("Fork sibling candidate: %v", err)
+				}
+
+				store.mu.Lock()
+				store.failUpdate[string(linkedCand.Fork.ID)] = errors.New("transient store failure")
+				store.mu.Unlock()
+
+				if _, err := comp.Resolve(t.Context(), "mac", string(linkedCand.Fork.CandidateSessionID), assistantwire.CheckpointForkResolveRequest{
+					Action:       assistantwire.CheckpointForkResolveAdopt,
+					ParentTodoID: tc.resolveTodo,
+				}); err == nil {
+					t.Fatal("adopt succeeded despite transient put error")
+				}
+				if len(h.linked) != 1 {
+					t.Fatalf("expected LinkTodoAgent to have succeeded before put failure, got linked=%v", h.linked)
+				}
+
+				// Direct discard must be blocked because the candidate is already linked to a to-do.
+				_, err = comp.Resolve(t.Context(), "mac", string(linkedCand.Fork.CandidateSessionID), assistantwire.CheckpointForkResolveRequest{
+					Action: assistantwire.CheckpointForkResolveDiscard,
+				})
+				if !isResolutionConflict(err) {
+					t.Fatalf("discard after linked adopt put error = %v, want checkpoint_fork_conflict", err)
+				}
+				if len(n.callsOf(assistantwire.DeviceSessionStop)) != 0 || len(n.callsOf(assistantwire.DeviceCheckpointDiscard)) != 0 {
+					t.Fatalf("discard touched linked candidate: stops=%+v discards=%+v",
+						n.callsOf(assistantwire.DeviceSessionStop), n.callsOf(assistantwire.DeviceCheckpointDiscard))
+				}
+
+				// Adopting a sibling with discard_siblings must also leave the linked candidate untouched.
+				adoptedSib, err := comp.Resolve(t.Context(), "mac", string(sibling.Fork.CandidateSessionID), assistantwire.CheckpointForkResolveRequest{
+					Action:          assistantwire.CheckpointForkResolveAdopt,
+					DiscardSiblings: true,
+				})
+				if err != nil {
+					t.Fatalf("adopt sibling: %v", err)
+				}
+				if len(adoptedSib.Discarded) != 0 {
+					t.Fatalf("sibling adopt discarded linked candidate: %+v", adoptedSib.Discarded)
+				}
+				if len(n.callsOf(assistantwire.DeviceSessionStop)) != 0 || len(n.callsOf(assistantwire.DeviceCheckpointDiscard)) != 0 {
+					t.Fatalf("sibling discard_siblings touched linked candidate: stops=%+v discards=%+v",
+						n.callsOf(assistantwire.DeviceSessionStop), n.callsOf(assistantwire.DeviceCheckpointDiscard))
+				}
+			})
+		}
+	})
+}
+
+func TestRapidResolveStateMachine(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		store := &durableStore{MemStore: &platformtest.MemStore{}, failUpdate: map[string]error{}}
+		h, n := fixture(t, 1)
+		h.SetStore(store)
+		comp := New(h)
+
+		numCandidates := rapid.IntRange(1, 2).Draw(rt, "candidates")
+		cands := make([]assistantwire.CheckpointFork, numCandidates)
+		for i := range numCandidates {
+			var initTodo assistantwire.CheckpointForkTodoID
+			if rapid.Bool().Draw(rt, fmt.Sprintf("init_todo_%d", i)) {
+				initTodo = "todo-init"
+			}
+			resp, err := comp.Fork(t.Context(), "mac", "s1", assistantwire.CheckpointForkRequest{
+				Turn:         1,
+				Title:        fmt.Sprintf("cand-%d", i),
+				ParentTodoID: initTodo,
+			})
+			if err != nil {
+				rt.Fatalf("Fork %d: %v", i, err)
+			}
+			cands[i] = resp.Fork
+		}
+
+		destroyed := map[string]bool{}
+		linked := map[string]bool{}
+		terminal := map[string]assistantwire.CheckpointForkState{}
+		seenDiscardCalls := 0
+
+		steps := rapid.IntRange(1, 10).Draw(rt, "steps")
+		for step := range steps {
+			idx := rapid.IntRange(0, numCandidates-1).Draw(rt, fmt.Sprintf("idx_%d", step))
+			target := cands[idx]
+			action := rapid.SampledFrom([]assistantwire.CheckpointForkResolveAction{
+				assistantwire.CheckpointForkResolveAdopt,
+				assistantwire.CheckpointForkResolveDiscard,
+			}).Draw(rt, fmt.Sprintf("action_%d", step))
+			discardSiblings := action == assistantwire.CheckpointForkResolveAdopt && rapid.Bool().Draw(rt, fmt.Sprintf("sibs_%d", step))
+			todoID := ""
+			if action == assistantwire.CheckpointForkResolveAdopt && rapid.Bool().Draw(rt, fmt.Sprintf("todo_%d", step)) {
+				todoID = "todo1"
+			}
+			fault := rapid.IntRange(0, 4).Draw(rt, fmt.Sprintf("fault_%d", step))
+
+			store.mu.Lock()
+			beforeRec := store.byID[string(target.ID)]
+			hadClaimBefore := store.claims[string(target.ID)].token != ""
+			store.failUpdate = map[string]error{}
+			if fault == 3 {
+				store.failUpdate[string(target.ID)] = errors.New("transient put failure")
+			} else if fault == 4 && numCandidates > 1 {
+				sib := cands[1-idx]
+				store.failUpdate[string(sib.ID)] = errors.New("transient sibling put failure")
+			}
+			store.mu.Unlock()
+
+			h.mu.Lock()
+			linkedBefore := len(h.linked)
+			if fault == 1 {
+				h.linkErr = errors.New("todo unavailable")
+			} else {
+				h.linkErr = nil
+			}
+			h.mu.Unlock()
+
+			n.mu.Lock()
+			if fault == 2 {
+				n.fail[assistantwire.DeviceCheckpointDiscard] = errors.New("worktree busy")
+			} else {
+				delete(n.fail, assistantwire.DeviceCheckpointDiscard)
+			}
+			n.mu.Unlock()
+
+			_, err := comp.Resolve(t.Context(), "mac", string(target.CandidateSessionID), assistantwire.CheckpointForkResolveRequest{
+				Action:          action,
+				ParentTodoID:    assistantwire.CheckpointForkTodoID(todoID),
+				DiscardSiblings: discardSiblings,
+			})
+
+			// Record any worktree whose discard RPC succeeded during this step.
+			discardCalls := n.callsOf(assistantwire.DeviceCheckpointDiscard)
+			if fault != 2 {
+				for _, call := range discardCalls[seenDiscardCalls:] {
+					for _, cand := range cands {
+						if strings.Contains(call.Raw, cand.WorktreePath) {
+							destroyed[string(cand.ID)] = true
+						}
+					}
+				}
+			}
+			seenDiscardCalls = len(discardCalls)
+
+			// Clear transient faults before asserting invariants.
+			h.mu.Lock()
+			h.linkErr = nil
+			newLinks := append([]string(nil), h.linked[linkedBefore:]...)
+			h.mu.Unlock()
+			for _, link := range newLinks {
+				if parts := strings.Split(link, "|"); len(parts) > 2 {
+					for _, cand := range cands {
+						if parts[2] == string(cand.CandidateSessionID) {
+							linked[string(cand.ID)] = true
+						}
+					}
+				}
+			}
+			n.mu.Lock()
+			delete(n.fail, assistantwire.DeviceCheckpointDiscard)
+			n.mu.Unlock()
+			store.mu.Lock()
+			store.failUpdate = map[string]error{}
+			store.mu.Unlock()
+
+			// Invariant 1 & 2: destroyed candidates are never adopted or linked; linked candidates are never discarded; terminal states never flip.
+			for _, cand := range cands {
+				id := string(cand.ID)
+				store.mu.Lock()
+				rec := store.byID[id]
+				held := store.claims[id].token != ""
+				store.mu.Unlock()
+
+				if prev, ok := terminal[id]; ok && rec.State != prev {
+					rt.Fatalf("terminal state of %s flipped from %q to %q", id, prev, rec.State)
+				}
+				if rec.State == assistantwire.CheckpointForkAdopted || rec.State == assistantwire.CheckpointForkDiscarded {
+					terminal[id] = rec.State
+				}
+				if destroyed[id] {
+					if rec.State == assistantwire.CheckpointForkAdopted {
+						rt.Fatalf("destroyed candidate %s became adopted", id)
+					}
+					for _, link := range newLinks {
+						if parts := strings.Split(link, "|"); len(parts) > 2 && parts[2] == string(cand.CandidateSessionID) {
+							rt.Fatalf("destroyed candidate %s was linked to a to-do: %s", id, link)
+						}
+					}
+					if rec.State == assistantwire.CheckpointForkActive && !held {
+						rt.Fatalf("destroyed candidate %s lost its resolution claim while still active", id)
+					}
+				}
+				if linked[id] {
+					if destroyed[id] {
+						rt.Fatalf("linked candidate %s had its worktree discarded", id)
+					}
+					if rec.State == assistantwire.CheckpointForkDiscarded {
+						rt.Fatalf("linked candidate %s became discarded", id)
+					}
+					if rec.State == assistantwire.CheckpointForkActive && !held {
+						rt.Fatalf("linked candidate %s lost its resolution claim while still active", id)
+					}
+				}
+			}
+
+			// Invariant 3: transient failures on an unclaimed active candidate with no external side effect release the claim.
+			if err != nil && beforeRec.State == assistantwire.CheckpointForkActive && !hadClaimBefore && !destroyed[string(target.ID)] && !linked[string(target.ID)] {
+				store.mu.Lock()
+				stillHeld := store.claims[string(target.ID)].token != ""
+				curState := store.byID[string(target.ID)].State
+				store.mu.Unlock()
+				if curState == assistantwire.CheckpointForkActive && stillHeld {
+					rt.Fatalf("non-side-effecting %s failure (fault=%d) leaked resolution claim on %s", action, fault, target.ID)
+				}
+			}
+		}
+	})
 }

@@ -3,7 +3,6 @@ package node
 import (
 	"cmp"
 	"context"
-	"crypto/hmac"
 	"encoding/json"
 	"errors"
 	"net"
@@ -13,22 +12,26 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func reportRefused() proto.ToolResult {
-	return proto.ErrorResult(proto.ToolErrorDeclined, "This report could not be accepted for the current worker session.", 0)
-}
+var reportRefused = nodeclient.ReportRefused
 
 // submitWorkerReport handles only a worker's report. A pane or thread supplied
 // by the client must agree with the caller identified from the socket peer.
 func (n *Node) submitWorkerReport(ctx context.Context, c net.Conn, req sockRequest) proto.ToolResult {
-	if req.Name != "report_to_supervisor" || req.Assistant || req.Guest || req.ToolSet != "" ||
-		req.MCPScope != "" || req.A2AToken != "" || req.SessionID != "" || !peerSameUser(c) ||
-		n.awaitStateLoaded(ctx) != nil || n.closedRuntimeWorkerCaller(c) || n.guestCaller(c) {
+	if !nodeclient.ValidReportSubmitRequest(req) || n.awaitStateLoaded(ctx) != nil || n.closedRuntimeWorkerCaller(c) || n.guestCaller(c) {
+		return reportRefused()
+	}
+	if res, handled := n.submitPlatformWorkerReport(ctx, c, req); handled {
+		return res
+	}
+	if !peerSameUser(c) {
 		return reportRefused()
 	}
 	session := n.cliAgentCaller(req)
-	if session == "" && req.CodexThreadID == "" && c != nil {
-		if pid, err := peerPID(c); err == nil {
-			session, req.Pane = n.runtimeClaudeCaller(lineage(pid, parentPID), true), ""
+	if line := n.peerLineage(c); len(line) > 0 {
+		if t3, inT3 := n.t3codeCodexCaller(line, parentPID, req); inT3 {
+			session, req.Pane = t3, ""
+		} else if session == "" && req.CodexThreadID == "" {
+			session, req.Pane = n.runtimeClaudeCaller(line, true), ""
 		}
 	}
 	if session == "" {
@@ -45,10 +48,38 @@ func (n *Node) submitWorkerReport(ctx context.Context, c net.Conn, req sockReque
 	return n.acceptWorkerReport(ctx, session, req.Pane, req.CodexThreadID, req.OpID, req.Args)
 }
 
-// A scoped MCP grant and a verified local worker share the same queue.
-// Store just the verified binding and arguments. Neither grant credentials
-// nor the worker's process tree are needed to deliver an accepted report.
+// A scoped MCP grant and a verified local worker share the same queue, storing only the verified binding and args.
 func (n *Node) acceptWorkerReport(ctx context.Context, session, pane, thread, op string, args json.RawMessage) proto.ToolResult {
+	return n.acceptBoundReport(ctx, nodeclient.BoundReport, session, pane, thread, op, args)
+}
+
+// queueCLIReport persists a verified live cli.call report as a node-signed bound report after a transient hub error.
+func (n *Node) queueCLIReport(ctx context.Context, session, thread string, req sockRequest, fallback proto.ToolResult) proto.ToolResult {
+	op := req.OpID
+	if op == "" {
+		var r struct {
+			ReportID string `json:"report_id"`
+		}
+		_ = json.Unmarshal(req.Args, &r)
+		op = r.ReportID
+	}
+	if res := n.deliverBoundReport(ctx, nodeclient.BoundReport, session, "", thread, op, req.Args, func(context.Context, any) ([]byte, error) { return nil, errors.New("hub delivery deferred") }); !res.IsError {
+		return res
+	}
+	return fallback
+}
+
+func (n *Node) reportReadonlyStop(ctx context.Context, session string, args json.RawMessage) {
+	if n.reportTodo(session) != "" && n.acceptBoundReport(ctx, nodeclient.ReadonlyStopReport, session, "", "", "", args).IsError {
+		n.logf("read-only stop: could not queue supervisor alert for %s", short(session))
+	}
+}
+
+func (n *Node) acceptBoundReport(ctx context.Context, kind, session, pane, thread, op string, args json.RawMessage) proto.ToolResult {
+	return n.deliverBoundReport(ctx, kind, session, pane, thread, op, args, n.forwardBoundReport)
+}
+
+func (n *Node) deliverBoundReport(ctx context.Context, kind, session, pane, thread, op string, args json.RawMessage, send nodeclient.Dialer) proto.ToolResult {
 	if n.awaitStateLoaded(ctx) != nil || !n.workerReportAllowed(session) {
 		return reportRefused()
 	}
@@ -56,13 +87,13 @@ func (n *Node) acceptWorkerReport(ctx context.Context, session, pane, thread, op
 	if raw == nil {
 		return reportRefused()
 	}
-	r := sockRequest{Kind: nodeclient.BoundReport, Name: "report_to_supervisor", SessionID: session, Pane: pane, CodexThreadID: thread, Args: raw}
+	r := sockRequest{Kind: kind, Name: "report_to_supervisor", SessionID: session, Pane: pane, CodexThreadID: thread, Args: raw}
 	tag, err := n.reportTag(r)
 	if err != nil {
 		return nodeclient.ReportStorageFailure()
 	}
 	r.Input, _ = json.Marshal(tag)
-	return nodeclient.DeliverBoundReport(ctx, r, n.forwardBoundReport)
+	return nodeclient.DeliverBoundReport(ctx, r, send)
 }
 
 func (n *Node) workerReportAllowed(session string) bool {
@@ -100,22 +131,22 @@ func (n *Node) forwardBoundReport(ctx context.Context, raw any) ([]byte, error) 
 	if err != nil {
 		return nil, err
 	}
-	var tag []byte
-	if json.Unmarshal(r.Input, &tag) != nil || !hmac.Equal(expected, tag) {
+	if !nodeclient.VerifyBoundReportTag(r.Input, expected) {
 		return json.Marshal(reportRefused())
 	}
 	session := n.cliAgentCaller(r)
-	var a struct {
-		Todo string `json:"report_todo_id"`
+	if r.CodexThreadID != "" && runtimeSessionID(r.SessionID) {
+		session, _ = n.t3codeCodexRowOf(r.CodexThreadID)
 	}
-	if json.Unmarshal(r.Args, &a) != nil {
+	todo, err := nodeclient.BoundReportTodo(r.Args)
+	if err != nil {
 		return json.Marshal(reportRefused())
 	}
 	// A completed worker may have exited before reconnect: only its persisted task binding stands in for a missing row.
-	if a.Todo != "" {
+	if todo != "" {
 		if current := n.reportTodo(r.SessionID); current == "" {
 			return nil, errors.New("worker task binding is not available")
-		} else if current != a.Todo {
+		} else if current != todo {
 			return json.Marshal(reportRefused())
 		}
 		session = cmp.Or(session, r.SessionID)
@@ -131,13 +162,11 @@ func (n *Node) forwardBoundReport(ctx context.Context, raw any) ([]byte, error) 
 	if session != r.SessionID || !n.workerReportAllowed(session) {
 		return json.Marshal(reportRefused())
 	}
-	params := map[string]any{"name": r.Name, "args": r.Args, "session_id": session, "assistant": false, "guest": false}
-	callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	var result proto.ToolResult
-	if err := n.peer.Call(callCtx, "mcp.call", params, &result); err != nil {
+	tvOwner := n.captureToolViewOwner(session)
+	result, err := nodeclient.CallBoundReport(ctx, r, session, n.peer.Call)
+	if err != nil {
 		return nil, err
 	}
-	n.toolViews.stripResult(session, r.Name, &result)
+	n.stripToolViewsForOwner(tvOwner, r.Name, &result)
 	return json.Marshal(result)
 }

@@ -1,66 +1,26 @@
 package node
 
 import (
+	"cmp"
+	"context"
 	"encoding/json"
+	"sort"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// A runtime that runs Claude Code's command line itself (Paseo, docs/integrations/paseo.md) writes transcripts that
-// say "sdk-cli", as a script running `claude -p` does, and the offline list leaves those out (claude_oneshot.go). While
-// the runtime lists a session its row is the session. Once it no longer lists it (archived in Paseo: closing a session
-// from Persona archives it) only the transcript is left, and nothing in it says whose it was (#4521). So the runtime
-// says: beside its rows, a runtime.sessions push names the Claude transcripts on this machine that are sessions of
-// its own though it does not list them (unlisted_transcripts). The offline list keeps those as any session not
-// running, under its usual window and count. A push without the field says nothing about them (a runtime that was
-// just started and has not read its archive yet): what the runtime named before stands. Not for a daemon: its
-// transcripts are not on this machine.
+// A runtime that runs Claude Code's command line itself (Paseo) writes
+// transcripts that say "sdk-cli", as a script running `claude -p` does, and the
+// offline list leaves those out. While the runtime lists a session its row is
+// the session. Once it no longer lists it only the transcript is left, and
+// nothing in it says whose it was (#4521). The runtime names those transcripts
+// with unlisted_transcripts; the retention rules live in runtimereg.
 
-// unlistedMax bounds what one runtime may name: more than a week of anyone's archived sessions.
-const unlistedMax = 2000
-
-// unlistedKeep is how long what a runtime named stands once it is gone, and the rows it listed whose conversation is a
-// transcript here (runtimeaway.go): as long as the list of sessions not running goes back. A runtime that restarts (its
-// bridge, the program it bridges) is back in seconds and says them again; one that stays away (Paseo not running, the
-// computer switched to another engine) leaves its Claude conversations readable meanwhile, refusing only what needs
-// it. Ten minutes once (#4521): the conversations left the list while Paseo was down, and came back with it (#8131).
-const unlistedKeep = offlineWindow
-
-// unlistedOf is the transcripts a runtime named, and when its last connection left (zero while it is connected).
-type unlistedOf struct {
-	set  map[string]bool
-	gone time.Time
-}
-
-// unlistedSet is the transcripts a push names, as a set: only ids Claude itself uses, the last unlistedMax of them (a
-// runtime that names more than fit says which matter most last). nil when it names none.
-func unlistedSet(ids []string) map[string]bool {
-	var out map[string]bool
-	for i := len(ids) - 1; i >= 0 && len(out) < unlistedMax; i-- {
-		if !validID(ids[i]) {
-			continue
-		}
-		if out == nil {
-			out = make(map[string]bool, min(len(ids), unlistedMax))
-		}
-		out[ids[i]] = true
-	}
-	return out
-}
-
-// unlistedTranscripts reads the unlisted_transcripts of a runtime.sessions push; said is false when the push does not
-// have the field, or has something else there than a list of ids.
-func unlistedTranscripts(params json.RawMessage) (set map[string]bool, said bool) {
-	var p struct {
-		Unlisted []string `json:"unlisted_transcripts"`
-	}
-	if json.Unmarshal(params, &p) != nil || p.Unlisted == nil {
-		return nil, false
-	}
-	return unlistedSet(p.Unlisted), true
-}
-
-// setUnlisted replaces the transcripts h's runtime names as its own though it does not list them, and says whether
-// they changed.
+// setUnlisted replaces the transcripts h's runtime names as its own though it
+// does not list them, and says whether they changed.
 func (b *runtimeRegistry) setUnlisted(h *runtimeConn, m map[string]bool) (changed bool) {
 	id := h.id()
 	if id == "" {
@@ -68,26 +28,17 @@ func (b *runtimeRegistry) setUnlisted(h *runtimeConn, m map[string]bool) (change
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	old := b.unlisted[id].set
-	if len(m) != len(old) {
-		changed = true
-	} else {
-		for t := range m {
-			if !old[t] {
-				changed = true
-				break
-			}
-		}
-	}
+	old := b.unlisted[id].Set
+	changed = runtimereg.SetChanged(old, m)
 	if b.unlisted == nil {
-		b.unlisted = map[string]unlistedOf{}
+		b.unlisted = map[string]runtimereg.Unlisted{}
 	}
-	b.unlisted[id] = unlistedOf{set: m}
+	b.unlisted[id] = runtimereg.Unlisted{Set: m}
 	return changed
 }
 
-// leftUnlisted notes that runtime id has no connection any more: what it named stands for unlistedKeep. Callers hold
-// b.mu.
+// leftUnlisted notes that runtime id has no connection any more: what it named stands for runtimereg.UnlistedKeep.
+// Callers hold b.mu.
 func (b *runtimeRegistry) leftUnlisted(id string) {
 	u, ok := b.unlisted[id]
 	if !ok || id == "" {
@@ -98,41 +49,170 @@ func (b *runtimeRegistry) leftUnlisted(id string) {
 			return // another connection of the same runtime (it reconnected before the old one was gone)
 		}
 	}
-	if len(u.set) == 0 {
+	if len(u.Set) == 0 {
 		delete(b.unlisted, id)
 		return
 	}
-	u.gone = time.Now()
+	u.Gone = time.Now()
 	b.unlisted[id] = u
 }
 
-// namesUnlisted: runtime rt names transcript id as a session of its own that it does not list (unlistedTranscripts),
-// connected or for unlistedKeep once it left. Callers hold b.mu.
+// namesUnlisted: runtime rt names transcript id as a session of its own that it does not list.
+// Callers hold b.mu.
 func (b *runtimeRegistry) namesUnlisted(rt, id string) bool {
 	u, ok := b.unlisted[rt]
-	return ok && u.set[id] && (u.gone.IsZero() || time.Since(u.gone) <= unlistedKeep)
+	return ok && runtimereg.Retained(u, id, time.Now())
 }
 
-// unlistedTranscripts is every transcript a runtime names as a session of its own that it does not list: the
-// connected ones, and for unlistedKeep those that left; nil when none does.
+// unlistedTranscripts is every transcript a runtime names as a session of its
+// own that it does not list: the connected ones, and for runtimereg.UnlistedKeep those
+// that left; nil when none does.
 func (b *runtimeRegistry) unlistedTranscripts() map[string]bool {
 	if b == nil {
 		return nil
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	var out map[string]bool
-	for id, u := range b.unlisted {
-		if !u.gone.IsZero() && time.Since(u.gone) > unlistedKeep {
-			delete(b.unlisted, id)
+	return runtimereg.AllTranscripts(b.unlisted, time.Now())
+}
+
+// Runtime worker pools (#23413). A runtime that runs its sessions in a bounded pool of workers (the Antigravity
+// companion's shared worker pool, capped by PERSONA_AGY_SHARED_MAX) pushes runtime.pools whenever the pool's limit or
+// occupancy changes: {"pools": [{"name", "limit", "busy", "waiting"}]}. The node keeps the last report of each
+// connection and sends every pool, with the runtime's launchers, in its metrics sample (proto.MetricSample.RuntimePools),
+// so the hub's admission gate can hold a start back while the pool is full instead of letting the runtime refuse it.
+// A runtime on the socket is offered the push with the "runtime_pools" hello feature; an older node never sees it, and
+// a daemon (a runtime the node dials, daemons.go) is not offered it: its workers run on another computer.
+//
+// The validate-and-bound rule lives in node/agentexec/runtimereg/pools.go.
+
+// setPools replaces h's pools with its latest report.
+func (h *runtimeConn) setPools(pools []runtimereg.PoolReport) {
+	h.mu.Lock()
+	h.pools = pools
+	h.mu.Unlock()
+}
+
+// runtimePools is every connected runtime's last pool report, newest connection first per runtime, with the
+// launchers whose starts take a slot from each pool.
+func (b *runtimeRegistry) runtimePools() []proto.RuntimePool {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	conns := make([]*runtimeConn, 0, len(b.conns))
+	for _, h := range b.conns {
+		if !h.superseded {
+			conns = append(conns, h)
+		}
+	}
+	b.mu.Unlock()
+	sort.Slice(conns, func(i, j int) bool { return conns[i].serial > conns[j].serial })
+	var out []proto.RuntimePool
+	seen := map[string]bool{}
+	for _, h := range conns {
+		h.mu.Lock()
+		pools, runtime, live := h.pools, h.hello.Runtime, h.ready && !h.updateOnly && h.daemon == ""
+		h.mu.Unlock()
+		if !live || len(pools) == 0 || runtime == "" || seen[runtime] {
 			continue
 		}
-		for t := range u.set {
-			if out == nil {
-				out = make(map[string]bool, len(u.set))
-			}
-			out[t] = true
+		seen[runtime] = true
+		var launchers []string
+		for _, l := range h.launcherList() {
+			launchers = append(launchers, l.Name)
+		}
+		for _, p := range pools {
+			out = append(out, proto.RuntimePool{Runtime: runtime, Name: p.Name, Launchers: launchers,
+				Limit: p.Limit, Busy: p.Busy, Waiting: p.Waiting})
 		}
 	}
 	return out
+}
+
+type runtimeNavigation struct {
+	node     *Node
+	read     func(any) (json.RawMessage, error)
+	serial   int
+	gen      uint64
+	scopeKey string
+	validate func() error
+}
+
+func (r runtimeNavigation) nav() runtimeextras.RuntimeNavigation {
+	return runtimeextras.NewRuntimeNavigation(
+		r.read, r.validate,
+		func(sid string, items []proto.Item, allow func() bool) []proto.Item {
+			return r.node.echoes.tagIfOwned(cmp.Or(r.scopeKey, sid), r.serial, r.gen, echoInRuntime, items, allow)
+		},
+		func(sid string, items []proto.Item, allow func() bool) {
+			r.node.toolViews.attachWithUsesOwnedIf(cmp.Or(r.scopeKey, sid), r.serial, r.gen, items, false, nil, allow)
+		},
+		func(sid string, items []proto.Item, allow func() bool) {
+			r.node.ttft.annotateOwnedIf(cmp.Or(r.scopeKey, sid), r.serial, r.gen, items, false, allow)
+		},
+		func(items []proto.Item) { markTextLang(items) },
+	)
+}
+
+func (r runtimeNavigation) InputPreviews(ctx context.Context, p proto.InputPreviewRequest) (proto.InputPreviews, error) {
+	return r.nav().InputPreviews(ctx, p)
+}
+
+func (r runtimeNavigation) ItemsWindow(ctx context.Context, p proto.ItemsWindowRequest) (proto.ItemsWindow, error) {
+	return r.nav().ItemsWindow(ctx, p)
+}
+
+// runtimeReadGate aliases runtimereg.ReadGate so node.go keeps its field type
+// while the scheduling gate and backfill predicates live in agentexec/runtimereg.
+type runtimeReadGate = runtimereg.ReadGate
+
+func (n *Node) enterRuntimeForeground(h *runtimeConn) func() {
+	var releaseGlobal, releaseLocal func()
+	if n != nil {
+		releaseGlobal = n.runtimeBackfillGate.EnterForeground()
+	}
+	if h != nil {
+		releaseLocal = h.readSched.EnterForeground()
+	}
+	return func() {
+		if releaseLocal != nil {
+			releaseLocal()
+		}
+		if releaseGlobal != nil {
+			releaseGlobal()
+		}
+	}
+}
+
+func (n *Node) acquireRuntimeBackfill(ctx context.Context, h *runtimeConn) (func(), error) {
+	if h == nil {
+		if n == nil {
+			return func() {}, nil
+		}
+		return n.runtimeBackfillGate.AcquireBackfill(ctx, runtimereg.NodeBackfillLimit)
+	}
+	var global *runtimereg.ReadGate
+	if n != nil {
+		global = &n.runtimeBackfillGate
+	}
+	return runtimereg.AcquireBackfillPaired(ctx, &h.readSched, runtimereg.RuntimeBackfillLimit, global, runtimereg.NodeBackfillLimit)
+}
+
+// A runtime's session listed under an id of its own whose conversation is a
+// Claude transcript here went by other ids on this machine: the transcript's
+// and the sessions Paseo forked it from. The fork-line cache, reader and alias
+// merge rules live in runtimereg; this file keeps the node transcript-path wiring.
+
+func (n *Node) aliasesOf(id, t string, earlier []string, listed func(string) bool) []string {
+	var line []string
+	if p := n.ownTranscriptPath(t); p != "" && n.runtimes != nil {
+		line = n.runtimes.forkLineCache().Line(p, n.ownTranscriptPath, validID)
+	}
+	return runtimereg.AliasesOf(id, t, earlier, listed, line)
+}
+
+// forkedFrom is the session the transcript at path was forked from.
+func forkedFrom(path string) (parent string, whole bool) {
+	return runtimereg.ForkedFrom(path, validID)
 }

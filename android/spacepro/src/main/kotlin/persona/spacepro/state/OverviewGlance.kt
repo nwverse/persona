@@ -1,12 +1,17 @@
 package persona.spacepro.state
 
+import persona.core.contracts.Interaction
 import persona.core.contracts.Machine
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.Todo
 import persona.core.contracts.TodoState
+import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.parseTime
 import persona.core.contracts.state
+import persona.core.domain.tasks.SessionReviewPresentation
+import persona.core.domain.tasks.isClosedForHistory
+import persona.core.domain.tasks.isSupersededFailedStart
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -18,6 +23,42 @@ enum class GlanceDue { Overdue, Today, Soon, Later }
 data class GlanceDone(val id: String, val title: String, val at: Instant?)
 
 data class GlanceFollow(val id: String, val title: String, val due: GlanceDue?, val dueDay: LocalDate?, val waiting: Boolean)
+
+/** A label for the next review, never its body, commands, answers, or tool input. */
+data class GlanceReview(
+    internal val occurrenceKey: String,
+    internal val hubGeneration: Long,
+    internal val focusEpoch: Long,
+    val kind: String,
+    val title: String?,
+    val computerName: String?,
+    val advances: Boolean,
+) {
+    override fun toString(): String = "GlanceReview(advances=$advances)"
+}
+
+internal fun SpatialUiState.glanceReview(): GlanceReview? {
+    if (workspaceMode.requiresPairingForReview || overviewExcludedByFocus) return null
+    val request = nextReviewRequest ?: return null
+    val sensitive = request.secret == true || request.isSecretRun || request.isSecretHandoff ||
+        request.fields?.any { it.secret } == true
+    val title = request.overviewTitle(sessionByKey[request.sessionKey])
+    val computer = if (sensitive) null else machineById[request.machineId]?.name
+        ?.takeIf { it.isNotBlank() && it != request.machineId && it != title }
+    return GlanceReview(
+        occurrenceKey = SessionReviewPresentation.occurrenceKey(request),
+        hubGeneration = machineTelemetry.hubGeneration,
+        focusEpoch = overviewFocusEpoch,
+        kind = request.kind,
+        title = title,
+        computerName = computer,
+        advances = (subwindowMode as? SubwindowMode.NeedsYouReviewer)?.interactionId != null && needsYouCount > 1,
+    )
+}
+
+internal val WorkspaceMode.requiresPairingForReview: Boolean
+    get() = this == WorkspaceMode.Unpaired || (this is WorkspaceMode.Live &&
+        (connectionState == ConnectionState.Revoked || connectionState == ConnectionState.CertificateMismatch))
 
 /** One computer: online status plus rich live telemetry from the Persona server (null until reported). */
 data class GlanceComputer(
@@ -50,9 +91,10 @@ data class OverviewGlance(
     /** Open overdue to-dos the list has no place for (beyond [MAX_OVERDUE], or overdue longer than [STALE_AFTER_DAYS]). */
     val moreOverdueCount: Int,
     val computers: List<GlanceComputer>,
-    val tokensToday: Long,
-    val tokensYesterday: Long,
+    val tokensToday: Long?,
+    val tokensYesterday: Long?,
     val needsYouCount: Int,
+    val review: GlanceReview? = null,
 ) {
     val onlineCount: Int get() = computers.count { it.online }
     val overdueCount: Int get() = followUps.count { it.due == GlanceDue.Overdue } + moreOverdueCount
@@ -76,9 +118,8 @@ data class OverviewGlance(
             zone: ZoneId = ZoneId.systemDefault(),
         ): OverviewGlance {
             val today = now.atZone(zone).toLocalDate()
-            val sessionsByKey = slice.sessions.associateBy(Session::key)
             val done = doneYesterday(slice.todos, today, zone)
-            val follow = followUps(slice.todos, today, zone) { key -> sessionsByKey[key] }
+            val follow = followUpsByFollowUpIndices(slice.todos, today, zone, followUpIndices = slice.openTodoFollowUpIndices)
             return OverviewGlance(
                 connected = slice.connected,
                 doneYesterday = done.take(MAX_DONE_ROWS),
@@ -90,17 +131,18 @@ data class OverviewGlance(
                     machineLoads = if (slice.metricsUnsupported) emptyMap() else slice.machineLoads,
                     machineMetrics = if (slice.metricsUnsupported) emptyMap() else slice.machineMetrics,
                 ),
-                tokensToday = slice.tokenUsage.recentDays.firstOrNull { it.date == today.toString() }?.total ?: 0L,
-                tokensYesterday = slice.tokenUsage.recentDays.firstOrNull { it.date == today.minusDays(1).toString() }?.total ?: 0L,
+                tokensToday = slice.tokenUsage.sampleOn(today)?.total,
+                tokensYesterday = slice.tokenUsage.sampleOn(today.minusDays(1))?.total,
                 needsYouCount = slice.needsYouCount,
+                review = slice.review.takeIf { slice.connected && !slice.focusExcluded },
             )
         }
 
-        /** To-dos closed yesterday in [zone], newest first; a cancelled one was not done. */
+        /** A stored completion timestamp alone can also represent a cancelled or failed launch. */
         fun doneYesterday(todos: List<Todo>, today: LocalDate, zone: ZoneId): List<GlanceDone> {
             val yesterday = today.minusDays(1)
             return todos.asSequence()
-                .filter { !it.isCancelled }
+                .filter { !it.isCancelled && it.isClosedForHistory() && !it.isSupersededFailedStart() }
                 .mapNotNull { todo -> todo.done?.let { at -> todo to at } }
                 .filter { (_, at) -> at.atZone(zone).toLocalDate() == yesterday }
                 .sortedByDescending { (_, at) -> at }
@@ -121,11 +163,32 @@ data class OverviewGlance(
             zone: ZoneId,
             max: Int = MAX_FOLLOW_ROWS,
             sessionLookup: (SessionKey) -> Session?,
+        ): FollowList = followUpsInternal(todos, today, zone, max) { _, todo ->
+            todo.state(sessionLookup) == TodoState.FollowUp
+        }
+
+        private fun followUpsByFollowUpIndices(
+            todos: List<Todo>,
+            today: LocalDate,
+            zone: ZoneId,
+            max: Int = MAX_FOLLOW_ROWS,
+            followUpIndices: Set<Int>,
+        ): FollowList = followUpsInternal(todos, today, zone, max) { index, _ ->
+            index in followUpIndices
+        }
+
+        private inline fun followUpsInternal(
+            todos: List<Todo>,
+            today: LocalDate,
+            zone: ZoneId,
+            max: Int,
+            isFollowUpState: (Int, Todo) -> Boolean,
         ): FollowList {
             val overdue = mutableListOf<GlanceFollow>()
             val rest = mutableListOf<GlanceFollow>()
             var stale = 0
-            for (todo in todos) {
+            for (index in todos.indices) {
+                val todo = todos[index]
                 if (todo.isDone) continue
                 val day = dueDay(todo, zone)
                 val due = day?.let { dueOf(it, today) }
@@ -135,7 +198,7 @@ data class OverviewGlance(
                     due == GlanceDue.Overdue ->
                         if (ChronoUnit.DAYS.between(day, today) > STALE_AFTER_DAYS) stale++ else overdue += row
                     due != null && due != GlanceDue.Later -> rest += row
-                    waiting || todo.state(sessionLookup) == TodoState.FollowUp -> rest += row
+                    waiting || isFollowUpState(index, todo) -> rest += row
                 }
             }
             overdue.sortByDescending { it.dueDay }
@@ -173,31 +236,37 @@ data class OverviewGlance(
             machines: List<Machine>,
             machineLoads: Map<String, persona.core.contracts.MetricSample>,
             machineMetrics: Map<String, persona.core.contracts.MachineMetrics> = emptyMap(),
-        ): List<GlanceComputer> = machines
-            .sortedWith(compareBy<Machine>({ !it.online }, { it.displayName.lowercase() }))
-            .map { m ->
-                val full = machineMetrics[m.id]?.takeIf { m.online }
-                val sample = (full?.latest ?: machineLoads[m.id])?.takeIf { m.online }
-                val problems = SpatialMachineTelemetryModel.activeProblems(sample)
-                val criticalCount = problems.count { it.severity == persona.core.contracts.MachineProblemSeverity.Critical }
-                val warningCount = problems.count { it.severity == persona.core.contracts.MachineProblemSeverity.Warning }
-                GlanceComputer(
-                    id = m.id,
-                    name = m.displayName,
-                    online = m.online,
-                    cpuPercent = SpatialMachineTelemetryModel.cpuPercent(sample),
-                    memoryPercent = SpatialMachineTelemetryModel.memoryPercent(sample),
-                    diskPercent = SpatialMachineTelemetryModel.diskPercent(sample),
-                    tempCelsius = SpatialMachineTelemetryModel.tempCelsius(sample),
-                    loadAverage = SpatialMachineTelemetryModel.loadAverage(sample),
-                    sparkline = full?.let { SpatialMachineTelemetryModel.cpuSparklineValues(it.points, maxPoints = 18) }.orEmpty(),
-                    highestProblem = problems.firstOrNull()?.severity,
-                    problemCount = problems.size,
-                    criticalProblemCount = criticalCount,
-                    warningProblemCount = warningCount,
-                    todayTokens = full?.usage?.today?.total ?: 0L,
-                )
+        ): List<GlanceComputer> {
+            val deduplicated = LinkedHashMap<String, Machine>(machines.size)
+            for (machine in machines) {
+                deduplicated.putIfAbsent(machine.id, machine)
             }
+            return deduplicated.values
+                .sortedWith(compareBy<Machine>({ !it.online }, { it.displayName.lowercase() }))
+                .map { m ->
+                    val full = machineMetrics[m.id]?.takeIf { m.online }
+                    val sample = (full?.latest ?: machineLoads[m.id])?.takeIf { m.online }
+                    val problems = SpatialMachineTelemetryModel.activeProblems(sample)
+                    val criticalCount = problems.count { it.severity == persona.core.contracts.MachineProblemSeverity.Critical }
+                    val warningCount = problems.count { it.severity == persona.core.contracts.MachineProblemSeverity.Warning }
+                    GlanceComputer(
+                        id = m.id,
+                        name = m.displayName,
+                        online = m.online,
+                        cpuPercent = SpatialMachineTelemetryModel.cpuPercent(sample),
+                        memoryPercent = SpatialMachineTelemetryModel.memoryPercent(sample),
+                        diskPercent = SpatialMachineTelemetryModel.diskPercent(sample),
+                        tempCelsius = SpatialMachineTelemetryModel.tempCelsius(sample),
+                        loadAverage = SpatialMachineTelemetryModel.loadAverage(sample),
+                        sparkline = full?.let { SpatialMachineTelemetryModel.cpuSparklineValues(it.points, maxPoints = 18) }.orEmpty(),
+                        highestProblem = problems.firstOrNull()?.severity,
+                        problemCount = problems.size,
+                        criticalProblemCount = criticalCount,
+                        warningProblemCount = warningCount,
+                        todayTokens = full?.usage?.today?.total ?: 0L,
+                    )
+                }
+        }
     }
 }
 

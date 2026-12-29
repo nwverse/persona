@@ -18,7 +18,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,10 +28,16 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extension/hostpressure"
+	"github.com/nwverse/persona/server/internal/extension/hostpressure/pressurewire"
+	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/supervise/liveness"
+	"github.com/nwverse/persona/server/internal/sysmon"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -85,7 +93,8 @@ type Spec struct {
 	StartEnv func() []string
 	// CleanEnv: the program gets only the basics of the hub's environment (PassEnv), not all of it: the hub's may
 	// hold its own credentials (a database URL). An installed plugin's is clean; the hub's own and hub.json's are not.
-	CleanEnv bool
+	CleanEnv  bool
+	Resources *extension.Resources // declared sandbox quotas, before enforcement defaults
 	// Wrap, when set, is the command line that really runs Command and Args (a sandbox around it), and more environment
 	// for that one start; asked at each start.
 	Wrap func(command string, args []string) (string, []string, []string, error)
@@ -99,7 +108,7 @@ type Spec struct {
 	OOMScoreAdj int
 
 	// RPC: it speaks the plugin protocol, on stdin / stdout when the hub runs it, else on RPCSocket.
-	RPCBounds rpc.Limits // source-runtime budgets; zero preserves legacy process peers
+	RPCBounds rpc.Limits // optional transport budgets; zero uses DefaultRPCLimits
 	RPC       bool
 	RPCSocket string
 	// HTTP: it serves HTTP on Socket (the hub's path for a program it runs: removed before each start and after each run).
@@ -227,6 +236,8 @@ func (r refused) Unwrap() error { return r.error }
 
 // session is one run's protocol connection.
 type session struct {
+	drainSeq uint64 // orders lifecycle calls under Proc.mu
+	drained  bool   // guarded by Proc.mu, valid only for this run
 	lifetime context.Context
 	run      string // host-minted identity of callbacks from this exact process attempt
 	peer     *rpc.Peer
@@ -276,7 +287,7 @@ type Proc struct {
 	busy       int64
 	busyUntil  time.Time
 	lastUse    time.Time
-	strikes    int
+	strikes    liveness.StrikeCounter
 	kill       func() // ends the current run (a restart); nil between runs
 	restarting bool   // set by Restart() so an active run restarts cleanly without counting as a crash
 	health     RestartHealth
@@ -286,6 +297,13 @@ type Proc struct {
 	linkWhy   string
 	linkKind  string
 	said      string
+}
+
+// DefaultRPCLimits returns observe-first RPC budgets for non-source extensions (Deno sets its own RPCBounds).
+func DefaultRPCLimits(id string, logf func(string, ...any)) rpc.Limits {
+	return rpc.Limits{FrameBytes: 32 << 20, ConcurrentRequests: 32, PendingCalls: 64, ControlReserve: 8,
+		Mode: rpc.LimitsModeFromEnv(), ControlMethods: []string{extension.MPing, extension.MDrain, extension.MInitialize, extension.MManifest},
+		OnLimit: rpc.LogLimit("ext:"+id, logf)}
 }
 
 // Start runs spec until Stop or ctx ends. Nothing starts before something needs it, unless spec.Startup.
@@ -326,6 +344,23 @@ func (p *Proc) Stop() {
 	}
 }
 
+// StopIfGeneration stops the process run gen identifies. It reports false without cancelling a newer or uninitialized
+// run. The generation check and cancellation happen under p.mu, so a supervisor restart cannot slip between them.
+func (p *Proc) StopIfGeneration(gen uint64) bool {
+	p.mu.Lock()
+	if gen == 0 || !p.ready || p.sess == nil || p.generation != gen || p.cancel == nil {
+		p.mu.Unlock()
+		return false
+	}
+	p.cancel()
+	p.mu.Unlock()
+	<-p.done
+	if p.client != nil {
+		p.client.CloseIdleConnections()
+	}
+	return true
+}
+
 type invocationRunKey struct{}
 
 // InvocationRun identifies the trusted transport's exact process attempt, also
@@ -357,6 +392,17 @@ func (p *Proc) BindRun(ctx context.Context) (context.Context, context.CancelFunc
 	return work, func() { stop(); cancel() }, true
 }
 
+// WithGeneration orders local publication with the end of this exact run.
+// The callback must not call back into the process or perform network I/O.
+func (p *Proc) WithGeneration(ctx context.Context, generation uint64, publish func() error) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if ctx.Err() != nil || !p.ready || p.sess == nil || p.sess.lifetime.Err() != nil || generation == 0 || p.generation != generation {
+		return ErrNotRunning
+	}
+	return publish()
+}
+
 // Generation identifies the active initialized process run, never a source claim.
 func (p *Proc) Generation() uint64 {
 	p.mu.Lock()
@@ -365,6 +411,16 @@ func (p *Proc) Generation() uint64 {
 		return 0
 	}
 	return p.generation
+}
+
+// Run is the identity InvocationRun has in the active initialized run's callbacks, "" while none is ready.
+func (p *Proc) Run() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.sess == nil || !p.ready {
+		return ""
+	}
+	return p.sess.run
 }
 
 // Spec is what the plugin runs as.
@@ -585,11 +641,23 @@ func (p *Proc) Ready() bool {
 // any other is ErrNotRunning. A call that times out is answered with the timeout code, and the program is
 // restarted after StrikesToKill of them in a row.
 func (p *Proc) Call(ctx context.Context, method string, params, out any) error {
+	return p.callObserved(ctx, 0, method, params, out)
+}
+
+// CallInRun sends a request only to the initialized run whose capabilities the caller read.
+func (p *Proc) CallInRun(ctx context.Context, generation uint64, method string, params, out any) error {
+	if generation == 0 {
+		return p.notRunningErr()
+	}
+	return p.callObserved(ctx, generation, method, params, out)
+}
+
+func (p *Proc) callObserved(ctx context.Context, generation uint64, method string, params, out any) error {
 	if p.spec.Observe == nil {
-		return p.call(ctx, method, params, out)
+		return p.call(ctx, generation, method, params, out)
 	}
 	start := time.Now()
-	err := p.call(ctx, method, params, out)
+	err := p.call(ctx, generation, method, params, out)
 	p.spec.Observe.Call(method, time.Since(start), callCode(ctx, err))
 	return err
 }
@@ -610,12 +678,49 @@ func callCode(ctx context.Context, err error) string {
 	return CodeError
 }
 
-func (p *Proc) call(ctx context.Context, method string, params, out any) error {
+// Drain probes an existing session without activating lazy programs or affecting timeout strikes.
+func (p *Proc) Drain(ctx context.Context, params extension.DrainParams) (res extension.DrainResult, supported bool, err error) {
+	p.mu.Lock()
+	s := p.sess
+	if !p.ready || s == nil || s.lifetime.Err() != nil {
+		p.mu.Unlock()
+		return res, false, nil
+	}
+	if params.Action == extension.DrainActionDrain && params.Reason == "manager_shutdown" && s.drained {
+		p.mu.Unlock()
+		return extension.DrainResult{Drained: true, SafeToCutover: true}, true, nil
+	}
+	s.drainSeq++
+	seq := s.drainSeq
+	if params.Action == extension.DrainActionResume {
+		s.drained = false
+	}
+	p.mu.Unlock()
+	err = s.peer.Call(ctx, extension.MDrain, params, &res)
+	var remote *rpc.Error
+	if errors.As(err, &remote) && (remote.Code == extension.CodeUnknownMethod || remote.Code == extension.CodeUnsupported) {
+		return extension.DrainResult{}, false, nil
+	}
+	if err == nil && params.Action != extension.DrainActionResume {
+		p.mu.Lock()
+		if p.sess == s && s.drainSeq == seq {
+			s.drained = res.Drained && res.SafeToCutover && !res.Committing
+		}
+		p.mu.Unlock()
+	}
+	return res, true, err
+}
+
+func (p *Proc) call(ctx context.Context, generation uint64, method string, params, out any) error {
 	if !p.spec.RPC {
 		return i18n.ErrEnglish("extension-status.no_protocol", i18n.Args{"name": p.spec.Name})
 	}
 	p.mu.Lock()
 	s := p.sess
+	if generation != 0 && (s == nil || !p.ready || p.generation != generation || s.lifetime.Err() != nil) {
+		p.mu.Unlock()
+		return p.notRunningErr()
+	}
 	lazy := p.spec.OnCall
 	starting := p.state == StateStarting
 	p.calls++
@@ -652,13 +757,11 @@ func (p *Proc) call(ctx context.Context, method string, params, out any) error {
 	defer cancel()
 	err := s.peer.Call(cctx, method, params, out)
 	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-		p.strike(method + " timed out")
+		p.strike(s, method+" timed out")
 		return newCallTimeout(p.spec.Name, method, timeout)
 	}
 	if err == nil {
-		p.mu.Lock()
-		p.strikes = 0
-		p.mu.Unlock()
+		p.clearStrikes(s)
 	}
 	return err
 }
@@ -674,24 +777,33 @@ func (p *Proc) Notify(event string, params any) error {
 	return s.peer.Notify(event, params)
 }
 
-// strike counts a timeout or a missed ping; enough in a row restart the program.
-func (p *Proc) strike(why string) {
+// strike counts a timeout on session s; enough in a row restart the program. Strikes from a superseded session are
+// ignored so timeouts from a dying run cannot penalize or kill its replacement.
+func (p *Proc) strike(s *session, why string) {
 	p.mu.Lock()
 	kill := p.kill
-	if kill == nil || p.sess == nil {
+	if kill == nil || p.sess == nil || p.sess != s {
 		p.mu.Unlock()
 		return
 	}
-	p.strikes++
-	n := p.strikes
-	if n >= StrikesToKill {
-		p.strikes = 0
+	n, tripped := p.strikes.RecordFailure(StrikesToKill)
+	if tripped {
+		p.strikes.Reset()
 	}
 	p.mu.Unlock()
-	if n >= StrikesToKill {
+	if tripped {
 		p.note("%s, %d times in a row: restarting it", why, n)
 		kill()
 	}
+}
+
+// clearStrikes resets consecutive timeout strikes only if s is still the active session.
+func (p *Proc) clearStrikes(s *session) {
+	p.mu.Lock()
+	if p.sess == s {
+		p.strikes.Reset()
+	}
+	p.mu.Unlock()
 }
 
 // BeginHTTP is a request about to be relayed to the plugin's HTTP side: a plugin started by requests is started and
@@ -761,39 +873,21 @@ func (p *Proc) Healthy(ctx context.Context) bool {
 // Client is an HTTP client to its socket.
 func (p *Proc) Client() *http.Client { return p.client }
 
-func pruneSince(ts []time.Time, cutoff time.Time) []time.Time {
-	out := ts[:0]
-	for _, t := range ts {
-		if !t.Before(cutoff) {
-			out = append(out, t)
-		}
-	}
-	return out
-}
-
-func oomBackoff(kills int) time.Duration {
-	if kills <= 1 {
-		return min(OOMRestartFirst, OOMRestartLast)
-	}
-	d := OOMRestartFirst
-	for i := 1; i < kills; i++ {
-		if d >= OOMRestartLast/2 {
-			return OOMRestartLast
-		}
-		d *= 2
-	}
-	return min(d, OOMRestartLast)
+func restartConfig() liveness.RestartConfig {
+	return liveness.DefaultRestartConfig().
+		WithBackoff(RestartFirst, RestartLast, RanAWhile).
+		WithOOMBackoff(OOMRestartFirst, OOMRestartLast).
+		WithCrashWindow(CrashWindow).
+		WithBreakers(OOMBreakerThreshold, CrashBreakerThreshold)
 }
 
 // loop starts the program whenever something needs it, until ctx ends.
 func (p *Proc) loop(ctx context.Context) {
-	wait := RestartFirst
-	var oomExits []time.Time
-	var rapidExits []time.Time
+	attachedWait := RestartFirst
+	var tracker liveness.RestartTracker
 	resetBackoff := func() {
-		wait = RestartFirst
-		oomExits = nil
-		rapidExits = nil
+		attachedWait = RestartFirst
+		tracker.Reset()
 		p.setHealth(RestartHealth{})
 		select {
 		case <-p.resetCh:
@@ -821,7 +915,8 @@ func (p *Proc) loop(ctx context.Context) {
 		if err == nil { // nothing needed it any more
 			p.run(RunStop, "")
 			p.set(StateStopped, "")
-			wait = RestartFirst
+			attachedWait = RestartFirst
+			tracker.ResetWait()
 			p.mu.Lock()
 			p.health.nextRetryAt = time.Time{}
 			p.mu.Unlock()
@@ -832,106 +927,69 @@ func (p *Proc) loop(ctx context.Context) {
 		var pausedHealth RestartHealth // what paused it, as OnPaused hears it
 		if p.spec.attached() {
 			if time.Since(start) >= RanAWhile {
-				wait = RestartFirst
+				attachedWait = RestartFirst
 			}
-			again = wait
+			again = attachedWait
 			if errors.As(err, new(refused)) {
-				wait = min(wait*2, RestartLast)
+				attachedWait = min(attachedWait*2, RestartLast)
 			} else {
-				again, wait = RemoteRetry, RestartFirst
+				again, attachedWait = RemoteRetry, RestartFirst
 			}
 			p.offline(err, wasUp, again)
 		} else {
 			now := time.Now()
-			cutoff := now.Add(-CrashWindow)
-			oomExits = pruneSince(oomExits, cutoff)
-			rapidExits = pruneSince(rapidExits, cutoff)
-
 			var ce *childExitError
 			isChildExit := errors.As(err, &ce)
-			if isChildExit && ce.SuspectedOOM {
-				// Do NOT reset OOM backoff even if the process ran longer than RanAWhile:
-				// a slow memory leak that gets OOM-killed every few minutes must still back off and trip the breaker.
-				oomExits = append(oomExits, now)
-				kills := len(oomExits)
-				if OOMBreakerThreshold > 0 && kills >= OOMBreakerThreshold {
-					paused = true
+			suspectedOOM := isChildExit && ce.SuspectedOOM
+			sig := ""
+			if isChildExit {
+				sig = ce.Signal
+			}
+			dec := tracker.RecordExit(now, time.Since(start), suspectedOOM, sig, restartConfig())
+			health := RestartHealth{
+				paused:         dec.Paused(),
+				killedBySignal: dec.Signal(),
+				suspectedOOM:   dec.SuspectedOOM(),
+				oomKills:       dec.OOMKills(),
+				recentCrashes:  dec.RecentCrashes(),
+				nextRetryAt:    dec.NextRetryAt(),
+				lastExitAt:     dec.LastExitAt(),
+			}
+			p.setHealth(health)
+			if dec.Paused() {
+				paused = true
+				pausedHealth = health
+				if dec.SuspectedOOM() {
 					pauseErr := i18n.ErrEnglish("extension-status.oom_paused", i18n.Args{
-						"count":  kills,
-						"signal": ce.Signal,
+						"count":  dec.OOMKills(),
+						"signal": dec.Signal(),
 						"window": CrashWindow.String(),
 					})
-					pausedHealth = RestartHealth{
-						paused:         true,
-						killedBySignal: ce.Signal,
-						suspectedOOM:   true,
-						oomKills:       kills,
-						recentCrashes:  len(rapidExits),
-						lastExitAt:     now,
-					}
-					p.setHealth(pausedHealth)
 					p.set(StateError, pauseErr.Error())
-					p.run(RunExit, fmt.Sprintf("killed_by_signal=%s suspected_oom=true: %s", ce.Signal, pauseErr.Error()))
-					p.note("killed_by_signal=%s suspected_oom=true (%d/%d in %s): auto-restart paused; manual restart required", ce.Signal, kills, OOMBreakerThreshold, CrashWindow)
+					p.run(RunExit, fmt.Sprintf("killed_by_signal=%s suspected_oom=true: %s", dec.Signal(), pauseErr.Error()))
+					p.note("killed_by_signal=%s suspected_oom=true (%d/%d in %s): auto-restart paused; manual restart required", dec.Signal(), dec.OOMKills(), OOMBreakerThreshold, CrashWindow)
 				} else {
-					again = oomBackoff(kills)
-					p.setHealth(RestartHealth{
-						killedBySignal: ce.Signal,
-						suspectedOOM:   true,
-						oomKills:       kills,
-						recentCrashes:  len(rapidExits),
-						nextRetryAt:    now.Add(again),
-						lastExitAt:     now,
-					})
-					p.set(StateError, err.Error())
-					p.run(RunExit, fmt.Sprintf("killed_by_signal=%s suspected_oom=true: %v", ce.Signal, err))
-					p.note("killed_by_signal=%s suspected_oom=true: %v (again in %s; %d/%d in %s)", ce.Signal, err, again, kills, OOMBreakerThreshold, CrashWindow)
-				}
-			} else {
-				ranLong := time.Since(start) >= RanAWhile
-				if ranLong {
-					wait = RestartFirst
-				} else {
-					rapidExits = append(rapidExits, now)
-				}
-				sig := ""
-				if isChildExit {
-					sig = ce.Signal
-				}
-				if CrashBreakerThreshold > 0 && len(rapidExits) >= CrashBreakerThreshold {
-					paused = true
 					pauseErr := i18n.ErrEnglish("extension-status.crash_paused", i18n.Args{
-						"count":  len(rapidExits),
+						"count":  dec.RecentCrashes(),
 						"window": CrashWindow.String(),
 					})
-					pausedHealth = RestartHealth{
-						paused:         true,
-						killedBySignal: sig,
-						oomKills:       len(oomExits),
-						recentCrashes:  len(rapidExits),
-						lastExitAt:     now,
-					}
-					p.setHealth(pausedHealth)
 					p.set(StateError, pauseErr.Error())
 					p.run(RunExit, pauseErr.Error())
-					p.note("%v (auto-restart paused after %d crashes in %s; manual restart required)", err, len(rapidExits), CrashWindow)
+					p.note("%v (auto-restart paused after %d crashes in %s; manual restart required)", err, dec.RecentCrashes(), CrashWindow)
+				}
+			} else {
+				again = dec.Again()
+				p.set(StateError, err.Error())
+				if dec.SuspectedOOM() {
+					p.run(RunExit, fmt.Sprintf("killed_by_signal=%s suspected_oom=true: %v", dec.Signal(), err))
+					p.note("killed_by_signal=%s suspected_oom=true: %v (again in %s; %d/%d in %s)", dec.Signal(), err, again, dec.OOMKills(), OOMBreakerThreshold, CrashWindow)
 				} else {
-					again = wait
-					p.setHealth(RestartHealth{
-						killedBySignal: sig,
-						oomKills:       len(oomExits),
-						recentCrashes:  len(rapidExits),
-						nextRetryAt:    now.Add(again),
-						lastExitAt:     now,
-					})
-					p.set(StateError, err.Error())
 					p.run(RunExit, err.Error())
-					if sig != "" {
-						p.note("killed_by_signal=%s: %v (again in %s)", sig, err, again)
+					if dec.Signal() != "" {
+						p.note("killed_by_signal=%s: %v (again in %s)", dec.Signal(), err, again)
 					} else {
 						p.note("%v (again in %s)", err, again)
 					}
-					wait = min(wait*2, RestartLast)
 				}
 			}
 		}
@@ -1113,7 +1171,8 @@ func (p *Proc) runOnce(ctx context.Context, onReset func()) (wasUp bool, _ error
 		p.mu.Lock()
 		wasUp = wasUp || p.ready
 		changed := p.sess != nil || p.ready
-		p.sess, p.ready, p.kill, p.strikes = nil, false, nil, 0
+		p.sess, p.ready, p.kill = nil, false, nil
+		p.strikes.Reset()
 		p.busy, p.busyUntil = 0, time.Time{} // what this run served ended with it
 		if changed {
 			close(p.change)
@@ -1145,18 +1204,26 @@ func (p *Proc) runOnce(ctx context.Context, onReset func()) (wasUp bool, _ error
 	if p.spec.RPC {
 		peer := rpc.New("h", writerOf(ch))
 		peer.Cancels = cancelableMethods(false)
-		peer.Limits = p.spec.RPCBounds
-		if p.spec.Handle != nil {
-			peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
-				call, cancel := context.WithCancel(context.WithValue(ctx, invocationRunKey{}, InvocationRun(runCtx)))
-				stop := context.AfterFunc(runCtx, cancel)
-				defer stop()
-				defer cancel()
-				if err := runCtx.Err(); err != nil {
-					return nil, err
-				}
-				return p.spec.Handle(call, method, params)
+		if p.spec.RPCBounds.IsZero() {
+			peer.Limits = DefaultRPCLimits(p.spec.ID, p.spec.Logf)
+		} else {
+			peer.Limits = p.spec.RPCBounds
+		}
+		peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+			if method == pressurewire.Method { // the host's own and open to every extension, like host.busy: a read-only load signal
+				return hostpressure.Current(time.Now()), nil
 			}
+			if p.spec.Handle == nil { // what the peer answers without OnRequest
+				return nil, fmt.Errorf("no handler for %s", method)
+			}
+			call, cancel := context.WithCancel(context.WithValue(ctx, invocationRunKey{}, InvocationRun(runCtx)))
+			stop := context.AfterFunc(runCtx, cancel)
+			defer stop()
+			defer cancel()
+			if err := runCtx.Err(); err != nil {
+				return nil, err
+			}
+			return p.spec.Handle(call, method, params)
 		}
 		peer.OnEvent = func(event string, params json.RawMessage) {
 			if event == extension.EventBusy { // the host's own: the hub's side never sees it
@@ -1202,7 +1269,7 @@ func (p *Proc) runOnce(ctx context.Context, onReset func()) (wasUp bool, _ error
 	}
 	p.generation++
 	p.sess = s
-	p.strikes = 0
+	p.strikes.Reset()
 	p.mu.Unlock()
 	if p.spec.RPC {
 		p.up()
@@ -1222,7 +1289,7 @@ func (p *Proc) runOnce(ctx context.Context, onReset func()) (wasUp bool, _ error
 	if s != nil {
 		peerDone = s.peer.Done()
 	}
-	misses, healthMisses := 0, 0
+	var misses, healthMisses liveness.StrikeCounter
 	for {
 		select {
 		case <-ctx.Done():
@@ -1247,7 +1314,8 @@ func (p *Proc) runOnce(ctx context.Context, onReset func()) (wasUp bool, _ error
 			if !wanted {
 				ready := p.ready
 				if p.sess != nil || p.ready {
-					p.sess, p.ready, p.kill, p.strikes = nil, false, nil, 0
+					p.sess, p.ready, p.kill = nil, false, nil
+					p.strikes.Reset()
 					p.busy, p.busyUntil = 0, time.Time{}
 					close(p.change)
 					p.change = make(chan struct{})
@@ -1262,7 +1330,8 @@ func (p *Proc) runOnce(ctx context.Context, onReset func()) (wasUp bool, _ error
 			if !wanted {
 				ready := p.ready
 				if p.sess != nil || p.ready {
-					p.sess, p.ready, p.kill, p.strikes = nil, false, nil, 0
+					p.sess, p.ready, p.kill = nil, false, nil
+					p.strikes.Reset()
 					p.busy, p.busyUntil = 0, time.Time{}
 					close(p.change)
 					p.change = make(chan struct{})
@@ -1275,11 +1344,11 @@ func (p *Proc) runOnce(ctx context.Context, onReset func()) (wasUp bool, _ error
 				continue
 			}
 			if !p.checkHealth(runCtx, health) {
-				healthMisses = 0
-			} else if healthMisses++; healthMisses >= StrikesToKill && p.spec.Command != "" && !p.spec.RPC {
+				healthMisses.Reset()
+			} else if n, tripped := healthMisses.RecordFailure(StrikesToKill); tripped && p.spec.Command != "" && !p.spec.RPC {
 				// A hung HTTP-only program the hub runs: end the run so it is restarted. One elsewhere has
 				// nothing to restart, and a protocol one is covered by its pings.
-				return false, i18n.ErrEnglish("extension-status.missed_health", i18n.Args{"count": healthMisses})
+				return false, i18n.ErrEnglish("extension-status.missed_health", i18n.Args{"count": n})
 			}
 			if !readyBy.IsZero() && time.Now().After(readyBy) {
 				if st, _ := p.Status(); st == StateStarting {
@@ -1295,11 +1364,11 @@ func (p *Proc) runOnce(ctx context.Context, onReset func()) (wasUp bool, _ error
 			err := s.peer.Call(pctx, extension.MPing, struct{}{}, nil)
 			cancel()
 			if err != nil {
-				if misses++; misses >= StrikesToKill {
-					return false, i18n.ErrEnglish("extension-status.missed_ping", i18n.Args{"count": misses})
+				if n, tripped := misses.RecordFailure(StrikesToKill); tripped {
+					return false, i18n.ErrEnglish("extension-status.missed_ping", i18n.Args{"count": n})
 				}
 			} else {
-				misses = 0
+				misses.Reset()
 			}
 		}
 	}
@@ -1538,16 +1607,7 @@ func (p *Proc) spawn(ctx context.Context) (*child, io.Reader, error) {
 	cmd := exec.Command(name, args...)
 	cmd.ExtraFiles = files
 	cmd.Dir = p.spec.Dir
-	base := os.Environ()
-	if p.spec.CleanEnv {
-		base = basics(base)
-	}
-	env := p.spec.Env
-	if p.spec.StartEnv != nil {
-		env = append(slices.Clone(env), p.spec.StartEnv()...)
-	}
-	env = append(slices.Clone(env), wrapEnv...)
-	cmd.Env = identity.Environment(base, env...)
+	cmd.Env = p.spec.launchEnv(os.Environ(), wrapEnv, sysmon.CgroupMemoryLimit)
 	cmd.SysProcAttr = osproc.GroupAttr() // so stopping it takes its children too
 	ch := &child{cmd: cmd, exited: make(chan struct{})}
 	// The log and RPC pipes are ours, not cmd.StderrPipe/StdinPipe/StdoutPipe: Wait closes those once the program
@@ -1787,9 +1847,158 @@ func (p *Proc) note(format string, args ...any) {
 
 // run tells the Observer about a run.
 func (p *Proc) run(event, detail string) {
-	if p.spec.Observe != nil {
-		p.spec.Observe.Run(event, detail)
+	if p.spec.Observe == nil {
+		return
 	}
+	p.mu.Lock()
+	generation := p.generation
+	if event == RunStart && !p.ready {
+		// A child's start event precedes initialization and the generation increment; name the run that is starting.
+		generation++
+	}
+	p.mu.Unlock()
+	if observer, ok := p.spec.Observe.(interface {
+		RunGeneration(event, detail string, generation uint64)
+	}); ok {
+		observer.RunGeneration(event, detail, generation)
+		return
+	}
+	p.spec.Observe.Run(event, detail)
+}
+
+const (
+	containerMemoryEnv = "PERSONA_CONTAINER_MEMORY_LIMIT_BYTES"
+	extensionMemoryEnv = "PERSONA_EXTENSION_MEMORY_LIMIT_BYTES"
+)
+
+func (s *Spec) launchEnv(base, wrapEnv []string, containerLimit func() int64) []string {
+	if s.CleanEnv {
+		base = basics(base)
+	}
+	updates := slices.Clone(s.Env)
+	if s.StartEnv != nil {
+		updates = append(updates, s.StartEnv()...)
+	}
+	sandboxed := false
+	for _, entry := range wrapEnv {
+		if canonicalLaunchEnvName(entry) == sandbox.ExtensionEnv {
+			_, value, _ := strings.Cut(entry, "=")
+			sandboxed = sandboxed || value == "1"
+		}
+	}
+	env := identity.Environment(base, append(updates, wrapEnv...)...)
+	// Reserve both memory names and the sandbox marker even when the value is absent. Filter after alias expansion so
+	// inherited or configured legacy keys cannot supply a canonical value. Only the trusted wrapper's marker survives,
+	// and only as 1; the proxy variables in the same wrapEnv still override the hub's.
+	env = slices.DeleteFunc(env, func(entry string) bool {
+		name := canonicalLaunchEnvName(entry)
+		return name == containerMemoryEnv || name == extensionMemoryEnv || name == sandbox.ExtensionEnv
+	})
+	if sandboxed {
+		env = append(env, sandbox.ExtensionEnv+"=1")
+		// The sandbox has no direct route to hub-machine loopback; its proxy contract keeps both bypass lists empty.
+		env = identity.Environment(env, "NO_PROXY=", "no_proxy=")
+	} else if hasExtensionProxyEnv(env) {
+		env = withExtensionLoopbackNoProxy(env)
+	}
+	if runtime.GOOS == "linux" && (s.Wrap != nil || s.Prepare != nil) {
+		if limit := containerLimit(); limit > 0 {
+			env = append(env, containerMemoryEnv+"="+strconv.FormatInt(limit, 10))
+		}
+		if r := s.Resources; r != nil && r.MemoryMB > 0 {
+			env = append(env, extensionMemoryEnv+"="+strconv.FormatInt(int64(r.MemoryMB)*1024*1024, 10))
+		}
+	}
+	return env
+}
+
+// canonicalLaunchEnvName applies the old-name alias rule to one KEY=VALUE entry.
+func canonicalLaunchEnvName(entry string) string {
+	key, _, _ := strings.Cut(entry, "=")
+	name, _ := compat.EnvNames(key)
+	return name
+}
+
+// hasExtensionProxyEnv reports whether the child ends up with a non-empty proxy setting, in either case spelling.
+func hasExtensionProxyEnv(env []string) bool {
+	for _, entry := range env {
+		key, value, ok := strings.Cut(entry, "=")
+		if !ok || strings.TrimSpace(value) == "" {
+			continue
+		}
+		switch key {
+		case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy":
+			return true
+		}
+	}
+	return false
+}
+
+// withExtensionLoopbackNoProxy keeps an unsandboxed extension's requests to the hub machine off the host's upstream proxy.
+// It merges both case spellings (so every HTTP client sees the same list), preserves every existing entry, removes
+// case-insensitive duplicates and appends the loopback names that are missing. A standalone "*" entry is a global
+// bypass: both spellings are left alone when both carry it, or aligned to "*" when only one does. A suffix wildcard
+// such as "*.corp.example" is an ordinary entry and still gets the loopback names appended.
+func withExtensionLoopbackNoProxy(env []string) []string {
+	upper := launchEnvValue(env, "NO_PROXY")
+	lower := launchEnvValue(env, "no_proxy")
+	upperWildcard := hasStandaloneNoProxyWildcard(upper)
+	lowerWildcard := hasStandaloneNoProxyWildcard(lower)
+	if upperWildcard || lowerWildcard {
+		if upperWildcard && lowerWildcard {
+			return env
+		}
+		return identity.Environment(env, "NO_PROXY=*", "no_proxy=*")
+	}
+	merged := mergeExtensionNoProxy(upper, lower)
+	return identity.Environment(env, "NO_PROXY="+merged, "no_proxy="+merged)
+}
+
+// hasStandaloneNoProxyWildcard reports whether one comma-separated item is exactly "*".
+func hasStandaloneNoProxyWildcard(value string) bool {
+	for _, item := range strings.Split(value, ",") {
+		if strings.TrimSpace(item) == "*" {
+			return true
+		}
+	}
+	return false
+}
+
+func launchEnvValue(env []string, key string) string {
+	value := ""
+	for _, entry := range env {
+		k, v, ok := strings.Cut(entry, "=")
+		if ok && k == key {
+			value = v
+		}
+	}
+	return value
+}
+
+func mergeExtensionNoProxy(lists ...string) string {
+	var parts []string
+	seen := make(map[string]struct{})
+	add := func(raw string) {
+		item := strings.TrimSpace(raw)
+		if item == "" {
+			return
+		}
+		key := strings.ToLower(item)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		parts = append(parts, item)
+	}
+	for _, list := range lists {
+		for _, item := range strings.Split(list, ",") {
+			add(item)
+		}
+	}
+	for _, item := range []string{"127.0.0.1", "localhost", "::1"} {
+		add(item)
+	}
+	return strings.Join(parts, ",")
 }
 
 // PassEnv are the variables of the hub's environment a plugin with a clean environment still gets: where things are,

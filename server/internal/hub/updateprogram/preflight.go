@@ -2,6 +2,7 @@ package updateprogram
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,11 +11,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/operations/backup"
@@ -40,8 +41,8 @@ var MigrationContractFindings = installupgrade.MigrationContractFindings
 type ClientImpact = clientImpact
 
 type clientImpact struct {
-	id, platform, version, build string
-	protocol, minimumHub         int
+	id, platform, channel, version, build string
+	protocol, minimumHub                  int
 }
 
 // ImpactSet is the set of affected client identities.
@@ -52,12 +53,13 @@ type ImpactSet = map[ClientImpact]struct{}
 type PreflightResult = preflightResult
 
 type preflightResult struct {
-	checks  []proto.HubUpgradeCheck
-	clients []proto.HubUpgradeClient
-	impact  ImpactSet
-	problem string
-	bridge  *string
-	plan    installupgrade.CutoverPlan
+	checks   []proto.HubUpgradeCheck
+	clients  []proto.HubUpgradeClient
+	impact   ImpactSet
+	coverage installupgrade.ImpactCoverage
+	problem  string
+	bridge   *string
+	plan     installupgrade.CutoverPlan
 }
 
 // NewPreflightResult builds a result carrying the given checks (used by the root test seams).
@@ -73,6 +75,9 @@ func (r PreflightResult) Clients() []proto.HubUpgradeClient { return r.clients }
 
 // Impact returns the affected-client identity set.
 func (r PreflightResult) Impact() ImpactSet { return r.impact }
+
+// Coverage returns the explicit known/unobserved/lockout coverage accounting for the client impact report.
+func (r PreflightResult) Coverage() installupgrade.ImpactCoverage { return r.coverage }
 
 // Problem returns the declared-check problem key, "" when none.
 func (r PreflightResult) Problem() string { return r.problem }
@@ -135,9 +140,8 @@ type preflightDeps struct {
 	SetCheckStage func(context.Context, Stage, string)
 	Topology      func(context.Context, installupgrade.CutoverPlan, bool) string
 	Inventory     ClientInventory
+	Running       installupgrade.HubPolicy // the rules this Hub admits clients by now: the baseline of the impact
 	Requesters    func(context.Context) []Requester
-	NowBy         Requester
-	UpdateActive  func() bool
 }
 
 // httpClient is the narrow HTTP client surface StageCandidate needs.
@@ -151,14 +155,12 @@ type ClientInventory interface {
 	LiveClients() []LiveClient
 }
 
-// liveClient is one connected Hub client's compatibility identity.
+// liveClient is one connected Hub client. App always carries the identity its connection was admitted with; the
+// version fields are empty when the client did not report a usable one.
 type liveClient struct {
-	ID             string
-	Role           string
-	Platform       string
-	Protocol       int
-	MinHubProtocol int
-	App            assistantwire.ClientApp
+	ID   string
+	Role string
+	App  assistantwire.ClientApp
 }
 
 // CandidatePreflight checks the active database generations independently of the install journal. A release check
@@ -193,6 +195,15 @@ func CandidatePreflight(ctx context.Context, r *update.Published, bin string, d 
 	}
 	topology := func(reason string) PreflightResult {
 		return PreflightResult{checks: []proto.HubUpgradeCheck{TopologyFinding(reason)}, problem: reason, plan: result.plan}
+	}
+	// Reading and recording the live databases returns ErrUnsupportedGeneration only when the Manager's receipts or
+	// tables are unknown, so the finding names that database.
+	refused := func(err error) PreflightResult {
+		result := topology("upgrade_database")
+		if errors.Is(err, db.ErrUnsupportedGeneration) {
+			result.checks[0].Affected = []proto.HubUpgradeAffected{proto.HubUpgradeAffectedManagerDatabase}
+		}
+		return result
 	}
 	activeHub := d.ActiveHub
 	if activeHub == nil && len(m.HubPreflight) == 0 && m.MinAppBuild <= 0 && m.MinClientProtocol <= 0 {
@@ -235,17 +246,24 @@ func CandidatePreflight(ctx context.Context, r *update.Published, bin string, d 
 		if d.Config == nil {
 			return topology("upgrade_database")
 		}
-		activeHub, err = db.Attach(ctx, d.Config.DatabaseURL, db.HubSet)
+		activeHub, err = db.Attach(ctx, d.Config.DatabaseURL, db.HubSet, db.WithMaxConns(1))
 		if err != nil {
 			return topology("upgrade_database")
 		}
 		defer activeHub.Close()
 	}
-	if activeHub != nil {
+	// A floor-only web-dev resolve preview has no built feed or declaration yet: database/contract
+	// verdicts wait for the compiled binary's export; this preview evaluates clients only.
+	if activeHub != nil && !update.DevelopmentResolveFloorPreview(r) {
+		// Only the live Hub has the real pool budget. Leave the mandatory checks
+		// the full deadline and let them release any temporary Manager connection.
+		if d.ActiveHub != nil && d.Logf != nil {
+			defer warnPoolCapacity(ctx, d.Config, d.ActiveHub.CheckPoolCapacity, logf)
+		}
 		databases, err := InspectHubDatabases(ctx, d.Config, activeHub, policy)
 		if err != nil {
 			logf("update: cannot select active databases: %v", err)
-			return topology("upgrade_database")
+			return refused(err)
 		}
 		result.plan = databases.plan
 		if reason := d.Topology(ctx, result.plan, databases.split); reason != "" {
@@ -253,7 +271,7 @@ func CandidatePreflight(ctx context.Context, r *update.Published, bin string, d 
 		}
 		for _, active := range databases.StartupTracks() {
 			if err := snapshot.RecordStartup(active.Track(), active.Generation(), active.Ledger()); err != nil {
-				return topology("upgrade_database")
+				return refused(err)
 			}
 		}
 		// Undeclared releases retain the baseline contract. A candidate declaring preflight must attest
@@ -276,7 +294,7 @@ func CandidatePreflight(ctx context.Context, r *update.Published, bin string, d 
 	}
 	if policy.ReadsClients() {
 		result.impact = make(ImpactSet)
-		result.clients, err = CollectUpgradeClients(ctx, &snapshot, policy, m.Protocol, result.impact, d)
+		result.clients, result.coverage, err = CollectUpgradeClients(ctx, &snapshot, policy, m.Protocol, result.impact, d)
 		if err != nil {
 			return unavailable(err)
 		}
@@ -311,7 +329,7 @@ func CandidatePreflight(ctx context.Context, r *update.Published, bin string, d 
 
 func stageHubPreflight(ctx context.Context, r *update.Published, dir string, d preflightDeps) (string, error) {
 	self, err := d.Self()
-	return StageCandidate(ctx, d.Client, r, err == nil && IsProgram(self, "persona-hub"), dir, updateDownloadLimit,
+	return StageCandidate(ctx, d.Client, r, err == nil && IsProgram(self, "persona-hub"), dir, UpdateDownloadLimit,
 		func() (string, error) { return d.InstallSource(r.Manifest) },
 		func(stage Stage) { d.SetCheckStage(ctx, stage, r.Manifest.Version) }, d.Logf)
 }
@@ -329,7 +347,7 @@ func CollectUpgradeExtensions(ctx context.Context, cfg *DatabaseConfig, policy i
 			return err
 		}
 	}
-	d, err := db.Attach(ctx, managerDB.URL, db.ManagerSet)
+	d, err := db.Attach(ctx, managerDB.URL, db.ManagerSet, db.WithMaxConns(1))
 	if err != nil {
 		return err
 	}
@@ -346,27 +364,9 @@ func CollectUpgradeExtensions(ctx context.Context, cfg *DatabaseConfig, policy i
 	return nil
 }
 
-// UpgradeDeviceNames returns the non-revoked device token names keyed by token id.
-func UpgradeDeviceNames(ctx context.Context, tokens []deviceToken, now time.Time) map[string]string {
-	names := make(map[string]string, len(tokens))
-	for _, token := range tokens {
-		if token.RevokedAt == nil && (token.ExpiresAt == nil || token.ExpiresAt.After(now)) {
-			names[token.ID] = token.Name
-		}
-	}
-	return names
-}
-
-// deviceToken is the device-token vocabulary UpgradeDeviceNames reads.
-type deviceToken struct {
-	ID        string
-	Name      string
-	RevokedAt *time.Time
-	ExpiresAt *time.Time
-}
-
-// CollectUpgradeClients builds the affected-client rows for a preflight policy.
-func CollectUpgradeClients(ctx context.Context, snapshot *installupgrade.HubSnapshot, policy installupgrade.HubPolicy, protocol int, impact ImpactSet, d preflightDeps) ([]proto.HubUpgradeClient, error) {
+// CollectUpgradeClients builds the affected-client rows for a preflight policy and the shared impact coverage
+// accounting (newly vs already incompatible, recoverable vs server-mismatch, and last-manageable-entry lockout).
+func CollectUpgradeClients(ctx context.Context, snapshot *installupgrade.HubSnapshot, policy installupgrade.HubPolicy, protocol int, impact ImpactSet, d preflightDeps) ([]proto.HubUpgradeClient, installupgrade.ImpactCoverage, error) {
 	now := d.Now
 	if now == nil {
 		now = time.Now
@@ -374,48 +374,38 @@ func CollectUpgradeClients(ctx context.Context, snapshot *installupgrade.HubSnap
 	at := now()
 	apps, ok := d.Inventory.Snapshot(ctx, at)
 	if !ok {
-		return nil, errors.New("cannot read client version inventory")
+		return nil, installupgrade.ImpactCoverage{}, errors.New("cannot read client version inventory")
 	}
 	names, err := d.Inventory.DeviceNames(ctx, at)
 	if err != nil {
-		return nil, err
+		return nil, installupgrade.ImpactCoverage{}, err
 	}
-	current := installupgrade.HubPolicy{}.WithClientFloors(proto.MinAppBuild, proto.MinClientProtocol)
-	var affected []proto.HubUpgradeClient
-	byID := make(map[string]int)
+	assessor := installupgrade.NewClientAssessor(policy, protocol, names).WithBaseline(d.Running, proto.Protocol)
 	VisitUpgradeClients(ctx, d, apps, func(id string, app assistantwire.ClientApp, active, requesting bool) {
-		name, registered := names[id]
-		if d.Inventory.IsRevoked(id) || names != nil && !registered && id != "" && !strings.HasPrefix(id, "pair_") {
+		if d.Inventory.IsRevoked(id) {
 			return
 		}
-		build, _ := strconv.Atoi(app.Build)
-		floor := installupgrade.ApplyAppBuildFloor(app.Platform)
-		previous := current.CheckClient(proto.Protocol, build, app.ClientProtocol, app.MinHubProtocol, floor) != installupgrade.ClientCompatible()
-		if !previous {
-			snapshot.AddClient(build, app.ClientProtocol, app.MinHubProtocol, active, requesting)
-		}
-		if policy.CheckClient(protocol, build, app.ClientProtocol, app.MinHubProtocol, floor) == installupgrade.ClientCompatible() {
+		verdict, ok := assessor.Assess(id, app, active)
+		// Only what the candidate would change is asked about: a client this Hub already refuses is not a new impact.
+		if !ok || verdict.PreviouslyIncompatible() {
 			return
 		}
-		if !previous {
-			impact[ClientImpact{id, app.Platform, app.Version, app.Build, app.ClientProtocol, app.MinHubProtocol}] = struct{}{}
+		snapshot.AddClient(installupgrade.AppIdentity(app), active, requesting)
+		if verdict.Affected() {
+			impact[ClientImpact{id, app.Platform, app.Channel, app.Version, app.Build, app.ClientProtocol, app.MinHubProtocol}] = struct{}{}
 		}
-		row := proto.HubUpgradeClient{Name: name, Platform: app.Platform, Version: app.Version, Build: app.Build, Online: active, PreviouslyIncompatible: previous}
-		if !active {
+	})
+	var affected []proto.HubUpgradeClient
+	for _, verdict := range assessor.Affected() {
+		app := verdict.App()
+		row := proto.HubUpgradeClient{Name: verdict.Name(), Platform: app.Platform, Version: app.Version, Build: app.Build,
+			Online: verdict.Online(), PreviouslyIncompatible: verdict.PreviouslyIncompatible()}
+		if !row.Online {
 			row.LastSeen = app.SeenAt.UTC().Format(time.RFC3339)
 			row.Collapsed = at.Sub(app.SeenAt) >= ClientAppsLongOffline
 		}
-		if id != "" {
-			if index, exists := byID[id]; exists {
-				if affected[index].PreviouslyIncompatible && !previous {
-					affected[index] = row
-				}
-				return
-			}
-			byID[id] = len(affected)
-		}
 		affected = append(affected, row)
-	})
+	}
 	slices.SortFunc(affected, func(left, right proto.HubUpgradeClient) int {
 		if left.Online != right.Online {
 			if left.Online {
@@ -428,7 +418,7 @@ func CollectUpgradeClients(ctx context.Context, snapshot *installupgrade.HubSnap
 		}
 		return strings.Compare(left.Name, right.Name)
 	})
-	return affected, nil
+	return affected, assessor.Coverage(), nil
 }
 
 // ClientAppsLongOffline is the age after which an offline client row is collapsed.
@@ -442,18 +432,13 @@ func VisitUpgradeClients(ctx context.Context, d preflightDeps, apps map[string]a
 	if d.Requesters != nil {
 		requests = d.Requesters(ctx)
 	}
-	if d.NowBy != (Requester{}) && !slices.Contains(requests, d.NowBy) {
-		requests = append(requests, d.NowBy)
-	}
 	live := d.Inventory.LiveClients()
 	initiatorSeen := make([]bool, len(requests))
 	for _, c := range live {
-		platform := ClientAppPlatform(c.Platform)
-		if !ClientAppPlatforms[platform] && (c.Platform != "" || c.Role != RoleFull) {
+		app := c.App
+		if !ClientAppPlatforms[app.Platform] && (app.Platform != "" || c.Role != RoleFull) {
 			continue // the Hub serves its Web client with the selected build
 		}
-		app := c.App
-		app.ClientProtocol, app.MinHubProtocol = max(0, c.Protocol), max(0, c.MinHubProtocol)
 		requesting := false
 		for i, request := range requests {
 			if request.id == "" || c.ID != request.id {
@@ -465,6 +450,7 @@ func VisitUpgradeClients(ctx context.Context, d preflightDeps, apps map[string]a
 				if current.ClientProtocol != 0 || current.MinHubProtocol != 0 {
 					app.ClientProtocol, app.MinHubProtocol = current.ClientProtocol, current.MinHubProtocol
 				}
+				app.Channel = cmp.Or(current.Channel, app.Channel)
 			}
 		}
 		add(c.ID, app, true, requesting)
@@ -477,6 +463,7 @@ func VisitUpgradeClients(ctx context.Context, d preflightDeps, apps map[string]a
 		}
 		// A request may precede its hello. Only reuse a whole pair from this exact build.
 		if previous := apps[request.id]; request.id != "" && app.ClientProtocol == 0 && app.MinHubProtocol == 0 && SameClientBuild(app, previous) {
+			previous.Channel = cmp.Or(app.Channel, previous.Channel)
 			app = previous
 		}
 		add(request.id, app, true, true)
@@ -495,12 +482,17 @@ const RoleFull = "full"
 // ClientAppPlatforms is the set of native client platforms the upgrade inventory understands.
 var ClientAppPlatforms = map[string]bool{"ios": true, "macos": true, "watchos": true, "visionos": true, "android": true, "harmony": true}
 
-// ClientAppPlatform normalizes a raw platform header.
+// ClientAppPlatform is the platform a client is judged and listed by.
 func ClientAppPlatform(platform string) string {
-	return strings.TrimSuffix(strings.ToLower(platform), "-app")
+	return installupgrade.NormalizeBuildPlatform(platform)
 }
 
-// VersionToken trims a version/build to its leading allowed token.
+// ClientAppChannel is the release channel a client is judged and listed by: "" for stable, none or an invalid one.
+func ClientAppChannel(channel string) string {
+	return installupgrade.NormalizeBuildChannel(compat.ParseClientChannel(channel))
+}
+
+// VersionToken is s if it is a short run of letters, digits and . _ + - (at most 32), else "".
 func VersionToken(s string) string {
 	s = strings.TrimSpace(s)
 	if len(s) > 32 || strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+-") != "" {
@@ -514,12 +506,11 @@ func IsProgram(p, name string) bool {
 	return strings.TrimSuffix(filepath.Base(p), filepath.Ext(p)) == name
 }
 
-// updateDownloadLimit is the candidate staging download bound (mirrors the root constant).
-const updateDownloadLimit = 10 * time.Minute
+// UpdateDownloadLimit bounds each download of a release.
+const UpdateDownloadLimit = 10 * time.Minute
 
 // Exported aliases to the unexported port/inventory shapes.
 type (
 	PreflightDeps = preflightDeps
 	LiveClient    = liveClient
-	DeviceToken   = deviceToken
 )

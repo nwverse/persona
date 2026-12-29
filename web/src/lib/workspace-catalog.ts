@@ -1,13 +1,16 @@
 import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { api, credentialOwner, onCredentialChange, subscribeCredentialOwner } from "./api";
 import { shownManager, MANAGER_HEADER, onManagerChoice, useShownManager } from "./manager-choice";
-import { directoryKey } from "./workspace-directory";
 import type { WorkspaceTarget as RuntimeWorkspaceTarget } from "./workspace-target";
+// A workspace's key and target and the refresh after a change, which only the pages that change workspaces use, are in
+// lib/workspace-catalog-more.ts and load with them.
 
 /** The host inventory, independent of board settings and of the Agents currently running. */
 export interface HostWorkspace {
   id: string; machine_id: string; source: string; source_id: string; title: string; cwd: string;
   parent_source_id?: string; project_id?: string; project_name?: string; project_path?: string;
+  /** The host's group path and one-based ranks within this source on this computer. */
+  project_group_id?: string; project_group_name?: string; project_group_order?: number; project_order?: number;
   is_main?: boolean; unread?: boolean; sidebar_status?: string; workspace_kind?: string;
   head?: string; index?: number; branch?: string; online?: boolean; available?: boolean; last_seen?: string;
   /** An engine runtime's worktree that the runtime made and removes with it (Paseo's, #6297): the ones it deletes. */
@@ -54,15 +57,6 @@ export interface WorkspaceCatalogList { stale?: boolean; workspaces: HostWorkspa
 
 export function workspaceCatalogOwner(): WorkspaceCatalogOwner {
   return { owner: credentialOwner(), manager: shownManager() };
-}
-export function workspaceKey(w: Pick<HostWorkspace, "machine_id" | "source" | "source_id" | "cwd">, owner: string, manager: string): string {
-  const identity = [owner, manager, w.machine_id, w.source, w.source_id];
-  // A desktop project or saved environment can contain several roots under one source-local id.
-  if (["codex_app", "claude_desktop"].includes(w.source)) identity.push(directoryKey(w.cwd) ?? w.cwd);
-  return JSON.stringify(identity);
-}
-export function workspaceTarget(w: HostWorkspace, owner: string, manager: string): WorkspaceTarget {
-  return { owner, manager, machineId: w.machine_id, host: w.source, workspaceId: w.source_id, cwd: w.cwd, label: w.title || w.branch || w.cwd };
 }
 
 type Transport = <T>(path: string, init?: RequestInit & { query?: Record<string, string> }) => Promise<T>;
@@ -160,11 +154,6 @@ function catalogFor(scope: WorkspaceCatalogOwner): WorkspaceCatalog {
 // Retire in-flight reads immediately, including a switch away and back before a response completes.
 onManagerChoice(() => catalogs.forEach((catalog) => catalog.cancel()));
 onCredentialChange(() => catalogs.forEach((catalog) => catalog.cancel()));
-
-/** Refresh after an acknowledged mutation. Returning to a hidden page always refreshes before resuming polling. */
-export function refreshWorkspaceCatalog(): Promise<void> {
-  return catalogFor(workspaceCatalogOwner()).refresh(true);
-}
 export function useWorkspaceCatalog(enabled: boolean): WorkspaceCatalogSnapshot {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const manager = useShownManager();
@@ -173,3 +162,6 @@ export function useWorkspaceCatalog(enabled: boolean): WorkspaceCatalogSnapshot 
   useEffect(() => enabled ? catalog.watch() : undefined, [catalog, enabled]);
   return snapshot;
 }
+
+// For lib/workspace-catalog-more.ts only.
+export { catalogFor };

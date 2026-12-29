@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -265,8 +267,8 @@ func TestLogicalSupervisionFinishAfterUnconfirmedSend(t *testing.T) {
 					if restarted.supervising("conv1") == spoke {
 						t.Fatal("verified supervision push state changed after restart")
 					}
-				} else if err == nil {
-					t.Fatalf("%s allowed a silent finish: %s", state, receipt)
+				} else if promoted := strings.HasSuffix(state, "promoted"); promoted && !keptVisible(receipt, err) || !promoted && err == nil {
+					t.Fatalf("%s allowed a silent finish: %q, %v", state, receipt, err)
 				}
 			})
 		}
@@ -548,13 +550,13 @@ func TestRelayFailedReadWaitsForLateTranscript(t *testing.T) {
 	if got := triesOf(f, tries); len(got) != 1 || reads != 1 {
 		t.Fatalf("before the scheduled check: tries %v, transcript reads %d, want one of each", got, reads)
 	}
-	advanceRelayLook(t, s, "conv1", 1)
+	advanceRelayLook(t, s, "conv1", 0)
 	drainRelayTest(t, s, idle) // readable now, but the line has not been written yet
 	if got := triesOf(f, tries); len(got) != 1 {
 		t.Fatalf("retried after an early transcript miss: %v", got)
 	}
 	f.setItems([]proto.Item{{Role: "user", Kind: proto.KindText, Text: relayDeliveryText(msg, quoteWords{}), TS: time.Now()}}...)
-	advanceRelayLook(t, s, "conv1", 2)
+	advanceRelayLook(t, s, "conv1", 1)
 	drainRelayTest(t, s, idle)
 	if got := triesOf(f, tries); len(got) != 1 || s.queuedFor("conv1") != 0 {
 		t.Fatalf("late line did not settle the relay: tries %v, queue depth %d", got, s.queuedFor("conv1"))
@@ -575,11 +577,11 @@ func TestRelayRetriesAfterBoundedUnreadableTranscript(t *testing.T) {
 	f.mu.Lock()
 	f.failAssistant = nil
 	f.mu.Unlock()
-	for look := 1; look < relayLookLimit; look++ {
-		if got := triesOf(f, tries); len(got) != 1 {
-			t.Fatalf("retried before the look budget expired: %v", got)
+	for _, misses := range []int{0, 0, 0, 1, 2} { // two more failed reads, then three complete misses
+		if len(triesOf(f, tries)) != 1 {
+			t.Fatal("unreadable transcript counted as a miss")
 		}
-		advanceRelayLook(t, s, "conv1", look)
+		advanceRelayLook(t, s, "conv1", misses)
 		drainRelayTest(t, s, idle)
 	}
 	if got := triesOf(f, tries); len(got) != 2 || got[0] == "" || got[0] != got[1] || s.queuedFor("conv1") != 0 {
@@ -800,6 +802,12 @@ func TestRelayMixedNodeReceiptsReconcileByID(t *testing.T) {
 	}
 }
 
+func retireRelay(s *Service, id string, msg relayMsg, again, ended bool) (bool, []superviseSignal, error) {
+	sent := s.sentRelay(id, msg, again, ended)
+	left, _, err := relay.Retire(id, msg, sent, sent, &s.relays.tries, &s.relays.sending)
+	return left, sent.replay, err
+}
+
 // A second exact confirmation can rewrite a withdrawn head while its earlier copy is being drained. The old copy must
 // not restore signals from a head it did not actually remove. The head's durable doubt time must also survive restart
 // and a landed check that could not remove that changed head, or a later drain replays delivered signals (#5732).
@@ -819,13 +827,13 @@ func TestWithdrawnRelayReplayRequiresRemovingSameHead(t *testing.T) {
 	r := &s.relays
 	r.mu.Lock()
 	r.st.Queue["conv1"][0] = updated
-	r.doubted = nil // only the durable head survives a real restart
+	r.tries.Settled(relayMsgID("conv1", msg)) // only the durable head survives a real restart
 	r.mu.Unlock()
 	if !s.relayLanded("server", "conv1", msg) {
 		t.Fatal("the persisted in-doubt original was not recognized after restart")
 	}
 	r.mu.Lock()
-	replay := s.takeRelayHeadLocked("conv1", msg, true)
+	_, replay, _ := retireRelay(s, "conv1", msg, true, false)
 	queued := len(r.st.Queue["conv1"])
 	restored := r.st.SupervisePending[start.id()]
 	r.mu.Unlock()
@@ -839,60 +847,11 @@ func TestWithdrawnRelayReplayRequiresRemovingSameHead(t *testing.T) {
 		t.Fatal("the changed-head check discarded the durable delivery evidence before removal")
 	}
 	r.mu.Lock()
-	replay = s.takeRelayHeadLocked("conv1", updated, false)
+	_, replay, _ = retireRelay(s, "conv1", updated, false, false)
 	queued = len(r.st.Queue["conv1"])
 	r.mu.Unlock()
 	if len(replay) != 0 || queued != 0 {
 		t.Fatalf("the landed updated head was replayed or retained: replay=%+v queued=%d", replay, queued)
-	}
-}
-
-// A successful send may finish after another writer replaced the queue head. Only the exact sent head may leave;
-// a different head is not delivery evidence and must remain queued (#5732).
-func TestSuccessfulRelayRemovalRequiresSameHead(t *testing.T) {
-	s, _ := newQuietServiceOn(t, &memStore{})
-	if s.queueRelay("conv1", relayMsg{Tool: "conversation_send", Text: "current head", At: time.Now()}) != 1 {
-		t.Fatal("the current head was not queued")
-	}
-	r := &s.relays
-	r.mu.Lock()
-	head := r.st.Queue["conv1"][0]
-	older := head
-	older.Text = "an older send"
-	replay := s.takeRelayHeadLocked("conv1", older, true)
-	queued := len(r.st.Queue["conv1"])
-	r.mu.Unlock()
-	if len(replay) != 0 || queued != 1 {
-		t.Fatalf("a successful older send removed the current head: replay=%+v queued=%d", replay, queued)
-	}
-	r.mu.Lock()
-	replay = s.takeRelayHeadLocked("conv1", head, true)
-	queued = len(r.st.Queue["conv1"])
-	r.mu.Unlock()
-	if len(replay) != 0 || queued != 0 {
-		t.Fatalf("the exact successful head was not removed: replay=%+v queued=%d", replay, queued)
-	}
-}
-
-// The queue's own pre-send write adds attempt metadata to the head. That is still the exact message being sent,
-// not a concurrent replacement; a successful send must remove it (#5732).
-func TestSuccessfulRelayRemovalAllowsOwnAttemptMetadata(t *testing.T) {
-	s, _ := newQuietServiceOn(t, &memStore{})
-	if s.queueRelay("conv1", relayMsg{Tool: superviseTool, Text: "current head", At: time.Now()}) != 1 {
-		t.Fatal("the current head was not queued")
-	}
-	r := &s.relays
-	r.mu.Lock()
-	sent := r.st.Queue["conv1"][0]
-	r.st.Queue["conv1"][0].TriedAt = time.Now().UTC()
-	r.st.Queue["conv1"][0].Looks = 2
-	r.st.Queue["conv1"][0].LookAfter = time.Now().Add(time.Second).UTC()
-	r.st.Queue["conv1"][0].DoubtedAt = time.Now().UTC()
-	replay := s.takeRelayHeadLocked("conv1", sent, true)
-	queued := len(r.st.Queue["conv1"])
-	r.mu.Unlock()
-	if len(replay) != 0 || queued != 0 {
-		t.Fatalf("the sender's own attempt metadata blocked exact-head removal: replay=%+v queued=%d", replay, queued)
 	}
 }
 
@@ -912,11 +871,11 @@ func TestSuccessfulRelayRemovalRejectsUncoveredSupervisionSignals(t *testing.T) 
 	r.st.Queue["conv1"][0].Withdrawn = true
 	r.st.Queue["conv1"][0].Signals = encodeDigestSignals([]superviseSignal{newSignal})
 	r.st.SupervisePending = map[string]superviseSignal{newSignal.id(): newSignal}
-	replay := s.takeRelayHeadLocked("conv1", sent, true)
+	left, replay, err := retireRelay(s, "conv1", sent, true, false)
 	queued := len(r.st.Queue["conv1"])
 	retained := r.st.SupervisePending[newSignal.id()]
 	r.mu.Unlock()
-	if len(replay) != 0 || queued != 1 || retained.Key != newSignal.Key {
+	if left || err != nil || len(replay) != 0 || queued != 1 || retained.Key != newSignal.Key {
 		t.Fatalf("an uncovered new signal was acknowledged: replay=%+v queued=%d retained=%+v", replay, queued, retained)
 	}
 }
@@ -943,7 +902,17 @@ func TestWithdrawnRelayLandedBeforeRestartDoesNotReplayWithoutDoubt(t *testing.T
 // Selective /stop owns the same doubtful-head boundary as start confirmation. If the original mixed text did not land,
 // its stopped task must not be sent again; the remaining task is replayed without the old text (#5732).
 func TestStopDoubtfulMixedDigestDoesNotResendStoppedTask(t *testing.T) {
-	s, f := newQuietServiceOn(t, &memStore{})
+	st := &memOver{memStore: &memStore{}}
+	var failing atomic.Bool
+	var refused atomic.Int32
+	st.putSetting = func(ctx context.Context, key string, v any) error {
+		if key == relayKey && failing.Load() {
+			refused.Add(1)
+			return errors.New("save failed")
+		}
+		return st.memStore.PutSetting(ctx, key, v)
+	}
+	s, f := newQuietServiceOn(t, st)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 	stopped := superviseSignal{Todo: "stopped-task", Kind: sigReview, Key: "stopped-review", At: time.Now()}
 	other := superviseSignal{Todo: "other-task", Kind: sigReview, Key: "other-review", At: time.Now()}
@@ -955,6 +924,16 @@ func TestStopDoubtfulMixedDigestDoesNotResendStoppedTask(t *testing.T) {
 		t.Fatalf("selective stop of a doubtful head = %d, %+v", n, taken)
 	}
 	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
+	failing.Store(true) // a head whose removal is not saved still holds its signals: nothing is said again yet
+	s.drainRelays("server", []proto.Session{idle})
+	waitFor(t, "refused removals", func() bool { return refused.Load() >= 3 })
+	s.supervise.mu.Lock()
+	again := len(s.supervise.pending)
+	s.supervise.mu.Unlock()
+	if again != 0 || s.queuedFor("conv1") != 1 {
+		t.Fatalf("after refused removals %d signals are to be said again and %d messages are queued, want 0 and 1", again, s.queuedFor("conv1"))
+	}
+	failing.Store(false)
 	s.drainRelays("server", []proto.Session{idle})
 	waitFor(t, "the doubtful stopped head to settle", func() bool { return s.queuedFor("conv1") == 0 })
 	if got := strings.Join(f.noticesTo("conv1"), "\n"); strings.Contains(got, "stopped task") {

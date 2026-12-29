@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
@@ -22,13 +23,14 @@ type (
 func (s *Service) briefTaskInfo(ctx context.Context, t schedule.Task) modapi.BriefTaskInfo {
 	label := t.Label()
 	fallbackLabel := label
-	if s.exitPolicy(ctx, label, t.SessionID, t.Space).Redact {
+	if s.exitPolicy(ctx, label, t.SessionID, t.Space).Redacts() {
 		fallbackLabel, _ = s.redactedNotice(ctx, s.lang(ctx), t.Space)
 	}
 	return modapi.BriefTaskInfo{
 		ID:            t.ID,
 		Label:         label,
 		FallbackLabel: fallbackLabel,
+		HasDelivery:   t.Delivery != nil,
 		Contributions: t.RoutineContributions,
 		Facts:         t.Facts,
 		Report:        t.Report,
@@ -144,21 +146,12 @@ func (s *Service) briefAsked(f *briefFacts, shown []string) {
 	s.setupTold(fromBriefSetup(f.Setup), f.At) // the card carried the week's block
 	asked := map[string]time.Time{}
 	for _, r := range f.Accept {
-		asked[r.ID] = r.Asked
-	}
-	b := &s.accept
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.loadAcceptLocked(ctx) {
-		return
-	}
-	for _, id := range shown {
-		if a := b.asks[id]; a != nil && a.AskedAt.Equal(asked[id]) {
-			a.RemindedAt = time.Now().UTC()
-			a.ForBriefing = false // one that waited for a briefing is put to the owner on this card (decision_wait.go)
+		if slices.Contains(shown, r.ID) {
+			asked[r.ID] = r.Asked
 		}
 	}
-	s.saveAcceptLocked(ctx)
+	s.accept.Briefed(ctx, asked, true)
+	s.askChanged(ctx)
 }
 
 // presentBriefAcceptance annotates the response copy of the run's snapshot. Keep unknown
@@ -179,7 +172,7 @@ func (s *Service) presentBriefAcceptance(ctx context.Context, it FeedItem) FeedI
 		if json.Unmarshal(raw, &row) != nil || row.ID == "" || row.AskedAt.IsZero() {
 			continue
 		}
-		a, readable, hasAsk := s.askCopyReadable(row.ID)
+		a, readable, hasAsk := s.accept.Read(row.ID)
 		if !readable {
 			break
 		}
@@ -188,7 +181,7 @@ func (s *Service) presentBriefAcceptance(ctx context.Context, it FeedItem) FeedI
 			if err != nil {
 				continue
 			}
-			if found && (ownerPassPending(&a, todo) || a.AcceptedAt.IsZero() && acceptRoundWaits(&a, todo, false, policy)) {
+			if found && (a.PassPending(taskFacts(todo)) || a.AcceptedAt.IsZero() && a.Waits(taskFacts(todo), policy, false)) {
 				continue
 			}
 		}

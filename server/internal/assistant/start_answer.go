@@ -77,7 +77,7 @@ func (s *Service) answerKeptTab(ctx context.Context, m Device, t PlanTask, pane,
 		return false, errAnswerNotOffered
 	}
 	outdated := answerRefused{http.StatusConflict, proto.CodeNodeOutdated, i18n.Err("assistant-tasks.start_answer_node_outdated", i18n.Args{"machine": m.Name})}
-	if nodes, ok := s.physicalDevices().(nodeAnnouncer); ok && s.devs.Has(m.ID) && !nodes.NodeAnnounced(m.ID, nodeproto.StartAnswer) {
+	if nodes, ok := s.logicalHistory().PhysicalDevices().(nodeAnnouncer); ok && s.devs.Has(m.ID) && !nodes.NodeAnnounced(m.ID, nodeproto.StartAnswer) {
 		return false, outdated
 	}
 	cctx, cancel := context.WithTimeout(ctx, startAnswerTimeout)
@@ -116,6 +116,8 @@ func (s *Service) postTaskStartAnswer(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusNotFound, err)
 	case errors.As(err, &refused):
 		apierr.WriteCode(w, refused.status, refused.code, refused.error)
+	case apierr.WriteStartUnavailable(w, err):
+		return
 	case errors.Is(err, errTaskNotRetryable), errors.Is(err, errTaskNotInPlan), errors.Is(err, errMachineOffline):
 		apierr.Write(w, http.StatusConflict, err)
 	case errors.As(err, &re) && re.Code != "":

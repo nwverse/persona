@@ -1,13 +1,18 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/donealert"
+	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/trackdispatch"
 	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -43,79 +48,41 @@ func msOr(ms int64, def time.Duration) time.Duration {
 func (t fleetTimings) doneDelay() time.Duration { return msOr(t.DoneDelayMS, 60*time.Second) }
 func (t fleetTimings) longTurn() time.Duration  { return msOr(t.LongTurnMS, 60*time.Second) }
 func (t fleetTimings) backgroundHold() time.Duration {
-	return msOr(t.BackgroundHoldMS, 120*time.Minute)
+	return msOr(t.BackgroundHoldMS, donealert.DefaultBackgroundHold)
 }
 func (t fleetTimings) hookTimeout() time.Duration { return msOr(t.HookTimeoutMS, 30*time.Minute) }
 
-// noteStop keeps what a hook event says about completions for stopDuplicate: a Stop's reply signature, and that a
-// prompt starts something new.
 func (s *Service) noteStop(machine, sid string, p map[string]any) {
 	event, _ := p["event"].(string)
-	k := [2]string{machine, sid}
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	switch event {
-	case "UserPromptSubmit":
-		delete(s.fleet.pushedSig, k)
-		delete(s.fleet.stopSig, k)
-	case "Stop":
-		sig, _ := p["stop_sig"].(string)
-		if sig == "" {
-			delete(s.fleet.stopSig, k)
-			return
-		}
-		if s.fleet.stopSig == nil {
-			s.fleet.stopSig = map[[2]string]string{}
-		}
-		s.fleet.stopSig[k] = sig
-	}
+	sig, _ := p["stop_sig"].(string)
+	s.fleet.done.NoteHook(machine, sid, event, sig)
 }
 
 // notifyFinished decides, after the delay, whether this end of a turn is worth a push and to which devices. The delay
 // is a timer: a goroutine asleep through it would hold a stack per pending turn end (#2472).
 func (s *Service) notifyFinished(machine, id string, gen int, end supervisionEnd) {
 	t := s.notifyTimings()
-	s.afterTurnCompletion(t.doneDelay(), func() { s.notifyFinishedNow(machine, id, gen, t, end) })
-}
-
-// afterTurnCompletion owns a delayed completion so a fixture can stop one still pending and drain one already running
-// before its log and store close. fleet.mu closes the Add/Wait teardown window, as it does for screen upgrades.
-func (s *Service) afterTurnCompletion(delay time.Duration, run func()) {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	if s.fleet.completionStopped {
-		return
-	}
-	s.fleet.completionRuns.Add(1)
-	var timer *time.Timer
-	timer = time.AfterFunc(delay, func() {
-		s.fleet.mu.Lock()
-		delete(s.fleet.completionTimers, timer)
-		s.fleet.mu.Unlock()
-		defer s.fleet.completionRuns.Done()
-		run()
-	})
-	if s.fleet.completionTimers == nil {
-		s.fleet.completionTimers = map[*time.Timer]struct{}{}
-	}
-	s.fleet.completionTimers[timer] = struct{}{}
+	s.fleet.delayer.arm(t.doneDelay(), func() { s.notifyFinishedNow(machine, id, gen, t, end) })
 }
 
 // notifyFinishedNow is notifyFinished once its delay is over, with the timings it was read with.
 func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings, end supervisionEnd) {
-	if s.justMeNow(machine, id) {
+	if s.meetingHooks().JustMeNow(machine, id) {
 		// A Just me turn: never on a screen but the meeting page (meeting_justme.go). Over all the same unless its
 		// background work goes on (the turn that work's report wakes keeps the mark): its start and its hold are not
 		// the next turn's (#4133).
 		if sess, ok := s.decoratedSession(machine, id); !ok || sess.Status != proto.StatusWorking && !backgroundRunning(sess) {
-			if start, dropped := s.turnsBook().Drop(machine+"/"+id, gen); dropped {
-				s.reportTurn(id, start)
+			if start, dropped := s.fleet.done.Drop(machine+"/"+id, gen); dropped {
+				s.fleet.done.ConsumeReportTurn(id, start)
 			}
 		}
 		return
 	}
 	sess, ok := s.decoratedSession(machine, id)
-	if ok && s.completionChildrenRunning(machine, sess) {
+	if ok && donealert.ChildrenRunning(sess, func(keep func(*proto.Session) bool) []proto.Session {
+		running, _ := s.nodeSessionsWhere(machine, keep)
+		return running
+	}, backgroundRunning) {
 		// Only the completion decision uses this copy; session state and reports stay intact.
 		sess.Background = append([]proto.BackgroundTask{{ID: "completion-children", Kind: proto.BackgroundTaskKindAgent}}, sess.Background...)
 	}
@@ -125,12 +92,12 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 		// the one pushed, timed from this start. One nothing takes up is pushed below, as a usage limit (doneAlert).
 		return
 	}
-	if ok && !sess.Assistant && sess.Status != proto.StatusWorking {
+	if ok && !sess.Assistant && sess.Status != proto.StatusWorking && !sess.QuietEnd() { // a turn with nothing to say came to nothing
 		s.kbAgentDone(machine, sess)
 	}
-	start, seen := s.turnsBook().StartOf(machine+"/"+id), sess.Archived || agentState(sess, s.seenAt(machine, id)) == proto.StateIdle
+	start, seen := s.fleet.done.StartOf(machine+"/"+id), sess.QuietEnd() || donealert.TurnSeen(sess, s.seenAt(machine, id))
 	if ok && !donealert.CompletionChild(sess) {
-		receiptSuppressed := s.muted(machine, id) || seen || s.quietSession(machine, id) || s.justMeNow(machine, id) ||
+		receiptSuppressed := s.muted(machine, id) || seen || s.quietSession(machine, id) || s.meetingHooks().JustMeNow(machine, id) ||
 			s.isInboxAgent(id) || s.channelAnsweredPush(id) || s.isAside(context.Background(), id) || chatBridgeFinish(sess) ||
 			(sess.IsAgentIntroduced() && s.hideAgentIntroducedUnread(context.Background()))
 		s.maybeExternalReceipt(context.Background(), machine, id, start,
@@ -148,22 +115,19 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 		if !ok || sess.Status != proto.StatusWorking && !backgroundRunning(sess) {
 			s.clearAutopullQuietTurn(machine, id)
 			s.clearAutopullReplenishTurn(machine, id)
-			if start, dropped := s.turnsBook().Drop(machine+"/"+id, gen); dropped {
-				s.reportTurn(id, start) // used up, as by a turn settle drops
+			if start, dropped := s.fleet.done.Drop(machine+"/"+id, gen); dropped {
+				s.fleet.done.ConsumeReportTurn(id, start) // used up, as by a turn settle drops
 			}
 		}
 		return
 	}
-	s.fleet.mu.Lock()
-	pushed := time.Since(s.fleet.notified[id]) < 3*time.Minute // the assistant already pushed what matters (notify_user)
-	s.fleet.mu.Unlock()
-	verdict, took := s.turnsBook().Settle(machine+"/"+id, gen, sess, sess.Archived || agentState(sess, s.seenAt(machine, id)) == proto.StateIdle, s.muted(machine, id), pushed, time.Now(), t.backgroundHold())
+	verdict, took := s.fleet.done.SettleTurn(machine+"/"+id, id, gen, sess, donealert.TurnSeen(sess, s.seenAt(machine, id)), s.muted(machine, id), time.Now(), t.backgroundHold())
 	if verdict == donealert.FinishHold {
-		s.holdAutopullQuietTurn(machine, id)
+		s.autopull.HoldQuietTurn(s.autopullCanonMachine(machine), id)
 		return // background work still running: its mark waits for how it ends
 	}
 	if verdict == donealert.FinishStale {
-		s.clearAutopullStaleTurns(machine, id)
+		s.autopull.ClearStaleTurns(s.autopullCanonMachine(machine), id)
 		return // superseded by a newer turn or state change
 	}
 	// A supervision turn about a failed start ended: what it left of the start ends too (start_remedy.go, #2570).
@@ -179,11 +143,11 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	// has nobody waiting for it; a quick one was never pushed and the user had to go and look (#3438). The mark is
 	// used up by this turn whether it is pushed or dropped (notify_user, seen, muted): left over, the user's own next
 	// turn took it.
-	report := s.reportTurn(id, start)
+	report := s.fleet.done.ConsumeReportTurn(id, start)
 	// A turn woken by internal idle-direction autopull during quiet hours suppresses every non-P0
 	// turn-end push and chat copy (normal finish, unconfirmed relay hold, or failed/cut-off turn).
 	s.clearAutopullReplenishTurn(machine, id)
-	if s.consumeAutopullQuietTurn(machine, id) {
+	if s.autopull.ConsumeQuietTurn(s.autopullCanonMachine(machine), id) {
 		return
 	}
 	if verdict != donealert.FinishPush {
@@ -225,10 +189,10 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	if assistantwire.SupervisedFinish(sess, !end.hold.At.IsZero()) {
 		return
 	}
-	if s.quietBackgroundReply(machine, sess) {
+	if s.conversationAttention().SilentReaction(context.Background(), machine, sess) || s.quietBackgroundReply(machine, sess) || !donealert.BotTurnOwnerPrompted(sess, machine, s.call) {
 		return
 	}
-	if s.finishedDuplicate(machine, sess) {
+	if s.fleet.done.FinishedDuplicate(machine, sess) {
 		return
 	}
 	// An Agent's turn on a supervised task (#8270): its supervisor follows the stop up (the done judge, supervision
@@ -246,10 +210,10 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	head, text := doneAlertIn(l, sess, false)
 	// Marked before a redaction rewrites the words: a question, a cut-off (⚠️) or a blocked (⏳) turn is the owner's.
 	needsOwner := sess.AwaitsReply || sess.State == proto.StateNeedsYou || strings.HasPrefix(head, "⚠️") || strings.HasPrefix(head, "⏳")
-	if report && strings.HasPrefix(head, "⚠️") && s.briefOf(id) != nil && !s.trackPolicy(bg, space).Redact {
+	if report && strings.HasPrefix(head, "⚠️") && s.briefOf(id) != nil && !s.trackPolicy(bg, space).Redacts() {
 		return // the scheduled-run watcher sends the one fixed-facts fallback, not this model error
 	}
-	redact := s.exitPolicy(bg, head+"\n"+text, id, space).Redact
+	redact := s.exitPolicy(bg, head+"\n"+text, id, space).Redacts()
 	if redact {
 		if floor, _ := s.trackFloor(bg, space); slices.Contains(floor, categoryHealth) {
 			head, text = doneAlertIn(l, sess, true) // as the health space always said
@@ -272,20 +236,6 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 		receipt = key
 		if counts != "" {
 			text = counts
-		}
-	}
-	if links := s.consumeSideSupervisionLinks(id); len(links) > 0 && !redact {
-		var missing []string
-		for _, link := range links {
-			if link != "" && !strings.Contains(text, link) {
-				missing = append(missing, link)
-			}
-		}
-		if len(missing) > 0 {
-			if text != "" {
-				text += "\n"
-			}
-			text += strings.Join(missing, "\n")
 		}
 	}
 	notifID := "ntf_" + randomHex(8)
@@ -332,77 +282,40 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 }
 
 func (s *Service) quietBackgroundReply(machine string, sess proto.Session) bool {
-	if !sess.Assistant || sess.AwaitsReply || strings.TrimSpace(sess.FailureReason) != "" || sess.TurnErrorKind != "" ||
-		sess.Status == proto.StatusBlocked || sess.Status == proto.StatusInterrupted || !assistantwire.NormalFinish(sess) {
+	if !scheduledrun.QuietBackgroundReplyEligible(sess) {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	cfg := s.settings(ctx)
-	foldRelay := sess.SessionID != "" && sess.SessionID == cfg.Main && cfg.foldRoutineRelayReplies() && quietOn(cfg.MainBackgroundFolded)
+	isMain := sess.SessionID != "" && sess.SessionID == cfg.Main
+	strictMain := isMain && cfg.mainBackgroundToNotifications()
+	foldRelay := isMain && (settings.RoutineRelayPushQuietEffective(cfg.RoutineRelayPushQuiet, cfg.FoldRoutineRelayReplies, cfg.MainBackgroundFolded) || strictMain)
 	// Only the native agents reliably distinguish an empty turn from a service failure. A different runtime
 	// can skip an alert only for an opted-in relay with an actual successful answer in its transcript.
 	knownFinish := assistantwire.SupervisedFinish(sess, true)
 	if !knownFinish && !foldRelay {
 		return false
 	}
-	var page struct {
-		Items []proto.Item `json:"items"`
+	type quietPage struct {
+		Items    []proto.Item `json:"items"`
+		HasMore  bool         `json:"has_more"`
+		History  string       `json:"history"`
+		Partial  bool         `json:"partial"`
+		Fallback bool         `json:"fallback"`
 	}
-	if err := s.call(ctx, machine, DeviceSessionItems, map[string]any{
-		"session_id": sess.SessionID, "turns": 2, "lazy_images": true,
-	}, &page); err != nil {
+	var page quietPage
+	if err := s.call(ctx, machine, DeviceSessionItems, map[string]any{"session_id": sess.SessionID, "turns": 2, "lazy_images": true}, &page); err != nil || page.Partial || page.Fallback {
 		return false
 	}
-	return knownFinish && transcript.BackgroundReplyMissing(page.Items) || foldRelay && transcript.RoutineConversationReply(page.Items)
-}
-
-// reportSlack is how long before its turn started a scheduled run or notice may have been sent (the node starts the
-// turn after the send is answered, a resumed conversation a little later).
-const reportSlack = 2 * time.Minute
-
-// noteReportTurn: a scheduled run or a task notice was just sent into conversation session; the turn it starts is
-// pushed whatever its length (the device's "Finished" push off still means no push).
-func (s *Service) noteReportTurn(session string) {
-	if session == "" {
-		return
-	}
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	if s.fleet.reportSent == nil {
-		s.fleet.reportSent = map[string]time.Time{}
-	}
-	now := time.Now()
-	for k, at := range s.fleet.reportSent {
-		if now.Sub(at) > time.Hour {
-			delete(s.fleet.reportSent, k)
-		}
-	}
-	s.fleet.reportSent[session] = now
-}
-
-// reportLead is how long after the turn started its send may still be noted (a new conversation is working before
-// startConversation returns).
-const reportLead = 30 * time.Second
-
-// reportTurn: the turn of session that started at start is one noteReportTurn marked; the mark is used up. A mark
-// made after the turn started is for the next turn (the message waits behind this one, a turn of the user's) and is
-// kept; a later turn the user starts goes by the device's setting again.
-func (s *Service) reportTurn(session string, start time.Time) bool {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	at, ok := s.fleet.reportSent[session]
-	switch {
-	case !ok || start.IsZero():
-		return false
-	case at.After(start.Add(reportLead)):
-		return false // sent during this turn: it starts the next one
-	case at.Before(start.Add(-reportSlack)):
-		delete(s.fleet.reportSent, session) // its turn went by unseen
-		return false
-	}
-	delete(s.fleet.reportSent, session)
-	return true
+	items, hasMore := scheduledrun.FetchQuietBackgroundItems(page.Items, page.HasMore, page.History, strictMain, func(beforeSeq int) ([]proto.Item, bool, string, bool, error) {
+		var earlier quietPage
+		err := s.call(ctx, machine, DeviceSessionItems, map[string]any{"session_id": sess.SessionID, "turns": 2, "before_seq": beforeSeq, "lazy_images": true}, &earlier)
+		return earlier.Items, earlier.HasMore, earlier.History, earlier.Partial || earlier.Fallback, err
+	})
+	return scheduledrun.QuietReplyBoundToSession(sess, items, strictMain) &&
+		transcript.QuietBackgroundReplyWithHistory(items, hasMore, knownFinish, foldRelay, strictMain) &&
+		scheduledrun.QuietReplyMatchesSession(sess, strictMain, func() (proto.Session, bool) { return s.session(ctx, machine, sess.SessionID) })
 }
 
 // pushPlace is a push's subtitle for sess on machine: "机器 · 空间 › 标签" without the parts it lacks (a tab named by
@@ -446,8 +359,7 @@ func (s *Service) kbAgentDone(machine string, sess proto.Session) {
 // linkRangWait bounds how long a card waits for Persona Link before pushing to the phone as usual.
 const linkRangWait = 2 * time.Second
 
-// notifyInteraction pushes a new card to the devices that take "needs you" pushes. When covered, it waits briefly
-// for Persona Link to confirm that its desktop notification rang before marking the push as LinkCovered.
+// notifyInteraction waits for Persona Link confirmation before marking a covered card's push LinkCovered.
 func (s *Service) notifyInteraction(ix proto.Interaction, machine string, covered bool) {
 	s.notifyInteractionAt(ix, machine, covered, "", "", "")
 }
@@ -459,11 +371,7 @@ func (s *Service) notifyInteractionAt(ix proto.Interaction, machine string, cove
 
 // notifyInteractionWithEscalation records the push so reminders retain the occurrence and escalation metadata.
 func (s *Service) notifyInteractionWithEscalation(ix proto.Interaction, machine string, covered, escalated bool, level, key, whyOwner string) {
-	s.fleet.mu.Lock()
-	if p := s.fleet.interactions[ix.ID]; p != nil && p.ix.CreatedAt.Equal(ix.CreatedAt) {
-		p.pushed = true
-	}
-	s.fleet.mu.Unlock()
+	s.fleet.cards.NotePushed(ix)
 	src := s.inputCardSourceWithWhy(ix, escalated, whyOwner) // a level, key, whyOwner or persisted escalation: ask_route rang it (card_layers.go)
 	if level == "" {
 		level = cardPushLevel(ix)
@@ -476,68 +384,55 @@ func (s *Service) notifyInteractionWithEscalation(ix proto.Interaction, machine 
 	}
 	n := Notification{Kind: assistantwire.NotifyInput, DeviceID: ix.MachineID, Subtitle: machine, SessionID: ix.SessionID,
 		Interaction: &ix, Level: level, RelatedKey: key}
-	if !covered || s.devs == nil {
-		s.deliverCard(src, n)
-		return
-	}
-	go func() {
-		n.LinkCovered = s.devs.LinkRang(s.runCtx(), ix.ID, linkRangWait)
-		s.deliverCard(src, n)
-	}()
+	s.notifs.pushes.Go(func() {
+		if covered && s.devs != nil {
+			n.LinkCovered = s.devs.LinkRang(s.runCtx(), ix.ID, linkRangWait)
+		}
+		s.sendCard(src, n, nil)
+	})
 }
 
-// deliver has the hub deliver a push the manager decided on (notify.request), off the caller's way.
-func (s *Service) deliver(n Notification) { s.deliverCard("", n) }
-
-// deliverCard is deliver of a push made at source (card_layers.go); "" counts a finished turn's push as agent_done
-// and any other as untagged.
+func (s *Service) deliver(n Notification)                    { s.deliverCard("", n) }
 func (s *Service) deliverCard(source string, n Notification) { s.deliverCardThen(source, n, nil) }
 
-// deliverCardThen is deliverCard that calls after, off the caller's way too, with the hub's answer to the push request
-// (or the error that says there was none) once it is in: for a caller that records the push with what became of it.
+// deliverCardThen delivers a push asynchronously and invokes after with the hub's result.
 func (s *Service) deliverCardThen(source string, n Notification, after func(ctx context.Context, res NotifyResult, err error)) {
-	if !cardPush(n) && n.CardID == "" && n.Interaction == nil && n.Level != assistantwire.LevelP0 && s.autopullQuietTurnActive(n.DeviceID, n.SessionID) {
+	if !trackdispatch.CardPush(n) && n.CardID == "" && n.Interaction == nil && n.Level != assistantwire.LevelP0 && s.autopullQuietTurnActive(n.DeviceID, n.SessionID) {
 		if after != nil {
 			after(context.Background(), NotifyResult{Held: true, Reason: autopullQuietHeldReason}, nil)
 		}
 		return
 	}
+	s.notifs.pushes.Go(func() { s.sendCard(source, n, after) })
+}
+
+// sendCard runs inside the original admission, including when LinkRang outlasts shutdown's cutoff.
+func (s *Service) sendCard(source string, n Notification, after func(context.Context, NotifyResult, error)) {
 	if n.ID == "" {
 		n.ID = "ntf_" + randomHex(8)
 	}
 	if source == "" && n.Kind == assistantwire.NotifyDone {
 		source = cardAgentDone
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		s.capTrackPush(ctx, &n) // a track's push_cap (track_attention.go); never a card's
-		n.GateClass = cardGateClass(source, n)
-		res, err := s.hub.NotifyRequest(ctx, NotifyRequest{Notification: n})
-		if n.Interaction != nil && n.Interaction.ToolName == proto.SecretHandoffTool {
-			s.noteHandoffPush(n.Interaction.ID, res, err) // what an expired hand-off says (secret_handoff.go)
-		}
-		if err != nil {
-			s.logf("assistant: push: %v", err)
-		} else {
-			// Off the caller's way, no lock of theirs is held: the owner may be read from the to-dos.
-			s.noteCardOwnerResult(ctx, source, s.supervisingOwner(ctx, n), res)
-		}
-		if after != nil {
-			after(ctx, res, err)
-		}
-	}()
-}
-
-// noteAsked: the conversation pushed what matters itself (notify_user), or a scheduled run in it was failed and
-// pushed as such: every finished push of the whole conversation is held back for the next three minutes.
-func (s *Service) noteAsked(session string) {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	if s.fleet.notified == nil {
-		s.fleet.notified = map[string]time.Time{}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	s.notifyGate().CapPush(ctx, &n) // a track's push_cap; never a card's
+	n.GateClass = cardGateClass(source, n)
+	owner := s.supervisingOwner(ctx, n)
+	notifyCtx := withCardLedger(ctx, cmp.Or(source, cardUntagged), owner)
+	res, err := s.hub.NotifyRequest(notifyCtx, NotifyRequest{Notification: n})
+	if n.Interaction != nil && n.Interaction.ToolName == proto.SecretHandoffTool {
+		s.noteHandoffPush(n.Interaction.ID, res, err) // what an expired hand-off says (secret_handoff.go)
 	}
-	s.fleet.notified[session] = time.Now()
+	if err != nil {
+		s.logf("assistant: push: %v", err)
+	} else {
+		// Off the caller's way, no lock of theirs is held: the owner may be read from the to-dos.
+		s.noteCardOwnerResult(notifyCtx, source, owner, n.ID, res)
+	}
+	if after != nil {
+		after(ctx, res, err)
+	}
 }
 
 // quietTaskConversation: session is the own conversation of a scheduled task that pushes only what its runs send
@@ -632,4 +527,37 @@ func (s *Service) quietTaskFinish(sess proto.Session) bool {
 		return false // the assistant's settings (its main conversation) not known yet: pushed as ever
 	}
 	return s.quietTaskConversation(sess.SessionID) && assistantwire.QuietTaskFinish(sess, p.Main)
+}
+
+// turnDelayer owns the delayed callbacks of turn ends. It is shared by the finished-push decision and Agents turn
+// triage, which each arm their own callback. The timer table and WaitGroup are here so a fixture can stop pending
+// timers and drain a running callback; it holds no turn state and is not a general scheduling framework.
+type turnDelayer struct {
+	mu      sync.Mutex
+	stopped bool
+	timers  map[*time.Timer]struct{}
+	runs    sync.WaitGroup
+}
+
+// arm schedules run after delay unless the fixture stopped the delayer. The run deletes its timer and releases the
+// WaitGroup itself when it fires.
+func (d *turnDelayer) arm(delay time.Duration, run func()) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.stopped {
+		return
+	}
+	d.runs.Add(1)
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		d.mu.Lock()
+		delete(d.timers, timer)
+		d.mu.Unlock()
+		defer d.runs.Done()
+		run()
+	})
+	if d.timers == nil {
+		d.timers = map[*time.Timer]struct{}{}
+	}
+	d.timers[timer] = struct{}{}
 }

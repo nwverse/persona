@@ -235,45 +235,6 @@ func TestRuntimeFactsWithoutPrimaryURL(t *testing.T) {
 	}
 }
 
-func TestKeepUndeliveredNotes(t *testing.T) {
-	type note struct {
-		id       string
-		deferred bool
-	}
-	isDef := func(n note) bool { return n.deferred }
-
-	t.Run("concurrent deferred drop preserves earlier deferred and drops delivered ready note", func(t *testing.T) {
-		// Original queue: [N0(def), N1(ready), N2(def)]. deliverNotes snapshots delivered=[N1(ready)].
-		// Concurrently dropDeferredTaskProgressLocked removes N2(def), shortening pending to [N0(def), N1(ready)].
-		pending := []note{{id: "N0", deferred: true}, {id: "N1", deferred: false}}
-		got := taskapp.KeepUndeliveredNotes(pending, []note{{id: "N1", deferred: false}}, isDef)
-		if len(got) != 1 || got[0] != (note{id: "N0", deferred: true}) {
-			t.Fatalf("got %+v, want [N0(def)]", got)
-		}
-	})
-	t.Run("concurrent duplicate arrival after delivered note is preserved", func(t *testing.T) {
-		pending := []note{{id: "N0", deferred: true}, {id: "N1", deferred: false}, {id: "N1", deferred: false}}
-		got := taskapp.KeepUndeliveredNotes(pending, []note{{id: "N1", deferred: false}}, isDef)
-		if len(got) != 2 || got[0] != (note{id: "N0", deferred: true}) || got[1] != (note{id: "N1", deferred: false}) {
-			t.Fatalf("got %+v, want [N0(def), N1(ready)]", got)
-		}
-	})
-	t.Run("head-trimmed queue still consumes surviving delivered suffix", func(t *testing.T) {
-		pending := []note{{id: "D1", deferred: false}, {id: "D2", deferred: false}}
-		got := taskapp.KeepUndeliveredNotes(pending, []note{{id: "D0", deferred: false}, {id: "D1", deferred: false}}, isDef)
-		if len(got) != 1 || got[0] != (note{id: "D2", deferred: false}) {
-			t.Fatalf("got %+v, want [D2(ready)]", got)
-		}
-	})
-	t.Run("concurrently admitted earlier note is preserved while delivered note is removed", func(t *testing.T) {
-		pending := []note{{id: "N0", deferred: false}, {id: "N1", deferred: false}}
-		got := taskapp.KeepUndeliveredNotes(pending, []note{{id: "N1", deferred: false}}, isDef)
-		if len(got) != 1 || got[0] != (note{id: "N0", deferred: false}) {
-			t.Fatalf("got %+v, want [N0(ready)]", got)
-		}
-	})
-}
-
 func TestTerminalQueuePriorityCoalescing(t *testing.T) {
 	var q taskapp.TerminalQueue
 	started := make(chan struct{}, 1)
@@ -412,7 +373,7 @@ func TestHandoffFullPathsRealPG(t *testing.T) {
 		proto.Session{SessionID: "sess-confirm", Assistant: true, Origin: assistant.OriginInbox, Status: proto.StatusWorking},
 	)
 
-	svc := assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return store }, Modules: []modapi.Module{}})
+	svc := newService(assistant.Options{Hub: hub, Store: func() assistant.Store { return store }, Modules: []modapi.Module{}})
 	runCtx, cancelRun := context.WithCancel(ctx)
 	runDone := make(chan struct{})
 	go func() {
@@ -695,7 +656,7 @@ func TestHandoffToBlockedToDoneAndProgressSubscriptionsRealPG(t *testing.T) {
 		proto.Session{SessionID: "chat-loop", Assistant: true, Title: "Loop Chat", Status: proto.StatusIdle},
 		proto.Session{SessionID: "worker-loop", Assistant: false, Title: "Worker", Status: proto.StatusWorking},
 	)
-	svc := assistant.New(assistant.Options{Hub: hub, Devices: devices.New(devices.Options{}), Store: func() assistant.Store { return store }, Modules: []modapi.Module{}})
+	svc := newService(assistant.Options{Hub: hub, Devices: devices.New(devices.Options{}), Store: func() assistant.Store { return store }, Modules: []modapi.Module{}})
 	_ = request[map[string]any](t, svc, "GET", "/api/v1/inbox", "full", nil, 200)
 
 	// ---- Full E2E Loop: handoff -> follow(task) -> blocked (1 wake; repeat 0 wake) -> done (PR 2-A terminal!) ----
@@ -886,7 +847,7 @@ func TestHandoffToBlockedToDoneAndProgressSubscriptionsRealPG(t *testing.T) {
 			sessionCh:   make(chan sessionSendRecord, 8),
 		},
 	}
-	defSvc := assistant.New(assistant.Options{Hub: defHub, Store: func() assistant.Store { return store }, Modules: []modapi.Module{}})
+	defSvc := newService(assistant.Options{Hub: defHub, Store: func() assistant.Store { return store }, Modules: []modapi.Module{}})
 	_ = request[map[string]any](t, defSvc, "GET", "/api/v1/inbox", "full", nil, 200)
 	parkDefArgs, _ := json.Marshal(map[string]any{
 		"todo_id": "t_prog_def", "verdict": "parked", "waiting_on": "date", "until": parkUntil, "reason": "Blocked at cap",
@@ -969,7 +930,7 @@ func TestHandoffNoTwinFallbackAndVisibilityFailClosedRealPG(t *testing.T) {
 		},
 	}
 	hub.setSessions(proto.Session{SessionID: "chat-notwin", Assistant: true, Title: "No Twin Chat", Status: proto.StatusIdle})
-	svc := assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return store }, Modules: []modapi.Module{}})
+	svc := newService(assistant.Options{Hub: hub, Store: func() assistant.Store { return store }, Modules: []modapi.Module{}})
 	_ = request[map[string]any](t, svc, "GET", "/api/v1/inbox", "full", nil, 200)
 
 	// Record handoffs for both no-twin items -> sets Agent.Of == Last and HandlingWaiting!
@@ -1007,7 +968,7 @@ func TestHandoffNoTwinFallbackAndVisibilityFailClosedRealPG(t *testing.T) {
 		row.Follow.CheckAt = &past
 		seedInboxRow(t, store, row)
 	}
-	svcDue := assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return store }, Modules: []modapi.Module{}})
+	svcDue := newService(assistant.Options{Hub: hub, Store: func() assistant.Store { return store }, Modules: []modapi.Module{}})
 	_ = request[map[string]any](t, svcDue, "GET", "/api/v1/inbox", "full", nil, 200)
 	if err := svcDue.InboxCollected(ctx, w.InboxRound{Epoch: "ep-notwin-due", Seq: 1}); err != nil {
 		t.Fatal(err)
@@ -1120,7 +1081,7 @@ func TestObservedPRCIWaitAndDeferredProgressCoalescingRealPG(t *testing.T) {
 		proto.Session{SessionID: "worker-coalesce", Assistant: false, Title: "Coalesce Worker", Status: proto.StatusWorking},
 		proto.Session{SessionID: "worker-drop", Assistant: false, Title: "Drop Worker", Status: proto.StatusWorking},
 	)
-	svc := assistant.New(assistant.Options{Hub: hub, Devices: devices.New(devices.Options{}), Store: func() assistant.Store { return store }, Modules: []modapi.Module{}})
+	svc := newService(assistant.Options{Hub: hub, Devices: devices.New(devices.Options{}), Store: func() assistant.Store { return store }, Modules: []modapi.Module{}})
 	_ = request[map[string]any](t, svc, "GET", "/api/v1/inbox", "full", nil, 200)
 
 	// P1-3: Observed PR CI wait via real report_to_supervisor wait_state schema -> recorded on stage, 0 wakes, 0 chain!

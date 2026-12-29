@@ -2,14 +2,13 @@ package node
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 )
 
@@ -27,12 +26,6 @@ const hooksPluginName = "persona-hooks"
 // claude-settings.json) or "assistant" (its assistant, assistant-settings.json's).
 func (n *Node) hooksPlugin(kind string) string { return filepath.Join(n.dir, kind+"-hooks") }
 
-// hooksPluginFiles is the plugin with hooks (a settings file's "hooks") as files, by path under its directory; its
-// version is theirs (a hash), so it changes when they do.
-func hooksPluginFiles(hooks any) (map[string][]byte, error) {
-	return pluginFiles(hooksPluginName, "Persona's hooks for the sessions it starts: questions, permission requests and turn ends go to the phone", hooks)
-}
-
 // The live replies of the Agents Persona starts (livereply.go, #1309) come from Claude Code's MessageDisplay hook, in a
 // plugin of its own that a start loads only while the machine's setting is on (Settings › Claude Code, node.configure
 // claude_live_replies; on unless the user turned it off). Registering the hook costs the terminal something: Claude
@@ -47,8 +40,8 @@ const (
 // liveRepliesPluginFiles is the live replies plugin for a claude whose hook program is bin, of the node whose directory
 // is dir.
 func liveRepliesPluginFiles(bin, dir string) (map[string][]byte, error) {
-	return pluginFiles(liveRepliesPluginName, "Persona's live replies: an Agent's reply goes to the phone as Claude shows it",
-		map[string]any{"MessageDisplay": displayHooks(bin, dir)})
+	return hooks.PluginFiles(liveRepliesPluginName, "Persona's live replies: an Agent's reply goes to the phone as Claude shows it",
+		map[string]any{"MessageDisplay": displayHooks(bin, dir)}, marshalJSON)
 }
 
 // liveRepliesPlugin is the --plugin-dir of the live replies for an Agent's start whose hooks plugin is hooks ("" when
@@ -116,31 +109,8 @@ func (n *Node) setAgyLiveReplies(on bool) {
 		return
 	}
 	for _, sig := range n.signalSnapshot() {
-		sig.poke(false)
+		sig.Poke(false)
 	}
-}
-
-// pluginFiles is a plugin named name with hooks as files, by path under its directory; its version is the hooks' hash,
-// so it changes when they do.
-func pluginFiles(name, description string, hooks any) (map[string][]byte, error) {
-	b, err := json.Marshal(hooks)
-	if err != nil {
-		return nil, err
-	}
-	sum := sha256.Sum256(b)
-	manifest := map[string]any{"name": name, "version": "1.0.0-" + hex.EncodeToString(sum[:6]), "description": description}
-	mb, err := marshalJSON(manifest)
-	if err != nil {
-		return nil, err
-	}
-	hb, err := marshalJSON(map[string]any{"hooks": hooks})
-	if err != nil {
-		return nil, err
-	}
-	return map[string][]byte{
-		filepath.Join(".claude-plugin", "plugin.json"): mb,
-		filepath.Join("hooks", "hooks.json"):           hb,
-	}, nil
 }
 
 // claudeStartSettings is how a claude start of launcher gets Persona's hooks for kind ("claude" / "assistant") and a
@@ -154,12 +124,12 @@ func (n *Node) claudeStartSettings(ctx context.Context, launcher, kind, cwd stri
 	plugin := n.hooksPlugin(kind)
 	worktreeCwd := ""
 	if kind == "claude" {
-		worktreeCwd = n.pluginWorktreeStartCwd(cwd)
+		worktreeCwd = claude.PluginWorktreeStartCwd(cwd, n.pluginWorktreesDir())
 	}
 	if _, err := os.Stat(filepath.Join(plugin, "hooks", "hooks.json")); err != nil || !n.claudeLoadsPlugins(ctx) {
 		return n.mergeClaudeStartSettings(ctx, launcher, ours, cwd, worktreeCwd, configDir...), ""
 	}
-	if m, ok := n.managedLauncher(launcher); ok {
+	if m, ok := n.managedLauncher(launcher); ok && !m.Local {
 		if path, err := n.mergeManagedStartSettings(launcher, m, "", worktreeCwd, configDir...); err != nil {
 			n.logf("launcher %s: its gateway not written for the start: %v", launcher, err)
 		} else {

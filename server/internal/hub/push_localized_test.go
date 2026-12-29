@@ -1,3 +1,5 @@
+//go:build !hub_shard || hub_push
+
 package hub
 
 // An extension's hub.push_localized carries one payload per language it wrote: a device in a language it left out gets
@@ -92,34 +94,6 @@ func TestPushLocalizedFallsBackForAMissingLanguage(t *testing.T) {
 	got := sentPushes(t, f, attempts, 1)
 	if got[0].Token != "devtok" || !strings.Contains(string(got[0].Body), "English title") {
 		t.Fatalf("the Japanese phone got %s %s, want the English alert", got[0].Token, got[0].Body)
-	}
-}
-
-func TestPushLocalizedPrefersFallbackThenDefault(t *testing.T) {
-	payloads := func(langs ...string) map[string]map[string]any {
-		out := map[string]map[string]any{}
-		for _, l := range langs {
-			out[l] = map[string]any{"lang": l}
-		}
-		return out
-	}
-	for _, c := range []struct {
-		langs []string
-		lang  i18n.Lang
-		want  string
-	}{
-		{[]string{"ja", "en", "zh-Hans"}, i18n.Ja, "ja"},
-		{[]string{"en", "zh-Hans"}, i18n.Ja, "en"},
-		{[]string{"zh-Hans", "xx"}, i18n.Ja, "zh-Hans"},
-		{[]string{"yy", "xx"}, i18n.Ja, "xx"},
-	} {
-		got := localizedPayload(payloads(c.langs...), c.lang)
-		if got["lang"] != c.want {
-			t.Errorf("%v for %s: got %v, want %s", c.langs, c.lang, got, c.want)
-		}
-	}
-	if got := localizedPayload(map[string]map[string]any{"en": nil, "ja": nil}, i18n.Ja); got != nil {
-		t.Errorf("only null payloads: got %v, want none", got)
 	}
 }
 

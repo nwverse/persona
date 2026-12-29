@@ -263,15 +263,13 @@ func TestUnrelatedChannelEndPreservesAnsweredMarkers(t *testing.T) {
 	prior := now.Add(-time.Minute)
 	s.chans.mu.Lock()
 	s.chans.now = func() time.Time { return now }
-	s.chans.answered = map[[2]string]time.Time{
-		{r.MachineID, r.SessionID}:     prior,
-		{"server", "other-session"}:    now,
-		{"other-machine", r.SessionID}: now,
-	}
+	s.chans.mem.MarkAnswered(r.MachineID, r.SessionID, prior)
+	s.chans.mem.MarkAnswered("server", "other-session", now)
+	s.chans.mem.MarkAnswered("other-machine", r.SessionID, now)
 	s.chans.mu.Unlock()
 	endUnrelatedAnswerRun(t, s, f, r, p, "owner send", false)
 	s.chans.mu.Lock()
-	got := s.chans.answered[[2]string{r.MachineID, r.SessionID}]
+	got, _ := s.chans.mem.AnsweredAt(r.MachineID, r.SessionID)
 	s.chans.mu.Unlock()
 	if !got.Equal(prior) {
 		t.Errorf("silent end refreshed an earlier answer: got %v, want %v", got, prior)
@@ -309,11 +307,6 @@ func TestUnrelatedChannelEndKeepsCompletionPush(t *testing.T) {
 				d.add("server", "Example computer")
 				s.devs = d
 				ft := &fleetTest{t: t, s: s, d: d, f: f}
-				t.Cleanup(func() {
-					if q := s.fleet.q.ch; q != nil {
-						close(q)
-					}
-				})
 				f.mu.Lock()
 				f.hello.Notify = assistantwire.NotifyTimings{DoneDelayMS: 100, LongTurnMS: 60_000}
 				f.mu.Unlock()

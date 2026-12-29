@@ -5,8 +5,10 @@ import (
 	"maps"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -34,6 +36,7 @@ type finishedCarry struct {
 	agentRoots    map[string]bool
 	herdrTabMarks map[string]herdrTabMark
 	blockedAt     map[string]time.Time
+	state         atomic.Pointer[stateFile] // the newest connection's, for the limits pending in it
 }
 
 // connectionCarry bundles the resident cross-connection carriers; unread is the per-replacement one-shot DTO.
@@ -42,12 +45,17 @@ type connectionCarry struct {
 	finished   *finishedCarry
 	unread     *unreadCarry
 	ownerLines *ownerLineReport
+	readonly   *readonlyreport.Registry
 }
 
 func (c *connectionCarry) adopt(n *Node) {
 	n.adoptBgScans(c.bg)
 	n.adoptFinishedTerminals(c.finished)
 	n.ownerLines, n.unread = c.ownerLines, c.unread
+	n.state.adoptPending(&c.finished.state)
+	if c.readonly != nil {
+		n.readonlyReports.Set(c.readonly)
+	}
 }
 
 func (c *connectionCarry) handOver(n *Node) {
@@ -78,9 +86,6 @@ func (n *Node) adoptFinishedTerminals(c *finishedCarry) {
 	since, terms, roots, marks, blocked := c.finishedSince, c.agentTerms, c.agentRoots, c.herdrTabMarks, c.blockedAt
 	c.finishedSince, c.agentTerms, c.agentRoots, c.herdrTabMarks, c.blockedAt = nil, nil, nil, nil, nil
 	c.mu.Unlock()
-	if len(since)+len(terms)+len(roots)+len(marks)+len(blocked) == 0 {
-		return
-	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.finishedSince = mergeCarryMap(n.finishedSince, since)

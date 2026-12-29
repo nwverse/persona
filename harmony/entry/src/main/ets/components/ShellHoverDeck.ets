@@ -7,19 +7,34 @@
 
 import { util } from '@kit.ArkTS';
 import { ClientModel } from '../models/ClientModel';
+import { ActiveRecordingsStore, activeRecordingsStore } from '../models/ActiveRecordingsStore';
 import { AgentDecisionCard, AgentDecisionQueue } from '../models/AgentDecisionQueue';
+import { UrgentCallCenter, urgentCallCenter } from '../models/UrgentCallCenter';
 import {
   interactionCanSubmit,
+  interactionIsActionBatchProposal,
   interactionIsSecretHandoff,
   interactionIsSecretRun,
+  interactionOutwardWrite,
   interactionOwnerApprovalPhrase,
-  interactionRequiresCardInput
+  interactionRawData,
+  interactionRequiresCardInput,
+  interactionRequiresFullCardReview,
+  interactionRequiresNonReviewCardInput,
+  interactionSupervisorHeld,
+  interactionToolName
 } from '../models/InteractionDecision';
+import { payloadRequiresReview } from '../core/QuickApprovalGuard';
 import { Decision, ResourceRow, Wire } from '../models/Wire';
 import { toastCenter } from '../models/ToastCenter';
+import { resolveHoverFlexContext } from '../core/HoverFlexContinuity';
+import type { HoverDeckDensity, HoverFlexContext } from '../core/HoverFlexContinuity';
 import { sessionDisplayTitle } from '../core/SessionNaming';
+import { collectAllFleetSwarmEntries, summarizeActiveFleetSwarms } from '../core/SwarmFoldInspector';
+import type { SwarmFleetRowInput } from '../core/SwarmFoldInspector';
 import { Colors } from '../design/Colors';
 import { PhoneStyle } from '../design/PhoneStyle';
+import { isSingularCount } from '../core/LocalePluralize';
 import { tr, trError } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
 import { Haptics } from '../platform/Haptics';
@@ -34,6 +49,7 @@ export interface HoverPendingTarget {
   decision?: Decision;
   card?: AgentDecisionCard;
   canQuickDecide: boolean;
+  canQuickDeny?: boolean;
 }
 
 @ComponentV2
@@ -45,6 +61,8 @@ export struct ShellHoverDeck {
   @Param hoverActive: boolean = false;
   @Param isWide: boolean = false;
   @Param supportsInspector: boolean = false;
+  @Param deckHeightVp: number = 0;
+  @Param deckDensity: HoverDeckDensity = 'standard';
   @Event onStepRelay: (direction: 1 | -1) => void = () => {};
   @Event onOpenToolsTab: (tab: number) => void = () => {};
   @Event onOpenXiaoYi: () => void = () => {};
@@ -52,6 +70,31 @@ export struct ShellHoverDeck {
   @Event onOpenPickedChat: (row: ResourceRow) => void = () => {};
 
   @Local private hoverApprovalBusy: boolean = false;
+  @Local private activeRecordings: ActiveRecordingsStore = activeRecordingsStore;
+  @Local private urgentCalls: UrgentCallCenter = urgentCallCenter;
+  private mounted: boolean = false;
+  private approvalEpoch: number = 0;
+  private approvalSeq: number = 0;
+  private confirmDialogOpen: boolean = false;
+
+  aboutToAppear(): void {
+    this.mounted = true;
+  }
+
+  aboutToDisappear(): void {
+    this.mounted = false;
+    this.approvalEpoch++;
+    this.approvalSeq++;
+    this.confirmDialogOpen = false;
+    this.hoverApprovalBusy = false;
+  }
+
+  @Monitor('hoverActive', 'model', 'model.profile', 'detailModel', 'detailModel.profile', 'detailModel.selected', 'hoverDecisions')
+  contextChanged(): void {
+    this.approvalEpoch++;
+    this.confirmDialogOpen = false;
+    this.hoverApprovalBusy = false;
+  }
 
   private hoverFleetRows(): ResourceRow[] {
     const rows = this.model.directoryReady && this.model.directorySessions.length
@@ -93,29 +136,77 @@ export struct ShellHoverDeck {
     return this.hoverFleetRows().filter((r: ResourceRow) => this.hoverRowState(r) === 'working').length;
   }
 
-  private isSafeHoverQuickDecision(dec: Decision): boolean {
-    return dec.kind === 'permission' &&
-      !dec.fields.length &&
-      interactionCanSubmit(dec) &&
-      !interactionRequiresCardInput(dec) &&
-      !interactionOwnerApprovalPhrase(dec) &&
+  private isHoverDecisionStatusActionable(dec: Decision, allowInFlightPending: boolean): boolean {
+    if (!allowInFlightPending) return interactionCanSubmit(dec);
+    return !!dec.id && (dec.status === 'open' || dec.status === 'pending') && !interactionSupervisorHeld(dec);
+  }
+
+  private isSafeHoverQuickDecision(dec: Decision, allowInFlightPending: boolean = false): boolean {
+    if (
+      dec.kind !== 'permission' ||
+      dec.fields.length > 0 ||
+      !this.isHoverDecisionStatusActionable(dec, allowInFlightPending) ||
+      interactionRequiresCardInput(dec) ||
+      !!interactionOwnerApprovalPhrase(dec) ||
+      interactionIsSecretHandoff(dec) ||
+      interactionIsSecretRun(dec) ||
+      interactionOutwardWrite(dec) ||
+      interactionIsActionBatchProposal(dec)
+    ) {
+      return false;
+    }
+    const raw = interactionRawData(dec);
+    const tool = interactionToolName(dec).trim().toLowerCase();
+    const outwardChannels = [
+      'message_send',
+      'larkx_send',
+      'larkx_send_dm',
+      'larkx_edit',
+      'mail_send',
+      'collab_send',
+      'mcp_outward',
+      'larkcli'
+    ];
+    if (outwardChannels.includes(tool)) return false;
+    if (interactionRequiresFullCardReview(dec) || payloadRequiresReview(raw) || Wire.bool(raw, 'truncated')) return false;
+    if (Object.keys(Wire.object(raw, 'message_preview')).length > 0 || Wire.text(raw, 'message_preview').trim().length > 0) {
+      return false;
+    }
+    return true;
+  }
+
+  private isSafeHoverQuickDeny(dec: Decision, allowInFlightPending: boolean = false): boolean {
+    if (this.isSafeHoverQuickDecision(dec, allowInFlightPending)) return true;
+    return (
+      dec.kind === 'permission' &&
+      dec.fields.length === 0 &&
+      this.isHoverDecisionStatusActionable(dec, allowInFlightPending) &&
+      !interactionRequiresNonReviewCardInput(dec) &&
+      (interactionRequiresFullCardReview(dec) || payloadRequiresReview(interactionRawData(dec))) &&
       !interactionIsSecretHandoff(dec) &&
-      !interactionIsSecretRun(dec);
+      !interactionIsSecretRun(dec) &&
+      !interactionIsActionBatchProposal(dec)
+    );
   }
 
   private resolveHoverPendingTarget(): HoverPendingTarget | undefined {
     const activeDec = this.detailModel.decision || this.detailModel.pendingDecisions[0];
     if (activeDec && interactionCanSubmit(activeDec) && this.detailModel.selected?.id) {
       const row = this.detailModel.selected;
+      const canApproveActive = !this.hoverApprovalBusy &&
+        this.detailModel.canApprove() &&
+        this.isSafeHoverQuickDecision(activeDec);
+      const canDenyActive = !this.hoverApprovalBusy &&
+        this.detailModel.canApprove() &&
+        this.isSafeHoverQuickDeny(activeDec);
       return {
         source: 'active',
         row: row,
         title: sessionDisplayTitle(row.title, row.data(), this.detailModel.useHerdrTabName) || tr('agent_untitled'),
         preview: (activeDec.prompt || activeDec.fields[0]?.title || tr('needs_you')).split('\n')[0],
         decision: activeDec,
-        canQuickDecide: !this.hoverApprovalBusy &&
-          this.detailModel.canApprove() &&
-          this.isSafeHoverQuickDecision(activeDec)
+        canQuickDecide: canApproveActive,
+        canQuickDeny: canDenyActive
       };
     }
     const fleet = this.hoverFleetRows();
@@ -125,17 +216,24 @@ export struct ShellHoverDeck {
         r.machine === card.machine && (r.session || r.id) === card.session && (!card.manager || r.manager === card.manager)
       );
       if (!row) continue;
+      const options = card.quickOptions();
+      const canApproveQueue = !this.hoverApprovalBusy &&
+        this.hoverDecisions.enabled(this.model, row, card) &&
+        this.isSafeHoverQuickDecision(card.request) &&
+        options.includes('allow') &&
+        options.includes('deny');
+      const canDenyQueue = !this.hoverApprovalBusy &&
+        this.hoverDecisions.enabled(this.model, row, card) &&
+        this.isSafeHoverQuickDeny(card.request) &&
+        options.includes('deny');
       return {
         source: 'queue',
         row: row,
         title: sessionDisplayTitle(row.title, row.data(), this.model.useHerdrTabName) || tr('agent_untitled'),
         preview: card.preview || tr('needs_you'),
         card: card,
-        canQuickDecide: !this.hoverApprovalBusy &&
-          this.hoverDecisions.enabled(this.model, row, card) &&
-          this.isSafeHoverQuickDecision(card.request) &&
-          card.quickOptions().includes('allow') &&
-          card.quickOptions().includes('deny')
+        canQuickDecide: canApproveQueue,
+        canQuickDeny: canDenyQueue
       };
     }
     const fallbackRow = fleet.find((r: ResourceRow) => this.hoverRowState(r) === 'needs_you');
@@ -145,14 +243,16 @@ export struct ShellHoverDeck {
         row: fallbackRow,
         title: sessionDisplayTitle(fallbackRow.title, fallbackRow.data(), this.model.useHerdrTabName) || tr('agent_untitled'),
         preview: fallbackRow.detail || tr('needs_you'),
-        canQuickDecide: false
+        canQuickDecide: false,
+        canQuickDeny: false
       };
     }
     return undefined;
   }
 
   private confirmHoverQuickApproval(approve: boolean, snapshot: HoverPendingTarget): void {
-    if (!snapshot.canQuickDecide || this.hoverApprovalBusy) return;
+    const allowed = approve ? snapshot.canQuickDecide : (snapshot.canQuickDecide || snapshot.canQuickDeny === true);
+    if (!this.mounted || !this.hoverActive || !allowed || this.hoverApprovalBusy || this.confirmDialogOpen) return;
     const pinned: HoverPendingTarget = {
       source: snapshot.source,
       row: snapshot.row,
@@ -160,47 +260,111 @@ export struct ShellHoverDeck {
       preview: snapshot.preview,
       decision: snapshot.decision,
       card: snapshot.card,
-      canQuickDecide: snapshot.canQuickDecide
+      canQuickDecide: snapshot.canQuickDecide,
+      canQuickDeny: snapshot.canQuickDeny
     };
-    this.getUIContext().showAlertDialog({
-      title: tr(approve ? 'hover_deck_approve_confirm_title' : 'hover_deck_deny_confirm_title'),
-      message: pinned.preview,
-      primaryButton: { value: tr('cancel'), action: () => {} },
-      secondaryButton: {
-        value: tr(approve ? 'hover_deck_quick_approve' : 'hover_deck_quick_deny'),
-        fontColor: approve ? Colors.link : Colors.danger,
-        action: () => {
-          void this.executeHoverQuickApproval(approve, pinned);
+    const epoch = this.approvalEpoch;
+    const ownerModel = this.model;
+    const modelScope = ownerModel.scope();
+    const modelGen = ownerModel.connectionGeneration();
+    const ownerDetail = this.detailModel;
+    const detailScope = ownerDetail.scope();
+    const detailGen = ownerDetail.connectionGeneration();
+    const ownerQueue = this.hoverDecisions;
+    this.confirmDialogOpen = true;
+    const releaseDialog = (): void => {
+      if (epoch === this.approvalEpoch) this.confirmDialogOpen = false;
+    };
+    try {
+      this.getUIContext().showAlertDialog({
+        title: tr(approve ? 'hover_deck_approve_confirm_title' : 'hover_deck_deny_confirm_title'),
+        message: pinned.preview,
+        cancel: releaseDialog,
+        primaryButton: { value: tr('cancel'), action: releaseDialog },
+        secondaryButton: {
+          value: tr(approve ? 'hover_deck_quick_approve' : 'hover_deck_quick_deny'),
+          fontColor: approve ? Colors.link : Colors.danger,
+          action: () => {
+            releaseDialog();
+            void this.executeHoverQuickApproval(
+              approve,
+              pinned,
+              epoch,
+              ownerModel,
+              modelScope,
+              modelGen,
+              ownerDetail,
+              detailScope,
+              detailGen,
+              ownerQueue
+            );
+          }
         }
-      }
-    });
+      });
+    } catch (_) {
+      releaseDialog();
+    }
   }
 
-  private async executeHoverQuickApproval(approve: boolean, snapshot: HoverPendingTarget): Promise<void> {
-    if (this.hoverApprovalBusy) return;
+  private async executeHoverQuickApproval(
+    approve: boolean,
+    snapshot: HoverPendingTarget,
+    epoch: number = this.approvalEpoch,
+    ownerModel: ClientModel = this.model,
+    modelScope: string = this.model.scope(),
+    modelGen: number = this.model.connectionGeneration(),
+    ownerDetail: ClientModel = this.detailModel,
+    detailScope: string = this.detailModel.scope(),
+    detailGen: number = this.detailModel.connectionGeneration(),
+    ownerQueue: AgentDecisionQueue = this.hoverDecisions
+  ): Promise<void> {
+    if (!this.mounted || !this.hoverActive || this.hoverApprovalBusy || epoch !== this.approvalEpoch) return;
     const choice = approve ? 'allow' : 'deny';
+    const seq = ++this.approvalSeq;
     this.hoverApprovalBusy = true;
     try {
       if (snapshot.source === 'active' && snapshot.decision) {
         const expected = snapshot.decision;
-        const live = this.detailModel.decision?.id === expected.id
-          ? this.detailModel.decision
-          : this.detailModel.pendingDecisions.find((d: Decision) => d.id === expected.id);
+        const activeOwned = (): boolean =>
+          this.mounted &&
+          this.hoverActive &&
+          epoch === this.approvalEpoch &&
+          seq === this.approvalSeq &&
+          this.detailModel === ownerDetail &&
+          ownerDetail.owns(detailGen, detailScope) &&
+          ownerDetail.selected?.key() === snapshot.row.key();
+        const findLiveDecision = (): Decision | undefined =>
+          ownerDetail.decision?.id === expected.id
+            ? ownerDetail.decision
+            : ownerDetail.pendingDecisions.find((d: Decision) => d.id === expected.id);
+        const live = activeOwned() ? findLiveDecision() : undefined;
         if (
           !live ||
           live.raw !== expected.raw ||
-          !this.detailModel.canApprove() ||
-          !this.isSafeHoverQuickDecision(live)
+          !ownerDetail.canApprove() ||
+          !(approve ? this.isSafeHoverQuickDecision(live) : this.isSafeHoverQuickDeny(live))
         ) {
-          Haptics.error();
-          toastCenter.error(tr('request_updated'));
+          if (this.mounted && seq === this.approvalSeq) {
+            Haptics.error();
+            toastCenter.error(tr('request_updated'));
+          }
           return;
         }
-        await this.detailModel.answer(choice, {}, live, (): boolean => this.hoverActive && live.raw === expected.raw);
-        if (this.detailModel.error) {
+        let admitFailed = false;
+        const admit = (): boolean => {
+          const current = activeOwned() ? findLiveDecision() : undefined;
+          // ClientInteractionController marks `decision.status = 'pending'` before invoking `admit()`.
+          const ok = !!current && current.raw === expected.raw && ownerDetail.canApprove() &&
+            (approve ? this.isSafeHoverQuickDecision(current, true) : this.isSafeHoverQuickDeny(current, true));
+          if (!ok) admitFailed = true;
+          return ok;
+        };
+        await ownerDetail.answer(choice, {}, live, admit);
+        if (!activeOwned()) return;
+        if (ownerDetail.error) {
           Haptics.error();
-          toastCenter.error(trError(this.detailModel.error));
-        } else {
+          toastCenter.error(trError(ownerDetail.error));
+        } else if (!admitFailed) {
           if (approve) Haptics.success(); else Haptics.warning();
           toastCenter.success(tr(approve ? 'hover_deck_approved_toast' : 'hover_deck_denied_toast'));
         }
@@ -208,45 +372,132 @@ export struct ShellHoverDeck {
       }
       if (snapshot.source === 'queue' && snapshot.card) {
         const expectedCard = snapshot.card;
-        const liveCard = this.hoverDecisions.cards.find((c: AgentDecisionCard) =>
-          c.key === expectedCard.key && c.request.id === expectedCard.request.id && c.request.raw === expectedCard.request.raw
-        );
+        const queueOwned = (): boolean =>
+          this.mounted &&
+          this.hoverActive &&
+          epoch === this.approvalEpoch &&
+          seq === this.approvalSeq &&
+          this.model === ownerModel &&
+          ownerModel.owns(modelGen, modelScope) &&
+          this.hoverDecisions === ownerQueue;
+        const findLiveCard = (): AgentDecisionCard | undefined =>
+          ownerQueue.cards.find((c: AgentDecisionCard) =>
+            c.key === expectedCard.key && c.request.id === expectedCard.request.id && c.request.raw === expectedCard.request.raw
+          );
+        const liveCard = queueOwned() ? findLiveCard() : undefined;
         if (
           !liveCard ||
-          !this.hoverDecisions.enabled(this.model, snapshot.row, liveCard) ||
-          !this.isSafeHoverQuickDecision(liveCard.request) ||
+          !ownerQueue.enabled(ownerModel, snapshot.row, liveCard) ||
+          !(approve ? this.isSafeHoverQuickDecision(liveCard.request) : this.isSafeHoverQuickDeny(liveCard.request)) ||
           !liveCard.quickOptions().includes(choice)
         ) {
-          Haptics.error();
-          toastCenter.error(tr('request_updated'));
+          if (this.mounted && seq === this.approvalSeq) {
+            Haptics.error();
+            toastCenter.error(tr('request_updated'));
+          }
           return;
         }
-        await this.hoverDecisions.answer(
-          this.model,
+        let admitFailed = false;
+        const visible = (): boolean => {
+          if (!queueOwned()) {
+            admitFailed = true;
+            return false;
+          }
+          // After `AgentDecisionQueue.answerForm` resolves this card, its `finally` block re-checks
+          // `current()` before calling `this.reload(...)`. Keep returning true while scope-owned so
+          // post-resolve reload runs and the success toast is not falsely suppressed.
+          if (liveCard.request.status === 'resolved' && liveCard.request.raw === expectedCard.request.raw) {
+            return true;
+          }
+          const current = findLiveCard();
+          // Do not call `ownerQueue.enabled()` here: `AgentDecisionQueue.answerForm` adds `card.key`
+          // to `submitted` before re-invoking `visible()` inside its async `current()` guard.
+          const inSession = !!current && (typeof ownerQueue.forSession === 'function'
+            ? ownerQueue.forSession(ownerModel, snapshot.row).some((c: AgentDecisionCard): boolean =>
+                c.key === current.key && c.request.raw === current.request.raw)
+            : true);
+          const ownerCanApprove = !!current && (current.owner && typeof current.owner.canApproveSession === 'function'
+            ? current.owner.canApproveSession(snapshot.row)
+            : ownerModel.canApprove());
+          const ok = !!current &&
+            inSession &&
+            ownerCanApprove &&
+            (approve ? this.isSafeHoverQuickDecision(current.request) : this.isSafeHoverQuickDeny(current.request)) &&
+            current.quickOptions().includes(choice);
+          if (!ok) admitFailed = true;
+          return ok;
+        };
+        await ownerQueue.answer(
+          ownerModel,
           snapshot.row,
           liveCard,
           choice,
           util.generateRandomUUID(),
-          (): boolean => this.hoverActive && liveCard.request.raw === expectedCard.request.raw
+          visible
         );
-        if (this.hoverDecisions.error) {
+        if (!queueOwned()) return;
+        if (ownerQueue.error) {
           Haptics.error();
-          toastCenter.error(trError(this.hoverDecisions.error));
-        } else {
+          toastCenter.error(trError(ownerQueue.error));
+        } else if (!admitFailed) {
           if (approve) Haptics.success(); else Haptics.warning();
           toastCenter.success(tr(approve ? 'hover_deck_approved_toast' : 'hover_deck_denied_toast'));
         }
       }
     } catch (_) {
-      Haptics.error();
-      toastCenter.error(tr('hover_deck_approval_failed'));
+      if (this.mounted && seq === this.approvalSeq) {
+        Haptics.error();
+        toastCenter.error(tr('hover_deck_approval_failed'));
+      }
     } finally {
-      this.hoverApprovalBusy = false;
+      if (seq === this.approvalSeq) {
+        this.hoverApprovalBusy = false;
+      }
     }
   }
 
   @Computed get hoverPendingTarget(): HoverPendingTarget | undefined {
     return this.resolveHoverPendingTarget();
+  }
+
+  @Computed get hoverFlexContext(): HoverFlexContext {
+    const fleet = this.hoverFleetRows();
+    const swarmEntries = collectAllFleetSwarmEntries(fleet.map((row: ResourceRow): SwarmFleetRowInput => ({
+      key: row.key(),
+      machine: row.machine,
+      session: row.session,
+      id: row.id,
+      title: sessionDisplayTitle(row.title, row.data(), this.model.useHerdrTabName) || tr('agent_untitled'),
+      data: row.data()
+    })));
+    const swarmSummary = summarizeActiveFleetSwarms(swarmEntries);
+    const recordings = this.activeRecordings.recordings;
+    return resolveHoverFlexContext({
+      callActive: this.urgentCalls.hasActiveCall(),
+      callElapsedSeconds: this.urgentCalls.elapsedSeconds,
+      callTitle: this.urgentCalls.activeCall?.title || '',
+      recordingCount: recordings.length,
+      recordingTitle: recordings.length > 0 ? (recordings[0].name || '') : '',
+      needsYouCount: fleet.filter((r: ResourceRow) => this.hoverRowState(r) === 'needs_you').length,
+      pendingDecisionCount: this.hoverDecisions.cards.length,
+      workingCount: fleet.filter((r: ResourceRow) => this.hoverRowState(r) === 'working').length,
+      swarmCount: swarmSummary.activeCount,
+      swarmWorkingCount: swarmSummary.workingCount,
+      swarmWaitingCount: 0,
+      swarmWorkerCount: swarmSummary.workerCount
+    });
+  }
+
+  private deckSpacingVp(): number {
+    if (this.deckDensity === 'compact') return 4;
+    if (this.deckDensity === 'spacious') return 10;
+    return 8;
+  }
+
+  private deckVerticalPadVp(): number {
+    if (this.deckDensity === 'compact') return 6;
+    if (this.deckDensity === 'spacious') return 12;
+    return 8;
   }
 
   @Builder hoverDeckPill(label: string, tint: ResourceColor, identity: string, action: () => void) {
@@ -273,14 +524,30 @@ export struct ShellHoverDeck {
     Row({ space: Tokens.spaceS }) {
       NeedsYouPulseDot({ dotSize: 9, tint: Colors.needs, surface: Colors.surface, bordered: false })
       Column({ space: 2 }) {
-        Text(target.title)
-          .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('caption'))
-          .maxFontScale(Tokens.typeMaxScale('caption'))
-          .fontWeight(600)
-          .fontColor(Colors.ink)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Row({ space: 6 }) {
+          Text(target.title)
+            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontWeight(600)
+            .fontColor(Colors.ink)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+          if (this.hoverFlexContext.queueOverflowCount > 0) {
+            Text(tr('hover_deck_queue_more').replace('{count}', String(this.hoverFlexContext.queueOverflowCount)))
+              .fontSize(Tokens.typeSize('badge', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('badge'))
+              .maxFontScale(Tokens.typeMaxScale('badge'))
+              .fontColor(Colors.needs)
+              .fontFeature(Tokens.tabularNumerals)
+              .maxLines(1)
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+              .backgroundColor(Colors.grouped)
+              .borderRadius(Tokens.capsule)
+              .id('fold.hover.queue_more')
+          }
+        }.width('100%').alignItems(VerticalAlign.Center)
         if (target.preview) {
           Text(target.preview)
             .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
@@ -294,7 +561,7 @@ export struct ShellHoverDeck {
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Start)
 
-      if (target.canQuickDecide) {
+      if (target.canQuickDecide || target.canQuickDeny) {
         Button(tr('hover_deck_quick_deny'), { type: ButtonType.Capsule })
           .constraintSize({ minHeight: Tokens.controlBar })
           .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
@@ -311,6 +578,8 @@ export struct ShellHoverDeck {
             this.confirmHoverQuickApproval(false, target);
           })
           .id('fold.hover.approval.deny')
+      }
+      if (target.canQuickDecide) {
         Button(tr('hover_deck_quick_approve'), { type: ButtonType.Capsule })
           .constraintSize({ minHeight: Tokens.controlBar })
           .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
@@ -355,7 +624,7 @@ export struct ShellHoverDeck {
   }
 
   build() {
-    Column({ space: 8 }) {
+    Column({ space: this.deckSpacingVp() }) {
       Row({ space: 8 }) {
         Text(tr('fold_posture_hover'))
           .fontSize(Tokens.typeSize('badge', this.environment.isCompactSlab))
@@ -367,6 +636,22 @@ export struct ShellHoverDeck {
           .padding({ left: 10, right: 10, top: 4, bottom: 4 })
           .backgroundColor(Colors.selection)
           .borderRadius(Tokens.capsule)
+        if (this.hoverFlexContext.swarmCount > 0) {
+          Text(tr(isSingularCount(this.hoverFlexContext.swarmWorkerCount) ? 'swarm_fleet_active_tally_one' : 'swarm_fleet_active_tally')
+            .replace(/\{count\}/g, String(this.hoverFlexContext.swarmCount))
+            .replace(/\{working\}/g, String(this.hoverFlexContext.swarmWorkingCount))
+            .replace(/\{total\}/g, String(this.hoverFlexContext.swarmWorkerCount)))
+            .fontSize(Tokens.typeSize('badge', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('badge'))
+            .maxFontScale(Tokens.typeMaxScale('badge'))
+            .fontColor(Colors.working)
+            .fontFeature(Tokens.tabularNumerals)
+            .maxLines(1)
+            .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+            .backgroundColor(Colors.surface)
+            .borderRadius(Tokens.capsule)
+            .id('fold.hover.swarm_badge')
+        }
         Row({ space: 6 }) {
           if (this.hoverNeedsYouCount() > 0) {
             NeedsYouPulseDot({ dotSize: 8, tint: Colors.needs, surface: Colors.grouped, bordered: false })
@@ -397,6 +682,31 @@ export struct ShellHoverDeck {
         this.hoverDeckPill(tr('fold_relay_prev'), Colors.ink, 'fold.hover.prev', () => this.onStepRelay(-1))
         this.hoverDeckPill(tr('fold_relay_next'), Colors.link, 'fold.hover.next', () => this.onStepRelay(1))
       }.width('100%').alignItems(VerticalAlign.Center)
+
+      if (this.hoverFlexContext.mode === 'live_call' || this.hoverFlexContext.mode === 'recording') {
+        Row({ space: 6 }) {
+          Circle().width(7).height(7).fill(this.hoverFlexContext.mode === 'live_call' ? Colors.positive : Colors.danger)
+          Text(this.hoverFlexContext.mode === 'live_call'
+            ? tr('hover_deck_live_call').replace('{elapsed}', this.hoverFlexContext.callElapsedText)
+            : tr('hover_deck_live_recording').replace('{title}', this.hoverFlexContext.recordingTitle || tr('knowledge_kind_meetings')))
+            .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.ink)
+            .fontFeature(Tokens.tabularNumerals)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+        }
+        .width('100%')
+        .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: 4, bottom: 4 })
+        .backgroundColor(Colors.surface)
+        .borderRadius(Tokens.capsule)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: Tokens.capsule })
+        .alignItems(VerticalAlign.Center)
+        .id('fold.hover.live_context')
+      }
 
       if (this.hoverPendingTarget) {
         this.hoverPendingApprovalCard(this.hoverPendingTarget!)
@@ -444,7 +754,7 @@ export struct ShellHoverDeck {
     }
     .width('100%')
     .layoutWeight(1)
-    .padding({ left: 16, right: 16, top: 10, bottom: 14 })
+    .padding({ left: 16, right: 16, top: this.deckVerticalPadVp(), bottom: this.deckVerticalPadVp() + 2 })
     .justifyContent(FlexAlign.SpaceEvenly)
     .backgroundColor(Colors.grouped)
     .id('fold.hover.deck')

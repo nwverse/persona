@@ -4,9 +4,10 @@ import (
 	"net/http"
 	"slices"
 
-	"github.com/nwverse/persona/server/internal/i18n"
-
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/routeowner"
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // taskWriteRelay follows the Task detail selector. Each command and its receipt
@@ -25,6 +26,9 @@ func (h *Hub) taskWriteRelay(pattern string) http.HandlerFunc {
 			writeErrCode(w, http.StatusConflict, assistantwire.CodeTaskContractsUnavailable, i18n.Err("assistant-task_reads.contracts_unavailable"))
 			return
 		}
+		if kind == todoAnswerOp && !httpauth.GuardDecisionReplyImages(w, r, targets[0].replyImages) {
+			return
+		}
 		r = withTaskConnection(r, targets[0])
 		if kind == todoAnswerOp || kind == todoCreateOp && r.Header.Get("X-Persona-Op-Id") != "" {
 			h.forwardSend(w, r, id)
@@ -39,12 +43,12 @@ func (h *Hub) taskWriteRelay(pattern string) http.HandlerFunc {
 		relay = h.withTodoReceipt(kind, relay)
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		if id, ok := h.owner(w, r, h.byRequest); ok {
+		by := h.byRequest
+		if routeowner.TodoOwnerRoute(pattern) {
+			by = h.byTodo
+		}
+		if id, ok := h.owner(w, r, by); ok {
 			relay(w, withManager(r, id))
 		}
 	}
-}
-
-func taskWriteWithReceipt(pattern string) bool {
-	return pattern == assistantwire.RouteTaskCreate || pattern == assistantwire.RouteTaskAnswerAsk
 }

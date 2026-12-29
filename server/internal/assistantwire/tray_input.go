@@ -22,10 +22,13 @@ type TrayInput struct {
 	// Now is when the tray is sorted: the 48-hour shelving line and the 24-hour Finished window read it.
 	Now time.Time `json:"now"`
 	// SideFold says the hub folds side sessions into their parent (the sessions_side_fold feature).
-	SideFold     bool                `json:"side_fold,omitempty"`
-	Todos        []TrayTodo          `json:"todos"`
-	Sessions     []proto.Session     `json:"sessions"`
-	Interactions []proto.Interaction `json:"interactions"`
+	SideFold bool `json:"side_fold,omitempty"`
+	// ExcludeDirectionTasks hides tasks attributed to other directions from the main conversation's non-Needs-you
+	// task trays (verify, running, shelved, parked, review, finished) while preserving escalated owner requests.
+	ExcludeDirectionTasks bool                `json:"exclude_direction_tasks,omitempty"`
+	Todos                 []TrayTodo          `json:"todos"`
+	Sessions              []proto.Session     `json:"sessions"`
+	Interactions          []proto.Interaction `json:"interactions"`
 	// Plans are the task plans by id.
 	Plans map[string]TrayPlan `json:"plans"`
 	// Feed is the conversation's feed; Cards its task card slots (the feed route's task_cards).
@@ -50,6 +53,9 @@ type TrayTodo struct {
 	Audience string         `json:"audience,omitempty"`
 	// Origin is the conversation that handed it out; empty for a to-do made by hand.
 	Origin string `json:"origin,omitempty"`
+	// DirectionID is the to-do's explicit direction conversation; EffectiveDirectionID its board-resolved direction.
+	DirectionID          wireids.ConversationID `json:"direction_id,omitempty"`
+	EffectiveDirectionID wireids.ConversationID `json:"effective_direction_id,omitempty"`
 	// PlanID is its plan; PartOf its parent to-do; After and PrerequisiteBlockers the to-dos it waits for (the latter
 	// strict: absent from an older hub, present and maybe empty from a newer one).
 	PlanID               TrayPlanID          `json:"plan_id,omitempty"`
@@ -145,10 +151,11 @@ type TrayProgress struct {
 // TrayAsk is the ask a to-do waits on: a verdict line, its round and its outcome (decide, cannot, done, or none for a
 // "please verify").
 type TrayAsk struct {
-	Verdict   string           `json:"verdict,omitempty"`
-	AskedAt   time.Time        `json:"asked_at,omitzero"`
-	Outcome   string           `json:"outcome,omitempty"`
-	Questions []proto.Question `json:"questions,omitempty"`
+	Verdict     string           `json:"verdict,omitempty"`
+	AskedAt     time.Time        `json:"asked_at,omitzero"`
+	Outcome     string           `json:"outcome,omitempty"`
+	ForBriefing bool             `json:"for_briefing,omitempty"`
+	Questions   []proto.Question `json:"questions,omitempty"`
 }
 
 // TrayDismissalID is the owner's Don't handle on a decision round.

@@ -13,7 +13,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -31,26 +34,22 @@ func TestDetachedWaitingRestartPostgres(t *testing.T) {
 				ix := detachedTestCard("ix_detached_restart")
 				ix.ToolInput = json.RawMessage(`{"command":"printf approved","description":"test command"}`)
 				done := startDetachedTest(t, ft, ix)
-				ft.s.detachPendingApprovalsOnOwnerMessage(ix.MachineID, ix.SessionID)
+				clarifyFlow.OwnerSpoke(resolvePortFor(ft.s), ix.MachineID, ix.SessionID)
 				first := awaitDetachedTest(t, done)
 				if first.err != nil || !first.res.Pending || first.res.Allow != nil || first.res.ApprovalID != ix.ID {
 					t.Fatalf("initial hook = %+v", first)
 				}
-				// The first process no longer owns the deadline after this point.
-				ft.s.fleet.mu.Lock()
-				card := ft.s.fleet.interactions[ix.ID]
-				deadline := card.ix.ExpiresAt
-				card.prepared.decisionTimer.Stop()
-				ft.s.fleet.mu.Unlock()
+				card, _ := ft.s.fleet.cards.View(ix.ID)
+				deadline := card.Ix().ExpiresAt
 				switch decision {
 				case "applying":
-					if err := ft.s.approvalJournalApplying(ctx, ix); err != nil {
+					if err := ft.s.approvals.Applying(journalPort(ft.s), ctx, ix); err != nil {
 						t.Fatal(err)
 					}
 				case "clarification":
 					// Asking a question pauses the live coordinator. Its outstanding
 					// turn cannot be reconstructed from the stored command alone.
-					if err := ft.s.clarify(ctx, ix.ID, "What does this do?", "question-before-restart", nil); err != nil {
+					if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), ctx, ix.ID, "What does this do?", "question-before-restart", nil, nil); err != nil {
 						t.Fatal(err)
 					}
 				case "expired":
@@ -74,6 +73,8 @@ func TestDetachedWaitingRestartPostgres(t *testing.T) {
 					}
 				}
 
+				ft.s.fleet.cards.TakeID(ix.ID) // the first process owns the deadline no longer
+
 				// The scheduler must finalize an already-approved sibling before the
 				// fleet sweep can cancel its still-pending, now-expired history row.
 				var sibling proto.Interaction
@@ -85,7 +86,7 @@ func TestDetachedWaitingRestartPostgres(t *testing.T) {
 					if err := database.InsertInteraction(ctx, sibling); err != nil {
 						t.Fatal(err)
 					}
-					if err := ft.s.putDetachedGrant(ctx, sibling, proto.Resolution{}); err != nil {
+					if err := ft.s.approvals.Detached.Put(ctx, ft.s.store(), sibling, proto.Resolution{}); err != nil {
 						t.Fatal(err)
 					}
 					var entries []approvaldurable.JournalEntry
@@ -113,11 +114,11 @@ func TestDetachedWaitingRestartPostgres(t *testing.T) {
 					}
 					firstRestart = false
 					if order == "scheduler_first" {
-						s.recoverApprovalJournals(ctx)
+						s.approvals.Recover(journalPort(s), ctx)
 						s.restoreInteractions(ctx)
 					} else {
 						s.restoreInteractions(ctx)
-						s.recoverApprovalJournals(ctx)
+						s.approvals.Recover(journalPort(s), ctx)
 					}
 					return s
 				}
@@ -160,7 +161,7 @@ func TestDetachedWaitingRestartPostgres(t *testing.T) {
 					}
 					return
 				}
-				if len(pending) != 1 || !sameApprovalOccurrence(pending[0], ix) || !pending[0].CreatedAt.Equal(ix.CreatedAt) ||
+				if len(pending) != 1 || !askround.SameOccurrence(pending[0], ix) || !pending[0].CreatedAt.Equal(ix.CreatedAt) ||
 					!pending[0].ExpiresAt.Equal(deadline) || rec.Status != "pending" || rec.Resolution != nil {
 					t.Fatalf("reloaded cards = %+v, durable outcome = %s %+v", pending, rec.Status, rec.Resolution)
 				}
@@ -178,8 +179,8 @@ func TestDetachedWaitingRestartPostgres(t *testing.T) {
 					go func() { answers <- s.resolve(ix.ID, answer) }()
 				}
 				firstClick, secondClick := <-answers, <-answers
-				if !((firstClick == nil && errors.Is(secondClick, errNotPending)) ||
-					(secondClick == nil && errors.Is(firstClick, errNotPending))) {
+				if !((firstClick == nil && errors.Is(secondClick, cardanswer.ErrNotPending)) ||
+					(secondClick == nil && errors.Is(firstClick, cardanswer.ErrNotPending))) {
 					t.Fatalf("duplicate answers: %v, %v; want exactly one winner", firstClick, secondClick)
 				}
 				result := waitFakeApprovalResult(t, ft.f, ix.ID)
@@ -191,9 +192,9 @@ func TestDetachedWaitingRestartPostgres(t *testing.T) {
 					t.Fatalf("owner result = %q", result)
 				}
 				waitFor(t, "completion of approval delivery", func() bool {
-					s.approvals.mu.Lock()
-					defer s.approvals.mu.Unlock()
-					return !s.approvals.delivering
+					s.approvals.Mu.Lock()
+					defer s.approvals.Mu.Unlock()
+					return !s.approvals.Delivering
 				})
 				s = restart()
 				changed := exact
@@ -256,7 +257,7 @@ func TestDetachedLegacyReplayUsesStoredOccurrence(t *testing.T) {
 	s := newRestartedService(t, Options{Hub: ft.f, Devices: ft.d, Store: func() Store { return st }, Logf: testLogf(t)})
 	replay := ix
 	replay.CreatedAt = cutoff.Add(time.Second)
-	got, handled, err := s.journaledDetachedReplay(context.Background(), replay)
+	got, handled, err := s.approvals.JournaledDetachedReplay(replayPortFor(s), context.Background(), replay)
 	if err != nil || !handled || !got.Dismiss || got.UserAllowed() {
 		t.Fatalf("legacy original before Always: handled=%v resolution=%+v err=%v", handled, got, err)
 	}
@@ -271,8 +272,8 @@ func TestDetachedRecoveryRetryUsesLatestBatch(t *testing.T) {
 		ft.s.record(ix)
 		st, setFailID := recoveryFail(ft.st, ix.ID)
 		s := newRestartedService(t, Options{Hub: ft.f, Devices: ft.d, Store: func() Store { return st }, Logf: testLogf(t)})
-		s.recoverApprovalJournals(context.Background())
-		s.recoverApprovalJournals(context.Background())
+		s.approvals.Recover(journalPort(s), context.Background())
+		s.approvals.Recover(journalPort(s), context.Background())
 		setFailID("")
 		elapse(time.Minute)
 		if result := waitFakeApprovalResult(t, ft.f, ix.ID); !strings.Contains(result, "denied") {
@@ -286,18 +287,13 @@ func TestContendedLegacyNodeEndPinsLiveCardWithoutTimestamp(t *testing.T) {
 		runBubble(t, target, func(t *testing.T) {
 			ft := newFleetTest(t)
 			ix := permission("ix_legacy_no_created_at")
-			original := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
+			pendCard(ft.s, cardbooktest.Card{Ix: ix})
 			ft.s.record(ix)
-			release := ft.s.lockInteractionAdmission(ix.ID)
-			ft.s.fleet.mu.Lock()
-			ft.s.ixMapLocked()[ix.ID] = original
-			ft.s.fleet.mu.Unlock()
+			release := ft.s.fleet.admissions.Lock(ix.ID)
 			ft.s.endNodeInteraction(nodeInteractionEnd{ID: ix.ID}, "dismissed", "", nil)
 			want := 0
 			if target == "replacement" {
-				ft.s.fleet.mu.Lock()
-				ft.s.fleet.interactions[ix.ID] = &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-				ft.s.fleet.mu.Unlock()
+				pendCard(ft.s, cardbooktest.Card{Ix: ix})
 				want = 1
 			}
 			release()
@@ -343,7 +339,7 @@ func TestLegacyDismissBeforeApprovalRecoveryPostgres(t *testing.T) {
 			}
 			entry := approvaldurable.JournalEntry{ID: ix.ID, MachineID: ix.MachineID, SessionID: ix.SessionID,
 				Status: status, UpdatedAt: time.Now().UTC()}
-			if err := ft.s.putDetachedGrant(ctx, ix, proto.Resolution{}); err != nil {
+			if err := ft.s.approvals.Detached.Put(ctx, ft.s.store(), ix, proto.Resolution{}); err != nil {
 				t.Fatal(err)
 			}
 			if status == "approved" {
@@ -356,7 +352,7 @@ func TestLegacyDismissBeforeApprovalRecoveryPostgres(t *testing.T) {
 			}
 			s := newRestartedService(t, Options{Hub: ft.f, Devices: ft.d, Store: func() Store { return database }, Logf: testLogf(t)})
 			s.endNodeInteraction(nodeInteractionEnd{ID: ix.ID}, "dismissed", "", &proto.Resolution{Dismiss: true, AnsweredBy: proto.AnsweredByTerminal})
-			s.recoverApprovalJournals(ctx)
+			s.approvals.Recover(journalPort(s), ctx)
 			rec, err := database.InteractionRecord(ctx, ix.ID)
 			if err != nil || rec == nil {
 				t.Fatalf("reload history: %+v, %v", rec, err)
@@ -423,10 +419,10 @@ func newWaitingRecoveryTest(t *testing.T, cards ...proto.Interaction) (*Service,
 
 func assertRecoveryDeliveryOpen(t *testing.T, s *Service) {
 	t.Helper()
-	s.approvals.mu.Lock()
-	defer s.approvals.mu.Unlock()
-	if s.approvals.recovering || !s.approvals.recoveryDone {
-		t.Fatalf("recovery blocked delivery: recovering=%v done=%v", s.approvals.recovering, s.approvals.recoveryDone)
+	s.approvals.Mu.Lock()
+	defer s.approvals.Mu.Unlock()
+	if s.approvals.Recovering || !s.approvals.RecoveryDone {
+		t.Fatalf("recovery blocked delivery: recovering=%v done=%v", s.approvals.Recovering, s.approvals.RecoveryDone)
 	}
 }
 
@@ -459,7 +455,7 @@ func TestSupersededDetachedRecoveryDiscardsHistoryReads(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				s.recoverApprovalJournals(ctx)
+				s.approvals.Recover(journalPort(s), ctx)
 			}()
 			select {
 			case <-entered:
@@ -467,7 +463,7 @@ func TestSupersededDetachedRecoveryDiscardsHistoryReads(t *testing.T) {
 				t.Fatal("first recovery finished before reading the second card")
 			}
 			err := st.store.UpdateInteractionDeadline(ctx, a.ID, a.CreatedAt, a.ExpiresAt)
-			s.recoverApprovalJournals(ctx)
+			s.approvals.Recover(journalPort(s), ctx)
 			close(resume)
 			<-done
 			if err != nil {
@@ -502,11 +498,11 @@ func TestCancelledDetachedReplayKeepsRecoveryDeliveryOpen(t *testing.T) {
 			if phase == "after_recovery" {
 				// The batch is complete, but fleet still owes a snapshot retry.
 				st.fail.Store(true)
-				s.recoverApprovalJournals(t.Context())
+				s.approvals.Recover(journalPort(s), t.Context())
 				assertRecoveryDeliveryOpen(t, s)
 				cancel()
 			}
-			r, handled, err := s.journaledDetachedReplay(hookCtx, ix)
+			r, handled, err := s.approvals.JournaledDetachedReplay(replayPortFor(s), hookCtx, ix)
 			if hookCtx.Err() == nil || err != nil || !handled || !r.Pending || r.UserAllowed() {
 				t.Fatalf("cancelled replay: handled=%v res=%+v err=%v ctx=%v", handled, r, err, hookCtx.Err())
 			}
@@ -529,7 +525,7 @@ func TestDetachedSnapshotRetryDeliversSiblingResult(t *testing.T) {
 			}
 			return nil
 		}
-		s.recoverApprovalJournals(t.Context())
+		s.approvals.Recover(journalPort(s), t.Context())
 		assertRecoveryDeliveryOpen(t, s)
 		elapse(time.Minute)
 		allow := false
@@ -552,11 +548,11 @@ func TestExpiredSchedulerPassCannotSupersedeDetachedReplay(t *testing.T) {
 	st.beforeRead = func(ctx context.Context, _ string) error {
 		if reads.Add(1) == 2 {
 			// The hook's recovery owns this read when the scheduler arrives.
-			s.recoverApprovalJournals(expired)
+			s.approvals.Recover(journalPort(s), expired)
 		}
 		return ctx.Err()
 	}
-	r, handled, err := s.journaledDetachedReplay(t.Context(), ix)
+	r, handled, err := s.approvals.JournaledDetachedReplay(replayPortFor(s), t.Context(), ix)
 	if err != nil || !handled || !r.Pending || r.UserAllowed() {
 		t.Fatalf("replay = %+v, handled=%v err=%v", r, handled, err)
 	}
@@ -594,10 +590,10 @@ func TestOrdinaryJournalDoesNotBlockIDOnlyDismissal(t *testing.T) {
 
 func TestPostStartupRecoveryLeavesApprovedHistoryToDelivery(t *testing.T) {
 	s, st := newWaitingRecoveryTest(t)
-	s.recoverApprovalJournals(t.Context())
+	s.approvals.Recover(journalPort(s), t.Context())
 	ix := detachedTestCard("ix_unfinalized_approved")
 	s.record(ix)
-	if err := s.putDetachedGrant(t.Context(), ix, proto.Resolution{}); err != nil {
+	if err := s.approvals.Detached.Put(t.Context(), s.store(), ix, proto.Resolution{}); err != nil {
 		t.Fatal(err)
 	}
 	started, release := make(chan struct{}), make(chan struct{})
@@ -611,12 +607,12 @@ func TestPostStartupRecoveryLeavesApprovedHistoryToDelivery(t *testing.T) {
 	}
 	// The owner Allow's history write failed. Delivery has claimed that write
 	// when the timer requests another pass for missing cards.
-	s.approvalJournalFinished(t.Context(), ix, "approved", "Retry the exact call.", false)
+	s.approvals.Finished(journalPort(s), t.Context(), ix, "approved", "Retry the exact call.", false)
 	<-started
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		s.recoverApprovalJournals(t.Context())
+		s.approvals.Recover(journalPort(s), t.Context())
 	}()
 	select {
 	case <-done:

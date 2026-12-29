@@ -1,7 +1,9 @@
 import { useId, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { collaborationAgentName } from "../../lib/agent-kind";
-import { fallbackDiversityIssue, roleDelegationMode, roleFallbackPolicy, rolePipelineDefaults } from "../../lib/collaboration-roles";
+import { codingAgentPermissionHref, ROLE_PERMISSIONS_ANCHOR } from "../../lib/agent-permission-copy";
+import { BASE } from "../../lib/base";
+import { fallbackDiversityIssue, roleBriefingStyle, roleDelegationMode, roleFallbackPolicy, rolePipelineDefaults } from "../../lib/collaboration-roles";
 import { sameManager } from "../../lib/manager-choice";
 import { useStore } from "../../lib/store";
 import { launcherBindingState, useCanonicalLauncherBinding } from "../../lib/launcher-model-binding";
@@ -65,6 +67,7 @@ export function CollaborationRoleEditor({ manager, id, role, configuredDefault, 
   const [inherit, setInherit] = useState(Boolean(role?.inherited));
   const [candidatePolicy, setCandidatePolicy] = useState<"pace" | "ordered">(roleFallbackPolicy(role));
   const [delegationMode, setDelegationMode] = useState<"prefer" | "always">(roleDelegationMode(role));
+  const [briefingStyle, setBriefingStyle] = useState(roleBriefingStyle(role));
   const [readonly, setReadonly] = useState(Boolean(role?.readonly));
   const labsOn = useStore((state) => state.assistant?.collaboration_roles === true);
   const [pipelineKind, setPipelineKind] = useState<RoleStageKind | "" | undefined>(role?.pipeline_kind);
@@ -88,9 +91,7 @@ export function CollaborationRoleEditor({ manager, id, role, configuredDefault, 
   const availableOn = provider?.machines;
   const primaryAgent = provider ? modelProviderAgent(provider) : "";
   const permissionOptions = useMemo(() => permissionModesForLauncher(provider, primaryAgent || "claude"), [provider, primaryAgent]);
-  const canSetPermission = permissionOptions.length > 0;
   const readonlyPermission = permissionOptions.some((mode) => mode.id === "plan") ? "plan" : "";
-  const displayedPermission = readonly ? readonlyPermission : (bindings[0].fields.permission_mode ?? "");
   const diversity = useMemo(
     () => fallbackDiversityIssue(bindings.length > 1 ? bindings.map(({ fields }) => fields) : []),
     [bindings],
@@ -156,6 +157,7 @@ export function CollaborationRoleEditor({ manager, id, role, configuredDefault, 
       host: role?.host,
       ...(!inherit && !system ? {
         delegation_mode: delegationMode,
+        briefing_style: briefingStyle,
         readonly,
         ...(candidates.length > 1 ? { candidate_policy: candidatePolicy } : {}),
       } : {}),
@@ -293,6 +295,22 @@ export function CollaborationRoleEditor({ manager, id, role, configuredDefault, 
                     <span className="mt-1 block text-submeta text-ink-2">{t("settings-collaborationroles.delegation_always_hint")}</span>
                   )}
                 </label>
+                <label className="min-w-0">
+                  <span className={fieldTitle}>{t("settings-collaborationroles.briefing_style")}</span>
+                  <select className={`${pickerInputClass} pointer-coarse:min-h-11`} value={briefingStyle}
+                    onChange={(event) => setBriefingStyle(event.target.value === "outcome" || event.target.value === "guided" ? event.target.value : "")}>
+                    <option value="">{t("settings-collaborationroles.briefing_style_default")}</option>
+                    <option value="outcome">{t("settings-collaborationroles.briefing_style_outcome")}</option>
+                    <option value="guided">{t("settings-collaborationroles.briefing_style_guided")}</option>
+                  </select>
+                  <span className="mt-1 block text-submeta text-ink-2">
+                    {briefingStyle === "outcome"
+                      ? t("settings-collaborationroles.briefing_style_outcome_hint")
+                      : briefingStyle === "guided"
+                        ? t("settings-collaborationroles.briefing_style_guided_hint")
+                        : t("settings-collaborationroles.briefing_style_default_hint")}
+                  </span>
+                </label>
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
                     <span className="block text-label text-ink">{t("settings-collaborationroles.readonly")}</span>
@@ -300,20 +318,10 @@ export function CollaborationRoleEditor({ manager, id, role, configuredDefault, 
                   </div>
                   <Switch label={t("settings-collaborationroles.readonly")} on={readonly} onChange={setReadonly} disabled={busy} />
                 </div>
-                {canSetPermission && (
-                  <label className="min-w-0">
-                    <span className={fieldTitle}>{t("settings-collaborationroles.permission")}</span>
-                    <select className={`${pickerInputClass} pointer-coarse:min-h-11`} value={displayedPermission} disabled={readonly}
-                      onChange={(event) => patchBinding(bindings[0].key, { permission_mode: event.target.value || undefined })}>
-                      <option value="">{t("settings-collaborationroles.permission_default")}</option>
-                      {(readonly ? permissionOptions.filter((mode) => mode.id === "plan") : permissionOptions)
-                        .map((mode) => <option key={mode.id} value={mode.id}>{mode.title}</option>)}
-                    </select>
-                    {readonly && <span className="mt-1 block text-submeta text-ink-2">{t("settings-collaborationroles.readonly_permission_hint")}</span>}
-                  </label>
-                )}
-                {readonly && !canSetPermission && (
-                  <p className="text-submeta text-ink-2">{t("settings-collaborationroles.readonly_permission_hint")}</p>
+                {!readonly && (
+                  <a href={BASE + codingAgentPermissionHref(manager, ROLE_PERMISSIONS_ANCHOR)} className="self-start rounded-control text-label text-accent-ink hover:underline focus-visible:outline-accent">
+                    {t("settings-agent-permissions.open_settings")}
+                  </a>
                 )}
               </div>
             </fieldset>

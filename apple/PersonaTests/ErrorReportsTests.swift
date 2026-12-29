@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import Persona
 import PersonaWire
@@ -45,6 +46,33 @@ struct ErrorReportsTests {
         q.write(report("kept"))
         let again = ErrorReportQueue(directory: dir, now: { now })
         #expect(again.pending().map(\.report.id) == ["kept"])
+    }
+
+    /// A page's report is written off the main thread, and is on disk once the call returns.
+    @MainActor @Test func aPagesReportIsWrittenOffTheMainThread() async {
+        let onMain = OSAllocatedUnfairLock(initialState: [Bool]())
+        let dir = URL.temporaryDirectory.appending(path: "error-reports-" + UUID().uuidString)
+        let at = now
+        let q = ErrorReportQueue(directory: dir, now: {
+            onMain.withLock { $0.append(Thread.isMainThread) } // asked for while the queue's files are pruned
+            return at
+        })
+        #expect(await q.writeInBackground(report("page")))
+        #expect(onMain.withLock { !$0.isEmpty && !$0.contains(true) })
+        #expect(ErrorReportQueue(directory: dir, now: { at }).pending().map(\.report.id) == ["page"])
+    }
+
+    /// What the crash handler wrote past the limit goes with the next write, not only with the next read.
+    @Test func theNextWritePrunesWhatTheCrashHandlerLeft() throws {
+        let (q, dir) = queue()
+        q.write(report("old", at: now.addingTimeInterval(-ErrorReportQueue.maxAge - 60)))
+        for i in 0..<(ErrorReportQueue.maxReports + 5) {
+            q.write(report(String(format: "r%02d", i), at: now.addingTimeInterval(Double(i - 100))))
+        }
+        #expect(q.writeAndPrune(report("last")))
+        let files = try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.hasSuffix(".json") }
+        #expect(files.count == ErrorReportQueue.maxReports)
+        #expect(files.contains { $0.hasSuffix("-last.json") } && !files.contains { $0.hasSuffix("-old.json") || $0.hasSuffix("-r05.json") })
     }
 
     // MARK: Gate
@@ -230,11 +258,101 @@ struct ErrorReportsTests {
         #expect(ErrorReports.report(exception: e, callStack: []).images == nil)
     }
 
-    @Test func aLongCallStackKeepsTheFramesNearestTheThrow() {
-        let symbols = (0..<100).map { "\($0)   Lib   0x0000000100000000 f\($0) + 1" }
-        let frames = ErrorReports.frames(callStackSymbols: symbols, appImages: [])
+    @Test func aLongCallStackKeepsItsTopItsBottomAndPersonasFrames() {
+        let symbols = (0..<100).map { "\($0)   \($0 == 70 ? "Persona" : "Lib")   0x00000001000000\(String(format: "%02x", $0)) f\($0) + 1" }
+        let frames = ErrorReports.frames(callStackSymbols: symbols, appImages: ["Persona"])
         #expect(frames.count == ErrorReports.maxFrames)
-        #expect(frames.last?.function == "f0" && frames.first?.function == "f\(ErrorReports.maxFrames - 1)")
+        #expect(frames.last?.function == "f0" && frames.first?.function == "f99") // the throw, and how the thread got there
+        #expect(frames.contains { $0.function == "f70" && $0.inApp == true })
+        let left = frames.filter { $0.address == nil }
+        // Typed locals, not one expression in the macro: it would not type-check in reasonable time (#40270).
+        let allLeftOut: Bool = left.allSatisfy { (frame: ExtensionErrorFrame) -> Bool in
+            frame.inApp == false && frame.module == nil && frame.function?.hasSuffix(" frames left out>") == true
+        }
+        #expect(!left.isEmpty && allLeftOut)
+        let leftOutCount: Int = left.compactMap { leftOut($0.function) }.reduce(0, +)
+        let counted: Int = frames.count - left.count + leftOutCount
+        #expect(counted == 100)
+    }
+
+    @Test func anExceptionsImagesAreThoseOfTheFramesSent() {
+        let addresses = Thread.callStackReturnAddresses.map(\.uintValue)
+        let symbols = addresses.enumerated().map { "\($0.offset)   Lib   0x\(String($0.element, radix: 16)) f + 1" }
+        let e = NSException(name: .rangeException, reason: "r", userInfo: nil)
+        let r = ErrorReports.report(exception: e, callStack: symbols, addresses: [])
+        let sent = r.exceptions?.first?.frames?.compactMap { $0.address.flatMap { UInt($0.dropFirst(2), radix: 16) } } ?? []
+        #expect(!sent.isEmpty && r.images?.map(\.uuid) == ErrorReports.images(addresses: sent).map(\.uuid))
+    }
+
+    // MARK: Long stacks
+
+    /// How many frames a left-out frame's function says it stands for.
+    private func leftOut(_ function: String?) -> Int? {
+        guard let f = function, f.hasPrefix("<") else { return nil }
+        return Int(f.dropFirst().prefix { $0.isNumber })
+    }
+
+    /// Lines as text: a frame's name, or "-N" for N frames left out (with ": note" when there is one).
+    private func text(_ lines: [ErrorReports.StackLine<String>]) -> [String] {
+        lines.map { line in
+            switch line {
+            case .frame(let f): f
+            case .omitted(let count, let note): "-\(count)" + (note.map { ": \($0)" } ?? "")
+            }
+        }
+    }
+
+    private func fit(_ frames: [String], limit: Int = ErrorReports.maxFrames) -> [ErrorReports.StackLine<String>] {
+        ErrorReports.fit(frames.map { ErrorReports.StackLine<String>.frame($0) }, limit: limit, inApp: { $0.hasPrefix("app") }, name: { $0 })
+    }
+
+    @Test func aStackThatFitsIsSentAsItIs() {
+        let frames = ["a", "b", "a", "b", "a", "b", "c"]
+        #expect(text(fit(frames)) == frames)
+        #expect(text(fit((0..<64).map { "f\($0)" })).count == 64)
+    }
+
+    @Test func aRecursionIsKeptOnceWithAFrameForItsRepeats() {
+        // The hang the issue is about: SwiftUI on top, a two-frame UIKit recursion hundreds deep, the app's frame below it.
+        let top = (0..<30).map { "swiftui\($0)" }
+        let bottom = (0..<12).map { "runloop\($0)" }
+        let frames = top + Array(repeating: ["uikit+48", "uikit+404"], count: 300).flatMap { $0 } + ["uikit+48", "app.view"] + bottom
+        let lines = text(fit(frames))
+        #expect(lines == top + ["uikit+48", "uikit+404", "-598: uikit+48, uikit+404 repeated 299 more times", "uikit+48", "app.view"] + bottom)
+    }
+
+    @Test func aOneFrameRecursionAndShortRepeatsAreFoldedOnlyWhereThatSavesAFrame() {
+        let frames = ["a", "a"] + Array(repeating: "r", count: 100) + ["b", "c", "b", "c"]
+        #expect(text(fit(frames)) == ["a", "a", "r", "-99: r repeated 99 more times", "b", "c", "-2: b, c repeated 1 more time"])
+    }
+
+    @Test func aStackStillTooLongKeepsItsTopItsBottomAndTheAppsFramesWithAFrameForEachGap() {
+        let frames = (0..<500).map { $0 == 200 || $0 == 300 ? "app\($0)" : "f\($0)" }
+        let lines = fit(frames)
+        let t = text(lines)
+        #expect(lines.count == ErrorReports.maxFrames)
+        #expect(Array(t.prefix(ErrorReports.keptTop)) == (0..<ErrorReports.keptTop).map { "f\($0)" })
+        #expect(Array(t.suffix(ErrorReports.keptBottom)) == (500 - ErrorReports.keptBottom..<500).map { "f\($0)" })
+        #expect(t.contains("app200") && t.contains("app300"))
+        // Every frame is either sent or counted once by the frame for its gap, and no two gap frames are side by side.
+        let counts = lines.map { line -> Int in
+            if case .omitted(let n, _) = line { n } else { 1 }
+        }
+        #expect(counts.reduce(0, +) == 500)
+        #expect(!zip(t, t.dropFirst()).contains { $0.hasPrefix("-") && $1.hasPrefix("-") })
+    }
+
+    @Test func aFittedStackNeverPassesTheLimitAndAccountsForEveryFrame() {
+        for n in [65, 100, 257, 1000] {
+            for limit in [8, 24, 25, 64] {
+                let frames = (0..<n).map { $0 % 7 == 3 ? "app\($0)" : "f\($0)" }
+                let lines = fit(frames, limit: limit)
+                let total = lines.reduce(0) { sum, line in
+                    if case .omitted(let c, _) = line { sum + c } else { sum + 1 }
+                }
+                #expect(lines.count <= limit && total == n, "n \(n) limit \(limit): \(lines.count) lines, \(total) frames")
+            }
+        }
     }
 
     @Test func anUncaughtExceptionBecomesAFatalCrashForTheNextLaunch() {

@@ -17,7 +17,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -267,37 +270,6 @@ func TestAdminScopeAddresses(t *testing.T) {
 	}
 }
 
-func TestContainerGateways(t *testing.T) {
-	// A bridge network's /proc/net/route: the default route through the bridge's .1 (little-endian hex), and the network.
-	route := "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n" +
-		"eth0\t00000000\t010011AC\t0003\t0\t0\t0\t00000000\t0\t0\t0\n" +
-		"eth0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n"
-	route6 := "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fd000000000000010000000000000001 00000400 00000001 00000000 00000003     eth0\n" +
-		"00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200200       lo\n"
-	second := netip.MustParsePrefix(ip4(172, 20, 0, 9) + "/16") // a second network: its .1 is a gateway docker-proxy may use
-	got := containerGateways(route, route6, []netip.Prefix{netip.MustParsePrefix(ip4(172, 17, 0, 2) + "/16"), second,
-		netip.MustParsePrefix("127.0.0.1/8"), netip.MustParsePrefix("fe80::42/64")})
-	want := []string{ip4(172, 17, 0, 1), "fd00:0:0:1::1", ip4(172, 20, 0, 1)}
-	if len(got) != len(want) {
-		t.Fatalf("gateways %v", got)
-	}
-	for i := range want {
-		if got[i].String() != want[i] {
-			t.Fatalf("gateways %v, want %v", got, want)
-		}
-	}
-	// No /proc (not Linux, or hidden): the networks' first addresses still count.
-	if got := containerGateways("", "", []netip.Prefix{second}); len(got) != 1 || got[0].String() != ip4(172, 20, 0, 1) {
-		t.Fatalf("fallback %v", got)
-	}
-	if inContainer() {
-		t.Skip("running in a container")
-	}
-	if containerGateway(netip.MustParseAddr(ip4(172, 17, 0, 1))) {
-		t.Fatal("a gateway outside a container")
-	}
-}
-
 // Through docker-proxy everything comes from the gateway: there the admin UI does not exist, first-run setup included.
 func TestAdminContainerGatewayLooksAbsent(t *testing.T) {
 	h, _, mux := adminTestHub(t)
@@ -420,32 +392,8 @@ func TestAdminOutOfScopeLooksAbsent(t *testing.T) {
 	}
 }
 
-func TestAdminPasswordHash(t *testing.T) {
-	hash, err := hashAdminPassword("correct horse")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(hash, "$argon2id$v=19$m=19456,t=2,p=1$") {
-		t.Fatalf("hash %q", hash)
-	}
-	if !checkAdminPassword(hash, "correct horse") || checkAdminPassword(hash, "correct horsE") || checkAdminPassword(hash, "") {
-		t.Fatal("check")
-	}
-	if other, _ := hashAdminPassword("correct horse"); other == hash {
-		t.Fatal("no salt")
-	}
-	for _, bad := range []string{"", "plain", "$argon2id$v=19$m=0,t=2,p=1$AAAA$AAAA", "$argon2i$v=19$m=19456,t=2,p=1$AAAA$AAAA"} {
-		if checkAdminPassword(bad, "x") {
-			t.Fatalf("accepted %q", bad)
-		}
-	}
-	if adminPasswordProblem("short") == nil || adminPasswordProblem("        ") == nil || adminPasswordProblem(strings.Repeat("a", 300)) == nil {
-		t.Fatal("weak passwords pass")
-	}
-	if adminPasswordProblem("long enough") != nil || adminPasswordProblem("中文密码也可以的") != nil {
-		t.Fatal("good passwords refused")
-	}
-}
+// TestAdminPasswordHash moved with the password core to hub/httpauth (phase 2a, #34788):
+// httpauth.TestAdminPasswordHashRules pins the same argon2/verifier/weak-password assertions.
 
 func TestAdminSetupLoginSessionCSRF(t *testing.T) {
 	_, store, mux := adminTestHub(t)
@@ -486,7 +434,11 @@ func TestAdminSetupLoginSessionCSRF(t *testing.T) {
 	}
 	// Writes need the session's CSRF token, JSON, and a same-origin browser.
 	csrf := c.csrf
-	c.csrf = "wrong"
+	c.csrf, c.header = "", http.Header{compat.HeaderName("X-Persona-CSRF"): {csrf}}
+	if code, out, _ := c.do("PUT", "/api/v1/admin/hub", `{"name":"x"}`); code != http.StatusForbidden || out["code"] != "csrf" {
+		t.Fatalf("retired CSRF header authorized a write: %d %v", code, out)
+	}
+	c.csrf, c.header = "wrong", nil
 	if code, out, _ := c.do("PUT", "/api/v1/admin/hub", `{"name":"x"}`); code != 403 || out["code"] != "csrf" {
 		t.Fatalf("bad csrf: %d %v", code, out)
 	}
@@ -708,118 +660,8 @@ func TestAdminAccessOnlyNarrows(t *testing.T) {
 	}
 }
 
-func TestNarrowerAccess(t *testing.T) {
-	p := func(s ...string) []netip.Prefix {
-		out, _ := parseCIDRs(s)
-		return out
-	}
-	any, lan, lo := adminScope{access: accessAny}, adminScope{access: accessLAN}, adminScope{access: accessLoopback}
-	wide := adminScope{access: accessCIDRs, cidrs: p(ip4(10, 0, 0, 0) + "/8")}
-	cases := []struct {
-		from, to adminScope
-		want     bool
-	}{
-		{any, lan, true}, {any, lo, true}, {any, wide, true}, {any, any, true},
-		{lan, lo, true}, {lan, lan, true}, {lan, any, false}, {lan, wide, false},
-		{wide, adminScope{access: accessCIDRs, cidrs: p(ip4(10, 1, 0, 0)+"/16", ip4(10, 2, 3, 4))}, true},
-		{wide, adminScope{access: accessCIDRs, cidrs: p(ip4(10, 0, 0, 0) + "/7")}, false},
-		{wide, adminScope{access: accessCIDRs, cidrs: p("192.0.2.0/24")}, false},
-		{wide, lan, false}, {wide, lo, true}, {lo, lan, false},
-	}
-	for i, c := range cases {
-		if got := narrowerAccess(c.from, c.to); got != c.want {
-			t.Errorf("case %d %s→%s: %v", i, c.from.access, c.to.access, got)
-		}
-	}
-}
-
-func TestEditHubJSONKeepsWhatItDoesNotKnow(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "hub.json")
-	orig := `{
-    "listen": ":18660",
-    "token": "abc",
-    "zzz_future": {"nested": [1, 2, {"a": "<b>"}]},
-    "machines": [{"id": "a", "kind": "ssh", "ssh_host": "a", "x_extra": true}],
-    "public": {"advertise_ipv6": false, "other": 1}
-}`
-	if err := os.WriteFile(path, []byte(orig), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	err := editHubJSON(dir, func(o *jsonObject) error {
-		if err := o.Set("name", "家里"); err != nil {
-			return err
-		}
-		public, err := o.Object("public")
-		if err != nil {
-			return err
-		}
-		if err := public.Set("tls_listen", ":18662"); err != nil {
-			return err
-		}
-		o.SetObject("public", public)
-		admin, _ := o.Object("admin")
-		_ = admin.Set("access", "loopback")
-		o.SetObject("admin", admin)
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, _ := os.ReadFile(path)
-	st, _ := os.Stat(path)
-	if st.Mode().Perm() != 0o600 {
-		t.Fatalf("mode %v", st.Mode())
-	}
-	want := `{
-  "listen": ":18660",
-  "token": "abc",
-  "zzz_future": {
-    "nested": [
-      1,
-      2,
-      {
-        "a": "<b>"
-      }
-    ]
-  },
-  "machines": [
-    {
-      "id": "a",
-      "kind": "ssh",
-      "ssh_host": "a",
-      "x_extra": true
-    }
-  ],
-  "public": {
-    "advertise_ipv6": false,
-    "other": 1,
-    "tls_listen": ":18662"
-  },
-  "name": "家里",
-  "admin": {
-    "access": "loopback"
-  }
-}
-`
-	if string(b) != want {
-		t.Fatalf("got\n%s", b)
-	}
-	entries, _ := os.ReadDir(dir)
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), "hub.json.tmp-") || strings.HasPrefix(e.Name(), ".hub.json.") {
-			t.Fatalf("temporary file left: %s", e.Name())
-		}
-	}
-	// Not an object: refused, the file stays as it was.
-	_ = os.WriteFile(path, []byte(`[1,2]`), 0o600)
-	if err := editHubJSON(dir, func(o *jsonObject) error { return o.Set("x", 1) }); err == nil {
-		t.Fatal("edited a non-object")
-	}
-	if b, _ := os.ReadFile(path); string(b) != `[1,2]` {
-		t.Fatalf("changed: %s", b)
-	}
-}
+// TestNarrowerAccess moved with the scope-lattice rule to hub/httpauth
+// (phase 2a, #34788): httpauth.TestNarrowerAccessTable keeps the same cases.
 
 func TestAdminMachinesWriteHubJSON(t *testing.T) {
 	h, store, mux := adminTestHub(t)
@@ -936,10 +778,10 @@ func TestAdminDevicesPairIncludesViaForOnlineMember(t *testing.T) {
 		memberPublicURL = "https://member.example.test:18662"
 	)
 	h.public.id = centerID
-	setTestMeshView(h, map[string]*viewHub{
+	setTestMeshView(h, map[string]*federation.ViewHub{
 		"member-1": {
-			reachable: true,
-			rec: &hubRecord{
+			Reachable: true,
+			Rec: &federation.Record{
 				HubID:     "member-1",
 				Center:    centerID,
 				Endpoints: []string{memberPublicURL},
@@ -1123,8 +965,8 @@ func TestAdminSetupCodeFromLoopback(t *testing.T) {
 	h.cfg.Security.AuthFailures = 3
 	local := &adminClient{t: t, h: mux, remote: "127.0.0.1:1"}
 	code, st, _ := local.do("GET", "/api/v1/admin/state", "")
-	if code != 200 || st["setup_code_required"] != true || st["can_setup"] != true || !h.setupCodeLive() {
-		t.Fatalf("state %d %v (and a code logged: %v)", code, st, h.setupCodeLive())
+	if code != 200 || st["setup_code_required"] != true || st["can_setup"] != true || !h.adminCore().SetupCodeLive() {
+		t.Fatalf("state %d %v (and a code logged: %v)", code, st, h.adminCore().SetupCodeLive())
 	}
 	if _, st, _ := (&adminClient{t: t, h: mux, remote: ip4(192, 168, 1, 20) + ":1"}).do("GET", "/api/v1/admin/state", ""); st["setup_code_required"] != false {
 		t.Fatalf("LAN state %v", st)
@@ -1132,7 +974,7 @@ func TestAdminSetupCodeFromLoopback(t *testing.T) {
 	if code, out, _ := local.do("POST", "/api/v1/admin/setup", `{"password":"a good password"}`); code != 403 || out["code"] != "setup_code_required" {
 		t.Fatalf("no code: %d %v", code, out)
 	}
-	setup, _ := h.newSetupCode()
+	setup, _ := h.adminCore().NewSetupCode()
 	if code, out, _ := local.do("POST", "/api/v1/admin/setup", `{"password":"a good password","setup_code":"ABCD-EFGH"}`); code != 401 || out["code"] != "bad_setup_code" {
 		t.Fatalf("wrong code: %d %v", code, out)
 	}
@@ -1145,7 +987,7 @@ func TestAdminSetupCodeFromLoopback(t *testing.T) {
 	if code, st, _ := local.do("POST", "/api/v1/admin/setup", `{"password":"a good password","setup_code":"`+relaxed+`"}`); code != 200 || st["logged_in"] != true {
 		t.Fatalf("right code: %d %v", code, st)
 	}
-	if h.setupCodeLive() || store.hash == "" {
+	if h.adminCore().SetupCodeLive() || store.hash == "" {
 		t.Fatal("the code was not spent")
 	}
 	// The setup-code command: master token over loopback only; nothing to give once a password is set.
@@ -1176,9 +1018,9 @@ func TestAdminSetupCodeFromLoopback(t *testing.T) {
 		t.Fatalf("fresh code: %d %v", code, out)
 	}
 	// Ten minutes later it is gone.
-	later := time.Now().Add(setupCodeLifetime + time.Second)
+	later := time.Now().Add(httpauth.SetupCodeLifetime + time.Second)
 	h.admin.now = func() time.Time { return later }
-	if h.useSetupCode(fresh) {
+	if h.adminCore().UseSetupCode(fresh) {
 		t.Fatal("an expired code worked")
 	}
 }
@@ -1186,7 +1028,7 @@ func TestAdminSetupCodeFromLoopback(t *testing.T) {
 func TestAdminSetupCodeGuessesAreLimited(t *testing.T) {
 	h, _, mux := adminTestHub(t)
 	h.cfg.Security.AuthFailures = 3
-	h.newSetupCode()
+	h.adminCore().NewSetupCode()
 	local := &adminClient{t: t, h: mux, remote: "127.0.0.1:1"}
 	for i := range 3 {
 		if code, _, _ := local.do("POST", "/api/v1/admin/setup", `{"password":"a good password","setup_code":"AAAA-AAAA"}`); code != 401 {

@@ -1,3 +1,5 @@
+//go:build !node_shard || node_agy
+
 package node
 
 import (
@@ -19,6 +21,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
@@ -225,29 +229,6 @@ func TestAgyBridgeWakesOnExternalDisconnect(t *testing.T) {
 			t.Fatal("builtin agy did not resume within 100ms of external disconnect")
 		}
 	})
-}
-
-func startAgyHello(t *testing.T, ctx context.Context, host *RuntimeHost, instance string, metadata ...map[string]any) (net.Conn, <-chan error) {
-	t.Helper()
-	server, client := net.Pipe()
-	t.Cleanup(func() { _ = client.Close() })
-	go host.serve(ctx, server)
-	peer := rpc.New("test", client)
-	go peer.Serve(ctx, client)
-	hello := make(chan error, 1)
-	params := map[string]any{"runtime": "agy", "instance": instance}
-	if pkg, _ := runtimepkg.Load(agyPackage); pkg != nil {
-		params["companion_hash"] = pkg.Hash
-	}
-	for _, fields := range metadata {
-		for key, value := range fields {
-			params[key] = value
-		}
-	}
-	go func() {
-		hello <- peer.Call(ctx, "runtime.hello", params, nil)
-	}()
-	return client, hello
 }
 
 func TestAgyBridgeSupervisesAndYieldsToExternalRuntime(t *testing.T) {
@@ -742,21 +723,6 @@ func TestCustomAntigravityRuntimeCoexistsWithBuiltinAgy(t *testing.T) {
 	}
 }
 
-// writeAgy puts a new file at path the way an installer replaces one: written beside it, then renamed over it.
-func writeAgy(t *testing.T, path, body string) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	tmp := path + ".new"
-	if err := os.WriteFile(tmp, []byte(body), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // The companion keeps the agy it started on until the node notices another (#14533): one replaced in place (an update)
 // or installed elsewhere with the old one removed restarts it on the agy found now; an unchanged one never does.
 func TestAgyBridgeRestartsOnANewAgyBinary(t *testing.T) {
@@ -870,76 +836,6 @@ func TestAgyBridgeRestartWaitsForAWorkingSession(t *testing.T) {
 	waitFor(t, "the restart once the session is idle", func() bool { return slices.Contains(starts(marks), "stopped") })
 	_ = client.Close() // the old companion's connection goes with it
 	waitFor(t, "the companion started again", func() bool { m := starts(marks); return len(m) >= 3 && m[2] == "start" })
-}
-
-// A session whose turn ended keeps the companion working while finite background work it started still runs (#17200):
-// a command, workflow or subagent, as a Background entry or a running Subagents / Workflows entry. A standing schedule
-// (kind monitor) never ends and does not.
-func TestAgyWorkingCountsFiniteBackgroundWork(t *testing.T) {
-	idle := func(edit func(*proto.Session)) proto.Session {
-		s := proto.Session{SessionID: "s1", Status: proto.StatusIdle}
-		if edit != nil {
-			edit(&s)
-		}
-		return s
-	}
-	task := func(kind proto.BackgroundTaskKind) proto.BackgroundTask {
-		t := proto.BackgroundTask{ID: "s1/task-1", Kind: kind, StartedAt: time.Now()}
-		if kind == proto.BackgroundTaskKindShell {
-			t.Command = "make test" // a matched run_command carries its command line
-		}
-		return t
-	}
-	for _, tc := range []struct {
-		name     string
-		sessions []proto.Session
-		want     bool
-	}{
-		{"no sessions", nil, false},
-		{"idle", []proto.Session{idle(nil)}, false},
-		{"working", []proto.Session{{SessionID: "s1", Status: proto.StatusWorking}}, true},
-		{"background command", []proto.Session{idle(func(s *proto.Session) { s.Background = []proto.BackgroundTask{task("shell")} })}, true},
-		{"background workflow", []proto.Session{idle(func(s *proto.Session) { s.Background = []proto.BackgroundTask{task("workflow")} })}, true},
-		{"background subagent", []proto.Session{idle(func(s *proto.Session) { s.Background = []proto.BackgroundTask{task("agent")} })}, true},
-		{"only monitor schedules", []proto.Session{idle(func(s *proto.Session) {
-			s.Background = []proto.BackgroundTask{task("monitor"), {ID: "s1/task-2", Kind: "monitor"}}
-		})}, false},
-		{"cron schedule reported as a shell", []proto.Session{idle(func(s *proto.Session) {
-			s.Background = []proto.BackgroundTask{{ID: "s1/task-1", Kind: "shell", Description: "Cron: */5 * * * * Poll"}}
-		})}, false},
-		{"command described as cron", []proto.Session{idle(func(s *proto.Session) {
-			s.Background = []proto.BackgroundTask{{ID: "s1/task-1", Kind: "shell", Description: "Cron: rotate logs", Command: "./rotate.sh"}}
-		})}, true},
-		{"unmatched timer reported as a shell", []proto.Session{idle(func(s *proto.Session) {
-			s.Background = []proto.BackgroundTask{{ID: "s1/task-1", Kind: "shell", Description: "Timer: 60s"}}
-		})}, false},
-		{"unmatched task reported as a shell", []proto.Session{idle(func(s *proto.Session) {
-			s.Background = []proto.BackgroundTask{{ID: "s1/task-1", Kind: "shell", Description: "Check status"}}
-		})}, false},
-		{"one-shot timer (monitor)", []proto.Session{idle(func(s *proto.Session) {
-			s.Background = []proto.BackgroundTask{{ID: "s1/task-1", Kind: "monitor", Description: "Timer: 60s"}}
-		})}, false},
-		{"monitor beside a command", []proto.Session{idle(func(s *proto.Session) {
-			s.Background = []proto.BackgroundTask{task("monitor"), {ID: "s1/task-2", Kind: "shell", Command: "./serve"}}
-		})}, true},
-		{"running subagent", []proto.Session{idle(func(s *proto.Session) { s.Subagents = []proto.Subagent{{ID: "a1", Running: true}} })}, true},
-		{"finished subagent", []proto.Session{idle(func(s *proto.Session) { s.Subagents = []proto.Subagent{{ID: "a1"}} })}, false},
-		{"running workflow", []proto.Session{idle(func(s *proto.Session) {
-			s.Workflows = []proto.Workflow{{TaskID: "w1", Status: proto.WorkflowRunning, Running: true}}
-		})}, true},
-		{"finished workflow", []proto.Session{idle(func(s *proto.Session) {
-			s.Workflows = []proto.Workflow{{TaskID: "w1", Status: proto.WorkflowCompleted}}
-		})}, false},
-		{"another session's command", []proto.Session{idle(nil), {SessionID: "s2", Status: proto.StatusDone,
-			Background: []proto.BackgroundTask{{ID: "s2/task-1", Kind: "shell", Command: "make test"}}}}, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := &runtimeConn{sessions: tc.sessions}
-			if got := h.agyWorking(); got != tc.want {
-				t.Fatalf("agyWorking() = %v, want %v", got, tc.want)
-			}
-		})
-	}
 }
 
 // agyWorking reads the companion's runtime.sessions as the node keeps them: the background rows the companion sends
@@ -1091,31 +987,28 @@ func TestAgyBridgeRestartWaitsForFiniteBackgroundWork(t *testing.T) {
 	waitFor(t, "the companion started again", func() bool { m := starts(marks); return len(m) >= 3 && m[2] == "start" })
 }
 
-// What counts as a change: another path, another file at the path, none any more; the same one seen twice in a row.
-func TestAgyChangeSettlesOnTwoProbes(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "agy")
-	writeAgy(t, path, "v1")
-	bin := statAgy(path)
-	var c agyChange
-	if c.see(bin, statAgy(path)) || c.seen != nil {
-		t.Fatalf("the same file is a change: %+v", c)
+// A companion whose node ended mid-stop (a hub switch cuts a stdio node's ssh) keeps its record for the next node (#35545).
+func TestAgyBridgeReclaimsTheCompanionAnEarlierNodeLeft(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell child")
 	}
-	writeAgy(t, path, "v2")
-	if c.see(bin, statAgy(path)) {
-		t.Fatal("one probe's change restarted")
+	data, alive, began := agyCompanionTestDir(t), true, time.Now().Add(-agyYieldGrace)
+	r, err := launchHostedProcess(t.Context(), data, "agyc-0000aaaa", agyCompanionRuntime, noderunner.CommandSpec(exec.Command("sh", "-c", "trap '' TERM; exec sleep 600")))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !c.see(bin, statAgy(path)) {
-		t.Fatal("the same change on the next probe did not")
+	c, host := &agyCompanion{runner: r, instance: "builtin-agy-4141-1-ab"}, NewRuntimeHost("test", data, filepath.Join(data, "runtime.sock"))
+	c.supervise(data, filepath.Join(data, "runtime.sock"))
+	go c.stop(data) // its term goes unanswered (TERM is ignored): it waits, as a stop its node never finished
+	waitFor(t, "the stop to begin", func() bool { _, ours := liveCompanions.Load(r.conv); return !ours })
+	t.Cleanup(swapProcessAlive(func(pid int, _ string) bool { return alive && pid == 4141 }))
+	if _, err := os.Stat(companionRecordPath(data, r.conv)); err != nil || host.replaceLeftAgy(t.Context(), began) != 0 {
+		t.Fatalf("record of a companion mid-stop: %v (its node still runs: kept)", err)
 	}
-	if c.see(bin, statAgy(path+"-gone")) || c.see(bin, statAgy("")) {
-		t.Fatal("a different change must be seen twice of its own")
-	}
-	if !c.see(bin, statAgy("")) || c.describe(bin) != "agy at "+path+" is gone" {
-		t.Fatalf("agy gone: %q", c.describe(bin))
-	}
-	if c.see(bin, bin) || c.seen != nil {
-		t.Fatal("back to the companion's own agy is no change")
+	alive = false
+	host.replaceLeftAgy(t.Context(), began) // its node is gone: reclaimed now, before the stop's own kill
+	if listed, err := noderunner.List(t.Context(), data); err != nil || len(listed) != 0 {
+		t.Fatalf("runners after the reclaim: %v (%v)", listed, err)
 	}
 }
 
@@ -1332,16 +1225,6 @@ func TestAgyBridgePreemptsOutdatedExternalCompanion(t *testing.T) {
 			})
 		}
 	}
-}
-
-func dialAgyPeer(t *testing.T, ctx context.Context, host *RuntimeHost) (*rpc.Peer, net.Conn) {
-	t.Helper()
-	server, client := net.Pipe()
-	t.Cleanup(func() { _ = client.Close() })
-	go host.serve(ctx, server)
-	peer := rpc.New("test", client)
-	go peer.Serve(ctx, client)
-	return peer, client
 }
 
 func TestAgyBridgeOutdatedExternalSelfUpdate(t *testing.T) {
@@ -1760,7 +1643,7 @@ func TestAgyBridgeLiveBinaryCutoverUpdatesPathAndHandoverState(t *testing.T) {
 			if err != nil {
 				return true
 			}
-			st, err := decodeAgyCompanionState(raw)
+			st, err := agy.DecodeCompanionState(raw)
 			if err != nil || st.Instance != instance {
 				return true
 			}

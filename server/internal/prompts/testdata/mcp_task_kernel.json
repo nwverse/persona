@@ -65,6 +65,9 @@
         },
         "waiting_on": {
           "type": "string"
+        },
+        "direction_id": {
+          "type": "string"
         }
       }
     }
@@ -87,6 +90,9 @@
         },
         "waiting_on": {
           "type": "string"
+        },
+        "direction_id": {
+          "type": "string"
         }
       }
     }
@@ -108,6 +114,9 @@
           "type": "string"
         },
         "waiting_on": {
+          "type": "string"
+        },
+        "direction_id": {
           "type": "string"
         }
       }
@@ -604,16 +613,20 @@
   },
   "task_get/en": {
     "Name": "task_get",
-    "Description": "Read task state, criteria and progress by ID. view defaults to summary; use full for complete notes or history. Use task_list for IDs.",
+    "Description": "Read task state, criteria and progress by ID. view defaults to summary; use full for complete notes or history. ids reads up to 20 tasks as compact rows. Use task_list for IDs.",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "id"
-      ],
       "properties": {
         "id": {
           "type": "string"
+        },
+        "ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 20
         },
         "view": {
           "type": "string",
@@ -627,16 +640,20 @@
   },
   "task_get/ja": {
     "Name": "task_get",
-    "Description": "ID で状態・基準・進捗を確認。view は既定 summary、full で完全なメモと履歴。ID 不明は task_list。",
+    "Description": "ID で状態・基準・進捗を確認。view は既定 summary、full で完全なメモと履歴。ID 不明は task_list。ids: up to 20 compact rows.",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "id"
-      ],
       "properties": {
         "id": {
           "type": "string"
+        },
+        "ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 20
         },
         "view": {
           "type": "string",
@@ -650,16 +667,20 @@
   },
   "task_get/zh-Hans": {
     "Name": "task_get",
-    "Description": "按 ID 读任务；默认 summary，full 完整。",
+    "Description": "按 ID 读任务；默认 summary，full 完整。ids: up to 20 compact rows.",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "id"
-      ],
       "properties": {
         "id": {
           "type": "string"
+        },
+        "ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 20
         },
         "view": {
           "type": "string",

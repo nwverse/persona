@@ -1,19 +1,24 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { READ_TIMEOUT_MS, setPairedToken } from "./api";
 import { UI_PLACEMENTS_FEATURE } from "./early-contract";
 import { chooseManager, fromShownManager, setRosterDefault } from "./manager-choice";
-import { connect, reset } from "./store";
+import { GRACE_MS } from "./reconnect";
+import { connect, getState, reset } from "./store";
 import {
   patchPrivateUIPlacements, patchPublicUIPlacements, privatePlacementsGeneration, privatePlacementsReadOnly,
   privatePlacementsSnapshot, publicPlacementsReadOnly, publicPlacementsSnapshot, subscribePrivateUIPlacements,
-  type PrivatePlacements, type PublicPlacements,
+  subscribePublicUIPlacements, type PrivatePlacements, type PublicPlacements,
 } from "./ui-placements-client";
-import { copyUIPlacementRegion, type UIPlacementEdit } from "./ui-placements-edits";
+import {
+  buildAdoptTimelineBaselineEdit, buildResetTimelineScopeOps, copyUIPlacementRegion, scopePlacementEdit,
+  type UIPlacementEdit,
+} from "./ui-placements-edits";
 import { projectUIPlacements, webUIPlacementScope } from "./ui-placements-projection";
+import { releasedSpecFromDefaults, resolveRegionPlacements } from "./ui-placements-resolve";
 import {
   uIPlacementID, uIPlacementManagerID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope, uIPlacementVariantID,
-  type UIPlacementBucket, type UIPlacementID, type UIPlacementOwnerRef, type UIPlacementPatch,
+  type UIPlacementBucket, type UIPlacementID, type UIPlacementOwnerRef, type UIPlacementPatch, type UIPlacementResolvedBucket,
 } from "./ui-placements-wire";
 
 class Socket {
@@ -22,8 +27,9 @@ class Socket {
   readyState = Socket.OPEN;
   onopen?: () => void;
   onmessage?: (event: { data: string }) => void;
+  onclose?: (event: { code: number; reason: string }) => void;
   sent: string[] = [];
-  constructor() { Socket.last = this; }
+  constructor(readonly url = "") { Socket.last = this; }
   send(message: string) { this.sent.push(message); }
   close() { this.readyState = 3; }
   push(message: Record<string, unknown>) { this.onmessage?.({ data: JSON.stringify(message) }); }
@@ -265,6 +271,137 @@ const clear: UIPlacementEdit = { op: "clear_override", target: { region_id, id: 
 const edit = (base = state(), operations: readonly UIPlacementEdit[] = [hide]) =>
   patchPublicUIPlacements({ base, formFactor: "regular", operations });
 
+describe("features_changed after the hello", () => {
+  const view = "ui_placements_entry_presentation_v1";
+  const entryState = (value: string) => ({ ...state(value), effective: [] });
+  const change = (socket: Socket, ...features: string[]) =>
+    socket.push({ type: "features_changed", features, ui_placements_owner: { ...owner } });
+
+  it("reads the public layout and unlocks editing when the assistant connects after the page", async () => {
+    const socket = open();
+    expect(new URL(socket.url).searchParams.get("features")?.split(",")).toContain("features_changed");
+    hello(socket, owner);
+    expect(publicPlacementsReadOnly()).toBe("owner_unavailable");
+    expect(reads).toHaveLength(0);
+
+    change(socket, UI_PLACEMENTS_FEATURE, "example");
+    expect(getState().features).toEqual([UI_PLACEMENTS_FEATURE, "example"]);
+    expect(reads.map((read) => read.url)).toEqual([path]);
+    reads[0].finish(Response.json(state()));
+    await vi.waitFor(() => expect(publicPlacementsReadOnly()).toBeUndefined());
+    void edit();
+    expect(writes).toHaveLength(1);
+  });
+
+  it("neither reads again nor ends an edit when the placements stay the same", async () => {
+    const socket = open();
+    const stop = subscribePrivateUIPlacements(() => {});
+    hello(socket, owner, true);
+    reads[0].finish(Response.json(state()));
+    await vi.waitFor(() => expect(revision()).toBe("first"));
+    const shown = publicPlacementsSnapshot();
+    const personal = privateReads.length;
+    const saving = edit();
+
+    change(socket, UI_PLACEMENTS_FEATURE, "example");
+    change(socket, UI_PLACEMENTS_FEATURE);
+    expect(publicPlacementsSnapshot()).toBe(shown);
+    expect(publicPlacementsReadOnly()).toBeUndefined();
+    expect(reads).toHaveLength(1);
+    expect(privateReads).toHaveLength(personal);
+    expect(writes[0].init.signal?.aborted).toBe(false);
+    writes[0].finish(Response.json({ layout: state("second").layout }));
+    expect(await saving).toEqual({ status: "saved", revision: "second" });
+    stop();
+  });
+
+  it("keeps the layout on screen, read-only, while the assistant is away and reads once when it is back", async () => {
+    const socket = open();
+    change(socket, UI_PLACEMENTS_FEATURE); // before the hello: not this connection's yet
+    expect(reads).toHaveLength(0);
+    socket.push({ type: "hello", features: [UI_PLACEMENTS_FEATURE, view], ui_placements_owner: owner });
+    reads[0].finish(Response.json(entryState("first")));
+    await vi.waitFor(() => expect(revision()).toBe("first"));
+
+    change(socket);
+    expect(publicPlacementsReadOnly()).toBe("owner_unavailable");
+    expect(revision()).toBe("first");
+    expect(await edit()).toEqual({ status: "read_only", reason: "owner_unavailable" });
+    expect(reads).toHaveLength(1);
+
+    change(socket, UI_PLACEMENTS_FEATURE, view);
+    expect(reads.map((read) => read.url)).toEqual([`${path}?view=${view}`, `${path}?view=${view}`]);
+    expect(revision()).toBe("first");
+    reads[1].finish(Response.json(entryState("second")));
+    await vi.waitFor(() => expect(revision()).toBe("second"));
+    expect(publicPlacementsReadOnly()).toBeUndefined();
+  });
+});
+
+describe("a dropped connection", () => {
+  const drop = (socket: Socket) => { socket.readyState = 3; socket.onclose!({ code: 1006, reason: "" }); };
+  /** The page's own reconnect after a drop. */
+  async function reconnected(after: Socket) {
+    await vi.waitFor(() => expect(Socket.last).not.toBe(after));
+    Socket.last.onopen!();
+    return Socket.last;
+  }
+
+  it("never turns read-only over a quick reconnect, finishes the edit being saved and reads once in the background", async () => {
+    chooseManager("shown-assistant");
+    const readOnly: unknown[] = [];
+    onTestFinished(subscribePublicUIPlacements(() => readOnly.push(publicPlacementsReadOnly())));
+    onTestFinished(subscribePrivateUIPlacements(() => readOnly.push(privatePlacementsReadOnly())));
+    const socket = await load();
+    privateReads[0].finish(response("personal", { kind: "assistant_private", hub_scope: owner.hub_scope, manager_id: "shown-assistant" }));
+    await vi.waitFor(() => expect(privatePlacementsReadOnly()).toBeUndefined());
+    const shown = publicPlacementsSnapshot();
+    const saving = edit();
+    readOnly.length = 0;
+
+    drop(socket);
+    const back = await reconnected(socket);
+    expect(publicPlacementsSnapshot()).toBe(shown);
+    hello(back, { ...owner }, true);
+    expect(publicPlacementsSnapshot()).toBe(shown);
+    expect(reads).toHaveLength(2);
+    expect(privateReads).toHaveLength(2);
+
+    expect(writes[0].init.signal?.aborted).toBe(false);
+    writes[0].finish(Response.json({ layout: state("second").layout }));
+    expect(await saving).toEqual({ status: "saved", revision: "second" });
+    reads.at(-1)!.finish(Response.json(state("changed-meanwhile")));
+    await vi.waitFor(() => expect(revision()).toBe("changed-meanwhile"));
+    expect(readOnly.filter(Boolean)).toEqual([]);
+  });
+
+  it("saves nothing without the server, is read-only once the page shows the drop, and editable again after the hello", async () => {
+    vi.useFakeTimers();
+    drop(await load());
+    const unsent = edit();
+    writes[0].fail(new TypeError("fetch failed"));
+    await vi.waitFor(() => expect(reads).toHaveLength(2)); // whether it was saved after all
+    reads[1].fail(new TypeError("fetch failed"));
+    expect(await unsent).toMatchObject({ status: "conflict", reason: "outcome_unknown" });
+    expect(revision()).toBe("first");
+
+    for (let waited = 0; waited < GRACE_MS; waited += 500) {
+      await vi.advanceTimersByTimeAsync(500);
+      if (Socket.last.readyState === Socket.OPEN) drop(Socket.last);
+    }
+    expect(getState().conn).not.toBe("online");
+    expect(publicPlacementsReadOnly()).toBe("not_ready");
+    expect(revision()).toBe("first");
+    expect(await edit()).toEqual({ status: "read_only", reason: "not_ready" });
+    expect(writes).toHaveLength(1);
+
+    await load(state("second"));
+    expect(publicPlacementsReadOnly()).toBeUndefined();
+    void edit(state("second"));
+    expect(writes).toHaveLength(2);
+  });
+});
+
 describe("atomic public UI placement writes", () => {
   it("negotiates the public GET and PATCH together and retires that view on downgrade", async () => {
     const view = "ui_placements_entry_presentation_v1";
@@ -484,6 +621,7 @@ describe("atomic public UI placement writes", () => {
     await load();
     hello(open(), { ...owner }, true);
     reads.at(-1)!.finish(unavailable());
+    await vi.waitFor(() => expect(publicPlacementsReadOnly()).toBe("owner_unavailable"));
     await vi.waitFor(async () => expect(await edit()).toEqual({ status: "read_only", reason: "owner_unavailable" }));
     expect(writes).toHaveLength(0);
     expect(revision()).toBe("first");
@@ -774,5 +912,608 @@ describe("assistant-private UI placements isolation and atomic writes", () => {
     } finally {
       unsub();
     }
+  });
+});
+
+describe("server-protected grouped adoption undo (#35732)", () => {
+  it("projects revision-matching protected_undo on GET, drops mismatched markers, and degrades cleanly on older Hubs", async () => {
+    // Older Hub response without protected_undo
+    const base = state("rev-old");
+    await load(base);
+    expect(publicPlacementsSnapshot()?.protected_undo).toBeUndefined();
+
+    // Newer Hub response with matching protected_undo
+    const adopted: PublicPlacements = {
+      ...state("rev-adopted"),
+      protected_undo: { revision: uIPlacementRevision("rev-adopted"), scopes: [webRegular] },
+    };
+    invalidate(Socket.last);
+    reads.at(-1)!.finish(Response.json(adopted));
+    await vi.waitFor(() => expect(revision()).toBe("rev-adopted"));
+    expect(publicPlacementsSnapshot()?.protected_undo).toEqual({
+      revision: "rev-adopted",
+      scopes: [webRegular],
+    });
+
+    // Fail-closed: mismatched protected_undo revision is stripped client-side too
+    const staleMarker: PublicPlacements = {
+      ...state("rev-newer"),
+      protected_undo: { revision: uIPlacementRevision("rev-adopted"), scopes: [webRegular] },
+    };
+    invalidate(Socket.last);
+    reads.at(-1)!.finish(Response.json(staleMarker));
+    await vi.waitFor(() => expect(revision()).toBe("rev-newer"));
+    expect(publicPlacementsSnapshot()?.protected_undo).toBeUndefined();
+  });
+
+  it("sends undo_grouped_adoption without a target field and refreshes canonical state after save", async () => {
+    const adopted: PublicPlacements = {
+      ...state("rev-adopted"),
+      protected_undo: { revision: uIPlacementRevision("rev-adopted"), scopes: [webRegular] },
+    };
+    await load(adopted);
+
+    const pending = patchPublicUIPlacements({
+      base: adopted,
+      formFactor: "regular",
+      scope: webRegular,
+      operations: [{ op: "undo_grouped_adoption", revision: adopted.layout.revision }],
+    });
+    expect(writes).toHaveLength(1);
+    const body = sent(0);
+    expect(body).toEqual({
+      owner,
+      revision: "rev-adopted",
+      operations: [{ op: "undo_grouped_adoption", revision: "rev-adopted" }],
+    });
+    expect("target" in body.operations[0]).toBe(false);
+
+    const restored = state("rev-restored");
+    writes[0].finish(Response.json({ layout: restored.layout }));
+    expect(await pending).toEqual({ status: "saved", revision: "rev-restored" });
+
+    // Canonical GET clears protected_undo and publishes restored layout
+    await vi.waitFor(() => expect(reads.length).toBeGreaterThanOrEqual(2));
+    reads.at(-1)!.finish(Response.json(restored));
+    await vi.waitFor(() => expect(revision()).toBe("rev-restored"));
+    expect(publicPlacementsSnapshot()?.protected_undo).toBeUndefined();
+  });
+
+  it("rereads canonical state without replaying when undo_grouped_adoption conflicts with a concurrent edit", async () => {
+    const adopted: PublicPlacements = {
+      ...state("rev-adopted"),
+      protected_undo: { revision: uIPlacementRevision("rev-adopted"), scopes: [webRegular] },
+    };
+    await load(adopted);
+
+    const pending = patchPublicUIPlacements({
+      base: adopted,
+      formFactor: "regular",
+      scope: webRegular,
+      operations: [{ op: "undo_grouped_adoption", revision: adopted.layout.revision }],
+    });
+    expect(writes).toHaveLength(1);
+    writes[0].finish(reject("revision_conflict"));
+
+    await vi.waitFor(() => expect(reads).toHaveLength(2));
+    const concurrent = state("rev-concurrent", [
+      bucket(webRegular, { entries: [{ id: tasks, visibility: "hidden" }] }),
+    ]);
+    reads[1].finish(Response.json(concurrent));
+
+    expect(await pending).toEqual({
+      status: "conflict",
+      reason: "revision_conflict",
+      latest: concurrent,
+    });
+    // Must NEVER replay undo_grouped_adoption over concurrent edit
+    expect(writes).toHaveLength(1);
+    expect(publicPlacementsSnapshot()?.layout.revision).toBe("rev-concurrent");
+    expect(publicPlacementsSnapshot()?.protected_undo).toBeUndefined();
+  });
+
+  it("detects stale local revision before sending undo_grouped_adoption and rereads latest state", async () => {
+    const adopted: PublicPlacements = {
+      ...state("rev-adopted"),
+      protected_undo: { revision: uIPlacementRevision("rev-adopted"), scopes: [webRegular] },
+    };
+    await load(adopted);
+    const newer = state("rev-newer");
+    invalidate(Socket.last);
+    reads.at(-1)!.finish(Response.json(newer));
+    await vi.waitFor(() => expect(revision()).toBe("rev-newer"));
+
+    const pending = patchPublicUIPlacements({
+      base: adopted,
+      formFactor: "regular",
+      scope: webRegular,
+      operations: [{ op: "undo_grouped_adoption", revision: adopted.layout.revision }],
+    });
+    expect(writes).toHaveLength(0);
+    await vi.waitFor(() => expect(reads).toHaveLength(3));
+    reads[2].finish(Response.json(newer));
+    expect(await pending).toEqual({
+      status: "conflict",
+      reason: "revision_conflict",
+      latest: newer,
+    });
+    expect(writes).toHaveLength(0);
+  });
+
+  it("keeps an explicit scope beside the client's own, and says whether the server can take the write back", async () => {
+    const processRegion = uIPlacementRegionID("core/message.process-blocks");
+    const bgId = uIPlacementID("core/message.background-activity");
+    const globalScope = uIPlacementScope("global");
+    const base = state("rev-base");
+    await load(base);
+    const pending = patchPublicUIPlacements({
+      base, formFactor: "regular", scope: webRegular,
+      operations: [
+        { op: "set_visibility", target: { region_id, id: tasks }, visibility: "more" },
+        { op: "set_visibility", target: { scope: globalScope, region_id: processRegion, id: bgId }, visibility: "hidden" },
+      ],
+    });
+    expect(sent(0)).toEqual({
+      owner, revision: "rev-base",
+      operations: [
+        { op: "set_visibility", target: { scope: webRegular, region_id, id: tasks }, visibility: "more" },
+        { op: "set_visibility", target: { scope: globalScope, region_id: processRegion, id: bgId }, visibility: "hidden" },
+      ],
+    });
+    const applied = state("rev-applied");
+    writes[0].finish(Response.json({
+      layout: applied.layout, protected_undo: { revision: "rev-applied", scopes: [webRegular, globalScope] },
+    }));
+    expect(await pending).toEqual({ status: "saved", revision: "rev-applied", undoable: true });
+  });
+
+  it("asks for the template state only from a hub that has templates, and never replays a switch over a newer layout", async () => {
+    const entryView = [UI_PLACEMENTS_FEATURE, "ui_placements_entry_presentation_v1", "ui_placements_resolved_v1"];
+    const socket = open();
+    socket.push({ type: "hello", features: entryView, ui_placements_owner: owner });
+    expect(reads.at(-1)!.url).not.toContain("templates");
+    socket.push({ type: "hello", features: [...entryView, "ui_placements_templates_v1"], ui_placements_owner: owner });
+    expect(reads.at(-1)!.url).toBe(`${path}?view=ui_placements_entry_presentation_v1&resolved=web&templates=1`);
+    const answer = (rev: string, mode: string) => ({
+      layout: { owner, revision: rev, baseline: [], overrides: [] },
+      recommendation: { digest: "d", baseline: [] }, effective: [], resolved: [], web_template: { mode, has_custom: false },
+    });
+    reads.at(-1)!.finish(Response.json(answer("r-1", "standard")));
+    await vi.waitFor(() => expect(revision()).toBe("r-1"));
+    expect(publicPlacementsSnapshot()?.web_template).toEqual({ mode: "standard", has_custom: false });
+
+    const pending = patchPublicUIPlacements({
+      base: publicPlacementsSnapshot(), formFactor: "regular", scope: webRegular,
+      operations: [{ op: "switch_template", revision: uIPlacementRevision("r-1"), template: "compact" }],
+    });
+    expect(sent(0)).toEqual({
+      owner, revision: "r-1", operations: [{ op: "switch_template", revision: "r-1", template: "compact" }],
+    });
+    const before = reads.length;
+    writes[0].finish(reject("revision_conflict"));
+    await vi.waitFor(() => expect(reads.length).toBeGreaterThan(before));
+    reads.at(-1)!.finish(Response.json(answer("r-2", "custom")));
+    expect(await pending).toMatchObject({ status: "conflict", reason: "revision_conflict" });
+    expect(writes).toHaveLength(1);
+  });
+
+  it("negotiates composer_slots=1 only when both entry_presentation_v1 and composer_slots_v1 are announced", async () => {
+    const socket = open();
+    socket.push({
+      type: "hello",
+      features: [UI_PLACEMENTS_FEATURE, "ui_placements_entry_presentation_v1", "ui_placements_composer_slots_v1"],
+      ui_placements_owner: owner,
+    });
+    expect(reads).toHaveLength(1);
+    expect(reads[0].url).toBe(`${path}?view=ui_placements_entry_presentation_v1&composer_slots=1`);
+    reads[0].finish(Response.json({
+      layout: { owner, revision: "r-slots", baseline: [], overrides: [] },
+      recommendation: { digest: "d-slots", baseline: [] },
+      effective: [],
+    }));
+    await vi.waitFor(() => expect(revision()).toBe("r-slots"));
+  });
+
+  it("appends timeline=1 to public GET and PATCH without an entry view and retains effective_timeline", async () => {
+    const socket = open();
+    socket.push({
+      type: "hello", features: [UI_PLACEMENTS_FEATURE, "ui_placements_timeline_v1"], ui_placements_owner: owner,
+    });
+    expect(reads).toHaveLength(1);
+    expect(reads[0].url).toBe(`${path}?timeline=1`);
+    const effective_timeline = [{
+      scope: "web:regular",
+      entries: [{ class_id: "patrol_followup", position: "inside" }],
+      initial_disclosure: "collapsed", grouping: "same_class", style: "compact",
+    }];
+    reads[0].finish(Response.json({ ...state("r-timeline"), effective_timeline }));
+    await vi.waitFor(() => expect(revision()).toBe("r-timeline"));
+    const base = publicPlacementsSnapshot()!;
+    expect(base.effective).toBeUndefined();
+    expect(base.effective_timeline).toEqual(effective_timeline);
+
+    const saved = edit(base);
+    expect(writes).toHaveLength(1);
+    expect(writes[0].url).toBe(`${path}?timeline=1`);
+    writes[0].finish(response("r-timeline-saved"));
+    expect(await saved).toEqual({ status: "saved", revision: "r-timeline-saved" });
+  });
+
+  it("keeps timeline=1 behind view/composer and omits it for an old Hub", async () => {
+    const socket = open();
+    socket.push({ type: "hello", features: ["ui_placements_timeline_v1"], ui_placements_owner: owner });
+    expect(reads).toHaveLength(0);
+    socket.push({
+      type: "hello",
+      features: [UI_PLACEMENTS_FEATURE, "ui_placements_entry_presentation_v1", "ui_placements_composer_slots_v1", "ui_placements_timeline_v1"],
+      ui_placements_owner: owner,
+    });
+    expect(reads[0].url).toBe(`${path}?view=ui_placements_entry_presentation_v1&composer_slots=1&timeline=1`);
+    reads[0].finish(Response.json({ ...state("r-combined"), effective: [] }));
+    await vi.waitFor(() => expect(revision()).toBe("r-combined"));
+  });
+
+  describe("timeline write operations and conflict handling (#37328 Slice 3)", () => {
+    const timelineState = (
+      rev = "rev-tl-1",
+      opts?: {
+        adopted?: boolean;
+        digest?: string;
+        overrides?: NonNullable<PublicPlacements["layout"]["timeline"]>["overrides"];
+        effective?: PublicPlacements["effective_timeline"];
+        protectedUndo?: PublicPlacements["protected_undo"];
+      },
+    ): PublicPlacements => {
+      const base = state(rev, [], opts?.digest ?? "tl-digest-1");
+      return {
+        ...base,
+        layout: {
+          ...base.layout,
+          timeline: {
+            adopted: opts?.adopted ?? false,
+            baseline: opts?.adopted
+              ? [{
+                  scope: uIPlacementScope("global"),
+                  entries: [
+                    { class_id: "supervision", position: "inside" },
+                    { class_id: "today_briefing", position: "outside" },
+                  ],
+                  initial_disclosure: "collapsed",
+                  grouping: "adjacent",
+                  style: "compact",
+                }]
+              : [],
+            overrides: opts?.overrides ?? [],
+          },
+        },
+        recommendation: {
+          ...base.recommendation,
+          timeline: {
+            catalog: [
+              { class_id: "supervision", hosts: ["web"], default_position: "inside" },
+              { class_id: "today_briefing", hosts: ["web"], default_position: "outside" },
+            ],
+            baseline: [{
+              scope: uIPlacementScope("global"),
+              entries: [
+                { class_id: "supervision", position: "inside" },
+                { class_id: "today_briefing", position: "outside" },
+              ],
+              initial_disclosure: "collapsed",
+              grouping: "adjacent",
+              style: "compact",
+            }],
+            disclosures: ["collapsed", "expanded"],
+            groupings: ["adjacent", "same_class", "single"],
+            styles: ["compact", "card"],
+          },
+        },
+        effective_timeline: opts?.effective ?? [{
+          scope: webRegular,
+          entries: [
+            { class_id: "supervision", position: "inside" },
+            { class_id: "today_briefing", position: "outside" },
+          ],
+          initial_disclosure: "collapsed",
+          grouping: "adjacent",
+          style: "compact",
+        }],
+        ...(opts?.protectedUndo ? { protected_undo: opts.protectedUndo } : {}),
+      };
+    };
+
+    async function loadTimeline(base = timelineState()) {
+      const socket = open();
+      socket.push({
+        type: "hello",
+        features: [UI_PLACEMENTS_FEATURE, "ui_placements_timeline_v1"],
+        ui_placements_owner: owner,
+      });
+      reads.at(-1)!.finish(Response.json(base));
+      await vi.waitFor(() => expect(revision()).toBe(base.layout.revision));
+      return socket;
+    }
+
+    it("serializes all 4 timeline ops without injecting target and fills scope only on scoped timeline ops", async () => {
+      const base = timelineState("rev-tl-1", { adopted: true });
+      await loadTimeline(base);
+
+      const ops: UIPlacementEdit[] = [
+        { op: "set_timeline_position", class_id: "today_briefing", position: "inside" },
+        { op: "set_timeline_scene", initial_disclosure: "expanded", grouping: "same_class", style: "card" },
+        { op: "clear_timeline_override", leaf: "position", class_id: "supervision" },
+        { op: "clear_timeline_override", scope: uIPlacementScope("global"), leaf: "style" },
+      ];
+      expect(scopePlacementEdit(ops[0]!, webRegular)).toEqual({
+        op: "set_timeline_position", scope: webRegular, class_id: "today_briefing", position: "inside",
+      });
+
+      const saving = patchPublicUIPlacements({ base, formFactor: "regular", operations: ops });
+      expect(writes).toHaveLength(1);
+      expect(writes[0].url).toBe(`${path}?timeline=1`);
+      expect(sent()).toEqual({
+        owner,
+        revision: "rev-tl-1",
+        operations: [
+          { op: "set_timeline_position", scope: "web:regular", class_id: "today_briefing", position: "inside" },
+          { op: "set_timeline_scene", scope: "web:regular", initial_disclosure: "expanded", grouping: "same_class", style: "card" },
+          { op: "clear_timeline_override", scope: "web:regular", leaf: "position", class_id: "supervision" },
+          { op: "clear_timeline_override", scope: "global", leaf: "style" },
+        ],
+      });
+      for (const wireOp of sent().operations) {
+        expect("target" in wireOp).toBe(false);
+      }
+      writes[0].finish(Response.json({ layout: timelineState("rev-tl-2", { adopted: true }).layout }));
+      expect(await saving).toEqual({ status: "saved", revision: "rev-tl-2" });
+    });
+
+    it("passes adopt_timeline_baseline and undo_grouped_adoption verbatim with preconditions and blocks stale local previews", async () => {
+      const base = timelineState("rev-tl-1", { adopted: false, digest: "tl-digest-1" });
+      await loadTimeline(base);
+
+      const adoptOp = buildAdoptTimelineBaselineEdit(base)!;
+      expect(adoptOp).toEqual({
+        op: "adopt_timeline_baseline",
+        revision: "rev-tl-1",
+        recommendation_digest: "tl-digest-1",
+      });
+      expect(scopePlacementEdit(adoptOp, webRegular)).toEqual(adoptOp);
+
+      const adopting = patchPublicUIPlacements({ base, formFactor: "regular", operations: [adoptOp] });
+      expect(sent()).toEqual({ owner, revision: "rev-tl-1", operations: [adoptOp] });
+      expect("scope" in sent().operations[0]!).toBe(false);
+      expect("target" in sent().operations[0]!).toBe(false);
+
+      const adoptedSnap = timelineState("rev-tl-adopted", {
+        adopted: true,
+        protectedUndo: { revision: uIPlacementRevision("rev-tl-adopted"), scopes: [uIPlacementScope("global")] },
+      });
+      writes[0].finish(Response.json({ layout: adoptedSnap.layout, protected_undo: adoptedSnap.protected_undo }));
+      expect(await adopting).toEqual({ status: "saved", revision: "rev-tl-adopted", undoable: true });
+      reads.at(-1)!.finish(Response.json(adoptedSnap));
+      await vi.waitFor(() => expect(revision()).toBe("rev-tl-adopted"));
+
+      // Stale digest fails before sending a PATCH.
+      const staleDigest = patchPublicUIPlacements({
+        base: adoptedSnap,
+        formFactor: "regular",
+        operations: [{
+          op: "adopt_timeline_baseline",
+          revision: adoptedSnap.layout.revision,
+          recommendation_digest: "old-digest",
+        }],
+      });
+      await vi.waitFor(() => expect(reads.length).toBeGreaterThanOrEqual(3));
+      reads.at(-1)!.finish(Response.json(adoptedSnap));
+      expect(await staleDigest).toEqual({ status: "conflict", reason: "recommendation_conflict", latest: adoptedSnap });
+      expect(writes).toHaveLength(1);
+
+      // Protected undo restores the pre-adoption image using the same owner & revision.
+      const undoing = patchPublicUIPlacements({
+        base: adoptedSnap,
+        formFactor: "regular",
+        operations: [{ op: "undo_grouped_adoption", revision: adoptedSnap.layout.revision }],
+      });
+      expect(writes).toHaveLength(2);
+      expect(sent(1)).toEqual({
+        owner,
+        revision: "rev-tl-adopted",
+        operations: [{ op: "undo_grouped_adoption", revision: "rev-tl-adopted" }],
+      });
+      writes[1].finish(Response.json({ layout: timelineState("rev-tl-undone", { adopted: false }).layout }));
+      expect(await undoing).toEqual({ status: "saved", revision: "rev-tl-undone" });
+    });
+
+    it("replays unrelated timeline 409 conflicts once and fails closed on concurrent timeline edits or baseline adoptions", async () => {
+      const base = timelineState("rev-tl-1", { adopted: true });
+      await loadTimeline(base);
+
+      // Unrelated edit on another scope (macos:regular) -> replays once safely.
+      const saving = patchPublicUIPlacements({
+        base,
+        formFactor: "regular",
+        operations: [{ op: "set_timeline_position", class_id: "today_briefing", position: "inside" }],
+      });
+      writes[0].finish(reject("revision_conflict"));
+      await vi.waitFor(() => expect(reads).toHaveLength(2));
+      reads[1].finish(Response.json(timelineState("rev-tl-other", {
+        adopted: true,
+        overrides: [{ scope: macRegular, entries: [{ class_id: "today_briefing", position: "inside" }] }],
+      })));
+      await vi.waitFor(() => expect(writes).toHaveLength(2));
+      expect(sent(1).revision).toBe("rev-tl-other");
+      writes[1].finish(Response.json({ layout: timelineState("rev-tl-saved", { adopted: true }).layout }));
+      expect(await saving).toEqual({ status: "saved", revision: "rev-tl-saved" });
+      reads.at(-1)!.finish(Response.json(timelineState("rev-tl-saved", { adopted: true })));
+      await vi.waitFor(() => expect(revision()).toBe("rev-tl-saved"));
+
+      // Conflicting edit on the same class/scope -> does NOT replay.
+      const base2 = publicPlacementsSnapshot()!;
+      const conflict = patchPublicUIPlacements({
+        base: base2,
+        formFactor: "regular",
+        operations: [{ op: "set_timeline_position", class_id: "today_briefing", position: "inside" }],
+      });
+      writes[2].finish(reject("revision_conflict"));
+      await vi.waitFor(() => expect(reads).toHaveLength(4));
+      const latestConflict = timelineState("rev-tl-conflict", {
+        adopted: true,
+        overrides: [{ scope: webRegular, entries: [{ class_id: "today_briefing", position: "outside" }] }],
+      });
+      reads[3].finish(Response.json(latestConflict));
+      expect(await conflict).toEqual({ status: "conflict", reason: "revision_conflict", latest: latestConflict });
+      expect(writes).toHaveLength(3);
+
+      // adopt_timeline_baseline never auto-replays after 409 even if unrelated scope changed.
+      const adoptConflict = patchPublicUIPlacements({
+        base: latestConflict,
+        formFactor: "regular",
+        operations: [buildAdoptTimelineBaselineEdit(latestConflict)!],
+      });
+      writes[3].finish(reject("revision_conflict"));
+      await vi.waitFor(() => expect(reads).toHaveLength(5));
+      const latestOther = timelineState("rev-tl-other-2", { adopted: true });
+      reads[4].finish(Response.json(latestOther));
+      expect(await adoptConflict).toEqual({ status: "conflict", reason: "revision_conflict", latest: latestOther });
+      expect(writes).toHaveLength(4);
+    });
+
+    it("builds exact-scope clear_timeline_override batches for overridden classes and scene leaves", () => {
+      const snap = timelineState("rev-tl-reset", {
+        adopted: true,
+        overrides: [
+          {
+            scope: webRegular,
+            entries: [
+              { class_id: "supervision", position: "outside" },
+              { class_id: "today_briefing", position: "inside" },
+            ],
+            initial_disclosure: "expanded",
+            grouping: "single",
+            style: "card",
+          },
+          {
+            scope: uIPlacementScope("global"),
+            style: "card",
+          },
+        ],
+      });
+      expect(buildResetTimelineScopeOps(snap, webRegular)).toEqual([
+        { op: "clear_timeline_override", scope: webRegular, leaf: "position", class_id: "supervision" },
+        { op: "clear_timeline_override", scope: webRegular, leaf: "position", class_id: "today_briefing" },
+        { op: "clear_timeline_override", scope: webRegular, leaf: "initial_disclosure" },
+        { op: "clear_timeline_override", scope: webRegular, leaf: "grouping" },
+        { op: "clear_timeline_override", scope: webRegular, leaf: "style" },
+      ]);
+      expect(buildResetTimelineScopeOps(snap, uIPlacementScope("global"))).toEqual([
+        { op: "clear_timeline_override", scope: uIPlacementScope("global"), leaf: "style" },
+      ]);
+    });
+  });
+
+  describe("server-resolved public reads (ui_placements_resolved_v1, #42204)", () => {
+    const entryView = "ui_placements_entry_presentation_v1";
+    const resolvedFeature = "ui_placements_resolved_v1";
+
+    function resolvedBucket(tasksVis: "pinned" | "more" | "hidden", source: "released" | "adopted" | "override"): UIPlacementResolvedBucket {
+      return {
+        scope: webRegular,
+        region_id,
+        count_rule: "overflow",
+        limit: 4,
+        entries: [
+          { id: tasks, visibility: tasksVis, source },
+          { id: search, visibility: "more", source: "adopted" },
+        ],
+      };
+    }
+
+    it("requests resolved=web on GET only with entry presentation + ui_placements_resolved_v1, keeps PATCH clean, preserves resolved, and partitions caches", async () => {
+      const socket = open();
+      const announce = (...features: string[]) =>
+        socket.push({ type: "hello", features, ui_placements_owner: owner });
+
+      // 1. ui_placements_resolved_v1 WITHOUT entry_presentation_v1 must NOT append resolved=web.
+      announce(UI_PLACEMENTS_FEATURE, resolvedFeature);
+      expect(reads).toHaveLength(1);
+      expect(reads[0].url).toBe(path);
+      const plain = state("r-plain");
+      reads[0].finish(Response.json({ ...plain, resolved: [resolvedBucket("pinned", "released")] }));
+      await vi.waitFor(() => expect(revision()).toBe("r-plain"));
+      expect(publicPlacementsSnapshot()?.resolved).toBeUndefined();
+
+      // 2. entry_presentation_v1 WITHOUT ui_placements_resolved_v1 keeps the existing URL unchanged.
+      announce(UI_PLACEMENTS_FEATURE, entryView);
+      expect(reads).toHaveLength(2);
+      expect(reads[1].url).toBe(`${path}?view=${entryView}`);
+      const effWithoutResolved = [bucket(webRegular, { entries: [{ id: tasks, binding, visibility: "pinned" }] })];
+      reads[1].finish(Response.json({
+        ...state("r-entry-only"),
+        effective: effWithoutResolved,
+        resolved: [resolvedBucket("hidden", "override")],
+      }));
+      await vi.waitFor(() => expect(revision()).toBe("r-entry-only"));
+      expect(publicPlacementsSnapshot()?.resolved).toBeUndefined();
+
+      // 3. entry_presentation_v1 + ui_placements_resolved_v1 appends resolved=web on GET and preserves resolved.
+      announce(UI_PLACEMENTS_FEATURE, entryView, resolvedFeature);
+      expect(publicPlacementsSnapshot()).toBeUndefined(); // cache is partitioned from non-resolved view
+      expect(reads).toHaveLength(3);
+      expect(reads[2].url).toBe(`${path}?view=${entryView}&resolved=web`);
+      const initialResolved = [resolvedBucket("pinned", "adopted")];
+      reads[2].finish(Response.json({
+        ...state("r-resolved-1"),
+        effective: effWithoutResolved,
+        resolved: initialResolved,
+      }));
+      await vi.waitFor(() => expect(revision()).toBe("r-resolved-1"));
+      const snapV1 = publicPlacementsSnapshot()!;
+      expect(snapV1.resolved).toEqual(initialResolved);
+
+      // 4. PATCH does NOT carry resolved=web, while the post-write canonical GET re-requests resolved=web and refreshes resolved.
+      const spec = releasedSpecFromDefaults(region_id, "overflow", [tasks, search], {
+        [tasks]: "pinned",
+        [search]: "more",
+      });
+      expect(resolveRegionPlacements(snapV1, "regular", spec)).toMatchObject({
+        fromServerResolved: true,
+        visibility: { [tasks]: "pinned", [search]: "more" },
+      });
+
+      const saving = edit(snapV1, [hide]);
+      expect(writes).toHaveLength(1);
+      expect(writes[0].url).toBe(`${path}?view=${entryView}`);
+      writes[0].finish(response("r-resolved-2"));
+      expect(await saving).toEqual({ status: "saved", revision: "r-resolved-2" });
+
+      expect(reads).toHaveLength(4);
+      expect(reads[3].url).toBe(`${path}?view=${entryView}&resolved=web`);
+      const updatedResolved = [resolvedBucket("hidden", "override")];
+      reads[3].finish(Response.json({
+        ...state("r-resolved-2", [bucket(webRegular, { entries: [{ id: tasks, visibility: "hidden" }] })]),
+        effective: [bucket(webRegular, { entries: [{ id: tasks, binding, visibility: "hidden" }, { id: search, binding, visibility: "more" }] })],
+        resolved: updatedResolved,
+      }));
+      await vi.waitFor(() => expect(revision()).toBe("r-resolved-2"));
+      const snapV2 = publicPlacementsSnapshot()!;
+      expect(snapV2.resolved).toEqual(updatedResolved);
+      expect(resolveRegionPlacements(snapV2, "regular", spec)).toMatchObject({
+        fromServerResolved: true,
+        visibility: { [tasks]: "hidden", [search]: "more" },
+      });
+
+      // 5. Downgrading away from ui_placements_resolved_v1 restores the non-resolved cached snapshot without leaking resolved.
+      announce(UI_PLACEMENTS_FEATURE, entryView);
+      expect(publicPlacementsSnapshot()?.layout.revision).toBe("r-entry-only");
+      expect(publicPlacementsSnapshot()?.resolved).toBeUndefined();
+      expect(reads).toHaveLength(5);
+      expect(reads[4].url).toBe(`${path}?view=${entryView}`);
+
+      // Re-upgrading restores the partitioned resolved cache entry immediately before the fresh GET finishes.
+      announce(UI_PLACEMENTS_FEATURE, entryView, resolvedFeature);
+      expect(publicPlacementsSnapshot()?.layout.revision).toBe("r-resolved-2");
+      expect(publicPlacementsSnapshot()?.resolved).toEqual(updatedResolved);
+    });
   });
 });

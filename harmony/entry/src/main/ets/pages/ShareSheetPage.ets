@@ -2,9 +2,7 @@ import { common, UIExtensionContentSession } from '@kit.AbilityKit';
 import { LengthMetrics } from '@kit.ArkUI';
 import { util } from '@kit.ArkTS';
 import { systemShare } from '@kit.ShareKit';
-import type { ShareRecordInput } from '../core/SharePayload';
 import type {
-  ShareDraftMode,
   ShareExtensionPayload,
   ShareExtensionState,
   ShareMediaItem,
@@ -13,25 +11,21 @@ import type {
 import {
   buildDefaultShareTargets,
   buildShareHandoffEnvelope,
-  canDispatchConfirmedSend,
   createInitialShareExtensionState,
+  hydrateSharePayloadFromSerializedJson,
   mergeSharePrefill,
-  normalizeShareExtensionPayload,
-  setShareExtensionConfirmArmed,
-  setShareExtensionMode
+  normalizeShareExtensionPayload
 } from '../core/ShareExtensionFlow';
 import { Colors } from '../design/Colors';
 import { PersonaSectionLabel, PersonaStatusPill } from '../design/NormalizedPrimitives';
 import type { PersonaStatusTone } from '../design/NormalizedPrimitives';
+import { formatCount } from '../core/LocalePluralize';
 import { Strings, tr } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
-import { Wire } from '../models/Wire';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { ShareExtensionPreFill, ShareLaunchBridge } from '../platform/ShareExtensionPreFill';
-import { loadShareTargetsFromLocalStore, stageShareHandoff } from '../platform/ShareHandoffStore';
-import { HeadlessHubService } from '../xiaoyi/HeadlessHubService';
-import { XiaoYiRuntimeContext } from '../xiaoyi/XiaoYiRuntimeContext';
+import { cancelShareHandoff, loadShareTargetsFromLocalStore, stageShareHandoff } from '../platform/ShareHandoffStore';
 
 interface ShareEntityChip {
   key: string;
@@ -65,10 +59,13 @@ struct ShareSheetPage {
   private alive: boolean = true;
   private preFillSeq: number = 0;
   private userEditedDraft: boolean = false;
+  private withdrawalToken: string = '';
   private lastProgrammaticDraft: string = '';
+  private terminating: boolean = false;
 
   aboutToAppear(): void {
     this.alive = true;
+    this.terminating = false;
     try {
       const host = this.getUIContext().getHostContext() as common.UIExtensionContext | undefined;
       this.hostContext = host;
@@ -80,21 +77,23 @@ struct ShareSheetPage {
       }
     } catch (_) {}
 
-    const storage = this.getUIContext().getSharedLocalStorage();
-    if (storage) {
-      this.session = storage.get<UIExtensionContentSession>('shareSession');
-      this.bridge = storage.get<ShareLaunchBridge>('shareLaunchBridge');
-      const initialJson = this.bridge?.payloadJson || storage.get<string>('sharePayloadJson') || '';
-      if (initialJson) {
-        this.applyPayloadJson(initialJson);
+    try {
+      const storage = this.getUIContext().getSharedLocalStorage();
+      if (storage) {
+        this.session = storage.get<UIExtensionContentSession>('shareSession');
+        this.bridge = storage.get<ShareLaunchBridge>('shareLaunchBridge');
+        const initialJson = this.bridge?.payloadJson || storage.get<string>('sharePayloadJson') || '';
+        if (initialJson) {
+          this.applyPayloadJson(initialJson);
+        }
+        if (this.bridge) {
+          this.bridge.subscribe((updatedJson: string): void => {
+            if (!this.alive) return;
+            this.applyPayloadJson(updatedJson);
+          });
+        }
       }
-      if (this.bridge) {
-        this.bridge.subscribe((updatedJson: string): void => {
-          if (!this.alive) return;
-          this.applyPayloadJson(updatedJson);
-        });
-      }
-    }
+    } catch (_) {}
 
     if (this.hostContext) {
       loadShareTargetsFromLocalStore(this.hostContext).then((targets: ShareTargetOption[]): void => {
@@ -128,27 +127,17 @@ struct ShareSheetPage {
     this.bridge?.unsubscribe();
     this.bridge = undefined;
     this.session = undefined;
+    const pendingToken = this.withdrawalToken;
+    const host = this.hostContext;
+    if (pendingToken && host) {
+      this.withdrawalToken = '';
+      cancelShareHandoff(host, pendingToken).catch((): void => {});
+    }
   }
 
   private applyPayloadJson(rawJson: string): void {
-    const parsed = Wire.parse(rawJson);
-    const title = Wire.text(parsed, 'title');
-    const text = Wire.text(parsed, 'text');
-    const url = Wire.text(parsed, 'url');
-    const mediaUris = Wire.strings(parsed, 'mediaUris');
-    const records: ShareRecordInput[] = [];
-    if (title || text || url) {
-      const textRecord: ShareRecordInput = { title: title, content: text, uri: url };
-      records.push(textRecord);
-    }
-    for (let i = 0; i < mediaUris.length; i++) {
-      const mediaRecord: ShareRecordInput = { uri: mediaUris[i], title: title };
-      records.push(mediaRecord);
-    }
-    const payload = normalizeShareExtensionPayload(records, url);
-    const prevMode = this.shareState.mode;
+    const payload = hydrateSharePayloadFromSerializedJson(rawJson);
     const prevTargetId = this.shareState.selectedTargetId;
-    const prevArmed = this.shareState.confirmSendArmed;
     const nextState = createInitialShareExtensionState(
       payload,
       this.shareState.targets,
@@ -157,7 +146,7 @@ struct ShareSheetPage {
     );
     this.shareState = {
       payload: nextState.payload,
-      mode: prevMode,
+      mode: 'draft',
       targets: nextState.targets,
       selectedTargetId: prevTargetId || nextState.selectedTargetId,
       draftText: this.userEditedDraft ? this.draftInput : nextState.draftText,
@@ -170,7 +159,7 @@ struct ShareSheetPage {
       ocrText: nextState.ocrText,
       ocrApplied: nextState.ocrApplied,
       ocrSupported: nextState.ocrSupported,
-      confirmSendArmed: prevMode === 'send' ? prevArmed : false,
+      confirmSendArmed: false,
       autoSend: false
     };
     if (!this.userEditedDraft) {
@@ -219,10 +208,15 @@ struct ShareSheetPage {
           this.statusMessage = tr('share_ext_ocr_unsupported');
           this.statusIsWarning = true;
         } else if (merged.ocrText.length > 0) {
-          this.statusMessage = tr('share_ext_ocr_done_chars').replace('{count}', String(merged.ocrText.length));
+          this.statusMessage = formatCount(tr, 'share_ext_ocr_done_chars_one', 'share_ext_ocr_done_chars', merged.ocrText.length);
         } else if (payloadSnapshot.mediaItems.length > 0) {
           this.statusMessage = tr('share_ext_ocr_done_no_text');
         }
+      }
+    } catch (_) {
+      if (this.alive && seq === this.preFillSeq && runOcr) {
+        this.statusMessage = tr('share_ext_ocr_done_no_text');
+        this.statusIsWarning = true;
       }
     } finally {
       if (this.alive && seq === this.preFillSeq) this.extracting = false;
@@ -269,30 +263,6 @@ struct ShareSheetPage {
     return tr('share_ext_media_badge_many').replace('{count}', String(count));
   }
 
-  private selectMode(mode: ShareDraftMode): void {
-    Haptics.selection();
-    this.statusMessage = '';
-    this.statusIsWarning = false;
-    this.shareState = setShareExtensionMode({
-      payload: this.shareState.payload,
-      mode: this.shareState.mode,
-      targets: this.shareState.targets,
-      selectedTargetId: this.shareState.selectedTargetId,
-      draftText: this.draftInput,
-      todoTitle: this.shareState.todoTitle,
-      dueDate: this.shareState.dueDate,
-      dueAt: this.shareState.dueAt,
-      location: this.shareState.location,
-      urls: this.shareState.urls,
-      emails: this.shareState.emails,
-      ocrText: this.shareState.ocrText,
-      ocrApplied: this.shareState.ocrApplied,
-      ocrSupported: this.shareState.ocrSupported,
-      confirmSendArmed: this.shareState.confirmSendArmed,
-      autoSend: false
-    }, mode);
-  }
-
   private selectTarget(targetId: string): void {
     Haptics.selection();
     this.shareState = {
@@ -320,9 +290,7 @@ struct ShareSheetPage {
     return target.profileId ? tr('share_ext_target_assistant_sub') : tr('share_ext_target_stage_sub');
   }
 
-  private terminateSession(completed: boolean): void {
-    const sess = this.session;
-    if (!sess) return;
+  private finishTerminateSession(sess: UIExtensionContentSession, completed: boolean): void {
     let code = completed ? 1 : 0;
     try {
       if (canIUse('SystemCapability.Collaboration.SystemShare')) {
@@ -338,16 +306,54 @@ struct ShareSheetPage {
     }
   }
 
-  private async openPersonaWithStagedHandoff(forceDraftMode: boolean = false): Promise<void> {
+  private terminateSession(completed: boolean): void {
+    if (this.terminating) return;
+    const sess = this.session;
+    if (!sess) return;
+    this.terminating = true;
+    const pendingToken = this.withdrawalToken;
+    const host = this.hostContext;
+    if (!completed && pendingToken && host) {
+      this.withdrawalToken = '';
+      cancelShareHandoff(host, pendingToken)
+        .then((outcome: string): void => {
+          this.finishTerminateSession(sess, outcome === 'delivered');
+        })
+        .catch((): void => {
+          this.finishTerminateSession(sess, false);
+        });
+      return;
+    }
+    this.finishTerminateSession(sess, completed);
+  }
+
+  private async withdrawLaunch(host: common.UIExtensionContext, token: string): Promise<boolean> {
+    const outcome = await cancelShareHandoff(host, token);
+    this.withdrawalToken = outcome === 'retry' ? token : '';
+    if (!this.alive) return false;
+    if (outcome === 'delivered') {
+      this.terminateSession(true);
+      return false;
+    }
+    if (outcome === 'retry') {
+      this.statusMessage = tr('share_ext_stage_failed');
+      this.statusIsWarning = true;
+      return false;
+    }
+    return true;
+  }
+
+  private async openPersonaWithStagedHandoff(): Promise<void> {
     const host = this.hostContext;
     if (!host) {
       this.terminateSession(false);
       return;
     }
+    if (this.withdrawalToken && !await this.withdrawLaunch(host, this.withdrawalToken)) return;
     const token = util.generateRandomUUID().toLowerCase();
     const stateToStage: ShareExtensionState = {
       payload: this.shareState.payload,
-      mode: forceDraftMode ? 'draft' : this.shareState.mode,
+      mode: 'draft',
       targets: this.shareState.targets,
       selectedTargetId: this.shareState.selectedTargetId,
       draftText: this.draftInput,
@@ -364,7 +370,16 @@ struct ShareSheetPage {
       autoSend: false
     };
     const envelope = buildShareHandoffEnvelope(stateToStage, token, Date.now());
-    await stageShareHandoff(host, envelope);
+    const staged = await stageShareHandoff(host, envelope);
+    if (!this.alive) {
+      if (staged) await this.withdrawLaunch(host, token);
+      return;
+    }
+    if (!staged) {
+      this.statusMessage = tr('share_ext_stage_failed');
+      this.statusIsWarning = true;
+      return;
+    }
 
     const bundleName: string = host.applicationInfo ? host.applicationInfo.name : '';
     try {
@@ -377,7 +392,13 @@ struct ShareSheetPage {
           personaShareHandoffToken: token
         }
       });
-    } catch (_) {}
+    } catch (_) {
+      if (await this.withdrawLaunch(host, token)) {
+        this.statusMessage = tr('share_ext_stage_failed');
+        this.statusIsWarning = true;
+      }
+      return;
+    }
     this.terminateSession(true);
   }
 
@@ -394,96 +415,19 @@ struct ShareSheetPage {
     this.statusIsWarning = false;
 
     try {
-      if (this.shareState.mode === 'send') {
-        if (!canDispatchConfirmedSend(this.shareState, true)) {
-          this.statusMessage = tr('share_ext_confirm_send_warning');
-          this.statusIsWarning = true;
-          return;
-        }
-        const host = this.hostContext;
-        if (host) {
-          const target = this.shareState.targets.find((t: ShareTargetOption): boolean => t.id === this.shareState.selectedTargetId) ||
-            this.shareState.targets[0];
-          const hub = new HeadlessHubService(host);
-          try {
-            const clientMsgId = util.generateRandomUUID().toLowerCase();
-            await hub.sendShareMessage(
-              trimmedDraft,
-              target?.profileId || '',
-              target?.managerId || undefined,
-              target?.machineId || '',
-              target?.sessionId || '',
-              clientMsgId
-            );
-            Haptics.success();
-            this.terminateSession(true);
-            return;
-          } catch (error) {
-            this.statusMessage = XiaoYiRuntimeContext.formatError(error as Error) || tr('share_ext_send_fallback_staged');
-            this.statusIsWarning = true;
-            await this.openPersonaWithStagedHandoff(true);
-            return;
-          } finally {
-            await hub.close();
-          }
-        }
+      await this.openPersonaWithStagedHandoff();
+    } catch (_) {
+      if (this.alive) {
+        this.statusMessage = tr('share_ext_stage_failed');
+        this.statusIsWarning = true;
       }
-      await this.openPersonaWithStagedHandoff(false);
     } finally {
       if (this.alive) this.submitting = false;
     }
   }
 
-  private primaryButtonLabel(): string {
-    if (this.submitting && this.shareState.mode === 'send') {
-      return tr('share_ext_action_sending');
-    }
-    if (this.shareState.mode === 'send' && this.shareState.confirmSendArmed) {
-      return tr('share_ext_action_send_now');
-    }
-    return tr('share_ext_action_open_persona');
-  }
-
   private primaryButtonEnabled(): boolean {
-    if (this.submitting) return false;
-    if (this.shareState.mode === 'send') {
-      const candidate: ShareExtensionState = {
-        payload: this.shareState.payload,
-        mode: this.shareState.mode,
-        targets: this.shareState.targets,
-        selectedTargetId: this.shareState.selectedTargetId,
-        draftText: this.draftInput,
-        todoTitle: this.shareState.todoTitle,
-        dueDate: this.shareState.dueDate,
-        dueAt: this.shareState.dueAt,
-        location: this.shareState.location,
-        urls: this.shareState.urls,
-        emails: this.shareState.emails,
-        ocrText: this.shareState.ocrText,
-        ocrApplied: this.shareState.ocrApplied,
-        ocrSupported: this.shareState.ocrSupported,
-        confirmSendArmed: this.shareState.confirmSendArmed,
-        autoSend: false
-      };
-      return canDispatchConfirmedSend(candidate, true);
-    }
-    return this.draftInput.trim().length > 0 || this.shareState.payload.hasContent;
-  }
-
-  @Builder modeChip(mode: ShareDraftMode, label: string, testId: string) {
-    Button(label, { type: ButtonType.Capsule })
-      .constraintSize({ minHeight: Tokens.controlBar })
-      .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
-      .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-      .minFontScale(Tokens.typeMinScale('caption'))
-      .maxFontScale(Tokens.typeMaxScale('caption'))
-      .fontWeight(this.shareState.mode === mode ? FontWeight.Medium : FontWeight.Regular)
-      .backgroundColor(this.shareState.mode === mode ? Colors.action : Colors.control)
-      .fontColor(this.shareState.mode === mode ? Colors.onAction : Colors.ink)
-      .onClick(() => {
-        this.selectMode(mode);
-      })
-      .id(testId)
+    return !this.submitting && (this.draftInput.trim().length > 0 || this.shareState.payload.hasContent);
   }
 
   build() {
@@ -590,7 +534,7 @@ struct ShareSheetPage {
             }
 
             if (this.shareState.payload.rejectedUris.length > 0) {
-              Text(tr('share_ext_rejected_uri_notice').replace('{count}', String(this.shareState.payload.rejectedUris.length)))
+              Text(formatCount(tr, 'share_ext_rejected_uri_notice_one', 'share_ext_rejected_uri_notice_other', this.shareState.payload.rejectedUris.length))
                 .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('caption'))
                 .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -709,53 +653,6 @@ struct ShareSheetPage {
             }, (target: ShareTargetOption) => target.id)
           }.width('100%')
 
-          PersonaSectionLabel({ text: tr('share_ext_mode_section') })
-
-          Flex({
-            wrap: FlexWrap.Wrap,
-            alignItems: ItemAlign.Center,
-            alignContent: FlexAlign.Center,
-            space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) }
-          }) {
-            this.modeChip('draft', tr('share_ext_mode_draft'), 'share.ext.mode.draft')
-            this.modeChip('todo', tr('share_ext_mode_todo'), 'share.ext.mode.todo')
-            this.modeChip('send', tr('share_ext_mode_send'), 'share.ext.mode.send')
-          }.width('100%')
-
-          if (this.shareState.mode === 'send') {
-            Row({ space: Tokens.spaceS }) {
-              Column({ space: Tokens.spaceXxs }) {
-                Text(tr('share_ext_confirm_send_toggle'))
-                  .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
-                  .minFontScale(Tokens.typeMinScale('secondary'))
-                  .maxFontScale(Tokens.typeMaxScale('secondary'))
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(Colors.ink)
-                  .width('100%')
-                Text(tr('share_ext_confirm_send_warning'))
-                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-                  .minFontScale(Tokens.typeMinScale('caption'))
-                  .maxFontScale(Tokens.typeMaxScale('caption'))
-                  .fontColor(Colors.needs)
-                  .width('100%')
-              }
-              .layoutWeight(1)
-              .alignItems(HorizontalAlign.Start)
-
-              Toggle({ type: ToggleType.Switch, isOn: this.shareState.confirmSendArmed })
-                .accessibilityText(tr('share_ext_confirm_send_toggle_a11y'))
-                .onChange((isOn: boolean): void => {
-                  Haptics.selection();
-                  this.shareState = setShareExtensionConfirmArmed(this.shareState, isOn);
-                })
-                .id('share.ext.confirm_send_toggle')
-            }
-            .width('100%')
-            .padding(Tokens.spaceM)
-            .backgroundColor(Colors.needsWash)
-            .borderRadius(Tokens.radiusCard)
-            .alignItems(VerticalAlign.Center)
-          }
         }
         .width('100%')
         .padding({ left: Tokens.spaceL, right: Tokens.spaceL, top: Tokens.spaceM, bottom: Tokens.spaceL })
@@ -788,7 +685,7 @@ struct ShareSheetPage {
           })
           .id('share.ext.cancel')
 
-        Button(this.primaryButtonLabel(), { type: ButtonType.Capsule })
+        Button(tr('share_ext_action_open_persona'), { type: ButtonType.Capsule })
           .constraintSize({ minHeight: Tokens.controlBar })
           .padding({ left: Tokens.spaceL, right: Tokens.spaceL })
           .fontSize(Tokens.typeSize('buttonPrimary', this.env.isCompactSlab))

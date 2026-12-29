@@ -33,7 +33,7 @@ func TestInboxLinkFollowsContinuation(t *testing.T) {
 	a := supervisedTodo(t, s, "核查会话关联")
 	b := supervisedTodo(t, s, "发版后核对补绑")
 	closeTodo(t, s, a.ID)
-	continuesTask(s, b.ID, a.ID)
+	continuesTask(t, s, b.ID, a.ID)
 	it := heldItem(s, a.ID)
 	s.superviseInbox(context.Background(), []*InboxItem{it}, nil)
 	if got := linkOf(s, it); got != b.ID {
@@ -57,12 +57,11 @@ func TestInboxLinkFollowsContinuationQuietly(t *testing.T) {
 	a := supervisedTodo(t, s, "核查会话关联")
 	b := supervisedTodo(t, s, "发版后核对补绑")
 	closeTodo(t, s, a.ID)
-	continuesTask(s, b.ID, a.ID)
+	continuesTask(t, s, b.ID, a.ID)
 	it := heldItem(s, a.ID)
-	s.inbox.mu.Lock()
-	_, it.Agent.signaled = receivedSince(it, 0, false) // as loading a stored item leaves it (inboxBook.stored)
-	it.Agent.signaledOf = it.Last
-	s.inbox.mu.Unlock()
+	s.inbox.Hold()
+	it.Agent.SignalUpTo(it.Count, it.Last) // as loading a stored item leaves it (inboxBook.stored)
+	s.inbox.Release()
 	s.superviseInbox(context.Background(), []*InboxItem{it}, nil)
 	if got := linkOf(s, it); got != b.ID || storedLink(t, st, it.ID) != b.ID {
 		t.Fatalf("linked to %q (stored %q), want %q", got, storedLink(t, st, it.ID), b.ID)
@@ -83,14 +82,14 @@ func TestInboxSignalWaitsForAnOpenTask(t *testing.T) {
 	if g, ok := pendingInbox(s, a.ID); ok {
 		t.Fatalf("signal for the closed task: %+v", g)
 	}
-	s.inbox.mu.Lock()
-	cursor := it.Agent.signaledOf
-	s.inbox.mu.Unlock()
+	s.inbox.Hold()
+	_, cursor := it.Agent.Signaled()
+	s.inbox.Release()
 	if cursor != "" || linkOf(s, it) != a.ID {
 		t.Fatalf("cursor %q, link %q: the message was counted as told", cursor, linkOf(s, it))
 	}
 	b := supervisedTodo(t, s, "发版后核对补绑")
-	continuesTask(s, b.ID, a.ID)
+	continuesTask(t, s, b.ID, a.ID)
 	s.superviseInbox(context.Background(), []*InboxItem{it}, nil)
 	if g, ok := pendingInbox(s, b.ID); !ok || g.Inbox.Item != it.ID {
 		t.Fatalf("the waiting message did not reach the continuing task: %+v %v", g, ok)
@@ -113,16 +112,16 @@ func TestCurrentTaskOf(t *testing.T) {
 	a, b, c := todo("A"), todo("B"), todo("C")
 	closeTodo(t, s, a)
 	closeTodo(t, s, b)
-	continuesTask(s, b, a)
-	continuesTask(s, c, b)
+	continuesTask(t, s, b, a)
+	continuesTask(t, s, c, b)
 	if got, ok := s.currentTaskOf(a); !ok || got != c {
 		t.Fatalf("A→B→C: %q %v, want %q", got, ok, c)
 	}
 
 	x, y, z := todo("X"), todo("Y"), todo("Z")
 	closeTodo(t, s, x)
-	continuesTask(s, y, x)
-	continuesTask(s, z, x)
+	continuesTask(t, s, y, x)
+	continuesTask(t, s, z, x)
 	if got, ok := s.currentTaskOf(x); ok || got != "" {
 		t.Fatalf("two continuing tasks: %q %v", got, ok)
 	}
@@ -135,8 +134,8 @@ func TestCurrentTaskOf(t *testing.T) {
 	p, q := todo("P"), todo("Q")
 	closeTodo(t, s, p)
 	closeTodo(t, s, q)
-	continuesTask(s, q, p)
-	continuesTask(s, p, q)
+	continuesTask(t, s, q, p)
+	continuesTask(t, s, p, q)
 	done := make(chan struct{})
 	go func() { s.currentTaskOf(p); close(done) }()
 	select {
@@ -168,9 +167,9 @@ func TestInboxJudgeRelinksAClosedTask(t *testing.T) {
 	in.setModel(model)
 	it := actionItem("lark:f1:12", time.Now())
 	it.Agent = &InboxAgent{State: AgentDrafted, MachineID: "server", SessionID: "handling-1", Of: "11", TodoID: a.ID}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[it.ID] = it
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[it.ID] = it
+	h.Service.inbox.Release()
 	h.Service.handPass(ctx)
 	if len(calls()) != 1 || linkOf(s, it) != a.ID {
 		t.Fatalf("closed-task judge: calls=%d linked=%q, want 1 call and unchanged %q", len(calls()), linkOf(s, it), a.ID)
@@ -184,12 +183,12 @@ func TestHandledInboxItemFollowsContinuation(t *testing.T) {
 	a := supervisedTodo(t, s, "核查会话关联")
 	b := supervisedTodo(t, s, "发版后核对补绑")
 	closeTodo(t, s, a.ID)
-	continuesTask(s, b.ID, a.ID)
+	continuesTask(t, s, b.ID, a.ID)
 	it := heldItem(s, a.ID)
 	now := time.Now()
-	s.inbox.mu.Lock()
+	s.inbox.Hold()
 	it.DoneAt = &now
-	s.inbox.mu.Unlock()
+	s.inbox.Release()
 	s.linkInboxTaskURLs(context.Background())
 	if got := linkOf(s, it); got != b.ID || storedLink(t, st, it.ID) != b.ID {
 		t.Fatalf("handled item linked to %q (stored %q), want %q", got, storedLink(t, st, it.ID), b.ID)

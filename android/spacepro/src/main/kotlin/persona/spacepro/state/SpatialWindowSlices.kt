@@ -7,6 +7,7 @@ import persona.core.contracts.MetricSample
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.Todo
+import persona.core.contracts.api.ConnectionState
 import persona.spacepro.photo.PendingPhoto
 import persona.spacepro.photo.PhotoFailure
 import persona.spacepro.voice.VoiceOrbState as RecognitionState
@@ -21,7 +22,8 @@ import persona.spacepro.voice.VoiceOrbState as RecognitionState
 internal data class OverviewWindowSlice(
     val connected: Boolean,
     val machines: List<Machine>,
-    val sessions: List<Session>,
+    /** 0-based indices of open to-dos currently in [TodoState.FollowUp], isolating Overview from unrelated session churn. */
+    val openTodoFollowUpIndices: Set<Int> = emptySet(),
     val todos: List<Todo>,
     val tokenUsage: TokenUsageSummary,
     val machineLoads: Map<String, MetricSample>,
@@ -32,6 +34,9 @@ internal data class OverviewWindowSlice(
     val selectedLanguageTag: String,
     val overviewFocusEpoch: Long = 0L,
     val focusExcluded: Boolean = false,
+    val review: GlanceReview? = null,
+    val connectionState: ConnectionState? = null,
+    val hubGeneration: Long = 0L,
 )
 
 internal fun SpatialUiState.toOverviewWindowSlice(): OverviewWindowSlice =
@@ -41,8 +46,8 @@ internal fun SpatialUiState.toOverviewWindowSlice(launchFocusEpoch: Long?): Over
     val excluded = overviewExcludedByFocus || (launchFocusEpoch != null && launchFocusEpoch < overviewFocusEpoch)
     return OverviewWindowSlice(
         connected = !excluded && workspaceMode != WorkspaceMode.Unpaired,
-        machines = if (excluded) emptyList() else machines,
-        sessions = if (excluded) emptyList() else sessions,
+        machines = if (excluded) emptyList() else deduplicatedMachines,
+        openTodoFollowUpIndices = if (excluded) emptySet() else openTodoFollowUpIndices,
         todos = if (excluded) emptyList() else hubParity.todos,
         tokenUsage = if (excluded) TokenUsageSummary() else hubParity.tokenUsage,
         machineLoads = if (excluded || machineTelemetry.metricsUnsupported) emptyMap() else hubParity.machineLoads,
@@ -53,6 +58,9 @@ internal fun SpatialUiState.toOverviewWindowSlice(launchFocusEpoch: Long?): Over
         selectedLanguageTag = selectedLanguageTag,
         overviewFocusEpoch = overviewFocusEpoch,
         focusExcluded = excluded,
+        review = if (excluded) null else glanceReview(),
+        connectionState = if (excluded) null else (workspaceMode as? WorkspaceMode.Live)?.connectionState,
+        hubGeneration = machineTelemetry.hubGeneration,
     )
 }
 
@@ -61,6 +69,7 @@ internal data class RemoteScreenWindowSlice(
     val hasCredentials: Boolean,
     val machinesEmpty: Boolean,
     val boundMachineOffline: Boolean = false,
+    val screenShareOff: Boolean = false,
     val selectedLanguageTag: String,
     val workspaceMode: WorkspaceMode = WorkspaceMode.Unpaired,
     val hubGeneration: Long = 0L,
@@ -75,15 +84,27 @@ internal fun SpatialUiState.toRemoteScreenWindowSlice(
     launchFocusEpoch: Long? = null,
 ): RemoteScreenWindowSlice {
     val demo = workspaceMode == WorkspaceMode.Demo || remoteScreenCredentials?.demoMode == true
-    val effectiveMachineId = boundMachineId ?: activeRemoteScreenMachineId
-    val listedMachine = effectiveMachineId?.let { id -> machines.firstOrNull { it.id == id } }
+    val effectiveMachineId = if (demo) {
+        DemoWindowTargets.resolveRemoteMachine(this, boundMachineId ?: activeRemoteScreenMachineId)?.id
+            ?: boundMachineId ?: activeRemoteScreenMachineId
+    } else {
+        boundMachineId ?: activeRemoteScreenMachineId
+    }
+    val listedMachine = effectiveMachineId?.let { id -> machineById[id] }
     val offline = listedMachine != null && !demo && !listedMachine.online
     val excluded = launchFocusEpoch != null && launchFocusEpoch < remoteScreenFocusEpoch
     return RemoteScreenWindowSlice(
-        target = if (excluded) null else if (boundMachineId != null) remoteScreenTargetFor(boundMachineId) else remoteScreenTarget,
+        target = if (excluded) {
+            null
+        } else if (boundMachineId != null || demo) {
+            effectiveMachineId?.let(::remoteScreenTargetFor)
+        } else {
+            remoteScreenTarget
+        },
         hasCredentials = remoteScreenCredentials != null,
         machinesEmpty = machines.isEmpty(),
         boundMachineOffline = offline,
+        screenShareOff = !screenShareAllowed,
         selectedLanguageTag = selectedLanguageTag,
         workspaceMode = workspaceMode,
         hubGeneration = machineTelemetry.hubGeneration,
@@ -125,6 +146,7 @@ internal data class DetachedAgentWindowSlice(
     val workspaceMode: WorkspaceMode,
     val selectedLanguageTag: String,
     val hubFeatures: Set<String>,
+    val hubModuleFlags: Set<String> = emptySet(),
     val hubGeneration: Long = 0L,
     val demoSessionGens: Set<Long> = emptySet(),
     val detachedFocusEpoch: Long = 0L,
@@ -151,7 +173,6 @@ internal data class DetachedAgentWindowSlice(
     val activeDictationOwner: SpatialDictationOwner? = null,
     val anyInlineDictationActive: Boolean = false,
     val voiceStateForSession: VoiceOrbState?,
-    val terminalSnapshot: TerminalSnapshot?,
     val starredMessages: SpatialStarredMessagesState = SpatialStarredMessagesState(),
     val highlightedTarget: HighlightedMessageTarget? = null,
     val isPinned: Boolean = false,
@@ -195,6 +216,7 @@ internal data class DetachedAgentWindowSlice(
             workspaceMode = workspaceMode,
             selectedLanguageTag = selectedLanguageTag,
             hubFeatures = hubFeatures,
+            hubModuleFlags = hubModuleFlags,
             machines = listOfNotNull(computer),
             sessions = listOfNotNull(session),
             pendingInteractions = scopedPending,
@@ -214,7 +236,6 @@ internal data class DetachedAgentWindowSlice(
             activeDictationSessionKey = if (activeDictationForSession) key else null,
             activeDictationOwner = if (activeDictationForSession) activeDictationOwner else null,
             voiceState = voiceStateForSession ?: VoiceOrbState(),
-            terminalSnapshots = if (key != null && terminalSnapshot != null) mapOf(key to terminalSnapshot) else emptyMap(),
             starredMessages = starredMessages,
             highlightedMessageTarget = highlightedTarget,
             agentLifecycle = SpatialAgentLifecycleState(
@@ -228,6 +249,7 @@ internal data class DetachedAgentWindowSlice(
             ),
             agentModes = agentModes,
             swarmBoard = swarmBoard,
+            machineTelemetry = SpatialMachineTelemetryState(hubGeneration = hubGeneration),
             bannerNotice = bannerNotice,
             approvalReceipt = approvalReceipt,
         )
@@ -235,20 +257,29 @@ internal data class DetachedAgentWindowSlice(
 }
 
 internal fun SpatialUiState.toDetachedAgentWindowSlice(
-    targetKey: SessionKey?,
+    requestedTargetKey: SessionKey?,
     launchFocusEpoch: Long? = null,
 ): DetachedAgentWindowSlice {
     val excluded = launchFocusEpoch != null && launchFocusEpoch < detachedFocusEpoch
+    val targetKey = if (excluded) {
+        null
+    } else {
+        DemoWindowTargets.resolveAgentSession(
+            state = this,
+            requestedMachineId = requestedTargetKey?.machineId,
+            requestedSessionId = requestedTargetKey?.sessionId,
+        ) ?: requestedTargetKey
+    }
     val rawSession = if (excluded) {
         null
     } else {
-        targetKey?.let { key -> sessions.firstOrNull { it.key == key } }
+        targetKey?.let { key -> sessionByKey[key] }
             ?.takeIf { !it.archived && it.key !in agentLifecycle.pendingRemovals }
     }
     val session = rawSession?.let(agentLifecycle::effectiveSession)
-    val computer = session?.let { s -> machines.firstOrNull { it.id == s.machineId } }
-    val pending = if (!excluded && targetKey != null) actionableInteractions.filter { it.sessionKey == targetKey } else emptyList()
-    val hasAnyPending = !excluded && targetKey != null && pendingInteractions.any { it.sessionKey == targetKey }
+    val computer = session?.let { s -> machineById[s.machineId] }
+    val pending = if (!excluded && targetKey != null) actionableBySession[targetKey].orEmpty() else emptyList()
+    val hasAnyPending = !excluded && targetKey != null && targetKey in rawPendingSessionKeys
     val pendingIds = pending.mapTo(HashSet(pending.size)) { it.id }
     val pendingOccurrenceKeys = pending.mapTo(HashSet(pending.size)) {
         persona.core.domain.tasks.SessionReviewPresentation.occurrenceKey(it)
@@ -266,6 +297,7 @@ internal fun SpatialUiState.toDetachedAgentWindowSlice(
         workspaceMode = workspaceMode,
         selectedLanguageTag = selectedLanguageTag,
         hubFeatures = hubFeatures,
+        hubModuleFlags = hubModuleFlags,
         hubGeneration = machineTelemetry.hubGeneration,
         demoSessionGens = demoSessionGens,
         detachedFocusEpoch = detachedFocusEpoch,
@@ -304,14 +336,13 @@ internal fun SpatialUiState.toDetachedAgentWindowSlice(
         activeDictationOwner = if (dictatingHere) activeDictationOwner else null,
         anyInlineDictationActive = activeDictationSessionKey != null,
         voiceStateForSession = if (dictatingHere) voiceState else null,
-        terminalSnapshot = targetKey?.let { terminalSnapshots[it] },
         starredMessages = starredMessages.copy(
             refs = if (targetKey != null) starredMessages.refs.filterKeys { it.sessionKey == targetKey } else emptyMap(),
             pendingSources = if (targetKey != null) starredMessages.pendingSources.filterTo(HashSet()) { it.sessionKey == targetKey } else emptySet(),
         ),
         highlightedTarget = highlightedMessageTarget?.takeIf { targetKey != null && it.sessionKey == targetKey },
-        isPinned = session?.let(agentLifecycle::isPinned) ?: false,
-        isMuted = session?.let(agentLifecycle::isMuted) ?: false,
+        isPinned = session?.let(::isSessionPinned) ?: false,
+        isMuted = session?.let(::isSessionMuted) ?: false,
         archivesSupported = agentLifecycle.archivesSupported,
         hasAnyPendingInteraction = hasAnyPending,
         lifecycleBusy = targetKey != null && targetKey in agentLifecycle.busySessionKeys,

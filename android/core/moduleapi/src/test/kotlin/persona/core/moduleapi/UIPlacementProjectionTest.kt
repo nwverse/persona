@@ -24,6 +24,10 @@ import persona.core.contracts.generated.UIPlacementLeaf
 import persona.core.contracts.generated.UIPlacementMoveBefore
 import persona.core.contracts.generated.UIPlacementRecommendation
 import persona.core.contracts.generated.UIPlacementRegionID
+import persona.core.contracts.generated.UIPlacementResolvedBucket
+import persona.core.contracts.generated.UIPlacementResolvedEntry
+import persona.core.contracts.generated.UIPlacementResolvedSource
+import persona.core.contracts.generated.UIPlacementRevision
 import persona.core.contracts.generated.UIPlacementScope
 import persona.core.contracts.generated.UIPlacementSetEntryVariant
 import persona.core.contracts.generated.UIPlacementSetVisibility
@@ -237,6 +241,329 @@ class UIPlacementProjectionTest {
         assertTrue(clears.all { it.target.scope == form.clientScope && it.target.regionId == region.id })
         assertEquals(setOf(links, find), clears.filter { it.leaf == UIPlacementLeaf.Order }.mapNotNull { it.target.id }.toSet())
         assertEquals(setOf(find), clears.filter { it.leaf == UIPlacementLeaf.Visibility }.mapNotNull { it.target.id }.toSet())
+    }
+
+    @Test fun backgroundActivityGlobalTargetAndResetBindTheGlobalScopeOnly() {
+        // Round-1 review gap #1 (P1): core/message.background-activity is one global decision; its target and reset
+        // must bind "global", never android:compact/regular.
+        val bg = UIPlacementID("core/message.background-activity")
+        val bgRegion = UIPlacementRegion(UIPlacementRegionID("core/message.process-blocks"), setOf(bg))
+        val global = UIPlacementScope("global")
+        val catalog = listOf(UIPlacementBucket(global, bgRegion.id, entries = listOf(
+            UIPlacementEntry(bg, UIPlacementBinding(hosts = listOf("android")), UIPlacementVisibility.Hidden))))
+        val pinnedGlobal = UIPlacementBucket(global, bgRegion.id, entries = listOf(
+            UIPlacementEntry(bg, visibility = UIPlacementVisibility.Pinned)))
+        val preview = UIPlacementSnapshot(
+            UIPlacementLayout(revision = UIPlacementRevision("r"), baseline = catalog, overrides = listOf(pinnedGlobal)),
+            UIPlacementRecommendation("digest", catalog),
+        )
+
+        val target = requireNotNull(preview.globalVisibilityTarget(bgRegion, bg))
+        assertEquals(UIPlacementTarget(global, bgRegion.id, bg), target.target)
+        assertTrue(target.hasOverride)
+        val set = target.change(UIPlacementVisibility.Hidden).patch(preview).operations.single() as UIPlacementSetVisibility
+        assertEquals(global, set.target.scope)
+        assertEquals(UIPlacementVisibility.Hidden, set.visibility)
+
+        val clears = requireNotNull(preview.restoreGlobalRegion(bgRegion)).patch(preview).operations
+            .map { it as UIPlacementClearOverride }
+        assertEquals(listOf(UIPlacementClearOverride(
+            target = UIPlacementTarget(global, bgRegion.id, bg), leaf = UIPlacementLeaf.Visibility)),
+            clears)
+
+        // A historical android:compact override alone still drives the effective value, so the global target now
+        // reports an override and its edit must clear the narrow leaf atomically instead of leaving it shadowing.
+        val compactOnly = preview.copy(layout = preview.layout.copy(overrides = listOf(
+            UIPlacementBucket(UIPlacementScope("android:compact"), bgRegion.id, entries = listOf(
+                UIPlacementEntry(bg, visibility = UIPlacementVisibility.Pinned))))))
+        val compactTarget = requireNotNull(compactOnly.globalVisibilityTarget(bgRegion, bg))
+        assertEquals(global, compactTarget.target.scope)
+        assertTrue(compactTarget.hasOverride)
+        val compactWrite = compactTarget.change(UIPlacementVisibility.Hidden).patch(compactOnly)
+        assertEquals(
+            listOf(
+                UIPlacementSetVisibility(target = UIPlacementTarget(global, bgRegion.id, bg),
+                    visibility = UIPlacementVisibility.Hidden),
+                UIPlacementClearOverride(target = UIPlacementTarget(UIPlacementScope("android:compact"), bgRegion.id, bg),
+                    leaf = UIPlacementLeaf.Visibility),
+            ),
+            compactWrite.operations,
+        )
+        // The global reset is non-null even without a global bucket and clears the legacy narrow leaf.
+        val compactReset = requireNotNull(compactOnly.restoreGlobalRegion(bgRegion)).patch(compactOnly)
+        assertEquals(
+            listOf(UIPlacementClearOverride(
+                target = UIPlacementTarget(UIPlacementScope("android:compact"), bgRegion.id, bg),
+                leaf = UIPlacementLeaf.Visibility)),
+            compactReset.operations,
+        )
+    }
+
+    @Test fun backgroundActivityGlobalWriteAndResetAtomicallyClearAllLegacyWindowScopes() {
+        // Round-2 review gap #1 (P1): legacy compact/regular (shared and android client) overrides outrank a global
+        // write in project(). The global PATCH must clear every such narrow visibility leaf in the SAME atomic patch,
+        // and the committed receipt (narrow leaves gone, global set) must project the new global value immediately.
+        val bg = UIPlacementID("core/message.background-activity")
+        val bgRegion = UIPlacementRegion(UIPlacementRegionID("core/message.process-blocks"), setOf(bg))
+        val global = UIPlacementScope("global")
+        val narrowScopes = listOf(
+            UIPlacementScope("compact"), UIPlacementScope("android:compact"),
+            UIPlacementScope("regular"), UIPlacementScope("android:regular"),
+        )
+        val catalog = listOf(UIPlacementBucket(global, bgRegion.id, entries = listOf(
+            UIPlacementEntry(bg, UIPlacementBinding(hosts = listOf("android")), UIPlacementVisibility.Hidden))))
+        val legacyOverrides = narrowScopes.map { scope ->
+            UIPlacementBucket(scope, bgRegion.id, entries = listOf(
+                UIPlacementEntry(bg, visibility = UIPlacementVisibility.Pinned)))
+        }
+        val preview = UIPlacementSnapshot(
+            UIPlacementLayout(revision = UIPlacementRevision("r"), baseline = catalog, overrides = legacyOverrides),
+            UIPlacementRecommendation("digest", catalog),
+        )
+
+        // Before the fix the narrow layers win for both window forms.
+        assertEquals(UIPlacementVisibility.Pinned, preview.project(bgRegion, UIPlacementFormFactor.Compact).entries.single().visibility)
+        assertEquals(UIPlacementVisibility.Pinned, preview.project(bgRegion, UIPlacementFormFactor.Regular).entries.single().visibility)
+
+        val target = requireNotNull(preview.globalVisibilityTarget(bgRegion, bg))
+        assertTrue(target.hasOverride)
+
+        // A global switch is one patch carrying the global set plus every narrow clear.
+        val writePatch = target.change(UIPlacementVisibility.Hidden).patch(preview)
+        assertEquals(preview.layout.revision, writePatch.revision)
+        val writeOps = writePatch.operations
+        assertTrue(writeOps.contains(UIPlacementSetVisibility(
+            target = UIPlacementTarget(global, bgRegion.id, bg), visibility = UIPlacementVisibility.Hidden)))
+        for (scope in narrowScopes) {
+            assertTrue("missing atomic clear for $scope", writeOps.contains(UIPlacementClearOverride(
+                target = UIPlacementTarget(scope, bgRegion.id, bg), leaf = UIPlacementLeaf.Visibility)))
+        }
+
+        // The server commits the batch and returns its stored layout as the receipt; model that receipt by dropping
+        // the cleared narrow visibility leaves and keeping the global Hidden value. It must project Hidden on both forms.
+        val receiptAfterWrite = preview.copy(layout = preview.layout.copy(overrides = listOf(
+            UIPlacementBucket(global, bgRegion.id, entries = listOf(
+                UIPlacementEntry(bg, visibility = UIPlacementVisibility.Hidden))))))
+        assertEquals(UIPlacementVisibility.Hidden, receiptAfterWrite.project(bgRegion, UIPlacementFormFactor.Compact).entries.single().visibility)
+        assertEquals(UIPlacementVisibility.Hidden, receiptAfterWrite.project(bgRegion, UIPlacementFormFactor.Regular).entries.single().visibility)
+
+        // A global reset with both a global and legacy override clears the global leaf and every narrow leaf together.
+        val globalPinned = UIPlacementBucket(global, bgRegion.id, entries = listOf(
+            UIPlacementEntry(bg, visibility = UIPlacementVisibility.Pinned)))
+        val withGlobal = preview.copy(layout = preview.layout.copy(overrides = listOf(globalPinned) + legacyOverrides))
+        val resetOps = requireNotNull(withGlobal.restoreGlobalRegion(bgRegion)).patch(withGlobal).operations
+        assertTrue(resetOps.contains(UIPlacementClearOverride(
+            target = UIPlacementTarget(global, bgRegion.id, bg), leaf = UIPlacementLeaf.Visibility)))
+        for (scope in narrowScopes) {
+            assertTrue("missing reset clear for $scope", resetOps.contains(UIPlacementClearOverride(
+                target = UIPlacementTarget(scope, bgRegion.id, bg), leaf = UIPlacementLeaf.Visibility)))
+        }
+
+        // The reset receipt removes all override buckets; the catalog baseline (Hidden) then wins on both forms.
+        val receiptAfterReset = withGlobal.copy(layout = withGlobal.layout.copy(overrides = emptyList()))
+        assertEquals(UIPlacementVisibility.Hidden, receiptAfterReset.project(bgRegion, UIPlacementFormFactor.Compact).entries.single().visibility)
+        assertEquals(UIPlacementVisibility.Hidden, receiptAfterReset.project(bgRegion, UIPlacementFormFactor.Regular).entries.single().visibility)
+    }
+
+    @Test fun replaysSharedResolvedFixtureForAndroidIncludingMountsAndCountRules() {
+        val resolveCases = JsonCodec.parseToJsonElement(
+            File(System.getProperty("persona.repo.root"), "spec/fixtures/ui-placements/resolve.json").readText(),
+        ).jsonObject.getValue("cases").jsonArray.map { it.jsonObject }
+        val androidFixture = resolveCases.single {
+            it.getValue("input").jsonObject.getValue("host").jsonPrimitive.content == "android"
+        }
+        val resolvedBuckets = androidFixture.getValue("expected").jsonObject.getValue("resolved").jsonArray.map {
+            JsonCodec.decodeFromJsonElement(
+                persona.core.contracts.generated.UIPlacementResolvedBucket.serializer(),
+                it,
+            )
+        }
+        val snapshot = UIPlacementSnapshot(
+            layout = UIPlacementLayout(revision = UIPlacementRevision("r1")),
+            recommendation = UIPlacementRecommendation(digest = "d1"),
+            resolved = resolvedBuckets,
+            entryPresentation = true,
+            resolvedSupported = true,
+        )
+        val copy = UIPlacementID("core/message.copy")
+        val promote = UIPlacementID("core/message.promote-side-question")
+        val quickRegion = UIPlacementRegion(
+            id = UIPlacementRegionID("core/message.actions"),
+            entries = linkedSetOf(copy, promote),
+            mount = persona.core.contracts.generated.UIPlacementMountID("quick_actions"),
+        )
+        val quickProjection = snapshot.project(quickRegion, UIPlacementFormFactor.Compact)
+        assertEquals(persona.core.contracts.generated.UIPlacementCountRule.Overflow, quickProjection.countRule)
+        assertEquals(4, quickProjection.limit)
+        assertEquals(listOf(copy), quickProjection.entries.map { it.id })
+        assertEquals(UIPlacementVisibility.Pinned, quickProjection.entries.single().visibility)
+
+        val menuRegion = UIPlacementRegion(
+            id = UIPlacementRegionID("core/message.actions"),
+            entries = linkedSetOf(copy, promote),
+            mount = persona.core.contracts.generated.UIPlacementMountID("context_menu"),
+        )
+        val menuProjection = snapshot.project(menuRegion, UIPlacementFormFactor.Regular)
+        assertEquals(persona.core.contracts.generated.UIPlacementCountRule.None, menuProjection.countRule)
+        assertEquals(null, menuProjection.limit)
+        assertEquals(listOf(copy, promote), menuProjection.entries.map { it.id })
+        assertEquals(
+            listOf(UIPlacementVisibility.Pinned, UIPlacementVisibility.Hidden),
+            menuProjection.entries.map { it.visibility },
+        )
+    }
+
+    @Test fun fallbackMergesShippedReleasedDefaultsWithEffectiveWithoutActivatingDormantChoices() {
+        val form = UIPlacementFormFactor.Compact
+        val shipped = UIPlacementRegion(
+            id = region.id,
+            entries = linkedSetOf(find, links, voice),
+            nativeVisibility = mapOf(
+                find to UIPlacementVisibility.Pinned,
+                links to UIPlacementVisibility.More,
+                voice to UIPlacementVisibility.Hidden,
+            ),
+        )
+        val effectiveBucket = UIPlacementBucket(
+            scope = form.clientScope,
+            regionId = region.id,
+            entries = listOf(
+                // Adopted override for `find` moves it to More; `links` is unadopted and stays at released More;
+                // `voice` has a dormant choice with no binding and must NOT activate.
+                UIPlacementEntry(find, UIPlacementBinding(hosts = listOf("android")), UIPlacementVisibility.More),
+                UIPlacementEntry(voice, binding = null, visibility = UIPlacementVisibility.Pinned),
+            ),
+            limit = 2,
+        )
+        val snapshot = UIPlacementSnapshot(
+            layout = UIPlacementLayout(revision = UIPlacementRevision("r1")),
+            recommendation = UIPlacementRecommendation(digest = "d1"),
+            effective = listOf(effectiveBucket),
+            resolved = null,
+        )
+        val projection = snapshot.project(shipped, form)
+        assertEquals(listOf(find, links, voice), projection.entries.map { it.id })
+        assertEquals(UIPlacementVisibility.More, projection.entries[0].visibility)
+        assertEquals(UIPlacementVisibility.More, projection.entries[1].visibility)
+        assertEquals(UIPlacementVisibility.Hidden, projection.entries[2].visibility)
+        assertEquals(2, projection.limit)
+    }
+
+    @Test fun applyLimitHonorsDeclaredCountRules() {
+        val items = listOf("a", "b", "c", "d")
+        fun projection(rule: persona.core.contracts.generated.UIPlacementCountRule, limit: Int?) =
+            UIPlacementProjection(emptyList(), limit, null, emptyList(), emptyMap(), countRule = rule)
+
+        assertEquals(listOf("a", "b"), projection(persona.core.contracts.generated.UIPlacementCountRule.Overflow, 2).applyLimit(items, room = 4))
+        assertEquals(emptyList<String>(), projection(persona.core.contracts.generated.UIPlacementCountRule.Overflow, 0).applyLimit(items, room = 4))
+        assertEquals(listOf("a", "b"), projection(persona.core.contracts.generated.UIPlacementCountRule.Truncate, 2).applyLimit(items, room = 4))
+        assertEquals(emptyList<String>(), projection(persona.core.contracts.generated.UIPlacementCountRule.Truncate, 0).applyLimit(items, room = 4))
+        assertEquals(listOf("a", "b", "c", "d"), projection(persona.core.contracts.generated.UIPlacementCountRule.None, 1).applyLimit(items, room = 4))
+        assertEquals(listOf("a", "b", "c", "d"), projection(persona.core.contracts.generated.UIPlacementCountRule.Content, 0).applyLimit(items, room = 4))
+        assertEquals(listOf("a", "b", "c", "d"), projection(persona.core.contracts.generated.UIPlacementCountRule.Content, 1).applyLimit(items, room = 4))
+        assertEquals(listOf("a", "b", "c", "d"), projection(persona.core.contracts.generated.UIPlacementCountRule.ProtectedTotal, 0).applyLimit(items, room = 4))
+        assertEquals(listOf("a", "b", "c"), projection(persona.core.contracts.generated.UIPlacementCountRule.ProtectedTotal, 3).applyLimit(items, room = 4))
+    }
+
+    @Test fun resolvedAllReleasedLeavesExplicitOrdersEmptyAndIgnoresDormantOrders() {
+        val form = UIPlacementFormFactor.Compact
+        val resolvedBucket = UIPlacementResolvedBucket(
+            scope = form.clientScope,
+            regionId = region.id,
+            countRule = persona.core.contracts.generated.UIPlacementCountRule.Overflow,
+            entries = listOf(
+                UIPlacementResolvedEntry(voice, UIPlacementVisibility.More, source = UIPlacementResolvedSource.Released),
+                UIPlacementResolvedEntry(links, UIPlacementVisibility.More, source = UIPlacementResolvedSource.Released),
+                UIPlacementResolvedEntry(find, UIPlacementVisibility.Pinned, source = UIPlacementResolvedSource.Released),
+            ),
+        )
+        // Even if a dormant override carries an order for unbound (released) entries, it must not activate.
+        val snapshot = UIPlacementSnapshot(
+            layout = UIPlacementLayout(
+                revision = UIPlacementRevision("r1"),
+                overrides = listOf(UIPlacementBucket(form.clientScope, region.id, order = listOf(voice, find))),
+            ),
+            recommendation = UIPlacementRecommendation(digest = "d1"),
+            resolved = listOf(resolvedBucket),
+            resolvedSupported = true,
+        )
+        val projection = snapshot.project(region, form)
+        assertFalse(projection.orders(find))
+        assertFalse(projection.orders(links))
+        assertFalse(projection.orders(voice))
+        assertEquals(listOf(find, links, voice), projection.order(listOf(find, links, voice)) { it })
+        assertEquals(listOf(voice, links, find), projection.order(listOf(voice, links, find)) { it })
+    }
+
+    @Test fun resolvedAndEffectivePathsApplyExplicitLayoutOrderLayersIdentically() {
+        val form = UIPlacementFormFactor.Compact
+        val fourth = UIPlacementID("core/conversation.new-action")
+        val boundEntries = listOf(
+            UIPlacementEntry(links, UIPlacementBinding(hosts = listOf("android")), UIPlacementVisibility.Pinned),
+            UIPlacementEntry(find, UIPlacementBinding(hosts = listOf("android")), UIPlacementVisibility.Pinned),
+            UIPlacementEntry(fourth, UIPlacementBinding(hosts = listOf("android")), UIPlacementVisibility.More),
+            UIPlacementEntry(voice, UIPlacementBinding(hosts = listOf("android")), UIPlacementVisibility.More),
+        )
+        val resolvedBucket = UIPlacementResolvedBucket(
+            scope = form.clientScope,
+            regionId = region.id,
+            countRule = persona.core.contracts.generated.UIPlacementCountRule.Overflow,
+            entries = listOf(
+                UIPlacementResolvedEntry(links, UIPlacementVisibility.Pinned, source = UIPlacementResolvedSource.Override),
+                UIPlacementResolvedEntry(find, UIPlacementVisibility.Pinned, source = UIPlacementResolvedSource.Adopted),
+                UIPlacementResolvedEntry(fourth, UIPlacementVisibility.More, source = UIPlacementResolvedSource.Override),
+                UIPlacementResolvedEntry(voice, UIPlacementVisibility.More, source = UIPlacementResolvedSource.Adopted),
+            ),
+        )
+        val effectiveBucket = UIPlacementBucket(
+            scope = form.clientScope,
+            regionId = region.id,
+            entries = boundEntries,
+            order = null,
+        )
+        val withoutResolved = UIPlacementSnapshot(
+            layout = UIPlacementLayout(
+                revision = UIPlacementRevision("r2"),
+                baseline = listOf(
+                    UIPlacementBucket(UIPlacementScope("global"), region.id, entries = boundEntries, order = listOf(links, find)),
+                ),
+                overrides = listOf(
+                    UIPlacementBucket(form.clientScope, region.id, order = listOf(fourth, voice)),
+                ),
+            ),
+            recommendation = UIPlacementRecommendation(
+                digest = "d2",
+                baseline = listOf(UIPlacementBucket(UIPlacementScope("global"), region.id, entries = boundEntries)),
+            ),
+            effective = listOf(effectiveBucket),
+            resolved = null,
+        )
+        val withResolved = withoutResolved.copy(resolved = listOf(resolvedBucket), resolvedSupported = true)
+
+        val unranked = UIPlacementID("core/conversation.unranked")
+        val native = listOf(find, links, unranked, voice, fourth)
+        val effProj = withoutResolved.project(region, form)
+        val resProj = withResolved.project(region, form)
+        assertEquals(listOf(links, find, unranked, fourth, voice), effProj.order(native) { it })
+        assertEquals(effProj.order(native) { it }, resProj.order(native) { it })
+        for (id in listOf(find, links, voice, fourth)) {
+            assertTrue(effProj.orders(id))
+            assertTrue(resProj.orders(id))
+        }
+
+        // Overlapping layers (global [links, find] + client [fourth, find]) fold sequentially on both paths.
+        val overlapWithout = withoutResolved.copy(
+            layout = withoutResolved.layout.copy(
+                overrides = listOf(UIPlacementBucket(form.clientScope, region.id, order = listOf(fourth, find))),
+            ),
+        )
+        val overlapWith = overlapWithout.copy(resolved = listOf(resolvedBucket), resolvedSupported = true)
+        val overlapInput = listOf(find, voice, links, fourth)
+        val overlapEff = overlapWithout.project(region, form)
+        val overlapRes = overlapWith.project(region, form)
+        assertEquals(overlapEff.order(overlapInput) { it }, overlapRes.order(overlapInput) { it })
+        assertEquals(listOf(links, voice, fourth, find), overlapRes.order(overlapInput) { it })
+        assertFalse(overlapRes.orders(voice))
     }
 
 }

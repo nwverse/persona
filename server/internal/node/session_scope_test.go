@@ -1,10 +1,10 @@
+//go:build !node_shard || node_session
+
 package node
 
 import (
 	"context"
 	"encoding/json"
-	"io"
-	"log"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -15,35 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func scopedTestNode(t *testing.T) *Node {
-	t.Helper()
-	n, home := testNode(t)
-	n.dir = filepath.Join(home, "work-node")
-	n.logger = log.New(io.Discard, "", 0)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
-	scope := filepath.Join(n.dir, "assistant-m-work")
-	claude, codex := filepath.Join(n.dir, "claude"), filepath.Join(n.dir, "codex")
-	for _, p := range []string{scope, claude, codex} {
-		if err := os.MkdirAll(p, 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	t.Setenv("PERSONA_HOME", n.dir)
-	t.Setenv(nodeSessionDirEnv, scope)
-	t.Setenv("CLAUDE_CONFIG_DIR", claude)
-	t.Setenv("CODEX_HOME", codex)
-	var err error
-	n.sessionScope, err = readNodeSessionScope(home, n.dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	n.cdirs, n.codices = newClaudeDirs(), newCodexRegistry()
-	n.configureCodex(proto.CodexConfig{})
-	n.cdirs.scan = func() map[int]procEnv { t.Fatal("scoped node scanned the user's Claude processes"); return nil }
-	n.codices.scan = func() []codexProcess { t.Fatal("scoped node scanned the user's Codex processes"); return nil }
-	return n
-}
 
 func scopeClaudeTranscript(t *testing.T, profile, id, cwd string) string {
 	t.Helper()
@@ -246,7 +217,7 @@ func TestNodeSessionScopePinsMCPEnvironment(t *testing.T) {
 		if guest {
 			n.state.put(id, sessionState{Guest: []string{"ask_user"}})
 		}
-		raw := mcpFlag(t, n.claudeAssistantMCPAndTools(id, n.sessionScope.dir, true), "--mcp-config")
+		raw := mcpFlag(t, n.claudeAssistantMCPAndTools(id, n.sessionScope.dir), "--mcp-config")
 		var config map[string]any
 		if err := json.Unmarshal([]byte(raw), &config); err != nil {
 			t.Fatal(err)
@@ -259,7 +230,7 @@ func TestNodeSessionScopePinsMCPEnvironment(t *testing.T) {
 			}
 		}
 	}
-	config := n.codexAssistantConfig("proc-work", []string{"persona"}, codexThreadOptions{})
+	config := n.codexAssistantConfig("proc-work", codexThreadOptions{})
 	env := config["mcp_servers.persona.env"].(map[string]string)
 	if env["PERSONA_HOME"] != n.dir || env["PERSONA_SESSION_ID"] != "proc-work" {
 		t.Fatalf("Codex MCP environment: %v", env)

@@ -1,3 +1,5 @@
+//go:build !node_shard || node_claude
+
 package node
 
 import (
@@ -7,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -37,7 +40,7 @@ func TestClaudeNativeEnvironmentsWithoutSessions(t *testing.T) {
 	}
 	if a, b, c := rows[0], rows[1], rows[2]; a.Title != "Product research" || b.Title != "Release work" || c.Title != b.Title ||
 		a.SourceID == b.SourceID || b.SourceID != c.SourceID || b.ID == c.ID ||
-		a.SourceID != claudeDesktopEnvironmentID(profile, "account", "first") || a.SourceID != a.ProjectID ||
+		a.SourceID != desktop.EnvironmentID(profile, "account", "first") || a.SourceID != a.ProjectID ||
 		a.Cwd != root || b.Cwd != root || c.Cwd != other || !a.Available || !c.Available {
 		t.Fatalf("native names and root identities = %+v", rows)
 	}
@@ -73,12 +76,12 @@ func TestClaudeNativeEnvironmentMembershipUsesProfileAndAccount(t *testing.T) {
 	}
 	entry := filepath.Join(first, "claude-code-sessions", "account", "org", "local_"+sidA+".json")
 	desktopCatalogJSON(t, entry, map[string]any{"sessionId": "local_" + sidA, "cliSessionId": sidA,
-		"cwd": running, "originCwd": original, "startedFromEnvironmentId": "saved", "title": "Session title"})
+		"cwd": running, "originCwd": original, "startedFromEnvironmentId": "saved", "title": "Session title", "scheduledTaskId": "daily"})
 	line, _ := json.Marshal(map[string]any{"type": "user", "uuid": "u1", "cwd": running, "entrypoint": "claude-desktop",
 		"message": map[string]string{"role": "user", "content": "Synthetic request"}})
 	writeTranscript(t, home, running, sidA, time.Now(), string(line), `{"type":"custom-title","customTitle":"Session title"}`)
-	index := readClaudeDesktopIndex(home)
-	wantID := claudeDesktopEnvironmentID(first, "account", "saved")
+	index := desktop.ReadIndex(home)
+	wantID := desktop.EnvironmentID(first, "account", "saved")
 	if got := index.About[sidA].Environment; got != wantID {
 		t.Fatalf("native membership = %q, want %q", got, wantID)
 	}
@@ -86,13 +89,13 @@ func TestClaudeNativeEnvironmentMembershipUsesProfileAndAccount(t *testing.T) {
 		var rows []proto.Session
 		if live {
 			n.state.put(sidA, sessionState{Launcher: "claude", Cwd: running})
-			rows = n.claudeSessions([]claudeProc{{SessionID: sidA, Kind: "interactive", Entrypoint: "claude-desktop", Cwd: running, Status: "busy"}}, nil, nil)
+			rows = n.claudeSessions([]claudeProc{{SessionID: sidA, Kind: "interactive", Entrypoint: "claude-desktop", Cwd: running, Status: "busy"}}, nil, nil, nil, nil)
 		} else {
 			rows = n.scanOffline()
 		}
 		s := byID(rows)[sidA]
 		if s.SpaceID != wantID || s.SpaceName != "My native project" || s.SpaceKind != proto.SourceClaudeDesktop ||
-			s.RepoRoot != original || s.Cwd != running || s.Title != "Session title" {
+			s.RepoRoot != original || s.Cwd != running || s.Title != "Session title" || !s.AgentIntroduced() {
 			t.Errorf("live=%v native placement = %+v", live, s)
 		}
 	}
@@ -123,8 +126,8 @@ func TestClaudeNativeEnvironmentAndDirectorySessionKeepDistinctProjects(t *testi
 	if len(rows) != 2 || len(errs) != 0 {
 		t.Fatalf("saved environment must not hide an unbound directory project: %+v, %+v", rows, errs)
 	}
-	index := readClaudeDesktopIndex(home)
-	for id, project := range map[string]string{sidA: claudeDesktopEnvironmentID(profile, "account", "saved"), sidB: projectSpace + root} {
+	index := desktop.ReadIndex(home)
+	for id, project := range map[string]string{sidA: desktop.EnvironmentID(profile, "account", "saved"), sidB: projectSpace + root} {
 		s := proto.Session{SessionID: id, Agent: "claude", Cwd: root}
 		n.decorateClaudeDesktop(&s, index, map[string]string{})
 		if s.SpaceID != project {
@@ -159,7 +162,7 @@ func TestClaudeNativeEnvironmentFailureKeepsSessionDiscovery(t *testing.T) {
 	if len(rows) != 1 || sources != 1 || len(errs) != 1 || rows[0].Cwd != root || rows[0].SourceID != projectSpace+realPath(root) {
 		t.Fatalf("corrupt mirror must preserve directory discovery: %+v, %d, %+v", rows, sources, errs)
 	}
-	if !readClaudeDesktopIndex(home).Visible[sidA] {
+	if !desktop.ReadIndex(home).Visible[sidA] {
 		t.Fatal("invalid optional environment membership hid a readable session")
 	}
 }

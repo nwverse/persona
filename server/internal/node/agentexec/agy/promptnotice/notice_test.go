@@ -1,0 +1,365 @@
+package promptnotice
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"pgregory.net/rapid"
+)
+
+func TestPlannerFailureClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name, status, errText, content string
+		want                           Failure
+	}{
+		{"status error", "ERROR", "", "", Failure{kind: FailureError, text: "Error"}},
+		{"cortex status error with content", "CORTEX_STEP_STATUS_ERROR", "", "generation failed", Failure{kind: FailureError, text: "generation failed"}},
+		{"error field on done", "DONE", "response encountered a generation error", "", Failure{kind: FailureError, text: "response encountered a generation error"}},
+		{"empty cancellation", "CANCELED", "", " \t", Failure{kind: FailureCancelled}},
+		{"cancelled with output", "CANCELLED", "", "partial", Failure{}},
+		{"cancelled status", "CORTEX_STEP_STATUS_CANCELLED", "Cancelled request", "", Failure{kind: FailureCancelled}},
+		{"interrupted text", "ERROR", "The stream was interrupted. Please continue the task you were working on.", "", Failure{kind: FailureInterrupted}},
+		{"normal step", "DONE", "", "Finished.", Failure{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := PlannerFailure(tc.status, tc.errText, tc.content); got != tc.want {
+				t.Fatalf("PlannerFailure() = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCortexPrefixedErrorStepHelpers(t *testing.T) {
+	for _, typ := range []string{"ERROR_MESSAGE", "CORTEX_STEP_TYPE_ERROR_MESSAGE"} {
+		if !InterruptedErrorStep(typ, "CORTEX_STEP_STATUS_ERROR", "The stream was interrupted.", "") {
+			t.Errorf("InterruptedErrorStep(%q) = false, want true", typ)
+		}
+		if !CancelledErrorStep(typ, "CORTEX_STEP_STATUS_CANCELLED") {
+			t.Errorf("CancelledErrorStep(%q) = false, want true", typ)
+		}
+	}
+	if !CancelledErrorStep("CORTEX_STEP_TYPE_PLANNER_RESPONSE", "CORTEX_STEP_STATUS_CANCELED") {
+		t.Error("CancelledErrorStep(CORTEX_STEP_TYPE_PLANNER_RESPONSE) = false, want true")
+	}
+	if InterruptedErrorStep("CORTEX_STEP_TYPE_PLANNER_RESPONSE", "ERROR", "The stream was interrupted.", "") {
+		t.Error("InterruptedErrorStep(PLANNER_RESPONSE) = true, want false")
+	}
+}
+
+func TestRenderedStatus(t *testing.T) {
+	for _, tc := range []struct {
+		status, want string
+	}{
+		{"ERROR", "ERROR"},
+		{"CORTEX_STEP_STATUS_ERROR", "ERROR"},
+		{" error ", "ERROR"},
+		{"CANCELLED", "CANCELLED"},
+		{"CANCELED", "CANCELLED"},
+		{"CORTEX_STEP_STATUS_CANCELLED", "CANCELLED"},
+		{"CORTEX_STEP_STATUS_CANCELED", "CANCELLED"},
+		{"RUNNING", ""},
+		{"DONE", ""},
+		{"", ""},
+	} {
+		if got := RenderedStatus(tc.status); got != tc.want {
+			t.Fatalf("RenderedStatus(%q) = %q, want %q", tc.status, got, tc.want)
+		}
+	}
+}
+
+func TestComparableTextAndDigest(t *testing.T) {
+	if got := ComparableText("/plan  Check <attached_images>\n/tmp/a.png\n</attached_images>\n"); got != "Check" {
+		t.Fatalf("ComparableText() = %q", got)
+	}
+	if PromptTextHash("Check") != "9d60841e0a7891df0fd55b24d5c883a5d92ae544808675c2ec84537c12589c49" {
+		t.Fatalf("PromptTextHash changed: %s", PromptTextHash("Check"))
+	}
+}
+
+func TestReadAndMatchPersistedNotice(t *testing.T) {
+	dir := t.TempDir()
+	ts := "2026-01-01T00:00:05Z"
+	receipt := Receipt{
+		input:     2,
+		startedAt: float64(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli()),
+		textHash:  PromptTextHash("Check the result."),
+		notice: Notice{
+			text: "API Error: Verification Required", ts: ts,
+			err: &Error{turnError: "Verification Required", turnErrorKind: "user"},
+		},
+	}
+	raw := map[string]any{"version": 1, "notices": []any{map[string]any{
+		"input": receipt.input, "startedAt": receipt.startedAt, "textHash": receipt.textHash,
+		"notice": map[string]any{"text": receipt.notice.text, "ts": receipt.notice.ts,
+			"error": map[string]any{"turn_error": "Verification Required", "turn_error_kind": "user"}},
+	}}}
+	data, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, FileName), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if Stat(root) == nil {
+		t.Fatal("Stat() missed the receipt file")
+	}
+	receipts := Read(root)
+	if len(receipts) != 1 {
+		t.Fatalf("Read() = %+v", receipts)
+	}
+	index := NewIndex(receipts)
+	created := "2026-01-01T00:00:01Z"
+	match := index.Match(2, created, "Check the result.")
+	if match == nil || match.Text() != "API Error: Verification Required" || match.Err() == nil ||
+		match.Err().TurnErrorKind() != "user" {
+		t.Fatalf("Match() = %+v", match)
+	}
+	if index.Match(1, created, "Check the result.") != nil {
+		t.Fatal("Match() ignored the input ordinal")
+	}
+	if index.Match(2, created, "Another prompt") != nil {
+		t.Fatal("Match() ignored the prompt digest")
+	}
+	if index.Match(2, "2026-01-01T00:00:06Z", "Check the result.") != nil {
+		t.Fatal("Match() ignored the notice timestamp")
+	}
+
+	// A symlinked receipt file is not a regular file and is never read.
+	linkDir := t.TempDir()
+	if err := os.Symlink(filepath.Join(dir, FileName), filepath.Join(linkDir, FileName)); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	linkRoot, err := os.OpenRoot(linkDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer linkRoot.Close()
+	if Stat(linkRoot) != nil || len(Read(linkRoot)) != 0 {
+		t.Fatal("a symlinked receipt file was read")
+	}
+
+	// Too many entries or a damaged root object are refused rather than trusted.
+	many := make([]any, maxReceipts+1)
+	for i := range many {
+		many[i] = raw["notices"].([]any)[0]
+	}
+	for _, value := range []any{
+		map[string]any{"version": 2, "notices": []any{}},
+		map[string]any{"version": 1, "notices": many},
+	} {
+		data, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, FileName), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := Read(root); len(got) != 0 {
+			t.Fatalf("Read() trusted %+v", got)
+		}
+	}
+}
+
+func TestAgyPromptNoticeReadAcceptsCompanionUTF16NoticeTextLimit(t *testing.T) {
+	dir := t.TempDir()
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	write := func(text string) {
+		t.Helper()
+		raw, err := json.Marshal(map[string]any{
+			"version": 1,
+			"notices": []any{map[string]any{
+				"input": 1, "startedAt": float64(at.UnixMilli()), "textHash": PromptTextHash("Check"),
+				"notice": map[string]any{"text": text, "ts": at.Add(time.Second).Format(time.RFC3339)},
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(raw) > maxFileBytes {
+			t.Fatalf("fixture receipt is %d bytes, above the 64 KiB shared limit", len(raw))
+		}
+		if err := os.WriteFile(filepath.Join(dir, FileName), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	cjk := strings.Repeat("中", 16_384) // 16,384 UTF-16 code units, 49,152 UTF-8 bytes (under the 64 KiB file cap)
+	write(cjk)
+	if got := Read(root); len(got) != 1 || got[0].notice.text != cjk {
+		t.Fatalf("Read() rejected a valid 16,384-UTF-16-unit CJK notice: got %d receipts", len(got))
+	}
+	write(cjk + "中") // 16,385 UTF-16 code units
+	if got := Read(root); len(got) != 0 {
+		t.Fatalf("Read() accepted a notice over 16,384 UTF-16 code units: %d receipts", len(got))
+	}
+	multibyte := strings.Repeat("中", 6000) // 18,000 UTF-8 bytes but only 6,000 UTF-16 code units
+	write(multibyte)
+	if got := Read(root); len(got) != 1 || got[0].notice.text != multibyte {
+		t.Fatalf("Read() rejected a valid multibyte notice by UTF-8 byte length: got %d receipts", len(got))
+	}
+	emoji := strings.Repeat("😀", 8192) // 16,384 UTF-16 code units (2 each), 32,768 UTF-8 bytes
+	write(emoji)
+	if got := Read(root); len(got) != 1 || got[0].notice.text != emoji {
+		t.Fatalf("Read() rejected a valid surrogate-pair notice: got %d receipts", len(got))
+	}
+	write(strings.Repeat("😀", 8193))
+	if got := Read(root); len(got) != 0 {
+		t.Fatalf("Read() accepted a surrogate-pair notice over 16,384 UTF-16 code units: %d receipts", len(got))
+	}
+}
+
+func TestAgyPromptNoticeMixStepHashChangesWithNotice(t *testing.T) {
+	base := [32]byte{1, 2, 3}
+	a := Notice{text: "API Error: first", ts: "2026-01-01T00:00:05Z"}
+	b := Notice{text: "API Error: second", ts: "2026-01-01T00:00:05Z"}
+	ha, hb := a.MixStepHash(base), b.MixStepHash(base)
+	if ha == base || hb == base || ha == hb {
+		t.Fatalf("MixStepHash did not separate base and changed notices: base=%x a=%x b=%x", base, ha, hb)
+	}
+	if a.MixStepHash(base) != ha {
+		t.Fatal("MixStepHash is not deterministic")
+	}
+}
+
+func TestNoticeAndErrorNilReceivers(t *testing.T) {
+	var nilErr *Error
+	if nilErr.TurnError() != "" || nilErr.TurnErrorKind() != "" || nilErr.TurnErrorCode() != "" ||
+		nilErr.TurnErrorResetsAt() != "" || nilErr.TurnErrorAfterWork() || nilErr.TurnErrorResumes() {
+		t.Fatal("nil *Error accessors must return zero values")
+	}
+	var nilNotice *Notice
+	if nilNotice.Text() != "" || nilNotice.TS() != "" || nilNotice.Err() != nil {
+		t.Fatal("nil *Notice accessors must return zero values")
+	}
+}
+
+func TestReadRejectsZeroTimestampAndMatchClonesError(t *testing.T) {
+	dir := t.TempDir()
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	validTS := at.Add(5 * time.Second).Format(time.RFC3339)
+	raw, err := json.Marshal(map[string]any{
+		"version": 1,
+		"notices": []any{
+			map[string]any{
+				"input": 1, "startedAt": float64(at.UnixMilli()), "textHash": PromptTextHash("Check"),
+				"notice": map[string]any{
+					"text":  "API Error: valid",
+					"ts":    validTS,
+					"error": map[string]any{"turn_error": "valid", "turn_error_kind": "user"},
+				},
+			},
+			map[string]any{
+				"input": 1, "startedAt": float64(at.UnixMilli()), "textHash": PromptTextHash("Check"),
+				"notice": map[string]any{
+					"text": "API Error: corrupt zero ts",
+					"ts":   "0001-01-01T00:00:00Z",
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, FileName), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	receipts := Read(root)
+	if len(receipts) != 1 || receipts[0].notice.text != "API Error: valid" {
+		t.Fatalf("Read() = %+v, want only the valid non-zero-timestamp receipt", receipts)
+	}
+	idx := NewIndex(receipts)
+	m1 := idx.Match(1, at.Format(time.RFC3339), "Check")
+	m2 := idx.Match(1, at.Format(time.RFC3339), "Check")
+	if m1 == nil || m2 == nil || m1.Err() == nil || m2.Err() == nil {
+		t.Fatalf("Match() = (%+v, %+v), want both matched with Error", m1, m2)
+	}
+	if m1.Err() == m2.Err() {
+		t.Fatal("Match() returned aliased *Error pointers across calls")
+	}
+}
+
+func TestRapidPromptNoticeReadAndIndexInvariants(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		dir := t.TempDir()
+		at := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		nValid := rapid.IntRange(1, 5).Draw(rt, "nValid")
+		appendZero := rapid.Bool().Draw(rt, "appendZero")
+		var entries []any
+		for i := 1; i <= nValid; i++ {
+			entries = append(entries, map[string]any{
+				"input": i, "startedAt": float64(at.UnixMilli()), "textHash": PromptTextHash("prompt"),
+				"notice": map[string]any{
+					"text":  "error text",
+					"ts":    at.Add(time.Duration(i) * time.Second).Format(time.RFC3339),
+					"error": map[string]any{"turn_error": "e", "turn_error_code": "c"},
+				},
+			})
+			if appendZero {
+				entries = append(entries, map[string]any{
+					"input": i, "startedAt": float64(at.UnixMilli()), "textHash": PromptTextHash("prompt"),
+					"notice": map[string]any{"text": "zero ts", "ts": "0001-01-01T00:00:00Z"},
+				})
+			}
+		}
+		raw, err := json.Marshal(map[string]any{"version": 1, "notices": entries})
+		if err != nil {
+			rt.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, FileName), raw, 0o600); err != nil {
+			rt.Fatal(err)
+		}
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			rt.Fatal(err)
+		}
+		defer root.Close()
+		got := Read(root)
+		if len(got) != nValid {
+			rt.Fatalf("Read() len = %d, want %d", len(got), nValid)
+		}
+		idx := NewIndex(got)
+		for i := 1; i <= nValid; i++ {
+			a := idx.Match(i, at.Format(time.RFC3339), "prompt")
+			b := idx.Match(i, at.Format(time.RFC3339), "prompt")
+			if a == nil || b == nil || a.Err() == nil || b.Err() == nil || a.Err() == b.Err() {
+				rt.Fatalf("input %d match invariant failed: a=%+v b=%+v", i, a, b)
+			}
+		}
+	})
+}
+
+func TestRapidCancelledPlannerFailure(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		status := rapid.SampledFrom([]string{"CANCELLED", " canceled ", "CORTEX_STEP_STATUS_CANCELED", "CORTEX_STEP_STATUS_CANCELLED"}).Draw(t, "status")
+		content := rapid.SampledFrom([]string{"", " \t\n", "partial"}).Draw(t, "content")
+		hasCalls := rapid.Bool().Draw(t, "calls")
+		errText := rapid.SampledFrom([]string{"", "stopped"}).Draw(t, "error")
+		want := Failure{kind: FailureCancelled}
+		if errText == "" && (content == "partial" || hasCalls) {
+			want = Failure{}
+		}
+		if got := PlannerStepFailure(status, errText, content, hasCalls); got != want {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	})
+}

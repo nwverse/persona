@@ -6,7 +6,10 @@ export class NavigationContext {
   row: ResourceRow = new ResourceRow();
   scoped: boolean = false;
   static rowFrom(value: string): ResourceRow {
-    const data = Wire.parse(value), row = new ResourceRow(Wire.text(data, 'id'), Wire.text(data, 'title'), Wire.text(data, 'kind'));
+    if (!value || !value.trimStart().startsWith('{')) return new ResourceRow();
+    let data: Record<string, Object> = {};
+    try { data = Wire.parse(value); } catch (_) { return new ResourceRow(); }
+    const row = new ResourceRow(Wire.text(data, 'id'), Wire.text(data, 'title'), Wire.text(data, 'kind'));
     row.group = Wire.text(data, 'group'); row.manager = Wire.text(data, 'manager'); row.machine = Wire.text(data, 'machine'); row.session = Wire.text(data, 'session');
     row.state = Wire.text(data, 'state'); row.raw = Wire.text(data, 'raw', '{}'); row.path = Wire.text(data, 'path'); row.detail = Wire.text(data, 'detail'); return row;
   }
@@ -35,5 +38,34 @@ export class NavigationContext {
   }
   static destination(row: ResourceRow): string {
     return ['session', 'conversation', 'inbox', 'todo', 'knowledge', 'file', 'todo_source', 'todo_thread'].includes(row.kind) ? row.kind : 'resource';
+  }
+  private static pendingFlushers: Set<() => void> = new Set();
+  static registerPendingFlush(flush: () => void): void {
+    NavigationContext.pendingFlushers.add(flush);
+  }
+  static unregisterPendingFlush(flush: () => void): void {
+    NavigationContext.pendingFlushers.delete(flush);
+  }
+  static flushPendingSaves(): void {
+    const flushers = Array.from(NavigationContext.pendingFlushers.values());
+    for (let i = 0; i < flushers.length; i++) {
+      try {
+        flushers[i]();
+      } catch (err) {
+        console.warn('navigation:flush_failed', err instanceof Error ? err.name : 'error');
+      }
+    }
+  }
+  private static transitionWindowHandler: ((idleTimeoutMs: number) => void) | undefined = undefined;
+  static setTransitionWindowHandler(handler?: (idleTimeoutMs: number) => void): void {
+    NavigationContext.transitionWindowHandler = handler;
+  }
+  static notifyTransitionActivity(idleTimeoutMs: number = 1500): void {
+    if (!NavigationContext.transitionWindowHandler) return;
+    try {
+      NavigationContext.transitionWindowHandler(idleTimeoutMs);
+    } catch (err) {
+      console.warn('navigation:transition_window_failed', err instanceof Error ? err.name : 'error');
+    }
   }
 }

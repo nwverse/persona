@@ -96,7 +96,11 @@ func (h *Manager) takeErrorReport(r wire.ErrorReport, sender string, sources []s
 	if errreport.Normalize(&r, time.Now()) != nil {
 		return false
 	}
-	h.errorScrubber(names).Report(&r)
+	if scrub := h.errorScrubber(names); slices.Contains(ownErrorSources, r.Source) {
+		scrub.OwnReport(&r)
+	} else {
+		scrub.Report(&r)
+	}
 	r.Fingerprint = errreport.Fingerprint(&r)
 	if !p.gate.Admit(&r, sender) {
 		return false
@@ -230,6 +234,27 @@ func (h *Manager) postErrorReports(w http.ResponseWriter, r *http.Request) {
 // appErrorSources are the sources an app may say (not the hub's or the manager's).
 var appErrorSources = []string{wire.ErrorSourceWeb, wire.ErrorSourceAndroid, wire.ErrorSourceIos, wire.ErrorSourceMac,
 	wire.ErrorSourceWatch, wire.ErrorSourceVision}
+
+// ownErrorSources are Persona's own programs. Each says only its own source, on a way no app has (sources above).
+var ownErrorSources = []string{wire.ErrorSourceHub, wire.ErrorSourceManager, wire.ErrorSourceNode}
+
+// nodeErrorReports takes a node's own reports (nodeproto.EventErrorReports): only source node, from that computer,
+// hiding its name besides every computer's.
+func (h *Manager) nodeErrorReports(machine string, params json.RawMessage) {
+	if !h.ErrorReportsOn() {
+		return
+	}
+	var e struct {
+		Reports []wire.ErrorReport `json:"reports"`
+	}
+	if json.Unmarshal(params, &e) != nil || len(e.Reports) > errorReportsMost {
+		return
+	}
+	for _, r := range e.Reports {
+		r.Fingerprint, r.Count, r.ReceivedAt = "", 0, "" // the manager's to set
+		h.takeErrorReport(r, "node:"+machine, []string{wire.ErrorSourceNode}, []string{machine})
+	}
+}
 
 // hubErrorReports takes the hub's own reports (extwire.EventErrorReports).
 func (h *Manager) hubErrorReports(params json.RawMessage) {

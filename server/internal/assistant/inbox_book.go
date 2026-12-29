@@ -1,68 +1,94 @@
 package assistant
 
 import (
-	"cmp"
-	"slices"
+	"context"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/inboxtranslate"
-	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/triagepace"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-// inboxBook is the inbox's state.
+// The unified inbox (docs/assistant/inbox.md) is the manager's: Feishu messages, mail and the connectors' threads in one list,
+// one row per "thing" — the new messages in a chat, a mail thread — not per message and not per chat. The hub reads
+// the sources when a round is due and hands what it read over (InboxCollected); the inbox keeps the items in Postgres
+// (table inbox_items, only it reads and writes it) with their AI triage (inbox_triage.go) and whether the user has
+// dealt with them, answers the /api/v1/inbox… routes the hub relays, and tells the apps {"type":"inbox"} (through the
+// hub, assistantwire.EventInboxChanged) when the list changes.
+
+const (
+	inboxWindow = 7 * 24 * time.Hour // older unread chats / mail are history, not inbox
+	inboxText   = 600                // characters of one message kept for triage
+)
+
+// Item kinds; mail's is package record's.
+const (
+	KindDM      = "dm"      // a person wrote to me
+	KindMention = "mention" // @me / @all in a group
+	KindGroup   = "group"   // new messages in a group I follow (not muted)
+	KindBot     = "bot"     // a bot or app chat
+)
+
+const TierNoise = record.TierNoise // "Noise"; the other triage tiers are package record's (inbox_triage.go)
+
+// InboxTranslation is one translated field of an inbox item, in the wire's shape.
+type InboxTranslation = assistantwire.InboxTranslation
+
+type InboxLark = assistantwire.InboxLark
+
+// Values of InboxLark.ThreadKind.
+const (
+	LarkThreadTopic  = "topic"
+	LarkThreadThread = "thread"
+)
+
+// MailAddress is a mail's sender or recipient.
+type MailAddress = assistantwire.MailAddress
+
+// ownCopy is a copy of *p of its own; nil for nil.
+func ownCopy[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	c := *p
+	return &c
+}
+
+// inboxBook is the Inbox's items with what the flows around them keep. The items, their lock, the saves and the user's
+// rules are the ledger's; what is declared here is guarded as each field says ("under mu" is the ledger's hold), and
+// leaves with the flow that uses it (#43790).
 type inboxBook struct {
-	lang                  func() i18n.Lang // the user's language, for the reasons it writes on items (nil: the default)
-	larkAccount           int              // lark.account (InboxConfig.LarkAccount); zero is primary account 1
-	mu                    sync.Mutex
-	items                 map[string]*InboxItem
-	once                  sync.Once
-	loadMu                sync.Mutex              // one load at a time
-	loaded                atomic.Bool             // what the database keeps was read: until then nothing is taken or written
-	running               sync.Mutex              // one collection applied at a time
-	saving                sync.Mutex              // snapshots and writes in the same order
-	needsYouMu            sync.Mutex              // guards needsYou
-	needsYou              inboxTeller             // the "Needs you" count's teller (tellInboxNeedsYou)
-	scopes                inboxScopeCache         // the extensions' scopes and what each covers, as last read (inbox_scope.go)
-	mark                  map[string]uint64       // bumped on each user parent/done mutation of an id, under mu: a rollback's identity check
-	filing                map[string]*inboxFiling // pending filing ownership, independent of an unrelated parent change
-	epoch                 string                  // the hub's run and its last round applied (InboxRound.Epoch, Seq), under running
-	seq                   uint64
-	triaging              sync.Mutex          // one triage pass at a time (inbox_triage.go)
-	titling               sync.WaitGroup      // merged rows' titles being written (inbox_merge_title.go; tests wait for it)
-	handing               sync.Mutex          // one judge / agent pass at a time (inbox_agent.go)
-	handAgain             atomic.Bool         // a pass is asked for: the goroutine holding handing runs it (handInbox)
-	passHook              func()              // tests: runs as each pass starts
-	waitHook              func()              // tests: replaces the poll sleep while suggestFrom waits for startup
-	workbenchDraftHook    func()              // tests: runs after Workbench generation and before its card item is reloaded
-	onDemandDraftSaveHook func()              // tests: runs after an on-demand draft save attempt, before its failure tombstone
-	translating           sync.Mutex          // one translation pass at a time (inboxtranslate_wire.go)
-	replies               sync.Map            // item id -> *inboxReply: replies to one item, one at a time (inbox_triage.go)
-	handingOff            sync.Map            // item id -> *sync.Mutex: hand-offs of one item, one at a time (inbox_handoff.go)
-	botHandoff            sync.Mutex          // one pass forwarding explicit owner bot mentions to the main conversation
-	telling               sync.Map            // item id -> *sync.Mutex: deliveries to one item's conversation, one at a time (deliverNotes)
-	watchWakes            sync.Map            // session id -> externalWatchWakeMark: active same-chat or dedicated external watch wake (inbox_external_watch.go)
-	snapshots             inboxview.Snapshots // the lists answered with a cursor, for GET /api/v1/inbox?since (inbox_delta.go)
-	mutes                 []InboxMute
-	mutesMu               sync.Mutex // one read-change-save of the kept mutes at a time
-	policies              []InboxPolicy
-	policiesMu            sync.Mutex // one read-change-save of the kept policies at a time (inbox_policies.go)
-	extRuleVis            inboxcontext.RuleVisSnapshot
-	folderCfg             InboxFolderConfig
-	folderCfgMu           sync.Mutex // one read-change-save of the folder settings at a time (inbox_folders.go)
-	foldering             sync.Mutex // one folder pass at a time
-	cardSends             cardLocks  // a message card's id → the lock its "Send" holds (sendFromCard)
+	*ledger.Book
+	timings               inboxreconcile.Sessions
+	larkAccount           atomic.Int64    // lark.account (InboxConfig.LarkAccount); zero is primary account 1
+	scopes                inboxScopeCache // the extensions' scopes and what each covers, as last read (inbox_scope.go)
+	triaging              sync.Mutex      // one triage pass at a time (inbox_triage.go)
+	titling               sync.WaitGroup  // merged rows' titles being written (inbox_merge_title.go; tests wait for it)
+	handing               sync.Mutex      // one judge / agent pass at a time (inbox_agent.go)
+	handAgain             atomic.Bool     // a pass is asked for: the goroutine holding handing runs it (handInbox)
+	passHook, trHook      func()          // tests: pass start; translation pause before commit
+	waitHook              func()          // tests: replaces the poll sleep while suggestFrom waits for startup
+	workbenchDraftHook    func()          // tests: runs after Workbench generation and before its card item is reloaded
+	onDemandDraftSaveHook func()          // tests: runs after an on-demand draft save attempt, before its failure tombstone
+	translating           sync.Mutex      // one translation pass at a time (inbox_collect.go)
+	replies               sync.Map        // item id -> *inboxReply: replies to one item, one at a time (inbox_triage.go)
+	handingOff            sync.Map        // item id -> *sync.Mutex: hand-offs of one item, one at a time (inbox_handoff.go)
+	botHandoff            sync.Mutex      // one pass forwarding explicit owner bot mentions to the main conversation
+	telling               sync.Map        // item id -> *sync.Mutex: deliveries to one item's conversation, one at a time (deliverNotes)
+	watchWakes            sync.Map        // session id -> externalWatchWakeMark: active same-chat or dedicated external watch wake (inbox_external_watch.go)
+	foldering             sync.Mutex      // one folder pass at a time
+	cardSends             cardLocks       // a message card's id → the lock its "Send" holds (sendFromCard)
 	// translation is the translation component (internal/assistant/inboxtranslate), with the translations made and the
-	// replies being translated: inboxtranslate() reads it and makes it at its first use (inboxtranslate_wire.go).
+	// replies being translated: inboxtranslate() reads it and makes it at its first use (inbox_hub.go).
 	translation atomic.Pointer[inboxtranslate.Component]
 
 	// What the rounds and the hub's settings said of the sources (under srcMu, which is taken after mu when both
@@ -78,7 +104,7 @@ type inboxBook struct {
 	// admitting is one triage of a round's new plugin items at a time (admitInbox): a round meanwhile does not start
 	// them again.
 	admitting sync.Mutex
-	batch     *inboxBatch          // while a collection runs: the items it starts, which enter once triaged
+	recon     entityReconCtx       // the running round's, under mu
 	held      map[string]inboxHeld // by source: the new items its last collection held back (inbox_admit.go)
 	// readErrs: the sources the last round could not read, by id, as a short code (assistantwire.ReadFailed…): the
 	// apps say which one is behind (InboxTriage.Sources). mailReadErrs: the same of the mail accounts the last mail
@@ -112,9 +138,6 @@ type inboxBook struct {
 	cfgAt    time.Time
 	cfgEpoch uint64 // Only a settings notification fences an outstanding fresh read.
 
-	purgedAt time.Time // the last purge of the done items past inboxKeepHistory (purgeInboxHistory), under mu
-
-	listMemo      inboxListMemo              // each listed item's JSON for GET /api/v1/inbox, under mu (inbox_list_memo.go)
 	taskLinkCache taskapp.InboxTaskLinkCache // parsed item references for task routing, under mu
 
 	// Scoped routing receives source arrivals under mu and wakes the outbox worker after persistence.
@@ -133,13 +156,11 @@ type inboxBook struct {
 	forwardPending     map[string]inboxTodoForwardRecord
 	forwardInFlight    map[string]bool
 	taskTerm           taskapp.TerminalQueue
-	autoStarting       map[string]bool                  // due auto-start Agent launches in flight by item id, under mu
 	debounceWake       inboxautoagent.WakeAlarm         // single coalesced timer waking handInbox when chat debounce elapses
 	autoStartWake      inboxautoagent.WakeAlarm         // single coalesced timer waking checkInboxAutoAgents for sub-minute delays
 	deliveryWake       inboxautoagent.WakeAlarm         // single coalesced timer waking handInbox when deliveryAfter backoff elapses
 	activeChats        inboxautoagent.ActiveChatTracker // recent owner direct replies per chat for active-chat cooldown
-	closing            inboxreconcile.Closures[*InboxItem]
-	hardBrakes         inboxautoagent.HardBrakeQueue // post-commit interrupt / auto-agent stop queue & approval suppression
+	hardBrakes         inboxautoagent.HardBrakeQueue    // post-commit interrupt / auto-agent stop queue & approval suppression
 	sessionReuses      inboxautoagent.ChatSessionReuseTracker
 	draftAgentStarting inboxcontext.DraftAgentTracker
 }
@@ -152,16 +173,27 @@ type inboxVia struct {
 	chats             map[string]string
 }
 
-func (b *inboxBook) init() {
-	b.once.Do(func() {
-		b.items = map[string]*InboxItem{}
-		b.externalWake = make(chan struct{}, 1)
-		b.extensions, b.builtin, b.kinds, b.names = map[string]bool{}, map[string]bool{}, map[string]string{}, map[string]string{}
-		b.vias = map[string]inboxVia{}
-		b.retriaged, b.settleAsked, b.settleSeen = map[string]bool{}, map[string]time.Time{}, map[string]string{}
-		b.settleNoGroup, b.settleGrouped = map[string]bool{}, map[string]bool{}
-		b.autoStarting = map[string]bool{}
-	})
+// assemble gives the book its ledger and its empty records, once: a second module of the same Service keeps them.
+func (b *inboxBook) assemble(host inboxHost) {
+	if b.Book != nil {
+		return
+	}
+	b.Book = ledger.New(host, host, host, &b.hardBrakes, new(taskapp.MainHandoffTitleState), host, host)
+	b.Book.SetThreadTargets(host)
+	b.externalWake = make(chan struct{}, 1)
+	b.extensions, b.builtin, b.kinds, b.names = map[string]bool{}, map[string]bool{}, map[string]string{}, map[string]string{}
+	b.vias = map[string]inboxVia{}
+	b.retriaged, b.settleAsked, b.settleSeen = map[string]bool{}, map[string]time.Time{}, map[string]string{}
+	b.settleNoGroup, b.settleGrouped = map[string]bool{}, map[string]bool{}
+}
+
+// forgotten clears what the flows keep of an item the ledger dropped; the ledger holds the items.
+func (b *inboxBook) forgotten(id string) {
+	b.draftAgentStarting.Drop(id)
+	b.replies.Delete(id)
+	b.telling.Delete(id)
+	b.handingOff.Delete(id)
+	b.pace.Forget(id)
 }
 
 // fromExtension says whether a connector (an item's source) is a plugin's, as the rounds said: its new items are
@@ -196,191 +228,87 @@ func (b *inboxBook) kindWords(source, kind string) string {
 	return b.kinds[source+"/"+kind]
 }
 
-// userLang is the user's language for what b writes for people.
-func (b *inboxBook) userLang() i18n.Lang {
-	if b.lang == nil {
-		return i18n.Default
-	}
-	return b.lang()
-}
-
 // byRules is an item's reason when its rules, not the model, filed it.
-func (b *inboxBook) byRules() string { return i18n.T(b.userLang(), "assistant-inbox.by_rules") }
-
-// mutedReason is an item's reason when mute name closed it.
-func (b *inboxBook) mutedReason(name string) string {
-	return i18n.T(b.userLang(), "assistant-inbox.muted", i18n.Args{"name": name})
-}
+func (b *inboxBook) byRules() string { return i18n.T(b.UserLang(), "assistant-inbox.by_rules") }
 
 // sourceName is an inbox source for people: Lark (Feishu), mail, a connector's name as the hub last said it.
 func (b *inboxBook) sourceName(source string) string {
 	b.srcMu.RLock()
 	name := b.names[source]
 	b.srcMu.RUnlock()
-	return inboxcontext.CleanSourceName(b.userLang(), source, name)
-}
-
-// drop forgets an item, under b.mu, with its reply and delivery locks: they would otherwise stay for the life of the
-// hub. A delivery holding or waiting for the lock finds the item gone and stops (deliverNotes).
-func (b *inboxBook) drop(id string) {
-	b.closing.Finish(b.items[id], false, nil)
-	delete(b.items, id)
-	b.listMemo.forget(id)
-	delete(b.filing, id)
-	delete(b.autoStarting, id)
-	b.draftAgentStarting.Drop(id)
-	b.replies.Delete(id)
-	b.telling.Delete(id)
-	b.handingOff.Delete(id)
-	b.pace.Forget(id)
-}
-
-// touched stamps a new per-id parent/done mutation generation under b.mu: a rollback checks its stamp to tell its
-// own write apart from a concurrent same-valued one (two reopens, two unlinks), which value equality cannot. The item
-// changed, so GET /api/v1/inbox encodes it again (inbox_list_memo.go).
-func (b *inboxBook) touched(id string) uint64 {
-	b.listMemo.forget(id)
-	if b.mark == nil {
-		b.mark = map[string]uint64{}
-	}
-	b.mark[id]++
-	return b.mark[id]
+	return inboxcontext.CleanSourceName(b.UserLang(), source, name)
 }
 
 // ---- helpers ----
 
-// threadIndex is the items (and the running round's) by thread, for a collection that looks up one thread per
-// thing: openFor on each scanned the whole inbox, a week of chats for each of Feishu's few hundred unread ones.
-// key is the item's thread among the ones looked up, false for an item of another source; in, when set, says whether
-// key(it) is thread, ok, without making the key (openFor asks it of each item filed under a thread). Under b.mu.
-type threadIndex struct {
-	key func(*InboxItem) (string, bool)
-	in  func(it *InboxItem, thread string) bool
-	by  map[string][]*InboxItem
-}
-
-func (b *inboxBook) threads(key func(*InboxItem) (string, bool)) *threadIndex {
-	x := &threadIndex{key: key, by: map[string][]*InboxItem{}}
-	b.each(x.file)
-	return x
-}
-
-// file files an item threads meets: each comes once, so it is not looked for first, as note does.
-func (x *threadIndex) file(it *InboxItem) {
-	if k, ok := x.key(it); ok {
-		x.by[k] = append(x.by[k], it)
-	}
-}
-
-// note files it under its thread: an item added, or one whose thread may have changed. An entry under a thread it
-// has left is skipped by the lookups.
-func (x *threadIndex) note(it *InboxItem) {
-	if k, ok := x.key(it); ok && !slices.Contains(x.by[k], it) {
-		x.by[k] = append(x.by[k], it)
-	}
-}
-
-// openFor finds the open item of a thread (one this round started too); done is the newest done one. A thread can
-// have two open items (an older one moved back after a newer one started): the newest gathers what comes next, the
-// same one every collection, so the older one does not become a copy of it (#3796).
-func (x *threadIndex) openFor(thread string) (open, done *InboxItem) {
-	for _, it := range x.by[thread] {
-		if !x.under(it, thread) {
-			continue
-		}
-		if it.DoneAt == nil { // a member of a merged row is collected into as any open row (inbox_merge.go)
-			if open == nil || newerItem(it, open) {
-				open = it
-			}
-		} else if done == nil || it.UpdatedAt.After(done.UpdatedAt) {
-			done = it
-		}
-	}
-	return open, done
-}
-
-// under says whether it is still filed under thread: its thread may have changed since it was.
-func (x *threadIndex) under(it *InboxItem, thread string) bool {
-	if x.in != nil {
-		return x.in(it, thread)
-	}
-	k, ok := x.key(it)
-	return ok && k == thread
-}
-
-// newerItem: a holds a later move than b (by its time, then its id, so a tie picks the same one every time).
-func newerItem(a, b *InboxItem) bool {
-	if !a.UpdatedAt.Equal(b.UpdatedAt) {
-		return a.UpdatedAt.After(b.UpdatedAt)
-	}
-	return a.ID > b.ID
-}
-
-// each calls f for every item, and every item the running round started, under b.mu.
-func (b *inboxBook) each(f func(*InboxItem)) {
-	for _, it := range b.items {
-		f(it)
-	}
-	if b.batch != nil {
-		for _, it := range b.batch.items {
-			f(it)
-		}
-	}
-}
-
-// has says whether an item (or one the running round started) has id, under b.mu.
-func (b *inboxBook) has(id string) bool {
-	_, ok := b.items[id]
-	return ok || b.batch != nil && b.batch.items[id] != nil
-}
-
-// add keeps an item a collection starts (from: the source it came from), under b.mu. A plugin connector's, while a
-// normal round runs, goes to the round's batch and enters the list once triaged (admitInbox).
-// Explicit recovery saves its selected items first so the scoped triage and handoff can find them.
+// Hold new candidates until the route is known. Only plugin items need model
+// admission. An urgent signal must be visible even during a slow route lookup.
 func (b *inboxBook) add(from string, it *InboxItem) {
-	if b.batch == nil || b.batch.only != nil || !b.fromExtension(from) {
-		b.publishItem(it.ID, it)
-		return
+	if r := b.Held().Round(); r != nil && !it.Urgent {
+		if r.Scoped() || !b.fromExtension(from) {
+			from = ""
+		}
+		if from != "" || it.CheckingRoute() {
+			r.Stage(it, from)
+			return
+		}
 	}
-	b.batch.items[it.ID] = it
-	b.batch.from[it.ID] = from
+	b.Publish(it.ID, it)
 }
 
-// readSource notes that the running round read a source: its held-back count is recomputed after the round.
-func (b *inboxBook) readSource(id, name string) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.batch != nil {
-		b.batch.read[id] = name
+// What the Inbox tells a scheduled briefing's preflight (schedule_briefing_preflight.go) and web_publish origin checks,
+// read under the book's own lock so callers outside the Inbox never reach s.inbox directly.
+
+// inboxBookLoaded says whether what the database keeps has been read into the Inbox yet.
+func (s *Service) inboxBookLoaded() bool { return s.inbox.Loaded() }
+
+// followingInboxItems returns deep copies of open inbox matters waiting on follow-up without mutating state.
+func (s *Service) followingInboxItems(ctx context.Context) []InboxItem {
+	if s.inboxReady(ctx) != nil {
+		return nil
 	}
+	return s.inbox.FollowingItems()
 }
 
-// inboxChatTitle returns the best known display title for a Lark chat feed from Inbox items, or "".
-func (s *Service) inboxChatTitle(feed string) string {
-	if feed == "" {
-		return ""
+// inboxSessionLinked reports whether (machine, session) is linked to any Inbox item; fails closed on error.
+func (s *Service) inboxSessionLinked(ctx context.Context, machine, session string, assistant bool) (bool, error) {
+	if session == "" {
+		return false, nil
 	}
-	ib := &s.inbox
-	ib.mu.Lock()
-	defer ib.mu.Unlock()
-	for _, it := range ib.items {
-		if it == nil {
-			continue
-		}
-		if it.Lark != nil && it.Lark.FeedID == feed {
-			if title := clip(oneLine(cmp.Or(it.Where, it.Title)), 60); title != "" {
-				return title
-			}
-		}
-		if it.Connector != nil {
-			for _, tag := range it.Connector.Tags {
-				if tag.Key == connector.TagChat && tag.Value == feed {
-					if title := clip(oneLine(cmp.Or(it.Where, it.Title)), 60); title != "" {
-						return title
-					}
-				}
-			}
-		}
+	if err := s.inboxReady(ctx); err != nil {
+		return false, err
 	}
-	return ""
+	return s.inbox.SessionLinked(machine, session, assistant), nil
 }
+
+// What the rest of the assistant asks the Inbox. TestInboxBookStaysInTheInbox keeps its book out of their files.
+
+// inboxChatTitle is the best known title of a chat from its items, "" when none has one.
+func (s *Service) inboxChatTitle(feed string) string { return s.inbox.ChatTitle(feed) }
+
+// inboxOriginAgentCopies are copies of the loaded items bound to Agent sessions, by session.
+func (s *Service) inboxOriginAgentCopies() map[string]*InboxItem { return s.inbox.OriginAgentCopies() }
+
+// inboxItemCopy is a copy of the item id from memory.
+func (s *Service) inboxItemCopy(id string) (InboxItem, bool) { return s.inbox.ItemCopy(id) }
+
+// inboxItemHandled says whether the item was dealt with, or is gone.
+func (s *Service) inboxItemHandled(id string) bool { return s.inbox.ItemHandled(id) }
+
+// inboxHasBriefingUpdates says whether an open item needs action or changed since since.
+func (s *Service) inboxHasBriefingUpdates(since time.Time) bool {
+	return s.inbox.HasBriefingUpdates(since)
+}
+
+// inboxSessionOwnership says how a session the Inbox started relates to the loaded items.
+func (s *Service) inboxSessionOwnership(machine, sid, ref string) (hasOpen, openLooking, openFailed, hasPendingHandoff, hasDetachedOrOld bool) {
+	return s.inbox.SessionOwnership(machine, sid, ref)
+}
+
+// addInboxMute mutes what m names and files what it covers.
+func (s *Service) addInboxMute(ctx context.Context, m InboxMute) (InboxMute, int, error) {
+	return s.inbox.AddMute(ctx, m)
+}
+
+// inboxLastMessage is what the item's newest message is called, "" for one the inbox does not have.
+func (s *Service) inboxLastMessage(id string) string { return s.inbox.LastMessage(id) }

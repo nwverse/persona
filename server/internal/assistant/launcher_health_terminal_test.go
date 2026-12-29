@@ -5,7 +5,6 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -244,9 +243,7 @@ func TestTaskStartKeepsTheTerminalRefusal(t *testing.T) {
 	}
 	var p *TaskPlan
 	waitFor(t, "the plan to keep the error", func() bool {
-		s.tasks.mu.Lock()
-		defer s.tasks.mu.Unlock()
-		for _, plan := range s.tasks.plans {
+		for _, plan := range s.queueCandidatePlans(t.Context()) {
 			p = plan
 		}
 		return p != nil && p.Tasks[0].Error != ""
@@ -254,10 +251,6 @@ func TestTaskStartKeepsTheTerminalRefusal(t *testing.T) {
 	if task := p.Tasks[0]; task.ErrorCode != proto.CodeLauncherMissing || task.ErrorArgs["where"] != "terminal" ||
 		task.ErrorArgs["delivered"] != "" || !strings.Contains(task.Error, "has no command work") {
 		t.Errorf("task %+v", task)
-	}
-	code, args := models.CodedStartRefusal(errors.New("boom"))
-	if code != "" || args != nil {
-		t.Errorf("a plain error: %q %v", code, args)
 	}
 }
 

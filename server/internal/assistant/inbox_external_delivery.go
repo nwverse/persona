@@ -7,6 +7,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -15,56 +18,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func (s *Service) admitExternalPlan(ctx context.Context, store externalInboxStore, now time.Time, ev externalInboxReady) error {
-	ev.plan.Admitted = true
-	if ev.plan.Owner != nil && ev.work.ManualTask == "" {
-		if retry, err := s.inbox.pace.Route(ev.work.Key, "owner", s.coalesceExternalOwner(ctx, store, &ev), now); err != nil {
-			return errors.Join(err, store.SaveExternalInboxProgress(ctx, ev.work.Key, retry, nil, false))
-		}
-	}
-	if err := store.SaveExternalInboxProgress(ctx, ev.work.Key, now, &ev.plan, false); err != nil {
-		return err
-	}
-	return s.deliverExternalPlan(ctx, store, now, ev)
-}
-
-// coalesceExternalOwner chooses the existing owner before reserving any new
-// execution. A changed binding cannot send to a now unauthorized owner or
-// start another task while the existing one still owns the object.
-func (s *Service) coalesceExternalOwner(ctx context.Context, store externalInboxStore, ev *externalInboxReady) error {
-	owners, err := store.RecentExternalInboxOwners(ctx, ev.work.Ref, ev.work.Key)
-	if err != nil {
-		return err
-	}
-	for _, prior := range owners {
-		if !s.externalOwnerActive(ctx, prior) {
-			continue
-		}
-		cands := ev.selection.Candidates()
-		i := slices.IndexFunc(cands, func(candidate externalCandidate) bool {
-			return candidate.Target() == prior.Scope && candidate.Owner()
-		})
-		if i < 0 {
-			ev.plan.Ask = true
-			ev.plan.Owner = nil
-			return nil
-		}
-		coalesced := cands[i].Recipient()
-		coalesced.Target = prior.Target
-		if prior.AutoTodo && !prior.Delivered {
-			_, exists := s.todoNow(string(prior.Target.ID))
-			coalesced.AutoTodo = !exists
-		}
-		ev.plan.FYI = slices.DeleteFunc(ev.plan.FYI, func(fyi externalDelivery) bool {
-			return fyi.Target == coalesced.Target || fyi.Target == coalesced.Scope
-		})
-		ev.plan.Owner = &coalesced
-		return nil
-	}
-	return nil
-}
-
-func (s *Service) externalOwnerActive(ctx context.Context, prior externalDelivery) bool {
+func (h externalDispatch) Active(ctx context.Context, prior externalDelivery) bool {
+	s := h.Service
 	if prior.Target.Kind == w.ExternalTargetTodo {
 		t, ok := s.todoNow(string(prior.Target.ID))
 		if !ok {
@@ -100,67 +55,12 @@ func (s *Service) externalDirection(ctx context.Context, target externalTarget) 
 	return direction{}, false
 }
 
-func (s *Service) deliverExternalPlan(ctx context.Context, store externalInboxStore, now time.Time, ev externalInboxReady) error {
-	plan := &ev.plan
-	when := time.Time{}
-	waitFor := func(at time.Time) {
-		if when.IsZero() || at.Before(when) {
-			when = at
-		}
+func (h externalDispatch) SendOwner(ctx context.Context, work w.ExternalInboxWork, dest *externalDelivery, route w.ExternalDeliveryRoute, save func() error) error {
+	s := h.Service
+	if dest.AutoTodo && route == w.ExternalDeliverySupervisorFirst {
+		// The proposed to-do does not exist yet. Its direction owns the review.
+		dest.Target, dest.AutoTodo = dest.Scope, false
 	}
-	save := func() error { return store.SaveExternalInboxProgress(ctx, ev.work.Key, now, plan, false) }
-	retry := func(at time.Time, err error) error { // each delivery done ends the deliveries' run of failures (Route)
-		return errors.Join(err, store.SaveExternalInboxProgress(ctx, ev.work.Key, at, plan, false))
-	}
-	if owner := plan.Owner; owner != nil && !owner.Delivered {
-		at, allowed := ev.selection.DeliveryTime(*owner, true)
-		switch {
-		case !allowed:
-			plan.Owner = nil
-		case at.After(now):
-			waitFor(at)
-		default:
-			if at, err := s.inbox.pace.Route(ev.work.Key, "deliver", s.deliverExternalOwner(ctx, ev.work, owner, ev.selection.DeliveryRoute(*owner), save), now); err != nil {
-				return retry(at, err)
-			}
-			owner.Delivered = true
-			if err := save(); err != nil {
-				return err
-			}
-		}
-	}
-	for i := range plan.FYI {
-		fyi := &plan.FYI[i]
-		if fyi.Delivered {
-			continue
-		}
-		at, allowed := ev.selection.DeliveryTime(*fyi, false)
-		if !allowed {
-			continue
-		}
-		if at.After(now) {
-			waitFor(at)
-			continue
-		}
-		if at, err := s.inbox.pace.Route(ev.work.Key, "deliver", s.recordExternalDelivery(ctx, ev.work, *fyi, false, false), now); err != nil {
-			return retry(at, err)
-		}
-		fyi.Delivered = true
-	}
-	if plan.Ask && !ev.selection.ReadyAt().IsZero() {
-		at := ev.selection.ReadyAt()
-		if at.After(now) {
-			waitFor(at)
-		} else if at, err := s.inbox.pace.Route(ev.work.Key, "deliver", s.offerExternalTodo(ctx, ev.work), now); err != nil {
-			return retry(at, err)
-		} else {
-			plan.Ask = false
-		}
-	}
-	return store.SaveExternalInboxProgress(ctx, ev.work.Key, when, plan, when.IsZero())
-}
-
-func (s *Service) deliverExternalOwner(ctx context.Context, work w.ExternalInboxWork, dest *externalDelivery, route w.ExternalDeliveryRoute, save func() error) error {
 	if dest.AutoTodo {
 		if err := s.makeExternalTodo(ctx, work, *dest); err != nil {
 			return err
@@ -180,8 +80,23 @@ func (s *Service) deliverExternalOwner(ctx context.Context, work w.ExternalInbox
 		})
 		return s.recordExternalDelivery(ctx, work, *dest, true, !seen)
 	}
+	// A refused direct send falls back to a relay under the original binding.
+	review := route == w.ExternalDeliverySupervisorFirst && dest.Method != "session"
 	s.resolveExternalRecipient(ctx, work.Ref, dest, route)
+	var turn string
+	if review && dest.Method == "relay" && work.ManualTask == "" && !work.SharedCursor {
+		var err error
+		turn, err = s.registerExternalReview(ctx, work, *dest)
+		if err != nil || turn == "" {
+			return err
+		}
+	}
 	if dest.Method == "feed" {
+		if review && work.ManualTask == "" && !work.SharedCursor {
+			if err := h.Classify(ctx, work, TierAction); err != nil {
+				return err
+			}
+		}
 		return s.recordExternalDelivery(ctx, work, *dest, true, false)
 	}
 	body, err := s.budgetExternalInboxEvent(ctx, dest.Machine, dest.Session, work.Key, "forwarded", work.ExternalInboxEvent)
@@ -191,9 +106,10 @@ func (s *Service) deliverExternalOwner(ctx context.Context, work w.ExternalInbox
 	if body == firstNonEmpty(work.Payload, work.Summary) {
 		delivery := work.ExternalInboxEvent
 		delivery.Summary = body
-		body = externalUpdateText(delivery)
+		body = taskapp.ExternalUpdateText(delivery)
 	}
-	text := s.renderExternalUpdateBody(ctx, work.ExternalInboxEvent, body)
+	text := prompts.RenderExternalInboxUpdate(prompts.ExternalInboxUpdate{Language: answerLanguage(s.hello(ctx).Locale),
+		Event: work.Key, Summary: body, URL: work.URL, Item: string(work.InboxID), ProcessingTurn: turn})
 	dest.Tried = true
 	if err := save(); err != nil {
 		dest.Tried = false
@@ -206,7 +122,7 @@ func (s *Service) deliverExternalOwner(ctx context.Context, work w.ExternalInbox
 		if err != nil && writeDelivered(err) == "none" {
 			// A definite refusal permits a fallback within the same owning task.
 			dest.Tried = false
-			return s.deliverExternalOwner(ctx, work, dest, w.ExternalDeliverySupervisorFirst, save)
+			return h.SendOwner(ctx, work, dest, w.ExternalDeliverySupervisorFirst, save)
 		}
 		return s.recordExternalDelivery(ctx, work, *dest, true, err != nil && writeDelivered(err) != "yes")
 	}
@@ -285,7 +201,7 @@ func (s *Service) recordExternalDelivery(ctx context.Context, work w.ExternalInb
 			conversation = s.settings(ctx).Main
 		}
 	}
-	text := externalUpdateText(work.ExternalInboxEvent)
+	text := taskapp.ExternalUpdateText(work.ExternalInboxEvent)
 	if work.URL != "" {
 		text += "\n" + work.URL
 	}
@@ -335,64 +251,87 @@ func (s *Service) makeExternalTodo(ctx context.Context, work w.ExternalInboxWork
 		if d.Outside != nil {
 			origin = ""
 		}
-		_, err := s.createTaskTodoAs(ctx, id, title, externalUpdateText(work.ExternalInboxEvent), origin,
+		_, err := s.createTaskTodoAs(ctx, id, title, taskapp.ExternalUpdateText(work.ExternalInboxEvent), origin,
 			"", d.Project, string(work.InboxID), "", string(dest.Scope.ID))
 		return err
 	}
 	return nil
 }
 
-func (s *Service) offerExternalTodo(ctx context.Context, work w.ExternalInboxWork) error {
+func (h externalDispatch) OfferTodo(ctx context.Context, work w.ExternalInboxWork) error {
+	s := h.Service
 	b := &s.inbox
-	b.mu.Lock()
-	it := b.items[string(work.InboxID)]
-	if it == nil || !it.open() || it.ExternalAsked == work.Key || externalTodoTitle(work) == "" {
-		b.mu.Unlock()
+	b.Hold()
+	it := b.Held().Items()[string(work.InboxID)]
+	if it == nil || !it.Open() || it.Last != work.Cursor || it.ExternalAsked == work.Key && it.ExternalReview == nil || externalTodoTitle(work) == "" {
+		b.Release()
 		return nil
 	}
-	if currentSuggestion(it) != nil {
-		b.mu.Unlock()
+	if it.ExternalReview != nil && !it.CanClassifyReview(work) {
+		b.Release()
+		return nil
+	}
+	if record.CurrentSuggestion(it) != nil {
+		b.Release()
 		return errors.New("external to-do confirmation is waiting for the current Inbox suggestion")
 	}
-	w := beginWrite(it)
+	w := ledger.BeginWrite(it)
 	it.SuggestSeq++
+	if it.ExternalReview != nil {
+		it.InvalidateExternalReview()
+	}
 	it.ExternalAsked, it.Tier = work.Key, TierAction
+	b.explainExternalAction(it)
 	now := time.Now().UTC()
 	it.Suggestion = &InboxSuggestion{Version: it.SuggestSeq, Kind: SuggestTodo, Text: externalTodoTitle(work),
 		At: now, Note: work.Summary, SourceOf: work.Key}
-	b.chainAdd(it, InboxChainEntry{Kind: ChainHandling, At: now,
-		Text: i18n.T(b.userLang(), "assistant-inbox_chain.suggested_todo"), Detail: it.Suggestion.Text})
-	b.settle(w)
-	b.mu.Unlock()
-	if s.saveWrites(ctx, []*inboxWrite{w}, "the external to-do confirmation")[it.ID] {
+	b.ChainAdd(it, InboxChainEntry{Kind: ChainHandling, At: now,
+		Text: i18n.T(b.UserLang(), "assistant-inbox_chain.suggested_todo"), Detail: it.Suggestion.Text})
+	b.Settle(w)
+	b.Release()
+	if s.saveWrites(ctx, []*ledger.Write{w}, "the external to-do confirmation")[it.ID] {
 		return errInboxNotPersisted
 	}
 	return nil
 }
 
-func (s *Service) classifyExternalInbox(ctx context.Context, work w.ExternalInboxWork, tier string) error {
+func (h externalDispatch) Classify(ctx context.Context, work w.ExternalInboxWork, tier string) error {
+	s := h.Service
 	b := &s.inbox
-	b.mu.Lock()
-	it := b.items[string(work.InboxID)]
-	if work.SharedCursor || it == nil || !it.open() || it.ExternalRouteOf != work.Cursor || it.Last != work.Cursor ||
-		it.handled() || currentSuggestion(it) != nil {
-		b.mu.Unlock()
+	b.Hold()
+	it := b.Held().Items()[string(work.InboxID)]
+	if work.SharedCursor || it == nil || !it.Open() || it.ExternalRouteOf != work.Cursor || it.Last != work.Cursor ||
+		it.ExternalReview == nil && (it.Handled() || it.ExternalAsked == work.Key) || record.CurrentSuggestion(it) != nil {
+		b.Release()
 		return nil
 	}
-	w := beginWrite(it)
-	it.Tier, it.TriagedAt, it.TriagedBy, it.TriageRev, it.Reason = tier, it.Last, "model", inboxTriageRev, ""
-	it.Urgent = it.Urgent && tier == TierAction
-	b.noteTriaged(it)
-	b.settle(w)
-	b.mu.Unlock()
-	if s.saveWrites(ctx, []*inboxWrite{w}, "the external Inbox classification")[it.ID] {
+	w := ledger.BeginWrite(it)
+	if it.ExternalReview != nil {
+		if !it.CanClassifyReview(work) {
+			b.Release()
+			return nil
+		}
+		it.InvalidateExternalReview()
+		it.ExternalAsked = ""
+	}
+	if it.Urgent || it.OwnerOK() {
+		tier = TierAction
+	}
+	it.Tier, it.TriagedAt, it.TriagedBy, it.TriageRev = tier, it.Last, "model", inboxTriageRev
+	if tier == TierAction {
+		b.explainExternalAction(it)
+	}
+	b.NoteTierLocked(it)
+	b.Settle(w)
+	b.Release()
+	if s.saveWrites(ctx, []*ledger.Write{w}, "the external Inbox classification")[it.ID] {
 		return errInboxNotPersisted
 	}
 	return nil
 }
 
 func (s *Service) renderExternalUpdate(ctx context.Context, work w.ExternalInboxEvent) string {
-	return s.renderExternalUpdateBody(ctx, work, externalUpdateText(work))
+	return s.renderExternalUpdateBody(ctx, work, taskapp.ExternalUpdateText(work))
 }
 
 func (s *Service) renderExternalUpdateBody(ctx context.Context, work w.ExternalInboxEvent, body string) string {
@@ -409,4 +348,120 @@ func externalInboxSystemEvent(key, status string, work w.ExternalInboxEvent) sys
 		budget: eventExternalBytes, key: key, title: work.Title, source: string(work.Ref.Provider), status: status,
 		link: work.URL, payload: firstNonEmpty(work.Payload, work.Summary),
 	}
+}
+
+const externalReviewTimeout = 5 * time.Minute
+
+type InboxExternalReview = w.InboxExternalReview
+
+// Reserve the review before the first list update. The worker checks live
+// recipients again after triage, before it grants any write access.
+func (b *inboxBook) prepareExternalReview(it *InboxItem, routes taskapp.ExternalRoutes, now time.Time) {
+	if it.Handled() || record.CurrentSuggestion(it) != nil || it.TriagedAt == it.Last && it.Tier != TierAction && it.Group == nil {
+		return
+	}
+	if p := b.PolicyOfLocked(it); p != nil && (p.Tier == TierNoise || p.Tier == TierFYI) {
+		return
+	}
+	key, at := routes.SupervisorReview(it.CapturedMoves(), it.Last, it.ExternalAsked, now)
+	if key != "" {
+		if it.Urgent {
+			at = now
+		}
+		b.beginExternalReview(it, key, externalDelivery{}, now).DeadlineAt = at.Add(externalReviewTimeout)
+	}
+}
+
+func (b *inboxBook) beginExternalReview(it *InboxItem, key string, dest externalDelivery, now time.Time) *InboxExternalReview {
+	b.screenExternalInbox(it, now)
+	// A completed or revoked request must not be rearmed by an outbox retry.
+	it.ExternalAsked = key
+	it.ExternalReviewGen = max(it.ExternalReviewGen, 1)
+	if it.TriagedAt != it.Last {
+		it.TriagedAt, it.TriageRev = it.Last, 0
+	}
+	r := &InboxExternalReview{SessionRef: w.SessionRef{MachineID: dest.Machine, SessionID: dest.Session},
+		EventKey: key, SourceCursor: it.Last, Generation: it.ExternalReviewGen, DeadlineAt: now.Add(externalReviewTimeout)}
+	it.ExternalReview = r
+	return r
+}
+
+// Persist the grant before queuing the relay. A retry cannot extend its deadline.
+func (s *Service) registerExternalReview(ctx context.Context, work w.ExternalInboxWork, dest externalDelivery) (string, error) {
+	b := &s.inbox
+	b.Hold()
+	it := b.Held().Items()[string(work.InboxID)]
+	if it == nil || !it.Open() || it.Last != work.Cursor || it.ExternalRouteOf != work.Cursor || record.CurrentSuggestion(it) != nil ||
+		it.ExternalReview == nil && (it.Handled() || it.ExternalAsked == work.Key) || b.Held().Filing(it.ID) {
+		b.Release()
+		return "", nil
+	}
+	now := time.Now().UTC()
+	prior := it.ExternalReview
+	if r := prior; r != nil {
+		if !inboxreconcile.MatchesReview(r, work.Key, it.Last, it.ExternalReviewGen, now) || !it.ReviewPending() {
+			b.Release()
+			return "", nil
+		}
+		if r.SessionID != "" {
+			b.Release()
+			if r.SessionID == dest.Session && r.MachineID == dest.Machine {
+				return inboxreconcile.ReviewTurn(r), nil
+			}
+			return "", nil
+		}
+	}
+	write := ledger.BeginWrite(it)
+	r := b.beginExternalReview(it, work.Key, dest, now)
+	if prior != nil {
+		r.DeadlineAt = prior.DeadlineAt
+	}
+	b.Settle(write)
+	b.Release()
+	if s.saveWrites(ctx, []*ledger.Write{write}, "the Inbox supervisor review")[it.ID] {
+		return "", errInboxNotPersisted
+	}
+	return inboxreconcile.ReviewTurn(r), nil
+}
+
+func (s *Service) expireExternalReviews(ctx context.Context, now time.Time) error {
+	b := &s.inbox
+	b.Hold()
+	var writes []*ledger.Write
+	for _, it := range b.Held().Items() {
+		if !it.Open() || it.ExternalReview == nil || now.Before(it.ExternalReview.DeadlineAt) || b.Held().Filing(it.ID) {
+			continue
+		}
+		write := ledger.BeginWrite(it)
+		pending := it.ReviewPending() && it.ExternalReview.SourceCursor == it.Last
+		it.InvalidateExternalReview()
+		if pending {
+			it.Tier, it.Reason = TierAction, i18n.T(b.UserLang(), "assistant-inbox_agent.timeout")
+			it.NameCommand(b.sourceName(it.Source), it.Reason)
+			b.NoteTierLocked(it)
+		}
+		b.Settle(write)
+		writes = append(writes, write)
+	}
+	b.Release()
+	var err error
+	for _, w := range writes {
+		if s.saveWrites(ctx, []*ledger.Write{w}, "an expired Inbox review")[w.Item().ID] && !w.Superseded() {
+			err = errInboxNotPersisted
+		}
+	}
+	return err
+}
+
+// Recheck after any policy or task lookup that released the book lock.
+func authorizeExternalReview(ctx context.Context, it *InboxItem, session string, in suggestIn, now time.Time) error {
+	if !it.Open() || it.ExternalRouteOf != it.Last || !it.ReviewPending() ||
+		!inboxreconcile.MatchesReview(it.ExternalReview, it.ExternalAsked, it.Last, it.ExternalReviewGen, now) {
+		return errStaleInboxTurn
+	}
+	if err := inboxreconcile.CheckReviewDecision(it.ExternalReview, toolCallerMachine(ctx), session, in.ProcessingTurn, in.Kind == SuggestConclusion && !in.Handback,
+		in.Summary, in.Recap, in.Note, it.Urgent, it.OwnerOK(), in.Outcome == "done" || it.Kind == "dm" || record.ItemOffers(it).CanReply == w.InboxOfferedTrue); err != nil {
+		return errSuggestion{err.Error()}
+	}
+	return nil
 }

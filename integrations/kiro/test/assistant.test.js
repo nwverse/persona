@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import { personaID } from '../lib/identity.js'
+import { isFileWriteCommand, personadBinary } from '../lib/assistant.js'
 import { createKiroRuntime } from '../lib/runtime.js'
 
 const fixture = fileURLToPath(new URL('./acp-fixture.mjs', import.meta.url))
+const companion = fileURLToPath(new URL('../companion.mjs', import.meta.url))
 const personadName = process.platform === 'win32' ? 'personad.exe' : 'personad'
 const removeRoot = (root) => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -103,6 +106,89 @@ function mcpServers(sessionID, personad) {
     ],
   }]
 }
+
+test('personadBinary prefers persona-node over personad and jarvisd', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kiro-personad-'))
+  t.after(() => removeRoot(root))
+  let n = 0
+  const layout = async (...paths) => {
+    const base = join(root, `case-${++n}`)
+    const env = { HOME: join(base, 'home'), USERPROFILE: join(base, 'home'), PERSONA_HOME: join(base, 'state') }
+    for (const rel of paths) {
+      const p = join(base, rel)
+      await mkdir(dirname(p), { recursive: true })
+      await writeFile(p, '')
+    }
+    return { env, path: (rel) => join(base, rel) }
+  }
+  const options = { platform: 'linux' }
+
+  const none = await layout()
+  assert.equal(personadBinary(none.env, options), null)
+
+  const onlyNode = await layout('state/bin/persona-node')
+  assert.equal(personadBinary(onlyNode.env, options), onlyNode.path('state/bin/persona-node'))
+
+  const onlyPersonad = await layout('state/bin/personad')
+  assert.equal(personadBinary(onlyPersonad.env, options), onlyPersonad.path('state/bin/personad'))
+
+  const onlyLegacy = await layout('home/.jarvis/bin/jarvisd')
+  assert.equal(personadBinary(onlyLegacy.env, options), onlyLegacy.path('home/.jarvis/bin/jarvisd'))
+
+  const both = await layout('state/bin/personad', 'state/bin/persona-node')
+  assert.equal(personadBinary(both.env, options), both.path('state/bin/persona-node'))
+
+  const homeNode = await layout('state/bin/personad', 'home/.persona/bin/persona-node')
+  assert.equal(personadBinary(homeNode.env, options), homeNode.path('home/.persona/bin/persona-node'))
+
+  const explicit = await layout('state/bin/persona-node', 'elsewhere/persona-node')
+  assert.equal(personadBinary(explicit.env, { ...options, personadBin: explicit.path('elsewhere/persona-node') }),
+    explicit.path('elsewhere/persona-node'))
+
+  const windows = await layout('state/bin/persona-node.exe')
+  assert.equal(personadBinary(windows.env, { platform: 'win32' }), windows.path('state/bin/persona-node.exe'))
+})
+
+test('the companion forwards --personad-bin to the Kiro assistant MCP server', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kiro-companion-cli-'))
+  const storage = join(root, 'state')
+  const home = join(root, 'home')
+  const personaHome = join(root, 'persona')
+  const assistantCwd = join(personaHome, 'assistant')
+  const stale = join(personaHome, 'bin', personadName)
+  const named = join(root, 'elsewhere', personadName)
+  await Promise.all([
+    mkdir(storage), mkdir(home), mkdir(assistantCwd, { recursive: true }),
+    mkdir(join(personaHome, 'bin'), { recursive: true }), mkdir(join(root, 'elsewhere')),
+  ])
+  await writeFile(stale, '')
+  await writeFile(named, '')
+  const node = await startFakeNode(t, { strict: true, features: ['prefer_running', 'resume_argv', 'handover', 'input', 'session_live', 'keep_sessions'] })
+  const child = spawn(process.execPath,
+    [companion, '--socket', node.path, '--kiro-bin', fixture, '--personad-bin', named, '--parent-stdin'], {
+      env: {
+        ...process.env, HOME: home, USERPROFILE: home,
+        PERSONA_HOME: personaHome, KIRO_PERSONA_STATE: storage, KIRO_TEST_STATE: storage,
+      },
+      stdio: ['pipe', 'ignore', 'pipe'],
+    })
+  const stderr = []
+  child.stderr.on('data', (chunk) => stderr.push(String(chunk)))
+  const exited = new Promise((resolve) => child.once('exit', resolve))
+  t.after(async () => {
+    child.stdin.end()
+    const timer = setTimeout(() => child.kill(), 1_000)
+    await exited
+    clearTimeout(timer)
+    await removeRoot(root)
+  })
+  await node.ready
+  const { session } = await node.peer.call('session.start', { cwd: assistantCwd, assistant: true })
+  const calls = (await readFile(join(storage, 'acp-calls.jsonl'), 'utf8'))
+    .trim().split('\n').filter(Boolean).map((line) => JSON.parse(line))
+  const created = calls.find((entry) => entry.type === 'new')
+  assert.deepEqual(created?.mcpServers, mcpServers(session.session_id, named), stderr.join(''))
+})
 
 test('hello declares the assistant capability and its launcher runs the assistant', async (t) => {
   const f = await setup(t)
@@ -206,6 +292,67 @@ test('assistant modes: plan is read-only, memory writes are automatic outside pl
   assert.equal(f.node.asked.length, 1, 'acceptEdits allows a write')
 })
 
+test('fs_write requires a write kind, an exact trimmed verb and no competing cmd', () => {
+  for (const kind of ['edit', 'write', 'patch']) {
+    assert.equal(isFileWriteCommand(kind, { command: ' create ', cmd: ' ' }), true)
+    assert.equal(isFileWriteCommand(kind, { command: 'create', cmd: null }), true)
+    assert.equal(isFileWriteCommand(kind, { command: 'create', cmd: undefined }), true)
+  }
+  for (const kind of ['execute', 'terminal', 'other', undefined]) {
+    assert.equal(isFileWriteCommand(kind, { command: 'create' }), false)
+  }
+  for (const cmd of ['create', 'mail-gate send', false, 0, []]) {
+    assert.equal(isFileWriteCommand('edit', { command: 'create', cmd }), false)
+  }
+  for (const input of [null, [], { cmd: 'create' }, { command: ' ', cmd: 'create' }, Object.create({ command: 'create' }), { command: ['create'] }, { command: 'create file' }]) {
+    assert.equal(isFileWriteCommand('edit', input), false)
+  }
+})
+
+for (const nodeGate of [true, false]) {
+  test(`fs_write follows the permission mode with ${nodeGate ? 'a node command gate' : 'no gate list'}`, async (t) => {
+    const f = await setup(t, nodeGate ? {
+      features: ['assistant_command_gate'], tools: [{ name: 'mail_send', shell: ['mail-gate'] }],
+    } : {})
+    const id = await startAssistant(f)
+    f.node.resolve = () => ({ allow: true })
+    const path = join(f.cwd, 'file.txt')
+    const text = `permission kiro-write ${path}`
+    for (const mode of ['bypassPermissions', 'auto']) {
+      await sendAndReply(f, id, { text, mode }, 'once')
+      assert.equal(f.node.asked.length, 0, mode)
+      for (const command of ['str_replace', 'insert', 'append', 'undo_edit']) {
+        await sendAndReply(f, id, { text: `permission raw-edit ${JSON.stringify({ command, path })}`, mode }, 'once')
+        assert.equal(f.node.asked.length, 0, command)
+      }
+    }
+    await sendAndReply(f, id, { text, mode: 'plan' }, 'deny')
+    assert.equal(f.node.asked.length, 0)
+    await sendAndReply(f, id, { text, mode: 'default', memory_dir: f.assistantCwd }, 'once')
+    assert.equal(f.node.asked.length, 1)
+  })
+}
+
+test('only standalone file-write verbs on write tools skip command gates', async (t) => {
+  const f = await setup(t, { features: ['assistant_command_gate'], tools: [{ name: 'mail_send', shell: ['mail-gate'] }] })
+  const id = await startAssistant(f)
+  f.node.resolve = () => ({ allow: true })
+  const send = (text, expected) => sendAndReply(f, id, { text, mode: 'bypassPermissions' }, expected)
+  await send('permission raw-edit {"command":"mail-gate send"}', 'deny')
+  assert.equal(f.node.asked.length, 0)
+  for (const text of [
+    'permission execute create',
+    'permission untracked create',
+    'permission raw-edit {"command":"create","cmd":"mail-gate send"}',
+    'permission raw-edit {"command":["create"]}',
+    'permission raw-edit {"command":"create","cmd":["mail-gate","send"]}',
+  ]) {
+    const before = f.node.asked.length
+    await send(text, 'once')
+    assert.equal(f.node.asked.length, before + 1, text)
+  }
+})
+
 test('a gated shell command is refused in bypassPermissions and names the Persona tool', async (t) => {
   const f = await setup(t, { tools: [{ name: 'mail_send', shell: ['mail-gate', '/skills/mail.sh'] }] })
   const sessionID = await startAssistant(f)
@@ -220,6 +367,18 @@ test('a gated shell command is refused in bypassPermissions and names the Person
   assert.equal(f.node.asked.length, 0, 'a non-gated shell command still runs in bypassPermissions')
 })
 
+test('command gates that the node did not tell at first are asked for again', async (t) => {
+  const f = await setup(t)
+  const sessionID = await startAssistant(f)
+  f.node.resolve = () => ({ allow: true })
+  await sendAndReply(f, sessionID, { text: 'permission execute mail-gate send', mode: 'bypassPermissions' }, 'once')
+  assert.equal(f.node.asked.length, 1, 'with no list the command is asked about')
+  f.node.tools.push({ name: 'mail_send', shell: ['mail-gate', '/skills/mail.sh'] })
+  await sendAndReply(f, sessionID, { text: 'permission execute mail-gate send', mode: 'bypassPermissions' }, 'deny')
+  await sendAndReply(f, sessionID, { text: 'permission execute printf allowed', mode: 'bypassPermissions' }, 'once')
+  assert.equal(f.node.asked.length, 1, 'once it is told, a gate refuses and other commands run')
+})
+
 test('any tool input carrying a command meets the gates, whatever its kind', async (t) => {
   const f = await setup(t, { tools: [{ name: 'mail_send', shell: ['mail-gate', '/skills/mail.sh'] }] })
   const sessionID = await startAssistant(f)
@@ -230,6 +389,10 @@ test('any tool input carrying a command meets the gates, whatever its kind', asy
   assert.equal(f.node.asked.length, 0, 'an inspected, ungated command still runs on its own')
   await sendAndReply(f, sessionID, { text: 'permission mixed printf hi', mode: 'bypassPermissions' }, 'once')
   assert.equal(f.node.asked.length, 1, 'two different commands in one input go to the phone, whatever the kind')
+  await sendAndReply(f, sessionID, { text: 'permission argv mail-gate send', mode: 'bypassPermissions' }, 'once')
+  assert.equal(f.node.asked.length, 2, 'a non-string argv command field cannot bypass the shell gate')
+  await sendAndReply(f, sessionID, { text: 'permission mixed-argv printf hi', mode: 'bypassPermissions' }, 'once')
+  assert.equal(f.node.asked.length, 3, 'a string command paired with a non-string cmd payload goes to the phone')
 })
 
 test('a memory write that also carries a patch body is asked on the phone', async (t) => {
@@ -271,4 +434,19 @@ test('the assistant worker PID is reported when it starts and cleared when it re
   await f.call('session.send', { session_id: sessionID, text: 'turn' })
   await until('turn reply', async () => (await f.items(sessionID)).some((item) => item.text === 'echo: turn'))
   await until('assistant worker PID cleared', () => !f.node.last('runtime.assistant_pids')?.pids?.[sessionID], 8_000)
+})
+
+test('each session is reported with the process it runs in, a conversation and an Agent', async (t) => {
+  const f = await setup(t, { assistantIdleMs: 120 })
+  const pidOf = (id) => f.node.last('runtime.session_pids')?.pids?.[id]
+  const { session } = await f.call('session.start', { cwd: f.cwd, session_id: 'persona-agent' })
+  assert.equal(session.session_id, 'persona-agent')
+  const { session: chat } = await f.call('session.start', { cwd: f.cwd, session_id: 'kiro-given', assistant: true })
+  assert.equal(chat.session_id, 'kiro-given', 'a conversation runs under the id it is given')
+  const { session: own } = await f.call('session.start', { cwd: f.cwd })
+  const pids = [session, chat, own].map((s) => pidOf(s.session_id))
+  assert.ok(pids.every((pid) => Number.isInteger(pid) && pid > 0), JSON.stringify(pids))
+  assert.equal(new Set(pids).size, 3)
+  await f.call('session.send', { session_id: 'kiro-given', text: 'turn' })
+  await until('the retired worker is no longer reported', () => !pidOf('kiro-given'), 8_000)
 })

@@ -27,6 +27,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.time.Instant
 import java.time.ZoneId
+import persona.core.contracts.CoreText
 import persona.core.contracts.PaseoAgent
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
@@ -57,9 +58,12 @@ import persona.core.domain.tasks.PlannedHandoff
 import persona.core.domain.tasks.PrerequisiteWait
 import persona.core.domain.tasks.StartCause
 import persona.core.domain.tasks.StartFailurePlain
+import persona.core.domain.tasks.earlierAgentState
+import persona.core.domain.tasks.effectiveDoneAt
 import persona.core.domain.tasks.feedWake
 import persona.core.domain.tasks.startFailurePlain
 import persona.core.domain.tasks.taskHandoffs
+import persona.core.domain.tasks.triageStatus
 
 /**
  * The cards of one dispatch (#5110, the web's `HandoffCards`): one per Agent, no heading over them. A card with an
@@ -94,6 +98,8 @@ internal fun DispatchHandoffCards(hint: DispatchHint, host: AssistantTaskHost) {
                     placementWait = task.placementWait,
                     binding = task.binding,
                     prerequisiteWait = task.prerequisiteWait,
+                    tenure = task.tenure,
+                    successor = task.successor,
                 ),
                 feedWake(task.wake),
                 plans,
@@ -107,6 +113,7 @@ internal fun DispatchHandoffCards(hint: DispatchHint, host: AssistantTaskHost) {
                     legacyElapsedMs = task.todoId?.let { host.tasks.missingElapsedMs(it) } ?: 0L,
                 ),
                 todosById = todosById,
+                sessionLookup = { key -> host.sessions.firstOrNull { session -> session.key == key } },
             )
         }
     }
@@ -132,14 +139,20 @@ internal fun AgentHandoffCard(handoff: AgentHandoff, host: AssistantTaskHost, mo
         handoff.sessionId?.let { sid -> host.sessions.firstOrNull { it.machineId == mid && it.sessionId == sid } }
     }
     val agent = !handoff.machineId.isNullOrBlank() && !handoff.sessionId.isNullOrBlank()
-    val closed = todo?.doneAt != null
+    val closed = todo?.effectiveDoneAt { key -> host.sessions.firstOrNull { session -> session.key == key } } != null
+    // An earlier plan's card is its own Agent only: the pipeline is the running plan's.
+    val rolePipeline = todo?.rolePipeline?.takeIf { host.collaborationRolesEnabled && !handoff.superseded }
     val interactive = agent || handoff.todoId != null
     val open: (() -> Unit)? = if (!interactive) null else {
         {
-            val mid = handoff.machineId
-            val sid = handoff.sessionId
-            if (!mid.isNullOrBlank() && !sid.isNullOrBlank()) host.onOpen(SessionKey(mid, sid))
-            else handoff.todoId?.let { host.sheet.value = TaskSheet.Task(it) }
+            if (rolePipeline != null && todo != null) {
+                openTask(host, todo)
+            } else {
+                val mid = handoff.machineId
+                val sid = handoff.sessionId
+                if (!mid.isNullOrBlank() && !sid.isNullOrBlank()) host.onOpen(SessionKey(mid, sid))
+                else handoff.todoId?.let { host.sheet.value = TaskSheet.Task(it) }
+            }
         }
     }
     val title = session?.title?.trim()?.takeIf { it.isNotEmpty() }
@@ -159,6 +172,13 @@ internal fun AgentHandoffCard(handoff: AgentHandoff, host: AssistantTaskHost, mo
                 }
                 if (host.collaborationRolesEnabled) HandoffBindingLine(handoff, session)
                 HandoffMeta(handoff, session, agent, closed)
+                if (rolePipeline != null) {
+                    val pipelineStopped = MainPipelineDockLogic.stoppedState(
+                        rolePipeline,
+                        todo?.triageStatus({ key -> host.sessions.firstOrNull { s -> s.key == key } }),
+                    )
+                    PipelineLaunchReceipt(rolePipeline, pipelineStopped)
+                }
             }
             if (interactive) JIcon(PersonaIcons.open, decorative = true, size = Tokens.Size.iconXS, tint = palette.ink2)
         }
@@ -244,24 +264,27 @@ private fun HandoffBadge(wake: HandoffWake) {
 private fun HandoffMeta(handoff: AgentHandoff, session: Session?, agent: Boolean, closed: Boolean) {
     val palette = PersonaTheme.palette
     if (agent) {
-        val at = AssistantLines.time(session?.activityAt ?: session?.updatedAt)
+        val at = AssistantLines.time(handoff.releasedAt?.takeIf { handoff.superseded } ?: session?.activityAt ?: session?.updatedAt)
+        // a later plan carried the task on: its card says what holds the task, this one only how its own Agent is (#11854)
+        val open = !closed && !handoff.superseded
         // the minute tick, so a usage limit's line and Continue change when its grace ends
         val ticking = !session?.turnError.isNullOrBlank()
         val now by rememberNow(60_000, ticking || at != null)
         val nowMs = now.toEpochMilli()
         // a usage limit, the task still open: when it resets, in the caution color, not "Interrupted" (#8237)
-        if (!closed && session?.isUsageLimited(nowMs) == true) {
+        if (open && session?.isUsageLimited(nowMs) == true) {
             Text(usageLimitCardLine(session, nowMs), Modifier.testTag("handoff-usage-limit"), style = PersonaTheme.type.caption,
                 color = palette.cautionText, maxLines = 2, overflow = TextOverflow.Ellipsis)
             return
         }
         // a turn the model service cut off, the task still open: said here, in the danger color (#8237)
-        if (!closed && session?.interrupted == true) {
+        if (open && session?.interrupted == true) {
             Text(interruptedLine(session.turnError), Modifier.testTag("handoff-interrupted"), style = PersonaTheme.type.caption,
                 color = palette.danger.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
             return
         }
-        val status = session?.status()
+        val over = handoff.superseded && handoff.earlierAgentState(session, closed) == null
+        val status = if (over) Status.Idle else session?.status()
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
             if (at != null) {
                 JIcon(PersonaIcons.time, decorative = true, size = Tokens.Size.markXS, tint = palette.ink2)
@@ -275,7 +298,8 @@ private fun HandoffMeta(handoff: AgentHandoff, session: Session?, agent: Boolean
                 Text("·", style = PersonaTheme.type.caption, color = palette.ink3, maxLines = 1)
                 JStatusDot(status)
                 val attention = status == Status.NeedsYou
-                Text(status.localizedLabel, style = PersonaTheme.type.caption, maxLines = 1, softWrap = false,
+                Text(if (over) CoreText.of(CoreText.Key.StateDone).text() else status.localizedLabel,
+                    style = PersonaTheme.type.caption, maxLines = 1, softWrap = false,
                     color = if (attention) palette.status(Status.NeedsYou).text else palette.ink2)
             }
         }
@@ -286,7 +310,7 @@ private fun HandoffMeta(handoff: AgentHandoff, session: Session?, agent: Boolean
     val prerequisiteWait = handoff.prerequisiteWait
     val (words, color) = when {
         failure != null -> startFailureCardLine(failure) to palette.danger.text
-        handoff.ended && handoff.todoId != null -> stringResource(R.string.chat_handoff_closed) to palette.ink3
+        handoff.closedUnstarted -> stringResource(R.string.chat_handoff_closed) to palette.ink3
         handoff.ended -> stringResource(R.string.chat_handoff_gone) to palette.ink3
         placementWait != null -> placementWait to palette.ink2
         prerequisiteWait != null -> prerequisiteWait.displayText() to palette.ink2
@@ -379,13 +403,14 @@ internal fun interruptedWhy(error: String?): String {
 }
 
 @Composable
-private fun startFailureWhy(raw: String): String? = when (val plain = startFailurePlain(raw)) {
+internal fun startFailureWhy(raw: String): String? = when (val plain = startFailurePlain(raw)) {
     is StartFailurePlain.Known -> stringResource(when (plain.cause) {
         StartCause.ConnectionLost -> R.string.chat_start_cause_connection
         StartCause.Offline -> R.string.chat_start_cause_offline
         StartCause.TimedOut -> R.string.chat_start_cause_timeout
         StartCause.NotAllowed -> R.string.chat_start_cause_denied
         StartCause.NeedsUpdate -> R.string.chat_start_cause_update
+        StartCause.PermissionChanged -> R.string.chat_start_cause_permission
     })
     is StartFailurePlain.Sentence -> plain.text
     StartFailurePlain.Details -> null

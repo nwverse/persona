@@ -4,9 +4,9 @@
 // as the launcher page draws its quota (settings/LauncherQuota.tsx), with the launchers it serves and when it was read.
 // A launcher that could not be read says why. Nothing from a hub without the route (404) or with no gateway to read.
 // Read when the page opens, each minute while it is in front.
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
-import { api, ApiError, pastHub } from "../../lib/api";
+import { api, ApiError, credentialOwner, pastHub, subscribeCredentialOwner } from "../../lib/api";
 import { ago } from "../../lib/format";
 import { gatewayName, type LauncherQuota } from "../../lib/quota";
 import { documentPage, visiblePoll } from "../../lib/visible-poll";
@@ -25,37 +25,65 @@ export interface GatewayQuota {
 /** The list, read now and each minute while the page is in front; null until the first answer and from a hub without
  *  the route. */
 function useGatewayQuotas(): GatewayQuota[] | null {
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
+  const [renderedOwner, setRenderedOwner] = useState(owner);
   const [list, setList] = useState<GatewayQuota[] | null>(null);
+  if (renderedOwner !== owner) {
+    setRenderedOwner(owner);
+    setList(null);
+  }
+  const activeList = renderedOwner === owner ? list : null;
+
   useEffect(() => {
+    if (credentialOwner() !== owner) return;
     let live = true;
-    let gone = false; // a hub without the route: asked no more
+    let gone = false; // a hub without the route: asked no more for this owner
+    let seq = 0;
+    let activeCtrl: AbortController | null = null;
     const read = () => {
-      if (gone) return Promise.resolve();
+      if (!live || gone || credentialOwner() !== owner) return Promise.resolve();
+      const mySeq = ++seq;
+      activeCtrl?.abort();
+      const ac = new AbortController();
+      activeCtrl = ac;
+      const current = () => live && !ac.signal.aborted && mySeq === seq && credentialOwner() === owner;
       // the hub reads each gateway for up to 45 s (assistant/models/models_quota_list.go)
-      return api<{ gateways?: GatewayQuota[] }>("/launchers/quotas", { timeout: pastHub(45_000) }).then(
-        (r) => live && setList(r?.gateways ?? []),
-        (e) => {
-          if (e instanceof ApiError && e.status === 404) {
-            gone = true;
-            if (live) setList(null);
-          }
-        },
-      );
+      return api<{ gateways?: GatewayQuota[] }>("/launchers/quotas", { timeout: pastHub(45_000), signal: ac.signal })
+        .then(
+          (r) => {
+            if (current()) setList(r?.gateways ?? []);
+          },
+          (e) => {
+            if (!current()) return;
+            if (e instanceof ApiError && e.status === 404) {
+              gone = true;
+              setList(null);
+            }
+          },
+        )
+        .finally(() => {
+          if (activeCtrl === ac) activeCtrl = null;
+        });
     };
     const stop = visiblePoll(read, 60_000, documentPage);
     return () => {
       live = false;
+      seq++;
+      activeCtrl?.abort();
+      activeCtrl = null;
       stop();
     };
-  }, []);
-  return list;
+  }, [owner]);
+  return activeList;
 }
 
-const launcherNames = (g: GatewayQuota) => g.launchers.map((l) => l.display_name || l.name).join(t("machines.res_list_separator"));
+const launcherNames = (g: GatewayQuota) =>
+  [...new Set(g.launchers.map((l) => l.display_name || l.name).filter(Boolean))].join(t("machines.res_list_separator"));
 
 export function GatewayQuotas() {
   const list = useGatewayQuotas();
   if (!list?.length) return null;
+  const seenKeys = new Map<string, number>();
   return (
     <section data-gateway-quotas>
       <div className="rs-section">
@@ -63,7 +91,10 @@ export function GatewayQuotas() {
       </div>
       <div className="rs-gateways">
         {list.map((g) => {
-          const key = g.quota ? `${g.quota.gateway}\u0000${g.quota.key_name ?? ""}\u0000${g.launchers[0]?.name}` : `\u0000${g.launchers[0]?.name}`;
+          const baseKey = g.quota ? `${g.quota.gateway}\u0000${g.quota.key_name ?? ""}\u0000${g.launchers[0]?.name}` : `\u0000${g.launchers[0]?.name}`;
+          const count = seenKeys.get(baseKey) ?? 0;
+          seenKeys.set(baseKey, count + 1);
+          const key = count === 0 ? baseKey : `${baseKey}\u0000${count}`;
           return (
             <div key={key} className="rs-gateway" data-gateway={g.quota?.gateway ?? ""} data-gateway-failed={g.error ? true : undefined}>
               <div className="rs-gateway-head">

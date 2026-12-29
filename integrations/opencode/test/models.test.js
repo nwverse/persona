@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { childProcessCalls, hidesWindow } from '../../runtime-sdk/testing/child-process.mjs'
 import {
   buildLauncher,
   discoverCliModels,
@@ -469,5 +471,161 @@ process.exit(2)
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('normalizeModels splits colon- and slash-qualified IDs without duplicating providers and populates windows and default matching', () => {
+  const res = normalizeModels([
+    { id: 'openai:gpt-5', name: 'GPT-5', limit: { context: 400000 } },
+    { id: 'anthropic/claude-sonnet-4-6', name: 'Claude Sonnet 4.6', limit: { context: 200000 } },
+    { providerID: 'google', id: 'google:gemini-2.5-pro', name: 'Gemini 2.5 Pro', limit: { context: 1000000 } },
+    { providerID: 'ollama', id: 'llama3:8b', name: 'Llama 3 8B', limit: { context: 8192 } },
+  ], 'claude-sonnet-4-6')
+
+  assert.deepEqual(res.models.map((m) => m.id), [
+    'anthropic/claude-sonnet-4-6',
+    'openai/gpt-5',
+    'google/gemini-2.5-pro',
+    'ollama/llama3:8b',
+  ])
+  assert.equal(res.models[0].default, true)
+  assert.equal(res.defaultModel, 'anthropic/claude-sonnet-4-6')
+  assert.equal(res.explicitDefault, 'anthropic/claude-sonnet-4-6')
+
+  assert.equal(res.windows.get('openai\0gpt-5'), 400000)
+  assert.equal(res.windows.get('openai/gpt-5'), 400000)
+  assert.equal(res.windows.get('gpt-5'), 400000)
+  assert.equal(res.windows.get('anthropic\0claude-sonnet-4-6'), 200000)
+  assert.equal(res.windows.get('claude-sonnet-4-6'), 200000)
+  assert.equal(res.windows.get('google\0gemini-2.5-pro'), 1000000)
+  assert.equal(res.windows.get('ollama\0llama3:8b'), 8192)
+})
+
+test('normalizeModels prefers qualified item id over splitting bare colon/slash modelID', () => {
+  const res = normalizeModels([
+    { id: 'ollama/llama3:8b', modelID: 'llama3:8b', name: 'Llama 3 8B', limit: { context: 8192 } },
+    { id: 'openrouter/anthropic/claude-x', modelID: 'anthropic/claude-x', name: 'Claude X', limit: { context: 200000 } },
+    { id: 'ollama:qwen2.5:14b', modelID: 'qwen2.5:14b', name: 'Qwen 2.5 14B', limit: { context: 32768 } },
+    { id: 'llama3.2:3b', modelID: 'ollama/llama3.2:3b', name: 'Llama 3.2 3B', limit: { context: 8192 } },
+  ], 'ollama/llama3:8b')
+
+  assert.deepEqual(res.models.map((m) => m.id), [
+    'ollama/llama3:8b',
+    'openrouter/anthropic/claude-x',
+    'ollama/qwen2.5:14b',
+    'ollama/llama3.2:3b',
+  ])
+  assert.equal(res.models[0].default, true)
+  assert.equal(res.defaultModel, 'ollama/llama3:8b')
+  assert.equal(res.windows.get('ollama\0llama3:8b'), 8192)
+  assert.equal(res.windows.get('llama3:8b'), 8192)
+  assert.equal(res.windows.get('openrouter\0anthropic/claude-x'), 200000)
+  assert.equal(res.windows.get('anthropic/claude-x'), 200000)
+  assert.equal(res.windows.get('ollama\0qwen2.5:14b'), 32768)
+  assert.equal(res.windows.get('ollama\0llama3.2:3b'), 8192)
+})
+
+test('parseApiModels aligns qualified id and colon-prefixed model parsing with normalizeModels', () => {
+  const parsed = parseApiModels(JSON.stringify({
+    data: [
+      { id: 'ollama/llama3:8b', modelID: 'llama3:8b', name: 'Llama 3 8B' },
+      { id: 'openrouter/anthropic/claude-x', modelID: 'anthropic/claude-x', name: 'Claude X' },
+      { id: 'ollama:qwen2.5:14b', modelID: 'qwen2.5:14b', name: 'Qwen 2.5 14B' },
+      { providerID: 'google', id: 'google:gemini-2.5-pro', name: 'Gemini 2.5 Pro' },
+    ],
+  }))
+  assert.deepEqual(
+    parsed.map(({ providerID, id }) => ({ providerID, id })),
+    [
+      { providerID: 'ollama', id: 'llama3:8b' },
+      { providerID: 'openrouter', id: 'anthropic/claude-x' },
+      { providerID: 'ollama', id: 'qwen2.5:14b' },
+      { providerID: 'google', id: 'gemini-2.5-pro' },
+    ],
+  )
+})
+
+test('stripJsonc and readConfiguredModel accept UTF-8 BOM-prefixed JSONC files', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oc-models-bom-'))
+  try {
+    const raw = '\uFEFF{\n  // configured default\n  "model": "anthropic/claude-sonnet-4-6",\n}\n'
+    assert.deepEqual(JSON.parse(stripJsonc(raw)), { model: 'anthropic/claude-sonnet-4-6' })
+    writeFileSync(join(dir, 'opencode.jsonc'), raw)
+    assert.equal(readConfiguredModel({ configDir: dir }), 'anthropic/claude-sonnet-4-6')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('parseCliModels ignores diagnostic log lines, file paths, and URLs on stdout', () => {
+  const out = [
+    'INFO loading config from /Users/example/.config/opencode/opencode.json',
+    'Update available: https://opencode.ai/releases',
+    'https://opencode.ai/docs',
+    'anthropic/claude-sonnet-4-6',
+    '{"name": "Claude Sonnet 4.6", "limit": {"context": 200000}}',
+    'openai/gpt-5',
+  ].join('\n')
+  const parsed = parseCliModels(out)
+  assert.deepEqual(
+    parsed.map((m) => `${m.providerID}/${m.id}`),
+    ['anthropic/claude-sonnet-4-6', 'openai/gpt-5'],
+  )
+})
+
+test('normalizeModels and resolveModel match slash defaults/requests against colon-qualified ACP entries', () => {
+  const acp = parseAcpModelOptions([
+    {
+      id: 'model',
+      category: 'model',
+      currentValue: 'anthropic:claude-opus-4-6',
+      options: [
+        { value: 'openai:gpt-5', name: 'GPT-5' },
+        { value: 'anthropic:claude-opus-4-6', name: 'Claude Opus 4.6' },
+      ],
+    },
+  ])
+  const norm = normalizeModels(acp.models, 'anthropic/claude-opus-4-6')
+  assert.equal(norm.models[0].id, 'anthropic:claude-opus-4-6')
+  assert.equal(norm.models[0].default, true)
+  assert.equal(norm.defaultModel, 'anthropic:claude-opus-4-6')
+  assert.deepEqual(resolveModel('anthropic/claude-opus-4-6', norm.models), {
+    id: 'anthropic:claude-opus-4-6',
+    providerID: 'anthropic',
+    modelID: 'claude-opus-4-6',
+  })
+})
+
+test('parseCliModels recovers subsequent models after a malformed or truncated verbose JSON block', () => {
+  const out = [
+    'provider-a/broken',
+    '{ "id": "broken", "name": "Truncated"',
+    'provider-b/good',
+    '{',
+    '  "id": "good",',
+    '  "providerID": "provider-b",',
+    '  "name": "Good Model",',
+    '  "limit": { "context": 128000 }',
+    '}',
+    'provider-c/plain',
+  ].join('\n')
+  const parsed = parseCliModels(out)
+  assert.deepEqual(parsed.map((m) => `${m.providerID}/${m.id}`), [
+    'provider-a/broken',
+    'provider-b/good',
+    'provider-c/plain',
+  ])
+  assert.equal(parsed[1].name, 'Good Model')
+  assert.equal(parsed[1].limit?.context, 128000)
+})
+
+test('discoverCliModels passes windowsHide: true to child_process.execFile', () => {
+  const source = readFileSync(fileURLToPath(new URL('../lib/models.js', import.meta.url)), 'utf8')
+  const { imports, calls } = childProcessCalls(source)
+  assert.equal(imports, true)
+  assert.ok(calls.length > 0)
+  for (const call of calls) {
+    assert.ok(hidesWindow(call.text), `models.js: ${call.name}(...) must pass windowsHide: true`)
+  }
+})
+
 
 

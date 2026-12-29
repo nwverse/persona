@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -56,6 +57,7 @@ func (s *Service) loadSeen(ctx context.Context) bool {
 	}
 	s.fleet.seen = m
 	s.fleet.seenLoaded = true
+	s.fleet.seenRev.Add(1)
 	return true
 }
 
@@ -125,6 +127,7 @@ func (s *Service) loadEngagement(ctx context.Context) bool {
 	}
 	s.fleet.engagement = m
 	s.fleet.engagementLoaded = true
+	s.fleet.seenRev.Add(1)
 	return true
 }
 
@@ -148,6 +151,7 @@ func (s *Service) recordSessionOpenedAt(ctx context.Context, machine, session st
 		rec.LastOpenedAt = now
 	}
 	s.fleet.engagement[key] = rec
+	s.fleet.seenRev.Add(1)
 	openEMA := rec.OpenEMA
 	s.fleet.mu.Unlock()
 	if st, ok := s.fleetStore().(sessionEngagementStore); ok {
@@ -180,6 +184,7 @@ func (s *Service) recordSessionUserMessageAt(ctx context.Context, machine, sessi
 		rec.LastUserMsgAt = now
 	}
 	s.fleet.engagement[key] = rec
+	s.fleet.seenRev.Add(1)
 	s.fleet.mu.Unlock()
 	if st, ok := s.fleetStore().(sessionEngagementStore); ok {
 		if err := st.RecordSessionUserMessage(context.WithoutCancel(ctx), machine, session, now); err != nil && !errors.Is(err, errNoTable) {
@@ -214,7 +219,7 @@ func (s *Service) retrySeen(ctx context.Context) {
 	if !s.loadSeen(ctx) {
 		return
 	}
-	for _, m := range s.fleetMachines() {
+	for _, m := range s.listFleetMachines(true) {
 		s.publishSessions(m.ID)
 	}
 }
@@ -242,6 +247,7 @@ func recordSessionSeenAt(s *Service, ctx context.Context, machine, session strin
 	now, updated := archiveread.ReceiptTime(time.Now(), at, s.fleet.seen[key])
 	if updated {
 		s.fleet.seen[key] = now
+		s.fleet.seenRev.Add(1)
 	}
 	s.fleet.mu.Unlock()
 	if updated {
@@ -270,7 +276,7 @@ func (s *Service) markSeen(ctx context.Context, machine, session string, observe
 	s.agentPrefs().ClearUnreadPromoted(ctx, machine, session, now, obs)
 	s.SessionSeen(ctx, SessionSeen{MachineID: machine, SessionID: session, At: now})
 	s.publishSessions(machine)
-	s.seenToRuntime(machine, session)
+	s.seenToRuntime(machine, session, row)
 	s.markSessionOwnerCardsSeen(ctx, machine, session)
 	return true
 }
@@ -281,19 +287,35 @@ func (s *Service) markSessionRead(ctx context.Context, machine, session string) 
 
 // seenToRuntime tells the node of a runtime's session the user saw, while its node lists it as unread (done), #6299: a
 // runtime that keeps an unread mark of its own (Paseo's requiresAttention) clears it, so the session is not unread in
-// the runtime's own app as well. In the background, best effort; a node too old for it says nothing is known of it.
-func (s *Service) seenToRuntime(machine, session string) {
-	row, ok := s.nodeSession(machine, session)
-	if !ok || row.SourceKind != proto.SourceRuntime || row.Status != proto.StatusDone {
+// the runtime's own app as well. Only echo the result checked for staleness, even if the list changes before delivery.
+func (s *Service) seenToRuntime(machine, session string, row proto.Session) {
+	if row.SourceKind != proto.SourceRuntime || row.Status != proto.StatusDone {
 		return
 	}
+	receipt := proto.NewRuntimeSeen(session, row.RuntimeReadTurn())
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), seenCallTimeout)
 		defer cancel()
-		err := s.nodeCall(ctx, machine, deviceSessionSeen, map[string]any{"session_id": session}, nil)
+		err := s.nodeCall(ctx, machine, deviceSessionSeen, receipt, nil)
 		var re *rpc.Error
 		if err != nil && !(errors.As(err, &re) && strings.HasPrefix(re.Message, "unknown method")) {
 			s.logf("seen %s on %s: %v", session, machine, err)
 		}
 	}()
+}
+
+func (s *Service) engagementPoint(machine, session string) (at time.Time, loaded bool) {
+	s.fleet.mu.Lock()
+	defer s.fleet.mu.Unlock()
+	return s.fleet.engagement[[2]string{machine, session}].LastUserMsgAt, s.fleet.engagementLoaded
+}
+func (s *Service) engagementLastMessages(keys [][2]string) time.Time {
+	s.fleet.mu.Lock()
+	defer s.fleet.mu.Unlock()
+	return fleetinventory.MaxUserMsgAt(s.fleet.engagement, keys)
+}
+func (s *Service) seenTimesFor(missing []string) map[[2]string]time.Time {
+	s.fleet.mu.Lock()
+	defer s.fleet.mu.Unlock()
+	return fleetinventory.FilterSeenByID(s.fleet.seen, missing)
 }

@@ -3,17 +3,17 @@
 // prompt, permission mode, which conversation runs go into, "Run now", the last result and the task's own runs.
 // A new one has "Cancel" / "Add", so trying a template and backing out creates nothing; an existing one is saved with
 // "Save" and deleted after an inline confirmation.
-import { Suspense, useEffect, useMemo, useState } from "react";
+import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError, enc, errorText } from "../../lib/api";
 import { conversationPage } from "../../lib/conversation-page";
-import { shownManager } from "../../lib/manager-choice";
+import { otherManager, shownManager } from "../../lib/manager-choice";
 import { navigate } from "../../lib/router";
 import {
   BYPASS, DAY_NAMES, everyLabel, fromLocalInput, grantKinds, INTERVALS, lastRunText, MAX_EVERY, MIN_EVERY, momentLabel, nextRun, normalizeDays,
   parseTime, permissionModeOptions, repeatsLabel, sameTask, taskBody, taskStartsFresh, taskTitle, toLocalInput, untilLabel, validateTask,
   INBOX_SOURCE_LABELS_FEATURE, TASK_CRON_FEATURE, TASK_INBOX_FEATURE, TASK_PUSH_FEATURE, WEEKEND, withPush, withRepeat, WORKDAYS, type GrantKind, type InboxMode, type Push, type Repeat, type Run, type Task, type TaskLauncherName, type RunHistory, historyRuns,
 } from "../../lib/routines";
-import { hubHas, useStore } from "../../lib/store";
+import { getState, hubHas, useStore } from "../../lib/store";
 import { Button, cx, Dialog, Spinner, toast, useNow } from "../../ui/atoms";
 import { DisclosureSection } from "../../ui/DisclosureSection";
 import { Icon } from "../../ui/icons";
@@ -43,6 +43,9 @@ export function TaskEditor({
   sourceLaunchers,
   history,
   latest,
+  readOptions,
+  manager,
+  isCurrent,
   onClose,
   onSaved,
   onDeleted,
@@ -51,10 +54,25 @@ export function TaskEditor({
   sourceLaunchers?: readonly TaskLauncherName[];
   history?: Run[];
   latest?: Task;
+  readOptions?: NonNullable<Parameters<typeof api>[1]>;
+  manager?: string;
+  isCurrent?: () => boolean;
   onClose: () => void;
   onSaved: (t: Task) => void;
   onDeleted: (t: Task) => void;
 }) {
+  const reqOpts = useMemo(() => readOptions ?? {}, [readOptions]);
+  const targetManager = manager ?? shownManager();
+  const mountedRef = useRef(true);
+  const epochRef = useRef(0);
+  const busyRef = useRef(false);
+  const ungrantingRef = useRef(false);
+  const isCurrentRef = useRef(isCurrent);
+  isCurrentRef.current = isCurrent;
+  const scopeKey = `${targetManager}\0${task.id}`;
+  const prevScopeRef = useRef(scopeKey);
+  const stillCurrent = (epoch = epochRef.current) =>
+    mountedRef.current && epochRef.current === epoch && (isCurrentRef.current?.() ?? true);
   const creating = !task.id;
   const [draft, setDraft] = useState<Task>(task);
   const [saved, setSaved] = useState<Task | null>(creating ? null : task);
@@ -80,15 +98,26 @@ export function TaskEditor({
   const hasCron = useStore((s) => hubHas(s.features, TASK_CRON_FEATURE)) || task.repeat === "cron";
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      epochRef.current += 1;
+      busyRef.current = false;
+      ungrantingRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
     if (history || !saved?.id) return;
+    const epoch = epochRef.current;
     let live = true;
-    api<RunHistory>(`/assistant/runs?ref=${enc(saved.id)}`)
-      .then((r) => live && setRuns(historyRuns(r)))
+    api<RunHistory>(`/assistant/runs?ref=${enc(saved.id)}`, reqOpts)
+      .then((r) => live && stillCurrent(epoch) && setRuns(historyRuns(r)))
       .catch(() => {});
     return () => {
       live = false;
     };
-  }, [history, saved?.id, saved?.last_run]);
+  }, [history, reqOpts, saved?.id, saved?.last_run]);
 
   /** What the hub said is wrong with the cron expression being typed ("" while it is fine or not checked yet). */
   const [cronProblem, setCronProblem] = useState("");
@@ -109,7 +138,7 @@ export function TaskEditor({
   const zone = useStore((s) => s.assistant?.timezone);
 
   /** Saves what changed (adds a new one); returns the task as the hub has it, null when it didn't. */
-  const persist = async (): Promise<Task | null> => {
+  const persist = async (epoch: number): Promise<Task | null> => {
     if (saved && !changed) return saved;
     if (problem) {
       toast(problem, "error");
@@ -117,8 +146,9 @@ export function TaskEditor({
     }
     const body = taskBody(draft, saved);
     const r = saved
-      ? await api<{ task: Task }>(`/assistant/tasks/${enc(saved.id)}`, { method: "PUT", json: body })
-      : await api<{ task: Task }>("/assistant/tasks", { method: "POST", json: body });
+      ? await api<{ task: Task }>(`/assistant/tasks/${enc(saved.id)}`, { ...reqOpts, method: "PUT", json: body })
+      : await api<{ task: Task }>("/assistant/tasks", { ...reqOpts, method: "POST", json: body });
+    if (!stillCurrent(epoch)) return null;
     setSaved(r.task);
     // A failed Run now keeps this draft. Reconcile canonical pins without replacing edits made during the save.
     setDraft((current) => {
@@ -137,88 +167,150 @@ export function TaskEditor({
   };
 
   const save = async () => {
+    if (busyRef.current) return;
+    const epoch = epochRef.current;
+    busyRef.current = true;
     setBusy("save");
     try {
-      if (await persist()) {
+      if (await persist(epoch)) {
+        if (!stillCurrent(epoch)) return;
         toast(creating ? t("assistant-taskeditor.added", { title: taskTitle(draft) }) : t("assistant-taskeditor.saved"), "ok");
         onClose();
       }
     } catch (e) {
-      toast(errorText(e), "error");
+      if (stillCurrent(epoch)) toast(errorText(e), "error");
     } finally {
-      setBusy("");
+      if (mountedRef.current && epochRef.current === epoch) {
+        busyRef.current = false;
+        setBusy("");
+      }
     }
   };
 
   const runNow = async () => {
+    if (busyRef.current) return;
+    const epoch = epochRef.current;
+    busyRef.current = true;
     setBusy("run");
     try {
-      const task = await persist();
-      if (!task) return;
-      const r = await api<{ session_id: string; machine_id: string }>(`/assistant/tasks/${enc(task.id)}/run`, { method: "POST", json: {} });
+      const task = await persist(epoch);
+      if (!task || !stillCurrent(epoch)) return;
+      const r = await api<{ session_id: string; machine_id: string }>(`/assistant/tasks/${enc(task.id)}/run`, { ...reqOpts, method: "POST", json: {} });
+      if (!stillCurrent(epoch)) return;
       toast(t("assistant-taskeditor.run_started", { title: taskTitle(task) }));
       onClose();
-      navigate(conversationPage(r.session_id, r.machine_id, shownManager()));
+      const assistantMachine = getState().assistant?.machine_id;
+      const nameMachine = Boolean((r.machine_id && r.machine_id !== assistantMachine) || otherManager(targetManager));
+      navigate(conversationPage(r.session_id, r.machine_id, targetManager, undefined, nameMachine));
     } catch (e) {
-      toast(e instanceof ApiError && e.status === 409 ? e.message || t("assistant-taskeditor.still_running") : errorText(e), "error");
+      if (stillCurrent(epoch)) {
+        toast(e instanceof ApiError && e.status === 409 ? e.message || t("assistant-taskeditor.still_running") : errorText(e), "error");
+      }
     } finally {
-      setBusy("");
+      if (mountedRef.current && epochRef.current === epoch) {
+        busyRef.current = false;
+        setBusy("");
+      }
     }
   };
 
   const startOver = async () => {
-    if (!saved) return;
+    if (!saved || busyRef.current) return;
+    const epoch = epochRef.current;
+    busyRef.current = true;
     setBusy("fresh");
     try {
-      const r = await api<{ task: Task }>(`/assistant/tasks/${enc(saved.id)}/fresh`, { method: "POST", json: {} });
+      const r = await api<{ task: Task }>(`/assistant/tasks/${enc(saved.id)}/fresh`, { ...reqOpts, method: "POST", json: {} });
+      if (!stillCurrent(epoch)) return;
       setSaved((s) => (s ? { ...s, run_machine_id: r.task.run_machine_id, run_session_id: r.task.run_session_id, run_launcher: r.task.run_launcher } : s));
       onSaved({ ...saved, ...r.task });
       toast(t("assistant-taskeditor.fresh_next"), "ok");
     } catch (e) {
-      toast(errorText(e), "error");
+      if (stillCurrent(epoch)) toast(errorText(e), "error");
     } finally {
-      setBusy("");
+      if (mountedRef.current && epochRef.current === epoch) {
+        busyRef.current = false;
+        setBusy("");
+      }
     }
   };
 
   /** Stops one kind from starting without asking in this task's runs (#8045): its next plan of that kind asks again. */
   const [ungranting, setUngranting] = useState("");
+  useEffect(() => {
+    if (prevScopeRef.current === scopeKey) return;
+    prevScopeRef.current = scopeKey;
+    epochRef.current += 1;
+    busyRef.current = false;
+    ungrantingRef.current = false;
+    setDraft(task);
+    setSaved(task.id ? task : null);
+    setPushTouched(false);
+    setBusy("");
+    setUngranting("");
+    setConfirmDelete(false);
+    setAskBypass(false);
+    setRuns([]);
+    setCronProblem("");
+    setEdited(false);
+  }, [scopeKey, task]);
+
   const removeGrant = async (kind: string) => {
-    if (!saved || ungranting) return;
+    if (!saved || ungranting || ungrantingRef.current) return;
+    const epoch = epochRef.current;
+    ungrantingRef.current = true;
     setUngranting(kind);
     try {
-      const r = await api<{ task: Task }>(`/assistant/tasks/${enc(saved.id)}/start-grant`, { method: "DELETE", json: { kind } });
+      const r = await api<{ task: Task }>(`/assistant/tasks/${enc(saved.id)}/start-grant`, { ...reqOpts, method: "DELETE", json: { kind } });
+      if (!stillCurrent(epoch)) return;
       // only the grant: what the user is editing stays as it is
       setSaved((s) => (s ? { ...s, start_grant: r.task.start_grant ?? null } : s));
       onSaved(r.task);
     } catch (e) {
-      toast(errorText(e), "error");
+      if (stillCurrent(epoch)) toast(errorText(e), "error");
     } finally {
-      setUngranting("");
+      if (mountedRef.current && epochRef.current === epoch) {
+        ungrantingRef.current = false;
+        setUngranting("");
+      }
     }
   };
 
   const remove = async () => {
-    if (!saved) return;
+    if (!saved || busyRef.current) return;
+    const epoch = epochRef.current;
+    busyRef.current = true;
     setBusy("delete");
+    let closed = false;
     try {
-      await api(`/assistant/tasks/${enc(saved.id)}`, { method: "DELETE" });
+      await api(`/assistant/tasks/${enc(saved.id)}`, { ...reqOpts, method: "DELETE" });
+      if (!stillCurrent(epoch)) return;
       toast(t("assistant-taskeditor.deleted", { title: taskTitle(saved) }), "ok");
       onDeleted(saved);
+      closed = true;
       onClose();
     } catch (e) {
-      toast(errorText(e), "error");
-      setBusy("");
+      if (stillCurrent(epoch)) toast(errorText(e), "error");
+    } finally {
+      if (!closed && mountedRef.current && epochRef.current === epoch) {
+        busyRef.current = false;
+        setBusy("");
+      }
     }
   };
 
   const open = (sid: string, mid?: string) => {
     onClose();
-    navigate(conversationPage(sid, mid, shownManager()));
+    const resolvedMid = mid
+      ?? runs.find((r) => r.session_id === sid && r.machine_id)?.machine_id
+      ?? (sid === saved?.run_session_id ? saved.run_machine_id : undefined);
+    const assistantMachine = getState().assistant?.machine_id;
+    const nameMachine = Boolean((resolvedMid && resolvedMid !== assistantMachine) || otherManager(targetManager));
+    navigate(conversationPage(sid, resolvedMid, targetManager, undefined, nameMachine));
   };
 
   const close = () => {
-    if (!working) onClose();
+    if (!working && !busyRef.current) onClose();
   };
 
   const footer = confirmDelete ? (
@@ -286,7 +378,7 @@ export function TaskEditor({
               {draft.repeat === "once" && <OnceWhen draft={draft} now={now} onChange={(at) => set({ at })} />}
               {draft.repeat === "daily" && <DailyWhen draft={draft} onChange={set} />}
               {draft.repeat === "interval" && <IntervalWhen minutes={draft.every_minutes ?? 0} onChange={(m) => set({ every_minutes: m })} />}
-              {draft.repeat === "cron" && <CronScheduleFields cron={draft.cron ?? ""} onChange={(cron) => set({ cron })} onProblem={setCronProblem} />}
+              {draft.repeat === "cron" && <CronScheduleFields zone={zone} cron={draft.cron ?? ""} readOptions={reqOpts} onChange={(cron) => set({ cron })} onProblem={setCronProblem} />}
               {draft.repeat !== "once" && <UntilWhen draft={draft} now={now} onChange={(until) => set({ until })} />}
             </div>
             <p className={HINT}>
@@ -311,11 +403,11 @@ export function TaskEditor({
             )}
           </section>
 
-          {hasExecution && <Suspense fallback={<Spinner />}><TaskExecutionFields draft={draft} sourceLaunchers={sourceLaunchers} saved={saved} disabled={working} onChange={set} /></Suspense>}
+          {hasExecution && <Suspense fallback={<Spinner />}><TaskExecutionFields draft={draft} sourceLaunchers={sourceLaunchers} saved={saved} manager={manager} disabled={working} onChange={set} /></Suspense>}
 
           <section>
             <SectionTitle>{t("assistant-taskeditor.section_prompt")}</SectionTitle>
-            {hasInput ? <Suspense fallback={<Spinner />}><TaskPromptEditor draft={draft} saved={saved} disabled={working} onChange={(prompt, prompt_selections) => set({ prompt, prompt_selections })} /></Suspense> : <textarea
+            {hasInput ? <Suspense fallback={<Spinner />}><TaskPromptEditor draft={draft} saved={saved} manager={manager} readOptions={readOptions} isCurrent={isCurrent} disabled={working} onChange={(prompt, prompt_selections) => set({ prompt, prompt_selections })} /></Suspense> : <textarea
               className={textareaClass}
               rows={6}
               value={draft.prompt}

@@ -15,10 +15,16 @@ import {
 } from "../../lib/execution";
 import { launcherFailing, launcherHealthStale, launcherNotLoggedIn, type LauncherHealthRecord } from "../../lib/machine-alerts";
 import { ago } from "../../lib/format";
+import { BUILTIN_MANAGER, useChosenManager, useKnownDefault } from "../../lib/manager-choice";
 import { useStore } from "../../lib/store";
 import { Button, Dialog, Loading, Pill, SECRET_INPUT, toast } from "../../ui/atoms";
 import { protocolLabel } from "./RuntimesCard";
 import { Disclosure, Group, SettingsHint } from "./SettingsParts";
+import {
+  resolveExtensionDetailJump,
+  useInstalledExtensionsForManager,
+  type OpenIntegrationHandler,
+} from "./extension-detail-jump";
 import { discoveryOutcome, hasDiscoveryRules, parsePatterns, patternsText, withDiscoveryRules } from "../../lib/channel-discovery";
 import { modelsChanged, runtimeFormProblem, runtimeForms, runtimeSettingsPatch, slotKey, type RuntimeForm } from "../../lib/channel-runtime";
 import { ChannelModelsSection, ClaudeCodeSection } from "./ChannelEditorSections";
@@ -96,7 +102,20 @@ function healthPillProps(r: LauncherHealthRecord): { tone: "green" | "red" | "or
   return { tone: "red", text: t("execution.health_failing"), title: r.error };
 }
 
-export function ExecutionChannelsCard({ catalog }: { catalog?: ExecutionCatalog | null } = {}) {
+export interface ExecutionChannelsCardProps {
+  catalog?: ExecutionCatalog | null;
+  manager?: string;
+  onOpenIntegration?: OpenIntegrationHandler;
+}
+
+export function ExecutionChannelsCard({ catalog, manager, onOpenIntegration }: ExecutionChannelsCardProps = {}) {
+  const pickedManager = useChosenManager();
+  const knownDefault = useKnownDefault();
+  // Without an explicit manager prop, wait for the roster default before resolving jumps so a cold Models deep link
+  // never queries the placeholder "assistant" catalog while headerless channel reads target another default manager.
+  const activeManager =
+    manager?.trim() ||
+    (pickedManager && (knownDefault || pickedManager !== BUILTIN_MANAGER) ? pickedManager : knownDefault);
   const machines = useStore((s) => s.machines);
   const machinesLoaded = useStore((s) => s.loaded);
   const [view, setView] = useState<ChannelCatalogView | null>(null);
@@ -110,6 +129,17 @@ export function ExecutionChannelsCard({ catalog }: { catalog?: ExecutionCatalog 
   const reload = () => setRound((n) => n + 1);
   const shown = useRef<ChannelCatalogView | null>(null);
   shown.current = view;
+  const hasLiveExtensionChannels = Boolean(
+    onOpenIntegration &&
+      view?.channels.some(
+        (c) =>
+          c.extension_source?.mode === "live" &&
+          Boolean(c.extension_source.extension_id?.trim()) &&
+          c.extension_source.degraded_reason !== "extension_disabled" &&
+          c.extension_source.degraded_reason !== "extension_removed",
+      ),
+  );
+  const installedExtensions = useInstalledExtensionsForManager(activeManager, hasLiveExtensionChannels, round);
 
   useEffect(() => {
     let live = true;
@@ -159,32 +189,49 @@ export function ExecutionChannelsCard({ catalog }: { catalog?: ExecutionCatalog 
     }
   }, [view]);
 
+  const mountedRef = useRef(true);
+  const busyRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      busyRef.current = false;
+    };
+  }, []);
+
   const failed = (e: unknown) => {
+    if (!mountedRef.current) return;
     if (isRevisionConflict(e)) {
       toast(t("execution.conflict"), "error");
       reload();
     } else toast(errorText(e), "error");
   };
   const remove = async (name: string) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       await deleteExecutionChannel(name, view?.revision);
+      if (!mountedRef.current) return;
       toast(t("execution.channel_deleted", { channel: name }), "ok");
       setRemoving(null);
       reload();
     } catch (e) {
       failed(e);
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        busyRef.current = false;
+        setBusy(false);
+      }
     }
   };
-  const refreshLock = useRef(false);
   const refresh = async (name: string) => {
-    if (refreshLock.current) return;
-    refreshLock.current = true;
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       const res = await refreshExecutionChannelModels(name, view?.revision);
+      if (!mountedRef.current) return;
       const r = res?.discovery;
       if (r && discoveryOutcome(r) === "over") {
         // Not a failure: the hub kept what fits. Say how many it left out and where to choose which.
@@ -194,12 +241,20 @@ export function ExecutionChannelsCard({ catalog }: { catalog?: ExecutionCatalog 
       } else toast(t("execution.models_refreshed"), "ok");
       reload();
     } catch (e) { failed(e); }
-    finally { refreshLock.current = false; setBusy(false); }
+    finally {
+      if (mountedRef.current) {
+        busyRef.current = false;
+        setBusy(false);
+      }
+    }
   };
   const syncExtension = async (name: string) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       const res = await syncExecutionChannelExtension(name, view?.revision);
+      if (!mountedRef.current) return;
       toast(
         res.health_state === "cached_degraded" ? t("execution.ext_sync_still_degraded") : t("execution.ext_synced"),
         res.health_state === "cached_degraded" ? "error" : "ok",
@@ -208,31 +263,46 @@ export function ExecutionChannelsCard({ catalog }: { catalog?: ExecutionCatalog 
     } catch (e) {
       failed(e);
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        busyRef.current = false;
+        setBusy(false);
+      }
     }
   };
   const detachExtension = async (name: string) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       await detachExecutionChannelExtension(name, view?.revision);
+      if (!mountedRef.current) return;
       toast(t("execution.ext_detached", { channel: name }), "ok");
       reload();
     } catch (e) {
       failed(e);
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        busyRef.current = false;
+        setBusy(false);
+      }
     }
   };
   const rollback = async (revision?: number) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       await rollbackExecutionChannels(revision);
+      if (!mountedRef.current) return;
       toast(t("execution.rolled_back"), "ok");
       reload();
     } catch (e) {
       failed(e);
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        busyRef.current = false;
+        setBusy(false);
+      }
     }
   };
 
@@ -278,6 +348,13 @@ export function ExecutionChannelsCard({ catalog }: { catalog?: ExecutionCatalog 
           const ext = c.extension_source;
           const isLiveExt = ext?.mode === "live";
           const isDegraded = isLiveExt && ext.health_state === "cached_degraded";
+          const extJumpBlocked = ext?.degraded_reason === "extension_disabled" || ext?.degraded_reason === "extension_removed";
+          const extensionJump =
+            isLiveExt && !extJumpBlocked && onOpenIntegration
+              ? resolveExtensionDetailJump(activeManager, ext.extension_id, installedExtensions?.extensions, {
+                  catalogManagerId: installedExtensions?.managerId,
+                })
+              : null;
           const chHealth = healthByChannel(c.name);
           return (
             <div key={c.name} data-channel={c.name} className="flex flex-col gap-1.5 px-4 py-3">
@@ -331,6 +408,20 @@ export function ExecutionChannelsCard({ catalog }: { catalog?: ExecutionCatalog 
                     {ext.last_error ? ` · ${ext.last_error}` : ""}
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
+                    {extensionJump && onOpenIntegration && (
+                      <Button
+                        size="sm"
+                        tone="quiet"
+                        icon="plug"
+                        disabled={busy}
+                        testId={`channel-ext-open-${c.name}`}
+                        data-extension-jump-manager={extensionJump.managerId}
+                        data-extension-jump-id={extensionJump.extensionId}
+                        onClick={() => onOpenIntegration(extensionJump.route)}
+                      >
+                        {t("execution.ext_manage_in_extension")}
+                      </Button>
+                    )}
                     <Button size="sm" disabled={busy} testId={`channel-ext-sync-${c.name}`} onClick={() => void syncExtension(c.name)}>
                       {t("execution.ext_retry_sync")}
                     </Button>
@@ -358,6 +449,20 @@ export function ExecutionChannelsCard({ catalog }: { catalog?: ExecutionCatalog 
                   </>
                 ) : (
                   <>
+                    {isLiveExt && !isDegraded && extensionJump && onOpenIntegration && (
+                      <Button
+                        size="sm"
+                        tone="quiet"
+                        icon="plug"
+                        disabled={busy}
+                        testId={`channel-ext-open-${c.name}`}
+                        data-extension-jump-manager={extensionJump.managerId}
+                        data-extension-jump-id={extensionJump.extensionId}
+                        onClick={() => onOpenIntegration(extensionJump.route)}
+                      >
+                        {t("execution.ext_manage_in_extension")}
+                      </Button>
+                    )}
                     {isLiveExt && !isDegraded && (
                       <Button size="sm" disabled={busy} testId={`channel-ext-sync-${c.name}`} onClick={() => void syncExtension(c.name)}>{t("execution.ext_sync")}</Button>
                     )}
@@ -442,9 +547,15 @@ export function ChannelEditor({ channel, revision, onClose, onSaved, onConflict 
 }) {
   const machines = useStore((s) => s.machines);
   const ids = useId();
-  const [draft, setDraft] = useState<ChannelConfig>(() => (channel
-    ? { ...channel, api_key: "", headers: "", endpoints: channel.endpoints.map((e) => ({ ...e })), model_policy: { ...channel.model_policy, mode: policyOf(channel) } }
-    : emptyChannel()));
+  const initialDraft = (c: ChannelConfig | null): ChannelConfig => (c
+    ? { ...c, api_key: "", headers: "", endpoints: c.endpoints.map((e) => ({ ...e })), model_policy: { ...c.model_policy, mode: policyOf(c) } }
+    : emptyChannel());
+  const channelKey = channel ? channel.name : "__new__";
+  const mountedRef = useRef(true);
+  const epochRef = useRef(0);
+  const busyRef = useRef(false);
+  const prevChannelKeyRef = useRef(channelKey);
+  const [draft, setDraft] = useState<ChannelConfig>(() => initialDraft(channel));
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
   const [conflict, setConflict] = useState(false);
@@ -466,13 +577,42 @@ export function ChannelEditor({ channel, revision, onClose, onSaved, onConflict 
   const setEndpoint = (p: string, patch: Partial<ChannelEndpoint>) => set({ endpoints: draft.endpoints.map((e) => (e.protocol === p ? { ...e, ...patch } : e)) });
   const isNew = channel === null;
   // Each runtime's launch settings as the hub listed them, and as edited: a save sends only what changed.
-  const [runtimes0] = useState<RuntimeForm[]>(() => runtimeForms(channel));
+  const [runtimes0, setRuntimes0] = useState<RuntimeForm[]>(() => runtimeForms(channel));
   const [runtimes, setRuntimes] = useState<RuntimeForm[]>(runtimes0);
   const claude = runtimes.find((r) => r.runtime === "claude");
   // Shown only while Claude Code runs on the channel: the hub lists its slot, and the draft still serves Messages.
   const claudeShown = !!claude && draft.endpoints.some((e) => e.protocol === "anthropic_messages");
   const setRuntime = (next: RuntimeForm) => setRuntimes((list) => list.map((r) => (slotKey(r) === slotKey(next) ? next : r)));
   const runtimeProblem = claude && claudeShown ? runtimeFormProblem(claude) : null;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      epochRef.current += 1;
+      busyRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (prevChannelKeyRef.current === channelKey) return;
+    prevChannelKeyRef.current = channelKey;
+    epochRef.current += 1;
+    busyRef.current = false;
+    const nextDiscover = channel?.model_policy?.discover;
+    const nextRuntimes = runtimeForms(channel);
+    setDraft(initialDraft(channel));
+    setBusy(false);
+    setProblem("");
+    setConflict(false);
+    setRulesOpen(false);
+    setIncludeText(patternsText(nextDiscover?.include));
+    setExcludeText(patternsText(nextDiscover?.exclude));
+    setDefaultEfforts(nextDiscover?.efforts ?? []);
+    setDefaultEffort(nextDiscover?.default_effort ?? "");
+    setRuntimes0(nextRuntimes);
+    setRuntimes(nextRuntimes);
+  }, [channelKey, channel]);
 
   const check = (): string => {
     if (!NAME_RE.test(draft.name.trim())) return t("execution.err_name");
@@ -484,9 +624,12 @@ export function ChannelEditor({ channel, revision, onClose, onSaved, onConflict 
     return "";
   };
   const save = async () => {
+    if (busyRef.current || conflict) return;
     const p = check();
     setProblem(p);
     if (p) return;
+    const epoch = epochRef.current;
+    busyRef.current = true;
     setBusy(true);
     setConflict(false);
     try {
@@ -499,16 +642,21 @@ export function ChannelEditor({ channel, revision, onClose, onSaved, onConflict 
       const models = modelsChanged(channel?.models, draft.models ?? []) ? draft.models ?? [] : channel?.models;
       const runtime_settings = runtimeSettingsPatch(runtimes0, runtimes);
       await saveExecutionChannel({ ...draft, models, runtime_settings, model_policy: policy, name: draft.name.trim() }, revision);
+      if (!mountedRef.current || epochRef.current !== epoch) return;
       toast(t("execution.channel_saved", { channel: draft.name.trim() }), "ok");
       onSaved();
     } catch (e) {
+      if (!mountedRef.current || epochRef.current !== epoch) return;
       if (isRevisionConflict(e)) {
         setConflict(true);
         setProblem(t("execution.conflict"));
         onConflict();
       } else setProblem(errorText(e));
     } finally {
-      setBusy(false);
+      if (mountedRef.current && epochRef.current === epoch) {
+        busyRef.current = false;
+        setBusy(false);
+      }
     }
   };
   const endpointOf = (p: string) => draft.endpoints.find((e) => e.protocol === p);

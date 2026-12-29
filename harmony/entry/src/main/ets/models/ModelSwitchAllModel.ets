@@ -17,6 +17,12 @@ import { INTEGRATIONS_MANAGER_HEADER } from '../core/IntegrationsV2';
 import { HttpFailure } from '../platform/HubTransport';
 import type {
   ModelConversationPicks,
+  ModelInheritanceCatalogMeta,
+  ModelOverrideScopeView,
+  ModelOverrideResetResultView,
+  ModelOverrideRestoreResultView,
+  ModelPurposeInheritanceView,
+  PinnedTargetCounts,
   ModelDirectionLead,
   ModelDirectionPin,
   ModelDirectionPins,
@@ -28,7 +34,12 @@ import type {
   ModelSwitchSourcesSnapshot
 } from '../core/ModelSwitchAll';
 import {
+  buildFollowAcrossAgentsRequest,
   buildModelDirectionPinRequest,
+  buildModelOverrideResetRequest,
+  parseFollowAcrossAgents,
+  parseModelOverrideResetResult,
+  parseModelOverrideRestoreResult,
   buildModelOverrideRestoreRequest,
   buildModelSwitchAllRequest,
   canApplyModelSwitchResult,
@@ -45,7 +56,7 @@ import {
 } from '../core/ModelSwitchAll';
 
 export type ModelSwitchAllMode = 'single' | 'balanced';
-export type ModelSwitchAllBusy = '' | 'preview' | 'apply' | 'undo';
+export type ModelSwitchAllBusy = '' | 'preview' | 'apply' | 'undo' | 'resetPreview' | 'reset' | 'restore' | 'across';
 
 export interface ModelSwitchBalancedPick {
   readonly provider: string;
@@ -66,6 +77,17 @@ export class ModelSwitchAllModel {
   @Trace balancedSupported: boolean = false;
   @Trace backgroundOptInSupported: boolean = false;
   @Trace inheritanceRevision: string = '';
+  @Trace catalog: ModelInheritanceCatalogMeta | null = null;
+  @Trace resetPreview: ModelOverrideResetResultView | null = null;
+  @Trace resetResult: ModelOverrideResetResultView | null = null;
+  @Trace restoreResult: ModelOverrideRestoreResultView | null = null;
+  @Trace resetError: string = '';
+  @Trace followAcross: boolean | null = null;
+  @Trace segmentsOff: boolean = false;
+  @Trace conversationsExpanded: boolean = false;
+  private acrossGeneration: number = 0;
+  private resetGeneration: number = 0;
+  private resetScope: ModelOverrideScopeView | null = null;
   @Trace switchAllSupported: boolean = false;
   @Trace unavailable: boolean = false;
   @Trace loadingSources: boolean = false;
@@ -117,7 +139,7 @@ export class ModelSwitchAllModel {
   private inFlightPreviewRevision: string = '';
   private nextMutationToken: number = 0;
   private activeMutationToken: number = 0;
-  @Trace private activeMutationKind: '' | 'apply' | 'undo' = '';
+  @Trace private activeMutationKind: ModelSwitchAllBusy = '';
   private nextPinMutationToken: number = 0;
   private activePinMutationToken: number = 0;
   private ownerGeneration: number = 0;
@@ -196,6 +218,14 @@ export class ModelSwitchAllModel {
     this.balancedSupported = false;
     this.backgroundOptInSupported = false;
     this.inheritanceRevision = '';
+    this.catalog = null;
+    this.clearResetPreview();
+    this.resetResult = null;
+    this.restoreResult = null;
+    this.resetError = '';
+    this.acrossGeneration += 1;
+    this.followAcross = null;
+    this.segmentsOff = false;
     this.switchAllSupported = false;
     this.unavailable = false;
     this.loadingSources = false;
@@ -235,6 +265,7 @@ export class ModelSwitchAllModel {
    * reloads cleanly (#33872). In-flight Apply and Undo locks and committed receipts survive (#34578).
    */
   close(): void {
+    this.clearResetPreview();
     this.legacyBackgroundConfirmed = false;
     this.sourcesGeneration += 1;
     this.loadingSources = false;
@@ -242,6 +273,7 @@ export class ModelSwitchAllModel {
   }
 
   private invalidatePreview(): void {
+    this.conversationsExpanded = false;
     this.previewGeneration += 1;
     this.previewInFlight = false;
     this.inFlightPreviewRevision = '';
@@ -448,7 +480,7 @@ export class ModelSwitchAllModel {
     const headers = this.extraHeaders(client);
     try {
       const res = await client.repo().call(
-        '/api/v1/model-config',
+        '/api/v1/model-config?view=inheritance',
         'GET',
         undefined,
         '',
@@ -459,8 +491,10 @@ export class ModelSwitchAllModel {
         undefined,
         headers
       );
-      if (this.catalogMetaGeneration !== gen || this.ownerGeneration !== ownerGen) return false;
-      const inh = parseModelInheritanceCatalog(res['inheritance']);
+      if (this.catalogMetaGeneration !== gen || !this.sameOwner(client, ownerGen)) return false;
+      const inh = parseModelInheritanceCatalog(res);
+      this.catalog = inh;
+      if (!inh?.overrideWrites || inh.overridesRevision !== this.inheritanceRevision) this.clearResetPreview();
       const nextRev = inh ? inh.overridesRevision : '';
       if ((this.previewRevision && nextRev !== this.previewRevision) ||
         (this.previewInFlight && this.inFlightPreviewRevision && nextRev !== this.inFlightPreviewRevision)) {
@@ -470,11 +504,203 @@ export class ModelSwitchAllModel {
       this.switchAllSupported = inh ? inh.switchAll : false;
       return this.switchAllSupported;
     } catch (e) {
-      if (this.catalogMetaGeneration !== gen || this.ownerGeneration !== ownerGen) return false;
+      if (this.catalogMetaGeneration !== gen || !this.sameOwner(client, ownerGen)) return false;
       if ((e instanceof HttpFailure && (e.status === 404 || e.status === 403)) || !this.inheritanceRevision) {
         this.switchAllSupported = false;
+        this.catalog = null;
+        this.clearResetPreview();
       }
       return false;
+    }
+  }
+
+  willSkip(): PinnedTargetCounts {
+    return { directions: this.pinnedDirectionsCount, conversations: this.followDefaults ? this.pinnedConversationsCount : 0 };
+  }
+
+  purposeName(id: string): string {
+    return this.catalog?.purposes.find((row: ModelPurposeInheritanceView) => row.id === id)?.name || id;
+  }
+
+  private sameOwner(client: ClientModel, generation: number): boolean {
+    return this.ownerGeneration === generation && this.ownerKey === this.computeOwnerKey(client) &&
+      this.clientGeneration === client.connectionGeneration();
+  }
+
+  // This preference is saved separately and must never be included in a strict Switch-All body.
+  async loadFollowAcross(client: ClientModel): Promise<void> {
+    this.syncOwner(client);
+    if (this.activeMutationKind === 'across') return;
+    const generation = ++this.acrossGeneration;
+    const owner = this.ownerGeneration;
+    const headers = this.extraHeaders(client);
+    const manager = headers?.[INTEGRATIONS_MANAGER_HEADER] || '';
+    // A transient miss (null) says nothing about the last snapshot. Only an explicit
+    // denial or missing endpoint (undefined) withdraws that endpoint's preference.
+    const read = async (path: string): Promise<Record<string, Object> | null | undefined> => {
+      try {
+        return await client.repo().call(path, 'GET', undefined, '', undefined, false, undefined, false, undefined, headers);
+      } catch (e) {
+        return e instanceof HttpFailure && (e.status === 403 || e.status === 404) ? undefined : null;
+      }
+    };
+    const result = await Promise.all([read('/api/v1/assistant'), read('/api/v1/assistant/segments')]);
+    if (!this.sameOwner(client, owner) || generation !== this.acrossGeneration) return;
+    const assistant = result[0];
+    const segments = result[1];
+    let next = this.followAcross;
+    if (assistant === undefined) next = null;
+    else if (assistant !== null) next = parseFollowAcrossAgents(assistant, manager) ?? next;
+    let segmentsOff = this.segmentsOff;
+    const enabled = segments?.['enabled'];
+    if (segments === undefined) segmentsOff = false;
+    else if (typeof enabled === 'boolean') segmentsOff = !enabled;
+    if (next !== this.followAcross || segmentsOff !== this.segmentsOff) this.invalidatePreview();
+    this.followAcross = next;
+    this.segmentsOff = segmentsOff;
+  }
+
+  async saveFollowAcross(client: ClientModel, on: boolean): Promise<boolean> {
+    this.syncOwner(client);
+    if (this.followAcross === null || this.followAcross === on || this.choicesLocked()) return false;
+    const owner = this.ownerGeneration;
+    const headers = this.extraHeaders(client);
+    const manager = headers?.[INTEGRATIONS_MANAGER_HEADER] || '';
+    const before = this.followAcross;
+    const acrossGen = ++this.acrossGeneration;
+    const token = ++this.nextMutationToken;
+    this.activeMutationToken = token;
+    this.activeMutationKind = 'across';
+    this.followAcross = on;
+    this.invalidatePreview();
+    try {
+      const saved = await client.repo().call('/api/v1/assistant', 'PUT', buildFollowAcrossAgentsRequest(on), '',
+        (): boolean => this.sameOwner(client, owner) && this.activeMutationToken === token, false, undefined, false, undefined, headers);
+      if (!this.sameOwner(client, owner) || this.activeMutationToken !== token) {
+        if (this.ownerGeneration === owner && this.acrossGeneration === acrossGen) this.followAcross = before;
+        return false;
+      }
+      if (parseFollowAcrossAgents(saved, manager) !== on) throw new Error('request_failed');
+      return true;
+    } catch (e) {
+      if (this.sameOwner(client, owner) && this.activeMutationToken === token) {
+        this.followAcross = before;
+        this.error = 'request_failed';
+      } else if (this.ownerGeneration === owner && this.acrossGeneration === acrossGen) {
+        this.followAcross = before;
+      }
+      return false;
+    } finally {
+      if (this.ownerGeneration === owner && this.activeMutationToken === token) {
+        this.activeMutationToken = 0;
+        this.activeMutationKind = '';
+        this.syncBusy();
+      }
+    }
+  }
+
+  clearResetPreview(): void {
+    this.resetGeneration += 1;
+    this.resetPreview = null;
+    this.resetScope = null;
+  }
+
+  canWriteOverrides(): boolean {
+    return this.catalog?.overrideWrites === true && this.catalog.overridesRevision === this.inheritanceRevision &&
+      this.busy === '' && !this.choicesLocked();
+  }
+
+  async previewReset(client: ClientModel, scope: ModelOverrideScopeView): Promise<boolean> {
+    this.syncOwner(client);
+    if (!this.canWriteOverrides()) return false;
+    this.clearResetPreview();
+    const snapshot: ModelOverrideScopeView = { kind: scope.kind, id: scope.id };
+    return this.submitOverrides(client, 'resetPreview', snapshot);
+  }
+
+  async applyReset(client: ClientModel): Promise<boolean> {
+    this.syncOwner(client);
+    if (!this.canWriteOverrides() || !this.resetScope || !this.resetPreview || !this.resetPreview.planned.length ||
+      this.resetPreview.revision !== this.inheritanceRevision) return false;
+    return this.submitOverrides(client, 'reset', this.resetScope);
+  }
+
+  canUndoReset(): boolean {
+    // Restore is receipt-bound, not revision-bound. A transient catalog read failure must not strand it.
+    return this.catalog?.overrideWrites === true && !!this.resetResult?.undoReceipt && this.busy === '' && !this.choicesLocked();
+  }
+
+  async undoReset(client: ClientModel): Promise<boolean> {
+    this.syncOwner(client);
+    if (!this.canUndoReset()) return false;
+    return this.submitOverrides(client, 'restore', null);
+  }
+
+  // Bind the review and its write to one scope and revision. Collapse discards reviews, not committed receipts.
+  private async submitOverrides(client: ClientModel, kind: 'resetPreview' | 'reset' | 'restore',
+    scope: ModelOverrideScopeView | null): Promise<boolean> {
+    const owner = this.ownerGeneration;
+    const revision = this.inheritanceRevision;
+    const generation = this.resetGeneration;
+    const preview = kind === 'resetPreview';
+    const body = scope ? buildModelOverrideResetRequest(scope, revision, preview) :
+      buildModelOverrideRestoreRequest(this.resetResult?.undoReceipt || '');
+    if (!body) return false;
+    const path = kind === 'restore' ? '/api/v1/model-config/overrides/restore' : '/api/v1/model-config/overrides/reset';
+    const token = ++this.nextMutationToken;
+    this.activeMutationToken = token;
+    this.activeMutationKind = kind;
+    this.resetError = '';
+    this.syncBusy();
+    if (!preview) {
+      this.clearResetPreview();
+      this.invalidatePreview();
+      this.catalogMetaGeneration += 1;
+    }
+    try {
+      const res = await client.repo().call(path, 'POST', body, '', (): boolean => this.sameOwner(client, owner) &&
+        this.activeMutationToken === token && this.catalog?.overrideWrites === true && this.inheritanceRevision === revision,
+        false, undefined, false, undefined, this.extraHeaders(client));
+      if (!this.sameOwner(client, owner) || this.activeMutationToken !== token || (preview && generation !== this.resetGeneration)) return false;
+      if (kind === 'restore') {
+        const restored = parseModelOverrideRestoreResult(res);
+        if (!restored) throw new Error('request_failed');
+        this.restoreResult = restored;
+        this.resetResult = null;
+        this.inheritanceRevision = restored.revision;
+      } else {
+        const result = parseModelOverrideResetResult(res);
+        if (!result) throw new Error('request_failed');
+        if (preview) {
+          if (result.revision !== revision || result.applied.length || result.undoReceipt) throw new Error('request_failed');
+          this.resetScope = scope;
+          this.resetPreview = result;
+          return true;
+        }
+        this.inheritanceRevision = result.revision;
+        if (result.applied.length || !this.resetResult?.undoReceipt) this.resetResult = result;
+        this.restoreResult = null;
+      }
+      await this.loadCatalogMeta(client);
+      return this.sameOwner(client, owner) && this.activeMutationToken === token;
+    } catch (e) {
+      if (!this.sameOwner(client, owner) || this.activeMutationToken !== token || (preview && generation !== this.resetGeneration)) return false;
+      const status = e instanceof HttpFailure ? e.status : 0;
+      if (kind === 'restore' && (status === 409 || status === 410)) {
+        this.resetResult = null;
+        this.resetError = status === 410 ? 'wave61_switch_all_undo_expired' : 'wave61_switch_all_undo_conflict';
+      } else {
+        this.resetError = status === 409 ? 'wave61_switch_all_conflict' :
+          (e instanceof HttpFailure && e.userMessage ? e.userMessage : 'request_failed');
+      }
+      if (status === 409 || !preview) await this.loadCatalogMeta(client);
+      return false;
+    } finally {
+      if (this.ownerGeneration === owner && this.activeMutationToken === token) {
+        this.activeMutationToken = 0;
+        this.activeMutationKind = '';
+        this.syncBusy();
+      }
     }
   }
 
@@ -501,7 +727,7 @@ export class ModelSwitchAllModel {
         undefined,
         headers
       );
-      if (this.sourcesGeneration !== gen || this.ownerGeneration !== ownerGen) return;
+      if (this.sourcesGeneration !== gen || !this.sameOwner(client, ownerGen)) return;
       const parsed = parseModelSwitchSources(res);
       this.unavailable = false;
       this.sources = parsed.sources.slice();
@@ -526,7 +752,7 @@ export class ModelSwitchAllModel {
       }
       this.error = '';
     } catch (e) {
-      if (this.sourcesGeneration !== gen || this.ownerGeneration !== ownerGen) return;
+      if (this.sourcesGeneration !== gen || !this.sameOwner(client, ownerGen)) return;
       if (e instanceof HttpFailure && e.status === 404) {
         this.unavailable = true;
         this.sources = [];
@@ -592,7 +818,7 @@ export class ModelSwitchAllModel {
       failed = true;
     });
     await Promise.all([pinTask, pickTask]);
-    if (this.pinGeneration !== gen || this.ownerGeneration !== ownerGen) return;
+    if (this.pinGeneration !== gen || !this.sameOwner(client, ownerGen)) return;
     const prevSig = this.pinnedTargetSignature(this.pins, this.picks);
     const nextSig = this.pinnedTargetSignature(loadedPins, loadedPicks);
     this.pins = loadedPins;
@@ -794,6 +1020,7 @@ export class ModelSwitchAllModel {
         return false;
       }
       // Clear any previous preview before starting a new dry run, while preserving any committed Apply receipt.
+      this.conversationsExpanded = false;
       this.preview = null;
       this.previewRevision = '';
       this.previewBackgroundSkips = [];
@@ -818,7 +1045,7 @@ export class ModelSwitchAllModel {
           undefined,
           headers
         );
-        if (this.previewGeneration !== prevGen || this.ownerGeneration !== ownerGen) return false;
+        if (this.previewGeneration !== prevGen || !this.sameOwner(client, ownerGen)) return false;
         if (this.inheritanceRevision && this.inheritanceRevision !== cleanRev) {
           this.invalidatePreview();
           return false;
@@ -832,7 +1059,7 @@ export class ModelSwitchAllModel {
         this.previewOtherSkips = parted.otherSkips.slice();
         return true;
       } catch (e) {
-        if (this.previewGeneration !== prevGen || this.ownerGeneration !== ownerGen) return false;
+        if (this.previewGeneration !== prevGen || !this.sameOwner(client, ownerGen)) return false;
         if (e instanceof HttpFailure && e.status === 409) {
           this.invalidatePreview();
           this.error = 'wave61_switch_all_conflict';
@@ -864,6 +1091,7 @@ export class ModelSwitchAllModel {
     }
     const token = ++this.nextMutationToken;
     this.activeMutationToken = token;
+    this.clearResetPreview();
     this.activeMutationKind = 'apply';
     this.syncBusy();
     this.error = '';
@@ -876,7 +1104,7 @@ export class ModelSwitchAllModel {
         'POST',
         body,
         '',
-        undefined,
+        (): boolean => this.sameOwner(client, ownerGen) && this.activeMutationToken === token,
         false,
         undefined,
         false,
@@ -885,7 +1113,7 @@ export class ModelSwitchAllModel {
       );
       // The hub already committed the switch: keep its Undo receipt & reload catalog even if
       // `close()` ran while Apply was in flight (#34578). Only an owner change or newer token drops it.
-      if (this.ownerGeneration !== ownerGen || this.activeMutationToken !== token) return false;
+      if (!this.sameOwner(client, ownerGen) || this.activeMutationToken !== token) return false;
       const parsed = parseModelSwitchAllResult(res);
       if (parsed.revision) {
         this.inheritanceRevision = parsed.revision;
@@ -896,11 +1124,11 @@ export class ModelSwitchAllModel {
       // Clear reviewed preview while keeping `activeMutationKind === 'apply'` locked through refresh.
       this.invalidatePreview();
       if (onCatalogChanged) await onCatalogChanged();
-      if (this.ownerGeneration !== ownerGen || this.activeMutationToken !== token) return false;
+      if (!this.sameOwner(client, ownerGen) || this.activeMutationToken !== token) return false;
       await this.loadPinCounts(client);
-      return this.ownerGeneration === ownerGen && this.activeMutationToken === token;
+      return this.sameOwner(client, ownerGen) && this.activeMutationToken === token;
     } catch (e) {
-      if (this.ownerGeneration !== ownerGen || this.activeMutationToken !== token) return false;
+      if (!this.sameOwner(client, ownerGen) || this.activeMutationToken !== token) return false;
       if (e instanceof HttpFailure && e.status === 409) {
         this.invalidatePreview();
         this.error = 'wave61_switch_all_conflict';
@@ -933,6 +1161,7 @@ export class ModelSwitchAllModel {
     const token = ++this.nextMutationToken;
     const headers = this.extraHeaders(client);
     this.activeMutationToken = token;
+    this.clearResetPreview();
     this.activeMutationKind = 'undo';
     this.invalidatePreview();
     this.syncBusy();
@@ -943,22 +1172,22 @@ export class ModelSwitchAllModel {
         'POST',
         req,
         '',
-        undefined,
+        (): boolean => this.sameOwner(client, ownerGen) && this.activeMutationToken === token,
         false,
         undefined,
         false,
         undefined,
         headers
       );
-      if (this.ownerGeneration !== ownerGen || this.activeMutationToken !== token) return false;
+      if (!this.sameOwner(client, ownerGen) || this.activeMutationToken !== token) return false;
       this.applied = null;
       this.undone = true;
       if (onCatalogChanged) await onCatalogChanged();
-      if (this.ownerGeneration !== ownerGen || this.activeMutationToken !== token) return false;
+      if (!this.sameOwner(client, ownerGen) || this.activeMutationToken !== token) return false;
       await this.loadPinCounts(client);
-      return this.ownerGeneration === ownerGen && this.activeMutationToken === token;
+      return this.sameOwner(client, ownerGen) && this.activeMutationToken === token;
     } catch (e) {
-      if (this.ownerGeneration !== ownerGen || this.activeMutationToken !== token) return false;
+      if (!this.sameOwner(client, ownerGen) || this.activeMutationToken !== token) return false;
       if (e instanceof HttpFailure && e.status === 410 && this.applied !== null) {
         this.clearUndoReceipt();
         this.undoError = 'wave61_switch_all_undo_expired';
@@ -1067,14 +1296,14 @@ export class ModelSwitchAllModel {
         'PUT',
         buildModelDirectionPinRequest(cleanProvider, cleanModel, cleanEffort),
         '',
-        undefined,
+        (): boolean => this.sameOwner(client, ownerGen) && this.activePinMutationToken === pinToken,
         false,
         undefined,
         false,
         undefined,
         headers
       );
-      if (this.ownerGeneration !== ownerGen || this.activePinMutationToken !== pinToken) return false;
+      if (!this.sameOwner(client, ownerGen) || this.activePinMutationToken !== pinToken) return false;
       const committed: ModelDirectionPin = {
         directionId: cleanId,
         provider: Wire.text(res, 'provider', cleanProvider),
@@ -1085,9 +1314,9 @@ export class ModelSwitchAllModel {
       this.applyLocalDirectionPin(cleanId, committed);
       this.pinNotice = 'wave61_pin_saved';
       await this.loadPinCounts(client);
-      return this.ownerGeneration === ownerGen && this.activePinMutationToken === pinToken;
+      return this.sameOwner(client, ownerGen) && this.activePinMutationToken === pinToken;
     } catch (e) {
-      if (this.ownerGeneration !== ownerGen || this.activePinMutationToken !== pinToken) return false;
+      if (!this.sameOwner(client, ownerGen) || this.activePinMutationToken !== pinToken) return false;
       this.pinError = e instanceof HttpFailure ? (e.userMessage || e.code || 'request_failed') : 'request_failed';
       return false;
     } finally {
@@ -1125,20 +1354,20 @@ export class ModelSwitchAllModel {
         'DELETE',
         Wire.payload([], []),
         '',
-        undefined,
+        (): boolean => this.sameOwner(client, ownerGen) && this.activePinMutationToken === pinToken,
         false,
         undefined,
         true,
         undefined,
         headers
       );
-      if (this.ownerGeneration !== ownerGen || this.activePinMutationToken !== pinToken) return false;
+      if (!this.sameOwner(client, ownerGen) || this.activePinMutationToken !== pinToken) return false;
       this.removeLocalDirectionPin(cleanId);
       this.pinNotice = 'wave61_pin_cleared';
       await this.loadPinCounts(client);
-      return this.ownerGeneration === ownerGen && this.activePinMutationToken === pinToken;
+      return this.sameOwner(client, ownerGen) && this.activePinMutationToken === pinToken;
     } catch (e) {
-      if (this.ownerGeneration !== ownerGen || this.activePinMutationToken !== pinToken) return false;
+      if (!this.sameOwner(client, ownerGen) || this.activePinMutationToken !== pinToken) return false;
       this.pinError = e instanceof HttpFailure ? (e.userMessage || e.code || 'request_failed') : 'request_failed';
       return false;
     } finally {

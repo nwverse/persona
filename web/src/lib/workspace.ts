@@ -12,7 +12,11 @@
 // A Persona chat's workspace (the owner's D12) follows one of the Agents the chat handed work to, its subject: Tasks (the
 // chat's to-dos), then the Agent's Chat, Files, Terminal and Screen. Opening a task or one of the Agent's panels follows
 // that Agent; the picker (views/WorkspaceTabs.tsx) changes the subject and stays on the tab shown.
-import { useSyncExternalStore } from "react";
+//
+// The New tab (#35847, panel kind "new-tab"): + beside the tabs puts it in the temporary tab's place, and it is what the
+// workspace shows when its last tab closes with no tab to go back to. It lists what the conversation can open; a page
+// with a tab of its own shows that tab as it was (one of each), any other takes the New tab's place.
+import { workspaceLab } from "./labs";
 import { executionMachineId } from "./mesh";
 import { taskChatAgents, taskRoute } from "./handoff";
 import { canGoBack, closePanel, getPanel, openPanel, popPanel, subscribePanel, type Panel } from "./panel";
@@ -20,32 +24,13 @@ import { routeAt, type Route } from "./router";
 import { getSession } from "./store";
 import { splitSubagentLink } from "./subagent-link";
 import type { Todo, TodoAgent } from "./todos";
+import {
+  chatAgents, chatTasks, registerWorkspaceSubjectReader, type ChatAgent, type WorkspaceSubject,
+} from "./workspace-chat";
 
-// The trial's switch as the side panel reads it; Settings › Labs writes it (lib/labs-workspace.ts spells the same key, a
-// test holds them equal). Neither the chat's first screen nor a module the two lazy parts share carries it: a shared one
-// would be a chunk of its own, whose name the first screen's preload map would list.
-export const WORKSPACE_LAB_KEY = "persona.labs.side_workspace";
+export { chatAgents, chatTasks, type ChatAgent, type WorkspaceSubject };
 
-export function workspaceLab(): boolean {
-  try {
-    return localStorage.getItem(WORKSPACE_LAB_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
-function subscribeWorkspaceLab(l: () => void): () => void {
-  const storage = (e: StorageEvent) => {
-    if (e.key === null || e.key === WORKSPACE_LAB_KEY) l();
-  };
-  window.addEventListener("storage", storage);
-  return () => window.removeEventListener("storage", storage);
-}
-
-/** The switch, kept current (the Labs page in this tab, or another tab). */
-export function useWorkspaceLab(): boolean {
-  return useSyncExternalStore(subscribeWorkspaceLab, workspaceLab, () => false);
-}
+export { WORKSPACE_LAB_KEY, workspaceLab, useWorkspaceLab } from "./labs";
 
 export type WorkspaceTab = "tasks" | "chat" | "overview" | "files" | "terminal" | "screen" | "temp";
 
@@ -55,23 +40,6 @@ export interface WorkspacePage {
   mid: string;
   sid: string;
   persona?: true;
-}
-
-/** The Agent a Persona chat's workspace follows (D12): its session once known, and the to-do it works on, if any. */
-export interface WorkspaceSubject {
-  mid?: string;
-  sid?: string;
-  todo?: string;
-  manager?: string;
-}
-
-/** A Persona chat's to-dos: the ones it opened or supervises, of its manager (`fallbackManager` stands for a to-do that
- *  names none). The same rule as the chat's Tasks panel (views/chat/ConversationTasksPanel.tsx conversationTasks; a test
- *  holds them equal), written here so the side panel does not load that panel's chunk to list the chat's Agents. */
-export function chatTasks<T extends { manager?: string; origin?: string; supervision?: { supervisor?: string } | null }>(
-  todos: readonly T[], sid: string, manager: string, fallbackManager: string,
-): T[] {
-  return todos.filter((todo) => (todo.manager ?? fallbackManager) === manager && (todo.origin === sid || todo.supervision?.supervisor === sid));
 }
 
 /** The conversation `route` shows: an Agent's (a session's page, or a tab's page at its pane, `/t/…/<sid>`, where an
@@ -359,10 +327,12 @@ export function chooseSubject(page: WorkspacePage, subject: WorkspaceSubject, ow
   changed();
 }
 
-/** Closes the temporary tab: the last fixed tab comes back (`fallback` gives a fixed tab's own panel), else the panel
- *  closes. */
-export function closeTempTab(page: WorkspacePage, fallback: (tab: Exclude<WorkspaceTab, "temp">) => Panel | undefined) {
+/** Closes the temporary tab: the last fixed tab comes back (`fallback` gives a fixed tab's own panel), else a New tab
+ *  (the workspace open with nothing in it) where `blank` allows one (its placement shows), else, and when that was the
+ *  New tab, the panel closes. */
+export function closeTempTab(page: WorkspacePage, fallback: (tab: Exclude<WorkspaceTab, "temp">) => Panel | undefined, blank: boolean) {
   const m = memoryOf(page);
+  const was = m.stacks.temp?.at(-1);
   delete m.stacks.temp;
   if (m.active !== "temp") {
     changed();
@@ -375,12 +345,44 @@ export function closeTempTab(page: WorkspacePage, fallback: (tab: Exclude<Worksp
   if (back && stack) {
     remember(m, back, stack);
     apply(stack);
+  } else if (blank && was && was.kind !== "new-tab") {
+    showNewTab(m, page);
   } else {
     m.active = undefined;
     closePanel();
   }
   changed();
 }
+
+function showNewTab(m: Memory, page: WorkspacePage) {
+  const stack: Panel[] = [{ kind: "new-tab", mid: page.mid, sid: page.sid }];
+  remember(m, "temp", stack);
+  apply(stack);
+}
+
+/** + beside the tabs: a New tab in the temporary tab's place (the next panel from outside replaces it, as any). */
+export function openNewTab(page: WorkspacePage) {
+  const m = memoryOf(page);
+  if (getPanel() && m.active) m.stacks[m.active] = drain();
+  showNewTab(m, page);
+  changed();
+}
+
+/** A page chosen on the New tab: `tab`'s own page (`panel`, its fallback) shows that tab as it was, the New tab going;
+ *  a page of no tab of its own ("temp") takes the New tab's place. */
+export function pickPage(page: WorkspacePage, tab: WorkspaceTab, panel: Panel, subject?: WorkspaceSubject) {
+  const m = memoryOf(page);
+  if (m.stacks.temp?.at(-1)?.kind === "new-tab") {
+    delete m.stacks.temp;
+    if (m.active === "temp") m.active = undefined;
+  }
+  if (tab !== "temp") return chooseTab(page, tab, panel, subject);
+  remember(m, "temp", [panel]);
+  apply([panel]);
+  changed();
+}
+
+registerWorkspaceSubjectReader((page) => workspaceOf(page).subject);
 
 /** Forgets every conversation's tabs (tests). */
 export function resetWorkspace() {

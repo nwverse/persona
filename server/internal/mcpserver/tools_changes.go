@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/codemode"
 )
 
 type toolsListedKey struct{}
@@ -25,15 +27,43 @@ type toolSnapshot struct {
 	// advertised list (core + meta-tools); Fold.entries holds every permitted folded tool for persona_tools_search
 	// and the call validation. It is intentionally excluded from fingerprint: a change inside the folded set must not
 	// refresh the client's tools/list (prompt-cache prefix stability, #23568).
-	Fold     *foldState
-	SOTA     *sotaCatalogState
-	Promoted []string
+	Fold *foldState
+	SOTA *sotaCatalogState
+	// Space marks a Space conversation's list for the runtimes that check its tools (persona/space).
+	Space bool
+	// openingList is the frozen document the node answered with. listed is the tools/list result of the document this
+	// snapshot advertises, Tools its definitions and live the current ones of those tools (opening_list.go).
+	openingList   string
+	listed        json.RawMessage
+	listedCompact bool
+	live          []map[string]any
+	// CodeMode is the manager's owner/non-guest/full-tool-set projection for assistant.code_mode.
+	CodeMode bool
+	// CodeModeLevel is the additive V2 projection. Older manager replies leave it
+	// empty and are resolved to read when CodeMode is true.
+	CodeModeLevel codemode.Level
+	// CodeCatalog holds the session's full tool catalog with authoritative Access tags for
+	// local code_exec orchestration. Excluded from fingerprint like Fold.
+	CodeCatalog []codemode.ToolSpec
+	// CodeWriteTargets and CodePlanTargets list the tools code_exec's requestWrite and
+	// plan.add accept in this session; nil when the manager announced no such list.
+	CodeWriteTargets, CodePlanTargets []string
 }
 
-func (s toolSnapshot) listResult() map[string]any {
+func (s toolSnapshot) listResult() any {
+	if s.listed != nil {
+		return s.listed
+	}
 	out := map[string]any{"tools": s.Tools}
+	meta := map[string]bool{}
 	if s.SOTA != nil {
-		out["_meta"] = map[string]bool{"persona/toolBudgetApplied": true}
+		meta["persona/toolBudgetApplied"] = true
+	}
+	if s.Space {
+		meta["persona/space"] = true
+	}
+	if len(meta) > 0 {
+		out["_meta"] = meta
 	}
 	return out
 }
@@ -56,6 +86,9 @@ func (a *listAdvertisement) changed(snapshot toolSnapshot) bool {
 	}
 	before := *a.last
 	a.sent(snapshot)
+	if snapshot.listed != nil && before.listed != nil {
+		return false // the conversation keeps its list until a compaction, which starts another connection
+	}
 	includeDescription := snapshot.ToolLanguage == "" || snapshot.ToolLanguage != before.ToolLanguage
 	return (snapshot.SOTA != nil) != (before.SOTA != nil) ||
 		snapshot.fingerprint(includeDescription) != before.fingerprint(includeDescription)

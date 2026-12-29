@@ -3,6 +3,7 @@ import type { common } from '@kit.AbilityKit';
 import { deviceInfo, screenLock } from '@kit.BasicServicesKit';
 import type { emitter } from '@kit.BasicServicesKit';
 import { image } from '@kit.ImageKit';
+import { isSingularCount } from '../core/LocalePluralize';
 import { tr } from '../design/Strings';
 import type { ClientModel } from '../models/ClientModel';
 import { Wire } from '../models/Wire';
@@ -168,12 +169,12 @@ class DefaultDesktopStatusBarAdapter implements DesktopStatusBarAdapter {
   }
 }
 
-function statusBarStrings(): StatusBarStrings {
+function statusBarStrings(needsYou: number = 0): StatusBarStrings {
   return {
     appTitle: tr('desktop_statusbar_title'),
     disconnectedLabel: tr('desktop_statusbar_disconnected'),
     lockedSummary: tr('desktop_statusbar_locked'),
-    needsYouBadge: tr('desktop_statusbar_needs_you'),
+    needsYouBadge: tr(isSingularCount(needsYou) ? 'desktop_statusbar_needs_you_one' : 'desktop_statusbar_needs_you_other'),
     workingBadge: tr('desktop_statusbar_working'),
     unreadBadge: tr('desktop_statusbar_unread'),
     allCaughtUp: tr('desktop_statusbar_all_caught_up'),
@@ -258,6 +259,7 @@ export class NativeDesktopStatusBar {
 
   private adapter: DesktopStatusBarAdapter = new DefaultDesktopStatusBarAdapter();
   private context: common.Context | undefined;
+  private registeredContext: common.Context | undefined;
   private icons: statusBarManager.StatusBarIcon | undefined;
   private actionHandler: ((action: DesktopQuickMenuActionId) => void) | undefined;
   private codeDetached: boolean = false;
@@ -267,8 +269,11 @@ export class NativeDesktopStatusBar {
   private lastInput: DesktopStatusBarInput | undefined;
   private activeHubId: string = '';
   private lifecycleEpoch: number = 0;
+  private projectionSeq: number = 0;
+  private hoverTipsSeq: number = 0;
   private initialized: boolean = false;
   private initializing: Promise<boolean> | undefined;
+  private initializingContext: common.Context | undefined;
   private registerPromise: Promise<boolean> | undefined;
 
   private readonly onStatusBarIconClick = (_eventData: emitter.EventData): void => {
@@ -335,13 +340,24 @@ export class NativeDesktopStatusBar {
   async initialize(context: common.Context): Promise<boolean> {
     this.context = context;
     if (this.initialized) return this.supported;
-    if (this.initializing) return await this.initializing;
-    const epoch = this.lifecycleEpoch;
-    this.initializing = this.doInitialize(context, epoch);
-    try {
-      return await this.initializing;
-    } finally {
+    if (this.initializing && this.initializingContext === context) return await this.initializing;
+    if (this.initializing) {
+      this.lifecycleEpoch++;
       this.initializing = undefined;
+      this.initializingContext = undefined;
+      this.registerPromise = undefined;
+    }
+    const epoch = this.lifecycleEpoch;
+    const work = this.doInitialize(context, epoch);
+    this.initializing = work;
+    this.initializingContext = context;
+    try {
+      return await work;
+    } finally {
+      if (this.initializing === work) {
+        this.initializing = undefined;
+        this.initializingContext = undefined;
+      }
     }
   }
 
@@ -357,6 +373,9 @@ export class NativeDesktopStatusBar {
       await this.ensureRegistered(epoch);
       return this.registered;
     } catch (_) {
+      if (epoch !== this.lifecycleEpoch || this.context !== context) {
+        return false;
+      }
       this.supported = false;
       this.initialized = true;
       return false;
@@ -399,6 +418,9 @@ export class NativeDesktopStatusBar {
   }
 
   private async performRegister(ctx: common.Context, expectedEpoch: number): Promise<boolean> {
+    let added = false;
+    let iconBound = false;
+    let menuBound = false;
     try {
       if (!this.icons) {
         const created = await this.adapter.createIconPair();
@@ -440,34 +462,61 @@ export class NativeDesktopStatusBar {
         hoverTips: proj.hoverTips
       };
       this.adapter.addToStatusBar(ctx, item);
+      added = true;
       if (!this.listenersBound) {
         this.adapter.onIconClick(this.onStatusBarIconClick);
+        iconBound = true;
         this.adapter.onRightMenuClick(this.onRightMenuClick);
+        menuBound = true;
         this.listenersBound = true;
       }
       this.registered = true;
+      this.registeredContext = ctx;
       this.lastMenuSignature = JSON.stringify(menus.map((g) => g.map((m) => [m.menuCode || '', m.title])));
       this.lastHoverTips = proj.hoverTips;
       return true;
     } catch (_) {
+      if (menuBound) {
+        try { this.adapter.offRightMenuClick(this.onRightMenuClick); } catch (_e) {}
+      }
+      if (iconBound) {
+        try { this.adapter.offIconClick(this.onStatusBarIconClick); } catch (_e) {}
+      }
+      if (added) {
+        try { this.adapter.removeFromStatusBar(ctx); } catch (_e) {}
+      }
+      if (iconBound || menuBound) {
+        this.listenersBound = false;
+      }
+      if (!this.registered && this.icons) {
+        this.adapter.releaseIconPair(this.icons);
+        this.icons = undefined;
+      }
       return false;
     }
   }
 
   private pushMenuUpdate(): void {
-    if (!this.supported || !this.registered || !this.context) return;
+    const ctx = this.registeredContext || this.context;
+    if (!this.supported || !this.registered || !ctx) return;
     const menus = this.buildMenuGroups(this.projection);
     const sig = JSON.stringify(menus.map((g) => g.map((m) => [m.menuCode || '', m.title])));
     if (sig !== this.lastMenuSignature) {
       try {
-        this.adapter.updateStatusBarMenu(this.context, menus);
+        this.adapter.updateStatusBarMenu(ctx, menus);
         this.lastMenuSignature = sig;
       } catch (_) {}
     }
     if (this.projection.hoverTips && this.projection.hoverTips !== this.lastHoverTips) {
-      this.lastHoverTips = this.projection.hoverTips;
+      const tips = this.projection.hoverTips;
+      const tipSeq = ++this.hoverTipsSeq;
+      const epoch = this.lifecycleEpoch;
       try {
-        this.adapter.updateStatusBarHoverTips(this.context, this.projection.hoverTips).catch(() => {});
+        this.adapter.updateStatusBarHoverTips(ctx, tips).then((): void => {
+          if (epoch === this.lifecycleEpoch && tipSeq === this.hoverTipsSeq) {
+            this.lastHoverTips = tips;
+          }
+        }).catch(() => {});
       } catch (_) {}
     }
   }
@@ -477,9 +526,10 @@ export class NativeDesktopStatusBar {
       this.context = context;
     }
     const epoch = this.lifecycleEpoch;
+    const seq = ++this.projectionSeq;
     if (this.context && !this.initialized) {
       await this.initialize(this.context);
-      if (epoch !== this.lifecycleEpoch) return;
+      if (epoch !== this.lifecycleEpoch || seq !== this.projectionSeq) return;
     }
     let locked = false;
     try {
@@ -487,30 +537,47 @@ export class NativeDesktopStatusBar {
     } catch (_) {
       locked = false;
     }
-    if (epoch !== this.lifecycleEpoch) return;
+    if (epoch !== this.lifecycleEpoch || seq !== this.projectionSeq) return;
     const input = summarizeModelInput(model, locked);
-    this.activeHubId = input.hubId || (input.demo ? 'demo' : '');
-    if (!this.activeHubId) return;
-    await this.updateProjection(input, this.codeDetached, epoch);
+    const nextHubId = input.hubId || (input.demo ? 'demo' : '');
+    if (!nextHubId) {
+      if (this.registered || this.activeHubId || this.lastInput || this.projection.hubId || this.registerPromise) {
+        await this.clearActiveProjection();
+      }
+      return;
+    }
+    this.activeHubId = nextHubId;
+    await this.updateProjection(input, this.codeDetached, epoch, seq);
   }
 
   async updateProjection(
     input: DesktopStatusBarInput,
     codeDetached?: boolean,
-    expectedEpoch: number = this.lifecycleEpoch
+    expectedEpoch: number = this.lifecycleEpoch,
+    expectedSeq?: number
   ): Promise<void> {
-    if (expectedEpoch !== this.lifecycleEpoch) return;
+    const seq = expectedSeq !== undefined ? expectedSeq : ++this.projectionSeq;
+    if (expectedEpoch !== this.lifecycleEpoch || seq !== this.projectionSeq) return;
     if (typeof codeDetached === 'boolean') {
       this.codeDetached = codeDetached;
     }
-    this.activeHubId = input.hubId || (input.demo ? 'demo' : '');
+    const nextHubId = input.hubId || (input.demo ? 'demo' : '');
+    if (!nextHubId) {
+      if (this.registered || this.activeHubId || this.lastInput || this.projection.hubId || this.registerPromise) {
+        await this.clearActiveProjection();
+      } else {
+        this.projection = projectDesktopStatusBarPayload(input, statusBarStrings(input.needsYou));
+      }
+      return;
+    }
+    this.activeHubId = nextHubId;
     this.lastInput = input;
-    this.projection = projectDesktopStatusBarPayload(input, statusBarStrings());
-    if (!this.supported || !this.context || !this.activeHubId) return;
+    this.projection = projectDesktopStatusBarPayload(input, statusBarStrings(input.needsYou));
+    if (!this.supported || !this.context) return;
     if (!this.registered) {
       await this.ensureRegistered(expectedEpoch);
     }
-    if (expectedEpoch === this.lifecycleEpoch && this.registered) {
+    if (expectedEpoch === this.lifecycleEpoch && seq === this.projectionSeq && this.registered) {
       this.pushMenuUpdate();
     }
   }
@@ -518,12 +585,13 @@ export class NativeDesktopStatusBar {
   async refreshForLocaleOrLock(): Promise<void> {
     if (!this.lastInput || !this.activeHubId) return;
     const epoch = this.lifecycleEpoch;
+    const seq = ++this.projectionSeq;
     const snapshotInput = this.lastInput;
     let locked = snapshotInput.screenLocked;
     try {
       locked = await this.adapter.isScreenLocked();
     } catch (_) {}
-    if (epoch !== this.lifecycleEpoch || !this.lastInput || !this.activeHubId) return;
+    if (epoch !== this.lifecycleEpoch || seq !== this.projectionSeq || !this.lastInput || !this.activeHubId) return;
     await this.updateProjection({
       hubId: snapshotInput.hubId,
       scope: snapshotInput.scope,
@@ -537,7 +605,7 @@ export class NativeDesktopStatusBar {
       topPendingTitle: snapshotInput.topPendingTitle,
       topPendingMachine: snapshotInput.topPendingMachine,
       topPendingSession: snapshotInput.topPendingSession
-    }, this.codeDetached, epoch);
+    }, this.codeDetached, epoch, seq);
   }
 
   async forgetProfile(hubId: string, activeHubId: string = ''): Promise<void> {
@@ -545,7 +613,16 @@ export class NativeDesktopStatusBar {
     if (!cleanId) return;
     const isTargetActive = !activeHubId || activeHubId === cleanId || this.projection.hubId === cleanId || this.activeHubId === cleanId;
     if (!isTargetActive) return;
+    await this.clearActiveProjection();
+  }
+
+  private async clearActiveProjection(): Promise<void> {
     this.lifecycleEpoch++;
+    this.projectionSeq++;
+    this.hoverTipsSeq++;
+    this.initializing = undefined;
+    this.initializingContext = undefined;
+    this.registerPromise = undefined;
     this.activeHubId = '';
     this.lastInput = undefined;
     this.projection = projectDesktopStatusBarPayload({
@@ -562,31 +639,38 @@ export class NativeDesktopStatusBar {
   }
 
   private async unregisterFromSystem(): Promise<void> {
+    this.hoverTipsSeq++;
     if (this.listenersBound) {
       try { this.adapter.offIconClick(this.onStatusBarIconClick); } catch (_) {}
       try { this.adapter.offRightMenuClick(this.onRightMenuClick); } catch (_) {}
       this.listenersBound = false;
     }
-    if (this.registered && this.context) {
-      try { this.adapter.removeFromStatusBar(this.context); } catch (_) {}
+    const removeCtx = this.registeredContext || this.context;
+    if (this.registered && removeCtx) {
+      try { this.adapter.removeFromStatusBar(removeCtx); } catch (_) {}
     }
     this.adapter.releaseIconPair(this.icons);
     this.icons = undefined;
     this.registered = false;
+    this.registeredContext = undefined;
     this.lastMenuSignature = '';
     this.lastHoverTips = '';
   }
 
   private resetRuntimeState(): void {
     this.lifecycleEpoch++;
+    this.projectionSeq++;
+    this.hoverTipsSeq++;
     this.activeHubId = '';
     this.supported = false;
     this.registered = false;
+    this.registeredContext = undefined;
     this.listenersBound = false;
     this.lastMenuSignature = '';
     this.lastHoverTips = '';
     this.initialized = false;
     this.initializing = undefined;
+    this.initializingContext = undefined;
     this.registerPromise = undefined;
     this.adapter.releaseIconPair(this.icons);
     this.icons = undefined;
@@ -595,13 +679,17 @@ export class NativeDesktopStatusBar {
 
   async shutdown(): Promise<void> {
     this.lifecycleEpoch++;
+    this.projectionSeq++;
+    this.hoverTipsSeq++;
     this.activeHubId = '';
     await this.unregisterFromSystem();
     this.actionHandler = undefined;
     this.context = undefined;
+    this.registeredContext = undefined;
     this.lastInput = undefined;
     this.initialized = false;
     this.initializing = undefined;
+    this.initializingContext = undefined;
     this.registerPromise = undefined;
     this.projection = defaultStatusBarProjection();
   }

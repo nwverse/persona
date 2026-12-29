@@ -15,7 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/hub/keptentry"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/keptentry"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -449,7 +449,8 @@ func (h *Hub) machineGone(mid string) {
 	h.fleet.mu.Unlock()
 	h.connectionEnded(m, "removed")
 	h.broadcastMachines()
-	h.meshTouch()
+	h.featuresChanged() // an offline owner withheld its features from all while it had this machine (archiveManagers)
+	h.peerComponent().MeshTouch()
 }
 
 // settleOwnList, after a report of manager o that keeps its own list (its report says it holds it in its

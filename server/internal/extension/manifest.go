@@ -94,8 +94,8 @@ func (m *Manifest) ZeroConfig() bool {
 	return err == nil && schema.Check(nil) == nil
 }
 
-// upgradeSpec is a manifest's upgrade object; it is read through BackupRequired, UpgradePrepare and
-// UpgradeHealthCheck.
+// upgradeSpec is a manifest's upgrade object; it is read through BackupRequired, UpgradePrepare, UpgradeHealthCheck
+// and WriterDrainRequired.
 type upgradeSpec struct {
 	// Backup is BackupAuto (the default: the hub snapshots the data and upgrades even when the snapshot fails) or
 	// BackupRequired (no snapshot, no upgrade).
@@ -105,6 +105,10 @@ type upgradeSpec struct {
 	Prepare bool `json:"prepare,omitempty"`
 	// HealthCheck: once the new version is up the hub calls its upgrade.health; an error rolls the upgrade back.
 	HealthCheck bool `json:"health_check,omitempty"`
+	// WriterDrain declares that the running program persists writes, cursors or a cross-device lease. Replacing its
+	// package then requires a fresh, instance-bound drain receipt even when the hub could not infer that role from
+	// the manifest's storage, connector, channel or node declarations.
+	WriterDrain bool `json:"writer_drain,omitempty"`
 }
 
 // Backup choices of a manifest's upgrade.backup.
@@ -124,6 +128,12 @@ func (m *Manifest) UpgradePrepare() bool { return m != nil && m.Upgrade != nil &
 // UpgradeHealthCheck says whether m's program answers upgrade.health.
 func (m *Manifest) UpgradeHealthCheck() bool {
 	return m != nil && m.Upgrade != nil && m.Upgrade.HealthCheck
+}
+
+// WriterDrainRequired says whether m explicitly declares a persistent writer that must be drained before its package
+// is replaced. The Manager also infers that role from storage, connectors, channels, nodes, MCP tools and API routes.
+func (m *Manifest) WriterDrainRequired() bool {
+	return m != nil && m.Upgrade != nil && m.Upgrade.WriterDrain
 }
 
 // Engines are what the extension runs on.
@@ -235,9 +245,68 @@ func Parse(data []byte) (*Manifest, error) {
 	return parseManifest(data, admitPackage)
 }
 
+// ParseStored reads the manifest of an extension that is already installed: like Parse, but keys withdrawn since it was
+// installed are dropped instead of refused.
+func ParseStored(data []byte) (*Manifest, error) {
+	return parseManifest(data, restorePackage)
+}
+
+// withdrawnNodeAgentRuntimes is the node.permissions.agent_runtimes permission withdrawn by #35417: a runtime on
+// a computer connects directly to that computer's runtime.sock, as DSH, Kiro and OpenCode do. New manifests that
+// still declare it are refused; the key is removed only while reading manifests already stored by v0.26/v0.27, so
+// an installed row keeps loading. The field itself never comes back on the struct or the schema.
+const withdrawnNodeAgentRuntimes = "agent_runtimes"
+
+// prepareNodePermissions handles the withdrawn key before strict decoding. A manifest whose node section is not a
+// JSON object is left for the strict decoder to report.
+func prepareNodePermissions(data []byte, installed bool) ([]byte, error) {
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(data, &root); err != nil {
+		return data, nil
+	}
+	nodeRaw, ok := root["node"]
+	if !ok {
+		return data, nil
+	}
+	var node map[string]json.RawMessage
+	if err := json.Unmarshal(nodeRaw, &node); err != nil {
+		return data, nil
+	}
+	permsRaw, ok := node["permissions"]
+	if !ok {
+		return data, nil
+	}
+	var perms map[string]json.RawMessage
+	if err := json.Unmarshal(permsRaw, &perms); err != nil {
+		return data, nil
+	}
+	if _, present := perms[withdrawnNodeAgentRuntimes]; !present {
+		return data, nil
+	}
+	if !installed {
+		return nil, fmt.Errorf("node.permissions.%s is no longer supported: the program connects directly to the computer's runtime.sock", withdrawnNodeAgentRuntimes)
+	}
+	delete(perms, withdrawnNodeAgentRuntimes)
+	permsOut, err := json.Marshal(perms)
+	if err != nil {
+		return nil, err
+	}
+	node["permissions"] = permsOut
+	nodeOut, err := json.Marshal(node)
+	if err != nil {
+		return nil, err
+	}
+	root["node"] = nodeOut
+	return json.Marshal(root)
+}
+
 func parseManifest(data []byte, installed bool) (*Manifest, error) {
 	if len(data) > ManifestMost {
 		return nil, fmt.Errorf("%s: %d bytes, more than %d", ManifestFile, len(data), ManifestMost)
+	}
+	data, err := prepareNodePermissions(data, installed)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", ManifestFile, err)
 	}
 	var m Manifest
 	if err := strict(data, &m); err != nil {

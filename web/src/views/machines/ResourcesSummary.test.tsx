@@ -8,15 +8,35 @@ import type { Machine, MachineMetrics } from "../../lib/types";
 import type { UsageHours } from "../../lib/usage-history";
 import type { UsageAccount } from "../../lib/usage-windows";
 
-const hub = vi.hoisted(() => ({ hours: null as unknown, accounts: [] as unknown[] }));
+const hub = vi.hoisted(() => ({ hours: null as unknown, hoursCalls: 0, accounts: [] as unknown[], features: [] as string[], liveRate: null as unknown }));
+vi.mock("../../lib/api", async (orig) => {
+  const real = await orig<typeof import("../../lib/api")>();
+  return {
+    ...real,
+    api: (path: string, opts?: Parameters<typeof real.api>[1]) => {
+      if (path.startsWith("/machines/live-rate")) {
+        return hub.liveRate ? Promise.resolve(hub.liveRate) : Promise.reject(new real.ApiError(404, "not found", {}));
+      }
+      return real.api(path, opts);
+    },
+  };
+});
+vi.mock("../../lib/store", async (orig) => {
+  const real = await orig<typeof import("../../lib/store")>();
+  return { ...real, useStore: <T,>(select: (s: { features: string[] }) => T): T => select({ features: hub.features }) };
+});
 vi.mock("../../lib/usage-history", async (orig) => ({
   ...(await orig<typeof import("../../lib/usage-history")>()),
-  fetchUsageHours: () => (hub.hours ? Promise.resolve(hub.hours) : Promise.reject(new Error("an older hub"))),
+  fetchUsageHours: () => {
+    hub.hoursCalls += 1;
+    return hub.hours ? Promise.resolve(hub.hours) : Promise.reject(new Error("an older hub"));
+  },
 }));
 vi.mock("../../lib/usage-windows", async (orig) => ({
   ...(await orig<typeof import("../../lib/usage-windows")>()),
   useUsageWindows: () => hub.accounts,
 }));
+import { chooseManager, resetManagerChoice } from "../../lib/manager-choice";
 import { fleetOf, ResourcesSummary, windowName, type ResourcesSection } from "./ResourcesSummary";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -30,11 +50,16 @@ beforeEach(() => {
   document.body.append(host);
   root = createRoot(host);
   hub.hours = null;
+  hub.hoursCalls = 0;
   hub.accounts = [];
+  hub.features = [];
+  hub.liveRate = null;
+  resetManagerChoice();
 });
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  resetManagerChoice();
 });
 
 const machine = (id: string, online = true, cores = 8): Machine => ({ id, name: id, online, system: { cores, memory: 16 * GB } }) as Machine;
@@ -52,6 +77,14 @@ async function show(machines: Machine[], metrics: MachineMetrics[], sections: Re
 }
 
 describe("computers together", () => {
+  it("keeps a timeout out of the offline group", () => {
+    const f = fleetOf([
+      { id: "slow", name: "Slow", online: false, error_code: "timeout" },
+      { id: "away", name: "Away", online: false, error_code: "link_offline" },
+    ]);
+    expect(f.exceptions.map((e) => e.level)).toEqual(["timeout", "offline"]);
+  });
+
   it("weighs CPU by cores, adds memory up, and lists only the busy and the offline ones", () => {
     const f = fleetOf(
       [machine("a", true, 8), machine("b", true, 24), machine("c", false)],
@@ -169,11 +202,70 @@ describe("today's tokens", () => {
     await show([machine("a"), machine("b")], [metric("a", 10, 2 * GB, 16 * GB, 10), metric("b", 10, 2 * GB, 16 * GB, 20)]);
     expect(host.querySelector("[data-rs-used]")?.textContent).toBe("300"); // (10 + 90) + (20 + 180)
   });
+
+  it("integrates live output TPS and approximate RPM in TodayCard when machines_live_rate is supported, and hides them on older hubs", async () => {
+    await show([machine("a")], [metric("a", 10, 2 * GB, 16 * GB, 10)]);
+    expect(host.querySelector("[data-rs-live-tps]")).toBeNull();
+    expect(host.querySelector("[data-rs-live-rpm]")).toBeNull();
+
+    act(() => root.unmount());
+    root = createRoot(host);
+    hub.features = ["machines_live_rate"];
+    hub.liveRate = {
+      window_seconds: 180, bucket_seconds: 5, series_started_at: 1_788_480_000, series_ended_at: 1_788_480_180, generated_at: 1_788_480_182,
+      state: "live", basis: "output", latest_tps: 88.4, avg_tps: 40, tpm: 2400, latest_rpm: 11, avg_rpm: 6, active_sessions: 2,
+      points: [40, 88.4], rpm_points: [12, 24], sessions: [1, 2],
+      machines: [{ machine: "a", name: "a", online: true, supported: true, state: "live", latest_tps: 88.4, avg_tps: 40, tpm: 2400, latest_rpm: 11, avg_rpm: 6, active_sessions: 2, output: 7200, requests: 18 }],
+      models: [], launchers: [],
+    };
+    await show([machine("a")], [metric("a", 10, 2 * GB, 16 * GB, 10)]);
+    const tps = host.querySelector<HTMLElement>("[data-rs-live-tps]")!;
+    const rpm = host.querySelector<HTMLElement>("[data-rs-live-rpm]")!;
+    expect(tps).not.toBeNull();
+    expect(rpm).not.toBeNull();
+    expect(tps.textContent).toContain("88");
+    expect(tps.querySelector(".rs-live")).not.toBeNull();
+    expect(rpm.textContent).toContain("~11");
+    expect(tps.title).toContain("429");
+  });
 });
 
 describe("subscription quotas", () => {
   const soon = new Date(Date.now() + 50 * 60_000).toISOString();
   const account = (id: string, windows: UsageAccount["windows"]): UsageAccount => ({ id, provider: "claude", name: id, windows, sampled_at: new Date().toISOString() });
+
+  it("honors a quota deadline before the next Resources clock tick", async () => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      hub.accounts = [{
+        ...account("plan", [{ label: "7d", window_minutes: 10080, used_percent: 95, resets_at: soon }]),
+        provider: "agy", hide_stale_windows: true, stale_at: new Date(now + 1000).toISOString(),
+      }];
+      await show([], []);
+      expect(host.querySelector("[data-rs-account=plan] .rs-window-value")?.textContent).toBe("5%");
+      clock.mockReturnValue(now + 1000);
+      hub.accounts = hub.accounts.slice();
+      await show([], []);
+      expect(host.querySelector("[data-rs-account=plan] [data-rs-notice]")).not.toBeNull();
+      expect(host.querySelector("[data-rs-account=plan] .rs-window")).toBeNull();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("keeps an expired Antigravity account visible without its meter or reset", async () => {
+    const weekly = { label: "7d", window_minutes: 10080, used_percent: 99, resets_at: soon };
+    hub.accounts = [
+      { ...account("old", [weekly]), provider: "agy", stale: true, hide_stale_windows: true },
+      { ...account("empty", [{ ...weekly, used_percent: 100 }]), provider: "antigravity" },
+    ];
+    await show([], []);
+    const old = host.querySelector("[data-rs-account=old]")!;
+    expect(old.querySelector("[data-rs-notice]")).not.toBeNull();
+    expect(old.querySelector(".rs-window, .rs-window-note")).toBeNull();
+    expect(host.querySelector("[data-rs-account=empty] .rs-window-value")?.textContent).toBe("0%");
+  });
 
   it("draws each window left in its tone, a reset time only on the ones running low, the tightest account first", async () => {
     hub.accounts = [
@@ -238,5 +330,13 @@ describe("subscription quotas", () => {
     expect(windowName({ label: "7d", window_minutes: 10080, used_percent: 0 })).toBe("7 天");
     expect(windowName({ label: "7d", window_minutes: 10080, used_percent: 0, model: "opus" })).toBe("7 天 · opus");
     expect(windowName({ label: "x", window_minutes: 0, used_percent: 0, title: "Daily" })).toBe("Daily");
+  });
+
+  it("refetches hourly usage when switching the shown assistant", async () => {
+    await show([machine("a")], [metric("a", 10, 2 * GB, 16 * GB, 100)]);
+    expect(hub.hoursCalls).toBe(1);
+    await act(async () => chooseManager("m-1"));
+    await act(async () => {});
+    expect(hub.hoursCalls).toBe(2);
   });
 });

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -15,7 +16,7 @@ import (
 // replyPolicyDenied accepts either schema's typed refusal as well as the send path's sentinel error.
 // A generic suggestion rejection does not match: the refusal must still be specifically attributable to reply policy.
 func replyPolicyDenied(err error) bool {
-	if errors.Is(err, errReplyPolicyDenied) || errors.Is(err, errReplyPolicyBlocked) {
+	if errors.Is(err, record.ErrReplyPolicyDenied) || errors.Is(err, record.ErrReplyPolicyBlocked) {
 		return true
 	}
 	var refusal errSuggestion
@@ -33,8 +34,8 @@ func checkReplyPolicyReleased(t *testing.T, it *InboxItem, lang i18n.Lang) {
 	if want == "" || want == "assistant-inbox_agent.reply_policy_blocked" {
 		t.Fatal("the reply-policy release reason is missing from the catalog")
 	}
-	if !it.open() || it.handled() || it.status() != it.Tier || it.Handling == nil || it.Handling.State != HandlingDone || it.Handling.Error != "" {
-		t.Fatalf("item was not returned to its tier: tier=%s status=%s handling=%+v", it.Tier, it.status(), it.Handling)
+	if !it.Open() || it.Handled() || it.Section() != it.Tier || it.Handling == nil || it.Handling.State != HandlingDone || it.Handling.Error != "" {
+		t.Fatalf("item was not returned to its tier: tier=%s status=%s handling=%+v", it.Tier, it.Section(), it.Handling)
 	}
 	if a := it.Agent; a == nil || a.State != AgentSkipped || a.SessionID != "" || a.Error != "" || len(a.Pending) != 0 || a.Wake || a.Back != "" || a.RetryAfter != nil {
 		t.Fatalf("released item kept queued work: %+v", a)
@@ -142,7 +143,7 @@ func replyPolicyTestSetPolicyRevision(v any, value string) {
 	if value != "" {
 		cfg := replyPolicyTestConfig()
 		cfg.Revision = strings.Split(value, "@")[0]
-		value = compileReplyPolicy(cfg).revision
+		value = record.CompileReplyPolicy(cfg).Revision()
 	}
 	replyPolicyTestEnsureSnapshot(v).PolicyRevision = value
 }
@@ -151,7 +152,7 @@ func replyPolicyTestSetPolicyRevision(v any, value string) {
 func replyPolicyTestClassify(it *InboxItem, category, route, revision string) {
 	replyPolicyTestSetCategory(it, category)
 	replyPolicyTestSetRoute(it, route)
-	replyPolicyTestSetContentVersion(it, replyPolicyContentVersion(it))
+	replyPolicyTestSetContentVersion(it, record.ReplyPolicyContentVersion(it))
 	replyPolicyTestSetPolicyRevision(it, revision)
 }
 func replyPolicyTestSetReviewed(v any, value bool) {
@@ -161,12 +162,13 @@ func replyPolicyTestSetReviewed(v any, value bool) {
 // replyPolicyTestClassifierSystem renders the configured prompt exactly as the production classifier does. Keeping
 // language, owner, category names and rules here avoids turning an upstream renderer improvement into a false red.
 func replyPolicyTestClassifierSystem(h *inboxHub, cfg any) string {
-	policy := compileReplyPolicy(cfg)
+	policy := record.CompileReplyPolicy(cfg)
+	categories, rules := policy.Offered()
 	hello := h.Service.hello(context.Background())
 	return prompts.RenderJSONOnly(prompts.RenderInboxReplyPolicy(prompts.InboxReplyPolicy{
 		Language:   answerLanguage(hello.Locale),
 		Owner:      inboxPromptOwner(hello),
-		Categories: policy.names,
-		Rules:      policy.rules,
+		Categories: categories,
+		Rules:      rules,
 	}))
 }

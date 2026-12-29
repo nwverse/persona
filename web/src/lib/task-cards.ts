@@ -1,4 +1,4 @@
-import type { FeedItem, TaskPlan } from "./feed";
+import { hasDeferredPlanTasks, type FeedItem, type TaskPlan } from "./feed";
 import { todoBucket, type TodoBucket } from "./todo-triage";
 import { isCancelled, isClosedForHistory, type SessionLookup, type Todo } from "./todos";
 import type { Session } from "./types";
@@ -29,14 +29,45 @@ export function upsertTaskCards(previous: TaskCardMetadata[], incoming?: TaskCar
   return [...cards.values()].sort((a, b) => Date.parse(a.at) - Date.parse(b.at) || a.id.localeCompare(b.id));
 }
 
-/** Whether a task belongs in this conversation's tray: its origin, or a task it currently supervises in any
- *  state (a handed-over task is the supervisor's responsibility while it runs, #28499). An expired ask_user
- *  question (todo_ask_*, #1617) has no origin by design (it is no task), but its open ask carries the conversation
- *  the card came from, so it stays in that conversation's Needs-you tray until answered or closed. */
-export function taskInConversation(todo: Todo, conversation: string, everyTodo = false): boolean {
+/** The membership fields the conversation trays share. Kept structural so the workspace side panel can reuse the
+ *  exact same rule without importing the full `Todo` shape. Direction membership (#40157) is part of the same rule
+ *  so the Tasks panel and the workspace roster can never diverge. */
+export interface ConversationMembership {
+  id: string;
+  origin?: string;
+  effective_direction_id?: string;
+  direction_id?: string;
+  supervision?: { supervisor?: string } | null;
+  ask?: { ask_conversation?: string } | null;
+}
+
+/** Whether a to-do belongs in a conversation's tray: its origin, a task it currently supervises in any state
+ *  (a handed-over task is the supervisor's responsibility while it runs, #28499), or its direction
+ *  (`effective_direction_id` / `direction_id`, #40157). An expired ask_user question (`todo_ask_*`, #1617) has no
+ *  origin by design (it is no task), but its open ask carries the conversation the card came from, so it stays in
+ *  that conversation's Needs-you tray until answered or closed. This is the single rule shared by the Tasks panel
+ *  and the right-hand workspace roster (`workspace.chatTasks`). */
+export function todoBelongsToConversation(todo: ConversationMembership, conversation: string, everyTodo = false): boolean {
+  if (everyTodo) return true;
+  if (!conversation) return false;
   const supervised = todo.supervision?.supervisor === conversation;
+  const directed = todo.effective_direction_id === conversation || todo.direction_id === conversation;
   const askedHere = todo.id.startsWith("todo_ask_") && todo.ask?.ask_conversation === conversation;
-  return everyTodo || todo.origin === conversation || supervised || askedHere;
+  return todo.origin === conversation || supervised || directed || askedHere;
+}
+
+/** Whether a task belongs in this conversation's tray (#28499, #1617, #40157). */
+export function taskInConversation(todo: Todo, conversation: string, everyTodo = false): boolean {
+  return todoBelongsToConversation(todo, conversation, everyTodo);
+}
+
+/** Whether a to-do is attributed to another (non-main) direction (`effective_direction_id` / `direction_id`). */
+export function todoBelongsToOtherDirection(
+  todo: Pick<ConversationMembership, "effective_direction_id" | "direction_id">,
+  main: string,
+): boolean {
+  const dir = todo.effective_direction_id?.trim() || todo.direction_id?.trim() || "";
+  return Boolean(dir && dir !== main);
 }
 
 /** Legacy hubs keep their audit events. Fold those events into the same plan-slot identities. `everyTodo`: the main
@@ -143,5 +174,6 @@ export function taskSubtaskMeter(todo: Todo, subtasks: readonly Todo[]): TaskMet
  *  none of it. */
 export function cardBucket(card: TaskCardMetadata, todo: Todo | undefined, plans: Record<string, TaskPlan>, lookup: SessionLookup | undefined, now: number, restoredAt = 0, superseded = false): TodoBucket | "start" {
   if (card.todo_id) return todo ? todoBucket(todo, lookup, now, restoredAt, superseded) : "closed";
-  return card.plan_id && plans[card.plan_id]?.state === "open" ? "start" : "closed";
+  const plan = card.plan_id ? plans[card.plan_id] : undefined;
+  return plan && (plan.state === "open" || hasDeferredPlanTasks(plan)) ? "start" : "closed";
 }

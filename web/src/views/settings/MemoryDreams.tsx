@@ -83,12 +83,16 @@ function safeSources(list?: MemoryDreamSource[]): MemoryDreamSource[] {
   });
 }
 
-export function MemoryDreams({ manager, owner, saving, readOnly, refreshKey, onMemoryChanged }: {
+export function MemoryDreams({ manager, owner, saving, readOnly, refreshKey, embedded = false, onActivityChange, onMemoryChanged }: {
   manager: string;
   owner: string;
   saving: boolean;
   readOnly: boolean;
   refreshKey?: number;
+  /** The outer settings Group owns disclosure, so history and provenance stay directly visible once it opens. */
+  embedded?: boolean;
+  /** Running work, pending decisions, and their local operations reveal the outer Group on a new active edge. */
+  onActivityChange?: (active: boolean) => void;
   onMemoryChanged: () => void;
 }) {
   const [data, setData] = useState<MemoryDreamStatus>();
@@ -102,6 +106,9 @@ export function MemoryDreams({ manager, owner, saving, readOnly, refreshKey, onM
   const [undoError, setUndoError] = useState(false);
   const [deciding, setDeciding] = useState<{ id: MemoryDreamProposalID; action: "approve" | "reject" }>();
   const [proposalError, setProposalError] = useState<"failed" | "conflict" | "gate_conflict" | "denied" | "forbidden">();
+  const onActivityChangeRef = useRef(onActivityChange);
+  onActivityChangeRef.current = onActivityChange;
+  const mountedRef = useRef(true);
   const read = useRef<AbortController | null>(null);
   const write = useRef<AbortController | null>(null);
   const unsupported = useRef(false);
@@ -182,6 +189,9 @@ export function MemoryDreams({ manager, owner, saving, readOnly, refreshKey, onM
     setError(false);
     setProposalError(undefined);
     setOpen(undefined);
+    setHistoryOpen(false);
+    setUndoing(false);
+    setUndoError(false);
     setDeciding(undefined);
     return () => {
       write.current?.abort();
@@ -212,7 +222,14 @@ export function MemoryDreams({ manager, owner, saving, readOnly, refreshKey, onM
     };
   }, [load, saving]);
 
-  useEffect(() => () => { write.current?.abort(); }, []);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      write.current?.abort();
+      write.current = null;
+    };
+  }, []);
 
   async function undo(run: MemoryDreamRun) {
     if (readOnly || run.change?.undo !== "available" || write.current) return;
@@ -240,11 +257,11 @@ export function MemoryDreams({ manager, owner, saving, readOnly, refreshKey, onM
         reload = true;
       }
     } finally {
-      if (write.current === controller) write.current = null;
-      if (request.isAuthContextCurrent()) {
-        setUndoing(false);
-        if (reload) void load();
+      if (write.current === controller) {
+        write.current = null;
+        if (mountedRef.current) setUndoing(false);
       }
+      if (request.isAuthContextCurrent() && reload) void load();
     }
   }
 
@@ -286,13 +303,17 @@ export function MemoryDreams({ manager, owner, saving, readOnly, refreshKey, onM
         setProposalError("failed");
       }
     } finally {
-      if (write.current === controller) write.current = null;
-      if (request.isAuthContextCurrent()) {
-        setDeciding(undefined);
-        if (shouldReload) void load();
+      if (write.current === controller) {
+        write.current = null;
+        if (mountedRef.current) setDeciding(undefined);
       }
+      if (request.isAuthContextCurrent() && shouldReload) void load();
     }
   }
+
+  useEffect(() => {
+    onActivityChangeRef.current?.(data?.current.state === "running" || proposals.length > 0 || deciding !== undefined || undoing);
+  }, [data?.current.state, proposals.length, deciding, undoing]);
 
   if (!data && !error) return null;
   const previous = data?.history.filter((run) => run.id !== data.last?.id) ?? [];
@@ -343,6 +364,7 @@ export function MemoryDreams({ manager, owner, saving, readOnly, refreshKey, onM
                     key={proposal.id}
                     proposal={proposal}
                     readOnly={readOnly}
+                    embedded={embedded}
                     deciding={deciding}
                     onApprove={() => void decideProposal(proposal, "approve")}
                     onReject={() => void decideProposal(proposal, "reject")}
@@ -370,11 +392,20 @@ export function MemoryDreams({ manager, owner, saving, readOnly, refreshKey, onM
             )}
             {previous.length > 0 && (
               <div className="px-4 py-2">
-                <Disclosure title={word("history")} open={historyOpen} onToggle={() => setHistoryOpen(!historyOpen)}>
-                  <div className="divide-y divide-line">
-                    {previous.map((run) => <RunRow key={run.id} label={runName(run)} run={run} onOpen={openRun} />)}
+                {embedded ? (
+                  <div>
+                    <h3 className="mb-2 text-meta font-medium text-ink">{word("history")}</h3>
+                    <div className="divide-y divide-line">
+                      {previous.map((run) => <RunRow key={run.id} label={runName(run)} run={run} onOpen={openRun} />)}
+                    </div>
                   </div>
-                </Disclosure>
+                ) : (
+                  <Disclosure title={word("history")} open={historyOpen} onToggle={() => setHistoryOpen(!historyOpen)}>
+                    <div className="divide-y divide-line">
+                      {previous.map((run) => <RunRow key={run.id} label={runName(run)} run={run} onOpen={openRun} />)}
+                    </div>
+                  </Disclosure>
+                )}
               </div>
             )}
           </div>
@@ -525,9 +556,10 @@ function ProposalRegressionGate({
   );
 }
 
-function ProposalCard({ proposal, readOnly, deciding, onApprove, onReject }: {
+function ProposalCard({ proposal, readOnly, embedded = false, deciding, onApprove, onReject }: {
   proposal: MemoryDreamProposal;
   readOnly: boolean;
+  embedded?: boolean;
   deciding?: { id: MemoryDreamProposalID; action: "approve" | "reject" };
   onApprove: () => void;
   onReject: () => void;
@@ -560,6 +592,18 @@ function ProposalCard({ proposal, readOnly, deciding, onApprove, onReject }: {
     ? (knownPattern ? word(`boundary_guidance_${knownPattern}`) : proposal.after)
     : undefined;
   const hasBeforeStyle = !isGlobal && typeof proposal.before === "string" && proposal.before.trim() !== "";
+  const sourceList = (
+    <ul className="divide-y divide-line">
+      {sources.map((source, index) => (
+        <li key={source.href}>
+          <a href={BASE + source.href} onClick={(event) => openSource(event, source.href)}
+            className="touch-hit inline-flex items-center text-meta text-accent-ink underline underline-offset-2">
+            {source.label || t(source.kind === "message" ? "settings-memory-dreams.source_message" : "settings-memory-dreams.source_conversation", { index: index + 1 })}
+          </a>
+        </li>
+      ))}
+    </ul>
+  );
 
   const openSource = (event: MouseEvent<HTMLAnchorElement>, path: string) => {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
@@ -604,22 +648,22 @@ function ProposalCard({ proposal, readOnly, deciding, onApprove, onReject }: {
         </ul>
       )}
       {sources.length > 0 && (
-        <Disclosure
-          title={t("settings-memory-dreams.proposal_sources", { count: sources.length })}
-          open={sourcesOpen}
-          onToggle={() => setSourcesOpen(!sourcesOpen)}
-        >
-          <ul className="divide-y divide-line">
-            {sources.map((source, index) => (
-              <li key={source.href}>
-                <a href={BASE + source.href} onClick={(event) => openSource(event, source.href)}
-                  className="touch-hit inline-flex items-center text-meta text-accent-ink underline underline-offset-2">
-                  {source.label || t(source.kind === "message" ? "settings-memory-dreams.source_message" : "settings-memory-dreams.source_conversation", { index: index + 1 })}
-                </a>
-              </li>
-            ))}
-          </ul>
-        </Disclosure>
+        embedded ? (
+          <div>
+            <h3 className="mb-2 text-meta font-medium text-ink">
+              {t("settings-memory-dreams.proposal_sources", { count: sources.length })}
+            </h3>
+            {sourceList}
+          </div>
+        ) : (
+          <Disclosure
+            title={t("settings-memory-dreams.proposal_sources", { count: sources.length })}
+            open={sourcesOpen}
+            onToggle={() => setSourcesOpen(!sourcesOpen)}
+          >
+            {sourceList}
+          </Disclosure>
+        )
       )}
       {regression && regressionStatus && (
         <ProposalRegressionGate regression={regression} status={regressionStatus} reasonId={gateReasonId} />

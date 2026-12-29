@@ -4,11 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"time"
 
-	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
-	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -17,29 +17,13 @@ var (
 	askUserWithdrawnResult = approvaldurable.AskUserWithdrawnResult
 )
 
-const terminalQuestionsMax = 256
-
-type endedAskQuestion struct{ machine, session, status, reason string }
-
 func (qs *questions) recordTerminalLocked(ix proto.Interaction, status, reason string) {
 	if ix.ID == "" || ix.ToolName != "ask_user" && !approvaldurable.ParkWatchOwnCard(ix) || status == "" || status == "pending" {
 		return
 	}
-	if qs.terminal == nil {
-		qs.terminal = map[string]endedAskQuestion{}
-	}
-	if _, exists := qs.terminal[ix.ID]; !exists {
-		qs.order = append(qs.order, ix.ID)
-		for len(qs.order) > terminalQuestionsMax {
-			delete(qs.terminal, qs.order[0])
-			qs.order = qs.order[1:]
-		}
-	}
-	qs.terminal[ix.ID] = endedAskQuestion{ix.MachineID, ix.SessionID, status, reason}
-}
-
-func isOwnerEngagedLocked(a *preparedApproval) bool {
-	return a.attempt != nil || a.paused || a.turnActive || a.questionSeq > a.answeredSeq || a.acceptedSeq > a.answeredSeq || len(a.channelRuns) > 0
+	qs.terminal.Record(ix, status, reason)
+	q := qs.m[ix.ID]
+	qs.cards.End(ix.ID, status == "cancelled" && (reason != "" || q != nil && q.withdrawn), time.Now())
 }
 
 func physicalCallerOf(ctx context.Context, machine, session string) (string, string) {
@@ -47,16 +31,6 @@ func physicalCallerOf(ctx context.Context, machine, session string) (string, str
 		return c.PhysicalMachine, c.PhysicalSession
 	}
 	return machine, session
-}
-
-func (s *Service) hasActiveClarificationReplacement(id, replacement string) bool {
-	if id == "" || replacement == "" {
-		return false
-	}
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	p := s.fleet.interactions[id]
-	return p != nil && p.prepared != nil && p.prepared.clarified && p.prepared.questionSeq > 0 && !p.claimed && !p.prepared.terminal && p.prepared.op.Replacement == replacement
 }
 
 func (s *Service) toolAskUserWithdraw(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
@@ -76,14 +50,14 @@ func (s *Service) toolAskUserWithdraw(ctx context.Context, machine, self string,
 			s.questions.mu.Unlock()
 			return "", err
 		}
-		if out, ended := approvaldurable.EndedAskQuestionResult(id, q.withdrawn, q.withdrawnReason, q.userSpoke, !q.later && len(q.answer) > 0); ended {
+		if out, ended := approvaldurable.EndedAskQuestionResult(id, q.withdrawn, q.withdrawnReason, q.userSpoke, !q.later && q.answered); ended {
 			s.questions.mu.Unlock()
 			return out, nil
 		}
 		q.withdrawn, q.withdrawnReason = true, reason
 		ix, later := q.ix, q.later
 		s.questions.mu.Unlock()
-		return approvaldurable.RunQuestionWithdraw(ctx, ix, safeInteractionSummary(ix), later, reason, errNotPending, s.resolve, s.endedStatus,
+		return approvaldurable.RunQuestionWithdraw(ctx, ix, cardpolicy.SafeInteractionSummary(ix), later, reason, cardanswer.ErrNotPending, s.resolve, s.endedStatus,
 			func(ended string) {
 				s.questions.mu.Lock()
 				q.withdrawn, q.withdrawnReason = false, ""
@@ -98,11 +72,9 @@ func (s *Service) toolAskUserWithdraw(ctx context.Context, machine, self string,
 			func(cancelRes proto.Resolution) {
 				s.questions.mu.Lock()
 				if !later {
-					select {
-					case q.answer <- cancelRes:
-					default:
-					}
+					q.handLocked(cancelRes)
 				} else {
+					s.questions.cards.End(ix.ID, true, time.Now())
 					delete(s.questions.m, ix.ID)
 				}
 				s.questions.recordTerminalLocked(ix, "cancelled", reason)
@@ -111,20 +83,21 @@ func (s *Service) toolAskUserWithdraw(ctx context.Context, machine, self string,
 					s.forgetAskLater(ctx, ix.ID)
 					s.publish(context.WithoutCancel(ctx))
 				}
+				s.autopull.ObserveCard(ix, "cancelled", proto.Resolution{Dismiss: true, Reason: proto.DismissedWithdrawn})
 				s.logf("ask_user %s: withdrawn by its conversation %s", ix.ID, short(self))
 			},
 		)
 	}
-	term, hasTerm := s.questions.terminal[id]
+	hasTerm, origin, session, status, why := s.questions.terminal.Lookup(id)
 	s.questions.mu.Unlock()
 
 	if ix, ok := s.pendingIx(id); ok {
 		if approvaldurable.MessageSendOwnCard(ix) {
 			return s.withdrawMessageSend(ctx, machine, self, id, reason)
 		}
-		return approvaldurable.WithdrawPendingAskCard(ctx, ix, machine, self, safeInteractionSummary(ix), reason, errNotPending, s.resolve, s.endedStatus, s.recordTerminalAsk)
+		return approvaldurable.WithdrawPendingAskCard(ctx, ix, machine, self, cardpolicy.SafeInteractionSummary(ix), reason, cardanswer.ErrNotPending, s.resolve, s.endedStatus, s.recordTerminalAsk)
 	}
-	out, routeMsg, err := s.approvalDurable().LookupNonLiveWithdraw(ctx, id, machine, self, hasTerm, term.machine, term.session, term.status, term.reason)
+	out, routeMsg, err := s.approvalDurable().LookupNonLiveWithdraw(ctx, id, machine, self, hasTerm, origin, session, status, why)
 	if routeMsg {
 		return s.withdrawMessageSend(ctx, machine, self, id, reason)
 	}
@@ -134,27 +107,26 @@ func (s *Service) toolAskUserWithdraw(ctx context.Context, machine, self string,
 func (s *Service) deliverWithdrawnQuestion(q *question, ix proto.Interaction, cancelRes proto.Resolution, reason string, record, revertOnFull bool) bool {
 	s.questions.mu.Lock()
 	defer s.questions.mu.Unlock()
-	select {
-	case q.answer <- cancelRes:
+	if q.handLocked(cancelRes) {
 		if record {
+			s.autopull.ObserveCard(ix, "cancelled", proto.Resolution{Dismiss: true, Reason: proto.DismissedWithdrawn})
 			s.questions.recordTerminalLocked(ix, "cancelled", reason)
 		}
 		return true
-	default:
-		if revertOnFull {
-			q.withdrawn, q.withdrawnReason = false, ""
-		}
-		return false
 	}
+	if revertOnFull {
+		q.withdrawn, q.withdrawnReason = false, ""
+	}
+	return false
 }
 
 func (s *Service) withdrawOneShotMessageSend(ctx context.Context, machine, self string, qIx proto.Interaction, q *question, reason string) (string, error) {
 	physM, physS := physicalCallerOf(ctx, machine, self)
-	return s.approvalDurable().WithdrawOneShotMessageSend(ctx, qIx, physM, physS, reason, s.physicalAliases, errNotPending,
+	return s.approvalDurable().WithdrawOneShotMessageSend(ctx, qIx, physM, physS, reason, s.physicalAliases, cardanswer.ErrNotPending,
 		func() (string, string) {
 			s.questions.mu.Lock()
 			defer s.questions.mu.Unlock()
-			st, prev := approvaldurable.ClassifyOneShotClaim(s.questions.m[qIx.ID] == q, q.withdrawn, q.withdrawnReason, len(q.answer) > 0)
+			st, prev := approvaldurable.ClassifyOneShotClaim(s.questions.m[qIx.ID] == q, q.withdrawn, q.withdrawnReason, q.answered)
 			if st == "claimed" {
 				q.withdrawn, q.withdrawnReason = true, reason
 			}
@@ -175,69 +147,15 @@ func (s *Service) recordTerminalAsk(ix proto.Interaction, status, reason string)
 
 func (s *Service) withdrawMessageSend(ctx context.Context, machine, self, id, reason string) (string, error) {
 	physM, physS := physicalCallerOf(ctx, machine, self)
-	release := approvaldurable.Once(s.lockInteractionAdmission(id))
+	release := approvaldurable.Once(s.fleet.admissions.Lock(id))
 	defer release()
 	var livePtr *proto.Interaction
 	if liveIx, ok := s.pendingIx(id); ok {
 		livePtr = &liveIx
 	}
-	return s.approvalDurable().WithdrawMessageSend(ctx, id, physM, physS, reason, s.physicalAliases, livePtr, release, func() (string, proto.Interaction, bool, <-chan struct{}, func(), func()) {
-		s.fleet.mu.Lock()
-		p := s.fleet.interactions[id]
-		if p == nil || p.prepared == nil {
-			s.fleet.mu.Unlock()
-			return "none", proto.Interaction{}, false, nil, nil, nil
-		}
-		a := p.prepared
-		if a.terminal || p.claimed {
-			done := p.resolved
-			s.fleet.mu.Unlock()
-			return "settled", p.ix, a.durable != nil, done, nil, nil
-		}
-		if a.attempt != nil && a.attempt.clientMsgID == "" && a.attempt.text == "" {
-			wait := a.attempt.done
-			s.fleet.mu.Unlock()
-			return "wait", p.ix, a.durable != nil, wait, nil, nil
-		}
-		if isOwnerEngagedLocked(a) {
-			s.fleet.mu.Unlock()
-			return "owner_engaged", p.ix, a.durable != nil, nil, nil, nil
-		}
-		fence := &clarifyAttempt{done: make(chan struct{})}
-		a.attempt = fence
-		ix, hasDurable := p.ix, a.durable != nil
-		s.fleet.mu.Unlock()
-		return "fenced", ix, hasDurable, nil,
-			func() { s.commitWithdrawnPrepared(p, fence, reason) },
-			func() {
-				s.fleet.mu.Lock()
-				if a.attempt == fence {
-					a.attempt = nil
-				}
-				close(fence.done)
-				s.fleet.mu.Unlock()
-			}
-	}, s.approvalJournalAborted)
-}
-
-func (s *Service) commitWithdrawnPrepared(p *pending, fence *clarifyAttempt, reason string) {
-	s.fleet.mu.Lock()
-	a := p.prepared
-	if a.attempt == fence {
-		a.attempt = nil
-	}
-	r := proto.Resolution{Dismiss: true, Reason: proto.DismissedWithdrawn}
-	kept := redacted(p.ix, r)
-	a.terminal, p.claimed = true, true
-	a.finalStatus, a.reportStatus, p.endedBy = "cancelled", "cancelled", db.EndedByWithdrawn
-	p.resolution, a.result = &r, r
-	a.outcome = approvalops.Outcome{Text: approvaldurable.WithdrawnPreparedOutcomeText(p.ix.ID, reason)}
-	a.terminalErr = &answeredJustNow{id: p.ix.ID, status: "cancelled", code: "approval_cancelled", reason: proto.DismissedWithdrawn, msg: i18n.Err("assistant-feishu_cards.card_withdrawn"), kept: kept}
-	stopPreparedTimersLocked(a)
-	if p.resolved == nil {
-		p.resolved = make(chan struct{})
-	}
-	close(fence.done)
-	s.fleet.mu.Unlock()
-	_ = s.finishPrepared(p, "cancelled")
+	return s.approvalDurable().WithdrawMessageSend(ctx, id, physM, physS, reason, s.physicalAliases, livePtr, release, resolvePortFor(s), s.approvalJournalAborted, func(ix proto.Interaction, r proto.Resolution) {
+		s.channelsEnded(ix, &r)
+		s.cardBurstTracker().OnResolved(s.cardBurstScope(context.Background(), ix), ix, r, "cancelled")
+		s.interactionResolvedSoon(context.Background(), InteractionResolved{Interaction: ix, Resolution: r, Status: "cancelled"})
+	})
 }

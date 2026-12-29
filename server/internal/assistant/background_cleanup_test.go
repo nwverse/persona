@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -38,35 +39,26 @@ func drainFleetBackground(t *testing.T, s *Service, cancel context.CancelFunc) {
 	}
 	tree.mu.Unlock()
 
-	s.todoViewsStop()
+	s.viewBook.Stop()
 	s.todosCountStop()
 
-	// A screen-upgrade start checks runCtx under fleet.mu; taking it here closes the Add/Wait teardown window.
-	// Delayed turn completions use the same gate: stop pending timers and let an already running callback finish.
+	// A screen-upgrade start checks runCtx under fleet.mu; taking it here closes that Add/Wait teardown window.
+	// Delayed turn callbacks use their own delayer lock: stop pending timers and let a running callback finish.
+	s.fleet.delayer.stopForTest()
 	s.fleet.mu.Lock()
-	s.fleet.completionStopped = true
-	for timer := range s.fleet.completionTimers {
-		if timer.Stop() {
-			s.fleet.completionRuns.Done()
-		}
-		delete(s.fleet.completionTimers, timer)
-	}
-	for _, p := range s.fleet.interactions {
-		if p.orphaned != nil {
-			p.orphaned.Stop()
-			p.orphaned = nil // a queued callback checks this under fleet.mu before recording its outcome
-		}
-	}
 	s.fleet.mu.Unlock()
+	for _, v := range s.fleet.cards.Views() {
+		s.fleet.cards.TakeID(v.ID()) // with its grace timer; a queued callback finds the card gone and records nothing
+	}
 	// workEvent and startEventWrite (RecordSendAsync) use work.mu for the same runCtx + Add scheduling gate.
 	s.work.mu.Lock()
 	s.work.mu.Unlock()
 
 	waitFleetBackground(t, "fleet loops", &s.fleet.loops) // they end with the run cancel() ended
-	waitFleetBackground(t, "turn completions", &s.fleet.completionRuns)
+	waitFleetBackground(t, "turn completions", &s.fleet.delayer.runs)
 	waitFleetBackground(t, "agent naming", names.NamingPasses())
 	waitFleetBackground(t, "direction tree", &tree.runs)
-	waitFleetBackground(t, "to-do views", &s.tview.runs)
+	waitTodoViewTimers(t, s)
 	waitFleetBackground(t, "to-do counts", &s.fleet.live.counts.todos.runs)
 	waitFleetBackground(t, "screen upgrades", &s.fleet.upgrades)
 	recWait(t, s) // the recording module's (hub transcription, questions)
@@ -83,9 +75,9 @@ func newRestartedService(t *testing.T, o Options) *Service {
 	s.running.Store(&runCtx)
 	t.Cleanup(func() {
 		// Invalidate a delayed recovery retry before the fixture closes its store.
-		s.approvals.mu.Lock()
-		s.approvals.recoverySeq++
-		s.approvals.mu.Unlock()
+		s.approvals.Mu.Lock()
+		s.approvals.RecoverySeq++
+		s.approvals.Mu.Unlock()
 		drainFleetBackground(t, s, cancel)
 	})
 	return s
@@ -107,6 +99,44 @@ func waitFleetBackground(t *testing.T, name string, wg *sync.WaitGroup) {
 	}
 }
 
+// stopForTest refuses later arms and stops every pending turn callback, balancing the WaitGroup adds. A timer that
+// already fired is drained through the WaitGroup by waitFleetBackground.
+func (d *turnDelayer) stopForTest() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.stopped = true
+	for timer := range d.timers {
+		if timer.Stop() {
+			d.runs.Done()
+		}
+		delete(d.timers, timer)
+	}
+}
+
+// pendingForTest is the number of turn callbacks still pending.
+func (d *turnDelayer) pendingForTest() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.timers)
+}
+
+// waitTodoViewTimers waits for the view book's real-clock callbacks to finish before the database fixture closes.
+func waitTodoViewTimers(t *testing.T, s *Service) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		s.viewBook.WaitForTimersForTest()
+		close(done)
+	}()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		t.Fatalf("to-do views did not finish before the database fixture closed")
+	}
+}
+
 // orphanTimerFixture's channel observes the real grace callback's outcome write without closing a database under a
 // finished test.
 func orphanTimerFixture(t *testing.T) (*Service, chan string, context.CancelFunc) {
@@ -119,14 +149,9 @@ func orphanTimerFixture(t *testing.T) (*Service, chan string, context.CancelFunc
 	s := New(Options{Hub: newFakeHub(), Store: func() Store { return st }, Logf: testLogf(t), Devices: newFleetDevs()})
 	runCtx, cancel := context.WithCancel(context.Background())
 	s.running.Store(&runCtx)
-	p := &pending{ix: resumable("ix_drain"), done: make(chan proto.Resolution)}
-	p.ix.ExpiresAt = time.Now().Add(30 * time.Millisecond)
-	s.fleet.mu.Lock()
-	s.fleet.interactions = map[string]*pending{p.ix.ID: p}
-	if !s.orphanLocked(p) {
-		t.Fatal("the short grace did not arm")
-	}
-	s.fleet.mu.Unlock()
+	ix := resumable("ix_drain")
+	ix.ExpiresAt = time.Now().Add(30 * time.Millisecond)
+	s.fleet.cards.RegisterOutlasting(cardbook.NewDraft(ix, time.Time{}), s.cardGrace())
 	return s, ended, cancel
 }
 
@@ -178,9 +203,9 @@ func (s *delayedBackgroundStore) Setting(ctx context.Context, key string, out an
 	return s.DB.Setting(ctx, key, out)
 }
 
-func (s *delayedBackgroundStore) AddWorkEvent(ctx context.Context, e db.WorkEvent) error {
+func (s *delayedBackgroundStore) AddWorkEvents(ctx context.Context, events []db.WorkEvent) error {
 	<-s.release
-	return s.DB.AddWorkEvent(ctx, e)
+	return s.DB.AddWorkEvents(ctx, events)
 }
 
 // acceptedSendStore pauses an accepted send record while it reads the conversation roles. The test can then stop new

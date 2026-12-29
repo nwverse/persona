@@ -32,22 +32,14 @@ func (s *Service) isLeader(ctx context.Context, id string) bool {
 	return id != cfg.Main && slices.Contains(cfg.Leaders, id)
 }
 
-// Validate both seat kinds, including offline supervisors. Outside directions only report.
+// Validate space leads, direction leads, and active eligible non-main assistant conversations. Outside directions only report.
 func (s *Service) validateSupervisorLead(ctx context.Context, id string) error {
-	if seat, ok := s.activeSupervisor(ctx, id); ok && seat.IsSpace() {
-		return nil
-	}
-	if !s.supervisionRoleOf(ctx, id).IsLeader() {
-		return fmt.Errorf("%s is not a leader conversation (GET /api/v1/assistant/leaders lists them)", id)
-	}
-	d, _, loaded := s.directionSnapshot(ctx, id)
-	if !loaded {
-		return errDirectionUnavailable
-	}
-	if d.Outside != nil {
-		return i18n.Err("assistant-conversations.reporting_direction_supervisor")
-	}
-	return nil
+	seat, ok := s.activeSupervisor(ctx, id)
+	d, hasDir, loaded := s.directionSnapshot(ctx, id)
+	return convpins.ValidateSupervisorTarget(
+		id, ok && seat.IsSpace(), s.supervisionRoleOf(ctx, id).IsLeader(),
+		hasDir, loaded, d.Outside != nil, s.ordinarySideEligible(ctx, id), errDirectionUnavailable,
+	)
 }
 
 // supervises: conversation id may hand out tasks rather than being a worker: the main conversation or a leader.
@@ -104,7 +96,7 @@ func (s *Service) planTaskSupervisor(ctx context.Context, conversation string, t
 			return conversation, nil
 		}
 		supervisor, _ = s.defaultPlanSupervisor(ctx, conversation, "")
-		if task.Supervisor != "" && s.supervises(ctx, task.Supervisor) {
+		if task.Supervisor != "" && (s.supervises(ctx, task.Supervisor) || s.ordinarySideEligible(ctx, task.Supervisor)) {
 			supervisor = task.Supervisor
 		}
 	}
@@ -115,8 +107,8 @@ func (s *Service) planTaskSupervisor(ctx context.Context, conversation string, t
 	if !s.runtimeWithoutSupervisionPolicy(ctx, machine, supervisor) {
 		return supervisor, nil
 	}
-	if s.supervisionRoleOf(ctx, supervisor).IsLeader() {
-		// A lead that cannot receive supervision must not silently hand its work to main.
+	if s.supervisionRoleOf(ctx, supervisor).IsLeader() || task.Supervisor != "" && supervisor == task.Supervisor {
+		// An explicitly assigned supervisor or lead that cannot receive supervision must not silently hand its work to main.
 		return "", planInvalid{i18n.Err("assistant-conversations.supervision_reviewer_required")}
 	}
 	if !s.runtimeWithoutSupervisionPolicy(ctx, cfg.mainRouteMachine(), cfg.Main) {
@@ -141,8 +133,8 @@ func (s *Service) effectiveSupervisor(ctx context.Context, cfg Settings, t Todo)
 // plannedLead is the direction lead that handed out t with task_plan before the supervisor source was recorded: the
 // lead its saved plan task named, else the lead conversation it came from ("a task from conversation X", Origin).
 // "" when neither is a lead now.
-func (s *Service) plannedLead(ctx context.Context, t Todo) string {
-	if p, err := s.loadPlan(ctx, t.PlanID); err == nil {
+func (s *Service) plannedLead(ctx context.Context, t Todo, plans map[string]*TaskPlan) string {
+	if p := plans[t.PlanID]; p != nil {
 		for _, task := range p.Tasks {
 			if task.TodoID == t.ID && s.supervisionRoleOf(ctx, task.Supervisor).IsLeader() {
 				return task.Supervisor
@@ -165,17 +157,15 @@ func (s *Service) plannedLead(ctx context.Context, t Todo) string {
 // leaders' workers, explicit transfers and tasks other conversations planned keep their recorded supervisor.
 func (s *Service) backfillPlanSupervisors(ctx context.Context) {
 	cfg := s.settings(ctx)
-	todos := s.todosOf(ctx, "*")
+	todos := trackedTodoHeaders(&s.todos, func(t *Todo) bool { return t.Supervision != nil && !t.Supervision.assigned() })
+	plans, _ := loadTodoPlans(ctx, s, todos)
 	moved := map[string]map[string]bool{} // former supervisor → the tasks the lead took back
 	for _, t := range todos {
-		if t.Supervision == nil || t.Supervision.assigned() || t.PlanID == "" && t.Origin == "" {
-			continue
-		}
 		old := t.Supervision.Supervisor
 		if _, _, worker := parseLeaderRef(old); worker {
 			continue
 		}
-		lead := s.plannedLead(ctx, t)
+		lead := s.plannedLead(ctx, t, plans)
 		if lead == "" || t.PlanID == "" && old == lead && len(t.Agents) == 0 {
 			continue // a direction to-do with no Agent yet stays unmarked; no-plan Agent work still needs its source
 		}
@@ -296,10 +286,12 @@ func (s *Service) digestTo(ctx context.Context, cfg Settings, g superviseSignal)
 		!(g.Kind == sigDecide && g.Unreachable && g.Recipient != "" && g.To == cfg.Main) {
 		return s.effectiveSupervisor(ctx, cfg, t)
 	}
+	if s.independentFollowup(cfg, g) {
+		return cfg.BackgroundSupervisor
+	}
 	own := s.ownSupervisor(cfg)
 	if g.Kind == sigTodoReady || g.Kind == sigStaleTodo || g.Kind == sigParentCloseout || g.todoV2Wake() {
-		// These task wakes go to the owning supervisor conversation (Leader or Main chat),
-		// never to the background supervisor.
+		// Preserve explicit destinations for work outside independent follow-up.
 		if g.To != "" && g.To != cfg.BackgroundSupervisor {
 			return g.To
 		}
@@ -397,7 +389,7 @@ func (s *Service) digestConversation(ctx context.Context, cfg Settings, g superv
 		return to
 	}
 	if g.Kind == sigFailed || g.Kind == sigTodoReady || g.Kind == sigStaleTodo || g.Kind == sigParentCloseout || g.todoV2Wake() {
-		return cfg.Main // the background supervisor has no start remedies and does not receive these task wakes
+		return cfg.Main // a runtime fallback never delegates startup rights
 	}
 	own := s.runtimeSupervisorFallback(ctx, cfg)
 	s.logf("supervise: %s runs on a runtime that cannot take supervision policy: its signal goes to %s", short(to), short(own))
@@ -423,14 +415,14 @@ func askedIn(list []prompts.SuperviseEntry) bool {
 // why, and the option the leader recommends. The user's decision card goes out as for any needs_user. held marks a
 // decision that is still held for the briefing with no phone push or card (#33596), so the digest renders the
 // can-wait variant instead of saying a card was sent.
-func (s *Service) escalateToMain(ctx context.Context, by string, t Todo, round int, why, recommend string, held, heldTimeout bool) {
+func (s *Service) escalateToMain(ctx context.Context, by string, t Todo, round int, askedAt time.Time, why, recommend string, held, heldTimeout bool) {
 	seat, _ := s.activeSupervisor(ctx, by)
 	if s.privateSupervisor(ctx, seat.Space) {
 		why, recommend = sigEscalated, ""
 	} else if seat.IsSpace() {
 		why = "[space:" + seat.Space + "] " + why
 	}
-	s.signal(superviseSignal{Todo: t.ID, Kind: sigEscalated, RaisedBy: by, SpaceSlug: seat.Space, To: s.settings(ctx).Main, Held: held, HeldTimeout: heldTimeout, Key: fmt.Sprintf("needs_user@%d@%s", round, time.Now().UTC().Format(time.RFC3339Nano)),
+	s.signal(superviseSignal{Todo: t.ID, Kind: sigEscalated, DecisionAskedAt: askedAt, RaisedBy: by, SpaceSlug: seat.Space, To: s.settings(ctx).Main, Held: held, HeldTimeout: heldTimeout, Key: fmt.Sprintf("needs_user@%d@%s", round, time.Now().UTC().Format(time.RFC3339Nano)),
 		Detail: clip(oneLine(why), 200), Ask: clip(oneLine(recommend), 200)})
 }
 
@@ -497,6 +489,10 @@ func (s *Service) leadersChange(ctx context.Context, cfg Settings, in []string) 
 		if _, err := s.leaderList(ctx, s.settings(ctx), in); err != nil {
 			return "", fmt.Errorf("%w: validate the approved operation against current state: %v", approvalops.ErrNotApplied, err)
 		}
+		priorEnded := convpins.PriorEndedAt(before, list, func(id string) (time.Time, bool) {
+			d, known, ok := s.directionSnapshot(ctx, id)
+			return convpins.DerefTime(d.EndedAt), ok && known && d.EndedAt != nil
+		})
 		if _, err := s.updateProfile(ctx, func(v *Settings, write settings.ProfileEdit) error {
 			if !sameLeaders(v.Leaders, before) {
 				return fmt.Errorf("assistant.leaders changed after the card was shown, so nothing was saved: get it and set it again for a new card (%w)", approvalops.ErrStale)
@@ -504,22 +500,26 @@ func (s *Service) leadersChange(ctx context.Context, cfg Settings, in []string) 
 			if slices.Contains(list, v.Main) || slices.Contains(list, v.BackgroundSupervisor) {
 				return approvalops.ErrStale
 			}
-			if err := convpins.CheckLeaders(ctx, write, list, s.sameMachine, func(id string) string { return s.directionMachine(ctx, *v, id) }); err != nil {
+			if err := convpins.ApplyLeaders(ctx, write, &v.PinnedConversations, &v.AgentConversations, &v.Leaders, list, s.sameMachine, func(id string) string { return s.directionMachine(ctx, s.effective(ctx, *v), id) }); err != nil {
 				return fmt.Errorf("%w: %w", approvalops.ErrNotApplied, err)
 			}
-			v.Leaders = list
 			return nil
 		}, profileEditOptions{}); err != nil {
 			return "", err
 		}
 		// Removing a lead ends its direction: its open tasks go to main's supervision.
+		cctx := context.WithoutCancel(ctx)
 		handed := 0
 		for _, id := range before {
 			if !slices.Contains(list, id) {
 				s.preserveDirectionTitle(ctx, id)
-				handed += s.handBackDirectionTasks(context.WithoutCancel(ctx), id)
+				handed += s.handBackDirectionTasks(cctx, id)
 			}
 		}
+		convpins.PromoteAddedLeaders(cctx, before, list, priorEnded, func(ctx context.Context, id string) (time.Time, error) {
+			_, prev, err := s.recordPromotedDirection(ctx, id, s.directionMachine(ctx, s.settings(ctx), id), "", "")
+			return prev, err
+		}, short, s.directionTodoOps())
 		s.settingsChanged(ctx)
 		out := fmt.Sprintf("assistant.leaders is %q: a manually started Agent the owner explicitly puts under one keeps its ordinary "+
 			"supervision there. A direction lead supervises its own task_plan work, including failed starts, retry and review; "+
@@ -568,7 +568,7 @@ func (s *Service) leaderCandidateSession(ctx context.Context, cfg Settings, id s
 		if !ok || !c.Assistant || c.Archived || c.IsDeleted() {
 			return proto.Session{}, false
 		}
-		if c.Origin == OriginMeeting || isMeetingRoomCwd(c.Cwd) || s.isGuest(ctx, machine, id) {
+		if c.Origin == OriginMeeting || isMeetingRoomCwd(c.Cwd) || s.isGuest(ctx, machine, id) || isRouterSessionRestricted(ctx, s, id) {
 			return proto.Session{}, false
 		}
 		c.MachineID = cmp.Or(c.MachineID, machine)
@@ -580,7 +580,7 @@ func (s *Service) leaderCandidateSession(ctx context.Context, cfg Settings, id s
 	seen := map[string]bool{s.canonical(cfg.MachineID): true}
 	var others []string
 	if s.devs != nil {
-		for _, m := range s.strictFleetMachines() {
+		for _, m := range s.listFleetMachines(false) {
 			if m.ID != "" {
 				others = append(others, m.ID)
 			}
@@ -625,6 +625,9 @@ func (s *Service) leaderList(ctx context.Context, cfg Settings, in []string) ([]
 		if id == cfg.BackgroundSupervisor {
 			return nil, errors.New("the background supervisor is built in and follows up the tasks no leader supervises: a leader is another side conversation")
 		}
+		if err := checkNotRouterRole(ctx, s, id, "a direction leader"); err != nil {
+			return nil, err
+		}
 		if d := s.directionOf(id); d != nil && d.Outside != nil {
 			list = append(list, id) // a created conversationless direction survives whole-list edits
 			continue
@@ -639,7 +642,7 @@ func (s *Service) leaderList(ctx context.Context, cfg Settings, in []string) ([]
 		list = append(list, id)
 	}
 	if len(list) > leadersMost {
-		return nil, fmt.Errorf("at most %d leader conversations", leadersMost)
+		return nil, convpins.DirectionLimitError(leadersMost)
 	}
 	return list, nil
 }
@@ -652,26 +655,6 @@ func sameLeaders(a, b []string) bool {
 // endSessionCards ends the cards machine/session still waits on (cancelled in the history), as when its node goes away.
 // A caller that inspected particular cards before stopping the session can limit cancellation to those ids.
 func (s *Service) endSessionCards(machine, session string, only ...string) {
-	s.fleet.mu.Lock()
-	var ids []string
-	for id, p := range s.fleet.interactions {
-		if len(only) > 0 && !slices.Contains(only, id) {
-			continue
-		}
-		if p.ix.SessionID == session && s.sameMachine(p.ix.MachineID, machine) && (p.prepared != nil || !p.claimed) {
-			if p.prepared == nil {
-				p.claimed = true
-			}
-			ids = append(ids, id)
-		}
-	}
-	s.fleet.mu.Unlock()
-	s.larkModule().AskDetached(ids, resumeGrace)
-	for _, id := range ids {
-		if s.endPreparedByID(id, "cancelled", "The conversation that owned this approval ended; nothing changed.") {
-			continue
-		}
-		s.recordEnd(id, "cancelled", nil)
-		s.finishInteraction(id)
-	}
+	s.endCards(s.fleet.cards.EndSession(session, func(m string) bool { return s.sameMachine(m, machine) }, only), true,
+		"The conversation that owned this approval ended; nothing changed.")
 }

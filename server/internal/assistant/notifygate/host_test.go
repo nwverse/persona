@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The card sources and run lead the tests hand to New, as the root hands card_layers.go's and fleet_push.go's.
@@ -24,8 +25,9 @@ const (
 // answers set field by field. It records each conversation whose space the gate asked for, in order.
 type fakeHost struct {
 	*platformtest.FakeBase
-	sched *schedule.Component
-	quiet Quiet // the Service's low-distraction switch, as the root hands it to New
+	sched     *schedule.Component
+	schedOnly *scheduleOnly
+	quiet     Quiet // the Service's low-distraction switch, as the root hands it to New
 
 	mu            sync.Mutex
 	tracks        []fakeTrack       // the registry's tracks
@@ -39,21 +41,22 @@ type fakeHost struct {
 	supervisor    string
 	watching      map[string]bool   // session -> running an owner-created external watch's wake
 	taskOrigins   map[string]string // session -> the task it was opened for
-	consumed      map[string]bool   // owner quote tokens used up
+	quotes        Quotes
 }
 
 var _ Host = (*fakeHost)(nil)
 
 func newFakeHost(t *testing.T) *fakeHost {
+	sh := &scheduleOnly{items: map[string][]proto.Item{}}
 	return &fakeHost{
 		FakeBase:     platformtest.NewBase(t),
-		sched:        schedule.New(scheduleOnly{}),
+		sched:        schedule.New(sh),
+		schedOnly:    sh,
 		spaces:       map[string]string{},
 		spaceUnknown: map[string]bool{},
 		inbox:        map[string]bool{},
 		watching:     map[string]bool{},
 		taskOrigins:  map[string]string{},
-		consumed:     map[string]bool{},
 	}
 }
 
@@ -128,17 +131,9 @@ func (h *fakeHost) OwnerSubscribedExternalWatch(_ context.Context, _, session st
 	return h.watching[session]
 }
 
-func (h *fakeHost) QuoteConsumed(_ context.Context, token string, _ time.Time) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.consumed[token]
-}
+func (h *fakeHost) Quotes() *Quotes { return &h.quotes }
 
-func (h *fakeHost) consume(token string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.consumed[token] = true
-}
+func (h *fakeHost) consume(token string) { h.gate().useQuote(context.Background(), token, time.Now()) }
 
 func (h *fakeHost) Schedule() *schedule.Component { return h.sched }
 
@@ -159,13 +154,50 @@ func (h *fakeHost) Tracks(context.Context) []Track {
 }
 
 // scheduleOnly is the schedule's Host for the gate's tests: no store, so the schedule reads as its default routines,
-// which a test replaces. The gate reads only the schedule's tasks, live rounds and runs; any other method the embedded
-// nil Host would answer panics.
-type scheduleOnly struct{ schedule.Host }
+// which a test replaces. The gate reads only the schedule's tasks, live rounds, runs and last-turn items; any other
+// method the embedded nil Host would answer panics.
+type scheduleOnly struct {
+	schedule.Host
+	mu    sync.Mutex
+	items map[string][]proto.Item
+}
 
-func (scheduleOnly) Store() platform.Store { return nil }
+func (*scheduleOnly) Store() platform.Store { return nil }
 
-func (scheduleOnly) Lang(context.Context) i18n.Lang { return i18n.En }
+func (*scheduleOnly) Lang(context.Context) i18n.Lang { return i18n.En }
+
+func (h *scheduleOnly) LastTurnItems(_ context.Context, machine, session string) ([]proto.Item, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	items, ok := h.items[machine+"/"+session]
+	return append([]proto.Item(nil), items...), ok
+}
+
+// setBriefingTurn makes session on machine a verified scheduled briefing's own first turn at at, whose prompt
+// names the task label. An empty label disables the briefing turn.
+func (h *fakeHost) setBriefingTurn(machine, session string, at time.Time, label string, enabled bool) {
+	h.schedOnly.mu.Lock()
+	key := machine + "/" + session
+	if !enabled {
+		delete(h.schedOnly.items, key)
+		h.schedOnly.mu.Unlock()
+		h.sched.EndRound(machine, session, briefingTestTaskID)
+		return
+	}
+	h.schedOnly.items[key] = []proto.Item{{
+		Seq: 1, Role: "user", Kind: proto.KindText, Text: "scheduled briefing prompt",
+		Source: &proto.MessageSource{Kind: proto.SourcePatrol, Title: label}, TS: at,
+	}}
+	h.schedOnly.mu.Unlock()
+	task := schedule.Task{
+		ID: briefingTestTaskID, Title: label, Repeat: schedule.RepeatDaily, Enabled: true,
+		EveryRunNotice: true, RunMachineID: machine, RunSessionID: session,
+	}
+	task.NoticeGrant = task.NoticeBasis()
+	h.sched.NoteRound(machine, session, task.ID, "", at, task)
+}
+
+const briefingTestTaskID = "rt_briefing"
 
 // setTasks replaces the schedule's tasks and runs.
 func (h *fakeHost) setTasks(t *testing.T, tasks []schedule.Task, runs []schedule.ScheduleRun) {

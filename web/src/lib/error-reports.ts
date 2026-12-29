@@ -40,16 +40,19 @@ const truncate = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + "
 
 // The words of the hub's API paths; any other segment (a machine, session, item id, a name) becomes `:id`.
 const API_WORDS = new Set(
-  ("accounts agents archive assistant attach auth auto-upgrade before bind binding blob blocked botmux bots browser bulk catalog " +
-    "channels chats check claude-dirs close code comments computer config connectors contributions conversations convert create " +
-    "current data days decisions deploy diff dirs discover dismiss doc doctor documents done draft enabled engine error-reports " +
-    "events extensions file files find fix flags fork fresh fs full git health herdr history hub image import inbox info install " +
-    "interactions interrupt items kb kb-search lark launchers log login logout looks machines mail managers markets memory messages " +
-    "metrics missing model-config modes moments move mutes notify oauth owner pair pair-codes panes people personas pinned pins posts " +
-    "prefs prepare presets preview providers purposes queue quick quota raw reactions read reconnect refresh reject rename replies " +
-    "reply resolve restore retry rewind route run runs screen secrets seen send sessions settings show skills spaces split start " +
-    "status step suggestion tabs task-plans tasks thread thumb today todos token tokens translate trash tree triage ui unarchive " +
-    "update upgrade upgrades usage windows workspace-board workspaces worktree").split(" "),
+  ("accept accounts agents agy-profiles ai-search archive assistant attach auth auto-upgrade before bind binding blob blocked " +
+    "board bookings botmux bots browser bulk catalog channels chats check claude-dirs close code comments computer config " +
+    "connectors contributions conversations convert create current data days decisions deliverables deploy diff directions dirs " +
+    "discover dismiss display-settings doc doctor documents done draft enabled engine error-reports events extensions feed file " +
+    "files find fix flags fork fresh from-inbox fs full git handoff health herdr history hub image import inbox info install " +
+    "interactions interrupt items join kb kb-search lark launchers log login logout looks machines mail managers markets meetings " +
+    "memory merge messages metrics missing mode-changes model-config model-roles modes modules moments move mutes notifications " +
+    "notify oauth owner pair pair-codes panes people personal-todos personas pinned pins posts prefs prepare presets preview " +
+    "projects providers purposes queue quick quota quotas raw reactions read reconnect recordings refresh reject rename replies " +
+    "reply resolve restore retry revision rewind route run runs screen search secrets seen segments send sessions settings show " +
+    "skills spaces split start stats status step stop suggestion swarm tabs task-plans task-workspace tasks thread thumb today " +
+    "todo todos token tokens translate trash tree triage ui unarchive upcoming update upgrade upgrades usage windows " +
+    "workspace-board workspaces worktree write-approval").split(" "),
 );
 
 /** An API path as a pattern: no query, every segment that isn't one of the API's own words `:id`. */
@@ -495,6 +498,20 @@ function safeString(v: unknown): string {
 
 let reporter: ErrorReporter | null = null;
 
+/** Where the page's errors go instead while the Sentry SDK runs (lib/sentry/sentry-start.ts): reported there once, and
+ *  not to the server's error reports. A frozen page is still reported here: the SDK has no such report. */
+export interface SdkReporter {
+  capture(error: unknown, how: { mechanism?: string; level?: "fatal" | "error" | "warning"; componentStack?: string | null }): void;
+  crumb(category: string, message: string, level: "info" | "warning"): void;
+}
+
+let sdk: SdkReporter | null = null;
+
+/** The Sentry SDK takes the page's errors from now on (null: the error reports take them again). */
+export function setSdkReporter(r: SdkReporter | null) {
+  sdk = r;
+}
+
 // The page's calls (lib/error-hook.ts, which the first screen carries instead of this module, #23420): they reach the
 // reporter once it has started and can take the errors buffered during startup.
 const pageSink: ErrorSink = {
@@ -509,10 +526,12 @@ const pageSink: ErrorSink = {
     reporter.breadcrumb("http", `${method.toUpperCase()} ${pattern} ${status || "network"}`, status >= 500 || status === 0 ? "error" : "warning");
   },
   boundary(error, boundary, chunk, componentStack) {
-    reporter?.capture(error, { level: chunk ? "warning" : "fatal", mechanism: boundary, componentStack });
+    if (sdk) sdk.capture(error, { level: chunk ? "warning" : "fatal", mechanism: boundary, componentStack });
+    else reporter?.capture(error, { level: chunk ? "warning" : "fatal", mechanism: boundary, componentStack });
   },
-  error(error, mechanism) {
-    reporter?.capture(error, { mechanism });
+  error(error, mechanism, level) {
+    if (sdk) sdk.capture(error, { mechanism, level });
+    else reporter?.capture(error, { mechanism, level });
   },
   pathPattern,
 };
@@ -521,6 +540,7 @@ export { navigationCrumb, reportBoundary, reportError, requestCrumb } from "./er
 /** Breadcrumb: one of the page's operations ended (lib/rum/rum.ts), by its name and how. */
 export function opCrumb(name: string, status: string) {
   reporter?.breadcrumb("ui.op", `${name} ${status}`, status === "failed" ? "warning" : "info");
+  sdk?.crumb("ui.op", `${name} ${status}`, status === "failed" ? "warning" : "info");
 }
 
 let operationContext: (() => Record<string, string> | null) | null = null;

@@ -268,7 +268,7 @@ func wireSamples(t *testing.T) map[string][]wireSample {
 			"/sessions/1/model_pick/effort": "high", "/sessions/1/pending_switch": nil},
 		"server/internal/proto/session.go: PendingSwitch, ModelPick", "docs/protocol/protocol.md: Switching a running Agent to another provider")
 	add("sessions", "sessions_summary_model_pick", "摘要行保留 model_pick，省略启动器和等待中的切换。", "sessions",
-		httpJSON(map[string]any{"sessions": []sessionlist.RuntimeRowSummary{sessionlist.RuntimeSummary(switching), sessionlist.RuntimeSummary(picked)}}),
+		httpJSON(map[string]any{"sessions": []any{sessionlist.RuntimeSummary(switching), sessionlist.RuntimeSummary(picked)}}),
 		map[string]any{"/sessions/0/waiting": false, "/sessions/0/launcher": nil, "/sessions/0/pending_switch": nil, "/sessions/0/model": "example-model",
 			"/sessions/1/model_pick/launcher": "work", "/sessions/1/model_pick/effort": "high", "/sessions/1/launcher": nil},
 		"server/internal/sessionlist/runtime_summary.go: RuntimeSummary", "docs/protocol/protocol.md: Summary rows")
@@ -399,7 +399,7 @@ func wireSamples(t *testing.T) map[string][]wireSample {
 		"server/internal/transcript/transcript.go: ParseLine", "server/internal/proto/item.go: TurnDuration", "apple/Shared/Models.swift: ItemKind.init")
 	durationClient := &client{out: make(chan []byte, 1), subs: map[[2]string]bool{{"m1", "s1"}: true}}
 	durationHub := &Hub{clients: map[*client]struct{}{durationClient: {}}}
-	durationHub.itemsToSubscribers("m1", "s1", durations, itemSpan{History: "history_example"}, false)
+	durationHub.itemsToSubscribers("m1", "s1", durations, itemSpan{History: "history_example"}, false, false)
 	add("item_events", "items_live_recorded_turn_duration", "轮次耗时沿用订阅 items 事件，不新增事件或顶层字段。", "event", wireReceive(t, durationClient),
 		map[string]any{"/type": "items", "/items/0/id": "duration_example#0"},
 		"server/internal/hub/http.go: Hub.itemsToSubscribers", "apple/Shared/LiveConnection.swift: ServerEvent.decode")
@@ -524,7 +524,7 @@ func wireSamples(t *testing.T) map[string][]wireSample {
 
 	inboxLark := assistant.InboxItem{ID: "lark:feed_example:10", Source: "lark", Kind: assistant.KindMention, Account: "feishu", AccountName: "飞书", Title: "示例讨论", Sender: "小王", Preview: "请确认示例。", Count: 1, StartedAt: now, UpdatedAt: now, Tier: assistant.TierAction, Lark: &assistant.InboxLark{FeedID: "feed_example", IsGroup: true, StartPosition: "10", MentionPosition: "10"}, Context: "仅详情展示的示例内容", Last: "10", TriagedAt: "10", Agent: &assistant.InboxAgent{State: "drafted", MachineID: "m1", SessionID: "s1", Draft: "已收到示例。"}}
 	inboxMail := assistant.InboxItem{ID: "mail:account_example:thread_example:11", Source: "mail", Kind: assistant.KindMail, Account: "account_example", AccountName: "user@example.com", Title: "示例邮件", Preview: "示例已确认。", Count: 1, StartedAt: now, UpdatedAt: now, DoneAt: &now, DoneBy: "user", Read: true, Mail: &assistant.InboxMail{AccountID: "account_example", Mailbox: "INBOX", UIDs: []uint32{11}, MessageID: "message_example", From: assistant.MailAddress{Name: "小王", Email: "sender@example.com"}, Thread: "thread_example", Direct: true}}
-	add("inbox", "inbox_list", "收件箱列表包含飞书和邮件条目，并移除内部上下文。", "inbox", httpJSON(map[string]any{"items": []assistant.InboxItem{inboxLark.Listed(), inboxMail.Listed()}}), map[string]any{"/items/0/source": "lark", "/items/0/context": nil, "/items/0/agent/draft": "已收到示例。", "/items/1/source": "mail", "/items/1/mail/uids/0": 11, "/items/1/done_by": "user"}, "server/internal/assistant/inbox.go: InboxItem.listed", "server/internal/assistant/inbox_api.go: Service.inboxRoutes", "apple/Shared/InboxModels.swift: InboxItem")
+	add("inbox", "inbox_list", "收件箱列表包含飞书和邮件条目，并移除内部上下文。", "inbox", httpJSON(map[string]any{"items": []assistant.InboxItem{inboxLark.Listed(), inboxMail.Listed()}}), map[string]any{"/items/0/source": "lark", "/items/0/context": nil, "/items/0/agent/draft": "已收到示例。", "/items/1/source": "mail", "/items/1/mail/uids/0": 11, "/items/1/done_by": "user"}, "server/internal/assistant/inbox/record/item.go: InboxItem.Listed", "server/internal/assistant/inbox_api.go: Service.inboxRoutes", "apple/Shared/InboxModels.swift: InboxItem")
 	wireInboxEveryBlock(t, add, httpJSON, now)
 	wireFeed(t, add, httpJSON, now)
 	wireErrors(t, add)
@@ -599,10 +599,10 @@ func wireItemEvents(t *testing.T, add wireAdder, now time.Time, items []proto.It
 	from, to := 0, 8
 	c := &client{out: make(chan []byte, 1), subs: map[[2]string]bool{{"m1", "s1"}: true}, lazy: true}
 	h := &Hub{clients: map[*client]struct{}{c: {}}}
-	h.itemsToSubscribers("m1", "s1", items, itemSpan{History: "history_example", FromSeq: &from, ToSeq: &to}, false)
+	h.itemsToSubscribers("m1", "s1", items, itemSpan{History: "history_example", FromSeq: &from, ToSeq: &to}, false, false)
 	add("item_events", "items_live_lazy", "实时事件保留起点零值，并按订阅要求移除图片数据。", "event", wireReceive(t, c), map[string]any{"/type": "items", "/from_seq": 0, "/to_seq": 8, "/backlog": false, "/has_more": nil, "/more_after": false, "/items/1/image/lazy": true, "/items/1/image/data": ""}, "server/internal/hub/http.go: Hub.itemsToSubscribers", "apple/Shared/LiveConnection.swift: ServerEvent.decode")
 	from, to = 8, 10
-	h.itemsToSubscribers("m1", "s1", nil, itemSpan{History: "history_example", FromSeq: &from, ToSeq: &to}, false)
+	h.itemsToSubscribers("m1", "s1", nil, itemSpan{History: "history_example", FromSeq: &from, ToSeq: &to}, false, false)
 	add("item_events", "items_empty_advance", "没有内容块的行仍发送空数组和连续性范围。", "event", wireReceive(t, c), map[string]any{"/items": []any{}, "/from_seq": 8, "/to_seq": 10}, "server/internal/hub/http.go: Hub.itemsToSubscribers", "docs/protocol/protocol.md: items 的连续性", "apple/Shared/LiveConnection.swift: ServerEvent.decode")
 	for _, scenario := range []string{"latest", "catchup", "capped"} {
 		calls := 0

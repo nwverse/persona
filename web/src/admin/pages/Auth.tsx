@@ -1,13 +1,14 @@
 // First visit (set the admin password) and sign-in (docs/operations/admin.md "Admin password and sessions").
 import { t } from "../../i18n";
 import { tRich } from "../../i18n/rich";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button, EASE } from "../../ui/atoms";
 import { adminApi, AdminError, errorText, setCsrf } from "../api";
 import { setupCodeFromHash, setupRequest, withoutSetupCode } from "../logic";
 import { AdminIcon } from "../icons";
 import type { AdminState } from "../types";
 import { Field } from "../parts";
+import { signInWithAdminSecurityKey, webAuthnBrowserSupported } from "../webauthn";
 
 function Frame({ title, subtitle, children, hubName }: { title: string; subtitle: React.ReactNode; children: React.ReactNode; hubName?: string }) {
   return (
@@ -39,6 +40,15 @@ export function Setup({ state, onDone }: { state: AdminState; onDone: (s: AdminS
   const [code, setCode] = useState(fromLink);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const mountedRef = useRef(true);
+  const busyRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      busyRef.current = false;
+    };
+  }, []);
   const needCode = Boolean(state.setup_code_required);
   useEffect(() => {
     if (!fromLink) return;
@@ -64,18 +74,22 @@ export function Setup({ state, onDone }: { state: AdminState; onDone: (s: AdminS
   const mismatch = again.length > 0 && again !== pw;
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (short || mismatch || !pw || (needCode && !code.trim())) return;
+    if (busyRef.current || !mountedRef.current || short || mismatch || !pw || (needCode && !code.trim())) return;
+    busyRef.current = true;
     setBusy(true);
     setError("");
     try {
       const s = await adminApi<AdminState>("/setup", "POST", setupRequest(pw, code, needCode));
+      if (!mountedRef.current) return;
       setCsrf(s.csrf);
       onDone(s);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(errorText(err));
       if (err instanceof AdminError && err.code === "already_set") onDone({ ...state, password_set: true });
     } finally {
-      setBusy(false);
+      busyRef.current = false;
+      if (mountedRef.current) setBusy(false);
     }
   };
   return (
@@ -125,21 +139,58 @@ export function Setup({ state, onDone }: { state: AdminState; onDone: (s: AdminS
 export function Login({ state, onDone, notice }: { state: AdminState; onDone: (s: AdminState) => void; notice?: string }) {
   const [pw, setPw] = useState("");
   const [busy, setBusy] = useState(false);
+  const [keyBusy, setKeyBusy] = useState(false);
   const [error, setError] = useState(notice ?? "");
+  const mountedRef = useRef(true);
+  const busyRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      busyRef.current = false;
+    };
+  }, []);
+  const canUseSecurityKey = Boolean(state.webauthn_supported && (state.webauthn_count ?? 0) > 0 && webAuthnBrowserSupported());
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!pw) return;
+    if (busyRef.current || !mountedRef.current || !pw || keyBusy) return;
+    busyRef.current = true;
     setBusy(true);
     setError("");
     try {
       const s = await adminApi<AdminState>("/login", "POST", { password: pw });
+      if (!mountedRef.current) return;
       setCsrf(s.csrf);
       onDone(s);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(errorText(err));
       setPw("");
     } finally {
-      setBusy(false);
+      busyRef.current = false;
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+  const signInWithKey = async () => {
+    if (busyRef.current || !mountedRef.current || busy || keyBusy) return;
+    busyRef.current = true;
+    setKeyBusy(true);
+    setError("");
+    try {
+      const s = await signInWithAdminSecurityKey();
+      if (!mountedRef.current) return;
+      setCsrf(s.csrf);
+      onDone(s);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof DOMException && err.name === "NotAllowedError") {
+        setError(t("admin-pages-auth.webauthn_cancelled"));
+      } else {
+        setError(errorText(err));
+      }
+    } finally {
+      busyRef.current = false;
+      if (mountedRef.current) setKeyBusy(false);
     }
   };
   return (
@@ -158,9 +209,15 @@ export function Login({ state, onDone, notice }: { state: AdminState; onDone: (s
             className="min-w-0 flex-1 bg-transparent text-meta text-ink outline-none placeholder:text-ink-3"
           />
         </label>
-        <Button type="submit" tone="primary" busy={busy} disabled={!pw} className="mt-1.5 h-9 w-full">
+        <Button type="submit" tone="primary" busy={busy} disabled={!pw || keyBusy} className="mt-1.5 h-9 w-full">
           {t("admin-pages-auth.sign_in")}
         </Button>
+        {canUseSecurityKey && (
+          <Button type="button" tone="quiet" busy={keyBusy} disabled={busy} onClick={signInWithKey} className="mt-1.5 h-9 w-full">
+            <AdminIcon name="key" size={13} />
+            {t("admin-pages-auth.sign_in_webauthn")}
+          </Button>
+        )}
       </form>
       <p className="mt-3 min-h-5 text-center text-tree-row text-red" role="alert">
         {error}

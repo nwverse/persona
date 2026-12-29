@@ -1,11 +1,16 @@
 package hub
 
 import (
+	"context"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth/healthstatus"
+	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -25,6 +30,7 @@ type wsHello struct {
 	ExpiresAt         string                            `json:"expires_at,omitempty"`
 	Features          []string                          `json:"features"`
 	FP                string                            `json:"fp"`
+	FPNext            string                            `json:"fp_next,omitempty"`
 	HubID             string                            `json:"hub_id"`
 	HubName           string                            `json:"hub_name"`
 	ImageLimits       proto.ImageLimitsTable            `json:"image_limits"`
@@ -54,39 +60,36 @@ type wsStreamHello struct {
 	Resumed     bool   `json:"resumed"`
 }
 
-// healthCenter is the primary hub reported by a mesh member on GET /api/v1/health.
-type healthCenter struct {
-	HubID string `json:"hub_id"`
-}
-
 // health answers GET /api/v1/health, the one route without authentication.
 func (h *Hub) health(w http.ResponseWriter, r *http.Request) {
 	h.healthWithSource(w, r, h.sourceOf)
 }
 
 func (h *Hub) healthWithSource(w http.ResponseWriter, r *http.Request, sourceOf func(*http.Request) source) {
-	port, fp := h.tlsPin()
-	response := map[string]any{"ok": true, "hub_id": h.hubID(), "hub_name": h.hubName(), "tls_port": port, "fp": fp}
-	if center := h.centerID(); center != "" && center != h.hubID() {
-		response["center"] = healthCenter{HubID: center}
+	port, fp, fpNext := h.tlsPins()
+	healthstatus.Write(w, r, sourceOf(r) == sourcePublic, healthstatus.NewMetadata(
+		h.hubID(), h.hubName(), h.peerComponent().CenterID(), port, fp, fpNext, h.version, h.healthMon.features.Soon(h.defaultOwnerOrErr, h.features), h.build, h.upd == nil || h.upd.IsConfirmed(),
+	), h.authorizeHealthStatus, func(r *http.Request, proof, tok, manager string) bool {
+		return h.extensionProof(r, proof, tok, manager) == proofOK
+	}, h.managerCaller(assistantwire.AssistantID))
+}
+
+func (h *Hub) authorizeHealthStatus(ctx context.Context, tok string) (healthstatus.Principal, bool) {
+	p, ok := h.authenticate(ctx, tok)
+	switch p.Role {
+	case roleFull, roleAnswer, roleScoped, roleExtension:
+	case roleReadOnly:
+		ok = ok && h.readOnlyPrincipalAllowed(p.Kind)
+	default:
+		ok = false
 	}
-	if sourceOf(r) != sourcePublic {
-		response["version"], response["features"] = h.version, h.features()
-		response["channel"], response["build"] = h.build.Channel, h.build.Number
-		// The commit it was built from ("-dirty" after it with changes not committed; "" when the build did not say):
-		// a task is deployed only once this contains its PR's merge commit (assistant deploy_check.go, #3205).
-		response["commit"] = h.build.Commit
-		response["protocol"], response["min_app_build"] = proto.Protocol, proto.MinAppBuild
-		response["min_client_protocol"] = proto.MinClientProtocol
-		response["update"] = map[string]any{"confirmed": h.upd == nil || h.upd.isConfirmed()} // the watchdog waits for this
-	}
-	writeJSON(w, response)
+	return healthstatus.NewPrincipal(p.ID, p.Role == roleExtension, p.Manager), ok
 }
 
 // hello is the first message on every WebSocket. Fields added here must not reuse a key the iOS app decodes with a
 // different type (its LiveConnection Envelope), or the whole hello is dropped there (hub-changes.md 1.2).
 func (h *Hub) hello() wsHello {
-	port, fp := h.tlsPin()
+	port, fp, fpNext := h.tlsPins()
 	out := wsHello{
 		Type:          "hello",
 		ServerVersion: h.version,
@@ -107,9 +110,10 @@ func (h *Hub) hello() wsHello {
 		Endpoints:         h.endpointList(),
 		TLSPort:           port,
 		FP:                fp,
+		FPNext:            fpNext,
 		// The hubs of this hub's mesh group, itself included (docs/archive/operations/plan-hub-mesh.md 2.6): only after authentication.
 		Mesh: wsHelloMesh{Hubs: h.meshHubs()},
-		// Push grading switch (hub.ln_mode / push_grading): synced on hello and on switch toggles.
+		// Push grading switch synced on hello and on switch toggles.
 		PushGrading: h.push.pushGradingOn(),
 		// the user's language (feature locale, locale.go)
 		Locale: string(h.userLang()),
@@ -121,22 +125,52 @@ func (h *Hub) hello() wsHello {
 	if h.cfg == nil {
 		return out
 	}
-	if u := strings.TrimRight(strings.TrimSpace(h.cfg.PublicURL), "/"); u != "" {
-		out.PublicURL = u
-	}
+	out.PublicURL = strings.TrimRight(strings.TrimSpace(h.cfg.PublicURL), "/")
 	if so := h.sandboxOrigin(); so != "" {
 		out.SandboxOrigin = so
 	}
 	return out
 }
 
+// featuresFor is what a client of role is told of the hub's features, in its hello and in every features_changed.
+func (h *Hub) featuresFor(role string, features []string) ([]string, assistantwire.UIPlacementOwnerRef) {
+	if role != roleFull {
+		return features, assistantwire.UIPlacementOwnerRef{}
+	}
+	return append(slices.Clip(features), featureDevicePrefs), h.publicUIPlacementOwner()
+}
+
+// featuresChanged is called when features() may answer differently, and when a client starts to listen: its hello was
+// written before that. Not in the event log: an app that reconnects gets a new hello.
+func (h *Hub) featuresChanged() { h.bus.features.Changed(h.pushFeatures) }
+
+// pushFeatures runs one at a time and after its clients' hellos, so it alone uses their told. False: the default manager
+// could not be read, the list would lack its features, and the clients keep the one they have until the next try.
+func (h *Hub) pushFeatures() bool {
+	h.mu.Lock()
+	to := slices.DeleteFunc(slices.Collect(maps.Keys(h.clients)), func(c *client) bool {
+		return c.role == roleScoped || c.role == roleExtension || !c.wants(taskcaps.FeaturesChanged) // no features in their hello
+	})
+	h.mu.Unlock()
+	if len(to) == 0 {
+		return true
+	}
+	features := healthstatus.GoodList(h.defaultOwnerOrErr, h.features)
+	if features == nil {
+		return false
+	}
+	for _, c := range to {
+		if b := c.told.Update(h.featuresFor(c.role, features)); b != nil {
+			c.queue(b)
+		}
+	}
+	return true
+}
+
 // helloFor returns hello populated with optional read-only session metadata for roleReadOnly connections.
 func (h *Hub) helloFor(who principal) wsHello {
 	out := h.hello()
-	if who.Role == roleFull {
-		out.Features = append(out.Features, featureDevicePrefs)
-		out.UIPlacementsOwner = h.publicUIPlacementOwner()
-	}
+	out.Features, out.UIPlacementsOwner = h.featuresFor(who.Role, out.Features)
 	out.NotifyReplay = ringable(who.ID) && who.Role != roleScoped && who.Role != roleReadOnly && !h.push.routed(who.ID)
 	if who.Role == roleReadOnly {
 		out.ReadOnly = true

@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -22,7 +23,7 @@ func workerManager(t *testing.T, store assistant.Store) (*assistant.Service, fun
 	t.Helper()
 	hub := newStaleAcceptHub(t, `{"verdict":"done","reason":"complete"}`)
 	hub.setSessions("box", proto.Session{MachineID: "box", SessionID: "leader01", Cwd: "/reports", Agent: "claude", Status: proto.StatusIdle}, proto.Session{MachineID: "box", SessionID: "prior001", Cwd: "/other", Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking})
-	s := assistant.New(assistant.Options{Hub: hub, Devices: &staleAcceptDevices{Devices: devices.New(devices.Options{}), hub: hub}, Store: func() assistant.Store { return store }, Logf: func(string, ...any) {}})
+	s := newService(assistant.Options{Hub: hub, Devices: &staleAcceptDevices{Devices: devices.New(devices.Options{}), hub: hub}, Store: func() assistant.Store { return store }, Logf: func(string, ...any) {}})
 	t.Cleanup(s.Close)
 	return s, func() int { hub.mu.Lock(); defer hub.mu.Unlock(); return len(hub.starts) }
 }
@@ -48,7 +49,7 @@ func TestWorkerAdmissionRejectedRetry(t *testing.T) {
 		mustSeedSetting(t, err)
 		return r
 	}
-	task["distinct_from"] = []assistant.TaskDistinctFrom{{TodoID: "todo_prior"}}
+	task["distinct_from"] = []briefs.TaskDistinctFrom{{TodoID: "todo_prior"}}
 	if err := dispatch(); err == nil || !strings.Contains(err.Error(), "nonempty reason") || len(rows()) != 0 {
 		t.Fatalf("early rejection: %v, plans=%d", err, len(rows()))
 	}
@@ -65,7 +66,7 @@ func TestWorkerAdmissionRejectedRetry(t *testing.T) {
 	if starts() != 0 {
 		t.Fatal("rejection started a worker")
 	}
-	task["distinct_from"] = []assistant.TaskDistinctFrom{{TodoID: "todo_prior", Reason: "A separate December report in its own directory"}}
+	task["distinct_from"] = []briefs.TaskDistinctFrom{{TodoID: "todo_prior", Reason: "A separate December report in its own directory"}}
 	if err := dispatch(); err != nil {
 		t.Fatal(err)
 	}

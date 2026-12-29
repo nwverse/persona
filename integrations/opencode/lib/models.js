@@ -42,7 +42,7 @@ export function stripJsonc(text) {
   let out = ''
   let inString = false
   let escaped = false
-  let i = 0
+  let i = text.startsWith('\uFEFF') ? 1 : 0
   while (i < text.length) {
     const ch = text[i]
     const next = text[i + 1]
@@ -168,6 +168,34 @@ function hasStructuredModelMetadata(list) {
   return Array.isArray(list) && list.some((m) => Boolean(m?.variants || m?.limit))
 }
 
+function extractProviderAndModel(rawProviderID, rawModelId, rawItemId) {
+  let providerID = rawProviderID
+  let id = rawModelId || rawItemId
+  if (!id) return { providerID: '', id: '' }
+  if (!providerID) {
+    const splitFromItem = splitModelId(rawItemId)
+    const splitFromModel = splitModelId(rawModelId)
+    if (rawModelId && rawItemId && splitFromModel.providerID &&
+        (rawModelId === `${splitFromModel.providerID}/${rawItemId}` || rawModelId === `${splitFromModel.providerID}:${rawItemId}`)) {
+      providerID = splitFromModel.providerID
+      id = rawItemId
+    } else if (splitFromItem.providerID && splitFromItem.modelID) {
+      providerID = splitFromItem.providerID
+      id = rawModelId
+        ? (rawModelId.startsWith(`${providerID}/`) || rawModelId.startsWith(`${providerID}:`)
+          ? rawModelId.slice(providerID.length + 1)
+          : rawModelId)
+        : splitFromItem.modelID
+    } else if (splitFromModel.providerID && splitFromModel.modelID) {
+      providerID = splitFromModel.providerID
+      id = splitFromModel.modelID
+    }
+  } else if (id.startsWith(`${providerID}/`) || id.startsWith(`${providerID}:`)) {
+    id = id.slice(providerID.length + 1)
+  }
+  return { providerID, id }
+}
+
 /**
  * Parse JSON output of `opencode api model.list` (top-level array or `{ data: [...] }`).
  * Strictly allowlists non-sensitive model metadata and drops fields such as `settings.apiKey`.
@@ -187,22 +215,8 @@ export function parseApiModels(stdout) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue
     const rawModelId = typeof item.modelID === 'string' ? item.modelID.trim() : ''
     const rawItemId = typeof item.id === 'string' ? item.id.trim() : ''
-    let providerID = typeof item.providerID === 'string' ? item.providerID.trim() : ''
-    let id = rawModelId || rawItemId
-    if (!id) continue
-    if (!providerID) {
-      const splitFromModel = splitModelId(id)
-      const splitFromItem = splitModelId(rawItemId)
-      if (splitFromModel.providerID && splitFromModel.modelID) {
-        providerID = splitFromModel.providerID
-        id = splitFromModel.modelID
-      } else if (splitFromItem.providerID) {
-        providerID = splitFromItem.providerID
-        if (!rawModelId && splitFromItem.modelID) id = splitFromItem.modelID
-      }
-    } else if (id.startsWith(`${providerID}/`)) {
-      id = id.slice(providerID.length + 1)
-    }
+    const rawProviderID = typeof item.providerID === 'string' ? item.providerID.trim() : ''
+    const { providerID, id } = extractProviderAndModel(rawProviderID, rawModelId, rawItemId)
     if (!id) continue
     const limit = sanitizeLimit(item.limit)
     const variants = sanitizeVariants(item.variants)
@@ -230,7 +244,7 @@ export function parseCliModels(stdout) {
   while (i < lines.length) {
     const line = lines[i].trim()
     i++
-    if (!line || line.startsWith('{') || line.startsWith('}') || !line.includes('/')) continue
+    if (!line || line.startsWith('{') || line.startsWith('}') || !line.includes('/') || /\s/.test(line) || line.includes('://')) continue
     // Peek for a verbose JSON object starting on the next non-empty line.
     let j = i
     while (j < lines.length && !lines[j].trim()) j++
@@ -255,24 +269,28 @@ export function parseCliModels(stdout) {
         j++
         if (depth <= 0) break
       }
-      i = j
-      try {
-        const obj = JSON.parse(chunk.join('\n'))
-        const { providerID, modelID } = splitModelId(line)
-        const limit = sanitizeLimit(obj.limit)
-        const variants = sanitizeVariants(obj.variants)
-        out.push({
-          providerID: obj.providerID || providerID,
-          id: obj.modelID || obj.id || modelID,
-          name: obj.name || modelID,
-          status: obj.status,
-          enabled: obj.enabled,
-          limit,
-          variants,
-        })
-        continue
-      } catch {
-        // fall through to plain header entry
+      if (depth === 0) {
+        try {
+          const obj = JSON.parse(chunk.join('\n'))
+          if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+            i = j
+            const { providerID, modelID } = splitModelId(line)
+            const limit = sanitizeLimit(obj.limit)
+            const variants = sanitizeVariants(obj.variants)
+            out.push({
+              providerID: obj.providerID || providerID,
+              id: obj.modelID || obj.id || modelID,
+              name: obj.name || modelID,
+              status: obj.status,
+              enabled: obj.enabled,
+              limit,
+              variants,
+            })
+            continue
+          }
+        } catch {
+          // fall through to plain header entry without discarding subsequent models
+        }
       }
     }
     const { providerID, modelID } = splitModelId(line)
@@ -338,14 +356,8 @@ export function normalizeModels(rawList, defaultModel = '') {
     if (m.enabled === false) continue
     const rawModelId = typeof m.modelID === 'string' ? m.modelID.trim() : ''
     const rawItemId = typeof m.id === 'string' ? m.id.trim() : ''
-    let providerID = typeof m.providerID === 'string' ? m.providerID.trim() : ''
-    let rawId = rawModelId || rawItemId
-    if (!providerID && rawItemId && !rawId.includes('/')) {
-      const split = splitModelId(rawItemId)
-      if (split.providerID) providerID = split.providerID
-    } else if (providerID && rawId.startsWith(`${providerID}/`)) {
-      rawId = rawId.slice(providerID.length + 1)
-    }
+    const rawProviderID = typeof m.providerID === 'string' ? m.providerID.trim() : ''
+    const { providerID, id: rawId } = extractProviderAndModel(rawProviderID, rawModelId, rawItemId)
     const qualified = typeof m.qualifiedId === 'string' && m.qualifiedId.trim()
       ? m.qualifiedId.trim()
       : qualifyModelId(providerID, rawId)
@@ -370,7 +382,9 @@ export function normalizeModels(rawList, defaultModel = '') {
   }
 
   if (wantDefault !== '') {
-    const exactMatch = (e) => e.id === wantDefault || (e._providerID && `${e._providerID}:${e._rawId}` === wantDefault)
+    const exactMatch = (e) => e.id === wantDefault || (
+      e._providerID && (`${e._providerID}/${e._rawId}` === wantDefault || `${e._providerID}:${e._rawId}` === wantDefault)
+    )
     const chosen = entries.find((e) => !e._deprecated && exactMatch(e))
       ?? entries.find(exactMatch)
       ?? entries.find((e) => !e._deprecated && e._rawId === wantDefault)
@@ -415,7 +429,8 @@ export function resolveModel(input, catalog = []) {
   const split = splitModelId(raw)
   if (split.providerID && split.modelID) {
     const canonical = `${split.providerID}/${split.modelID}`
-    const match = list.find((m) => m.id === canonical)
+    const colonForm = `${split.providerID}:${split.modelID}`
+    const match = list.find((m) => m.id === canonical || m.id === colonForm)
     if (match) {
       const s = splitModelId(match.id)
       return { id: match.id, providerID: s.providerID, modelID: s.modelID }
@@ -470,7 +485,7 @@ export function buildLauncher({ name = 'opencode', displayName = 'opencode', mod
  */
 export async function discoverCliModels({ bin = 'opencode', env = process.env, timeoutMs = DEFAULT_CLI_TIMEOUT_MS, signal } = {}) {
   const run = (args) => new Promise((resolve, reject) => {
-    execFile(bin, args, { env, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, signal }, (err, stdout, stderr) => {
+    execFile(bin, args, { env, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, signal, windowsHide: true }, (err, stdout, stderr) => {
       if (err) {
         const msg = String(stderr || err.message || err).trim()
         reject(new Error(msg || `${bin} ${args.join(' ')} failed`))

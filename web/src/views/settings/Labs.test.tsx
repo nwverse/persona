@@ -5,30 +5,29 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { registerModule, resetModulesForTest } from "../../core/module-host";
+import { connectModuleHub, registerModule, resetModulesForTest } from "../../core/module-host";
 import { forgetModuleSwitches } from "../../core/module-switch";
 import { t } from "../../i18n";
 import { allTypes } from "../../lib/configuration/fixtures/shared";
 import type { ConfigurationUpdate } from "../../lib/configuration/contract";
-import { TERMINAL_LOCAL_OUTPUT_KEY, terminalLocalOutputEnabled } from "../../lib/labs";
+import { TERMINAL_LOCAL_OUTPUT_KEY, terminalLocalOutputEnabled } from "../../lib/terminal-output-preference";
 import { chooseManager, MANAGER_HEADER, resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
-import { HEALTH_DASHBOARD_KEY } from "../../lib/labs-health-dashboard";
-import { HEALTH_WORKSPACE_KEY } from "../../lib/labs-health-workspace";
-import { resetRoster } from "../../lib/managers";
+import { currentRoster, managerOf, onRoster, resetRoster, setRoster } from "../../lib/managers";
 import { MODEL_ROLES_FEATURE } from "../../lib/model-profiles";
 import { COLLABORATION_ROLES_SETTINGS_ANCHOR } from "../../lib/settings-href";
-import { getState, reset as resetStore } from "../../lib/store";
+import { connect, getState, reset as resetStore, subscribe } from "../../lib/store";
+import { optInModuleFeatures, optInModules } from "../../test/opt-in-modules";
 import * as placementsClient from "../../lib/ui-placements-client";
 import { uIPlacementID, uIPlacementManagerID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope } from "../../lib/ui-placements-wire";
-import { CONVERSATION_CHROME_REGION, CONVERSATION_LEADER_TIMELINE, CONVERSATION_NAV_RAIL } from "../chat/conversation-chrome-placements";
 import { ONLINE_MEETINGS, ONLINE_MEETINGS_REGION } from "../meetings/online-meetings-placements";
 import { MEETING_AUTO_JOIN, MEETING_AUTO_JOIN_REGION } from "./integrations/meeting-auto-join-placements";
-import { SEARCH_INDEX } from "./search";
+import { SEARCH_INDEX, searchSettings } from "./search";
 import { LabsDialog, LabsSettings, type LabsModule } from "./Labs";
+import { readCompactionDraft, resetCompactionDraftsForTest, writeCompactionDraft } from "../../lib/settings/compaction-drafts";
+import { compactionSingleEditorLab } from "../../lib/settings/compaction-single-editor-lab";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const KEY = "persona.terminal.webgl";
 let host: HTMLDivElement;
 let root: Root;
 
@@ -48,6 +47,8 @@ afterEach(() => {
   resetManagerChoice();
   resetModulesForTest();
   forgetModuleSwitches();
+  resetCompactionDraftsForTest();
+  sessionStorage.clear();
   localStorage.clear();
 });
 
@@ -62,9 +63,6 @@ const EXAMPLE_ROSTER = {
 const settle = async () => {
   for (let i = 0; i < 4; i++) await act(async () => {});
 };
-const field = () => host.querySelector<HTMLElement>('[data-configuration-field="renderer"]')!;
-const radios = () => [...field().querySelectorAll<HTMLButtonElement>('[role="radio"]')];
-const chosen = () => radios().find((r) => r.getAttribute("aria-checked") === "true")?.textContent;
 const render = async () => {
   act(() => root.render(<LabsSettings />));
   await settle();
@@ -88,14 +86,14 @@ describe("Settings › Labs", () => {
       [...category.querySelectorAll<HTMLElement>("[data-configuration]")].map((form) => form.dataset.configuration));
     expect(cards).toEqual([
       ["rpg_role_icons", "assistant-visual-answers", "assistant-readable-work-rows", "graph-narrow"],
-      ["focused_directions", "leader-timeline", "hide-leader-view-bar", "sidebar-keep-place", "code-projects", "sidebar-derived-nav", "side-workspace", "todo-detail-layout", "task_detail_tabs", "verify-drawer"],
-      ["assistant-timeline-highlights", "assistant-main-context-menu", "session-insights", "selection-menu", "selection-autofocus"],
-      ["kb-topic-tree"],
-      ["assistant-collaboration-workspace", "assistant-covered-by-task", "review-report"],
-      ["assistant-agents-highlights", "terminal", "terminal-local-output"],
-      ["meeting-auto-join", "online-meetings", "health-main-chat", "health-workspace", "health-dashboard", "assistant-health-strength-atlas"],
+      ["focused_directions", "sidebar-keep-place", "code-projects", "side-workspace", "task_detail_tabs", "verify-drawer"],
+      ["assistant-timeline-highlights", "assistant-switch-reference-handoff", "assistant-main-context-menu", "session-insights", "selection-menu", "selection-autofocus", "direction-outline"],
+      ["project-workspace", "kb-topic-tree"],
+      ["assistant-collaboration-workspace", "assistant-covered-by-task", "review-report", "compaction-single-editor"],
+      ["assistant-agents-highlights", "terminal-local-output", "workflow-phase-bars"],
+      ["meeting-auto-join", "online-meetings", "health-main-chat"],
     ]);
-    expect(host.querySelectorAll("[data-configuration]")).toHaveLength(32);
+    expect(host.querySelectorAll("[data-configuration]")).toHaveLength(29);
     expect(host.querySelectorAll("[data-configuration] h2")).toHaveLength(0);
     expect([...host.querySelectorAll("[data-configuration] h3")].map((heading) => heading.textContent)).toEqual([
       t("settings-labs.visual_answers_group"),
@@ -107,7 +105,26 @@ describe("Settings › Labs", () => {
     }
 
     const disclosures = [...host.querySelectorAll<HTMLElement>("[data-configuration-details]")];
-    expect(disclosures).toHaveLength(36);
+    // Phase 3B retired the leader-timeline lab card and the hide-leader-view-bar card (#35466), removing two disclosures;
+    // #36568 removed the terminal renderer and to-do detail cards, two more;
+    // #40162 graduated staged_new_agent and removed its Labs card, one more;
+    // #41320 graduated sidebar_derived_nav and removed its Labs card, one more;
+    // #41609 retired health_workspace and health_dashboard after built-in Web Health retirement, two more;
+    // #30401 added workflow-phase-bars, one more;
+    // single auto-compaction editor trial added compaction-single-editor, one more;
+    // #47663 graduated health_strength_atlas and removed its Labs card, one fewer.
+    expect(disclosures).toHaveLength(33);
+    expect(host.querySelector('[data-settings-group="staged-new-agent-lab"]')).toBeNull();
+    expect(host.querySelector('[data-configuration="staged-new-agent"]')).toBeNull();
+    expect(host.querySelector('[data-configuration="sidebar-derived-nav"]')).toBeNull();
+    expect(host.querySelector('[data-configuration="assistant-health-strength-atlas"]')).toBeNull();
+    expect(host.querySelector('[data-settings-group="health-workspace-lab"]')).toBeNull();
+    expect(host.querySelector('[data-settings-group="health-dashboard-lab"]')).toBeNull();
+    expect(SEARCH_INDEX.some((group) => group.anchor === "staged-new-agent-lab")).toBe(false);
+    expect(SEARCH_INDEX.some((group) => group.anchor === "configuration-sidebar-derived-nav-derived_nav")).toBe(false);
+    expect(SEARCH_INDEX.some((group) => group.anchor === "configuration-assistant-health-strength-atlas-health_strength_atlas")).toBe(false);
+    expect(SEARCH_INDEX.some((group) => group.anchor === "health-workspace-lab")).toBe(false);
+    expect(SEARCH_INDEX.some((group) => group.anchor === "health-dashboard-lab")).toBe(false);
     expect(disclosures.every((item) => item.querySelector('button[aria-expanded="false"]'))).toBe(true);
     expect(host.querySelector("details, [data-configuration] dl")).toBeNull();
     act(() => disclosures.forEach((item) => item.querySelector("button")!.click()));
@@ -115,6 +132,26 @@ describe("Settings › Labs", () => {
       expect([...item.querySelectorAll("dt")].map((term) => term.textContent)).toEqual([
         t("settings-labs.scope"), t("settings-labs.activation"), t("settings-labs.rollback"),
       ]);
+    }
+  });
+
+  it("retires the leader-timeline bar switch and the hide-leader-view-bar lab from UI and search (#35466)", async () => {
+    setRosterDefault("assistant");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ manager: "assistant" }));
+    await render();
+
+    // No cards or anchors for the retired top-bar controls.
+    expect(host.querySelector('[data-settings-group="leader-timeline-lab"]')).toBeNull();
+    expect(host.querySelector('[data-settings-group="hide-leader-view-bar-lab"]')).toBeNull();
+    expect(host.querySelector('[data-configuration="leader_timeline"]')).toBeNull();
+    expect(host.querySelector('[data-configuration="hide_leader_view_bar"]')).toBeNull();
+    for (const anchor of ["leader-timeline-lab", "hide-leader-view-bar-lab"]) {
+      expect(SEARCH_INDEX.some((group) => group.anchor === anchor)).toBe(false);
+    }
+    // Search by the retired feature names surfaces no settings destination.
+    for (const query of ["leader timeline", "hide leader view bar", "leader-timeline", "hide_leader_view_bar"]) {
+      const { groups } = searchSettings(query);
+      expect(groups.some((group) => /leader[-_ ]?timeline|hide[-_ ]?leader[-_ ]?view[-_ ]?bar/i.test(`${group.anchor} ${group.group ?? ""}`)), query).toBe(false);
     }
   });
 
@@ -139,7 +176,7 @@ describe("Settings › Labs", () => {
   });
 
   it("switches the default assistant's ongoing Health conversation on and off", async () => {
-    registerModule({ id: "health", title: () => "Health", description: () => "Health", load: async () => ({}) });
+    optInModules("health");
     setRosterDefault("assistant");
     let health_main_chat: boolean | null = null;
     const writes: unknown[] = [];
@@ -167,8 +204,77 @@ describe("Settings › Labs", () => {
     ]);
   });
 
+  it("shows the ongoing Health switch as unavailable while the assistant has Health off", async () => {
+    setRosterDefault("assistant");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ manager: "assistant", health_main_chat: null }));
+    await render();
+    const lab = host.querySelector('[data-settings-group="health-main-chat-lab"]')!;
+    expect(lab.textContent).toContain(t("settings-labs.health_workspace_requires_health"));
+    expect(lab.querySelector<HTMLButtonElement>('[role="switch"]')!.disabled).toBe(true);
+  });
+
+  it("follows the assistant's Health extension while Labs is open, from the roster alone", async () => {
+    // as App.tsx connects it: the roster's flags come before the hello's
+    connectModuleHub(getState, subscribe, {
+      read: (id = "assistant") => managerOf(currentRoster(), id)?.module_features,
+      subscribe: onRoster,
+    });
+    const roster = (...ids: string[]) => setRoster({
+      default: "assistant",
+      managers: [{ id: "assistant", name: "Personal", online: true, module_features: optInModuleFeatures(...ids) }],
+    });
+    Object.assign(getState(), { conn: "online", features: optInModuleFeatures() });
+    roster();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ manager: "assistant", health_main_chat: null }));
+    await render();
+    const disabled = () => host.querySelector<HTMLButtonElement>('[data-settings-group="health-main-chat-lab"] [role="switch"]')!.disabled;
+    expect(disabled()).toBe(true);
+    act(() => roster("health"));
+    await settle();
+    expect(disabled()).toBe(false);
+    act(() => roster());
+    await settle();
+    expect(disabled()).toBe(true);
+  });
+
+  it("follows the hello on a server whose roster carries no module flags", async () => {
+    class Socket {
+      static OPEN = 1;
+      static last: Socket;
+      readyState = 1;
+      onmessage?: (event: { data: string }) => void;
+      constructor() { Socket.last = this; }
+      send() {}
+      close() { this.readyState = 3; }
+    }
+    vi.stubGlobal("WebSocket", Socket);
+    try {
+      localStorage.setItem("persona.token", "test-token");
+      connectModuleHub(getState, subscribe);
+      setRosterDefault("assistant");
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => String(input).includes("/managers")
+        ? Response.json({ error: "not found" }, { status: 404 })
+        : Response.json({ manager: "assistant", health_main_chat: null }));
+      connect();
+      const hello = async (...ids: string[]) => {
+        act(() => Socket.last.onmessage?.({ data: JSON.stringify({ type: "hello", features: optInModuleFeatures(...ids) }) }));
+        await settle();
+      };
+      await hello();
+      await render();
+      const disabled = () => host.querySelector<HTMLButtonElement>('[data-settings-group="health-main-chat-lab"] [role="switch"]')!.disabled;
+      expect(disabled()).toBe(true);
+      await hello("health");
+      expect(disabled()).toBe(false);
+      await hello();
+      expect(disabled()).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("shows the ongoing Health switch as unavailable on an older assistant", async () => {
-    registerModule({ id: "health", title: () => "Health", description: () => "Health", load: async () => ({}) });
+    optInModules("health");
     setRosterDefault("assistant");
     vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ manager: "assistant" }));
     await render();
@@ -177,124 +283,27 @@ describe("Settings › Labs", () => {
     expect(lab.querySelector<HTMLButtonElement>('[role="switch"]')!.disabled).toBe(true);
   });
 
-  it("previews and saves the Health layout as a browser-only opt-in", async () => {
-    registerModule({ id: "health", title: () => "Health", description: () => "Health", load: async () => ({}) });
-    await render();
-    const lab = host.querySelector('[data-settings-group="health-workspace-lab"]')!;
-    const toggle = () => lab.querySelector<HTMLButtonElement>('[role="switch"]')!;
-    const preview = () => lab.querySelector('[data-settings-preview="health-workspace"]')!;
-    expect(toggle().getAttribute("aria-checked")).toBe("false");
-    expect(preview().getAttribute("data-preview-value")).toBe("off");
-    await click(detailsButton(lab));
-    expect(lab.textContent).toContain(t("settings-labs.scope_browser"));
-    expect(lab.textContent).toContain(t("settings-labs.health_workspace_activation"));
-    expect(lab.textContent).toContain(t("settings-labs.health_workspace_rollback"));
-    expect(localStorage.getItem(HEALTH_WORKSPACE_KEY)).toBeNull();
-
-    await click(toggle());
-    expect(localStorage.getItem(HEALTH_WORKSPACE_KEY)).toBe("1");
-    expect(toggle().getAttribute("aria-checked")).toBe("true");
-    expect(preview().getAttribute("data-preview-value")).toBe("on");
-    expect(preview().querySelector('[aria-current="true"]')?.textContent).toContain(t("settings-labs.graph_preview_after"));
-
-    await click(toggle());
-    expect(localStorage.getItem(HEALTH_WORKSPACE_KEY)).toBeNull();
-    expect(toggle().getAttribute("aria-checked")).toBe("false");
-    expect(preview().querySelector('[aria-current="true"]')?.textContent).toContain(t("settings-labs.graph_preview_before"));
-  });
-
-  it("previews the new Health dashboard and saves its choice independently of the workspace", async () => {
-    registerModule({ id: "health", title: () => "Health", description: () => "Health", load: async () => ({}) });
-    await render();
-    const lab = host.querySelector('[data-settings-group="health-dashboard-lab"]')!;
-    const toggle = () => lab.querySelector<HTMLButtonElement>('[role="switch"]')!;
-    const preview = () => lab.querySelector('[data-settings-preview="health-dashboard"]')!;
-    expect(toggle().disabled).toBe(true);
-    expect(lab.textContent).toContain(t("settings-labs.health_dashboard_requires_workspace"));
-    expect(localStorage.getItem(HEALTH_DASHBOARD_KEY)).toBeNull();
-    const workspace = host.querySelector<HTMLButtonElement>('[data-settings-group="health-workspace-lab"] [role="switch"]')!;
-    await click(workspace);
-    expect(toggle().disabled).toBe(false);
-    expect(preview().getAttribute("data-preview-value")).toBe("off");
-    expect(preview().textContent?.split(t("settings-labs.health_dashboard_sample_sets"))).toHaveLength(3);
-    await click(toggle());
-    expect(toggle().getAttribute("aria-checked")).toBe("true");
-    expect(preview().getAttribute("data-preview-value")).toBe("on");
-    expect(localStorage.getItem(HEALTH_DASHBOARD_KEY)).toBe("1");
-    await click(toggle());
-    expect(toggle().getAttribute("aria-checked")).toBe("false");
-    expect(preview().getAttribute("data-preview-value")).toBe("off");
-    expect(localStorage.getItem(HEALTH_DASHBOARD_KEY)).toBe("0");
-    expect(localStorage.getItem(HEALTH_WORKSPACE_KEY)).toBe("1");
-  });
-
-  it("explains where Health has to be enabled when its layout trial is unavailable", async () => {
-    await render();
-    const lab = host.querySelector('[data-settings-group="health-workspace-lab"]')!;
-    expect(lab.querySelector<HTMLButtonElement>('[role="switch"]')?.disabled).toBe(true);
-    expect(lab.textContent).toContain(t("settings-labs.health_workspace_requires_health"));
-  });
-
   it("keeps shipped module switches out of Labs and its dialog", async () => {
     registerModule({ id: "garden", title: () => "Garden", description: () => "A synthetic module", load: async () => ({}) });
     try {
       await render();
       expect(host.querySelector('[data-configuration="features"]')).toBeNull();
       await act(async () => root.render(<LabsDialog open onClose={() => {}} />));
-      const terminal = document.querySelector('[data-labs-dialog] [data-configuration="terminal"]')!;
+      const terminal = document.querySelector('[data-labs-dialog] [data-configuration="terminal-local-output"]')!;
       expect(terminal.querySelector("h2")?.textContent).toBe(t("settings-labs.area_agents"));
-      expect(terminal.querySelector("[data-group-title]")?.textContent).toBe(t("settings-labs.terminal_group"));
       expect(document.querySelector('[data-labs-dialog] [data-configuration="features"]')).toBeNull();
     } finally {
       resetModulesForTest();
     }
   });
 
-  it("starts with the labs when the assistant has no feature channel, and shows the terminal renderer under Agents", async () => {
+  it("starts with the labs when the assistant has no feature channel, with no terminal renderer card (#36568)", async () => {
     await render();
     expect(host.querySelector("[data-feature-channel]")).toBeNull();
     expect(host.querySelector('[data-settings-group="labs"]')).not.toBeNull();
-    expect(host.querySelector('#labs-category-agents [data-configuration="terminal"]')).not.toBeNull();
-    expect(field().textContent).toContain(t("settings-labs.terminal_renderer"));
-    expect(field().textContent).toContain(t("settings-labs.terminal_renderer_hint"));
-  });
-
-  it("opens and closes the terminal scope, activation and rollback without changing the choice", async () => {
-    await render();
-    const disclosure = detailsButton(field());
-    expect(disclosure.getAttribute("aria-expanded")).toBe("false");
-    expect(field().querySelector("dl")).toBeNull();
-    await click(disclosure);
-    expect(disclosure.getAttribute("aria-expanded")).toBe("true");
-    expect([...field().querySelectorAll("dt")].map((d) => d.textContent)).toEqual([t("settings-labs.scope"), t("settings-labs.activation"), t("settings-labs.rollback")]);
-    expect([...field().querySelectorAll("dd")].map((d) => d.textContent)).toEqual([
-      t("settings-labs.scope_browser"),
-      t("settings-labs.terminal_renderer_activation"),
-      t("settings-labs.terminal_renderer_rollback"),
-    ]);
-    await click(disclosure);
-    expect(disclosure.getAttribute("aria-expanded")).toBe("false");
-    expect(chosen()).toBe(t("settings-labs.terminal_renderer_webgl"));
-    expect(localStorage.getItem(KEY)).toBeNull();
-  });
-
-  it("offers Standard and WebGL as one named choice, WebGL chosen with nothing saved", async () => {
-    await render();
-    expect(field().querySelector('[role="radiogroup"]')?.getAttribute("aria-label")).toBe(t("settings-labs.terminal_renderer"));
-    expect(radios().map((r) => r.textContent)).toEqual([t("settings-labs.terminal_renderer_standard"), t("settings-labs.terminal_renderer_webgl")]);
-    expect(chosen()).toBe(t("settings-labs.terminal_renderer_webgl"));
-  });
-
-  it("saves Standard as an explicit opt-out and Reset restores the WebGL default", async () => {
-    await render();
-    await click(radios()[0]);
-    expect(localStorage.getItem(KEY)).toBe("0");
-    expect(chosen()).toBe(t("settings-labs.terminal_renderer_standard"));
-    expect(field().textContent).toContain(t("settings-configuration.saved"));
-    const reset = [...field().querySelectorAll("button")].find((b) => b.textContent === t("settings-configuration.reset"))!;
-    await click(reset);
-    expect(localStorage.getItem(KEY)).toBeNull();
-    expect(chosen()).toBe(t("settings-labs.terminal_renderer_webgl"));
+    expect(host.querySelector('#labs-category-agents [data-configuration="terminal-local-output"]')).not.toBeNull();
+    expect(host.querySelector('[data-configuration="terminal"]')).toBeNull();
+    expect(host.querySelector('[data-configuration-field="renderer"]')).toBeNull();
   });
 
   it("offers faster local terminal output as a default-off Desktop trial", async () => {
@@ -313,7 +322,6 @@ describe("Settings › Labs", () => {
     await click(toggle);
     expect(toggle.getAttribute("aria-checked")).toBe("true");
     expect(terminalLocalOutputEnabled()).toBe(true);
-    expect(chosen()).toBe(t("settings-labs.terminal_renderer_webgl"));
     await click(toggle);
     expect(toggle.getAttribute("aria-checked")).toBe("false");
     expect(localStorage.getItem(TERMINAL_LOCAL_OUTPUT_KEY)).toBeNull();
@@ -322,52 +330,6 @@ describe("Settings › Labs", () => {
   it("keeps the sidebar conversation tree switch out of Labs", async () => {
     await render();
     expect(host.querySelector('[data-configuration="sidebar-main-tasks"]')).toBeNull();
-  });
-
-  it("shows WebGL for the WebGL switch saved before Labs", async () => {
-    localStorage.setItem(KEY, "1");
-    await render();
-    expect(chosen()).toBe(t("settings-labs.terminal_renderer_webgl"));
-    expect(field().textContent).not.toContain(t("settings-labs.invalid"));
-  });
-
-  it("names a saved value it doesn't recognize, leaves it, and replaces it once a choice is made", async () => {
-    localStorage.setItem(KEY, "webgl2");
-    await render();
-    expect(chosen()).toBe(t("settings-labs.terminal_renderer_webgl"));
-    expect(field().textContent).toContain(t("settings-labs.invalid"));
-    expect(localStorage.getItem(KEY)).toBe("webgl2");
-    await click(radios()[0]);
-    expect(localStorage.getItem(KEY)).toBe("0");
-    expect(field().textContent).not.toContain(t("settings-labs.invalid"));
-  });
-
-  it("says when the browser won't keep the choice, and shows what is still in effect", async () => {
-    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw new DOMException("full", "QuotaExceededError");
-    });
-    await render();
-    await click(radios()[0]);
-    expect(field().querySelector('[role="alert"]')?.textContent).toBe(t("settings-labs.save_failed"));
-    expect(chosen()).toBe(t("settings-labs.terminal_renderer_webgl"));
-    expect(field().querySelector("[aria-live]")?.textContent).not.toContain(t("settings-configuration.saved"));
-  });
-
-  it("says when the browser won't let it read what is saved", async () => {
-    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
-      throw new DOMException("denied", "SecurityError");
-    });
-    await render();
-    expect(field().textContent).toContain(t("settings-labs.unreadable"));
-    expect(chosen()).toBe(t("settings-labs.terminal_renderer_webgl"));
-  });
-
-  it("follows a choice made in another tab", async () => {
-    await render();
-    localStorage.setItem(KEY, "0");
-    act(() => void window.dispatchEvent(new StorageEvent("storage", { key: KEY })));
-    await settle();
-    expect(chosen()).toBe(t("settings-labs.terminal_renderer_standard"));
   });
 
   it.each([false, true])("omits the graduated Integrations, todos_v2, and tasks_kernel cards when their flags are %s", async (enabled) => {
@@ -716,6 +678,7 @@ describe("Settings › Labs", () => {
 
   it.each([
     ["timeline_highlights", "assistant-timeline-highlights"],
+    ["switch_reference_handoff", "assistant-switch-reference-handoff"],
   ])("mounts the assistant-scoped %s toggle and persists compare-and-swap updates", async (field, id) => {
     let enabled = false;
     const writes: unknown[] = [];
@@ -761,42 +724,18 @@ describe("Settings › Labs", () => {
     }
   });
 
-  it("keeps the strength trial off until the default assistant accepts an explicit change", async () => {
-    let enabled = false;
-    const writes: unknown[] = [];
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+  it("omits the graduated health_strength_atlas card from Labs even when the server returns the legacy field", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url.endsWith("/api/v1/managers")) return Response.json({ ...EXAMPLE_ROSTER, default: "example" });
       if (!url.endsWith("/api/v1/assistant")) return new Response("{}", { status: 404 });
-      const manager = new Headers(init?.headers).get(MANAGER_HEADER);
-      if (manager !== "example") return Response.json({ manager });
-      if (init?.method === "PUT") {
-        const body = JSON.parse(String(init.body));
-        writes.push(body);
-        enabled = body.health_strength_atlas;
-      }
-      return Response.json({ manager, health_strength_atlas: enabled });
+      return Response.json({ manager: "example", health_strength_atlas: true });
     });
     setRosterDefault("example");
     chooseManager("assistant");
     await render();
-    const row = host.querySelector<HTMLElement>('[data-configuration-field="health_strength_atlas"]')!;
-    await click(detailsButton(row));
-    expect([...row.querySelectorAll("dd")].map((detail) => detail.textContent)).toEqual([
-      t("settings-labs.health_strength_atlas_scope"),
-      t("settings-labs.health_strength_atlas_activation"),
-      t("settings-labs.health_strength_atlas_rollback"),
-    ]);
-    const toggle = row.querySelector<HTMLButtonElement>('[role="switch"]')!;
-    expect(toggle.getAttribute("aria-checked")).toBe("false");
-    await click(toggle);
-    expect(toggle.getAttribute("aria-checked")).toBe("true");
-    await click(toggle);
-    expect(toggle.getAttribute("aria-checked")).toBe("false");
-    expect(writes).toEqual([
-      { health_strength_atlas: true, expected_health_strength_atlas: false },
-      { health_strength_atlas: false, expected_health_strength_atlas: true },
-    ]);
+    expect(host.querySelector('[data-configuration="assistant-health-strength-atlas"]')).toBeNull();
+    expect(host.querySelector('[data-configuration-field="health_strength_atlas"]')).toBeNull();
   });
 
   it("previews focused directions and keeps the switch local on an older manager", async () => {
@@ -856,267 +795,23 @@ describe("Settings › Labs", () => {
     }
   });
 
-  it("syncs sidebar_derived_nav with the selected assistant when supported and reacts to assistant_settings", async () => {
-    let enabled = false;
-    const writes: unknown[] = [];
+  it("omits the graduated sidebar_derived_nav card from Labs even when legacy server or local flags are set", async () => {
     localStorage.setItem("persona.labs.sidebar_derived_nav", "1");
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.endsWith("/api/v1/managers")) return Response.json(EXAMPLE_ROSTER);
-      if (!url.endsWith("/api/v1/assistant")) return new Response("{}", { status: 404 });
-      if (init?.method === "PUT") {
-        const body = JSON.parse(String(init.body)) as { sidebar_derived_nav: boolean };
-        writes.push(body);
-        expect(new Headers(init.headers).get(MANAGER_HEADER)).toBe("example");
-        enabled = body.sidebar_derived_nav;
-      }
-      return Response.json({ manager: "example", sidebar_derived_nav: enabled });
-    });
-    chooseManager("example");
-    try {
-      await render();
-      const row = host.querySelector<HTMLElement>('[data-configuration-field="derived_nav"]')!;
-      expect(row.textContent).toContain(t("settings-labs.sidebar_derived_nav_title"));
-      const preview = () => row.querySelector<HTMLElement>('[data-settings-preview="sidebar-derived-nav"]')!;
-      expect(preview().getAttribute("data-preview-value")).toBe("off");
-      expect(preview().querySelector('[data-preview-side="current"]')?.getAttribute("data-preview-option")).toBe("before");
-      expect(preview().textContent).toContain(t("sidebar.camp_chats"));
-      expect(preview().textContent).toContain(t("sidebar.camp_dispatched"));
-      expect(preview().textContent).toContain(t("sidebar.camp_local"));
-      await click(detailsButton(row));
-      expect([...row.querySelectorAll("dd")].map((d) => d.textContent)).toEqual([
-        t("settings-labs.sidebar_derived_nav_scope"),
-        t("settings-labs.sidebar_derived_nav_activation"),
-        t("settings-labs.sidebar_derived_nav_rollback"),
-      ]);
-      const toggle = row.querySelector<HTMLButtonElement>('[role="switch"]')!;
-      expect(toggle.getAttribute("aria-checked")).toBe("false");
-      await click(toggle);
-      expect(toggle.getAttribute("aria-checked")).toBe("true");
-      expect(preview().getAttribute("data-preview-value")).toBe("on");
-      expect(preview().querySelector('[data-preview-side="current"]')?.getAttribute("data-preview-option")).toBe("after");
-      expect(row.textContent).toContain(t("settings-labs.sidebar_derived_nav_saved"));
-      expect(localStorage.getItem("persona.labs.sidebar_derived_nav")).toBeNull();
-      await click(toggle);
-      expect(toggle.getAttribute("aria-checked")).toBe("false");
-      expect(preview().getAttribute("data-preview-value")).toBe("off");
-      expect(writes).toEqual([
-        { sidebar_derived_nav: true, expected_sidebar_derived_nav: false },
-        { sidebar_derived_nav: false, expected_sidebar_derived_nav: true },
-      ]);
-    } finally {
-      act(() => chooseManager(null));
-      localStorage.removeItem("persona.labs.sidebar_derived_nav");
-    }
-  });
-
-  it("shows the sidebar_derived_nav preview at the pending choice before the save completes", async () => {
-    let resolvePut!: (response: Response) => void;
-    const pending = new Promise<Response>((resolve) => { resolvePut = resolve; });
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.endsWith("/api/v1/managers")) return Response.json(EXAMPLE_ROSTER);
-      if (!url.endsWith("/api/v1/assistant")) return new Response("{}", { status: 404 });
-      if (init?.method === "PUT") return pending;
-      return Response.json({ manager: "example", sidebar_derived_nav: false });
-    });
-    chooseManager("example");
-    try {
-      await render();
-      const row = host.querySelector<HTMLElement>('[data-configuration-field="derived_nav"]')!;
-      const preview = () => row.querySelector<HTMLElement>('[data-settings-preview="sidebar-derived-nav"]')!;
-      expect(preview().getAttribute("data-preview-value")).toBe("off");
-      const toggle = row.querySelector<HTMLButtonElement>('[role="switch"]')!;
-      act(() => toggle.click());
-      expect(preview().getAttribute("data-preview-value")).toBe("on");
-      expect(preview().querySelector('[data-preview-side="current"]')?.getAttribute("data-preview-option")).toBe("after");
-      await act(async () => {
-        resolvePut(Response.json({ manager: "example", sidebar_derived_nav: true }));
-      });
-      await settle();
-      expect(preview().getAttribute("data-preview-value")).toBe("on");
-    } finally {
-      act(() => chooseManager(null));
-      localStorage.removeItem("persona.labs.sidebar_derived_nav");
-    }
-  });
-
-  it("falls back to browser localStorage for sidebar_derived_nav when an older manager omits it", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url.endsWith("/api/v1/managers")) return Response.json(EXAMPLE_ROSTER);
-      if (url.endsWith("/api/v1/assistant")) return Response.json({ manager: "example" });
+      if (url.endsWith("/api/v1/assistant")) return Response.json({ manager: "example", sidebar_derived_nav: true });
       return new Response("{}", { status: 404 });
     });
     chooseManager("example");
     try {
       await render();
-      const row = host.querySelector<HTMLElement>('[data-configuration-field="derived_nav"]')!;
-      await click(detailsButton(row));
-      expect([...row.querySelectorAll("dd")].map((d) => d.textContent)).toEqual([
-        t("settings-labs.scope_browser"),
-        t("settings-labs.sidebar_derived_nav_activation"),
-        t("settings-labs.sidebar_derived_nav_rollback"),
-      ]);
-      const toggle = row.querySelector<HTMLButtonElement>('[role="switch"]')!;
-      expect(toggle.getAttribute("aria-checked")).toBe("false");
-      await click(toggle);
-      expect(toggle.getAttribute("aria-checked")).toBe("true");
-      expect(localStorage.getItem("persona.labs.sidebar_derived_nav")).toBe("1");
+      expect(host.querySelector('[data-configuration="sidebar-derived-nav"]')).toBeNull();
+      expect(host.querySelector('[data-configuration-field="derived_nav"]')).toBeNull();
     } finally {
       act(() => chooseManager(null));
       localStorage.removeItem("persona.labs.sidebar_derived_nav");
     }
-  });
-
-  it.each(["revision_conflict", "recommendation_conflict", "anchor_unavailable", "conflict", "outcome_unknown"] as const)(
-    "requires Reload after a timeline placement %s and failed refresh",
-    async (reason) => {
-      const owner = { kind: "hub_public" as const, hub_scope: "test-hub", manager_id: uIPlacementManagerID("assistant") };
-      const region_id = uIPlacementRegionID(CONVERSATION_CHROME_REGION);
-      const id = uIPlacementID(CONVERSATION_LEADER_TIMELINE);
-      const baseline = [{
-        scope: uIPlacementScope("global"), region_id,
-        entries: [{ id, visibility: "hidden" as const, binding: { hosts: ["web"] } }],
-      }];
-      const snapshot: placementsClient.PublicPlacements = {
-        layout: { owner, revision: uIPlacementRevision("rev-1"), overrides: [], baseline },
-        recommendation: { digest: "digest-leader", baseline },
-      };
-      const current = vi.spyOn(placementsClient, "publicPlacementsSnapshot").mockReturnValue(snapshot);
-      vi.spyOn(placementsClient, "publicPlacementsReadOnly").mockReturnValue(undefined);
-      const patch = vi.spyOn(placementsClient, "patchPublicUIPlacements").mockResolvedValueOnce({
-        status: "conflict", reason, refreshError: new Error("Offline"),
-      });
-      setRosterDefault("assistant");
-      vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ manager: "assistant" }));
-      await render();
-
-      const lab = host.querySelector<HTMLElement>('[data-settings-group="leader-timeline-lab"]')!;
-      const toggle = () => lab.querySelector<HTMLButtonElement>('[role="switch"]')!;
-      expect(toggle().disabled).toBe(false);
-      await click(toggle());
-      expect(toggle().getAttribute("aria-checked")).toBe("false");
-      expect(toggle().disabled).toBe(true);
-      const error = reason === "outcome_unknown" ? "error_configuration_unavailable" : "error_configuration_conflict";
-      expect(lab.querySelector('[role="alert"]')?.textContent).toBe(t(`settings-configuration.${error}`));
-
-      current.mockReturnValue({
-        ...snapshot,
-        layout: {
-          ...snapshot.layout, revision: uIPlacementRevision("rev-2"),
-          overrides: [{ scope: uIPlacementScope("web:regular"), region_id, entries: [{ id, visibility: "pinned" }] }],
-        },
-      });
-      await click([...lab.querySelectorAll("button")].find((b) => b.textContent === t("settings-configuration.reload"))!);
-      expect(lab.querySelector('[role="alert"]')).toBeNull();
-      expect(toggle().disabled).toBe(false);
-      expect(toggle().getAttribute("aria-checked")).toBe("true");
-      expect(patch).toHaveBeenCalledTimes(1);
-    },
-  );
-
-  it("reads and patches core/conversation.leader-timeline directly in Labs without a second switch (#33369)", async () => {
-    const owner = { kind: "hub_public" as const, hub_scope: "test-hub", manager_id: uIPlacementManagerID("assistant") };
-    const region_id = uIPlacementRegionID(CONVERSATION_CHROME_REGION);
-    const leaderId = uIPlacementID(CONVERSATION_LEADER_TIMELINE);
-    const navRailId = uIPlacementID(CONVERSATION_NAV_RAIL);
-
-    // 1. Pre-upgrade accepted layout: leader-timeline is adoptable via recommendation, default OFF.
-    let snapshot: placementsClient.PublicPlacements | undefined = {
-      layout: {
-        owner,
-        revision: uIPlacementRevision("rev-1"),
-        baseline: [{ scope: uIPlacementScope("global"), region_id, entries: [{ id: navRailId, visibility: "pinned", binding: { hosts: ["web"] } }] }],
-        overrides: [],
-      },
-      recommendation: {
-        digest: "digest-leader",
-        baseline: [{
-          scope: uIPlacementScope("global"),
-          region_id,
-          entries: [
-            { id: navRailId, visibility: "pinned", binding: { hosts: ["web"] } },
-            { id: leaderId, visibility: "hidden", binding: { hosts: ["web"] } },
-          ],
-        }],
-      },
-    };
-    const listeners = new Set<() => void>();
-    const notify = () => listeners.forEach((fn) => fn());
-    vi.spyOn(placementsClient, "publicPlacementsSnapshot").mockImplementation(() => snapshot);
-    vi.spyOn(placementsClient, "publicPlacementsReadOnly").mockReturnValue(undefined);
-    vi.spyOn(placementsClient, "subscribePublicUIPlacements").mockImplementation((fn) => {
-      listeners.add(fn);
-      return () => { listeners.delete(fn); };
-    });
-    const patchSpy = vi.spyOn(placementsClient, "patchPublicUIPlacements").mockImplementation(async ({ operations }) => {
-      const visOp = operations.find((op) => op.op === "set_visibility");
-      const nextVis = visOp && visOp.op === "set_visibility" ? visOp.visibility : "hidden";
-      const nextRev = uIPlacementRevision(nextVis === "pinned" ? "rev-2" : "rev-3");
-      snapshot = {
-        ...snapshot!,
-        layout: {
-          ...snapshot!.layout,
-          revision: nextRev,
-          baseline: [{
-            scope: uIPlacementScope("global"),
-            region_id,
-            entries: [
-              { id: navRailId, visibility: "pinned", binding: { hosts: ["web"] } },
-              { id: leaderId, visibility: "hidden", binding: { hosts: ["web"] } },
-            ],
-          }],
-          overrides: [{ scope: uIPlacementScope("web:regular"), region_id, entries: [{ id: leaderId, visibility: nextVis }] }],
-        },
-      };
-      notify();
-      return { status: "saved", revision: nextRev };
-    });
-
-    setRosterDefault("assistant");
-    vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ manager: "assistant" }));
-    await render();
-
-    const lab = host.querySelector<HTMLElement>('[data-settings-group="leader-timeline-lab"]')!;
-    expect(lab).not.toBeNull();
-    const toggle = () => lab.querySelector<HTMLButtonElement>('[role="switch"]')!;
-    expect(toggle().disabled).toBe(false);
-    expect(toggle().getAttribute("aria-checked")).toBe("false");
-
-    // 2. Enabling in Labs sends atomic [adopt_recommendation, set_visibility: pinned] to the shared placement.
-    await click(toggle());
-    expect(patchSpy).toHaveBeenCalledTimes(1);
-    expect(patchSpy.mock.calls[0][0].operations).toEqual([
-      {
-        op: "adopt_recommendation",
-        revision: uIPlacementRevision("rev-1"),
-        recommendation_digest: "digest-leader",
-        confirmed: [{ target: { region_id, id: leaderId }, leaf: "binding" }],
-      },
-      { op: "set_visibility", target: { region_id, id: leaderId }, visibility: "pinned" },
-    ]);
-    expect(toggle().getAttribute("aria-checked")).toBe("true");
-    // No separate localStorage lab switch is written.
-    expect(localStorage.length).toBe(0);
-
-    // 3. Disabling in Labs sends [set_visibility: hidden] directly (entry is already live).
-    await click(toggle());
-    expect(patchSpy).toHaveBeenCalledTimes(2);
-    expect(patchSpy.mock.calls[1][0].operations).toEqual([
-      { op: "set_visibility", target: { region_id, id: leaderId }, visibility: "hidden" },
-    ]);
-    expect(toggle().getAttribute("aria-checked")).toBe("false");
-
-    // 4. Older Hub without leader-timeline in recommendation disables the Labs switch cleanly.
-    snapshot = {
-      layout: { owner, revision: uIPlacementRevision("rev-old"), baseline: [], overrides: [] },
-      recommendation: { digest: "digest-old", baseline: [] },
-    };
-    await act(async () => { notify(); });
-    await settle();
-    expect(toggle().disabled).toBe(true);
-    expect(lab.textContent).toContain(t("settings-labs.leader_timeline_unsupported"));
   });
 
   it("shows the Feishu bot's auto-join rules only through their own hidden placement", async () => {
@@ -1235,6 +930,55 @@ describe("Settings › Labs", () => {
     await settle();
     expect(toggle().disabled).toBe(true);
     expect(lab.textContent).toContain(t("settings-labs.online_meetings_unsupported"));
+  });
+
+  it("toggles the single auto-compaction editor trial without dropping unsaved drafts, isolates by assistant, and routes continue/discard", async () => {
+    setRosterDefault("assistant");
+    const puts: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (init?.method === "PUT") puts.push(String(input));
+      return Response.json({ manager: "assistant" });
+    });
+    const onNavigate = vi.fn();
+
+    // A draft belonging to another assistant must not surface under "assistant".
+    writeCompactionDraft("example", { main_compact_window: "250000" }, "models");
+    act(() => root.render(<LabsSettings onNavigate={onNavigate} />));
+    await settle();
+    const lab = () => host.querySelector<HTMLElement>('[data-settings-group="compaction-single-editor-lab"]')!;
+    expect(lab().querySelector("[data-compaction-draft-notice]")).toBeNull();
+
+    writeCompactionDraft("assistant", { main_compact_window: "250000" }, "models");
+    await settle();
+    const toggle = () => lab().querySelector<HTMLButtonElement>('[role="switch"]')!;
+    expect(toggle().getAttribute("aria-checked")).toBe("false");
+    expect(compactionSingleEditorLab()).toBe(false);
+    expect(lab().querySelector("[data-compaction-draft-notice]")).not.toBeNull();
+
+    // Continue editing while trial OFF routes back to the draft's origin ("models").
+    await click(lab().querySelector<HTMLButtonElement>("[data-compaction-draft-continue]")!);
+    expect(onNavigate).toHaveBeenLastCalledWith("models", { anchor: "auto-compaction" });
+
+    // Toggling trial ON preserves the draft without issuing any PUT and routes Continue editing to Automation.
+    await click(toggle());
+    expect(toggle().getAttribute("aria-checked")).toBe("true");
+    expect(compactionSingleEditorLab()).toBe(true);
+    expect(readCompactionDraft("assistant")?.draft).toEqual({ main_compact_window: "250000" });
+    await click(lab().querySelector<HTMLButtonElement>("[data-compaction-draft-continue]")!);
+    expect(onNavigate).toHaveBeenLastCalledWith("automation", { anchor: "auto-compaction" });
+
+    // Toggling trial OFF also preserves the draft.
+    await click(toggle());
+    expect(toggle().getAttribute("aria-checked")).toBe("false");
+    expect(compactionSingleEditorLab()).toBe(false);
+    expect(readCompactionDraft("assistant")?.draft).toEqual({ main_compact_window: "250000" });
+    expect(puts).toEqual([]);
+
+    // Explicit Discard clears only the active assistant's draft and keeps the other assistant's draft intact.
+    await click(lab().querySelector<HTMLButtonElement>("[data-compaction-draft-discard]")!);
+    expect(readCompactionDraft("assistant")).toBeNull();
+    expect(readCompactionDraft("example")?.draft).toEqual({ main_compact_window: "250000" });
+    expect(lab().querySelector("[data-compaction-draft-notice]")).toBeNull();
   });
 });
 

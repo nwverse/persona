@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -86,7 +85,7 @@ func TestManagerJoinSpeaksTheTerminalLanguage(t *testing.T) {
 			if strings.Contains(out.String(), "jb_secret") {
 				t.Fatal("the joined token was printed")
 			}
-			c, err := assistant.ReadManagerConfig(dir)
+			c, err := managerconf.ReadManagerConfig(dir)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -243,7 +242,7 @@ func TestManagerWithoutDatabaseSpeaksTheTerminalLanguage(t *testing.T) {
 			if strings.Count(out.String(), "\n") != 1 {
 				t.Fatalf("run printed %d lines, want one", strings.Count(out.String(), "\n"))
 			}
-			if _, err := os.Stat(filepath.Join(dir, assistant.ManagerFile)); !errors.Is(err, os.ErrNotExist) {
+			if _, err := os.Stat(filepath.Join(dir, managerconf.File)); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("manager.json was written: %v", err)
 			}
 		})
@@ -301,7 +300,7 @@ func TestManagerServiceCommandsSpeakTheTerminalLanguage(t *testing.T) {
 			setManagerTerminal(t, tc.setting)
 			const id = "m-0a1b2c"
 			dir := filepath.Join(home, ".persona", "managers", id)
-			if err := assistant.WriteManagerConfig(dir, assistant.ManagerConfig{ID: id, Name: "Work", Hub: "http://[fd00::20]:18660", Token: "t"}); err != nil {
+			if err := managerconf.WriteManagerConfig(dir, managerconf.ManagerConfig{ID: id, Name: "Work", Hub: "http://[fd00::20]:18660", Token: "t"}); err != nil {
 				t.Fatal(err)
 			}
 			var out bytes.Buffer
@@ -350,7 +349,7 @@ func TestManagerServiceCommandsSpeakTheTerminalLanguage(t *testing.T) {
 			if !d.called("docker stop persona-mgr-m-0a1b2c-pg") || d.called("docker volume rm") {
 				t.Fatalf("database behavior changed: %s", strings.Join(d.calls, "\n"))
 			}
-			if c, err := assistant.ReadManagerConfig(dir); err != nil || c.DatabaseContainer == "" {
+			if c, err := managerconf.ReadManagerConfig(dir); err != nil || c.DatabaseContainer == "" {
 				t.Fatalf("uninstall removed the database configuration: %+v, %v", c, err)
 			}
 		})
@@ -371,11 +370,11 @@ func managerInstallGolden(language, dir string) string {
 func managerStatusGolden(language, dir string) string {
 	switch language {
 	case "zh-Hans":
-		return fmt.Sprintf("管理者「Work」（m-0a1b2c）\n  目录：%s\n  hub：http://[fd00::20]:18660\n  数据库：它自己的 Postgres（Docker 容器 persona-mgr-m-0a1b2c-pg，数据卷 persona-mgr-m-0a1b2c-data），在运行\n  服务：persona-manager-m-0a1b2c.service active\n", dir)
+		return fmt.Sprintf("管理者「Work」（m-0a1b2c）\n  目录：%s\n  hub：http://[fd00::20]:18660\n  数据库：它自己的 Postgres（Docker 容器 persona-mgr-m-0a1b2c-pg，数据卷 persona-mgr-m-0a1b2c-data），在运行\n  服务：persona-manager-m-0a1b2c.service active\n  常驻 node：没装（personad manager node install --dir %s）\n", dir, dir)
 	case "ja":
-		return fmt.Sprintf("マネージャー「Work」（m-0a1b2c）\n  ディレクトリー：%s\n  ハブ：http://[fd00::20]:18660\n  データベース：専用のPostgres（Dockerコンテナーpersona-mgr-m-0a1b2c-pg、データボリュームpersona-mgr-m-0a1b2c-data）、実行中\n  サービス：persona-manager-m-0a1b2c.service active\n", dir)
+		return fmt.Sprintf("マネージャー「Work」（m-0a1b2c）\n  ディレクトリー：%s\n  ハブ：http://[fd00::20]:18660\n  データベース：専用のPostgres（Dockerコンテナーpersona-mgr-m-0a1b2c-pg、データボリュームpersona-mgr-m-0a1b2c-data）、実行中\n  サービス：persona-manager-m-0a1b2c.service active\n  常駐ノード：未インストール（personad manager node install --dir %s）\n", dir, dir)
 	default:
-		return fmt.Sprintf("Manager \"Work\" (m-0a1b2c)\n  Directory: %s\n  Hub: http://[fd00::20]:18660\n  Database: its own Postgres (Docker container persona-mgr-m-0a1b2c-pg, data volume persona-mgr-m-0a1b2c-data), running\n  Service: persona-manager-m-0a1b2c.service active\n", dir)
+		return fmt.Sprintf("Manager \"Work\" (m-0a1b2c)\n  Directory: %s\n  Hub: http://[fd00::20]:18660\n  Database: its own Postgres (Docker container persona-mgr-m-0a1b2c-pg, data volume persona-mgr-m-0a1b2c-data), running\n  Service: persona-manager-m-0a1b2c.service active\n  Resident node: not installed (personad manager node install --dir %s)\n", dir, dir)
 	}
 }
 
@@ -397,9 +396,9 @@ func TestManagerTokenRecoverySpeaksTheTerminalLanguage(t *testing.T) {
 	for _, tc := range managerTerminalCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			setManagerTerminal(t, tc.setting)
-			c := &assistant.ManagerConfig{ID: "m-0a1b2c", Hub: "http://[fd00::20]:18660", Token: "jb_old"}
+			c := &managerconf.ManagerConfig{ID: "m-0a1b2c", Hub: "http://[fd00::20]:18660", Token: "jb_old"}
 			revokedRetry = 0
-			probeToken = func(context.Context, *assistant.ManagerConfig) error { return nil }
+			probeToken = func(context.Context, *managerconf.ManagerConfig) error { return nil }
 			var out bytes.Buffer
 			if err := awaitRestartWith(context.Background(), c, func() string { return c.Token }, &out); err != nil {
 				t.Fatal(err)
@@ -410,7 +409,7 @@ func TestManagerTokenRecoverySpeaksTheTerminalLanguage(t *testing.T) {
 
 			out.Reset()
 			revokedRetry = time.Hour
-			probeToken = func(context.Context, *assistant.ManagerConfig) error {
+			probeToken = func(context.Context, *managerconf.ManagerConfig) error {
 				t.Error("probed despite a renewed token")
 				return bus.ErrRevoked
 			}
@@ -453,7 +452,7 @@ func TestManagerHelpersSpeakTheTerminalLanguage(t *testing.T) {
 				t.Fatalf("no-manager error %v", err)
 			}
 			for _, id := range []string{"a", "b"} {
-				if err := assistant.WriteManagerConfig(filepath.Join(managersRoot(), id), assistant.ManagerConfig{ID: id, Hub: "http://[fd00::20]:18660", Token: "t"}); err != nil {
+				if err := managerconf.WriteManagerConfig(filepath.Join(managersRoot(), id), managerconf.ManagerConfig{ID: id, Hub: "http://[fd00::20]:18660", Token: "t"}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -461,11 +460,11 @@ func TestManagerHelpersSpeakTheTerminalLanguage(t *testing.T) {
 				t.Fatalf("multiple-manager error %v", err)
 			}
 
-			c := &assistant.ManagerConfig{DatabaseURL: "postgres://me:pw@[fd00::21]:5432/mine"}
+			c := &managerconf.ManagerConfig{DatabaseURL: "postgres://me:pw@[fd00::21]:5432/mine"}
 			if got, want := databaseLine(i18n.Terminal(), c, false), managerDatabaseGivenGolden(tc.language); got != want {
 				t.Fatalf("given database line %q, want %q", got, want)
 			}
-			if got, want := databaseLine(i18n.Terminal(), &assistant.ManagerConfig{}, false), managerDatabaseNoneGolden(tc.language); got != want {
+			if got, want := databaseLine(i18n.Terminal(), &managerconf.ManagerConfig{}, false), managerDatabaseNoneGolden(tc.language); got != want {
 				t.Fatalf("empty database line %q, want %q", got, want)
 			}
 
@@ -656,6 +655,9 @@ func managerUsageGolden(language string) string {
                        works (persona-hub setup does this); --check: only say whether it can be installed here
   personad manager uninstall --builtin    stop and remove that service; its binding and data stay
   personad manager status --builtin       the built-in manager's binding and service
+  personad manager node install|uninstall|status [--builtin | --dir 目录]
+                       安装、卸载或查看这台电脑的常驻 node（personad node --attach；Linux：systemd 用户服务，Mac：launchd），
+                       在这台电脑上使用 secret_env 和填写密钥需要它；--builtin：hub 内置管理者的，否则是 --dir 那个管理者的
 `
 	case "ja":
 		return `usage:
@@ -688,6 +690,10 @@ func managerUsageGolden(language string) string {
                        （persona-hub setupでも実行）。--check：インストール可能かどうかだけを確認します
   personad manager uninstall --builtin    サービスを停止して削除します。バインドとデータは保持します
   personad manager status --builtin       内蔵マネージャーのバインドとサービスを表示します
+  personad manager node install|uninstall|status [--builtin | --dir ディレクトリー]
+                       このコンピューターの常駐ノード（personad node --attach。Linux：systemdユーザーサービス、Mac：launchd）を
+                       インストール、削除、または表示します。このコンピューターでsecret_envやシークレットの入力を使うために必要です。
+                       --builtin：ハブの内蔵マネージャー用。指定しない場合は--dirのマネージャー用
 `
 	default:
 		return `usage:
@@ -721,6 +727,10 @@ func managerUsageGolden(language string) string {
                        works (persona-hub setup does this); --check: only say whether it can be installed here
   personad manager uninstall --builtin    stop and remove that service; its binding and data stay
   personad manager status --builtin       the built-in manager's binding and service
+  personad manager node install|uninstall|status [--builtin | --dir directory]
+                       this computer's resident node (personad node --attach; Linux: systemd user service, Mac: launchd),
+                       which secret_env and secret fills on this computer need; --builtin: the hub's built-in manager's,
+                       else the one of the manager in --dir
 `
 	}
 }

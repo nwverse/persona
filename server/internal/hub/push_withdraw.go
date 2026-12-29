@@ -2,12 +2,8 @@ package hub
 
 import (
 	"cmp"
-	"crypto/sha256"
-	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -65,7 +61,9 @@ type cardPush struct {
 }
 
 // kept: whether the hub still remembers where it went at now.
-func (c cardPush) kept(now time.Time) bool { return now.Sub(c.at) <= cmp.Or(c.keep, withdrawKept) }
+func (c cardPush) kept(now time.Time) bool {
+	return now.Round(0).Sub(c.at.Round(0)) <= cmp.Or(c.keep, withdrawKept)
+}
 
 type withdrawQueue struct {
 	cards []withdrawCard
@@ -121,17 +119,7 @@ func (p *Pusher) sendCardTracked(manager string, policy pushPolicy, build locali
 	}
 	burstRes = res
 	rule = p.hushRule(rule) // quiet mode: without a sound on every device (push_attention.go)
-	meta := pushTrackMeta{
-		pushID:         pushID,
-		notificationID: policy.notificationID,
-		manager:        manager,
-		relatedKey:     strings.TrimSpace(policy.relatedKey),
-		level:          effectiveLevel,
-		title:          clipPushText(policy.title, pushTitleSummaryMax),
-		body:           clipPushText(policy.body, pushBodySummaryMax),
-		waitLive:       waitLive,
-		onZeroAccepted: onZero,
-	}
+	meta := policy.tracking(manager, pushID, effectiveLevel, waitLive, onZero)
 	selected, reachable, tracker = p.sendFromToTracked(manager, meta, build, cardCollapseID(manager, id), wants, rule, only, func(d Device) {
 		if hasFeature(d, featureWithdraw) {
 			p.cardPushedTo(id, d.DeviceID)
@@ -151,18 +139,15 @@ func cardCollapseID(manager, id string) string {
 	if manager == assistantwire.AssistantID && len(id) <= apnsCollapseMax {
 		return id
 	}
-	sum := sha256.New()
-	sum.Write([]byte("card\x00"))
-	sum.Write(binary.AppendUvarint(nil, uint64(len(manager))))
-	sum.Write([]byte(manager))
-	sum.Write([]byte(id))
-	return "card:" + hex.EncodeToString(sum.Sum(nil)[:16])
+	return pushburst.CollapseID("card", manager, id)
 }
 
 // apnsCollapseMax is the longest apns-collapse-id APNs takes, in bytes.
 const apnsCollapseMax = 64
 
-func (p *Pusher) cardPushedTo(id, device string) { p.cardPushedFor(id, device, withdrawKept) }
+func (p *Pusher) cardPushedTo(id, device string) {
+	p.cardPushedFor(id, device, pushburst.ScreenRetention(id, withdrawKept))
+}
 
 // ownerCardPushedTo is cardPushedTo for one of the assistant's own cards (Notification.CardID / TodoAskCardID):
 // remembered for ownerCardKept.

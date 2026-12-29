@@ -16,9 +16,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
+	"github.com/nwverse/persona/server/internal/memguard"
 	"github.com/nwverse/persona/server/internal/pgdocker"
 	"github.com/nwverse/persona/server/internal/update"
 )
@@ -128,6 +128,11 @@ func systemdEnvQuote(s string) string {
 // serviceUnit is a manager's systemd user unit. Exit status 2 is a usage or configuration mistake (no manager.json,
 // a bad one): restarting cannot fix it.
 func serviceUnit(id, bin, dir string) string {
+	return serviceUnitForSystemd(id, bin, dir, 0)
+}
+
+func serviceUnitForSystemd(id, bin, dir string, systemdVersion int) string {
+	protect := strings.Join(memguard.ControlPlaneUnitLines(memguard.ManagerMemoryLow, systemdVersion), "\n") + "\n"
 	return `# Written by personad manager install; personad manager uninstall removes it (docs/assistant/managers.md).
 [Unit]
 Description=Persona manager ` + id + `
@@ -140,7 +145,7 @@ Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
 Restart=always
 RestartSec=5
 RestartPreventExitStatus=2
-
+` + protect + `
 [Install]
 WantedBy=default.target
 `
@@ -171,7 +176,7 @@ func servicePlist(id, bin, dir, home string) string {
 }
 
 // dirFlag parses [--dir D] and finds the manager: D, or the one manager of this machine.
-func dirFlag(e *env, name string, args []string) (string, *assistant.ManagerConfig, error) {
+func dirFlag(e *env, name string, args []string) (string, *managerconf.ManagerConfig, error) {
 	fs := flag.NewFlagSet("manager "+name, flag.ContinueOnError)
 	fs.SetOutput(e.stdout)
 	dir := fs.String("dir", "", i18n.T(e.l(), "manager-cli.flag_dir"))
@@ -182,20 +187,24 @@ func dirFlag(e *env, name string, args []string) (string, *assistant.ManagerConf
 	if len(pos) != 0 {
 		return "", nil, errUsage
 	}
-	d := *dir
-	if d == "" {
-		if d, err = onlyManager(e.l()); err != nil {
+	return e.managerAt(*dir)
+}
+
+func (e *env) managerAt(dir string) (string, *managerconf.ManagerConfig, error) {
+	var err error
+	if dir == "" {
+		if dir, err = onlyManager(e.l()); err != nil {
 			return "", nil, err
 		}
 	}
-	if d, err = filepath.Abs(d); err != nil {
+	if dir, err = filepath.Abs(dir); err != nil {
 		return "", nil, err
 	}
-	c, err := assistant.ReadManagerConfig(d)
+	c, err := managerconf.ReadManagerConfig(dir)
 	if err != nil {
-		return "", nil, withTerminalCause(i18n.T(e.l(), "manager-cli.dir_invalid", i18n.Args{"directory": d, "error": err}), err)
+		return "", nil, withTerminalCause(i18n.T(e.l(), "manager-cli.dir_invalid", i18n.Args{"directory": dir, "error": err}), err)
 	}
-	return d, c, nil
+	return dir, c, nil
 }
 
 func (e *env) systemctl(ctx context.Context, args ...string) (string, error) {
@@ -224,6 +233,9 @@ func cmdInstall(ctx context.Context, e *env, args []string) error {
 	if err := admitManagerChanges(dir, e.l()); err != nil {
 		return err
 	}
+	if err := e.refuseResidentNodeUnit(c.ID); err != nil {
+		return err
+	}
 	if err := e.checkCompatibleService(c.ID); err != nil {
 		return err
 	}
@@ -246,7 +258,11 @@ func cmdInstall(ctx context.Context, e *env, args []string) error {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			return err
 		}
-		if err := writeServiceFile(path, e.compatUnitText(c.ID, serviceUnit(c.ID, bin, dir))); err != nil {
+		sdVer := 0
+		if out, err := e.run(ctx, "systemctl", "--version"); err == nil {
+			sdVer = memguard.ParseSystemdVersion(out)
+		}
+		if err := writeServiceFile(path, e.compatUnitText(c.ID, serviceUnitForSystemd(c.ID, bin, dir, sdVer))); err != nil {
 			return err
 		}
 		for _, step := range [][]string{{"daemon-reload"}, {"enable", e.compatUnit(c.ID)}, {"restart", e.compatUnit(c.ID)}} {
@@ -295,6 +311,9 @@ func cmdUninstall(ctx context.Context, e *env, args []string) error {
 	if err := e.removeService(ctx, c); err != nil {
 		return err
 	}
+	if err := e.removeManagerNode(ctx, e.managerNode(dir, c.ID)); err != nil {
+		return err
+	}
 	fmt.Fprintf(e.stdout, "%s\n", e.uninstallDatabase(ctx, dir, c, purge))
 	fmt.Fprint(e.stdout, i18n.T(e.l(), "manager-cli.uninstall_directory_kept", i18n.Args{"directory": dir}))
 	return nil
@@ -302,7 +321,7 @@ func cmdUninstall(ctx context.Context, e *env, args []string) error {
 
 // uninstallDatabase stops the manager's own database container, keeping its volume, or with purge removes both; a
 // database it was given is never touched. It says what it did.
-func (e *env) uninstallDatabase(ctx context.Context, dir string, c *assistant.ManagerConfig, purge bool) string {
+func (e *env) uninstallDatabase(ctx context.Context, dir string, c *managerconf.ManagerConfig, purge bool) string {
 	if c.DatabaseContainer == "" {
 		if c.DatabaseURL != "" {
 			return i18n.T(e.l(), "manager-cli.uninstall_database_given")
@@ -320,14 +339,17 @@ func (e *env) uninstallDatabase(ctx context.Context, dir string, c *assistant.Ma
 		return i18n.T(e.l(), "manager-cli.uninstall_database_remove_failed", i18n.Args{"container": pg.Name, "volume": pg.Volume, "error": err})
 	}
 	c.DatabaseURL, c.DatabaseContainer = "", ""
-	if err := assistant.WriteManagerConfig(dir, *c); err != nil {
+	if err := managerconf.WriteManagerConfig(dir, *c); err != nil {
 		return i18n.T(e.l(), "manager-cli.uninstall_database_config_failed", i18n.Args{"container": pg.Name, "volume": pg.Volume, "error": err})
 	}
 	return i18n.T(e.l(), "manager-cli.uninstall_database_removed", i18n.Args{"container": pg.Name, "volume": pg.Volume})
 }
 
 // removeService stops and removes the manager's service; one that was never installed is fine.
-func (e *env) removeService(ctx context.Context, c *assistant.ManagerConfig) error {
+func (e *env) removeService(ctx context.Context, c *managerconf.ManagerConfig) error {
+	if err := e.refuseResidentNodeUnit(c.ID); err != nil {
+		return err
+	}
 	if err := e.checkCompatibleService(c.ID); err != nil {
 		return err
 	}
@@ -387,7 +409,7 @@ func cmdStatus(ctx context.Context, e *env, args []string) error {
 		return nil
 	}
 	for _, d := range dirs {
-		c, err := assistant.ReadManagerConfig(d)
+		c, err := managerconf.ReadManagerConfig(d)
 		if err != nil {
 			fmt.Fprint(e.stdout, i18n.T(e.l(), "manager-cli.status_config_error", i18n.Args{"directory": d, "error": err}))
 			continue
@@ -397,6 +419,7 @@ func cmdStatus(ctx context.Context, e *env, args []string) error {
 			database = i18n.T(e.l(), "manager-cli.status_database_container", i18n.Args{"database": database, "state": e.containerState(ctx, c.DatabaseContainer)})
 		}
 		fmt.Fprint(e.stdout, i18n.T(e.l(), "manager-cli.status_manager", i18n.Args{"name": c.Name, "id": c.ID, "directory": d, "hub": c.Hub, "database": database, "service": e.serviceState(ctx, c.ID)}))
+		fmt.Fprint(e.stdout, i18n.T(e.l(), "manager-cli.status_node", i18n.Args{"state": e.nodeState(ctx, e.managerNode(d, c.ID))}))
 	}
 	return nil
 }
@@ -426,6 +449,9 @@ func (e *env) containerState(ctx context.Context, name string) string {
 func (e *env) serviceState(ctx context.Context, id string) string {
 	switch e.goos {
 	case "linux":
+		if err := e.refuseResidentNodeUnit(id); err != nil {
+			return err.Error()
+		}
 		if !fileExists(e.unitPath(id)) {
 			return i18n.T(e.l(), "manager-cli.service_not_installed_hint", i18n.Args{"command": "personad manager install"})
 		}

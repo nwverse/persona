@@ -37,6 +37,20 @@ struct SettingsV2RegistryTests {
         #expect(Set(Registry.entries(in: .automation, for: model).map(\.page)) ==
                 [.assistantProfile(.routines), .assistantProfile(.runs), .assistantProfile(.taskTrust), .assistantProfile(.watches),
                  .triage, .agentFollowUp, .standingAuthorizations, .sent, .defaultPermissions])
+        #expect(SettingsPage.inboxTwin().belongsToCurrentAssistant(in: model))
+    }
+
+    @Test(arguments: [false, true]) func inboxTwinRequiresPairedExtensionManager(demo: Bool) throws {
+        let model = try makeModel(demo: demo)
+        defer { model.handle(.hello(HubHello(features: ["file_upload"])), group: "") }
+        for features in [["file_upload"], ["extension_manager"]] {
+            model.handle(.hello(HubHello(features: features)), group: "")
+            let visible = !demo && features.contains("extension_manager")
+            let entries = Registry.entries(in: .automation, for: model)
+            let results = Registry.search(String(localized: "AI twin computer"), for: model).entries
+            #expect(entries.contains { $0.page == .inboxTwin() } == visible)
+            #expect(results.contains { $0.category == .automation && $0.entry.page == .inboxTwin() } == visible)
+        }
     }
 
     @Test(arguments: [false, true]) func categoryDestinationsAreUnique(demo: Bool) throws {
@@ -77,6 +91,28 @@ struct SettingsV2RegistryTests {
             #expect(!Registry.entries(in: category, for: model).contains { $0.page == page }, "\(query) already has a parent page")
         }
         #expect(Registry.search("  ", for: model).entries.isEmpty)
+    }
+
+    @Test func weeklyReviewSearchAndRowsRequireTheCurrentHello() throws {
+        let model = try makeModel()
+        let link = try #require(model.hub)
+        let entry = try #require(SettingsCatalog.entries.first { $0.id == "weekly-review" })
+        func check(_ expected: Bool) {
+            #expect(Registry.entries(in: .general, for: model).contains { $0.id == entry.id } == expected)
+            #expect(Registry.search(entry.title, for: model).entries.contains { $0.id == entry.id } == expected)
+            #expect(SettingsCatalog.search(entry.title, for: model).contains { $0.id == entry.id } == expected)
+            #expect(SettingsCatalog.rows(.advanced, in: .assistant, model).contains { $0.id == entry.id } == expected)
+        }
+        check(false)
+        for flags in [["module.weekly-review"], ["modules", "module.external-review"], ["modules", "module.weekly-review"],
+                      ["modules"], ["modules", "module.external-review", "module.weekly-review"]] {
+            link.received(HubHello(features: flags))
+            check(flags.contains("modules") && flags.contains("module.weekly-review"))
+        }
+        link.live.disconnect()
+        check(false)
+        link.received(HubHello(features: ["modules", "module.weekly-review"]))
+        check(true)
     }
 
     @Test func modelsSearchAliasesFindOneNativeDestination() throws {
@@ -142,7 +178,7 @@ struct SettingsV2RegistryTests {
         let meetings = try #require(SettingsCatalog.entries.first { $0.id == "meetings" })
         let health = try #require(SettingsCatalog.entries.first { $0.id == "health" })
         for (features, showsModules) in [
-            (["file_upload"], true),
+            (["file_upload"], false),
             (["modules"], false),
             (["modules", "module.recording", "module.health", "inbox_sources", "extension_manager"], true)
         ] {

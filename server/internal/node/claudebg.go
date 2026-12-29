@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,8 +12,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -20,288 +24,236 @@ import (
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
-// Claude sessions that run where Persona has no terminal pane: a background session Claude's own daemon runs (/fork,
-// /background: kind "bg"), a session open in Claude's desktop app (entrypoint claude-desktop…), claude in a terminal
-// that herdr, Orca, Tern or botmux do not run (entrypoint cli). Each writes sessions/<pid>.json in its config directory with
-// the session it has open, its status (busy / idle / shell / waiting) and, since Claude Code 2.1.29x, its peer inbox
-// (claudepeer.go). They listed as offline while they worked, and a message from the phone was refused (a second
-// claude --resume would write the same transcript, openelsewhere.go). The node lists every live one as running, with
-// its status from the file and its transcript as for any session; a message goes through its inbox when the node can
-// use it (send) and is refused, with why, when it cannot — never by starting a second claude.
-//
-// What the phone cannot do there: answer a question or a permission prompt (those are on the computer: no hooks of
-// Persona's run in such a claude, and its screen is not Persona's to read), stop a turn (nothing to send Esc to), or
-// open a terminal. A claude in a pane of Persona's engines lists there as before (its pane comes first: seen). One
-// whose pane variable names a pane no engine in use lists with a claude in it (Orca's terminals on a node without
-// Orca, a nested tmux, a claude the engine's process scan missed) lists here as running, after a short grace that
-// lets an engine report a claude just started in its pane first (claudeInPane).
-//
-// An interactive claude that sent its own session to the background keeps that session in its sessions/<pid>.json
-// with parkedJobId set, and shows Claude's agents view in its pane until it comes back. herdr still names the pane
-// after the session its SessionStart hook reported and reads its state off the terminal title — a background
-// session's — so the parked session looked busy with another one's work, and a message to it went into the agents
-// view. As in Claude Code (a parked claude does not hold its session), such a pane is not taken for that session.
-//
-// The agents view opens the job the session went to (Claude's autoOpenJobId), and the pane then is that job's: its
-// conversation, its prompt, its name as the terminal title. Such a pane is the background session's (the job's
-// sessions/<pid>.json has jobId = the parkedJobId, and its name is the title), so it lists in its herdr tab and takes
-// what is typed (2026-11-04: tab 4 of a herdr workspace was missing on the phone, its session listed apart, read-only).
-//
-// On the agents list (the job ended or stopped, or another one is picked) the pane is still the parked session's tab:
-// it lists there, idle (herdr's state is a background session's title), with its terminal: the phone picks a session
-// from the list as on the computer (arrows, enter), and the pane is then that one's. A message is not typed into it —
-// the list's prompt starts a new background session. Before, such a pane listed nowhere (2026-11-05: tabs 2 and 4
-// missing on the phone after their jobs ended).
-
-const sourceClaudeBg = proto.SourceClaudeBg
-
-const claudeBgReadOnly = proto.ReadOnlyClaudeBg
+// Outside/bg Claude sessions (background daemons, the desktop app, and cli
+// claudes in terminals no engine owns): this file collects the evidence, writes
+// their rows and delivers to them. What a process is, what its row may offer and
+// which way a message goes are the rules of node/agentexec/claude; the placement
+// rationale is at OutsideSource there.
 
 const claudeAgentsList = "这个标签停在 Claude Code 的 agents 列表上：打开终端，用方向键选中一个会话、回车进去后再发消息"
 
-// claudeBgStatus maps a claude's sessions/<pid>.json status to the node's: waiting is a question or dialog of its
-// own, answered on the computer. shell (Claude Code 2.1.31x and later) is a turn that ended while a background command
-// or Monitor still runs, which older builds wrote as idle; the commands come from the transcript (#6363). Anything else
-// is unknown.
-var claudeBgStatus = map[string]string{
-	"busy": proto.StatusWorking, "idle": proto.StatusIdle, "shell": proto.StatusIdle, "waiting": proto.StatusBlocked,
-}
-
-// parkedClaudeSessions are the sessions only parked claudes have open, each with the background job it went to. The
-// selection state machine lives in agentexec/claude (ParkedSessions); this adapts the node process registry and keeps
-// the node parkedJob shape the placement code reads.
-func parkedClaudeSessions(procs []claudeProc) map[string]parkedJob {
+// parkedClaudeSessions are the sessions only parked claudes have open, each with the background job it went to.
+func parkedClaudeSessions(procs []claudeProc) map[string]claude.ParkedJob {
 	in := make([]claude.ParkedProcess, 0, len(procs))
 	for _, c := range procs {
 		in = append(in, claude.NewParkedProcess(c.Kind, c.JobID, c.ParkedJobID, c.SessionID, c.Name))
 	}
-	core := claude.ParkedSessions(in)
-	out := make(map[string]parkedJob, len(core))
-	for id, j := range core {
-		out[id] = parkedJob{SessionID: j.SessionID(), Name: j.Name()}
-	}
-	return out
-}
-
-// parkedJob is the live background session a parked session went to: its id and name ("" when it is not running).
-type parkedJob struct{ SessionID, Name string }
-
-// shownIn is the job's session when the pane shows it (its name is the pane's title), else "".
-func (j parkedJob) shownIn(a host.Agent) string {
-	if j.SessionID == "" || !validID(j.SessionID) || j.Name == "" || a.Title != j.Name {
-		return ""
-	}
-	return j.SessionID
-}
-
-// onAgentsList is a parked session's pane on the agents list, idle: the state herdr reads off the title is not its.
-func onAgentsList(a host.Agent) host.Agent {
-	a.AgentStatus = proto.StatusIdle
-	return a
+	return claude.ParkedSessions(in)
 }
 
 // agentsListRefusal refuses a message to a parked session whose pane is on the agents list, nil for any other.
 func (n *Node) agentsListRefusal(id string) error {
-	n.mu.Lock()
-	listed := n.onAgentsList[id]
-	n.mu.Unlock()
-	if !listed {
+	if !n.panes.View().OnAgentsList(id) {
 		return nil
 	}
 	return refusal(openElsewhere, claudeAgentsList+"。这次没有发送。", map[string]any{"where": whereAgentsList})
 }
 
-// outsideSource is the source a live claude outside Persona's panes lists under, "" for one the node leaves alone: a
-// warm background process no session has claimed, a parked one (its session is the job's now), one that runs from an
-// SDK or another program (entrypoint sdk-…: its own host drives it), one inside a terminal of Persona's engines.
+// claudeEvidence is what the rules of node/agentexec/claude read of live claude c.
+func claudeEvidence(c claudeProc) claude.BgProc {
+	return claude.NewBgProc(
+		c.pid, c.SessionID, c.Entrypoint, c.Cwd, c.Name, c.NameSource, c.Kind, c.Status,
+		c.StatusUpdatedAt, c.ParkedJobID, c.JobID, c.Spare, c.StartedAt, c.ProcStart,
+		c.MessagingSocketPath, c.PeerProtocol, c.Tmux, c.dir,
+	)
+}
+
+// paneHostEnabled reports whether the host pane is in is on.
+func (n *Node) paneHostEnabled(pane string) bool {
+	kind := host.ParsePane(pane).Kind
+	return kind != "" && n.hosts != nil && n.hosts.Get(kind) != nil
+}
+
+// outsideSource is the source a live claude outside Persona's panes lists under.
 func (n *Node) outsideSource(c claudeProc) string {
-	switch {
-	case c.Spare || c.ParkedJobID != "" || !validID(c.SessionID):
+	source := claude.OutsideSource(claudeEvidence(c))
+	if source == proto.SourceClaudeTerminal && n.claudeInPane(c) {
 		return ""
-	case c.Kind == "bg":
-		return sourceClaudeBg
-	case c.Kind != "" && c.Kind != "interactive":
-		return ""
-	case desktopEntrypoint(c.Entrypoint):
-		return proto.SourceClaudeDesktop
-	case c.Entrypoint == "cli" && !n.claudeInPane(c):
-		return proto.SourceClaudeTerminal
 	}
-	return ""
+	return source
 }
 
-// claudeSessions lists live claudes outside Persona's panes that are not in seen, including placeholders before
-// their first transcript: background sessions, the desktop app's, and sessions in other terminals.
-func (n *Node) claudeSessions(procs []claudeProc, seen map[string]bool, livePanes map[string]bool) []proto.Session {
-	return n.claudeSessionsIn(procs, seen, livePanes, nil)
+// claudeInPane reports whether the claude runs in a pane an enabled engine lists. A pane variable alone is not enough;
+// a short grace keeps a freshly started claude on its engine's row until the engine reports it.
+func (n *Node) claudeInPane(c claudeProc) bool {
+	panes := n.panesOfPID(c.pid)
+	if len(panes) == 0 {
+		return false
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if claude.ListedIn(n.panes.View().HostAgents(), panes) {
+		return true
+	}
+	if n.paneClaudes == nil {
+		n.paneClaudes = map[int]claude.PaneGraceSeen{}
+	}
+	return claude.ObservePaneGrace(n.paneClaudes, c.pid, c.ProcStart, time.Now(), outsidePaneGrace, paneClaudeForget)
 }
 
-func (n *Node) claudeSessionsIn(procs []claudeProc, seen map[string]bool, livePanes map[string]bool, pass *codexListPass) []proto.Session {
-	if len(procs) == 0 {
-		n.setOutsideListed(nil)
-		return nil
+// unplacedBusyCLI: claudeInPane suppresses an outside row even if the host has lost the session binding. Such a busy
+// session stays visible without claiming that pane.
+func (n *Node) unplacedBusyCLI(c claudeProc) bool {
+	if !claude.BusyCLI(claudeEvidence(c)) {
+		return false
 	}
+	panes := n.panesOfPID(c.pid)
+	if len(panes) == 0 {
+		return false
+	}
+	v := n.panes.View()
+	last, listed := v.LastPane(c.SessionID), claude.ListedIn(v.HostAgents(), panes)
+	return listed || last != "" && slices.Contains(panes, last) && n.paneHostEnabled(last)
+}
+
+// recoverPaneActivity puts a busy claude's status on its pane row when the host has none to give. Session and pane both
+// have to match before the CLI is trusted.
+func (n *Node) recoverPaneActivity(rows []proto.Session, procs []claudeProc, pass *codexListPass) {
+	pending := map[string]*proto.Session{}
+	for i := range rows {
+		if s := &rows[i]; claude.LacksPaneActivity(*s) {
+			pending[s.SessionID] = s
+		}
+	}
+	for _, c := range procs {
+		s := pending[c.SessionID]
+		if s == nil || !claude.BusyCLI(claudeEvidence(c)) || !slices.Contains(n.panesOfPID(c.pid), s.PaneID) {
+			continue
+		}
+		s.Status = proto.StatusWorking
+		// The pane projection omitted queued prompts while the host status was uncertain. Reuse the list pass and keep
+		// the same revision.
+		if s.Rev > 0 {
+			path := n.transcriptPathIn(s.SessionID, pass)
+			if st, err := pass.stat(path); err == nil && st.Size() == s.Rev {
+				s.Queued = n.meta(path, st).queue
+			}
+		}
+		delete(pending, c.SessionID)
+	}
+}
+
+// inBlockedHerdrSession reports, and remembers, a claude that runs inside a blocked named herdr session.
+func (n *Node) inBlockedHerdrSession(c claudeProc, pass *codexListPass) bool {
+	if c.pid <= 0 {
+		return false
+	}
+	env := paneEnvOfPID(c.pid)
+	sess := herdr.EnvSession(func(name string) string { return env[name] })
+	if !n.herdrSessionBlocked(sess) || n.isAssistantSessionIn(c.SessionID, pass) || n.keptSessions()[c.SessionID] {
+		return false
+	}
+	n.noteHerdrSessionID(c.SessionID, sess)
+	return true
+}
+
+// claudeSessions lists the live claudes in procs that run outside Persona's panes and are not in seen, including
+// placeholders before their first transcript: background sessions, the desktop app's and sessions in other terminals. It
+// is the only writer of their rows. It also reconciles the pane rows listed so far and returns read-only rows for busy
+// sessions with a lost binding. The panes it reads a dialog from are added to livePanes.
+func (n *Node) claudeSessions(procs []claudeProc, rows []proto.Session, seen, livePanes map[string]bool, pass *codexListPass) []proto.Session {
+	n.recoverPaneActivity(rows, procs, pass)
 	var out []proto.Session
 	listed := map[string]bool{}
-	var desktop *claudeDesktopIndex // read once, when a desktop session is listed
+	var index desktop.ClaudeDesktopIndex // read once, when a desktop session is listed
+	indexRead := false
 	projects := map[string]string{}
 	for _, c := range procs {
 		id := c.SessionID
-		if seen[id] || listed[id] {
+		if _, exists := listed[id]; seen[id] || exists {
 			continue // a pane lists it (and a cli claude's environment is not read for nothing)
 		}
-		if sess := n.claudeProcHerdrSession(c); n.herdrSessionBlocked(sess) && !n.isAssistantSessionIn(id, pass) && !n.keptSessions()[id] {
-			n.noteHerdrSessionID(id, sess)
+		if n.inBlockedHerdrSession(c, pass) {
 			continue
 		}
 		source := n.outsideSource(c)
-		if source == "" {
+		if source == "" && !n.unplacedBusyCLI(c) {
 			continue
 		}
+		proc := claudeEvidence(c)
 		p := n.transcriptPathIn(id, pass)
-		var m quickMeta
-		var updatedAt time.Time
-		var rev int64
-		if c.StatusUpdatedAt > 0 {
-			updatedAt = time.UnixMilli(c.StatusUpdatedAt).UTC()
-		} else if c.StartedAt > 0 {
-			updatedAt = time.UnixMilli(c.StartedAt).UTC()
-		}
+		var m quickMeta // stays empty before the first transcript
+		read := false
+		updatedAt, rev := claude.OutsideUpdatedAt(proc), int64(0)
 		if p != "" {
 			st, err := pass.stat(p)
 			if err == nil {
-				m = n.meta(p, st)
+				m, read = n.meta(p, st), true
 				updatedAt, rev = lastUsed(m, st), st.Size()
 			} else if !os.IsNotExist(err) {
 				continue
 			}
 		}
-		listed[id] = true
-		status, ok := claudeBgStatus[c.Status]
-		if !ok {
-			status = proto.StatusUnknown
-		}
-		desktopArchived := false
+		status := claude.OutsideStatus(proc)
+		archived := false
+		endAsk := "" // its turn ended on the app's end-of-turn question to the owner, marked blocked
 		if source == proto.SourceClaudeDesktop {
-			if desktop == nil {
-				d := readClaudeDesktopIndex(n.home)
-				desktop = &d
+			if !indexRead {
+				index, indexRead = desktop.ReadIndex(n.home), true
 			}
-			desktopArchived = desktop.Archived(id)
-			if desktopArchived {
-				if status == proto.StatusDone {
-					status = proto.StatusIdle
+			archived = index.Archived(id)
+			if !archived && status == proto.StatusIdle {
+				if n.desktopSeen.TurnUnread(n.dir, id, index, desktop.AttendedNow, func() int64 { return time.Now().UnixMilli() }) {
+					status = proto.StatusDone // its last turn ended while nobody looked: Unread until it is seen
 				}
-			} else if status == proto.StatusIdle && n.desktopTurnUnread(id, *desktop) {
-				// Its last turn ended while nobody looked: Unread until it is seen (claudedesktop_unread.go).
-				status = proto.StatusDone
-			}
-		}
-		// Its turn ended on the app's end-of-turn question to the owner, marked blocked: it waits on them (#16406).
-		endAsk := ""
-		if p != "" && source == proto.SourceClaudeDesktop && !desktopArchived && (status == proto.StatusIdle || status == proto.StatusDone) {
-			if endAsk = endOfTurnAsk(p); endAsk != "" {
-				status = proto.StatusBlocked
+				if p != "" {
+					if endAsk = claude.EndOfTurnAsk(p); endAsk != "" {
+						status = proto.StatusBlocked
+					}
+				}
 			}
 		}
 		s := proto.Session{
 			SessionID: id, Cwd: c.Cwd, Status: status, Agent: "claude", Title: m.title, SourceKind: source,
 			Model: n.shownModel(id, m.model), LastText: snippet(m.lastText), UpdatedAt: updatedAt, Rev: rev, AgentSurface: m.surface,
 		}
-		s.Capabilities, s.ReadOnlyReason = outsideCapabilities(c)
-		if n.ccPluginInput(id, c.pid) {
-			if s.Capabilities == nil {
-				s.Capabilities = &proto.SessionCapabilities{Read: true}
-			}
-			s.Capabilities.Send = true
-			s.Capabilities.PluginInput = true // the owner's messages go in as their input (ccplugin.go)
-			s.ReadOnlyReason = ""
-			if n.ccPluginSettingsCapable(id, c.pid) {
-				s.Capabilities.Model = proto.Bool(true)
-				s.Efforts = slices.Clone(proto.EffortLevels)
-			}
+		if source == "" {
+			s = claude.UnboundRow(s)
+			n.decorateIn(&s, pass)
+			out = append(out, s)
+			listed[id] = false // deduplicate without advertising an outside delivery route
+			continue
 		}
-		if s.Capabilities != nil && c.Status == "busy" && n.ccPlugins.interruptCapable(id, c.pid) {
-			s.Capabilities.Interrupt = true
-		}
-		pluginPerms := n.ccPluginPermissionsCapable(id, c.pid)
-		pluginPassedOver := n.ccPluginClassicPassedOver(id, c.pid)
-		if s.Capabilities != nil && pluginPerms {
-			s.Capabilities.Approve = true
-		}
-		// A claude in a tmux pane says where it runs ("tmux":"orc:@11.%11") and no hooks of Persona's run there: the
-		// pane's screen is what its approval shows on, so it gets that screen and the keys into it (#2562).
+		listed[id] = true
+		s.Capabilities, s.ReadOnlyReason = claude.OutsideCapabilities(proc)
+		plugin := claude.NewBgPluginCaps(n.ccPluginInput(id, c.pid), n.ccPluginSettingsCapable(id, c.pid), n.ccPluginPermissionsCapable(id, c.pid),
+			n.ccPluginClassicPassedOver(id, c.pid), n.ccPlugins.interruptCapable(id, c.pid))
+		s = plugin.Apply(s, proc)
 		if pane := outsidePane(c); pane != "" {
-			s.PaneID = pane
-			if s.Capabilities == nil {
-				s.Capabilities = &proto.SessionCapabilities{Read: true}
+			livePanes[pane] = true // its dialog read is kept while the claude lives
+			dialog := ""
+			if status != proto.StatusWorking {
+				dialog = n.dialogOn(id, pane)
 			}
-			s.Capabilities.Terminal = true
-			s.Capabilities.Send = true         // the owner's message can be typed here even with no inbox (#5965)
-			s.Capabilities.Approve = true      // its pane's screen carries dialogs and takes approval keys (#2562)
-			s.Capabilities.Interrupt = true    // Esc goes straight to its pane even with no inbox (session.interrupt)
-			s.Capabilities.PluginInput = false // this pane, not the plugin, carries the owner's input
-			s.Capabilities.Model = proto.Bool(true)
-			s.Capabilities.Modes = proto.CanModes(true)
-			s.Capabilities.QueueEdit, s.Capabilities.QueueSendNow = proto.Bool(true), proto.Bool(true) // its queue's keys go here
-			s.Efforts = slices.Clone(proto.EffortLevels)
-			s.ReadOnlyReason = ""
-			livePanes[pane] = true // its dialog read is kept while the claude lives (forgetDialogs)
-			// Its own status file says waiting when a dialog has the keyboard, but a build that does not: a resting
-			// claude's screen is read, as for a pane (dialogstatus.go).
-			if status == proto.StatusIdle || status == proto.StatusDone || status == proto.StatusUnknown {
-				if head := n.dialogOn(id, pane); head != "" {
-					s.Status, s.AttentionReason = proto.StatusBlocked, head
-				}
-			} else if status == proto.StatusBlocked {
-				// The phone answers the dialog on the pane's screen: the row names it once it is read (#5965).
-				s.AttentionReason = n.dialogOn(id, pane)
-			}
+			s = claude.OutsidePaneRow(s, pane, dialog)
+		}
+		if source == proto.SourceClaudeTerminal && claude.CanStopOutsideProc(proc, takeoverWriterPort{}) {
+			s.Capabilities.Close = proto.Bool(true)
 		}
 		if endAsk != "" && s.AttentionReason == "" {
-			s.AttentionReason = endAsk // the owner answers it with a message, which reaches it through its inbox
+			s.AttentionReason = endAsk
 		}
-		if desktopArchived && !s.Assistant && (s.Status == proto.StatusDone || s.Status == proto.StatusIdle) {
+		if archived && (s.Status == proto.StatusDone || s.Status == proto.StatusIdle) {
 			settleDownstreamArchived(&s)
 		}
-		hasActiveCard := n.activeAskTable().Active(id) || n.ccPlugins.hasActivePermission(id)
-		hasPublishedAsk := s.Capabilities != nil && s.Capabilities.Send && s.PaneID == "" && n.cx.hasOutsideAsk(id)
-		// Reconcile the pane-less held records before deriving the card capability (#26490): a record whose
-		// message was taken or whose Held-dialog episode ended on the computer is pruned, so the Approve grant
-		// below and the session.screen projection both stop reviving the stale card.
-		if s.PaneID == "" && n.heldSends.hasRecords(id) {
-			n.reconcileHeldSends(id, c)
-		}
-		// A pane-less desktop/IDE Claude with a transcript-confirmed held peer message has the read-only held card
-		// (#25972); its only phone action is Dismiss (hand back to the computer), which the clients' answer gate
-		// admits only with the session's approve capability, exactly as for the clq_ question cards.
-		hasReadOnlyHeld := s.PaneID == "" && n.heldSends.hasConfirmed(id, time.Now())
-		if hasActiveCard || hasPublishedAsk || hasReadOnlyHeld {
-			if s.Capabilities == nil {
-				s.Capabilities = &proto.SessionCapabilities{Read: true}
-			}
+		hasCard := n.activeAskTable().Active(id) || n.ccPlugins.hasActivePermission(id)
+		asked := s.Capabilities.Send && s.PaneID == "" && n.cx.hasOutsideAsk(id)
+		// Reconcile the pane-less held records before deriving the card capability.
+		held := s.PaneID == "" && n.heldConfirmed(id, c)
+		if hasCard || asked || held {
 			s.Capabilities.Approve = true
 		}
-		if status == proto.StatusBlocked && s.AttentionReason == "" && !hasActiveCard {
-			if pluginPassedOver {
-				s.AttentionReason = proto.AttentionClaudePluginPassedOver
-			} else if source == proto.SourceClaudeDesktop && pluginPerms {
-				s.AttentionReason = proto.AttentionClaudeDesktopComputer
-			} else {
-				s.AttentionReason = proto.AttentionClaudeComputer // no dialog read from a pane (yet)
-			}
-			if !pluginPerms && s.Capabilities != nil && s.Capabilities.Send && s.PaneID == "" && (hasPublishedAsk || n.askingOutside(c)) {
-				s.AttentionReason = proto.AttentionClaudeAnswer // a message answers it (sendOutside)
-				// Its question is a card the apps answer (claudeoutside_ask.go): the answer goes as that message.
+		if status == proto.StatusBlocked && s.AttentionReason == "" && !hasCard {
+			s.AttentionReason = plugin.ComputerAttention(source)
+			if plugin.ReplyAnswers(s) && (asked || n.pendingOutsideAsk(c) != nil) {
+				s.AttentionReason = proto.AttentionClaudeAnswer
 				s.Capabilities.Approve = true
 			}
 		}
 		if s.Cwd == "" {
 			s.Cwd = m.cwd
 		}
-		// The transcript's title first, then a name something chose for this claude, then its first message (untitled)
-		// as for any session. The name Claude derives itself only stands in while there is nothing else: it is the
-		// directory's base name and two hex digits, so the sessions of one directory differed by those alone.
+		// The transcript's title first, then a chosen name, then the first message.
 		if s.Title == "" && c.NameSource != "derived" {
 			s.Title = c.Name
 		}
@@ -309,23 +261,22 @@ func (n *Node) claudeSessionsIn(procs []claudeProc, seen map[string]bool, livePa
 		if s.Title == "" {
 			s.Title = c.Name
 		}
-		n.setSessionContext(&s, m)
-		n.orcaHeads.note(id, m.first, p) // a worker Orca dispatched (orcaworkers.go)
-		if m.agentIntroduced || (desktop != nil && desktop.Scheduled[id]) ||
-			(transcript.ClaudeOneShot(c.Entrypoint) && source != proto.SourceClaudeDesktop) {
+		if read {
+			n.setSessionContext(&s, m)
+			n.orcaHeads.note(id, m.first, p) // a worker Orca dispatched
+		}
+		if m.agentIntroduced || index.Scheduled[id] || transcript.ClaudeOneShot(c.Entrypoint) && source != proto.SourceClaudeDesktop {
 			s.SetAgentIntroduced(true)
 		}
-		if c.pid > 0 && paneEnvOfPID != nil && (s.ContextTokens > 0 || !s.AgentIntroduced()) {
+		if c.pid > 0 {
 			env := paneEnvOfPID(c.pid)
 			if s.ContextTokens > 0 {
-				setClaudeProcessWindow(&s, env)
+				claude.SetClaudeProcessWindow(&s, env)
 			}
-			if !s.AgentIntroduced() && agentIntroducedByEnv(env, "claude", id) {
+			if agentIntroducedByEnv(env, "claude", id) {
 				s.SetAgentIntroduced(true)
 			}
 		}
-		s.ModelFallback = m.modelFallback
-		m.putActivity(&s)
 		var level string
 		var observedAt time.Time
 		if source == proto.SourceClaudeDesktop {
@@ -334,58 +285,44 @@ func (n *Node) claudeSessionsIn(procs []claudeProc, seen map[string]bool, livePa
 			}
 		}
 		s.PermissionMode, s.Effort = n.currentModesWithEffort(id, m, level, observedAt)
-		m.turnErr.set(&s)
-		if status == proto.StatusWorking || status == proto.StatusBlocked {
-			s.Queued = m.queue
+		if read {
+			s.ModelFallback = m.modelFallback
+			m.putActivity(&s)
+			m.turnErr.set(&s)
+			if status == proto.StatusWorking || status == proto.StatusBlocked {
+				s.Queued = m.queue
+			}
+			s.WokeByTask = m.wake
+			s.Loop, s.Goal, s.Plan = m.loop, m.goal, m.plan
+			n.setBackground(&s, m)
 		}
-		s.WokeByTask = m.wake
-		n.setBackground(&s, m)  // as for a pane's session
-		n.setBackgroundWait(&s) // bgwait.go (#6045, #13744)
-		s.Loop, s.Goal, s.Plan = m.loop, m.goal, m.plan
+		n.setBackgroundWait(&s)
 		s.Subagents = n.subagentsInPass(id, pass)
 		if source == proto.SourceClaudeDesktop {
-			n.decorateClaudeDesktop(&s, *desktop, projects)
+			n.decorateClaudeDesktop(&s, index, projects)
 		}
 		n.decorateIn(&s, pass)
 		out = append(out, s)
 	}
-	n.setOutsideListed(listed)
+	n.mu.Lock()
+	n.outsideListed = listed
+	n.mu.Unlock()
 	return out
 }
 
-// outsideCapabilities: read always; send when its peer inbox is one the node can use, with a reason when not. Never
-// modes: the peer inbox carries messages only, and the session has no pane to drive the TUI's pickers in (setModes).
-// Nor the queue's edit or send-now: Claude Code's queue is on its own screen, and both are keys only a pane takes
-// (queue.go); the apps would otherwise offer them to any Claude Code (#12789).
-func outsideCapabilities(c claudeProc) (*proto.SessionCapabilities, string) {
-	caps := &proto.SessionCapabilities{Read: true, Modes: proto.CanModes(false), QueueEdit: proto.Bool(false), QueueSendNow: proto.Bool(false)}
-	p, has := peerOf(c)
-	switch {
-	case has && peerReachable(p):
-		caps.Send = true
-		// A turn it runs, or a question it waits on, stops at a message of priority now (interruptOutside).
-		caps.Interrupt = c.Status == "busy" || c.Status == "waiting"
-		return caps, ""
-	case c.Kind == "bg":
-		return caps, claudeBgReadOnly
-	case !has:
-		return caps, proto.ReadOnlyClaudeNoInbox
+// heldConfirmed reports whether session id has a message its claude c holds for approval at the computer.
+func (n *Node) heldConfirmed(id string, c claudeProc) bool {
+	at := time.Now()
+	if n.heldSends.hasRecords(id) {
+		n.reconcileHeldSends(id, c)
 	}
-	return caps, proto.ReadOnlyClaudeInbox
+	return n.heldSends.hasConfirmed(id, at)
 }
 
-// outsidePane is the tmux pane an outside claude runs in, "" when it runs in none (#2562): Claude Code writes the pane
-// down in its own session file, and the process's TMUX names the server that pane belongs to ("" for the default one).
-func outsidePane(c claudeProc) string {
-	socket := ""
-	if paneEnvOfPID != nil {
-		socket = tmuxSocket(paneEnvOfPID(c.pid)[tmuxEnv])
-	}
-	return tmuxPaneOf(c.Tmux, socket)
-}
+// outsidePane is the tmux pane an outside claude runs in, "" when none.
+func outsidePane(c claudeProc) string { return claude.OutsidePane(c.Tmux, paneEnvOfPID(c.pid)) }
 
-// outsidePaneOf is the tmux pane a session outside Persona's panes runs in, "" for any other session: where a card's
-// answer goes when no host lists an agent for it (send.go paneFor, panescreen.go screen).
+// outsidePaneOf is the tmux pane a session outside Persona's panes runs in.
 func (n *Node) outsidePaneOf(id string) string {
 	c, ok := n.outsideClaude(id)
 	if !ok {
@@ -394,63 +331,64 @@ func (n *Node) outsidePaneOf(id string) string {
 	return outsidePane(c)
 }
 
-// outsideClaude is the live claude outside Persona's panes that has session id open (outsideSource), ok false when
-// none has.
-func (n *Node) outsideClaude(id string) (claudeProc, bool) {
+// outsideClaude is the live claude outside Persona's panes that has id open.
+func (n *Node) outsideClaude(id string) (claudeProc, bool) { return n.outsideClaudeOf(id, false) }
+
+// outsideClaudeOf is outsideClaude, where the desktop app may own the session (its index or Persona's launcher names it).
+// The app warms the claude of a session nothing has been typed in yet and keeps it marked spare until its first turn
+// (#37657): for such a session it also finds that claude, so the app's send path can reach its inbox. Listing
+// (outsideSource) is unchanged, so unrelated warm spares stay off the list.
+func (n *Node) outsideClaudeOf(id string, desktopOwned bool) (claudeProc, bool) {
 	if !validID(id) {
 		return claudeProc{}, false
 	}
 	for _, c := range n.liveClaudes() {
-		if c.SessionID == id && n.outsideSource(c) != "" {
+		if c.SessionID == id && (n.outsideSource(c) != "" || desktopOwned && claude.DesktopAppSpare(claudeEvidence(c))) {
 			return c, true
 		}
 	}
 	return claudeProc{}, false
 }
 
-// sendOutside sends text to a session a claude outside Persona's panes has open, through its plugin or peer inbox. A verified
-// owner's ordinary message to a claude in tmux is left for send's usual pane path instead; anyone else's message there
-// still needs the inbox and is refused without one, never typed. With no plugin delivery, pane or inbox, handled is false and the
-// caller refuses the session as open elsewhere (openElsewhereRefusal). Nothing starts a second claude --resume on the
-// same transcript. A send counts once the session wrote that it took the message (peerTaken); one it did not take in
-// time — held for the person at the computer, dropped as a duplicate — is reported as not confirmed (delivered
-// unknown), so the app neither shows it as sent nor resends it by itself.
+// sendOutside sends text to an outside Claude through its plugin or peer inbox.
 func (n *Node) sendOutside(ctx context.Context, id, text string, images []proto.Image) (handled bool, err error) {
 	return n.sendOutsidePriority(ctx, id, text, images, "")
 }
 
-// sendOutsidePriority is sendOutside with a priority the caller has already established from the transcript's full
-// items. An empty priority uses the quick-metadata question check below.
+// sendOutsidePriority is sendOutside with a priority the caller established from the transcript's full items ("": the
+// quick-metadata question check in sendOutsideOf decides).
 func (n *Node) sendOutsidePriority(ctx context.Context, id, text string, images []proto.Image, forced string) (handled bool, err error) {
-	c, ok := n.outsideClaude(id)
+	return n.sendOutsideOf(ctx, id, text, images, forced, false)
+}
+
+// sendOutsideOf is sendOutsidePriority to the claude outsideClaudeOf finds.
+func (n *Node) sendOutsideOf(ctx context.Context, id, text string, images []proto.Image, forced string, desktopOwned bool) (bool, error) {
+	if len(images) > 0 {
+		text = n.attachOriginalImageNotes(text, images)
+	}
+	c, ok := n.outsideClaudeOf(id, desktopOwned)
 	if !ok {
 		return false, nil
 	}
-	pane := outsidePane(c)
+	pane, owner := outsidePane(c), ownerDeliveryOf(ctx)
 	slash := strings.HasPrefix(strings.TrimSpace(text), "/")
-	if slash && (!claude.CCPluginSafeSlash(text) || ownerDeliveryOf(ctx) == nil || forced != "" || pane != "" || len(images) > 0) {
-		// Commands require native plugin owner input; the peer inbox and outside tmux route do not run them.
+	if slash && !claude.PluginTakesCommand(text, forced, pane, owner != nil, len(images)) {
 		return true, refusal(peerCommand, peerCommandMsg, nil)
 	}
-	if forced == "" && pane != "" && ownerDeliveryOf(ctx) != nil {
-		return false, nil // the owner's own words go through send's ordinary tmux-pane checks and confirmation (#5965)
+	if forced == "" && pane != "" && owner != nil {
+		return false, nil // the owner's own words go through send's ordinary tmux-pane checks
 	}
 	if len(images) > 0 {
 		paths, err := n.saveImages(images)
 		if err != nil {
-			return true, err
+			return true, uncertain(err)
 		}
-		text = attachImages(text, paths)
+		text = claude.AttachImages(text, paths)
 	}
-	// A session waiting on a question it asked takes the message as its answer: at priority now it ends that wait (the
-	// question's call ends unanswered) and runs the message; queued, it would wait behind the question until someone
-	// answered it on the computer. One waiting on a permission prompt or another dialog gets it queued as before: at
-	// now it would decline the prompt, which is the computer's to approve.
+	// A session waiting on a question it asked takes the message as its answer: at priority now it ends that wait and
+	// runs the message; queued, it waits behind the question. A permission/dialog wait queues as before.
 	var offset int64
-	priority := forced
-	if priority == "" {
-		priority = peerNext
-	}
+	priority := cmp.Or(forced, peerNext)
 	if path := n.transcriptPath(id); path != "" {
 		if st, err := os.Stat(path); err == nil {
 			offset = st.Size()
@@ -459,305 +397,194 @@ func (n *Node) sendOutsidePriority(ctx context.Context, id, text string, images 
 			}
 		}
 	}
-	// The owner's own message goes in as their input through Persona's plugin when the session has it (ccplugin.go),
-	// whether idle, queued behind a running turn or behind a dialog; otherwise, and when the plugin does not take it,
-	// through the inbox.
-	if owner := ownerDeliveryOf(ctx); owner != nil && forced == "" && priority == peerNext {
-		if ok, why := n.ccPluginSend(ctx, c, id, text); ok {
-			log.Printf("send %s: claude %d (%s) took it as the user's input through Persona's plugin", id, c.pid, c.Entrypoint)
-			if c.Status == "busy" || c.Status == "waiting" {
-				markSendQueued(ctx) // it runs when the turn ends
-			}
-			// Behind a permission prompt or a plan to approve, it runs only once that is answered at the computer.
-			if now, ok := n.outsideClaude(id); ok && claudeBgStatus[now.Status] == proto.StatusBlocked {
-				if w, ok := ctx.Value(computerWaitKey{}).(*bool); ok {
-					*w = true
-				}
-			}
-			owner.as, owner.reason = deliveredUserInput, ""
-			return true, nil
-		} else {
-			owner.as, owner.reason = deliveredRelayed, why
+	noteWait := func() { // it took the message while a dialog only the computer answers is up
+		if now, ok := n.outsideClaudeOf(id, desktopOwned); ok && claude.MapBgStatus(now.Status) == proto.StatusBlocked {
+			claude.NoteComputerWait(ctx)
 		}
 	}
+	// The owner's message goes in as their input through Persona's plugin when it has it; otherwise through the inbox.
+	if owner != nil && forced == "" && priority == peerNext {
+		took, why := n.ccPluginSend(ctx, c, id, text)
+		if took {
+			log.Printf("send %s: claude %d (%s) took it as the user's input through Persona's plugin", id, c.pid, c.Entrypoint)
+			if claude.TurnHeld(c.Status) {
+				markSendQueued(ctx) // it runs when the turn ends
+			}
+			noteWait()
+			owner.as, owner.reason = deliveredUserInput, ""
+			return true, nil
+		}
+		owner.as, owner.reason = deliveredRelayed, why
+	}
 	if slash {
-		// A missing, outdated or refusing plugin must not relay a command as text (skipSlashCommands).
+		// A missing, outdated or refusing plugin must not relay a command as text.
 		return true, refusal(peerCommand, peerCommandMsg, nil)
 	}
 	p, has := peerOf(c)
 	if !has {
 		if pane != "" {
-			return true, refusal(peerUnsupported, peerNoInboxMsg, nil) // nobody else's words may be typed into the pane
+			return true, refusal(peerUnsupported, peerNoInboxMsg, nil)
 		}
 		return false, nil
 	}
-	p = p.WithFromMode(n.peerAttest(ctx, c, id))
-	p = p.WithVoice(peerVoiceOf(ctx, n.bin, n.exe)) // only the owner's own words read as the user's (#25790, #16407)
-	err = peerSendAt(ctx, p, id, text, priority)
-	var pe *errPeer
-	if asPeer(err, &pe) {
+	taken, refused, err := n.putInInbox(ctx, c, p, id, text, priority, peer.QuotedExecutable(n.bin, n.exe), offset)
+	switch {
+	case refused != nil:
 		log.Printf("send %s: claude %d's inbox refused: %v", id, c.pid, err)
-		return true, refusal(pe.Code(), pe.Message(), map[string]any{"pid": c.pid})
-	}
-	if peerTaken(ctx, func() string { return n.transcriptPath(id) }, offset, text, peerConfirmWait) {
+		return true, refused
+	case taken:
 		log.Printf("send %s: claude %d (%s) took it through its inbox (%s)", id, c.pid, c.Entrypoint, priority)
-		// Taken into its queue while a permission prompt or another dialog holds it: Claude reads the message only once
-		// that is answered at the computer, which the answer says (waits_on_computer). The status is read once, after
-		// the take: a prompt that opened just after a busy session queued the message marks it too, and rightly, since
-		// it still waits on the computer. A message at priority now waits on nothing: it ended the question it answers
-		// (the status file may say waiting a moment longer).
-		if now, ok := n.outsideClaude(id); ok && priority == peerNext && claudeBgStatus[now.Status] == proto.StatusBlocked {
-			if w, ok := ctx.Value(computerWaitKey{}).(*bool); ok {
-				*w = true
-			}
+		if priority == peerNext {
+			noteWait()
 		}
 		return true, nil
-	}
-	if err != nil {
+	case err != nil:
 		log.Printf("send %s: claude %d's inbox: %v", id, c.pid, err)
 		return true, uncertain(err)
 	}
-	if !p.Voice().Owner() {
-		// The hold notice (when Claude writes one) names why and is the evidence the message is actually held: keep
-		// both with the record so the pane-less read-only card can show the same grey reason line as the terminal's
-		// held dialog and is only projected once the notice exists (#25972).
-		cause, held := peerHeldNotice(n.transcriptPath(id), offset)
-		n.heldSends.add(id, text, relayFromOf(ctx), cause, held, time.Now(), offset) // its card names the sender and shows all of it (#25941)
+	if owner == nil {
+		// Keep the hold notice with the record so the pane-less held card shows the reason and is projected once known.
+		at := time.Now()
+		cause, held := peer.HeldNotice(n.transcriptPath(id), offset)
+		n.heldSends.add(id, text, peer.RelayFromOf(ctx), cause, held, at, offset)
 	}
-	if peerHeldSeen(n.transcriptPath(id), offset) {
+	_, held := peer.HeldNotice(n.transcriptPath(id), offset)
+	if held {
 		log.Printf("send %s: written to claude %d's inbox, not taken within %s: it holds it for approval at the computer", id, c.pid, peerConfirmWait)
-		return true, heldOnComputer()
+	} else {
+		log.Printf("send %s: written to claude %d's inbox, not taken within %s (held or dropped there)", id, c.pid, peerConfirmWait)
 	}
-	log.Printf("send %s: written to claude %d's inbox, not taken within %s (held or dropped there)", id, c.pid, peerConfirmWait)
-	return true, unconfirmed()
+	return true, inboxUntaken(held)
 }
 
-// peerAttest is the from-mode the node states in a message to session id, which claude c has open (claudepeer.go). It
-// is the class of whoever's words the message carries, bound to evidence taken when the message is sent, and stated
-// only where that evidence is reliable (#9607):
-//   - the owner's own message (ownerInputExact), card answer or Stop (the Devices manager's owner-control RPC): it goes in as the session's own user's words, the one authorization the node acts on. The
-//     person who owns the session is the one its permission prompts and held messages wait on, and what they type at its
-//     terminal goes in whatever its mode. bypass when live receiver evidence puts the session in that class
-//     (peerSessionClassAt); nothing otherwise (a session that prompts takes a message that states none). Uncertain
-//     evidence can only make the session hold the message, never take more than its owner could.
-//   - an Agent message on the source-permission delivery RPC: the source node captured its class when the words were produced, bound to the source process and call. It never becomes owner input.
-//   - anything without reliable source evidence (including older peers and non-owner controls): nothing.
-func (n *Node) peerAttest(ctx context.Context, c claudeProc, id string) string {
-	if ownerDeliveryOf(ctx) != nil {
-		if peerSessionClassAt(ctx, n, c, id) == peerModeBypass {
-			return peerModeBypass
-		}
-		return ""
+// putInInbox writes text to the peer inbox p of claude c and waits for session id's transcript to show it past offset.
+// refused is the inbox's answer when nothing reached the session. The owner's own words read as the user's; any other
+// message names its sender, with executable for the reply.
+func (n *Node) putInInbox(ctx context.Context, c claudeProc, p peer.Peer, id, text, priority, executable string, offset int64) (taken bool, refused, err error) {
+	voice := peer.NewVoice(true, "", "", "", "")
+	if ownerDeliveryOf(ctx) == nil {
+		from := peer.RelayFromOf(ctx)
+		voice = peer.NewVoice(false, from.From, peer.RelayMachineOf(ctx), from.FromSession, executable)
 	}
-	mode, _ := ctx.Value(sourceDeliveryKey{}).(string)
+	p = p.WithFromMode(n.peerAttest(ctx, c, id)).WithVoice(voice)
+	err = peerSendAt(ctx, p, id, text, priority)
+	var pe *peer.SendError
+	if errors.As(err, &pe) {
+		return false, refusal(pe.Code(), pe.Message(), map[string]any{"pid": c.pid}), err
+	}
+	return peer.Taken(ctx, func() string { return n.transcriptPath(id) }, offset, text, peerConfirmWait), nil, err
+}
+
+// inboxUntaken is the error of a message written to an inbox and not taken in time: held there for approval, or not known.
+func inboxUntaken(held bool) error {
+	b, _ := json.Marshal(map[string]any{"delivered": deliveredUnknown})
+	if held {
+		return &rpc.Error{Code: peerHeld, Message: peerHeldMsg, Data: b}
+	}
+	return &rpc.Error{Code: peerUnconfirmed, Message: peerUnconfirmedMsg, Data: b}
+}
+
+// peerAttest is the from-mode the node states for a message to session id.
+func (n *Node) peerAttest(ctx context.Context, c claudeProc, id string) string {
+	if ownerDeliveryOf(ctx) == nil {
+		mode, _ := ctx.Value(sourceDeliveryKey{}).(string)
+		return mode
+	}
+	if peerSessionClass(ctx, n, c, id) == peerModeBypass {
+		return peerModeBypass
+	}
+	return ""
+}
+
+// peerSessionClass classifies the session's permission mode. It also accepts plan mode for owner delivery when the
+// destination can switch to bypass.
+func peerSessionClass(ctx context.Context, n *Node, c claudeProc, id string) string {
+	mode := peerSessionModeAt(ctx, n, c, id)
+	if mode == proto.ModePlan && c.pid > 0 && claudeCanBypass(c.pid) {
+		return peerModeBypass
+	}
+	return claude.PermissionClass(mode)
+}
+
+// peerSessionModeAt reads the current permission mode: a live footer is freshest, then the newest transcript copy, then
+// argv/settings evidence.
+func peerSessionModeAt(ctx context.Context, n *Node, c claudeProc, id string) string {
+	if pane := n.liveClaudePane(c, id); pane != "" {
+		readCtx, cancel := ctx, context.CancelFunc(func() {})
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			readCtx, cancel = context.WithTimeout(ctx, 2*time.Second)
+		}
+		text, err := n.readPane(readCtx, pane, "visible", 60)
+		cancel()
+		if err == nil {
+			if mode := claude.ScreenMode(text); mode != "" {
+				return mode
+			}
+		}
+	}
+	configDir := filepath.Dir(c.dir)
+	var mode string
+	var at time.Time
+	if path, st := claude.NewestTranscript(configDir, id); st != nil {
+		m := n.metaNow(path, st)
+		mode, at = claude.TranscriptMode(path, st.Size(), m.mode, m.modeAt, m.modeFromHead)
+	}
+	if claude.LaunchDecidesMode(claudeEvidence(c), mode, at) {
+		if args, err := processArgv(c.pid); err == nil {
+			if launched := claude.ArgsPermissionMode(args); launched != "" {
+				return launched
+			}
+			return cmp.Or(gatewayPort{n}.SettingsDefaultMode(args, c.Cwd, configDir, n.home), mode)
+		}
+	}
 	return mode
 }
 
-// peerSessionClass is the classifier without a send context. Keep its signature for callers that only inspect a class.
-func peerSessionClass(n *Node, c claudeProc, id string) string {
-	return peerSessionClassAt(context.Background(), n, c, id)
-}
-
-// peerSessionClassAt also accepts plan mode for owner delivery if the destination can switch to bypass.
-func peerSessionClassAt(ctx context.Context, n *Node, c claudeProc, id string) string {
-	mode := peerSessionModeAt(ctx, n, c, id)
-	if mode == "plan" && claudeCanBypass(c.pid) {
-		return peerModeBypass
-	}
-	return permissionClass(mode)
-}
-
-// liveClaudePane returns a readable terminal pane hosting claude process c (external tmux or a
-// Persona-managed herdr/Orca/Tern pane whose host can capture its screen), or "" when none is readable.
-// For Persona-managed panes, only an interactive CLI Claude that owns the pane (not a nested child
-// process inheriting HERDR_PANE / ORCA_PANE from a more privileged parent) may read that pane's TUI.
+// liveClaudePane returns a readable terminal pane hosting claude c, or "". Persona-managed panes only match an
+// interactive CLI Claude that owns the pane.
 func (n *Node) liveClaudePane(c claudeProc, id string) string {
 	if pane := outsidePane(c); pane != "" {
 		return pane
 	}
-	if n == nil || n.hosts == nil || c.Entrypoint != "cli" {
+	if c.Entrypoint != "cli" {
 		return ""
 	}
 	canRead := func(pane string) bool {
-		if pane == "" {
+		if pane == "" || n.hosts == nil {
 			return false
 		}
 		h, _ := n.hosts.Pane(pane)
 		return h != nil && drivesScreen(h)
 	}
-	paneOwnedBy := func(pane string) bool {
-		if a, ok := n.agent(id); ok && a.Agent == "claude" && a.PaneID == pane {
-			return true
-		}
-		if owner := n.paneCaller(pane); owner == id {
-			return true
-		} else if owner != "" {
-			n.mu.Lock()
-			pid := n.panePIDs[pane].pid
-			n.mu.Unlock()
-			return c.pid > 0 && pid == c.pid
-		}
-		return true
+	own := "" // the pane a host shows this session's claude in
+	if ag, ok := n.agent(id); ok && ag.Agent == "claude" {
+		own = ag.PaneID
 	}
 	if c.pid > 0 {
-		if panes := n.panesOfPID(c.pid); len(panes) > 0 {
-			for _, pane := range panes {
-				if canRead(pane) && paneOwnedBy(pane) {
-					return pane
-				}
+		for _, pane := range n.panesOfPID(c.pid) {
+			if !canRead(pane) {
+				continue
+			}
+			if pane == own {
+				return pane
+			}
+			caller := n.paneCaller(pane)
+			n.mu.Lock()
+			panePID := n.panePIDs[pane].pid
+			n.mu.Unlock()
+			if claude.OwnsPane(claudeEvidence(c), id, caller, panePID) {
+				return pane
 			}
 		}
 	}
-	if a, ok := n.agent(id); ok && a.Agent == "claude" && canRead(a.PaneID) {
-		return a.PaneID
+	if canRead(own) {
+		return own
 	}
 	return ""
 }
 
-// claudeSettingsDefaultMode reads permissions.defaultMode from Claude Code's effective settings
-// hierarchy (managed settings, --settings in argv, project local/shared settings, and configDir's
-// settings.json), returning only a known permission mode or "" and respecting disableBypassPermissionsMode.
-func claudeSettingsDefaultMode(args []string, cwd, configDir, home string) string {
-	var files []string
-	files = append(files, claudeManagedSettingsFiles()...)
-	for _, dirs := range [][]string{claudeManagedSettingsDirs, claudeLinuxManagedSettingsDirs} {
-		for _, d := range dirs {
-			if ents, err := os.ReadDir(d); err == nil {
-				for _, e := range ents {
-					if strings.HasSuffix(e.Name(), ".json") {
-						files = append(files, filepath.Join(d, e.Name()))
-					}
-				}
-			}
-		}
-	}
-	if s := settingsArg(args); s != "" {
-		files = append(files, s)
-	}
-	if cwd != "" {
-		files = append(files, filepath.Join(cwd, ".claude", "settings.local.json"), filepath.Join(cwd, ".claude", "settings.json"))
-	}
-	if configDir != "" {
-		files = append(files, filepath.Join(configDir, "settings.json"))
-	}
-	mode := ""
-	bypassDisabled := false
-	for _, f := range files {
-		s, err := readLauncherSettings(f, cwd, home)
-		if err != nil {
-			continue
-		}
-		perms, _ := s["permissions"].(map[string]any)
-		if perms == nil {
-			continue
-		}
-		if disable, _ := perms["disableBypassPermissionsMode"].(string); strings.TrimSpace(disable) == "disable" {
-			bypassDisabled = true
-		}
-		if mode == "" {
-			if m, _ := perms["defaultMode"].(string); m != "" {
-				m = strings.TrimSpace(m)
-				if slices.Contains(permissionModes, m) {
-					mode = m
-				}
-			}
-		}
-	}
-	if mode == proto.ModeBypass && bypassDisabled {
-		return ""
-	}
-	return mode
-}
-
-// peerSessionModeAt reads the current permission mode. A readable live terminal footer
-// (external tmux or Persona-managed herdr/Orca/Tern pane) is the freshest mode: shift+tab
-// changes it before Claude writes the transcript. A visible composer without a recognized mode
-// is prompting: bypass and plan keep their indicators when a draft or dialog hides default's
-// hint. Without live evidence, read the newest transcript copy in claude c's own config directory,
-// bypassing the ordinary metadata cache (scanning past lookBackReach when a long turn pushed the
-// last prompt out of the 8 MB window). When neither live screen nor the current process's
-// transcript names a mode, inspect the live process's argv (--permission-mode /
-// --dangerously-skip-permissions) and effective settings permissions.defaultMode.
-func peerSessionModeAt(ctx context.Context, n *Node, c claudeProc, id string) string {
-	mode := ""
-	if pane := n.liveClaudePane(c, id); pane != "" {
-		readCtx := ctx
-		var cancel context.CancelFunc
-		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-			readCtx, cancel = context.WithTimeout(ctx, 2*time.Second)
-		}
-		text, err := n.readPane(readCtx, pane, "visible", 60)
-		if cancel != nil {
-			cancel()
-		}
-		if err == nil {
-			mode = tuiMode(text)
-			if mode == "" && tuiPromptingScreen(text) {
-				return "default"
-			}
-		}
-	}
-	if mode == "" {
-		configDir := filepath.Dir(c.dir)
-		matches, _ := filepath.Glob(filepath.Join(literalGlobPath(configDir), "projects", "*", id+".jsonl"))
-		var path string
-		var newest os.FileInfo
-		for _, m := range matches {
-			if st, err := os.Stat(m); err == nil && (newest == nil || st.ModTime().After(newest.ModTime())) {
-				path, newest = m, st
-			}
-		}
-		var m quickMeta
-		if newest != nil {
-			m = n.metaNow(path, newest)
-			if m.mode == "" || m.modeFromHead {
-				if scanned, scannedAt := lastTranscriptPermissionMode(path, newest.Size()); scanned != "" {
-					m.mode, m.modeAt = scanned, scannedAt
-				}
-			}
-		}
-		mode = m.mode
-		if c.pid > 0 && (mode == "" || (c.StartedAt > 0 && !m.modeAt.IsZero() && m.modeAt.UnixMilli() < c.StartedAt)) {
-			if args, err := processArgv(c.pid); err == nil {
-				if argMode := argsPermissionMode(args); argMode != "" {
-					mode = argMode
-				} else if cfgMode := claudeSettingsDefaultMode(args, c.Cwd, configDir, n.home); cfgMode != "" {
-					mode = cfgMode
-				}
-			}
-		}
-	}
-	return mode
-}
-
-// computerWaitKey is the node-visible alias of the extracted context key where
-// sendOutside leaves, for session.send's answer, that the session took the
-// message while waiting on a dialog only the computer can answer.
-type computerWaitKey = claude.ComputerWaitKey
-
-// withComputerWait gives sendOutside somewhere to say the message waits behind a dialog on the computer.
-func withComputerWait(ctx context.Context) (context.Context, *bool) {
-	return claude.WithComputerWait(ctx)
-}
-
 // askTool is Claude Code's question tool.
 const askTool = "AskUserQuestion"
-
-// askingOutside reports whether outside claude c waits on an open AskUserQuestion in its current turn
-// (claudeoutside_ask.go), not on a permission prompt, a plan to approve, or another dialog only the computer answers.
-func (n *Node) askingOutside(c claudeProc) bool {
-	return n.pendingOutsideAsk(c) != nil
-}
-
-func (n *Node) setOutsideListed(listed map[string]bool) {
-	n.mu.Lock()
-	if len(listed) == 0 {
-		n.outsideListed = nil
-	} else {
-		n.outsideListed = listed
-	}
-	n.mu.Unlock()
-}
 
 func (n *Node) isOutsideListed(id string) bool {
 	n.mu.Lock()
@@ -765,28 +592,22 @@ func (n *Node) isOutsideListed(id string) bool {
 	return n.outsideListed[id]
 }
 
-// pokeOutsideSessionsAsync wakes the session watcher and schedules a serialized sessions.changed flush without waiting.
+// pokeOutsideSessionsAsync wakes the session watcher and schedules a serialized flush.
 func (n *Node) pokeOutsideSessionsAsync() <-chan struct{} {
 	if n.events != nil {
-		n.events.poke(true)
+		n.events.Poke(true)
 	}
 	if n.peer == nil || n.botmuxPending() {
 		done := make(chan struct{})
 		close(done)
 		return done
 	}
-	// notifySessionsSoon runs notifySessions → sendSessions under n.sent.mu (never skipped by a stale or in-flight
-	// n.lastList update from pollAgents), guaranteeing the updated list is actually written to the wire.
 	return n.notifySessionsSoon()
 }
 
-// flushOutsideSessions pokes the watcher and waits until sessions.changed reflecting the latest outside approval state
-// has been written to the wire (bounded by ctx and listPushWait).
+// flushOutsideSessions pokes the watcher and waits until the push is written.
 func (n *Node) flushOutsideSessions(ctx context.Context) {
-	n.awaitOutsideSessionPush(ctx, n.pokeOutsideSessionsAsync())
-}
-
-func (n *Node) awaitOutsideSessionPush(ctx context.Context, done <-chan struct{}) {
+	done := n.pokeOutsideSessionsAsync()
 	t := time.NewTimer(listPushWait)
 	defer t.Stop()
 	select {
@@ -796,238 +617,110 @@ func (n *Node) awaitOutsideSessionPush(ctx context.Context, done <-chan struct{}
 	}
 }
 
-// interruptOutside stops the turn a claude outside Persona's panes runs, through its inbox: a message at priority now
-// cuts the turn (or ends a question or permission prompt it waits on) and asks it to stop (prompts.PeerStop). handled false for any other
-// session, and one a tmux pane runs (its Esc goes to the pane). A session at rest has nothing to stop: done, nothing sent.
+// interruptOutside stops an outside Claude's turn through its inbox at priority now. handled is false for a session
+// outside the cluster or one a tmux pane runs; a session at rest is a handled no-op.
 func (n *Node) interruptOutside(ctx context.Context, id string) (handled bool, err error) {
 	c, ok := n.outsideClaude(id)
 	if !ok || outsidePane(c) != "" {
 		return false, nil
 	}
-	if ownerDeliveryOf(ctx) != nil && c.Status == "busy" && n.ccPluginInterrupt(ctx, c, id) {
+	owner := ownerDeliveryOf(ctx) != nil
+	if owner && c.Status == "busy" && n.ccPluginInterrupt(ctx, c, id) {
 		return true, nil
 	}
 	p, has := peerOf(c)
 	if !has {
 		return true, refusal(peerUnsupported, peerNoInboxMsg, nil)
 	}
-	if c.Status != "busy" && c.Status != "waiting" {
-		return true, nil // at rest already (a Stop from a list a moment old): nothing to stop, nothing sent
+	if !claude.TurnHeld(c.Status) {
+		return true, nil // at rest: nothing to stop, nothing sent
 	}
 	var offset int64
 	if st, err := os.Stat(n.transcriptPath(id)); err == nil {
 		offset = st.Size()
 	}
-	// The owner's Stop says the user pressed it; any other (a manager's session.interrupt) says Persona asked (#25790).
-	p = p.WithVoice(peerVoiceOf(ctx))
+	// The owner's Stop says the user pressed it; any other says Persona asked.
 	stop := prompts.PeerStop()
-	if !p.Voice().Owner() {
+	if !owner {
 		stop = prompts.PeerRelayStop()
 	}
-	p = p.WithFromMode(n.peerAttest(ctx, c, id))
-	err = peerSendAt(ctx, p, id, stop, peerNow)
-	var pe *errPeer
-	if asPeer(err, &pe) {
-		return true, refusal(pe.Code(), pe.Message(), map[string]any{"pid": c.pid})
-	}
-	if peerTaken(ctx, func() string { return n.transcriptPath(id) }, offset, stop, peerConfirmWait) {
+	taken, refused, err := n.putInInbox(ctx, c, p, id, stop, peerNow, "", offset)
+	switch {
+	case refused != nil:
+		return true, refused
+	case taken:
 		log.Printf("interrupt %s: claude %d took the stop through its inbox", id, c.pid)
 		return true, nil
-	}
-	if err != nil {
+	case err != nil:
 		return true, uncertain(err)
 	}
-	if peerHeldSeen(n.transcriptPath(id), offset) {
-		return true, heldOnComputer()
-	}
-	return true, unconfirmed()
+	_, held := peer.HeldNotice(n.transcriptPath(id), offset)
+	return true, inboxUntaken(held)
 }
 
-// heldOnComputer is the outcome of a message the session did not take and wrote that it holds for approval at the
-// computer (peerHeldSeen). Still delivered unknown: it goes in once approved there, and nothing resends it.
-func heldOnComputer() error {
-	b, _ := json.Marshal(map[string]any{"delivered": deliveredUnknown})
-	return &rpc.Error{Code: peerHeld, Message: peerHeldMsg, Data: b}
-}
-
-// unconfirmed is the outcome of a message the inbox read but the session has not taken: delivery unknown.
-func unconfirmed() error {
-	b, _ := json.Marshal(map[string]any{"delivered": deliveredUnknown})
-	return &rpc.Error{Code: peerUnconfirmed, Message: peerUnconfirmedMsg, Data: b}
-}
-
-// asPeer: err is a refusal of the inbox's (*errPeer).
-func asPeer(err error, target **errPeer) bool { return errors.As(err, target) }
-
-// claudeInPane: the claude process runs in a pane that one of the engines in use lists with a claude in it, so that
-// engine lists it, not this. A pane variable alone is not enough: an engine the machine does not enable (Orca's
-// terminals while the node uses herdr alone), or one whose process scan missed the claude (a nested pty, a launcher
-// that renamed it), lists nothing there, and a running claude must not fall through to the offline list. A claude
-// the node first saw less than outsidePaneGrace ago still counts as its pane's: an engine reports a claude typed into
-// its pane a moment after it starts, and until then it should not flip to an outside row and back.
-func (n *Node) claudeInPane(c claudeProc) bool {
-	if paneEnvOfPID == nil {
-		return false
-	}
-	refs := n.enginePaneRefs(paneEnvOfPID(c.pid))
-	if len(refs) == 0 {
-		return false
-	}
-	now := time.Now()
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	for _, agents := range n.hostAgents {
-		for _, a := range agents {
-			if a.Agent == "claude" && slices.Contains(refs, a.PaneID) {
-				return true
-			}
-		}
-	}
-	if n.paneClaudes == nil {
-		n.paneClaudes = map[int]paneClaudeSeen{}
-	}
-	for pid, e := range n.paneClaudes { // gone (the list is rebuilt every second): forget it
-		if now.Sub(e.last) > paneClaudeForget {
-			delete(n.paneClaudes, pid)
-		}
-	}
-	e, ok := n.paneClaudes[c.pid]
-	if !ok || e.start != c.ProcStart { // first seen, or the pid now belongs to another process
-		e = paneClaudeSeen{start: c.ProcStart, first: now}
-	}
-	e.last = now
-	n.paneClaudes[c.pid] = e
-	return now.Sub(e.first) < outsidePaneGrace
-}
-
-// paneClaudeSeen is when claudeInPane first and last saw a claude process (start: its procStart, telling a reused pid
-// apart).
-type paneClaudeSeen struct {
-	start       string
-	first, last time.Time
-}
-
-// outsidePaneGrace: how long a claude in an engine pane that no engine lists yet is left to its engine (a var: tests
-// set it to 0). paneClaudeForget: an entry not looked at for this long is dropped.
+// outsidePaneGrace: how long a claude in an engine pane no engine lists yet is
+// left to its engine (a var: tests set it to 0). paneClaudeForget drops stale entries.
 var outsidePaneGrace = 5 * time.Second
 
 const paneClaudeForget = time.Minute
 
-// drivenClaudePane is the pane of an enabled engine whose live claude has session id open. Persona can type
-// into that pane. A desktop app and a cli with no engine pane variable are not one of these: those stay
-// open_elsewhere, and a second claude must not be resumed onto the transcript. A background daemon (kind bg)
-// is not a pane either.
+// drivenClaudePane is the pane of an enabled engine whose live claude has the
+// session id open and Persona can type into. It applies start-time ownership
+// verification for a lagging pane row.
 func (n *Node) drivenClaudePane(id string) (string, bool) {
-	if id == "" || paneEnvOfPID == nil {
+	if id == "" {
 		return "", false
 	}
-	var refs []string
-	pids := map[string]int{}
-	otherLive := map[string]bool{}
+	var panes []string
+	pids, others := map[string]int{}, map[string]bool{} // which claude names a pane; the panes other live sessions run in
 	add := func(pid int) {
-		for _, ref := range n.enginePaneRefs(paneEnvOfPID(pid)) {
-			refs = append(refs, ref)
-			pids[ref] = pid
+		for _, pane := range n.panesOfPID(pid) {
+			panes = append(panes, pane)
+			pids[pane] = pid
 		}
 	}
 	for _, c := range n.liveClaudes() {
-		if c.Kind == "bg" || c.Spare || c.pid <= 0 {
+		if !claude.ClaimsPane(claudeEvidence(c)) {
 			continue
 		}
 		if c.SessionID == id {
 			add(c.pid)
 		} else if c.SessionID != "" {
-			for _, ref := range n.enginePaneRefs(paneEnvOfPID(c.pid)) {
-				otherLive[ref] = true
+			for _, pane := range n.panesOfPID(c.pid) {
+				others[pane] = true
 			}
 		}
 	}
-	if len(refs) == 0 {
-		if proc := n.findLiveClaudeBySessionID(id, "", ""); proc.pid > 0 {
-			add(proc.pid)
+	if len(panes) == 0 {
+		if found := n.findLiveClaudeBySessionID(id, "", ""); found.pid > 0 {
+			add(found.pid)
 		}
 	}
-	enabled := make([]string, 0, len(refs))
-	for _, ref := range refs {
-		kind := host.ParsePane(ref).Kind
-		if kind != "" && n.hosts != nil && n.hosts.Get(kind) != nil {
-			enabled = append(enabled, ref)
-		}
-	}
-	if len(enabled) == 0 {
+	panes = slices.DeleteFunc(panes, func(pane string) bool { return !n.paneHostEnabled(pane) })
+	if len(panes) == 0 {
 		return "", false
 	}
-	n.mu.Lock()
-	last := n.lastPanes[id]
-	current := map[string]bool{}
-	otherSession := map[string]bool{}
-	for _, agents := range n.hostAgents {
-		for _, a := range agents {
-			if a.PaneID == "" {
-				continue
-			}
-			if sid := a.SessionID(); sid != "" && sid != id {
-				if a.Agent != "claude" {
-					otherLive[a.PaneID] = true
-				}
-				otherSession[a.PaneID] = true
-				continue
-			}
-			if a.Agent == "claude" {
-				current[a.PaneID] = true
-			}
+	v := n.panes.View()
+	last := v.LastPane(id)
+	current, otherSession, otherRuntime := claude.ListedPanes(v.HostAgents(), id)
+	panes = slices.DeleteFunc(panes, func(pane string) bool {
+		if others[pane] || otherRuntime[pane] {
+			return true
 		}
-	}
-	n.mu.Unlock()
-	filtered := make([]string, 0, len(enabled))
-	for _, ref := range enabled {
-		if otherLive[ref] {
-			continue
+		if !otherSession[pane] {
+			return false
 		}
-		if otherSession[ref] {
-			// Only a start-time-verified session file can supersede a lagging pane row.
-			live, ok := n.liveClaudeForPID(pids[ref])
-			if !ok || live.SessionID != id || claudeFileStart(live.ProcStart) == "" {
-				continue
-			}
-		}
-		filtered = append(filtered, ref)
-	}
-	if len(filtered) == 0 {
-		return "", false
-	}
-	enabled = filtered
-	for _, ref := range enabled {
-		if ref == last {
-			return ref, true
-		}
-	}
-	for _, ref := range enabled {
-		if current[ref] {
-			return ref, true
-		}
-	}
-	return enabled[0], true
+		// Only a start-time-verified session file can supersede a lagging pane row.
+		live, ok := n.liveClaudeForPID(pids[pane])
+		return !ok || !claude.ProvesSession(claudeEvidence(live), id)
+	})
+	return claude.PreferredPane(panes, last, current)
 }
 
-// enginePaneRefs are the panes a process's engine pane variables (enginePaneEnvs) name, as the hosts write PaneIDs.
+// enginePaneRefs are the panes a process's engine pane variables name, as the hosts write PaneIDs.
 func (n *Node) enginePaneRefs(env map[string]string) []string {
-	var out []string
-	add := func(kind, id string) {
-		if id != "" {
-			out = append(out, host.PaneRef{Kind: kind, ID: id}.String())
-		}
-	}
-	if p := n.envPane(func(name string) string { return env[name] }); p != "" {
-		out = append(out, p) // herdr's pane ids are stored as they are, a named session's qualified (#2196)
-	}
-	add(host.HerdrCore, env[herdrCorePaneEnv])
-	add(host.Orca, env[orcaPaneEnv])
-	add(host.Orca, env[orcaLegacyPaneEnv])
-	add(host.Botmux, env[botmuxPaneEnv])
-	add(host.Tern, env[ternPaneEnv])
-	add(host.Rex, env[rexPaneEnv])
-	return out
+	return claude.EnginePaneRefs(env, n.envPane,
+		claude.NewEngineEnvNames(herdrCorePaneEnv, orcaPaneEnv, orcaLegacyPaneEnv, botmuxPaneEnv, ternPaneEnv, rexPaneEnv))
 }
 
 const (
@@ -1035,14 +728,14 @@ const (
 	rexPaneEnv  = nodeclient.RexPaneEnv
 )
 
-// enginePaneEnvs are the variables Persona's engines set in their panes' processes.
-// herdrSessionEnv and herdrSocketEnv come along to tell which herdr server's pane HERDR_PANE_ID is.
-var enginePaneEnvs = []string{herdrPaneEnv, herdrSessionEnv, herdrSocketEnv, herdrCorePaneEnv, orcaPaneEnv, orcaLegacyPaneEnv,
-	botmuxPaneEnv, ternPaneEnv, rexPaneEnv}
-
-// tmuxEnv is tmux's own variable in a pane's processes: "<socket>,<server pid>,<session index>". Its socket names the
-// server the pane belongs to, which a pane id alone does not (tmuxHost).
+// tmuxEnv is tmux's own variable in a pane's processes.
 const tmuxEnv = "TMUX"
 
-// paneEnvKeys are the variables read from a process's environment: the engines' pane variables, and the tmux server.
-var paneEnvKeys = append(append([]string{}, enginePaneEnvs...), tmuxEnv, "CODEX_THREAD_ID")
+// paneEnvKeys returns the variables read from a process's environment.
+func paneEnvKeys() []string {
+	return []string{
+		herdrPaneEnv, herdrSessionEnv, herdrSocketEnv, herdrCorePaneEnv,
+		orcaPaneEnv, orcaLegacyPaneEnv, botmuxPaneEnv, ternPaneEnv, rexPaneEnv,
+		tmuxEnv, "CODEX_THREAD_ID",
+	}
+}

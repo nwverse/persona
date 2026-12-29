@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/schedule/scheduletest"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -56,20 +57,26 @@ type hubL4 struct {
 	items     []proto.Item
 	pageTurns bool
 	page      func(turns int) []proto.Item
+	// pageCoverage is the latest session.items read's coverage markers for diagnostics tests.
+	hasMore  bool
+	partial  bool
+	fallback bool
 	// failNotify is how many pushes fail before the hub takes one again.
 	failNotify int
 	pushes     []assistantwire.Notification
 	// runRetry is the Service's runRetry, which a test sets on it.
 	runRetry time.Duration
 	// conclusionRelay is assistant.schedule_conclusion_relay in effect; kept are the notices kept for a conversation.
-	conclusionRelay bool
-	kept            []keptL4
+	conclusionRelay               bool
+	mainBackgroundToNotifications bool
+	refuseKeep                    bool
+	kept                          []keptL4
 	// bases are the platform bases of the Services made on the hub, each told what the hub says now.
 	bases []*platformtest.FakeBase
 }
 
 // keptL4 is one notice the root's keepNoticeLater kept for conversation to (relay_later.go, wake: false).
-type keptL4 struct{ to, src, title, text string }
+type keptL4 struct{ to, src, title, text, onceID string }
 
 // newFakeHubL4 is the root's newFakeHub: no machine, nothing pushed.
 func newFakeHubL4() *hubL4 { return &hubL4{sessions: map[string][]proto.Session{}} }
@@ -102,6 +109,12 @@ func (f *hubL4) setSessions(machine string, list ...proto.Session) {
 func (f *hubL4) setItems(items ...proto.Item) {
 	f.mu.Lock()
 	f.items = items
+	f.mu.Unlock()
+}
+
+func (f *hubL4) setPageCoverage(hasMore, partial, fallback bool) {
+	f.mu.Lock()
+	f.hasMore, f.partial, f.fallback = hasMore, partial, fallback
 	f.mu.Unlock()
 }
 
@@ -162,7 +175,12 @@ func (f *hubL4) call(_ context.Context, device, method string, params any) (any,
 			items = items[len(items)-int(limit):]
 		}
 	}
-	return map[string]any{"items": items}, nil
+	return map[string]any{
+		"items":    items,
+		"has_more": f.hasMore,
+		"partial":  f.partial,
+		"fallback": f.fallback,
+	}, nil
 }
 
 // hostL4 is the schedule's Host as the root's Service (schedule_wire.go's scheduleHost) answered it on hub f: its base
@@ -281,14 +299,27 @@ func (h *hostL4) ScheduleConclusionRelay(context.Context) (string, *bool) {
 	return "", new(true)
 }
 
+func (h *hostL4) MainBackgroundToNotifications(context.Context) bool {
+	h.f.mu.Lock()
+	defer h.f.mu.Unlock()
+	return h.f.mainBackgroundToNotifications
+}
+
 // ConversationLink is the root's openLink: the hub here has no web address, so there is none.
 func (h *hostL4) ConversationLink(context.Context, string, string) (string, string) { return "", "" }
 
 // KeepNoticeLater is the root's keepNoticeLater: the notice is kept for conversation to, which never refuses here.
 func (h *hostL4) KeepNoticeLater(to, src, title, text string) (int, bool) {
+	return h.KeepConclusionLater(to, src, title, text, "")
+}
+
+func (h *hostL4) KeepConclusionLater(to, src, title, text, onceID string) (int, bool) {
 	h.f.mu.Lock()
 	defer h.f.mu.Unlock()
-	h.f.kept = append(h.f.kept, keptL4{to: to, src: src, title: title, text: text})
+	if h.f.refuseKeep {
+		return 0, false
+	}
+	h.f.kept = append(h.f.kept, keptL4{to: to, src: src, title: title, text: text, onceID: onceID})
 	return len(h.f.kept), true
 }
 
@@ -342,21 +373,7 @@ func scheduleState(c *Component) ([]Task, []ScheduleRun) {
 // by the schedule.
 func scheduleStore(t *testing.T) *db.DB {
 	t.Helper()
-	url := os.Getenv("PERSONA_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("PERSONA_TEST_DATABASE_URL not set (scripts/test/test-server.sh runs this on the hub machine)")
-	}
-	database, err := db.Open(context.Background(), url, db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(database.Close)
-	for _, k := range []string{TasksKey, RoutinesKey, FollowupsKey, RunsKey} {
-		if err := database.PutSetting(context.Background(), k, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return database
+	return scheduletest.Store(t, TasksKey, RoutinesKey, FollowupsKey, RunsKey)
 }
 
 // lastTurns is the last n turns of items, as the node pages a transcript (transcript.File.PageTurns): a turn opens

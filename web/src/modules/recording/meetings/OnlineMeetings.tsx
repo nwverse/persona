@@ -21,6 +21,8 @@
 // plain. Each write is sent once until it is answered (meeting-join.ts): a second press meanwhile sends nothing.
 import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { formatDate, t } from "../../../i18n";
+import { credentialOwner, onCredentialChange, subscribeCredentialOwner } from "../../../lib/api";
+import { useComposition } from "../../../lib/ime";
 import type { MeetingBooking, MeetingBookingRepeat, MeetingBookingSource, MeetingOccurrence, MeetingProviderStatus } from "../../../lib/meetings-wire";
 import { navigate } from "../../../lib/router";
 import { integrationHref } from "../../../lib/settings-href";
@@ -28,21 +30,18 @@ import { useStore } from "../../../lib/store";
 import { usePublicUIPlacements } from "../../../lib/ui-placements-client";
 import type { UIPlacementFormFactor } from "../../../lib/ui-placements-projection";
 import { PHONE, useMedia } from "../../../lib/viewport";
-import { Button, cx, IconButton, Menu, Pill, SECRET_INPUT, Spinner, toast, useMenu, useNow, type MenuItem } from "../../../ui/atoms";
+import { Button, copyText, cx, IconButton, Menu, Pill, SECRET_INPUT, Spinner, toast, useMenu, useNow, type MenuItem } from "../../../ui/atoms";
 import { DisclosureBody, DisclosureHeader } from "../../../ui/DisclosureSection";
 import { Icon } from "../../../ui/icons";
 import { Segmented } from "../../../views/assistant/parts";
 import { ONLINE_MEETINGS, projectOnlineMeetings } from "../../../views/meetings/online-meetings-placements";
 import {
-  askCalendarGrant, book, bookKey, byDay, cancelBooking, cancelJoin, dayTitle, grantKey, hm, assistantHeld, joinNow, leaveJoin, MAX_PAGES,
+  askCalendarGrant, book, bookKey, byDay, cancelBooking, cancelJoin, clearManualGrant, dayTitle, grantKey, hm, assistantHeld, joinNow, leaveJoin, MAX_PAGES,
   MEETINGS_JOIN_FEATURE, meetingsState, PAGE_DAYS, PASSCODE_MAX, pollJoin, providerName, readBookings, readMore, readUpcoming,
-  retryJoin, skipBooking, subscribeMeetings, TYPED_KEY, typedStart, WAITING_POLL_MS, whenLabel, type CancelResult, type JoinView,
-  type MeetingsState,
+  refusalWords, retryJoin, skipBooking, subscribeMeetings, TYPED_KEY, typedStart, WAITING_POLL_MS, whenLabel, type CancelResult,
+  type JoinView, type ManualGrant, type MeetingsState,
 } from "./meeting-join";
-
-/** While the owner allows the calendar at the provider, the meetings are read again this often, for this long. */
-const GRANT_POLL_MS = 5_000;
-const GRANT_WAIT_MS = 10 * 60_000;
+import { startGrantPoll, startWaitingPoll } from "./meeting-parts";
 
 /** A meeting's passcode is a one-off secret, never offered to save or filled in (password managers included). */
 const PASSCODE_FIELD = { ...SECRET_INPUT, type: "password", autoComplete: "off", maxLength: PASSCODE_MAX } as const;
@@ -62,15 +61,16 @@ export function useMeetingsJoinOn(): boolean {
 }
 
 /** What the card's placement is read from: the owner's layout and this window's form factor. */
-function usePlacementInputs(): [ReturnType<typeof usePublicUIPlacements>, UIPlacementFormFactor] {
-  return [usePublicUIPlacements(), useMedia(PHONE) ? "compact" : "regular"];
+function useOnlineMeetingsPlaced() {
+  const placements = usePublicUIPlacements();
+  const formFactor: UIPlacementFormFactor = useMedia(PHONE) ? "compact" : "regular";
+  return useMemo(() => projectOnlineMeetings(placements, formFactor), [placements, formFactor]);
 }
 
 /** The card shows: the owner has it on (its placement), and some provider can join meetings here. */
 export function useOnlineMeetingsShown(): boolean {
-  const [placements, formFactor] = usePlacementInputs();
-  const shown = useMemo(() => projectOnlineMeetings(placements, formFactor).shown, [placements, formFactor]);
-  return useMeetingsJoinOn() && shown;
+  const placed = useOnlineMeetingsPlaced();
+  return useMeetingsJoinOn() && placed.shown;
 }
 
 type View = "upcoming" | "booked";
@@ -78,13 +78,18 @@ type View = "upcoming" | "booked";
 /** The meetings come from more than one provider: each shows its provider's small label. */
 const manyProviders = (s: MeetingsState) => s.upcoming.state === "ready" && new Set(s.upcoming.providers.map((p) => p.provider)).size > 1;
 
+const subscribeAuthOwner = (listener: () => void): (() => void) =>
+  typeof window !== "undefined" ? subscribeCredentialOwner(listener) : onCredentialChange(listener);
+
 /** The card: only while the owner has it on (its placement) and on a hub that can join online meetings. */
 export function OnlineMeetings() {
-  const [placements, formFactor] = usePlacementInputs();
-  const placed = useMemo(() => projectOnlineMeetings(placements, formFactor), [placements, formFactor]);
+  const owner = useSyncExternalStore(subscribeAuthOwner, credentialOwner, credentialOwner);
+  const placed = useOnlineMeetingsPlaced();
   const on = useMeetingsJoinOn() && placed.shown;
   const s = useMeetings();
-  const [view, setView] = useState<View>("upcoming");
+  const [viewState, setViewState] = useState<{ owner: string; view: View }>(() => ({ owner, view: "upcoming" }));
+  const view: View = viewState.owner === owner ? viewState.view : "upcoming";
+  const setView = (next: View) => setViewState({ owner, view: next });
   const headingId = useId();
   const paste = useRef<HTMLInputElement>(null);
   useEffect(() => {
@@ -98,7 +103,7 @@ export function OnlineMeetings() {
     };
     document.addEventListener("visibilitychange", shown);
     return () => document.removeEventListener("visibilitychange", shown);
-  }, [on]);
+  }, [on, owner]);
   useWaitingPoll(on ? s.join : null);
   const toPaste = () => {
     setView("upcoming");
@@ -122,7 +127,7 @@ export function OnlineMeetings() {
           {t("recording.meetings_use_link")}
         </Button>
       </header>
-      {s.join && <JoinCard join={s.join} labels={manyProviders(s)} />}
+      {s.join && <JoinCard key={`join:${owner}`} join={s.join} labels={manyProviders(s)} />}
       {/* a segment a finger hits on a phone: about 44 px tall */}
       <div className="max-sm:[&_[role=radio]]:min-h-11">
         <Segmented
@@ -137,7 +142,7 @@ export function OnlineMeetings() {
           ]}
         />
       </div>
-      {view === "upcoming" ? <UpcomingView s={s} paste={paste} /> : <BookedView s={s} />}
+      {view === "upcoming" ? <UpcomingView key={`upcoming:${owner}`} s={s} paste={paste} /> : <BookedView key={`booked:${owner}`} s={s} />}
     </section>
   ) : null;
 }
@@ -145,8 +150,7 @@ export function OnlineMeetings() {
 // ---- upcoming ----
 
 function UpcomingView({ s, paste }: { s: MeetingsState; paste: React.RefObject<HTMLInputElement | null> }) {
-  const [placements, formFactor] = usePlacementInputs();
-  const placed = useMemo(() => projectOnlineMeetings(placements, formFactor), [placements, formFactor]);
+  const placed = useOnlineMeetingsPlaced();
   const up = s.upcoming;
   const retry = () => void readUpcoming();
   return (
@@ -176,19 +180,8 @@ function UpcomingView({ s, paste }: { s: MeetingsState; paste: React.RefObject<H
 function ProviderNotes({ providers }: { providers: MeetingProviderStatus[] }) {
   // the providers whose page the owner opened from here: theirs says Open again
   const [opened, setOpened] = useState<ReadonlySet<string>>(() => new Set());
-  const pending = providers.some((p) => p.calendar === "needs_grant" && p.grant_pending);
-  useEffect(() => {
-    if (!pending) return;
-    const until = Date.now() + GRANT_WAIT_MS;
-    let timer: ReturnType<typeof setTimeout>;
-    const tick = () => {
-      if (Date.now() > until) return;
-      if (document.visibilityState === "visible") void readUpcoming(true);
-      timer = setTimeout(tick, GRANT_POLL_MS);
-    };
-    timer = setTimeout(tick, GRANT_POLL_MS);
-    return () => clearTimeout(timer);
-  }, [pending, opened]);
+  const pending = providers.some((p) => p.calendar === "needs_grant" && (p.grant_pending || opened.has(p.provider)));
+  useEffect(() => (pending ? startGrantPoll(() => void readUpcoming(true)) : undefined), [pending, opened]);
   const notes = providers.filter((p) => p.calendar !== "ready");
   if (!notes.length) return null;
   return (
@@ -207,20 +200,101 @@ function ProviderNotes({ providers }: { providers: MeetingProviderStatus[] }) {
   );
 }
 
+/** Manual callback URL instructions shown when the hub cannot register the OAuth return URL automatically. */
+export function ManualGrantCard({ manual, providerName: name, onContinue, onExpire, onRefresh, busy, placement, showActions = true, testId = "meetings-grant-manual" }: {
+  manual: ManualGrant;
+  providerName: string;
+  onContinue: () => void;
+  onExpire: () => void;
+  onRefresh?: () => void;
+  busy?: boolean;
+  placement?: string;
+  showActions?: boolean;
+  testId?: string;
+}) {
+  useEffect(() => {
+    const left = manual.expiresAt - Date.now();
+    if (left <= 0) {
+      onExpire();
+      return;
+    }
+    const timer = setTimeout(onExpire, left);
+    return () => clearTimeout(timer);
+  }, [manual.expiresAt, onExpire]);
+  return (
+    <div data-testid={testId} className="flex flex-col gap-2.5 rounded-control bg-field px-3 py-2.5">
+      <div className="flex items-start gap-2.5">
+        <span aria-hidden className="flex size-8 shrink-0 items-center justify-center rounded-full bg-surface text-ink-2 shadow-hairline">
+          <Icon name="link" size={15} />
+        </span>
+        <div className="min-w-0 flex-1">
+          <p className="text-meta font-medium text-ink">{t("recording.meetings_grant_manual_title", { provider: name })}</p>
+          <p className="text-label text-ink-3">{t("recording.meetings_grant_manual_detail")}</p>
+        </div>
+      </div>
+      <div className="flex items-center gap-2 rounded-control bg-surface px-2.5 py-1.5 shadow-hairline">
+        <code data-testid="meetings-grant-manual-redirect" className="min-w-0 flex-1 break-all font-mono text-label text-ink select-all">{manual.redirectURI}</code>
+        <IconButton
+          icon="copy"
+          label={t("recording.meetings_grant_manual_copy")}
+          testId="meetings-grant-manual-copy"
+          onClick={() => void copyText(manual.redirectURI, { done: t("settings-larksync.copied"), failed: t("settings-larksync.copy_failed") })}
+        />
+      </div>
+      {showActions && (
+        <div className="flex flex-wrap items-center gap-2">
+          {manual.consoleURL && (
+            <Button tone="secondary" size="sm" icon="external" href={manual.consoleURL} testId="meetings-grant-manual-console" data-ui-placement={placement} className={TOUCH}>
+              {t("recording.meetings_grant_manual_console")}
+            </Button>
+          )}
+          {manual.authorizeURL && (
+            <Button tone="primary" size="sm" icon="external" href={manual.authorizeURL} testId="meetings-grant-manual-continue" data-ui-placement={placement} className={TOUCH} onClick={onContinue}>
+              {t("recording.meetings_grant_manual_continue", { provider: name })}
+            </Button>
+          )}
+          {onRefresh && (
+            <Button tone="quiet" size="sm" icon="retry" busy={busy} testId="meetings-grant-manual-refresh" data-ui-placement={placement} className={TOUCH} onClick={onRefresh}>
+              {t("recording.meetings_grant_manual_refresh")}
+            </Button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function GrantRow({ p, onTap, tapped }: { p: MeetingProviderStatus; onTap: () => void; tapped: boolean }) {
-  const [placements, formFactor] = usePlacementInputs();
-  const placed = useMemo(() => projectOnlineMeetings(placements, formFactor), [placements, formFactor]);
+  const placed = useOnlineMeetingsPlaced();
+  const s = useMeetings();
   // asked once until it is answered: a second press meanwhile sends nothing (askCalendarGrant)
-  const asking = Boolean(useMeetings().busy[grantKey(p.provider)]);
+  const asking = Boolean(s.busy[grantKey(p.provider)]);
+  const manual = s.manualGrants[p.provider];
   const name = providerName(p.provider);
   const pending = Boolean(p.grant_pending && p.grant_link);
   const allow = async () => {
+    const requestOwner = credentialOwner();
     try {
       await askCalendarGrant(p.provider);
-    } catch {
-      toast(t("recording.meetings_grant_failed"), "error");
+    } catch (e) {
+      if (credentialOwner() !== requestOwner) return;
+      toast(refusalWords(e) || t("recording.meetings_grant_failed"), "error");
     }
   };
+  if (manual && manual.expiresAt > Date.now() && !pending) {
+    return (
+      <ManualGrantCard
+        manual={manual}
+        providerName={name}
+        onContinue={onTap}
+        onExpire={() => clearManualGrant(p.provider)}
+        onRefresh={() => void allow()}
+        busy={asking}
+        placement={ONLINE_MEETINGS}
+        showActions={placed.shown}
+      />
+    );
+  }
   return (
     <div data-testid="meetings-grant" data-provider={p.provider} data-pending={pending || undefined} className="flex flex-wrap items-center gap-3 rounded-control bg-field px-3 py-2.5">
       <span aria-hidden className="flex size-8 shrink-0 items-center justify-center rounded-full bg-surface text-ink-2 shadow-hairline">
@@ -248,8 +322,7 @@ function GrantRow({ p, onTap, tapped }: { p: MeetingProviderStatus; onTap: () =>
 
 
 function Days({ s }: { s: MeetingsState }) {
-  const [placements, formFactor] = usePlacementInputs();
-  const placed = useMemo(() => projectOnlineMeetings(placements, formFactor), [placements, formFactor]);
+  const placed = useOnlineMeetingsPlaced();
   // drawn again each minute: a page left open past midnight moves Today and Tomorrow on
   const now = new Date(useNow(60_000));
   const up = s.upcoming;
@@ -261,7 +334,12 @@ function Days({ s }: { s: MeetingsState }) {
   const until = up.until ? new Date(up.until) : null;
   // the provider's label only when the meetings come from more than one
   const labels = manyProviders(s);
-  const showMore = () => void readMore().catch(() => toast(t("recording.meetings_load_failed"), "error"));
+  const showMore = () => {
+    const requestOwner = credentialOwner();
+    void readMore().catch(() => {
+      if (credentialOwner() === requestOwner) toast(t("recording.meetings_load_failed"), "error");
+    });
+  };
   // the next days, under the last one shown
   const more = placed.shown && up.until && up.pages < MAX_PAGES && (
     <div className="flex flex-wrap items-center justify-between gap-2 px-1">
@@ -372,8 +450,7 @@ const boundRows = (rows: BoundMenuItem[]): MenuItem[] => rows;
 /** One meeting, and its one action: Join now while it goes on, Book before it (this one or the whole series for a
  *  repeating one), and a booked one's own choices, by the scope the hub says its booking covers. */
 function MeetingRow({ e, s, labels }: { e: MeetingOccurrence; s: MeetingsState; labels: boolean }) {
-  const [placements, formFactor] = usePlacementInputs();
-  const placed = useMemo(() => projectOnlineMeetings(placements, formFactor), [placements, formFactor]);
+  const placed = useOnlineMeetingsPlaced();
   const menu = useMenu();
   const booked = Boolean(e.booking_id);
   const series = e.booking_repeat === "series";
@@ -389,8 +466,9 @@ function MeetingRow({ e, s, labels }: { e: MeetingOccurrence; s: MeetingsState; 
       : { tone: "green" as const, icon: "check", words: e.repeating ? t("recording.meetings_booked_single") : t("recording.meetings_booked_once") }
     : e.repeating ? { tone: undefined, icon: "repeat", words: t("recording.meetings_repeats") } : null;
   const doBook = async (repeat: MeetingBookingRepeat) => {
+    const requestOwner = credentialOwner();
     const r = await book({ provider: e.provider, event_id: e.event_id, repeat }, key);
-    if (!r) return; // asked already: its answer is the one said
+    if (!r || credentialOwner() !== requestOwner) return; // asked already, or owner changed
     if (r.ok) bookedToast(r.booking);
     else toast(r.words || t("recording.meetings_book_failed"), "error");
   };
@@ -400,10 +478,24 @@ function MeetingRow({ e, s, labels }: { e: MeetingOccurrence; s: MeetingsState; 
   const joinMeeting = () => void joinNow({ provider: e.provider, event_id: e.event_id }, (e.title ?? "").trim(), e.provider);
   const skipThisMeeting = async () => {
     if (!e.booking_id) return;
-    skippedToast(await skipBooking(e.booking_id, e.event_id));
+    const requestOwner = credentialOwner();
+    const done = await skipBooking(e.booking_id, e.event_id);
+    if (credentialOwner() === requestOwner) skippedToast(done);
   };
-  const cancelSeries = () => void (e.booking_id && cancelBooking(e.booking_id, "series").then(cancelToast));
-  const cancelOnce = () => void (e.booking_id && cancelBooking(e.booking_id, "once").then(cancelToast));
+  const cancelSeries = () => {
+    if (!e.booking_id) return;
+    const requestOwner = credentialOwner();
+    void cancelBooking(e.booking_id, "series").then((r) => {
+      if (credentialOwner() === requestOwner) cancelToast(r);
+    });
+  };
+  const cancelOnce = () => {
+    if (!e.booking_id) return;
+    const requestOwner = credentialOwner();
+    void cancelBooking(e.booking_id, "once").then((r) => {
+      if (credentialOwner() === requestOwner) cancelToast(r);
+    });
+  };
   const openManage = menu.open;
   const chooseBooking = menu.open;
   return (
@@ -553,13 +645,20 @@ function skippedToast(done: boolean | null) {
 /** A meeting link or number pasted, with an optional start: none joins now (not while a join is under way), one books it
  *  for then. */
 function PasteMeeting({ s, field }: { s: MeetingsState; field: React.RefObject<HTMLInputElement | null> }) {
-  const [placements, formFactor] = usePlacementInputs();
-  const placed = useMemo(() => projectOnlineMeetings(placements, formFactor), [placements, formFactor]);
+  const placed = useOnlineMeetingsPlaced();
+  const ime = useComposition();
   const [input, setInput] = useState("");
   const [when, setWhen] = useState("");
   const [passcode, setPasscode] = useState("");
   const [passcodeOpen, setPasscodeOpen] = useState(false);
   const [wrong, setWrong] = useState(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const fieldId = useId();
   const whenId = useId();
   const errorId = useId();
@@ -577,15 +676,18 @@ function PasteMeeting({ s, field }: { s: MeetingsState; field: React.RefObject<H
   };
   const toggleExpanded = () => setPasscodeOpen((o) => !o);
   const go = async () => {
+    const requestOwner = credentialOwner();
     setWrong(false);
     const code = passcode.trim();
     if (!start) {
       const r = await joinNow({ input: input.trim(), ...(code ? { passcode: code } : {}) }, "");
+      if (!mountedRef.current || credentialOwner() !== requestOwner) return;
       if (r === "input") setWrong(true);
       else if (r !== "busy") clear();
       return;
     }
     const r = await book({ input: input.trim(), start, ...(code ? { passcode: code } : {}) }, TYPED_KEY);
+    if (!mountedRef.current || credentialOwner() !== requestOwner) return;
     if (!r) return; // asked already: its answer is the one said
     if (r.ok) {
       bookedToast(r.booking);
@@ -605,7 +707,9 @@ function PasteMeeting({ s, field }: { s: MeetingsState; field: React.RefObject<H
           setInput(ev.target.value);
           setWrong(false);
         }}
-        onKeyDown={(ev) => ev.key === "Enter" && placed.shown && ready && !busy && void go()}
+        {...ime.handlers}
+        onBlur={ime.onBlur}
+        onKeyDown={(ev) => ev.key === "Enter" && !ime.busy(ev.nativeEvent) && placed.shown && ready && !busy && void go()}
         placeholder={t("recording.meetings_paste_placeholder")}
         autoComplete="off"
         spellCheck={false}
@@ -730,8 +834,7 @@ function joinWords(b: MeetingBooking): string {
 }
 
 function BookingRow({ b, busy, s, locked, labels }: { b: MeetingBooking; busy: boolean; s: MeetingsState; locked: boolean; labels: boolean }) {
-  const [placements, formFactor] = usePlacementInputs();
-  const placed = useMemo(() => projectOnlineMeetings(placements, formFactor), [placements, formFactor]);
+  const placed = useOnlineMeetingsPlaced();
   const [asking, setAsking] = useState(false);
   const series = b.repeat === "series";
   // what the booking covers is not known (a newer hub): nothing is offered that could cancel more than shown
@@ -741,14 +844,20 @@ function BookingRow({ b, busy, s, locked, labels }: { b: MeetingBooking; busy: b
   const source = sourceWords(b.source);
   const joining = joinWords(b);
   const cancelBookingNow = async () => {
+    const requestOwner = credentialOwner();
     setAsking(false);
-    cancelToast(await cancelBooking(b.id, b.repeat));
+    const r = await cancelBooking(b.id, b.repeat);
+    if (credentialOwner() === requestOwner) cancelToast(r);
   };
   // a series asks first (Keep dismisses the question); one meeting is cancelled at once
   const cancelOrAsk = () => (series ? setAsking(true) : void cancelBookingNow());
   const dismiss = () => setAsking(false);
   // the meeting shown, by its id: a list behind the hub never skips one the owner did not see
-  const skipNextMeeting = async () => skippedToast(await skipBooking(b.id, b.next?.event_id));
+  const skipNextMeeting = async () => {
+    const requestOwner = credentialOwner();
+    const done = await skipBooking(b.id, b.next?.event_id);
+    if (credentialOwner() === requestOwner) skippedToast(done);
+  };
   return (
     <li data-testid="booking-row" data-booking={b.id} data-repeat={b.repeat} className="flex flex-col gap-2 rounded-control bg-field px-3 py-2.5">
       <div className="flex min-w-0 items-start gap-3">
@@ -813,27 +922,14 @@ function BookingRow({ b, busy, s, locked, labels }: { b: MeetingBooking; busy: b
 
 function useWaitingPoll(join: JoinView | null) {
   const waiting = join?.phase === "waiting" && Boolean(join.joinId);
-  useEffect(() => {
-    if (!waiting) return;
-    if (Date.now() - (meetingsState().join?.readAt ?? 0) > WAITING_POLL_MS && document.visibilityState === "visible") void pollJoin();
-    let timer: ReturnType<typeof setTimeout>;
-    const tick = () => {
-      if (document.visibilityState === "visible") void pollJoin();
-      timer = setTimeout(tick, WAITING_POLL_MS);
-    };
-    timer = setTimeout(tick, WAITING_POLL_MS);
-    const shown = () => document.visibilityState === "visible" && void pollJoin();
-    document.addEventListener("visibilitychange", shown);
-    return () => {
-      clearTimeout(timer);
-      document.removeEventListener("visibilitychange", shown);
-    };
-  }, [waiting, join?.joinId]);
+  useEffect(
+    () => (waiting ? startWaitingPoll(meetingsState().join?.readAt ?? 0, () => void pollJoin(), WAITING_POLL_MS) : undefined),
+    [waiting, join?.joinId],
+  );
 }
 
 function JoinCard({ join, labels }: { join: JoinView; labels: boolean }) {
-  const [placements, formFactor] = usePlacementInputs();
-  const placed = useMemo(() => projectOnlineMeetings(placements, formFactor), [placements, formFactor]);
+  const placed = useOnlineMeetingsPlaced();
   const { phase } = join;
   const dismiss = leaveJoin;
   const openNotes = () => {
@@ -859,7 +955,7 @@ function JoinCard({ join, labels }: { join: JoinView; labels: boolean }) {
   return (
     <section data-testid="meeting-join" data-phase={phase} className={cx("flex flex-col gap-3 rounded-control p-3", phase === "failed" ? "bg-orange-tint" : "bg-field")}>
       <div className="flex min-w-0 items-start gap-3">
-        <StatusMark phase={phase} />
+        <JoinStatusMark phase={phase} />
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 items-center gap-1.5">
             <span className="truncate text-meta font-semibold text-ink">{name}</span>
@@ -873,23 +969,18 @@ function JoinCard({ join, labels }: { join: JoinView; labels: boolean }) {
       </div>
       {notes}
       {phase === "waiting" && <Waiting join={join} />}
-      {phase === "failed" && <Failed join={join} />}
+      {phase === "failed" && <Failed key={`${join.joinId ?? ""}:${join.readAt}`} join={join} />}
     </section>
   );
 }
 
-function StatusMark({ phase }: { phase: JoinView["phase"] }) {
+export function JoinStatusMark({ phase, large = false }: { phase: JoinView["phase"]; large?: boolean }) {
+  const cls = large
+    ? cx("flex size-9 shrink-0 items-center justify-center rounded-full", phase === "failed" ? "bg-orange-tint text-orange" : "bg-field text-ink-2")
+    : cx("flex size-8 shrink-0 items-center justify-center rounded-full", phase === "failed" ? "bg-surface text-orange" : "bg-surface text-ink-2 shadow-hairline");
   return (
-    <span aria-hidden className={cx("flex size-8 shrink-0 items-center justify-center rounded-full", phase === "failed" ? "bg-surface text-orange" : "bg-surface text-ink-2 shadow-hairline")}>
-      {phase === "joining" ? (
-        <Spinner size={14} />
-      ) : phase === "joined" ? (
-        <span className="size-2.5 rounded-full bg-red" />
-      ) : phase === "waiting" ? (
-        <Icon name="clock" size={16} />
-      ) : (
-        <Icon name="warning" size={16} />
-      )}
+    <span aria-hidden className={cls}>
+      {phase === "joining" ? <Spinner size={large ? 16 : 14} /> : phase === "joined" ? <span className="size-2.5 rounded-full bg-red" /> : <Icon name={phase === "waiting" ? "clock" : "warning"} size={large ? 17 : 16} />}
     </span>
   );
 }
@@ -898,7 +989,12 @@ function Waiting({ join }: { join: JoinView }) {
   const giveUp = join.giveUpAt ? hm(join.giveUpAt) : "";
   // the join asked for is called off; the card then shows where it really is
   // null: a cancel was asked already, and that one's answer is the one said
-  const cancel = () => void cancelJoin().then((done) => done === false && toast(t("recording.meetings_cancel_failed"), "error"));
+  const cancel = () => {
+    const requestOwner = credentialOwner();
+    void cancelJoin().then((done) => {
+      if (done === false && credentialOwner() === requestOwner) toast(t("recording.meetings_cancel_failed"), "error");
+    });
+  };
   return (
     <div className="flex flex-wrap items-center gap-2">
       {giveUp && <p className="min-w-0 flex-1 text-label text-ink-3">{t("recording.meetings_gives_up", { time: giveUp })}</p>}

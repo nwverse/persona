@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -97,14 +98,14 @@ func TestAssistantCLIInAgentSandbox(t *testing.T) {
 	profile := t.TempDir()
 	env := []string{"PATH=/usr/bin:/bin", "CLAUDE_CONFIG_DIR=" + profile}
 	plain := func(args []string) []string {
-		return append([]string{"/bin/zsh", shellFlag("zsh"), "echo " + assistantShellReady + "; CLAUDE_CONFIG_DIR=" + shellQuote(profile) + ` claude "$@"`, "persona"}, args...)
+		return append([]string{"/bin/zsh", shellFlag("zsh"), "unset CLAUDE_CODE_EFFORT_LEVEL; echo " + assistantShellReady + "; CLAUDE_CONFIG_DIR=" + shellQuote(profile) + ` claude "$@"`, "persona"}, args...)
 	}
 
 	n := agentNode(t, false)
 	settings := filepath.Join(n.dir, "launcher-settings", "claude-claude-settings.json")
 	writeFile(t, settings, "{}")
 	args := []string{"-p", "--settings", settings}
-	cmd := n.assistantCLICommand("/bin/zsh", "claude", filepath.Join(n.dir, "assistant"), false, args, env)
+	cmd := n.assistantCLICommand("/bin/zsh", "claude", filepath.Join(n.dir, "assistant"), false, args, append(env, assistantEffortEnv+"=high"))
 	if !slices.Equal(cmd.Args, plain(args)) || !slices.Equal(cmd.Env, env) {
 		t.Fatalf("off: %q %q", cmd.Args, cmd.Env)
 	}
@@ -116,11 +117,11 @@ func TestAssistantCLIInAgentSandbox(t *testing.T) {
 	settings = filepath.Join(n.dir, "launcher-settings", "claude-claude-settings.json")
 	writeFile(t, settings, "{}")
 	args = []string{"-p", "--settings", settings}
-	cmd = n.assistantCLICommand("/bin/zsh", "claude", filepath.Join(n.dir, "assistant"), false, args, env)
+	cmd = n.assistantCLICommand("/bin/zsh", "claude", filepath.Join(n.dir, "assistant"), false, args, append(env, assistantEffortEnv+"=high"))
 	if !inSandbox(cmd.Args) || !slices.Equal(cmd.Args[3:], plain(args)) {
 		t.Fatalf("on: %q", cmd.Args)
 	}
-	if !slices.Contains(cmd.Env, sandbox.AgentEnv+"=1") || !slices.Contains(cmd.Env, env[0]) {
+	if _, inherited := lookupEnv(cmd.Env, assistantEffortEnv); inherited || !slices.Contains(cmd.Env, sandbox.AgentEnv+"=1") || !slices.Contains(cmd.Env, env[0]) {
 		t.Errorf("on: env %q", cmd.Env)
 	}
 	if want := `(allow file-read* (literal "` + realOf(t, settings) + `"))`; !strings.Contains(cmd.Args[2], want) {
@@ -377,14 +378,14 @@ func TestLaunchExec(t *testing.T) {
 	writeFile(t, filepath.Join(dir, sandbox.AgentOnFile), "")
 	t.Chdir(home)
 	argv := []string{"claude", "--model", "m"}
-	exe, got, env, st := launchExec("claude", "/opt/bin/claude", argv, []string{"K=v"})
+	exe, got, env, st := launchExec("claude", managedLaunchOwnerFor("claude"), "/opt/bin/claude", argv, []string{"K=v"})
 	if st.State != sandbox.AgentActive || exe != got[0] || !inSandbox(got) || got[3] != "/opt/bin/claude" || !slices.Equal(got[4:], argv[1:]) || !slices.Contains(env, sandbox.AgentEnv+"=1") {
 		t.Errorf("claude: %s %q %q %+v", exe, got, env, st)
 	}
-	if exe, got, _, st := launchExec("agy", "/opt/bin/agy", []string{"agy"}, nil); exe != "/opt/bin/agy" || !slices.Equal(got, []string{"agy"}) || st.State != sandbox.AgentSkipped || st.Why == "" {
+	if exe, got, _, st := launchExec("agy", managedLaunchOwnerFor("agy"), "/opt/bin/agy", []string{"agy"}, nil); exe != "/opt/bin/agy" || !slices.Equal(got, []string{"agy"}) || st.State != sandbox.AgentSkipped || st.Why == "" {
 		t.Errorf("agy: %s %q %+v", exe, got, st)
 	}
-	exe, got, _, st = launchExec("claude", "/opt/bin/claude", argv, []string{sandbox.AgentEnv + "=1"})
+	exe, got, _, st = launchExec("claude", managedLaunchOwnerFor("claude"), "/opt/bin/claude", argv, []string{sandbox.AgentEnv + "=1"})
 	if exe != "/opt/bin/claude" || !slices.Equal(got, argv) || st.State != sandbox.AgentActive {
 		t.Errorf("inside the assistant's sandbox: %s %q %+v", exe, got, st)
 	}
@@ -542,7 +543,7 @@ func TestLaunchExecHookIntegrationAndGuards(t *testing.T) {
 	t.Setenv("PERSONA_AGENT_SANDBOX", "off")
 	argv := []string{"claude", "--model", "m"}
 	env := []string{"PATH=/usr/bin:/bin", "KEEP=1"}
-	exe, gotArgv, gotEnv, st, err := launchExecWithHook(context.Background(), "work", "claude", "/opt/bin/claude", argv, env)
+	exe, gotArgv, gotEnv, st, err := launchExecWithHook(context.Background(), "work", "claude", managedLaunchOwnerFor("claude"), "/opt/bin/claude", argv, env)
 	if err != nil || exe != "/opt/bin/claude" || !slices.Equal(gotArgv, argv) || !slices.Equal(gotEnv, env) || st.State != sandbox.AgentOff {
 		t.Fatalf("default off changed launch: exe=%q argv=%q env=%q st=%+v err=%v", exe, gotArgv, gotEnv, st, err)
 	}
@@ -556,7 +557,7 @@ func TestLaunchExecHookIntegrationAndGuards(t *testing.T) {
 		t.Fatal(err)
 	}
 	hookEnv := []string{"PATH=/usr/bin:/bin", "SECRET=x", launchhook.EnvVar + "=" + wrapHook}
-	exe, gotArgv, gotEnv, st, err = launchExecWithHook(context.Background(), "ext", "claude", "/opt/bin/claude", argv, hookEnv)
+	exe, gotArgv, gotEnv, st, err = launchExecWithHook(context.Background(), "ext", "claude", managedLaunchOwnerFor("claude"), "/opt/bin/claude", argv, hookEnv)
 	if err != nil || st.State != sandbox.AgentActive || exe != "/usr/bin/bwrap" || inSandbox(gotArgv) {
 		t.Fatalf("wrap failed or double-wrapped: exe=%q argv=%q st=%+v err=%v", exe, gotArgv, st, err)
 	}
@@ -569,7 +570,7 @@ func TestLaunchExecHookIntegrationAndGuards(t *testing.T) {
 	if _, _, _, _, err := codexStartExecWithHook(context.Background(), "/opt/bin/codex", []string{"codex", "--remote", "ws://127.0.0.1:1"}, hookEnv, nil); err == nil || !strings.Contains(err.Error(), "--remote") {
 		t.Fatalf("codex --remote must fail closed: %v", err)
 	}
-	if _, _, _, _, err := launchExecWithHook(context.Background(), "codex-gw", "codex", "/opt/bin/codex", []string{"codex", "--remote", "ws://127.0.0.1:1"}, hookEnv); err == nil || !strings.Contains(err.Error(), "--remote") {
+	if _, _, _, _, err := launchExecWithHook(context.Background(), "codex-gw", "codex", managedLaunchOwnerFor("codex"), "/opt/bin/codex", []string{"codex", "--remote", "ws://127.0.0.1:1"}, hookEnv); err == nil || !strings.Contains(err.Error(), "--remote") {
 		t.Fatalf("managed launch --remote must fail closed: %v", err)
 	}
 	t.Setenv(launchhook.EnvVar, wrapHook)
@@ -597,7 +598,7 @@ func TestLaunchExecHookIntegrationAndGuards(t *testing.T) {
 	n.setManaged([]proto.ManagedLauncher{{Name: "managed_claude"}})
 	t.Setenv(launchhook.EnvVar, wrapHook)
 
-	n.holdResume(context.Background(), hLaunch, "w1:p2", startID, claudeLaunch{Launcher: "managed_claude", managed: true, Settings: filepath.Join(personaDir(hHome), "claude-settings.json")})
+	n.holdResume(context.Background(), hLaunch, "w1:p2", startID, claudeLaunch{Launcher: "managed_claude", Managed: true, Settings: filepath.Join(personaDir(hHome), "claude-settings.json")})
 	if calls := f.calls(); len(calls) == 0 || !strings.Contains(calls[len(calls)-1].Params["resume_argv"].([]any)[1].(string), launchhook.EnvVar+"="+wrapHook) {
 		t.Fatalf("managed resume_argv missing hook env: %+v", calls)
 	}
@@ -609,11 +610,11 @@ func TestLaunchExecHookIntegrationAndGuards(t *testing.T) {
 		t.Fatalf("agy pane resume was overwritten: %q", cmd)
 	}
 	f.reset()
-	n.holdResume(context.Background(), hLaunch, "w1:p4", startID, claudeLaunch{Launcher: "managed_claude", managed: true, Settings: filepath.Join(personaDir(hHome), "bad'settings.json")})
+	n.holdResume(context.Background(), hLaunch, "w1:p4", startID, claudeLaunch{Launcher: "managed_claude", Managed: true, Settings: filepath.Join(personaDir(hHome), "bad'settings.json")})
 	if calls := f.calls(); len(calls) == 0 || !strings.Contains(calls[len(calls)-1].Params["resume_argv"].([]any)[1].(string), "refusing bare agent resume") {
 		t.Fatalf("unsayable managed resume did not report fail-closed refusal: %+v", calls)
 	}
-	if !resumeSayable(launchhook.RefuseBareResumeArgv()[1]) {
-		t.Fatal("RefuseBareResumeArgv must satisfy resumeSayable")
+	if !termherdr.Sayable(launchhook.RefuseBareResumeArgv()[1]) {
+		t.Fatal("RefuseBareResumeArgv must satisfy Sayable")
 	}
 }

@@ -2,12 +2,12 @@ package node
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -25,7 +25,7 @@ type modelProbeResult struct {
 // launcherModelCheck verifies argument forwarding without contacting a model API.
 // A fixed --model flag must not silently win over the user's purpose-specific choice.
 func (n *Node) launcherModelCheck(ctx context.Context, name, model string) (string, error) {
-	if err := (modelExecution{Model: model}).check(name); err != nil {
+	if err := (modelswitch.Execution{Model: model}).Check(name); err != nil {
 		return "", err
 	}
 	if proto.IsExternalLauncher(name) {
@@ -64,7 +64,7 @@ func (n *Node) launcherModelCheck(ctx context.Context, name, model string) (stri
 		return "", fmt.Errorf("launcher %q probe did not answer; refusing to start a session: %w", name, err)
 	}
 	agent := probe.Agent
-	err = forwardedModel(probe, model)
+	err = modelswitch.ForwardedModel(probe.Agent, probe.Args, model)
 	modelProbeCache.Lock()
 	if len(modelProbeCache.results) > 256 {
 		modelProbeCache.results = map[string]modelProbeResult{}
@@ -74,31 +74,27 @@ func (n *Node) launcherModelCheck(ctx context.Context, name, model string) (stri
 	return agent, err
 }
 
-func forwardedModel(probe Probe, model string) error {
-	if probe.Agent == "codex" {
-		return nil
-	} // app-server's thread/turn fields override the launcher's CLI default.
-	matches := 0
-	for i, arg := range probe.Args {
-		if arg == "--model" || arg == "-m" {
-			if i+1 < len(probe.Args) && probe.Args[i+1] == model {
-				matches++
-			} else {
-				return errors.New("启动器固定了模型参数，不能覆盖具体模型")
-			}
-		}
-		if strings.HasPrefix(arg, "--model=") {
-			if strings.TrimPrefix(arg, "--model=") == model {
-				matches++
-			} else {
-				return errors.New("启动器固定了模型参数，不能覆盖具体模型")
-			}
-		}
+// launcherOrchestratorCheck queries the runtime that would run this Assistant binding.
+// An absent owner or an older companion leaves the configuration unverified.
+func (n *Node) launcherOrchestratorCheck(ctx context.Context, name, model, sessionID string, roles *proto.OrchestratorConfig) (bool, error) {
+	if err := runtimeextras.ValidateRuntimeOrchestratorModel(model, roles, refusal); err != nil {
+		return false, err
 	}
-	// Every model flag names the model asked for: a wrapper that pins that model and also forwards its arguments
-	// passes it twice, and claude runs it either way (#6205). None at all is a launcher that dropped it.
-	if matches == 0 {
-		return errors.New("启动器没有可靠转发模型参数，请在模型供应商中修正它")
+	if !assistantLauncherPurpose(ctx) {
+		return false, nil
 	}
-	return nil
+	h := n.assistantRuntime(name)
+	if h == nil || h.agent() != agyAgent {
+		return false, nil
+	}
+	if sessionID != "" && !n.runtimes.owns(h, sessionID) {
+		return false, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	channel, err := n.agyChannelForRuntime(withAgyModelSource(ctx, modelRunSource("models.probe")), h, name)
+	if err != nil {
+		return false, nil
+	}
+	return runtimeextras.CheckAgyOrchestrator(ctx, h.peer, channel, model, sessionID, roles)
 }

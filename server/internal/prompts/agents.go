@@ -525,6 +525,9 @@ type TaskHandoff struct {
 // tools, which win when both are known (agents/task_handoff).
 func (h TaskHandoff) Terminal() bool { return !h.MCP && h.Executable != "" }
 
+// VerifiedEntry reports whether this handoff has a verified scoped tool entry (MCP or terminal executable).
+func (h TaskHandoff) VerifiedEntry() bool { return h.MCP || h.Executable != "" }
+
 func RenderTaskHandoff(h TaskHandoff) string { return render("agents/task_handoff", h) }
 
 type SlimTaskHandoff struct {
@@ -624,10 +627,12 @@ func IsWorkerSupervise(text string) bool {
 	return workerSuperviseHeadRe.MatchString(head)
 }
 
-// AgentCloseoutRequired is what an agent is told when its stop is held for a missing closeout (#3612).
+// AgentCloseoutRequired is what an agent is told when its stop is held for a missing closeout (#3612) or when
+// produced/updated files carry pending-approval markers not declared in the closeout (#32651).
 type AgentCloseoutRequired struct {
-	Form     string // the closeout's form (closeout.Example)
-	Language string // the user's language, for the sentences inside it
+	Form                 string   // the closeout's form (closeout.Example)
+	Language             string   // the user's language, for the sentences inside it
+	PendingApprovalFiles []string // files with pending-approval markers missing from the closeout (#32651)
 }
 
 func RenderAgentCloseoutRequired(c AgentCloseoutRequired) string {

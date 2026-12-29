@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -66,7 +67,7 @@ func (lab *uiLabField) effective(choice assistantwire.LabChoice) bool {
 	if lab == mainContextMenu {
 		return ResolveMenu(choice).Effective()
 	}
-	return choice == assistantwire.LabOn
+	return choice == assistantwire.LabOn || lab.id == "sidebar_derived_click_popover" && choice == assistantwire.LabUnset
 }
 
 // Density builds the visual answers density entry, including its unset restore value.
@@ -200,6 +201,12 @@ func (c LabCatalog[P, C]) Approval(field func(*P) **bool) Lab[P, C] {
 }
 
 func labValueLabel(l i18n.Lang, value any) string {
+	if names, ok := value.([]string); ok {
+		if len(names) == 0 {
+			return i18n.T(l, "assistant-settings_tool.none")
+		}
+		return strings.Join(names, ", ")
+	}
 	switch value {
 	case true:
 		return i18n.T(l, "assistant-settings_tool.on")

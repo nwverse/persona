@@ -99,14 +99,15 @@ struct VoiceBar: View {
         return Self.answerableCards(cards)
     }
 
-    /// Pending cards the voice bar may announce, count, or offer to answer: excludes cards a task's supervisor holds.
+    /// Pending cards the voice bar may announce, count, or offer to answer: excludes cards a task's supervisor holds
+    /// and cards only another app or the computer takes the answer to (`terminal_only`, #41220).
     nonisolated static func answerableCards(_ cards: [Interaction]) -> [Interaction] {
-        cards.filter(\.answerableHere)
+        cards.filter { $0.answerableHere && $0.codexSourceBlock == nil }
     }
 
-    /// The plan card `Send Back as Feedback` resolves: nil when absent or held by its task's supervisor.
+    /// The plan card `Send Back as Feedback` resolves: nil when absent, held by its task's supervisor, or read-only.
     nonisolated static func returnablePlan(id: String, in cards: [Interaction]) -> Interaction? {
-        cards.first { $0.id == id && $0.answerableHere }
+        cards.first { $0.id == id && $0.answerableHere && $0.codexSourceBlock == nil }
     }
 
     // MARK: The top row
@@ -149,7 +150,7 @@ struct VoiceBar: View {
     private func statusText(_ status: VoiceBarStatus) -> some View {
         Text(status.text)
             .font(Theme.Font.secondaryStrong)
-            .foregroundStyle(AppStyle.current.usesBeautifulUI ? theme.colors.ink : Color.primary)
+            .foregroundStyle(ComposerInk.primary(theme))
             .lineLimit(1)
             .accessibilityIdentifier("voice-status")
     }
@@ -363,7 +364,7 @@ struct VoiceBar: View {
     /// the call screen.
     @ViewBuilder private var avatarPicker: some View {
         if let avatar = call.avatar, avatar.negotiated {
-            Picker(selection: Binding(get: { avatar.mode }, set: { avatar.setMode($0) })) {
+            Picker(selection: Binding(get: { avatar.mode }, set: { avatar.setDisplayMode($0) })) {
                 ForEach(VoiceAvatarMode.allCases, id: \.self) { Text($0.label).tag($0) }
             } label: {
                 Label { Text("Avatar Display [Call Control]") } icon: { ThemedIcon(Theme.Icon.callAvatarVideo) }

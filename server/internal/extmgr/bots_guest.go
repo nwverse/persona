@@ -124,6 +124,10 @@ func (h *Manager) botGuestMessage(api botport.Client, set FeishuBotSettings, ev 
 	}
 	mode := set.GroupAccess.Mode.Effective()
 	tools := append([]string(nil), set.GroupAccess.GuestTools...)
+	kbScope := set.groupKBScope(msg.ChatID)
+	if kbScope.Active() {
+		tools = append(tools, "kb_search", "kb_list", "kb_get")
+	}
 	var launcher string
 	if set.Handoff != nil {
 		launcher = set.Handoff.Launcher
@@ -135,7 +139,8 @@ func (h *Manager) botGuestMessage(api botport.Client, set FeishuBotSettings, ev 
 		"chat_id": msg.ChatID, "guest_id": src.ID, "mode": string(mode), "in_thread": inThread,
 	})
 	turn := assistantwire.FeishuGuestTurn{ID: assistantwire.FeishuGuestID(src.ID), ChatID: assistantwire.FeishuChatID(msg.ChatID),
-		Conversation: conv, SenderName: name, Question: question, Tools: tools, Launcher: launcher, ExpiresAt: now.Add(botGuestReplyFor)}
+		Conversation: conv, SenderName: name, Question: question, Tools: tools, KBScopeHash: kbScopeHash(kbScope),
+		Launcher: launcher, ExpiresAt: now.Add(botGuestReplyFor)}
 	if err := h.callAssistantWaiting(assistantwire.MethodFeishuGuest, turn, nil, time.Now().Add(inboundWait), 20*time.Second); err != nil {
 		h.finishGuest(src.ID, "failed")
 		h.logf("bots: guest %s: %v", src.ID, err)
@@ -162,16 +167,12 @@ func (h *Manager) saveGuestSourceLocked(kept []botGuestSource, src botGuestSourc
 	return true
 }
 
-// guestName is the sender's display name, "" when it cannot be read. It is not cached: the cache's fallback is the
-// owner's name, which a guest must never be shown as.
+// guestName resolves a guest sender's display name via NameCache, returning "" when unreadable.
 func (h *Manager) guestName(api botport.Client, sender string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	name, err := api.UserName(ctx, sender)
-	if err != nil {
-		return ""
-	}
-	return name
+	b := &h.bots
+	return b.names.ResolveWithLog(ctx, api, sender, func() time.Time { b.mu.Lock(); defer b.mu.Unlock(); return b.clock() }, h.logf, func() string { return "" })
 }
 
 // guestConversation is the conversation key: the thread, else the root, else the message itself.
@@ -204,7 +205,7 @@ func (h *Manager) cachedBotOpenID() string {
 	b := &h.bots
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.info.OpenID
+	return h.bots.link.Info().OpenID
 }
 
 func guestByMessage(list []botGuestSource, messageID string) *botGuestSource {
@@ -469,8 +470,8 @@ func (h *Manager) endGuest(ctx context.Context, id, outcome string) error {
 
 // hubHosts is the host of the hub's public URL, the one a guest's reply must not link to.
 func (h *Manager) hubHosts() []string {
-	if h.cfg == nil || h.cfg.PublicURL == "" {
-		return nil
+	if u := h.publicURL(); u != "" {
+		return []string{u}
 	}
-	return []string{h.cfg.PublicURL}
+	return nil
 }

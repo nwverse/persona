@@ -10,7 +10,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -135,7 +137,7 @@ func outboundDefinitelyRejected(err error) bool {
 			return rejected
 		}
 	}
-	return botcard.Refused(err) || botcard.ChatRefused(err) || botcard.MessageGone(err) || botcard.RateLimited(err)
+	return botcard.Refused(err) || botcard.ChatRefused(err) || botcard.MessageGone(err) || botcard.RateLimited(err) || botcard.ErrorCode(err) == 230050
 }
 
 // Remove only the fresh intent belonging to this rejected attempt. If the
@@ -267,28 +269,29 @@ func (s *Service) outboundText(ctx context.Context, key string, args i18n.Args) 
 }
 
 func (s *Service) attachOutboundTodo(ctx context.Context, e *outboundCommitment) error {
-	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return err
-	}
 	r := &e.Reply
 	marker := "<!-- outward-promise:" + r.ID + " -->"
 	if e.SentAt.IsZero() {
 		marker = "<!-- outward-attempt:" + r.ID + " -->"
 	}
-	t, ok := s.todoNow(r.TodoID)
+	t, ok, err := s.todo(ctx, r.TodoID)
+	if err != nil {
+		return err
+	}
 	if ok && t.DoneAt != nil && strings.Contains(t.Notes, marker) {
 		return nil // recording the same receipt cannot reopen its completed task
 	}
 	if !ok || t.DoneAt != nil {
 		id := "todo_" + outboundvoice.OutboundID(r.Topic, r.ID)
-		if existing, found := s.todoNow(id); found {
+		if existing, found, err := s.todo(ctx, id); err != nil {
+			return err
+		} else if found {
 			t = existing
 		} else {
 			origin := r.Origin
 			if main, known := s.knownMain(ctx); known && main != "" {
 				origin = main
 			}
-			var err error
 			title := "title"
 			if e.SentAt.IsZero() {
 				title = "unconfirmed_title"
@@ -306,12 +309,12 @@ func (s *Service) attachOutboundTodo(ctx context.Context, e *outboundCommitment)
 			key = "unconfirmed_record"
 		}
 		note := s.outboundText(ctx, key, i18n.Args{"quote": r.Text, "url": r.URL, "due": e.DueAt.Format(time.RFC3339)})
-		notes := strings.TrimSpace(t.Notes + "\n\n" + marker + "\n" + note)
+		notes := outboundvoice.AppendReceipt(t.Notes, marker, note)
 		if _, err := s.editTodo(ctx, t.ID, db.TodoEdit{Notes: &notes}); err != nil {
 			return err
 		}
 	}
-	_, _, err := s.updateSupervision(ctx, t.ID, func(v *Supervision) bool {
+	_, _, err = s.updateSupervision(ctx, t.ID, func(v *Supervision) bool {
 		if v.Supervisor != "" {
 			return false
 		}
@@ -364,10 +367,10 @@ func (s *Service) outboundInboxReply(ctx context.Context, it InboxItem, text, de
 			r.Topic = topic
 		}
 	} else if it.Source == "lark" && it.Lark != nil && it.Doc == nil && it.Moment == nil && it.Lark.FeedID != "" {
-		// migratedThread includes the legacy account; item IDs change after each
+		// record.MigratedThread includes the legacy account; item IDs change after each
 		// filed event and cannot identify a conversation. A topic anchor narrows
 		// that identity when the connector has not supplied a native thread.
-		r.Topic = it.Source + "/" + it.Account + "/" + migratedThread(&it)
+		r.Topic = it.Source + "/" + it.Account + "/" + record.MigratedThread(&it)
 		if message := it.Lark.ReplyTo; message != "" {
 			topic := s.outboundFeishuSourceTopic(ctx, it.Lark.FeedID, message)
 			if it.Lark.AccountID <= 1 || strings.HasPrefix(topic, "lark-bot/") {
@@ -474,7 +477,9 @@ func (s *Service) watchOutboundCommitments(ctx context.Context, now time.Time) {
 			continue
 		}
 		if !e.FulfilledAt.IsZero() {
-			s.clearOutboundDecision(ctx, e)
+			if err := s.clearOutboundDecision(ctx, e); err != nil {
+				s.logf("fulfilled outward commitment: %v", err)
+			}
 			continue
 		}
 		if current, ok := s.todoNow(e.Reply.TodoID); ok && current.DoneAt != nil &&
@@ -529,8 +534,8 @@ func (s *Service) watchOutboundCommitments(ctx context.Context, now time.Time) {
 		}
 		t, _ = s.todoNow(t.ID)
 		review := v.Reviews[len(v.Reviews)-1]
-		if _, present := s.askCopy(t.ID); !present {
-			s.askConclusion(ctx, t, conclusionInput{Outcome: outcomeDecide, Reason: detail, Link: e.Reply.URL,
+		if _, present := s.accept.Ask(t.ID); !present {
+			s.askConclusion(ctx, t, conclusionInput{Outcome: acceptance.OutcomeDecide, Reason: detail, Link: e.Reply.URL,
 				Recommend: review.Recommend, Decision: reviewDecision{WhyOwner: whyVisible, Reason: detail,
 					Recommend: review.Recommend, Options: review.Options, CostOfWaiting: review.CostOfWaiting}})
 		}
@@ -561,18 +566,17 @@ func (s *Service) outboundRunReply(ctx context.Context, r *channel.Run, text str
 	return out
 }
 
-func (s *Service) clearOutboundDecision(ctx context.Context, e outboundCommitment) {
-	t, ok := s.todoNow(e.Reply.TodoID)
-	if !ok {
-		return
+func (s *Service) clearOutboundDecision(ctx context.Context, e outboundCommitment) error {
+	t, ok, err := s.todo(ctx, e.Reply.TodoID)
+	if err != nil || !ok {
+		return err
 	}
 	marker := "<!-- outward-fulfilled:" + e.Reply.ID + " -->"
 	if !strings.Contains(t.Notes, marker) {
-		notes := strings.TrimSpace(t.Notes + "\n\n" + marker + "\n" +
+		notes := outboundvoice.AppendReceipt(t.Notes, marker,
 			s.outboundText(ctx, "fulfilled", i18n.Args{"url": e.Reply.URL, "at": e.FulfilledAt.Format(time.RFC3339)}))
 		if _, err := s.editTodo(ctx, t.ID, db.TodoEdit{Notes: &notes}); err != nil {
-			s.logf("fulfilled outward commitment note: %v", err)
-			return
+			return fmt.Errorf("append fulfillment note: %w", err)
 		}
 	}
 	_, changed, err := s.updateSupervision(ctx, e.Reply.TodoID, func(v *Supervision) bool {
@@ -589,12 +593,13 @@ func (s *Service) clearOutboundDecision(ctx context.Context, e outboundCommitmen
 		}
 		return true
 	})
-	if err != nil && !errors.Is(err, db.ErrTodoNotFound) {
-		s.logf("fulfilled outward commitment: %v", err)
-	}
 	if changed {
-		s.dropDecision(ctx, e.Reply.TodoID)
+		s.supersedeDecision(ctx, e.Reply.TodoID, "")
 	}
+	if errors.Is(err, db.ErrTodoNotFound) {
+		return nil
+	}
+	return err
 }
 
 func (s *Service) outboundSignalHolds(ctx context.Context, g superviseSignal) bool {
@@ -631,7 +636,10 @@ func (s *Service) outboundCompletionError(ctx context.Context, todo string) erro
 			continue
 		}
 		// The task note may have committed before the ledger saved its association.
-		t, _ := s.todoNow(todo)
+		t, _, err := s.todo(ctx, todo)
+		if err != nil {
+			return fmt.Errorf("cannot verify outward commitments: %w", err)
+		}
 		if !e.DueAt.IsZero() || strings.Contains(t.Notes, "<!-- outward-attempt:"+e.Reply.ID+" -->") {
 			return fmt.Errorf("task %s still needs to verify whether the reply was sent in %s", todo, e.Reply.URL)
 		}

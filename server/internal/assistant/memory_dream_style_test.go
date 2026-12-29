@@ -141,7 +141,6 @@ func newDreamStyleTestEnv(t *testing.T) *dreamStyleTestEnv {
 		s.knowledge.End()
 	})
 	in.svc = s
-	s.inbox.init()
 	setSettings(t, s, func(v *Settings) {
 		v.Main, v.MainMachineID, v.MachineID = "main", "server", "server"
 	})
@@ -710,10 +709,10 @@ func TestMemoryDreamStylePrivacyVisibilitySensitivityAndOriginIsolation(t *testi
 		}
 
 		env.in.cfg.Visibility = &assistantwire.InboxVisibilityConfig{Chats: []string{"f_excl"}, DirectChats: true}
-		env.s.inbox.mu.Lock()
-		env.s.inbox.items["it_quar"] = &InboxItem{ID: "it_quar", Source: "lark", Kind: KindGroup, VisibilityExcluded: true, Lark: &InboxLark{FeedID: "f_quar", IsGroup: true}}
-		env.s.inbox.loaded.Store(true)
-		env.s.inbox.mu.Unlock()
+		env.s.inbox.Hold()
+		env.s.inbox.look().Items()["it_quar"] = &InboxItem{ID: "it_quar", Source: "lark", Kind: KindGroup, VisibilityExcluded: true, Lark: &InboxLark{FeedID: "f_quar", IsGroup: true}}
+		env.s.inbox.look().SetLoaded(true)
+		env.s.inbox.Release()
 
 		for idx, feed := range []string{"f_excl", "f_dm", "f_quar", "f_health", "f_sens_proj", "f_dm_sens_peer", "f_corrupt", "f_clean"} {
 			for j := range 2 {
@@ -767,7 +766,7 @@ func TestMemoryDreamStylePrivacyVisibilitySensitivityAndOriginIsolation(t *testi
 		addWithOrigin(70, "server", "main", "Dear team, formal draft 1", "Casual edit 1")
 		addWithOrigin(71, "server", "main", "Dear team, formal draft 2", "SENSITIVE_MARKER casual edit 2")
 
-		checkedCtx := knowledge.WithKBWriteCheck(ctx, func(text string) error {
+		checkedCtx := kb.WithWriteCheck(ctx, func(text string) error {
 			if strings.Contains(text, "SENSITIVE_MARKER") {
 				return errors.New("sensitive blocked")
 			}

@@ -1,3 +1,5 @@
+//go:build !node_shard || node_launcher
+
 package node
 
 import (
@@ -13,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -52,7 +55,7 @@ func gatewayNode(t *testing.T, settings string) *Node {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, "profile"))
-	t.Setenv(gatewayDiscoveryVar, "")
+	t.Setenv(modelswitch.GatewayDiscoveryVar, "")
 	for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy",
 		"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS"} {
 		t.Setenv(k, "")
@@ -75,7 +78,7 @@ func modelIDs(models []proto.AgentModel) []string {
 // (including Claude, Gemini, GLM, etc.) while filtering out non-chat models (embeddings, TTS, whisper, image, moderation).
 func TestGatewayModelsFollowsClaudeCodeDiscovery(t *testing.T) {
 	srv, got, _ := gatewayFixture(t)
-	n := gatewayNode(t, `{"env":{"`+gatewayDiscoveryVar+`":"1"}}`)
+	n := gatewayNode(t, `{"env":{"`+modelswitch.GatewayDiscoveryVar+`":"1"}}`)
 	l := proto.ManagedLauncher{Name: "gw", BaseURL: srv.URL + "/v1", APIKey: "sk-test", Headers: "x-team: blue"}
 	models := n.gatewayModels(context.Background(), l)
 	want := []string{"claude-opus-4-8", "anthropic-compat/glm-5.3", "glm-5.3", "gemini-4-neon-high", "gemini-4-neon-xhigh", "claude-opus-5-5", "vendor/claude-x"}
@@ -123,7 +126,7 @@ func TestGatewayModelsScopesDiscoveryHeaders(t *testing.T) {
 			t.Setenv("ANTHROPIC_CUSTOM_HEADERS", "Authorization: Bearer other-gateway-token\nX-Route: process")
 			writeSettings := func(dir, headers string) {
 				t.Helper()
-				env := map[string]string{gatewayDiscoveryVar: "1", "HTTPS_PROXY": gateway.URL}
+				env := map[string]string{modelswitch.GatewayDiscoveryVar: "1", "HTTPS_PROXY": gateway.URL}
 				if headers != "" {
 					env["ANTHROPIC_CUSTOM_HEADERS"] = headers
 				}
@@ -152,7 +155,7 @@ func TestGatewayModelsScopesDiscoveryHeaders(t *testing.T) {
 
 func TestGatewayModelsUserAgent(t *testing.T) {
 	srv, got, _ := gatewayFixture(t)
-	n := gatewayNode(t, `{"env":{"`+gatewayDiscoveryVar+`":"1"}}`)
+	n := gatewayNode(t, `{"env":{"`+modelswitch.GatewayDiscoveryVar+`":"1"}}`)
 	for _, tc := range []struct{ headers, want string }{
 		{"", modelhttp.UserAgent()},
 		{"user-agent: provider/1", "provider/1"},
@@ -179,16 +182,16 @@ func TestGatewayModelsOnlyWhenDiscoveryIsOn(t *testing.T) {
 		l        proto.ManagedLauncher
 	}{
 		{"not set", ``, l},
-		{"set off", `{"env":{"` + gatewayDiscoveryVar + `":"0"}}`, l},
-		{"provider env turns it off", `{"env":{"` + gatewayDiscoveryVar + `":"1"}}`,
-			proto.ManagedLauncher{Name: "gw", BaseURL: srv.URL, APIKey: "sk-test", Env: gatewayDiscoveryVar + "=0"}},
-		{"provider env clears the gateway", `{"env":{"` + gatewayDiscoveryVar + `":"1"}}`,
+		{"set off", `{"env":{"` + modelswitch.GatewayDiscoveryVar + `":"0"}}`, l},
+		{"provider env turns it off", `{"env":{"` + modelswitch.GatewayDiscoveryVar + `":"1"}}`,
+			proto.ManagedLauncher{Name: "gw", BaseURL: srv.URL, APIKey: "sk-test", Env: modelswitch.GatewayDiscoveryVar + "=0"}},
+		{"provider env clears the gateway", `{"env":{"` + modelswitch.GatewayDiscoveryVar + `":"1"}}`,
 			proto.ManagedLauncher{Name: "gw", BaseURL: srv.URL, APIKey: "sk-test", Env: "ANTHROPIC_BASE_URL="}},
-		{"no key", `{"env":{"` + gatewayDiscoveryVar + `":"1"}}`, proto.ManagedLauncher{Name: "gw", BaseURL: srv.URL}},
+		{"no key", `{"env":{"` + modelswitch.GatewayDiscoveryVar + `":"1"}}`, proto.ManagedLauncher{Name: "gw", BaseURL: srv.URL}},
 		// The user's settings carry another gateway's token: never sent to this one.
-		{"only another gateway's key", `{"env":{"` + gatewayDiscoveryVar + `":"1","ANTHROPIC_AUTH_TOKEN":"theirs","ANTHROPIC_API_KEY":"theirs"}}`,
+		{"only another gateway's key", `{"env":{"` + modelswitch.GatewayDiscoveryVar + `":"1","ANTHROPIC_AUTH_TOKEN":"theirs","ANTHROPIC_API_KEY":"theirs"}}`,
 			proto.ManagedLauncher{Name: "gw", BaseURL: srv.URL}},
-		{"codex", `{"env":{"` + gatewayDiscoveryVar + `":"1"}}`,
+		{"codex", `{"env":{"` + modelswitch.GatewayDiscoveryVar + `":"1"}}`,
 			proto.ManagedLauncher{Name: "gw", BaseURL: srv.URL, APIKey: "sk-test", Agent: "codex"}},
 	} {
 		n := gatewayNode(t, tc.settings)
@@ -201,12 +204,12 @@ func TestGatewayModelsOnlyWhenDiscoveryIsOn(t *testing.T) {
 	}
 	// The provider's own env turns it on too.
 	n := gatewayNode(t, ``)
-	on := proto.ManagedLauncher{Name: "gw", BaseURL: srv.URL, APIKey: "sk-test", Env: gatewayDiscoveryVar + "=true"}
+	on := proto.ManagedLauncher{Name: "gw", BaseURL: srv.URL, APIKey: "sk-test", Env: modelswitch.GatewayDiscoveryVar + "=true"}
 	if got := n.gatewayModels(context.Background(), on); len(got) == 0 {
 		t.Fatal("provider env on: no models")
 	}
 	on.BaseURL = ""
-	on.Env += "\nANTHROPIC_BASE_URL=" + srv.URL
+	on.Env += "\nANTHROPIC_BASE_URL=" + srv.URL + "/v1"
 	if got := n.gatewayModels(context.Background(), on); len(got) == 0 {
 		t.Fatal("provider env base URL: no models")
 	}
@@ -218,26 +221,9 @@ func TestGatewayModelsIgnoresAFailedList(t *testing.T) {
 		http.Error(w, "nope", http.StatusUnauthorized)
 	}))
 	defer srv.Close()
-	n := gatewayNode(t, `{"env":{"`+gatewayDiscoveryVar+`":"1"}}`)
+	n := gatewayNode(t, `{"env":{"`+modelswitch.GatewayDiscoveryVar+`":"1"}}`)
 	if got := n.gatewayModels(context.Background(), proto.ManagedLauncher{Name: "gw", BaseURL: srv.URL, APIKey: "k"}); got != nil {
 		t.Fatalf("got %v", modelIDs(got))
-	}
-}
-
-// The gateway's models go after the CLI's list, without those it has already (by id or as an alias resolves, with or
-// without [1m]), so a list the CLI made from its cache of this gateway is not doubled.
-func TestWithGatewayModelsAddsWhatIsMissing(t *testing.T) {
-	cli := []proto.AgentModel{
-		{ID: "default", Default: true},
-		{ID: "opus", Resolved: "claude-opus-5-5[1m]"},
-		{ID: "claude-opus-4-8", Description: "From gateway"},
-	}
-	gw := []proto.AgentModel{{ID: "claude-opus-5-5"}, {ID: "claude-opus-4-8"}, {ID: "anthropic-compat/glm-5.3"}, {ID: "anthropic-compat/glm-5.3"}}
-	if got, want := modelIDs(withGatewayModels(cli, gw)), []string{"default", "opus", "claude-opus-4-8", "anthropic-compat/glm-5.3"}; !slices.Equal(got, want) {
-		t.Fatalf("got %v, want %v", got, want)
-	}
-	if got := withGatewayModels(cli, nil); len(got) != len(cli) {
-		t.Fatalf("nothing from the gateway: %v", modelIDs(got))
 	}
 }
 
@@ -261,7 +247,7 @@ echo '{"type":"control_response","response":{"subtype":"success","request_id":"p
 		{name: "no-key"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			n.setManaged([]proto.ManagedLauncher{{Name: tc.name, BaseURL: gateway.URL, APIKey: tc.key, Env: gatewayDiscoveryVar + "=1"}})
+			n.setManaged([]proto.ManagedLauncher{{Name: tc.name, BaseURL: gateway.URL, APIKey: tc.key, Env: modelswitch.GatewayDiscoveryVar + "=1"}})
 			before := *calls
 			for range 2 { // the second read reuses this launcher's catalog
 				got, err := n.launcherModels(t.Context(), tc.name, "claude", false)
@@ -308,11 +294,3 @@ echo '{"type":"control_response","response":{"subtype":"success","request_id":"p
 }
 
 // Anthropic's own API is not a gateway: Claude Code asks it for no list, and neither does the node.
-func TestGatewayModelsSkipsAnthropicsOwnAPI(t *testing.T) {
-	for base, want := range map[string]bool{"https://api.anthropic.com": true, "https://API.Anthropic.com/v1": true,
-		"https://gw.example.com": false, "https://anthropic.example.com": false} {
-		if got := firstPartyHost(base); got != want {
-			t.Errorf("%s: %v", base, got)
-		}
-	}
-}

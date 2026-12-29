@@ -20,7 +20,7 @@ import (
 
 // Host is what the chat search index takes from the rest of the assistant: the platform's base and routes, and what it
 // asks of the conversations and the deletion ledger, each as narrow as the index needs it (docs/server/architecture.md
-// "The assistant root package"). The root's searchindex_wire.go implements it.
+// "The assistant root package"). kernel/assembly implements it with narrow root callbacks.
 type Host interface {
 	platform.Base
 	platform.Routes
@@ -47,6 +47,17 @@ type Host interface {
 	StoreDurable() bool
 }
 
+// Option configures explicit collaborator hooks on a Component.
+type Option func(*Component)
+
+// WithPressureCheck wires an explicit database-pressure signal: while it returns true, background indexing yields
+// before its next unit of work.
+func WithPressureCheck(fn func(context.Context) bool) Option {
+	return func(c *Component) {
+		c.search.pressureCheck = fn
+	}
+}
+
 // Component is the chat search index: its Host and the index's state. The zero search is empty and ready.
 type Component struct {
 	host   Host
@@ -54,4 +65,12 @@ type Component struct {
 }
 
 // New is the chat search index on h, with nothing read yet: the first sweep reads the cursors from the database.
-func New(h Host) *Component { return &Component{host: h} }
+func New(h Host, opts ...Option) *Component {
+	c := &Component{host: h}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}

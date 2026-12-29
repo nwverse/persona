@@ -15,12 +15,40 @@ type managerField struct {
 	feature featurechannel.Feature
 }
 
+// retiredSettingNames are setting keys this version still decodes from stored profile JSON (and old
+// clients may still send) but that no longer back a registered feature choice. Their feature was
+// removed, graduated to the default or withdrawn, so the key is ignored by the decision rather than
+// reported as settings/spec drift. Keep this set explicit: any other leftover name still means the
+// settings and spec/features.yaml disagree (#35466, Phase 3B of #28869; todo_detail_layout #36568;
+// sidebar_derived_nav #41320; health_strength_atlas #47663).
+var retiredSettingNames = map[string]struct{}{
+	"health_strength_atlas": {},
+	"hide_leader_view_bar":  {},
+	"sidebar_derived_nav":   {},
+	"todo_detail_layout":    {},
+}
+
 // FromSettings is what every registered feature is for a manager on channel c that runs modules, whose owner chose
 // the Labs choices in labs and the settings in r, and which keeps the previous behaviors r lists (an id this version
 // does not register is passed over). A field that stores no registered feature's choice, or a feature
 // managerFields lists that neither holds, is a defect: the manager's settings and spec/features.yaml disagree.
+//
+// The answer is a pure function of the arguments, and the hub asks it on every read of a feature switch, so it is
+// kept by the arguments' value (decisionCache): a changed setting is a different key, never a stale answer.
 func FromSettings(c featurechannel.Channel, labs assistantwire.UILabs, r Record,
 	modules ...featurechannel.Module) featurechannel.Features {
+	key := keyOf(c, labs, r, modules)
+	if fs, ok := settingsDecisions.get(key); ok {
+		return fs
+	}
+	fs := decideFromSettings(c, labs, r, modules)
+	settingsDecisions.put(key, fs)
+	return fs
+}
+
+// decideFromSettings is FromSettings without the cache.
+func decideFromSettings(c featurechannel.Channel, labs assistantwire.UILabs, r Record,
+	modules []featurechannel.Module) featurechannel.Features {
 	all := choicesByName(labs, r)
 	choices := featurechannel.NewChoices(c)
 	for _, m := range modules {
@@ -41,10 +69,17 @@ func FromSettings(c featurechannel.Channel, labs assistantwire.UILabs, r Record,
 		}
 		delete(all, field.name)
 	}
+	// Auxiliary Labs choices refine a registered feature but are not feature choices, so they never drive the registry.
+	for name := range auxiliaryLabFields {
+		delete(all, name)
+	}
 	for name := range all {
+		if _, retired := retiredSettingNames[name]; retired {
+			continue
+		}
 		defect.Raise("featurechanneladapt.FromSettings", "a setting that stores no registered feature's choice: "+name)
 	}
-	return featurechannel.Decide(featurechannel.RegistryAll(), choices)
+	return featurechannel.Decide(registryAll(), choices)
 }
 
 // choicesByName is every choice labs and r hold, by the setting's name; a name both hold is a defect.
@@ -79,3 +114,7 @@ func toggle(on bool) featurechannel.Toggle {
 	}
 	return featurechannel.ToggleOff()
 }
+
+// auxiliaryLabFields lists UILabs choices that refine a registered feature but are not feature choices; they still
+// round-trip through the profile and persona_settings, just not the channel registry.
+var auxiliaryLabFields = map[string]struct{}{"sidebar_derived_click_popover": {}}

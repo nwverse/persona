@@ -76,7 +76,7 @@ import SwiftUI
     }
 
     func take(from store: ChatStore, foldBackground: Bool, foldRelay: Bool, needsAttention: Bool,
-              confirmed: String? = nil) -> Item? {
+              confirmed: String? = nil, detachBackground: Bool = false) -> Item? {
         guard let item = pending(in: store), confirmed == item.id || matchesPreview(item) else { return nil }
         let candidate = item.id
         self.candidate = nil
@@ -87,7 +87,8 @@ import SwiftUI
             return false
         } ?? store.blocks.startIndex
         let builder = ChatLines(openWork: [], foldSupervision: true, foldBackground: foldBackground, main: true,
-                                foldRoutineRelayReplies: foldRelay, latestReplyNeedsAttention: needsAttention)
+                                foldRoutineRelayReplies: foldRelay, detachBackground: detachBackground,
+                                latestReplyNeedsAttention: needsAttention)
         let visible = builder.build(Array(store.blocks[first...]), live: nil).contains { line in
             if case .row(.assistant(let body)) = line.content { return body.id == candidate }
             return false
@@ -108,7 +109,7 @@ struct ReplySpeechObserver: View {
         guard enabled, active, scene == .active, model.visibleSession == key else { return false }
         guard model.isLive(key.group), !model.connection.catchingUp,
               context?.allows(settingsOpen: model.shellSettings) == true else { return false }
-        return RecordingMicrophone.shared.isFree && RecordingCapture.shared.state == .idle && (model.drafts[key] ?? "").isEmpty
+        return RecordingMicrophone.shared.isFree && RecordingCapture.shared.state == .idle && model.draftState(key).isEmpty
     }
 
     var body: some View {
@@ -161,14 +162,16 @@ private struct ReplySpeechTurnObserver: View {
                 if !turns.matchesPreview(pending) {
                     // The completed session row can precede the final pushed item. Read the hub's
                     // current turn only when its preview does not uniquely name one complete body.
-                    let page = try? await model.api(key.group)?.items(key, beforeSeq: nil, turns: 1)
+                    let page = try? await model.api(key.group)?.items(key, beforeSeq: nil, turns: 1,
+                                                                       foldBackground: model.requestsBackgroundFolds(key))
                     confirmed = page?.items.last(where: { $0.role == "assistant" && $0.kind == .text && $0.narration != true })?.id
                     guard !Task.isCancelled, model.replySpeech === turns, confirmed == pending.id else { return }
                 }
-                guard let item = turns.take(from: store, foldBackground: model.mainBackgroundFolded,
+                guard let item = turns.take(from: store, foldBackground: model.backgroundFolded(for: key.group),
                                             foldRelay: model.assistantConfig?.foldRoutineRelayReplies == true,
                                             needsAttention: ChatLines.needsReplyAttention(model.session(key)),
-                                            confirmed: confirmed) else { return }
+                                            confirmed: confirmed,
+                                            detachBackground: model.assistantConfig?.mainBackgroundToNotifications == true) else { return }
                 read(item)
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in leave() }
@@ -196,7 +199,7 @@ private struct ReplySpeechTurnObserver: View {
             guard !Task.isCancelled, enabled, UIApplication.shared.applicationState == .active,
                   model.replySpeech === turns, model.visibleSession == key,
                   context?.allows(settingsOpen: model.shellSettings) == true,
-                  (model.drafts[key] ?? "").isEmpty, RecordingMicrophone.shared.isFree else { return }
+                  model.draftState(key).isEmpty, RecordingMicrophone.shared.isFree else { return }
             let player = playback ?? ReplySpeechPlayback()
             playback = player
             player.speak(body, engine: engine, rate: rate, voice: voice, full: full)

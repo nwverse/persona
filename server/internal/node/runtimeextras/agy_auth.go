@@ -7,7 +7,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -32,19 +35,29 @@ func PickLauncher(own string, known bool) string {
 	return "agy"
 }
 
-// NormalizeAgyAuthError converts an Antigravity companion authentication refusal (including older
-// companions that emit code:"auth_required" or uncoded "Authentication required" after wire.js drops
-// numeric ACP -32000) into a sanitized proto.CodeAgyNotLoggedIn refusal with delivered:"none",
-// retryable:false, and safe launcher metadata. Raw upstream RPC data is always discarded so provider
-// payloads or paths never cross the boundary, and uncertain deliveries (delivered:"unknown"/"yes")
-// are never downgraded.
-func NormalizeAgyAuthError(isAgy bool, err error, launcher string) error {
+// NormalizeAgyPreExecError preserves refusals that happen before an Antigravity prompt.
+// For sign-in failures (including uncoded ACP -32000), expose only safe launcher
+// metadata. Never downgrade evidence of possible delivery.
+func NormalizeAgyPreExecError(isAgy bool, err error, launcher string) error {
 	if !isAgy || err == nil {
 		return err
 	}
 	var re *rpc.Error
 	if !errors.As(err, &re) {
 		return err
+	}
+	// A bare busy code alone says nothing about delivery. Match only the
+	// exact prepareEntry refusals emitted by older Antigravity companions.
+	if err == re && len(re.Data) == 0 {
+		switch {
+		case re.Code == proto.CodeOrchestratorOverrideUnsupported || re.Code == "invalid_orchestrator_model" ||
+			re.Code == proto.CodeAgyChannelRequired || re.Code == proto.CodeAgyChannelMismatch:
+			return &rpc.Error{Code: re.Code, Message: re.Message, Data: json.RawMessage(`{"delivered":"none","retryable":false}`)}
+		case re.Code == assistantwire.CodeConversationBusy && (re.Message == "Wait for the current turn to finish before changing supervision policy" || re.Message == "Antigravity session is busy"),
+			re.Code == "rewind_busy" && re.Message == "The conversation is being rewound",
+			re.Code == "fork_turn_running" && re.Message == "The conversation is being forked":
+			return &rpc.Error{Code: re.Code, Message: re.Message, Data: json.RawMessage(`{"delivered":"none","retryable":true}`)}
+		}
 	}
 	if len(re.Data) > 0 {
 		var meta struct {
@@ -75,4 +88,72 @@ func NormalizeAgyAuthError(isAgy bool, err error, launcher string) error {
 		Message: msg,
 		Data:    data,
 	}
+}
+
+// TurnLimits is the account and the write limits already in the parameters of a request that is not a message.
+func TurnLimits(params map[string]any) (req agentexec.SendRequest) {
+	req.Channel, _ = params["channel"].(*panebind.ChannelSpec)
+	return req
+}
+
+// PutTurnLimits puts the account and the write limits of req into such parameters.
+func PutTurnLimits(params map[string]any, req agentexec.SendRequest) {
+	if req.Channel != nil {
+		params["channel"] = req.Channel
+	}
+	if req.EnforceReadonly {
+		params["enforce_readonly"] = true
+	}
+	if req.ReadonlySandbox != nil {
+		params["readonly_sandbox"] = req.ReadonlySandbox
+	}
+}
+
+// CopyStartLaunchParams mirrors shared launch parameters from turn into start before opening a new runtime session.
+func CopyStartLaunchParams(start map[string]any, turn agentexec.SendRequest, mode, system string, includePolicy bool) {
+	if turn.Env != nil {
+		start["env"] = turn.Env
+	}
+	if turn.Channel != nil {
+		start["channel"] = turn.Channel
+	}
+	if turn.Model != "" {
+		start["model"] = turn.Model
+	}
+	if turn.Effort != "" {
+		start["effort"] = turn.Effort
+	}
+	if turn.Orchestrator != nil {
+		start["orchestrator"] = turn.Orchestrator
+	}
+	if mode != "" {
+		start["permission_mode"] = mode
+	}
+	if includePolicy && system != "" {
+		start["supervision_instructions"] = system
+	}
+}
+
+// IsUndeliveredAgyMCPUnavailable reports whether err is a confirmed-unsent agy_mcp_unavailable refusal.
+func IsUndeliveredAgyMCPUnavailable(err error) bool {
+	var re *rpc.Error
+	if !errors.As(err, &re) || re.Code != proto.CodeAgyMCPUnavailable || len(re.Data) == 0 {
+		return false
+	}
+	var meta struct {
+		Delivered string `json:"delivered"`
+	}
+	return json.Unmarshal(re.Data, &meta) == nil && meta.Delivered == "none"
+}
+
+// ReclaimFailedNewAgySession invokes reclaim(id) when a brand-new Antigravity session failed its first send with an
+// undelivered agy_mcp_unavailable refusal, preventing retries from accumulating orphan empty sessions.
+func ReclaimFailedNewAgySession(freshNewAgy bool, id string, err error, reclaim func(string)) bool {
+	if !freshNewAgy || id == "" || !IsUndeliveredAgyMCPUnavailable(err) {
+		return false
+	}
+	if reclaim != nil {
+		reclaim(id)
+	}
+	return true
 }

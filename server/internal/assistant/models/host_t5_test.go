@@ -41,6 +41,9 @@ type deviceSessionsHostT5 struct {
 	h *serviceHost
 }
 
+// PhysicalDeviceLayer is absent from this lightweight test host.
+func (deviceSessionsHostT5) PhysicalDeviceLayer() DeviceLayer { return nil }
+
 func (s deviceSessionsHostT5) NodeSessionsWhere(machine string, keep func(*proto.Session) bool) ([]proto.Session, int) {
 	d, ok := s.h.DeviceLayer().(sessionListsT5)
 	if !ok {
@@ -369,7 +372,7 @@ func putMachineKeysT5(t *testing.T, s *Component, keys ...MachineKey) {
 	}
 }
 
-// withFreshGatewayCatalogT5 is the root's withFreshGatewayCatalog (testkit_models): launcher with a gateway catalog
+// withFreshGatewayCatalogT5 is launcher with a gateway catalog
 // read just now that lists its own model.
 func withFreshGatewayCatalogT5(t *testing.T, launcher StoredLauncher) StoredLauncher {
 	t.Helper()

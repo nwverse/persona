@@ -2,10 +2,24 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { currentLanguage, initI18n, type Lang } from "../../i18n";
+import { currentLanguage, initI18n, t, type Lang } from "../../i18n";
+import { refreshAgentSessions, resetAgents } from "../../lib/agents";
+import { setSidebarCollapsed } from "../../lib/layout";
 import { getState } from "../../lib/store";
 import type { Interaction, Session } from "../../lib/types";
 import { AgentsDirectory } from "./AgentsDirectory";
+
+const drawn = vi.hoisted(() => [] as string[]);
+vi.mock("../../ui/CodingAgentAvatar", async (original) => {
+  const real = await original<typeof import("../../ui/CodingAgentAvatar")>();
+  return {
+    ...real,
+    CodingAgentAvatar: (props: Parameters<typeof real.CodingAgentAvatar>[0]) => {
+      drawn.push((props.session as Session).session_id);
+      return real.CodingAgentAvatar(props);
+    },
+  };
+});
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -50,6 +64,8 @@ afterEach(async () => {
   act(() => root.unmount());
   host.remove();
   Object.assign(getState(), { loaded: false, machines: [], sessions: {}, interactions: [] });
+  resetAgents();
+  setSidebarCollapsed(false, { persist: false });
   vi.unstubAllGlobals();
   await initI18n(prevLang);
 });
@@ -147,6 +163,31 @@ describe("AgentsDirectory", () => {
     expect(filteredIds).toEqual(["comp-b/work-1"]);
   });
 
+  it("draws only the cards a push changed", () => {
+    const rows = ["s1", "s2", "s3"].map((id, i) => session({ session_id: id, title: id, updated_at: new Date(Date.now() - (i + 1) * 60_000).toISOString() }));
+    const draw = () => act(() => root.render(<AgentsDirectory route={{ name: "agent-list" }} onNewAgent={() => {}} />));
+    Object.assign(getState(), { sessions: { "comp-a": rows } });
+    drawn.length = 0;
+    draw();
+    expect(new Set(drawn)).toEqual(new Set(["s1", "s2", "s3"]));
+
+    drawn.length = 0;
+    Object.assign(getState(), { sessions: { "comp-a": [rows[0], { ...rows[1], last_text: "Wrote the summary." }, rows[2]] } });
+    draw();
+    expect(drawn).toEqual(["s2"]);
+    expect(host.querySelector('[data-agent-directory-row="comp-a/s2"]')?.textContent).toContain("Wrote the summary.");
+
+    // What a card shows from outside its session still reaches it.
+    drawn.length = 0;
+    Object.assign(getState(), { interactions: [{ id: "ix-3", machine_id: "comp-a", session_id: "s3", kind: "permission", tool_name: "Bash", summary: "make test" }] });
+    draw();
+    expect(new Set(drawn)).toEqual(new Set(["s3"]));
+    expect(host.querySelector('[data-agent-directory-row="comp-a/s3"] [data-pending-approvals="1"]')).not.toBeNull();
+    Object.assign(getState(), { machines: [{ id: "comp-a", name: "Renamed", online: true }] });
+    draw();
+    expect(host.querySelector('[data-agent-directory-row="comp-a/s1"]')?.textContent).toContain("Renamed");
+  });
+
   it("keeps preview contrast at AA and avoids clipping todo pills or filter chips under large text", () => {
     const bare = session({
       session_id: "bare-1",
@@ -171,5 +212,63 @@ describe("AgentsDirectory", () => {
     expect(todoBadge.className).toContain("inline-block");
     expect(todoBadge.className).toContain("max-w-full");
     expect(todoBadge.className).toContain("truncate");
+  });
+
+  it("omits bot.home when the sidebar Bots section has a row, and keeps it with a bot mark when hidden (#42034)", async () => {
+    const botHome = session({
+      session_id: "bot-home-1",
+      title: "Release notes home",
+      machine_id: "comp-a",
+      state: "needs_you",
+      pending_interactions: 1,
+      bot: { id: "bot_rel", name: "Release bot", home: true },
+    });
+    const plain = session({
+      session_id: "work-1",
+      title: "Fix API client",
+      machine_id: "comp-a",
+      state: "working",
+      status: "working",
+    });
+    const bots = [{
+      id: "bot_rel:endpoint",
+      source: "bot_rel",
+      sessionKey: "endpoint",
+      provider: "bot",
+      title: "Release bot",
+      kind: "bot",
+      canSend: true,
+      unreadCount: 0,
+      rankTimeMs: Date.now(),
+      bot: { machineId: "comp-a", sessionId: "bot-home-1", status: "needs_you", needsYou: 1 },
+    }];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      const path = new URL(url, "https://example.invalid").pathname;
+      if (path === "/api/v1/agents/sessions") return new Response(JSON.stringify({ sessions: bots }));
+      if (path === "/api/v1/agents") return new Response(JSON.stringify({ sources: [{ source: "bot_rel", enabled: true }] }));
+      return new Response("{}");
+    }));
+    Object.assign(getState(), { sessions: { "comp-a": [botHome, plain] }, interactions: [] });
+
+    // Before bots load: both sessions appear, and the bot Home Chat wears the Bot mark.
+    act(() => {
+      root.render(<AgentsDirectory route={{ name: "agent-list" }} onNewAgent={() => {}} />);
+    });
+    expect(host.querySelector("[data-session-total]")?.textContent).toBe("2 sessions");
+    expect(host.querySelector('[data-agent-directory-row="comp-a/bot-home-1"] [data-bot-mark]')?.textContent).toBe(t("lib-agents.bot"));
+    expect(host.querySelector('[data-agent-directory-row="comp-a/work-1"] [data-bot-mark]')).toBeNull();
+    expect(host.querySelector('[data-dir-filter="needs"]')).not.toBeNull();
+
+    // Once bots load (and sidebar is expanded): bot.home leaves the directory, total drops to 1, and Needs you chip disappears.
+    await act(async () => { await refreshAgentSessions(); });
+    expect(host.querySelector("[data-session-total]")?.textContent).toBe("1 session");
+    expect(host.querySelector('[data-agent-directory-row="comp-a/bot-home-1"]')).toBeNull();
+    expect(host.querySelector('[data-agent-directory-row="comp-a/work-1"]')).not.toBeNull();
+    expect(host.querySelector('[data-dir-filter="needs"]')).toBeNull();
+
+    // Collapsing the sidebar hides the Bots section in the layout -> bot.home returns to the directory with its Bot mark.
+    act(() => { setSidebarCollapsed(true, { persist: false }); });
+    expect(host.querySelector("[data-session-total]")?.textContent).toBe("2 sessions");
+    expect(host.querySelector('[data-agent-directory-row="comp-a/bot-home-1"] [data-bot-mark]')?.textContent).toBe(t("lib-agents.bot"));
   });
 });

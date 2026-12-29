@@ -15,8 +15,12 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory/logicalhistorytest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
+	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -25,7 +29,7 @@ import (
 
 func freshSegmentSwitchToolCall(t *testing.T, s *Service, arguments string) convswitch.ConversationSwitchReport {
 	t.Helper()
-	text, err := s.runTool(ownerConfirmed(context.Background()), "server", "main-chat", "conversations_switch", json.RawMessage(arguments))
+	text, err := s.runTool(outboundonce.WithOwnerConfirmed(context.Background()), "server", "main-chat", "conversations_switch", json.RawMessage(arguments))
 	mustDo(t, err)
 	var report convswitch.ConversationSwitchReport
 	mustDo(t, json.Unmarshal([]byte(text), &report))
@@ -262,14 +266,25 @@ func TestConversationSwitchFreshSegmentRefusesPendingInteraction(t *testing.T) {
 		card, machine string
 		want          bool
 	}{{"connected", "server", true}, {"", "", false}} {
-		r.s.fleet.mu.Lock()
-		r.s.fleet.interactions = map[string]*pending{"ix_alias": {ix: proto.Interaction{ID: "ix_alias", SessionID: "busy-chat", MachineID: tc.card}}}
-		r.s.fleet.mu.Unlock()
-		ordinaryBlocked := r.s.conversationSwitchBlocked(tc.machine, "busy-chat", proto.Session{})
-		hostBlocked, _ := (convswitchHost{s: r.s}).ConversationSwitchBlocked(tc.machine, "busy-chat", proto.Session{}, false)
+		pendCard(r.s, cardbooktest.Card{Ix: proto.Interaction{ID: "ix_alias", SessionID: "busy-chat", MachineID: tc.card}})
+		ordinaryBlocked := r.s.conversationExecutionView(tc.machine, "busy-chat", proto.Session{}, false).SwitchBlocked()
+		hostBlocked, _ := r.s.conversationSwitchBlocked(tc.machine, "busy-chat", proto.Session{}, false)
 		if ordinaryBlocked != tc.want || hostBlocked != tc.want {
 			t.Fatalf("blocked with card %q and machine %q: ordinary=%v host=%v, want %v", tc.card, tc.machine, ordinaryBlocked, hostBlocked, tc.want)
 		}
+	}
+}
+
+func TestHandoffSummaryDisablesThinking(t *testing.T) {
+	f := newFakeHub()
+	s := newTestService(t, f)
+	f.setHello(logicalhistorytest.SummaryModel(t, true))
+	call, err := handoffSummaryCall("en", "Continue the draft")
+	mustDo(t, err)
+	result, err := s.models().RunModelCall(t.Context(), "kb", "conversation handoff", "conversation handoff", call)
+	mustDo(t, err)
+	if result.Text != "Continue the draft" {
+		t.Fatalf("handoff summary = %q, stop reason = %q", result.Text, result.StopReason)
 	}
 }
 
@@ -277,29 +292,14 @@ func TestConversationSwitchSummarySourceAndFallbackReceipt(t *testing.T) {
 	t.Run("live runtime summary bypasses stale empty persisted summary", func(t *testing.T) {
 		const checkpointSummary = "Live agy CHECKPOINT summary"
 		r := newFreshAgyRig(t, checkpointSummary)
-		ctx := t.Context()
-		// Seed Postgres conversation_histories with SummaryKnown=true and empty summary (as recorded before agy checkpoint extraction).
-		mustDo(t, r.d.PutConversationPage(ctx, db.ConversationPage{MachineID: "server", SessionID: "agy-chat", History: "h1", Revision: 100, FromSeq: 0, ThroughSeq: 2, Tail: true, Items: []proto.Item{
-			{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "earlier question"}, {ID: "a1", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "earlier answer"},
-		},
-		}))
-		mustDo(t, r.d.PutConversationSummary(ctx, "server", "agy-chat", "h1", 100, ""))
+		logicalhistorytest.SeedHandoff(t, r.d, "")
 		started := freshSegmentSwitchToolCall(t, r.s, `{"conversation_ids":["agy-chat"],"launcher":"gem-agy","model":"test-model","fresh_segment":true}`)
 		conversationSwitchTestDrive(t, r.s, started.BatchID, map[string]string{"agy-chat": convswitch.Switched})
 		status := freshSegmentSwitchToolCall(t, r.s, `{"batch_id":"`+started.BatchID+`"}`)
 		if status.Items[0].SummarySource != proto.HandoffSummaryRuntime || status.Items[0].SummaryFallback != "" {
 			t.Fatalf("expected runtime summary without fallback, got %+v", status.Items[0])
 		}
-		logical, err := r.d.LogicalConversation(ctx, "server", "agy-chat")
-		if err != nil || logical == nil {
-			t.Fatalf("logical conversation: %+v %v", logical, err)
-		}
-		active, ok := logical.Active()
-		if !ok {
-			t.Fatalf("no active segment: %+v", logical)
-		}
-		rawHandoff, err := r.d.ConversationPendingHandoff(ctx, "server", "agy-chat", active.ID)
-		mustDo(t, err)
+		rawHandoff := logicalhistorytest.PendingHandoff(t, r.d)
 		var saved mainHandoff
 		if err := json.Unmarshal(rawHandoff, &saved); err != nil || saved.Summary != checkpointSummary || saved.SummarySource != proto.HandoffSummaryRuntime {
 			t.Fatalf("saved handoff did not keep live checkpoint summary: %+v (err=%v)", saved, err)
@@ -321,7 +321,7 @@ func TestConversationSwitchSummarySourceAndFallbackReceipt(t *testing.T) {
 	t.Run("in-place switch omits summary_source and summary_fallback for backward compatibility", func(t *testing.T) {
 		r := newConversationSwitchTestRig(t)
 		r.setTurn(proto.StatusIdle)
-		text, err := r.s.runTool(ownerConfirmed(context.Background()), "server", "main-chat", "conversations_switch", json.RawMessage(`{"conversation_ids":["fresh-chat"],"launcher":"sub","model":"old-model","effort":"high"}`))
+		text, err := r.s.runTool(outboundonce.WithOwnerConfirmed(context.Background()), "server", "main-chat", "conversations_switch", json.RawMessage(`{"conversation_ids":["fresh-chat"],"launcher":"sub","model":"old-model","effort":"high"}`))
 		mustDo(t, err)
 		if strings.Contains(text, `"summary_source"`) || strings.Contains(text, `"summary_fallback"`) {
 			t.Fatalf("in-place switch must omit handoff summary fields: %s", text)
@@ -342,7 +342,7 @@ func TestAutoFreshSegmentManagerConfigAndBoundedRender(t *testing.T) {
 		t.Fatalf("unexpected auto_fresh_segment policy/targets: %+v %+v", p, targets)
 	}
 	mustDo(t, os.WriteFile(file, []byte(`{"assistant":{"auto_fresh_segment":{"enabled":true,"min_compactions":0,"max_items":0}}}`), 0o600))
-	if _, err := readOwnConfig(file); err == nil || s.autoFreshSegmentPolicy().Enabled() {
+	if _, err := ownconfig.Read(file, maxSupervisionBatchMinutes); err == nil || s.autoFreshSegmentPolicy().Enabled() {
 		t.Fatal("invalid manager.json must be rejected and fail closed")
 	}
 	s.todos.mu.Lock()
@@ -383,5 +383,29 @@ func TestAutoFreshInputWinsAtActivation(t *testing.T) {
 	pending, err := r.d.ConversationInputPending(ctx, "server", sid)
 	if err != nil || !pending || c.Epoch != 1 || c.Switch != nil || state.Batches[0].Items[0].Outcome != convswitch.Refused {
 		t.Fatalf("expected input on original segment, pending=%v epoch=%d batch=%+v err=%v", pending, c.Epoch, state.Batches, err)
+	}
+}
+
+func TestReferenceCarry(t *testing.T) {
+	for _, source := range []proto.HandoffSummarySource{proto.HandoffSummaryPersisted, proto.HandoffSummaryRuntime, proto.HandoffSummaryNone} {
+		t.Run(string(source), func(t *testing.T) {
+			r := newFreshAgyRig(t, "")
+			setSettings(t, r.s, func(v *Settings) { v.SwitchReferenceHandoff = new(true) })
+			r.f.setHello(logicalhistorytest.SummaryModel(t, false))
+			r.f.answerNode(DeviceAssistantHandoff, logicalhistorytest.ReferenceSource(t, r.d, source))
+			todo, err := r.s.createTodo(t.Context(), "Review the draft", "", "agy-chat", "")
+			mustDo(t, err)
+			started := freshSegmentSwitchToolCall(t, r.s, `{"conversation_ids":["agy-chat"],"launcher":"gem-agy","model":"test-model","fresh_segment":true}`)
+			conversationSwitchTestDrive(t, r.s, started.BatchID, map[string]string{"agy-chat": convswitch.Switched})
+			var h mainHandoff
+			mustDo(t, json.Unmarshal(logicalhistorytest.PendingHandoff(t, r.d), &h))
+			if h.Summary != "" || h.SummarySource != proto.HandoffSummaryNone || h.SummaryFallback != "" ||
+				!strings.Contains(h.OpenTodos, todo.ID) || h.WorkflowProtocols == "" ||
+				h.NativeSessionID != "previous" || h.TranscriptPath != "/previous.jsonl" ||
+				h.FromLauncher != "gem-agy" || h.FromModel != "test-model" ||
+				len(h.Recent) != 2 || h.Recent[0].Text != "question" || h.Recent[1].Text != "answer" {
+				t.Fatalf("unexpected reference handoff: %+v", h)
+			}
+		})
 	}
 }

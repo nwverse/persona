@@ -88,6 +88,13 @@ func (p Policy) WithTag(tag string) Policy {
 	return p
 }
 
+// WithMainCompactWindow returns a copy whose auto-compact window cap is replaced with w
+// (0 follows the model's reported context window).
+func (p Policy) WithMainCompactWindow(w int) Policy {
+	p.mainCompactWindow = w
+	return p
+}
+
 // LogTag returns the role label used in log lines, defaulting to "main".
 func (p Policy) LogTag() string {
 	if p.tag == "" {
@@ -160,8 +167,8 @@ func ValidTokens(n int) bool {
 	return n == 0 || (n >= MinTokens && n <= MaxTokens)
 }
 
-// TokensOf returns the configured override token threshold, or 0 when unset or out of range.
-func TokensOf(n *int) int {
+// tokensOf returns the configured override token threshold, or 0 when unset or out of range.
+func tokensOf(n *int) int {
 	if n != nil && *n >= MinTokens && *n <= MaxTokens {
 		return *n
 	}

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -67,6 +69,8 @@ type agentSendNote struct {
 	// s.tasks.mu.
 	until    time.Time
 	answered bool
+	exit     bool
+	taken    *taskapp.TakenSend // out from its note to its answer (tasksState.sendsTaken)
 }
 
 // sendsOut is what is out for one agent (tasksState.sendsOut): every send of more for its accepted task that still
@@ -139,8 +143,8 @@ func (o *sendsOut) holds(id string, doneAt time.Time) bool {
 // lost with a manager restart while the node holds the text, so the send must not go: the note is taken back as a send
 // that never went out, and the caller returns the error (the note is nil then).
 func (s *Service) noteAgentSend(ctx context.Context, self, mid, sid, task, text string) (*agentSendNote, error) {
-	n := &agentSendNote{s: s, key: [2]string{mid, sid}, from: self, at: time.Now()}
-	if exitText(text) {
+	n := &agentSendNote{s: s, key: [2]string{mid, sid}, from: self, at: time.Now(), exit: exitText(text), taken: s.tasks.sendsTaken.Out(mid, sid)}
+	if n.exit {
 		return n, nil
 	}
 	t, ok := s.closedTaskOf(ctx, mid, sid)
@@ -148,6 +152,7 @@ func (s *Service) noteAgentSend(ctx context.Context, self, mid, sid, task, text 
 		return n, nil
 	}
 	if err := s.loadSendsOut(ctx); err != nil { // what a manager before this one kept is written with it
+		n.taken.Done(n.at)
 		return nil, errSendNotKept{task: t.ID, cause: err}
 	}
 	n.task, n.doneAt, n.until = t.ID, *t.DoneAt, n.at.Add(sendKeep)
@@ -194,9 +199,13 @@ func (n *agentSendNote) sent(ctx context.Context, err error) {
 	if n == nil {
 		return
 	}
+	took := n.taken.Done(time.Now()) // the directive's cutoff is when the node took the send, not when its bookkeeping is done (#48903)
 	if n.task == "" {
 		if err == nil {
 			n.s.noteTaskFollowup(ctx, n.from, n.key[0], n.key[1])
+			if !n.exit {
+				n.s.noteSupervisorDirective(ctx, n.from, n.key[0], n.key[1], took)
+			}
 		}
 		return
 	}
@@ -212,6 +221,9 @@ func (n *agentSendNote) sent(ctx context.Context, err error) {
 	n.s.sendAnswered(ctx, n, how)
 	if err == nil {
 		n.s.noteTaskFollowup(ctx, n.from, n.key[0], n.key[1])
+		if !n.exit {
+			n.s.noteSupervisorDirective(ctx, n.from, n.key[0], n.key[1], took)
+		}
 	}
 }
 
@@ -296,7 +308,7 @@ func (s *Service) sendsSettle(ctx context.Context, key [2]string, id string, don
 	if take {
 		if t, ok := s.taskOf(ctx, mid, sid); ok && t.ID == id {
 			s.logf("task %s: the turn its agent %s/%s started while more for it was being sent is the task's: followed", id, mid, short(sid))
-			s.taskWorks(ctx, t, false, false)
+			s.taskWorks(codereview.WithTurnStartSource(ctx, mid, sid), t, false, false, time.Time{})
 			followed = true
 		} else {
 			s.logf("task %s: the turn its agent %s/%s started while more for it was being sent is other work: left closed", id, mid, short(sid))
@@ -319,7 +331,7 @@ func (s *Service) sendsSettle(ctx context.Context, key [2]string, id string, don
 	s.tasks.mu.Unlock()
 	s.saveSendsOut(ctx)
 	if followed && (ended || look) {
-		go s.taskTurnSettled(context.WithoutCancel(ctx), mid, sid)
+		s.tasks.turns.judging.Go(context.WithoutCancel(ctx), "", func(ctx context.Context) { s.taskTurnSettled(ctx, mid, sid) })
 	}
 }
 
@@ -509,7 +521,9 @@ func (s *Service) loadSendsOut(ctx context.Context) error {
 // saveSendsOut writes the sends of more that still count as they are now, and forgets the others (sendsPrune, and those
 // past sendKeep). Writes are ordered (sendsSaving), so the latest state is the one kept. Without a store they live in
 // memory only. The error says what is in memory was not kept (only noteAgentSend acts on it); a write that fails is
-// tried again in the background (retrySendsOut) until one goes through. s.tasks.mu must not be held.
+// tried again in the background (retrySendsOut) until one goes through. They are written whole, through the gate of
+// task supervision's writes on the caller's ctx: none once stopped for good, nor tried again. s.tasks.mu must not be
+// held.
 func (s *Service) saveSendsOut(ctx context.Context) error {
 	s.sendsPrune(ctx)
 	s.tasks.sendsSaving.Lock()
@@ -542,14 +556,13 @@ func (s *Service) saveSendsOut(ctx context.Context) error {
 	slices.SortFunc(list, func(a, b sendsOutRecord) int {
 		return strings.Compare(a.Machine+"/"+a.Session, b.Machine+"/"+b.Session)
 	})
-	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if err := st.PutSetting(wctx, sendsOutKey, list); err != nil {
+	if err := s.tasks.turns.judging.Write(wctx, func(ctx context.Context) error { return st.PutSetting(ctx, sendsOutKey, list) }); err != nil {
 		s.logf("sends of more for accepted tasks: write: %v", err)
 		s.tasks.sendsDirty = true
 		if !s.tasks.sendsRetrying {
-			s.tasks.sendsRetrying = true
-			go s.retrySendsOut()
+			s.tasks.sendsRetrying = s.tasks.turns.judging.Go(s.runCtx(), "", s.retrySendsOut)
 		}
 		return fmt.Errorf("write the sends: %w", err)
 	}
@@ -561,9 +574,9 @@ func (s *Service) saveSendsOut(ctx context.Context) error {
 // each writes them all as they are in memory), the service stops, or sendsRetries tries failed, waiting longer each
 // time, up to a minute. What the failed write would have changed is kept as before meanwhile: a refused send's note,
 // say, which a manager that restarts would read as a send whose answer is unknown, and reopen its task on the agent's
-// next turn. One of them runs at a time (sendsRetrying).
-func (s *Service) retrySendsOut() {
-	ctx := s.runCtx()
+// next turn. One of them runs at a time (sendsRetrying), counted by the gate of task supervision's writes, on a
+// context that the stop ends.
+func (s *Service) retrySendsOut(ctx context.Context) {
 	wait := s.tasks.sendsRetryAfter
 	for try := 1; ; try++ {
 		timer := time.NewTimer(wait)

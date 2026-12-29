@@ -20,6 +20,7 @@ import type {
   ResourcesQuotaTileSummary
 } from './ResourcesCore';
 import { evaluateResourcesTodaySummary } from './TokenUsage';
+import { localTodoDayMs, todoStatus } from './TodoDueBuckets.ts';
 import type {
   ResourcesTodaySummary,
   UsageHoursResponse
@@ -74,59 +75,83 @@ export function isOverviewEndpointUnsupportedStatus(status: number): boolean {
 
 export interface OverviewComputersTileSummary {
   readonly fleet: ResourcesFleetSummary;
-  readonly cpuTrend: number[];
+  readonly cpuTrend: Array<number | null>;
   readonly previewExceptions: ResourcesFleetException[];
 }
 
 export interface FleetCpuTrendSeries {
   readonly cores: number;
-  readonly samples: readonly number[];
+  readonly samples: ReadonlyArray<number | null>;
+  readonly timed?: boolean;
 }
 
-export function normalizeCpuTrendSamples(raw: Object | null | undefined, limit: number = 24): number[] {
-  let arr: Object[] = [];
-  if (Array.isArray(raw)) {
-    arr = raw as Object[];
-  } else {
-    const root = asObj(raw);
-    if (!root) return [];
-    if (Array.isArray(root['points'])) arr = root['points'] as Object[];
-    else if (Array.isArray(root['samples'])) arr = root['samples'] as Object[];
+// The 24h response has about 360 four-minute points, plus explicit gap markers.
+const MAX_HISTORY_POINTS: number = 768;
+const CPU_BUCKET_MS: number = 30 * 60_000;
+
+function historyPoints(raw: Object | null | undefined): Object[] {
+  const root = asObj(raw);
+  const metrics = asObj(root?.['metrics']) ?? root;
+  const points = Array.isArray(raw) ? raw : metrics?.['points'] ?? metrics?.['samples'];
+  return Array.isArray(points) ? (points as Object[]).slice(-MAX_HISTORY_POINTS) : [];
+}
+
+function pointCpu(point: Record<string, Object> | null): number | null {
+  if (!point || point['gap'] === true) return null;
+  const value = asNum(asObj(point['cpu'])?.['percent'] ?? point['cpu_percent'] ?? point['cpu'], Number.NaN);
+  return Number.isFinite(value) ? value : null;
+}
+
+export function normalizeCpuTrendSamples(raw: Object | null | undefined, limit: number = 24): Array<number | null> {
+  return historyPoints(raw).slice(-Math.max(1, limit)).map((item: Object): number | null => {
+    const cpu = pointCpu(asObj(item));
+    return cpu === null ? null : Math.max(0, Math.min(100, cpu)) / 100;
+  });
+}
+
+/** PersonaWire OverviewSummary.Computers uses elapsed half-hours since local midnight.
+ * Keep empty buckets in place. Servers send Unix seconds and may omit an offline period entirely.
+ */
+export function fleetCpuTrendSeries(raw: Object, cores: number, nowMs: number): FleetCpuTrendSeries {
+  const points = historyPoints(raw);
+  if (!points.some((item: Object): boolean => asObj(item)?.['t'] !== undefined)) {
+    return { cores, samples: normalizeCpuTrendSamples(points) };
   }
-  const values: number[] = [];
-  for (const entry of arr) {
-    const obj = asObj(entry);
-    if (!obj) continue;
-    const cpuObj = asObj(obj['cpu']);
-    const pct = cpuObj?.['percent'] !== undefined
-      ? asNum(cpuObj['percent'], Number.NaN)
-      : asNum(obj['cpu_percent'] ?? obj['cpu'], Number.NaN);
-    if (Number.isFinite(pct)) {
-      values.push(Math.max(0, Math.min(100, pct)));
-    }
+  const start = new Date(nowMs).setHours(0, 0, 0, 0);
+  const size = Math.floor((nowMs - start) / CPU_BUCKET_MS) + 1;
+  if (!Number.isFinite(size) || size < 1 || size > 52) return { cores, samples: [], timed: true };
+  const sums = new Array<number>(size).fill(0);
+  const counts = new Array<number>(size).fill(0);
+  for (const entry of points) {
+    const point = asObj(entry);
+    const at = asNum(point?.['t'], Number.NaN) * 1000;
+    const cpu = pointCpu(point);
+    if (!Number.isFinite(at) || at < start || at > nowMs || cpu === null || cpu < 0 || cpu > 100) continue;
+    const bucket = Math.floor((at - start) / CPU_BUCKET_MS);
+    sums[bucket] += cpu;
+    counts[bucket]++;
   }
-  if (!values.length) return [];
-  const sliced = values.slice(Math.max(0, values.length - Math.max(1, limit)));
-  return sliced.map((v: number) => Math.max(0, Math.min(1, v / 100)));
+  const samples = sums.map((sum: number, i: number): number | null => counts[i] ? sum / counts[i] / 100 : null);
+  return { cores, samples, timed: true };
 }
 
 /**
- * Computes a core-weighted fleet CPU trend across multiple online hosts/owners.
- * Series are right-aligned (most recent bucket at the tail) so machines with shorter retention
- * still contribute accurately to the most recent hours.
+ * Weight each host's mean once, excluding only hosts missing from that bucket.
+ * Older hubs without timestamps can only be right-aligned with other untimed series.
  */
 export function aggregateFleetCpuTrend(
   seriesList: readonly FleetCpuTrendSeries[],
   limit: number = 24
-): number[] {
-  const nonEmpty = seriesList.filter((s: FleetCpuTrendSeries) => s.samples.length > 0);
+): Array<number | null> {
+  const timed = seriesList.some((s: FleetCpuTrendSeries): boolean => s.timed === true && s.samples.length > 0);
+  const nonEmpty = seriesList.filter((s: FleetCpuTrendSeries) => s.samples.length > 0 && (!timed || s.timed));
   if (nonEmpty.length === 0) return [];
   let maxLen = 0;
   for (const s of nonEmpty) {
     if (s.samples.length > maxLen) maxLen = s.samples.length;
   }
-  const len = Math.min(Math.max(1, limit), maxLen);
-  const out: number[] = [];
+  const len = timed ? maxLen : Math.min(Math.max(1, limit), maxLen);
+  const out: Array<number | null> = [];
   for (let idx = 0; idx < len; idx++) {
     const offsetFromEnd = len - 1 - idx;
     let weightedSum = 0;
@@ -134,20 +159,23 @@ export function aggregateFleetCpuTrend(
     for (const s of nonEmpty) {
       const sIdx = s.samples.length - 1 - offsetFromEnd;
       if (sIdx < 0) continue;
+      const sample = s.samples[sIdx];
+      if (sample === null || !Number.isFinite(sample)) continue;
       const cores = Math.max(1, s.cores);
-      weightedSum += Math.max(0, Math.min(1, s.samples[sIdx])) * cores;
+      weightedSum += Math.max(0, Math.min(1, sample)) * cores;
       totalCores += cores;
     }
-    out.push(totalCores > 0 ? weightedSum / totalCores : 0);
+    out.push(totalCores > 0 ? weightedSum / totalCores : null);
   }
-  return out;
+  return out.some((v: number | null): boolean => v !== null) ? out : [];
 }
 
 export function buildOverviewComputersSummary(
   machines: readonly ResourcesFleetMachineInput[],
-  cpuTrend: readonly number[] = []
+  cpuTrend: ReadonlyArray<number | null> = [],
+  missingOwners: boolean = false
 ): OverviewComputersTileSummary {
-  const fleet = computeResourcesFleetSummary(machines);
+  const fleet = computeResourcesFleetSummary(machines, missingOwners);
   return {
     fleet,
     cpuTrend: cpuTrend.slice(),
@@ -863,11 +891,13 @@ export function parseOverviewTodosList(raw: Object | null | undefined): Overview
   const root = asObj(raw);
   const items = Array.isArray(raw)
     ? (raw as Object[])
-    : Array.isArray(root?.['todos'])
-      ? (root['todos'] as Object[])
-      : Array.isArray(root?.['items'])
-        ? (root['items'] as Object[])
-        : [];
+    : Array.isArray(root?.['tasks'])
+      ? (root['tasks'] as Object[])
+      : Array.isArray(root?.['todos'])
+        ? (root['todos'] as Object[])
+        : Array.isArray(root?.['items'])
+          ? (root['items'] as Object[])
+          : [];
   const out: OverviewRawTodo[] = [];
   for (const entry of items) {
     const obj = asObj(entry);
@@ -875,17 +905,30 @@ export function parseOverviewTodosList(raw: Object | null | undefined): Overview
     const id = asText(obj['id']).trim();
     const title = asText(obj['title'] ?? obj['name']).trim();
     if (!id || !title) continue;
-    const status = asText(obj['status'], 'open').trim().toLowerCase();
-    const needsYou = obj['needs_you'] === true || obj['waiting_user'] === true || status === 'waiting_user' || status === 'pending_review';
-    const dueAtMs = parseTimeMsOrNull(obj['due_at'] ?? obj['due_date'] ?? obj['scheduled_at']);
-    const dueDateStr = asText(obj['due_date']).trim();
-    const allDay = obj['all_day'] === true || (/^\d{4}-\d{2}-\d{2}$/.test(dueDateStr) && obj['due_at'] === undefined);
+    // Core TaskSummary carries the closed `phase` vocabulary; the wide row carries free-form
+    // `status`. Normalize phase onto the overview status buckets when status is absent.
+    let status = asText(obj['status'], '').trim().toLowerCase();
+    if (!status) {
+      const phase = asText(obj['phase']).trim().toLowerCase();
+      if (phase === 'done') status = 'done';
+      else if (phase === 'cancelled') status = 'cancelled';
+      else if (phase === 'needs_you' || phase === 'pending_review') status = 'pending_review';
+      else status = 'open';
+    }
+    status = todoStatus(status, obj['done_at'], asText(obj['someday_until']));
+    const needsYou = obj['needs_you'] === true || obj['waiting_user'] === true ||
+      obj['ask_pending'] === true || status === 'waiting_user' || status === 'pending_review' ||
+      status === 'needs_you';
+    const instant = parseTimeMsOrNull(obj['due_at']);
+    const day = instant === null ? localTodoDayMs(asText(obj['due_date'])) : null;
+    const dueAtMs = instant ?? day ?? parseTimeMsOrNull(obj['scheduled_at']);
+    const allDay = obj['all_day'] === true || day !== null;
     const updatedAtMs = parseTimeMsOrNull(obj['updated_at'] ?? obj['created_at']) ?? 0;
     const priority = asText(obj['priority']).trim().toLowerCase();
     out.push({
       id,
       title,
-      subtitle: asText(obj['summary'] ?? obj['subtitle'] ?? obj['detail']).trim(),
+      subtitle: asText(obj['summary'] ?? obj['subtitle'] ?? obj['detail'] ?? obj['notes']).trim(),
       status,
       needsYou,
       dueAtMs,
@@ -893,6 +936,45 @@ export function parseOverviewTodosList(raw: Object | null | undefined): Overview
       updatedAtMs,
       urgent: obj['urgent'] === true || priority === 'high' || priority === 'urgent'
     });
+  }
+  return out;
+}
+
+/**
+ * Concatenate cursor pages into one envelope {@link parseOverviewTodosList} understands. Rows are merged under the
+ * first page's list key (`tasks`/`todos`/`items`); the parser then applies the same phase/status normalization
+ * to every page. Used by Overview's full-pagination read (#38498 MA P2 #3/#5).
+ */
+export function mergeOverviewTodoPages(pages: readonly Record<string, Object>[]): Record<string, Object> {
+  const merged: Record<string, Object> = {};
+  if (pages.length === 0) return merged;
+  const first = pages[0];
+  const keys: string[] = ['tasks', 'todos', 'items'];
+  for (const key of keys) {
+    if (Array.isArray(first[key])) {
+      const rows: Object[] = [];
+      for (const page of pages) {
+        const value = page[key];
+        if (Array.isArray(value)) rows.push(...(value as Object[]));
+      }
+      merged[key] = rows;
+      break;
+    }
+  }
+  return merged;
+}
+
+/** Dedup parsed Overview todo rows by id, Core rows first so the Core projection wins on collision. */
+export function mergeOverviewTodoRows(
+  core: readonly OverviewRawTodo[],
+  personal: readonly OverviewRawTodo[]
+): OverviewRawTodo[] {
+  const seen = new Set<string>();
+  const out: OverviewRawTodo[] = [];
+  for (const row of [...core, ...personal]) {
+    if (!row.id || seen.has(row.id)) continue;
+    seen.add(row.id);
+    out.push(row);
   }
   return out;
 }

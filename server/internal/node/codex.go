@@ -1,21 +1,19 @@
 package node
 
 import (
-	"bufio"
-	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/codexrewrite"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/usagezst"
@@ -47,12 +45,10 @@ type codexRollout struct {
 type rolloutMeta struct {
 	threadID   string
 	cwd        string
-	sub        bool      // a subagent: thread_source "subagent", or a source of {"subagent": …}
-	root       string    // the conversation a subagent belongs to (session_id, else parent_thread_id); "" when not given
-	forkedFrom string    // non-subagent parent thread id from session_meta.payload.forked_from_id
-	valid      bool      // true once a complete session_meta line was parsed (never changes after)
-	negSize    int64     // file size when last negative parse occurred (valid == false)
-	negMtime   time.Time // file mtime when last negative parse occurred (valid == false)
+	sub        bool   // a subagent: thread_source "subagent", or a source of {"subagent": …}
+	root       string // the conversation a subagent belongs to (session_id, else parent_thread_id); "" when not given
+	forkedFrom string // non-subagent parent thread id from session_meta.payload.forked_from_id
+	valid      bool   // true once a complete session_meta line was parsed (never changes after)
 }
 
 // rolloutCache is one rollout home's scan (Codex: ~/.codex, a compatible CLI: the CLI-specific data directory — the same layout).
@@ -63,17 +59,12 @@ type rolloutCache struct {
 	completed      *rolloutSnapshot
 	published      atomic.Pointer[rolloutSnapshot] // the last completed snapshot, readable without mu
 	refresh        atomic.Pointer[rolloutRefresh]  // non-nil only while the holder of mu is scanning rollouts
-	unavailableLog struct {
-		sync.Mutex
-		last       time.Time
-		suppressed int
-	}
-	older         []rolloutFile // rollouts in day directories before the window and archived ones, listed once a minute
-	olderAt       time.Time
-	olderStaleZst nodekit.StaleZstDirCache // settled older dir -> compressed .jsonl.zst paths already past codexWindow
+	unavailableLog codexhome.UnavailableLogGate
+	scanner        *codexhistory.RolloutScanner
+	olderStaleZst  nodekit.StaleZstDirCache // settled older dir -> compressed .jsonl.zst paths already past codexWindow
 	// misses are the ids rolloutPath globbed for and found nowhere: a thread with no rollout (an app-server thread that
 	// never wrote one, an App chat whose rollout Codex deleted) was globbed across all of
-	// history every second. A miss holds while the directories a new rollout appears in (missDirs) are unchanged; when
+	// history every second. A miss holds while the directories a new rollout appears in (codexhistory.MissDirs) are unchanged; when
 	// they changed, while no rollout name in them has the thread's id (recentNames). A rollout put into an older day
 	// directory is seen when rollouts lists the older days again (a minute), which lets that thread's miss go.
 	misses map[string]rolloutMiss
@@ -81,14 +72,12 @@ type rolloutCache struct {
 	// on every call; a recentNames look without the id or the next older-day relist keeps the hit from going stale. A
 	// rollout Codex compressed to .jsonl.zst (#17768) is a hit, not a miss.
 	hits map[string]rolloutHit
-	// recentNames are the rollout names in missDirs when their missStamp was recentStamp ("\n" after each name): listed
+	// recentNames are the rollout names in codexhistory.MissDirs when their stamp was recentStamp ("\n" after each name): listed
 	// again only when a directory changes.
 	recentNames string
 	recentStamp []int64
-	relistedAt  time.Time              // when the look of the last relistMisses was taken
-	metaMu      sync.RWMutex           // protects cached metadata readers while a refresh holds mu; never held across I/O
-	metas       map[string]rolloutMeta // path → its session_meta (never changes once written); gone paths leave it once a minute
-	titles      threadTitleCache
+	relistedAt  time.Time // when the look of the last relistMisses was taken
+	titles      codexhistory.TitleCache
 }
 
 type rolloutLockHolder struct {
@@ -138,7 +127,7 @@ type rolloutSnapshot struct {
 type rolloutRefresh struct {
 	started  time.Time
 	previous *rolloutSnapshot
-	titles   *threadTitleSnapshot
+	titles   *codexhistory.TitleSnapshot
 	indexRun *codexHomeRun // the home index run performing this refresh, if any
 }
 
@@ -146,14 +135,6 @@ var rolloutCaches = struct {
 	sync.Mutex
 	byHome map[string]*rolloutCache
 }{byHome: map[string]*rolloutCache{}}
-
-var rolloutIDRe = lazyre.New(`([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})*\.jsonl(?:\.zst)?$`)
-
-// rolloutFile is a rollout's path and the thread id its name ends in.
-type rolloutFile struct {
-	path string
-	id   string
-}
 
 func rolloutID(path string) string { return codexrewrite.RolloutID(path) }
 func rolloutUUID(id string) bool   { return codexrewrite.IsUUID(id) }
@@ -200,7 +181,7 @@ func (n *Node) codexTitleIn(id string, pass *codexListPass) (string, bool) {
 func cacheFor(home string) *rolloutCache {
 	c := rolloutCaches.byHome[home]
 	if c == nil {
-		c = &rolloutCache{metas: map[string]rolloutMeta{}}
+		c = &rolloutCache{scanner: codexhistory.NewRolloutScanner(codexhistory.NewMetaCache(codexhistory.WithMetaOpen(codexRolloutReader)))}
 		rolloutCaches.byHome[home] = c
 	}
 	return c
@@ -245,7 +226,7 @@ func (c *rolloutCache) useRolloutSnapshotOnContention(home string, pass *codexLi
 	// The mutex can be held before its holder is recorded or after the record is cleared.
 	if refresh == nil {
 		if snapshot := c.published.Load(); snapshot != nil && pass.index.canUseRolloutSnapshotForBusyCache(home, held) {
-			pass.pinRolloutSnapshot(home, snapshot, c.titles.published.Load())
+			pass.pinRolloutSnapshot(home, snapshot, c.titles.Published())
 			return snapshot
 		}
 	}
@@ -294,99 +275,30 @@ func scanRolloutsSnapshot(home string, pass *codexListPass, indexRun *codexHomeR
 	if c.completed != nil && now.Sub(c.at) < rolloutScanInterval {
 		return c.completed, true
 	}
-	c.refresh.Store(&rolloutRefresh{started: now, previous: c.completed, titles: c.titles.published.Load(), indexRun: indexRun})
+	c.refresh.Store(&rolloutRefresh{started: now, previous: c.completed, titles: c.titles.Published(), indexRun: indexRun})
 	defer c.refresh.Store(nil)
-	var files []rolloutFile
-	recent := map[string]bool{}
-	for _, dir := range usagemeterlocal.RecentRolloutDirs(home, now) {
-		recent[dir] = true
-		paths, _ := filepath.Glob(filepath.Join(dir, "rollout-*.jsonl*"))
-		for _, p := range paths {
-			if id := rolloutID(p); id != "" {
-				files = append(files, rolloutFile{path: p, id: id})
-			}
-		}
-	}
-	if now.Sub(c.olderAt) > time.Minute {
-		look := newMissLook(home) // before listing: a rollout written meanwhile moves a directory past this stamp
-		all, _ := rolloutRefreshGlob(filepath.Join(home, "sessions", "*", "*", "*", "rollout-*.jsonl*"))
-		archived, _ := rolloutRefreshGlob(filepath.Join(home, "archived_sessions", "rollout-*.jsonl*"))
-		all = append(all, archived...)
-		c.older = c.older[:0]
-		olderDirs := map[string]bool{}
-		for _, p := range all {
-			dir := filepath.Dir(p)
-			if id := rolloutID(p); id != "" && !recent[dir] {
-				c.older = append(c.older, rolloutFile{path: p, id: id})
-				olderDirs[dir] = true
-			}
-		}
-		c.olderStaleZst.Prune(olderDirs)
-		c.olderAt = now
-		c.relistMisses(all, look)
-		c.pruneMetas(files)
-	}
-	firstOlder := len(files)
-	files = append(files, c.older...)
+	var look *missLook
 	staleZst := c.olderStaleZst.NewPass(now, codexWindow)
-	var out []codexRollout
-	for i, f := range files {
-		if i >= firstOlder && staleZst.Skip(f.path) {
-			continue
-		}
-		st, err := os.Stat(f.path)
-		if err != nil {
-			continue
-		}
-		if i >= firstOlder && now.Sub(st.ModTime()) > codexWindow {
-			// Compressed .jsonl.zst archives are never appended to in place; once settled outside codexWindow
-			// in an unchanged settled parent directory, skip re-statting them on 5s rescans until the dir changes.
-			staleZst.Record(f.path)
-			continue
-		}
-		meta, ok := c.metas[f.path]
-		if !ok || (!meta.valid && (meta.negSize != st.Size() || !meta.negMtime.Equal(st.ModTime()))) {
-			var whole bool
-			if meta, whole = readRolloutMeta(f.path); whole && meta.valid {
-				c.keepMeta(f.path, meta)
-			} else if now.Sub(st.ModTime()) > pollExistsSettle {
-				// Negative-cache settled invalid/empty files by (size, mtime) so they are not re-opened every scan,
-				// while active brand-new rollouts always re-read immediately.
-				c.keepMeta(f.path, rolloutMeta{negSize: st.Size(), negMtime: st.ModTime()})
-			}
-		}
-		id := firstNonEmpty(meta.threadID, f.id)
-		if meta.threadID == "" && !strings.HasSuffix(strings.TrimSuffix(f.path, ".zst"), f.id+".jsonl") {
-			continue // an ambiguous continuation header is still being written
-		}
-		out = append(out, codexRollout{id: id, path: f.path, mtime: st.ModTime(), rolloutMeta: meta})
+	index := c.scanner.Scan(
+		home, now, codexWindow, time.Minute, pollExistsSettle,
+		usagemeterlocal.RecentRolloutDirs(home, now),
+		filepath.Glob, rolloutRefreshGlob, rolloutID, staleZst,
+		func() { look = newMissLook(home) }, // before listing: a rollout written meanwhile moves a directory past this stamp
+		func(all []string, olderDirs map[string]bool) {
+			c.olderStaleZst.Prune(olderDirs)
+			c.relistMisses(all, look)
+		},
+	)
+	out := make([]codexRollout, 0, len(index.Rollouts))
+	for _, r := range index.Rollouts {
+		out = append(out, codexRollout{id: r.ID, path: r.Path, mtime: r.Mtime, rolloutMeta: nodeRolloutMeta(r.Meta)})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return usagemeterlocal.RolloutBefore(out[i].path, out[i].mtime, out[j].path, out[j].mtime)
-	})
-	// A continuation is another physical rollout for the same logical thread. As with resumed
-	// transcript copies, follow its newest file; do not advertise each segment as a new session.
-	segments := slices.Clone(out)
-	seen := map[string]bool{}
-	unique := out[:0]
-	byID := make(map[string]string, len(out))
-	var byForkParent map[string][]string
-	for _, r := range out {
-		if !seen[r.id] {
-			seen[r.id] = true
-			byID[r.id] = r.path
-			unique = append(unique, r)
-			if !r.sub && r.forkedFrom != "" && r.forkedFrom != r.id {
-				if byForkParent == nil {
-					byForkParent = map[string][]string{}
-				}
-				byForkParent[r.forkedFrom] = append(byForkParent[r.forkedFrom], r.id)
-			}
-		}
+	segments := make([]codexRollout, 0, len(index.Segments))
+	for _, r := range index.Segments {
+		segments = append(segments, codexRollout{id: r.ID, path: r.Path, mtime: r.Mtime, rolloutMeta: nodeRolloutMeta(r.Meta)})
 	}
-	out = unique
 	c.at = now
-	snap := &rolloutSnapshot{rollouts: out, byID: byID, byForkParent: byForkParent, segments: segments}
+	snap := &rolloutSnapshot{rollouts: out, byID: index.ByID, byForkParent: index.ByForkParent, segments: segments}
 	c.publishCompleted(snap)
 	return snap, true
 }
@@ -407,36 +319,6 @@ func rolloutSegments(home string) []codexRollout {
 	return slices.Clone(c.completed.segments)
 }
 
-// pruneMetas keeps the session_meta of the rollouts just listed (recent and older), so a deleted or moved rollout
-// does not stay for the life of the node. Into a new map: deleting from a map never gives its memory back.
-func (c *rolloutCache) pruneMetas(recent []rolloutFile) {
-	metas := make(map[string]rolloutMeta, min(len(c.metas), len(recent)+len(c.older)))
-	for _, list := range [][]rolloutFile{recent, c.older} {
-		for _, f := range list {
-			if m, ok := c.metas[f.path]; ok {
-				metas[f.path] = m
-			}
-		}
-	}
-	c.metaMu.Lock()
-	c.metas = metas
-	c.metaMu.Unlock()
-}
-
-// keepMeta is called with mu held. Snapshot readers take only metaMu, including
-// when the refresh is waiting on a different file's header.
-func (c *rolloutCache) keepMeta(path string, m rolloutMeta) {
-	c.metaMu.Lock()
-	c.metas[path] = m
-	c.metaMu.Unlock()
-}
-
-const codexHeaderLineMax = usagemeterlocal.CodexHeaderLineMax
-
-var codexLineReaders = sync.Pool{
-	New: func() any { return bufio.NewReaderSize(nil, 32<<10) },
-}
-
 func codexRolloutReader(f *os.File) (io.Reader, func(), error) { return usagezst.OpenFile(f) }
 
 // readRolloutMeta reads a rollout's first line (session_meta, tens of KB of instructions); whole says that line was all
@@ -444,47 +326,21 @@ func codexRolloutReader(f *os.File) (io.Reader, func(), error) { return usagezst
 // later: a meta read in between and kept left the thread without a directory for good, and a start in that directory
 // never found its thread (#2351).
 func readRolloutMeta(path string) (m rolloutMeta, whole bool) {
-	f, err := os.Open(path)
-	if err != nil {
-		return rolloutMeta{}, false
+	meta, whole := codexhistory.ReadSessionMeta(path, codexRolloutReader)
+	return nodeRolloutMeta(meta), whole
+}
+
+// nodeRolloutMeta adapts the shared library value to the root's embedded
+// record, whose fields dozens of node call sites read directly.
+func nodeRolloutMeta(m codexhistory.Meta) rolloutMeta {
+	return rolloutMeta{
+		threadID:   m.ThreadID(),
+		cwd:        m.Cwd(),
+		sub:        m.Subagent(),
+		root:       m.Root(),
+		forkedFrom: m.ForkedFrom(),
+		valid:      m.Valid(),
 	}
-	defer f.Close()
-	reader, closeReader, err := codexRolloutReader(f)
-	if err != nil {
-		return rolloutMeta{}, false
-	}
-	defer closeReader()
-	r := codexLineReaders.Get().(*bufio.Reader)
-	r.Reset(io.LimitReader(reader, codexHeaderLineMax))
-	line, err := r.ReadBytes('\n')
-	r.Reset(nil)
-	codexLineReaders.Put(r)
-	whole = err == nil
-	p, ok := usagemeterlocal.ParseRolloutHeader(line)
-	if !ok {
-		return rolloutMeta{}, whole
-	}
-	if err == io.EOF {
-		whole = true // complete JSON session_meta at EOF without trailing newline (consistent with readCodexOriginIn)
-	}
-	m = rolloutMeta{cwd: stripWinExtendedPath(p.Cwd), valid: whole}
-	if rolloutUUID(p.ID) {
-		m.threadID = p.ID
-	}
-	if rolloutUUID(p.ForkedFrom) && p.ForkedFrom != p.ID {
-		m.forkedFrom = p.ForkedFrom
-	}
-	var source map[string]json.RawMessage
-	m.sub = p.ThreadSource == "subagent" || (json.Unmarshal(p.Source, &source) == nil && source["subagent"] != nil)
-	if m.sub {
-		for _, id := range []string{p.SessionID, p.ParentThread} {
-			if id != "" && id != p.ID {
-				m.root = id
-				break
-			}
-		}
-	}
-	return m, whole
 }
 
 // metaOf is a rollout's session_meta, read once it is all written (rollouts older than the scan window are read on
@@ -496,46 +352,45 @@ func metaOf(home, path string) rolloutMeta {
 
 func metaOfIn(home, path string, pass *codexListPass) (rolloutMeta, bool) {
 	cache := rolloutCacheFor(home)
+	metas := cache.scanner.Metas()
 	c, snapshot := cache.tryLockRolloutCache(home, pass, "metaOfIn.lookup")
 	if snapshot != nil {
-		cache.metaMu.RLock()
-		m, ok := cache.metas[path]
-		cache.metaMu.RUnlock()
-		if !m.valid {
+		m, ok := metas.Get(path)
+		if !m.Valid() {
 			return rolloutMeta{}, ok
 		}
-		return m, true
+		return nodeRolloutMeta(m), true
 	}
 	if c == nil {
 		return rolloutMeta{}, false
 	}
-	m, cached := c.metas[path]
+	m, cached := metas.Get(path)
 	c.unlock()
-	if cached && m.valid {
-		return m, true
+	if cached && m.Valid() {
+		return nodeRolloutMeta(m), true
 	}
 	st, statErr := pass.stat(path)
 	if statErr != nil || !st.Mode().IsRegular() {
 		return rolloutMeta{}, true
 	}
-	if cached && m.negSize == st.Size() && m.negMtime.Equal(st.ModTime()) {
+	if cached && m.Fresh(st.Size(), st.ModTime()) {
 		return rolloutMeta{}, true
 	}
-	m, whole := readRolloutMeta(path)
-	if whole && m.valid {
+	m, whole := metas.ReadMeta(path)
+	if whole && m.Valid() {
 		if c, _ := cache.tryLockRolloutCache(home, pass, "metaOfIn.keepMeta"); c != nil {
-			c.keepMeta(path, m)
+			metas.Keep(path, m)
 			c.unlock()
 		}
 	} else {
 		if c, _ := cache.tryLockRolloutCache(home, pass, "metaOfIn.keepNegative"); c != nil {
-			if cur, exists := c.metas[path]; !exists || !cur.valid {
-				c.keepMeta(path, rolloutMeta{negSize: st.Size(), negMtime: st.ModTime()})
+			if cur, exists := metas.Get(path); !exists || !cur.Valid() {
+				metas.KeepNegative(path, st.Size(), st.ModTime())
 			}
 			c.unlock()
 		}
 	}
-	return m, true
+	return nodeRolloutMeta(m), true
 }
 
 // rolloutThreadID uses the header as the authority; the filename is a fallback while a header is incomplete.
@@ -680,12 +535,8 @@ func rolloutPathIn(home, id string, pass *codexListPass) string {
 	return newestFirstIn(matches, pass)[0]
 }
 
-// rolloutMatches revalidates cached paths without holding rolloutCaches' lock: rolloutThreadID's metadata cache takes
+// rolloutMatchesIn revalidates cached paths without holding rolloutCaches' lock: rolloutThreadID's metadata cache takes
 // that lock itself. A vanished file or a header that no longer names id is not a hit, and forces a fresh glob.
-func rolloutMatches(home, id string, paths []string) []string {
-	return rolloutMatchesIn(home, id, paths, nil)
-}
-
 func rolloutMatchesIn(home, id string, paths []string, pass *codexListPass) []string {
 	matches := make([]string, 0, len(paths))
 	for _, path := range paths {
@@ -737,7 +588,7 @@ func newMissLook(home string) *missLook { return newMissLookIn(home, nil, false)
 
 func newMissLookIn(home string, pass *codexListPass, refresh bool) *missLook {
 	now := time.Now()
-	dirs := missDirs(home, now)
+	dirs := codexhistory.MissDirs(home, now, codexWindow)
 	// A renewed look after a relist or timeout needs fresh stamps, as do the checks after globbing.
 	stampPass := pass
 	if refresh {
@@ -753,12 +604,7 @@ func newMissLookIn(home string, pass *codexListPass, refresh bool) *missLook {
 // mtime's granularity (a coarse clock tick) without its mtime moving, so nothing seen then is kept for later looks.
 func (l *missLook) settled() bool { return slices.Max(l.stamp) < l.at.Add(-time.Second).UnixNano() }
 
-// relistedSince: a listing of every directory of home (relistMisses) began after at.
-func relistedSince(home string, at time.Time) bool {
-	relisted, _ := relistedSinceIn(home, at, nil)
-	return relisted
-}
-
+// relistedSinceIn reports whether a listing of every directory of home (relistMisses) began after at.
 func relistedSinceIn(home string, at time.Time, pass *codexListPass) (bool, bool) {
 	c, _ := rolloutCacheFor(home).tryLockRolloutCache(home, pass, "relistedSinceIn")
 	if c == nil {
@@ -775,7 +621,7 @@ func (l *missLook) keepHit(id string, paths []string) {
 	if l.pass.refreshingRollouts(l.home) || !l.settled() {
 		return
 	}
-	dirs := rolloutMatchDirs(paths)
+	dirs := codexhistory.MatchDirs(paths)
 	dirStamp := dirStamps(dirs)
 	if slices.Max(dirStamp) >= l.at.Add(-time.Second).UnixNano() {
 		return // a segment was added or moved in the old directory just now: the next look checks it again
@@ -793,17 +639,6 @@ func (l *missLook) keepHit(id string, paths []string) {
 	}
 	delete(c.misses, id)
 	c.hits[id] = rolloutHit{paths: slices.Clone(paths), dirs: dirs, stamp: slices.Clone(l.stamp), dirStamp: dirStamp}
-}
-
-func rolloutMatchDirs(paths []string) []string {
-	dirs := make([]string, 0, len(paths))
-	for _, path := range paths {
-		if dir := filepath.Dir(path); !slices.Contains(dirs, dir) {
-			dirs = append(dirs, dir)
-		}
-	}
-	slices.Sort(dirs)
-	return dirs
 }
 
 // keepMiss records that id has no rollout as of the look, unless it is not settled, or a listing of every directory
@@ -852,7 +687,7 @@ func (l *missLook) recentNames() string {
 			found, _ := rolloutGlob(filepath.Join(dir, "rollout-*.jsonl*"))
 			paths = append(paths, found...)
 		}
-		names = rolloutNames(paths)
+		names = codexhistory.RolloutNames(paths)
 		// Kept only when no directory changed while they were listed: a rollout moved between two of them meanwhile
 		// may be in neither list.
 		if l.settled() && slices.Equal(dirStamps(l.dirs), l.stamp) {
@@ -864,15 +699,6 @@ func (l *missLook) recentNames() string {
 	}
 	l.names = &names
 	return names
-}
-
-func rolloutNames(paths []string) string {
-	var b strings.Builder
-	for _, p := range paths {
-		b.WriteString(filepath.Base(p))
-		b.WriteByte('\n')
-	}
-	return b.String()
 }
 
 // relistMisses checks the misses against every rollout on disk (all, listed after look was taken). A thread whose id
@@ -887,7 +713,7 @@ func (c *rolloutCache) relistMisses(all []string, look *missLook) {
 	if len(c.misses) == 0 {
 		return
 	}
-	names := rolloutNames(all)
+	names := codexhistory.RolloutNames(all)
 	settled := look.settled()
 	kept := make(map[string]rolloutMiss, len(c.misses))
 	for id, m := range c.misses {
@@ -928,51 +754,31 @@ func (c *rolloutCache) relistHits(all []string) {
 	c.hits = kept
 }
 
-// missDirs are the directories a new rollout appears in: the day directories of the window, where a thread's rollout
-// is created, and archived_sessions, where an archived one moves.
-func missDirs(home string, now time.Time) []string {
-	days := int(codexWindow / (24 * time.Hour))
-	out := make([]string, 0, days+2)
-	for d := 0; d <= days; d++ {
-		day := now.AddDate(0, 0, -d)
-		out = append(out, filepath.Join(home, "sessions", day.Format("2006"), day.Format("01"), day.Format("02")))
-	}
-	return append(out, filepath.Join(home, "archived_sessions"))
-}
-
-// missStamp is when the directories a new rollout appears in (missDirs) were last changed (0: not there). A file
-// created or moved into one changes its mtime.
-func missStamp(home string) []int64 { return dirStamps(missDirs(home, time.Now())) }
-
 func dirStamps(dirs []string) []int64 {
-	return dirStampsIn(dirs, nil)
+	return codexhistory.DirStamps(dirs, os.Stat, nil)
 }
 
 func dirStampsIn(dirs []string, pass *codexListPass) []int64 {
-	out := make([]int64, len(dirs))
-	var parentMissing map[string]bool
-	for i, dir := range dirs {
-		if pass != nil && nodekit.CleanAbsolutePollPath(dir) {
-			parent := nodekit.PollParentDir(dir)
-			missing, checked := parentMissing[parent]
-			if !checked {
-				_, perr := pass.stat(parent)
-				missing = errors.Is(perr, os.ErrNotExist)
-				if parentMissing == nil {
-					parentMissing = make(map[string]bool, 4)
-				}
-				parentMissing[parent] = missing
-			}
-			if missing {
-				continue
-			}
-		}
-		st, err := pass.stat(dir)
-		if err == nil {
-			out[i] = st.ModTime().UnixNano()
-		}
+	if pass == nil {
+		return codexhistory.DirStamps(dirs, os.Stat, nil)
 	}
-	return out
+	var parentMissing map[string]bool
+	return codexhistory.DirStamps(dirs, pass.stat, func(dir string) bool {
+		if !nodekit.CleanAbsolutePollPath(dir) {
+			return false
+		}
+		parent := nodekit.PollParentDir(dir)
+		missing, checked := parentMissing[parent]
+		if !checked {
+			_, perr := pass.stat(parent)
+			missing = errors.Is(perr, os.ErrNotExist)
+			if parentMissing == nil {
+				parentMissing = make(map[string]bool, 4)
+			}
+			parentMissing[parent] = missing
+		}
+		return missing
+	})
 }
 
 func fileExistsIn(path string, pass *codexListPass) bool {
@@ -999,15 +805,11 @@ func (n *Node) codexSession(a host.Agent, taken map[string]host.Agent) string {
 	return ""
 }
 
-func codexTitleName(title string) (string, func(string) bool, bool) {
-	return codexrewrite.TitleName(title)
-}
-
-// codexByTitle finds the thread a Codex pane shows by the name in its title (codexTitleName). Of several threads with
+// codexByTitle finds the thread a Codex pane shows by the name in its title (codexrewrite.TitleName). Of several threads with
 // that name it keeps prefer (what the host or a start said). A herdr pane with an ambiguous title waits for stronger
 // evidence. claimed prevents keeping a stale id when a uniquely matching thread is already taken.
 func (n *Node) codexByTitle(home string, a host.Agent, prefer string, taken map[string]host.Agent) (bestID string, claimed bool) {
-	_, match, ok := codexTitleName(a.Title)
+	_, match, ok := codexrewrite.TitleName(a.Title)
 	if !ok {
 		return "", false
 	}
@@ -1050,95 +852,26 @@ func threadTitle(home, id string) string {
 
 func threadTitleIn(home, id string, pass *codexListPass) (string, bool) {
 	if pass == nil {
-		return rolloutCacheFor(home).titles.reload(home).title(id), true
+		return rolloutCacheFor(home).titles.Reload(home).Title(id), true
 	}
 	if pass.homeUnavailable(home) {
 		return "", false
 	}
 	titles, ok := pass.titles[home]
 	if !ok {
-		titles = rolloutCacheFor(home).titles.published.Load()
+		titles = rolloutCacheFor(home).titles.Published()
 		pass.titles[home] = titles
 	}
-	return titles.title(id), true
+	return titles.Title(id), true
 }
 
 // threadFormerlyNamed says whether session_index.jsonl gave thread id a name that passes match before its latest one:
 // the thread was renamed, and a title that still shows the earlier name is that same thread's.
 func threadFormerlyNamed(home, id string, match func(string) bool) bool {
-	titles := rolloutCacheFor(home).titles.reload(home)
-	for _, t := range titles.former[id] {
-		if match(t) {
-			return true
-		}
-	}
-	return false
+	return rolloutCacheFor(home).titles.Reload(home).FormerlyNamed(id, match)
 }
 
 // threadsNamed lists the threads whose name passes match.
 func threadsNamed(home string, match func(string) bool) []string {
-	titles := rolloutCacheFor(home).titles.reload(home)
-	var out []string
-	for id, t := range titles.byID {
-		if match(t) {
-			out = append(out, id)
-		}
-	}
-	return out
-}
-
-type threadTitleCache struct {
-	mu        sync.Mutex
-	parsed    *threadTitleSnapshot // retained under mu so a reappearing index with the same mtime can be reused
-	published atomic.Pointer[threadTitleSnapshot]
-}
-
-// The maps and former-name slices are immutable after publication.
-type threadTitleSnapshot struct {
-	byID   map[string]string
-	former map[string][]string
-	mtime  time.Time
-}
-
-var emptyThreadTitleSnapshot threadTitleSnapshot
-
-func (s *threadTitleSnapshot) title(id string) string {
-	if s == nil {
-		return ""
-	}
-	return s.byID[id]
-}
-
-func (c *threadTitleCache) reload(home string) *threadTitleSnapshot {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.reloadLocked(home)
-}
-
-// reloadLocked reads a home's session_index.jsonl when it changed. The title mutex serializes publication.
-func (c *threadTitleCache) reloadLocked(home string) *threadTitleSnapshot {
-	path := filepath.Join(home, "session_index.jsonl")
-	st, err := os.Stat(path)
-	if err != nil {
-		// A missing index supplies neither a title nor evidence of a rename.
-		c.published.Store(&emptyThreadTitleSnapshot)
-		return &emptyThreadTitleSnapshot
-	}
-	if c.parsed == nil || !st.ModTime().Equal(c.parsed.mtime) {
-		titles, former := readThreadTitleIndex(path)
-		c.parsed = &threadTitleSnapshot{byID: titles, former: former, mtime: st.ModTime()}
-	}
-	c.published.Store(c.parsed)
-	return c.parsed
-}
-
-// Tests can block or count title index opens, including opens on index workers.
-var openThreadTitleIndex atomic.Pointer[func(string) (*os.File, error)]
-
-func readThreadTitleIndex(path string) (map[string]string, map[string][]string) {
-	var open func(string) (*os.File, error)
-	if hook := openThreadTitleIndex.Load(); hook != nil {
-		open = *hook
-	}
-	return codexrewrite.ReadThreadTitleIndex(path, open)
+	return rolloutCacheFor(home).titles.Reload(home).ThreadsNamed(match)
 }

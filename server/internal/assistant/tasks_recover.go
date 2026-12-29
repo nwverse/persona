@@ -12,7 +12,7 @@ import (
 // unstartedTodo uses durable state, not the old process's retrying, reusing or receipt maps. Even a released
 // agent means this task has run before; a user-completed or cancelled task must stay closed.
 func unstartedTodo(t Todo) bool {
-	return t.Origin != "" && t.DoneAt == nil && !t.Cancelled() && t.StartError == "" && len(t.Agents) == 0
+	return t.Origin != "" && t.DoneAt == nil && !t.Cancelled() && t.StartError == "" && len(t.Agents) == 0 && (t.SomedayUntil == nil || !t.SomedayUntil.After(time.Now()))
 }
 
 // recoverTaskStarts resolves starts left without a result by the previous process.
@@ -24,28 +24,22 @@ func (s *Service) recoverTaskStarts(ctx context.Context, before time.Time) error
 	}
 	// Read plans before changing any: writing one task's error updates the whole plan's UpdatedAt, including
 	// its other interrupted starts. Old plans are left alone rather than reviving historical work on deployment.
-	plans := map[string]*TaskPlan{}
+	waiting := s.todosWhere(ctx, "*", func(t *Todo) bool { return todoWaitsForStart(*t, before) })
+	plans, err := loadTodoPlans(ctx, s, waiting)
+	if err != nil {
+		return err
+	}
 	conversations := map[string]bool{}
-	for _, t := range s.todosOf(ctx, "*") {
-		if !todoWaitsForStart(t, before) {
-			continue
-		}
+	for _, t := range waiting {
 		if t.PlanID == "" {
 			// A reused topic to-do intentionally has no PlanID; its plan holds ReuseTodo instead.
 			conversations[t.Origin] = true
-			continue
 		}
-		if _, ok := plans[t.PlanID]; ok {
-			continue
+	}
+	for id, p := range plans {
+		if p == nil {
+			delete(plans, id)
 		}
-		p, err := s.loadPlan(ctx, t.PlanID)
-		if errors.Is(err, errPlanNotFound) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		plans[t.PlanID] = p
 	}
 	for conversation := range conversations {
 		group, err := s.conversationPlans(ctx, conversation)
@@ -73,7 +67,7 @@ func (s *Service) recoverTaskStarts(ctx context.Context, before time.Time) error
 			if pt.TodoID == "" || pt.Error != "" || pt.Start != nil && pt.startAttempt == nil || pt.Queue != nil {
 				continue
 			}
-			if (pt.startAttempt == nil && p.UpdatedAt.Before(before.Add(-pt.planStartTimeout()))) || s.taskStartOnWay(pt.TodoID) {
+			if (pt.startAttempt == nil && p.UpdatedAt.Before(before.Add(-pt.planStartTimeout()))) || s.taskStartInFlight(pt.TodoID) {
 				continue
 			}
 			if pt.startAttempt != nil {

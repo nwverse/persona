@@ -6,6 +6,7 @@ import type {
 import { parseLiveFormCardState } from '../core/LockScreenLiveFormState';
 import { buildXiaoYiRouteUri, createXiaoYiRoute } from '../core/XiaoYiRoutes';
 import { Colors } from '../design/Colors';
+import { formatCount } from '../core/LocalePluralize';
 import { Strings, tr } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
 import { Wire } from '../models/Wire';
@@ -27,7 +28,10 @@ struct LiveFormCardPage {
       if (host?.resourceManager) {
         Strings.bind(host.resourceManager);
       }
-    } catch (_) {}
+    } catch (err) {
+      const code = err ? (err as Object as Record<string, Object>)['code'] : undefined;
+      console.warn('cleanup:liveform_strings', typeof code === 'number' ? code : 0);
+    }
     try {
       const storage = this.getUIContext().getSharedLocalStorage();
       const raw = storage ? storage.get<string>('liveFormParamsJson') : '';
@@ -50,7 +54,16 @@ struct LiveFormCardPage {
       action: 'ohos.want.action.viewData',
       uri: uri
     };
-    host.startAbilityByLiveForm(want).catch(() => {});
+    if (typeof host.startAbilityByLiveForm !== 'function') return;
+    try {
+      host.startAbilityByLiveForm(want).catch((err: Object) => {
+        const code = err ? (err as Object as Record<string, Object>)['code'] : undefined;
+        console.warn('cleanup:liveform_launch_async', typeof code === 'number' ? code : 0);
+      });
+    } catch (err) {
+      const code = err ? (err as Object as Record<string, Object>)['code'] : undefined;
+      console.warn('cleanup:liveform_launch', typeof code === 'number' ? code : 0);
+    }
   }
 
   @Builder statusBadge(label: string, tint: ResourceColor, bg: ResourceColor) {
@@ -100,7 +113,7 @@ struct LiveFormCardPage {
         if (this.state.watchesCount > 0) {
           Column() {
             this.statusBadge(
-              tr('xy2_liveform_watches_count').replace('{count}', String(this.state.watchesCount)),
+              formatCount(tr, 'xy2_liveform_watches_count_one', 'xy2_liveform_watches_count', this.state.watchesCount),
               Colors.teal,
               Colors.tealWash
             )

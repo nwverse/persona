@@ -11,12 +11,12 @@ import type { TurnChangedFile, TurnChangeSet } from '../core/WorkPresentation';
 import { Colors } from '../design/Colors';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { tr } from '../design/Strings';
-import { Symbols } from '../design/Symbols';
+import { darkElevationSpec } from '../core/VisualAccessibilityAudit';
 import { Tokens } from '../design/Tokens';
 import type { ClientModel } from '../models/ClientModel';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
-import { WorkspacePatch } from './WorkspacePatch';
+import { patchScrollCue, WorkspacePatch } from './WorkspacePatch';
 
 /**
  * Multi-file turn changes review sheet driven by `GET /api/v1/machines/{mid}/git/review`,
@@ -39,15 +39,39 @@ export struct TurnReviewSheet {
   @Local private loadingSingle: boolean = false;
   @Local private errorText: string = '';
   @Local private reviewFiles: GitReviewFile[] = [];
-  private loadSeq: number = 0;
+  private mounted: boolean = false;
+  private reviewSeq: number = 0;
+  private singleSeq: number = 0;
+  @Local private patchViewport: number = 0;
+
+  @Computed get currentPatch(): string {
+    const file = this.matchingReviewFile(this.currentChangeFile());
+    return file ? gitReviewFilePatch(file) : '';
+  }
+
+  @Local private patchWidth: number = 0;
+
+  @Computed get widePatch(): boolean {
+    return this.patchViewport > 0 && this.patchWidth > this.patchViewport;
+  }
 
   aboutToAppear(): void {
+    this.mounted = true;
     this.selectInitialFile();
     void this.fetchReview();
   }
 
-  @Monitor('changes', 'initialTargetPath')
+  aboutToDisappear(): void {
+    this.mounted = false;
+    this.reviewSeq++;
+    this.singleSeq++;
+    this.loading = false;
+    this.loadingSingle = false;
+  }
+
+  @Monitor('changes', 'initialTargetPath', 'model', 'model.profile', 'model.connected', 'machineId', 'cwd', 'canReview')
   inputsChanged(): void {
+    if (!this.mounted) return;
     this.selectInitialFile();
     void this.fetchReview();
   }
@@ -57,6 +81,8 @@ export struct TurnReviewSheet {
       this.selectedPath = this.initialTargetPath;
     } else if (this.changes.files.length > 0 && !this.changes.files.some((f: TurnChangedFile) => f.path === this.selectedPath)) {
       this.selectedPath = this.changes.files[0].path;
+    } else if (this.changes.files.length === 0) {
+      this.selectedPath = '';
     }
   }
 
@@ -71,43 +97,83 @@ export struct TurnReviewSheet {
   }
 
   private async fetchReview(): Promise<void> {
-    if (!this.canReview || !this.machineId || !this.cwd) {
+    const ticket = ++this.reviewSeq;
+    this.singleSeq++;
+    this.loadingSingle = false;
+    if (!this.mounted || !this.canReview || !this.machineId || !this.cwd) {
       this.reviewFiles = [];
+      this.errorText = '';
+      this.loading = false;
+      return;
+    }
+    const owner = this.model;
+    if (!owner.connected && !owner.demo) {
+      this.reviewFiles = [];
+      this.errorText = tr('offline');
       this.loading = false;
       return;
     }
     const insidePaths = turnReviewInsideFiles(this.changes, this.cwd);
     if (insidePaths.length === 0) {
       this.reviewFiles = [];
+      this.errorText = '';
       this.loading = false;
       return;
     }
-    const ticket = ++this.loadSeq;
+    const generation = owner.connectionGeneration();
+    const scope = owner.scope();
+    const machineId = this.machineId;
+    const cwd = this.cwd;
+    const fresh = (): boolean =>
+      this.mounted &&
+      ticket === this.reviewSeq &&
+      owner === this.model &&
+      owner.owns(generation, scope) &&
+      this.canReview &&
+      this.machineId === machineId &&
+      this.cwd === cwd;
     this.loading = true;
     this.errorText = '';
+    this.reviewFiles = [];
     try {
-      const raw = await this.model.repo().gitReview(this.machineId, this.cwd, insidePaths);
-      if (ticket !== this.loadSeq) return;
+      const raw = await owner.repo().gitReview(machineId, cwd, insidePaths, fresh);
+      if (!fresh()) return;
       const parsed = parseGitReviewResponse(raw as Object);
       this.reviewFiles = parsed.files.slice();
     } catch (err) {
-      if (ticket !== this.loadSeq) return;
+      if (!fresh()) return;
       this.errorText = err instanceof Error && err.message ? err.message : tr('turn_review_unavailable');
       this.reviewFiles = [];
     } finally {
-      if (ticket === this.loadSeq) this.loading = false;
+      if (ticket === this.reviewSeq) this.loading = false;
     }
   }
 
   private async fetchSingleFile(change: TurnChangedFile): Promise<void> {
-    if (!this.canReview || !this.machineId || !this.cwd) return;
+    if (!this.mounted || this.loadingSingle || !this.canReview || !this.machineId || !this.cwd) return;
+    const owner = this.model;
+    if (!owner.connected && !owner.demo) return;
     const rel = relativeWorkspacePath(this.cwd, change.path);
     if (!rel) return;
-    const ticket = ++this.loadSeq;
+    const generation = owner.connectionGeneration();
+    const scope = owner.scope();
+    const machineId = this.machineId;
+    const cwd = this.cwd;
+    const baseReviewSeq = this.reviewSeq;
+    const ticket = ++this.singleSeq;
+    const fresh = (): boolean =>
+      this.mounted &&
+      ticket === this.singleSeq &&
+      baseReviewSeq === this.reviewSeq &&
+      owner === this.model &&
+      owner.owns(generation, scope) &&
+      this.canReview &&
+      this.machineId === machineId &&
+      this.cwd === cwd;
     this.loadingSingle = true;
     try {
-      const raw = await this.model.repo().gitReview(this.machineId, this.cwd, [rel]);
-      if (ticket !== this.loadSeq) return;
+      const raw = await owner.repo().gitReview(machineId, cwd, [rel], fresh);
+      if (!fresh()) return;
       const parsed = parseGitReviewResponse(raw as Object);
       const updated = parsed.files.find((rf: GitReviewFile) => rf.path === rel || rf.path === change.path);
       if (updated) {
@@ -117,7 +183,7 @@ export struct TurnReviewSheet {
       }
     } catch (_) {
     } finally {
-      if (ticket === this.loadSeq) this.loadingSingle = false;
+      if (ticket === this.singleSeq) this.loadingSingle = false;
     }
   }
 
@@ -209,7 +275,7 @@ export struct TurnReviewSheet {
   build() {
     Column({ space: Tokens.spaceS }) {
       Row({ space: Tokens.spaceS }) {
-        Column({ space: 2 }) {
+        Column({ space: Tokens.spaceXxs }) {
           Text(tr('turn_review_title'))
             .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('cardTitle'))
@@ -226,7 +292,6 @@ export struct TurnReviewSheet {
 
         if (this.currentChangeFile()) {
           Button(tr('turn_review_open_file'), { type: ButtonType.Capsule })
-            .constraintSize({ minHeight: Tokens.controlBar })
             .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
             .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('caption'))
@@ -240,15 +305,23 @@ export struct TurnReviewSheet {
                 this.onOpenFile(target.path);
               }
             })
+            .constraintSize({ minHeight: Tokens.controlBar, maxWidth: '42%' })
             .id('turn_review.header.open_file')
         }
         Button({ type: ButtonType.Circle }) {
-          SymbolGlyph($r('sys.symbol.xmark')).fontSize('16vp').fontColor([Colors.ink])
+          Stack({ alignContent: Alignment.Center }) {
+            SymbolGlyph($r('sys.symbol.xmark')).fontSize('16vp').fontColor([Colors.ink]).accessibilityLevel('no')
+          }.width('100%').height('100%')
         }
         .width(Tokens.controlBar)
         .height(Tokens.controlBar)
+        .constraintSize({ minWidth: Tokens.controlBar, minHeight: Tokens.controlBar })
+        .flexShrink(0)
         .padding(0)
         .backgroundColor(Colors.control)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(darkElevationSpec(this.env.dark).borderWidthVp),
+          color: PhoneStyle.floatingBorder(this.env.dark), radius: Tokens.radiusCapsule })
+        .shadow(PhoneStyle.floatingElevation(this.env.dark))
         .accessibilityText(tr('close'))
         .onClick((): void => this.onClose())
         .id('turn_review.close')
@@ -343,14 +416,18 @@ export struct TurnReviewSheet {
                     })
                     .id('turn_review.load_single')
                 }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.spaceM).backgroundColor(Colors.surface).borderRadius(Tokens.radiusCard)
-              } else if (gitReviewFilePatch(this.matchingReviewFile(this.currentChangeFile())!)) {
-                WorkspacePatch({
-                  patch: gitReviewFilePatch(this.matchingReviewFile(this.currentChangeFile())!),
-                  fileOnly: true,
-                  compact: true
-                })
-                  .width('100%')
-                  .layoutWeight(1)
+              } else if (this.currentPatch) {
+                Stack({ alignContent: Alignment.End }) {
+                  WorkspacePatch({
+                    patch: this.currentPatch, fileOnly: true, compact: true, showOverflowCue: false,
+                    onPatchWidth: (width: number): void => { this.patchWidth = width; }
+                  }).width('100%').height('100%')
+                  if (this.widePatch) {
+                    patchScrollCue()
+                  }
+                }
+                .width('100%').layoutWeight(1).backgroundColor(Colors.codeCanvas).clip(true)
+                .onAreaChange((_before: Area, area: Area): void => { this.patchViewport = Number(area.width); })
               } else {
                 this.openFileBanner(this.currentChangeFile()!, tr('turn_review_no_hunks'))
               }
@@ -367,7 +444,7 @@ export struct TurnReviewSheet {
     }
     .width('100%')
     .height('100%')
-    .padding(Tokens.page)
+    .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.page, bottom: Tokens.page })
     .backgroundColor(Colors.sheetBackground)
     .id('turn_review.sheet')
   }

@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -27,11 +29,13 @@ func (h *Hub) startPhoneWrites(ctx context.Context) error {
 	if h.phoneWrites.wake != nil {
 		return nil
 	}
-	recoverCtx, cancel := context.WithTimeout(ctx, phoneToolsTimeout)
-	err := h.store.RecoverPhoneWrites(recoverCtx)
-	cancel()
-	if err != nil {
-		return err
+	if !h.drQuarantined() {
+		recoverCtx, cancel := context.WithTimeout(ctx, phoneToolsTimeout)
+		err := h.store.RecoverPhoneWrites(recoverCtx)
+		cancel()
+		if err != nil {
+			return err
+		}
 	}
 	h.phoneWrites.wake = make(chan struct{}, 1)
 	h.phoneWrites.done = make(chan struct{})
@@ -44,7 +48,7 @@ func (h *Hub) startPhoneWrites(ctx context.Context) error {
 		for {
 			// A snapshot pauses the hub's writers; what is due is delivered
 			// after resume (quiesce.go).
-			if h.quiesce.begin() {
+			if !h.drQuarantined() && h.quiesce.begin() {
 				h.deliverPhoneWrites(ctx)
 				h.quiesce.end()
 			}
@@ -70,16 +74,19 @@ func (h *Hub) wakePhoneWrites() {
 }
 
 func (h *Hub) enqueuePhoneWrite(ctx context.Context, name string, args json.RawMessage) proto.ToolResult {
+	if h.drQuarantined() {
+		return proto.TextResult("Phone write queue unavailable during DR quarantine safe mode.", true)
+	}
 	if h.store == nil {
 		return proto.TextResult("Phone write queue unavailable: no database.", true)
 	}
 	// Do not store invented tools or a tool whose registration has been revoked.
 	hints := h.phoneDeviceHints()
-	health := isPhoneHealthTool(name)
+	skipIPad := taskcaps.PhoneToolSkipsIPad(name)
 	h.mu.Lock()
 	known := false
 	for _, registration := range h.phoneTools {
-		if health && h.isRegIPadLocked(registration, hints) {
+		if skipIPad && h.isRegIPadLocked(registration, hints) {
 			continue
 		}
 		for _, tool := range registration.Tools {
@@ -158,6 +165,9 @@ func (h *Hub) withPhoneWriteTools(tools []proto.Tool) []proto.Tool {
 }
 
 func (h *Hub) deliverPhoneWrites(ctx context.Context) {
+	if h.drQuarantined() {
+		return
+	}
 	for ctx.Err() == nil {
 		readCtx, cancel := context.WithTimeout(ctx, phoneToolsTimeout)
 		writes, err := h.store.QueuedPhoneWrites(readCtx)
@@ -166,9 +176,13 @@ func (h *Hub) deliverPhoneWrites(ctx context.Context) {
 			h.logf("read phone write queue: %v", err)
 			return
 		}
+		access := h.defaultModuleState()
 		var next *db.PhoneWrite
 		var phone *client
 		for i := range writes {
+			if policy, declared := taskcaps.PhoneToolPolicyFor(writes[i].Tool); declared && !access.Allowed(policy) {
+				continue
+			}
 			if phone = h.queuedWriteClient(writes[i].Tool); phone != nil { // the primary device only, when it offers the tool
 				next = &writes[i]
 				break
@@ -244,15 +258,14 @@ func phoneWriteUncertain() proto.ToolResult {
 	return proto.TextResult("The phone disconnected or the confirmation wait ended. The change may already be saved or its approval may still be open. This write will not be sent again; check on the phone before creating another write.", true)
 }
 
-type phoneWriteList struct {
-	Items        []db.PhoneWrite `json:"items"`
-	PendingCount int             `json:"pending_count"`
-}
+// phoneWriteList is the wire record of GET /api/v1/phone/write-queue; it lives in hub/httpauth
+// (H21, #34788), and this alias keeps the queue state machine and tool result on the old name.
+type phoneWriteList = httpauth.PhoneWriteList
 
 func (h *Hub) listPhoneWrites(ctx context.Context, id string) (phoneWriteList, error) {
 	list := phoneWriteList{Items: []db.PhoneWrite{}}
 	if h.store == nil {
-		return list, errors.New("phone write queue unavailable: no database")
+		return list, httpauth.ErrPhoneWriteUnavailable
 	}
 	ctx, cancel := context.WithTimeout(ctx, phoneToolsTimeout)
 	defer cancel()
@@ -268,26 +281,26 @@ func (h *Hub) listPhoneWrites(ctx context.Context, id string) (phoneWriteList, e
 	return list, err
 }
 
-func (h *Hub) cancelPhoneWrite(ctx context.Context, id string) (*db.PhoneWrite, int, error) {
+func (h *Hub) cancelPhoneWrite(ctx context.Context, id string) (*db.PhoneWrite, error) {
 	if id == "" {
-		return nil, http.StatusBadRequest, errors.New("id is required")
+		return nil, httpauth.ErrPhoneWriteIDRequired
 	}
 	if h.store == nil {
-		return nil, http.StatusServiceUnavailable, errors.New("phone write queue unavailable: no database")
+		return nil, httpauth.ErrPhoneWriteUnavailable
 	}
 	ctx, cancel := context.WithTimeout(ctx, phoneToolsTimeout)
 	defer cancel()
 	write, err := h.store.CancelPhoneWrite(ctx, id)
 	if err != nil {
-		return nil, http.StatusServiceUnavailable, err
+		return nil, err
 	}
 	if write == nil {
-		return nil, http.StatusNotFound, errors.New("no such phone write")
+		return nil, httpauth.ErrPhoneWriteNotFound
 	}
 	if write.State != "cancelled" {
-		return write, http.StatusConflict, errors.New("only a queued phone write can be cancelled")
+		return write, httpauth.ErrPhoneWriteNotQueued
 	}
-	return write, http.StatusOK, nil
+	return write, nil
 }
 
 func phoneWriteResult(value any) proto.ToolResult {
@@ -312,28 +325,22 @@ func (h *Hub) phoneWriteTool(ctx context.Context, name string, args json.RawMess
 		}
 		return phoneWriteResult(list), true
 	}
-	write, _, err := h.cancelPhoneWrite(ctx, input.ID)
+	write, err := h.cancelPhoneWrite(ctx, input.ID)
 	if err != nil {
 		return proto.TextResult(err.Error(), true), true
 	}
 	return phoneWriteResult(write), true
 }
 
+// phoneWriteRoutes mounts the queue routes in httpauth at the same register point in
+// registerAPIRoutes as before; the root keeps the queue state machine and cancellation decision.
 func (h *Hub) phoneWriteRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/v1/phone/write-queue", func(w http.ResponseWriter, r *http.Request) {
-		list, err := h.listPhoneWrites(r.Context(), r.URL.Query().Get("id"))
-		if err != nil {
-			writeErr(w, http.StatusServiceUnavailable, err)
-			return
-		}
-		writeJSON(w, list)
-	})
-	mux.HandleFunc("POST /api/v1/phone/write-queue/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
-		write, status, err := h.cancelPhoneWrite(r.Context(), r.PathValue("id"))
-		if err != nil {
-			writeErr(w, status, err)
-			return
-		}
-		writeJSON(w, write)
-	})
+	httpauth.RegisterPhoneWriteRoutes(mux, h.phoneWriteDeps())
+}
+
+func (h *Hub) phoneWriteDeps() httpauth.PhoneWriteDeps {
+	return httpauth.PhoneWriteDeps{
+		List:   h.listPhoneWrites,
+		Cancel: h.cancelPhoneWrite,
+	}
 }

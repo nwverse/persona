@@ -5,7 +5,6 @@ import (
 	"errors"
 	"maps"
 	"net/http"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,54 +12,27 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
-	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	"github.com/nwverse/persona/server/internal/assistant/idleclose"
+	"github.com/nwverse/persona/server/internal/assistant/screencard"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 const agentArchivesKey = "sessions.archived"
 const agentArchiveTimeout = 3 * time.Second
 
-type archiveSourceCtxKey struct{}
-
 func withArchiveSource(ctx context.Context, src *proto.ArchiveSource) context.Context {
-	if src.Empty() {
-		return ctx
-	}
-	return context.WithValue(ctx, archiveSourceCtxKey{}, src.Clone())
+	return idleclose.WithArchiveSource(ctx, src)
 }
-
 func archiveSourceFrom(ctx context.Context) *proto.ArchiveSource {
-	src, _ := ctx.Value(archiveSourceCtxKey{}).(*proto.ArchiveSource)
-	return src.Clone()
+	return idleclose.ArchiveSourceFrom(ctx)
 }
-
 func clientPlatformFromRequest(r *http.Request) string {
-	if r == nil {
-		return ""
-	}
-	raw := strings.TrimSpace(r.Header.Get(assistantwire.ClientHeader))
-	if raw == "" {
-		return ""
-	}
-	if platform, _, ok := strings.Cut(raw, "/"); ok {
-		raw = strings.TrimSpace(platform)
-	}
-	return clip(raw, 64)
+	return idleclose.ClientPlatformFromRequest(r, clip)
 }
-
 func requestArchiveSource(r *http.Request, kind proto.ArchiveSourceKind, action proto.ArchiveSourceAction) *proto.ArchiveSource {
-	var device string
-	if r != nil {
-		device = clip(strings.TrimSpace(r.Header.Get(assistantwire.DeviceNameHeader)), 128)
-	}
-	return &proto.ArchiveSource{
-		Kind:   kind,
-		Action: action,
-		Client: clientPlatformFromRequest(r),
-		Device: device,
-	}
+	return idleclose.RequestArchiveSource(r, kind, action, clip)
 }
 
 // agentArchive is the root's name for the durable archive record now owned by the archiveread library; the alias keeps
@@ -70,7 +42,7 @@ type agentArchive = archiveread.Record
 type agentArchiveBook struct {
 	once     sync.Once
 	gate     chan struct{}
-	snapshot atomic.Pointer[map[string]agentArchive]
+	snapshot archiveread.Publication
 	loaded   bool
 	records  map[string]agentArchive
 	// Pending automatic restores survive subsequent idle snapshots if a database
@@ -119,14 +91,7 @@ func (svc *Service) loadAgentArchivesLocked(ctx context.Context) error {
 	if records == nil {
 		records = map[string]agentArchive{}
 	}
-	for key, rec := range records {
-		// A snapshot saved before titles were cut (#16343) can hold a whole opening prompt as its title: the archive's
-		// rows go out with the cut one, and the next write saves it.
-		if title := transcript.ListTitle(rec.Session.Title); title != rec.Session.Title {
-			rec.Session.Title = title
-			records[key] = rec
-		}
-	}
+	idleclose.NormalizeLoadedArchiveTitles(records)
 	b.records, b.pending, b.loaded = records, map[string]bool{}, true
 	b.snapshot.Store(&records)
 	return nil
@@ -137,15 +102,7 @@ func (svc *Service) saveAgentArchivesLocked(ctx context.Context, records map[str
 	if store == nil {
 		return errors.New("no database")
 	}
-	n := svc.agentArchives.writes.Add(1)
-	for key, rec := range records {
-		if old, ok := svc.agentArchives.records[key]; !ok || old.Archived != rec.Archived ||
-			!old.ChangedAt.Equal(rec.ChangedAt) || !old.ClosedAt.Equal(rec.ClosedAt) ||
-			!old.Source.Equal(rec.Source) {
-			rec.StampWrite(n)
-			records[key] = rec
-		}
-	}
+	idleclose.StampArchiveWrites(svc.agentArchives.records, records, svc.agentArchives.writes.Add(1))
 	if err := store.PutSetting(ctx, agentArchivesKey, records); err != nil {
 		return err
 	}
@@ -180,12 +137,16 @@ func (svc *Service) archivedListed(ctx context.Context, machine string, list []p
 // applyArchives applies the archive to list (archivedSessions); rest: the keys of the archive's rows list does not
 // have are wanted too.
 func (svc *Service) applyArchives(ctx context.Context, machine string, list []proto.Session, mark uint64, rest bool) (archiveread.Applied, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return archiveread.Applied{List: list}, false, err
+	}
 	ctx, cancel := context.WithTimeout(ctx, agentArchiveTimeout)
 	defer cancel()
 	b := &svc.agentArchives
 	// listed stays a variable of its own until the result is made: escape analysis follows a struct as one, and
 	// listed leaks (tailKeys keeps parts of it), which would take the caller's list to the heap with it.
 	if err := b.lock(ctx); err != nil {
+		defer b.snapshot.Read()()
 		records := b.snapshot.Load()
 		if records == nil {
 			return archiveread.Applied{List: list}, false, err
@@ -195,7 +156,7 @@ func (svc *Service) applyArchives(ctx context.Context, machine string, list []pr
 		if rest {
 			t = archiveread.NewTail(machine, records, *records, listed)
 		}
-		return archiveread.Applied{List: list, Records: *records, Of: records, Listed: listed, Tail: t.Keys, Restored: t.Restored,
+		return archiveread.Applied{Publication: &b.snapshot, List: list, Records: *records, Of: records, Listed: listed, Tail: t.Keys, Restored: t.Restored,
 			Archived: t.Archived}, false, err
 	}
 	defer b.unlock()
@@ -277,7 +238,7 @@ func (svc *Service) applyArchives(ctx context.Context, machine string, list []pr
 	if rest {
 		t = b.tailFor(machine, of, b.records, listed)
 	}
-	return archiveread.Applied{List: list, Records: b.records, Of: of, Listed: listed, Tail: t.Keys, Restored: t.Restored,
+	return archiveread.Applied{Publication: &b.snapshot, List: list, Records: b.records, Of: of, Listed: listed, Tail: t.Keys, Restored: t.Restored,
 		Archived: t.Archived}, next != nil && saveErr == nil, saveErr
 }
 
@@ -305,10 +266,14 @@ func (svc *Service) archiveInventory(ctx context.Context, machine string, list [
 // its archive record's, found by its key instead of by building the list with every record of the machine. Its fold
 // is the caller's (foldSubset).
 func (svc *Service) archivedRow(ctx context.Context, machine, sid string) (proto.Session, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return proto.Session{}, false, err
+	}
 	ctx, cancel := context.WithTimeout(ctx, agentArchiveTimeout)
 	defer cancel()
 	b := &svc.agentArchives
 	if err := b.lock(ctx); err != nil { // as archivedSessions: the records last published
+		defer b.snapshot.Read()()
 		if records := b.snapshot.Load(); records != nil {
 			row, ok := archiveread.RowOf(machine, sid, *records)
 			return row, ok, err
@@ -338,10 +303,6 @@ func (b *agentArchiveBook) tailFor(machine string, of *map[string]agentArchive, 
 
 func (svc *Service) archiveStore() Store {
 	return svc.store()
-}
-
-func appendRuntimeListID(dst []byte, machine, session string) ([]byte, bool) {
-	return archiveread.AppendRuntimeListID(dst, machine, session)
 }
 
 func lookupRuntimeListID[V any](m map[string]V, machine, session string) (V, bool) {
@@ -395,12 +356,18 @@ func (svc *Service) listArchivedSessions(w http.ResponseWriter, r *http.Request)
 	}
 	out := []proto.Session{}
 	ext := r.Header.Get(RoleHeader) == roleExtension // never a conversation of a space hidden from extensions (docs/extensions/extensions.md)
-	for _, m := range svc.strictFleetMachines() {
+	for _, m := range svc.listFleetMachines(false) {
+		if ctx.Err() != nil {
+			return
+		}
 		if mid != "" && mid != m.ID {
 			continue
 		}
 		list, changed, err := svc.archivedInventory(ctx, m.ID)
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			apierr.Write(w, http.StatusInternalServerError, i18n.Err("hub-agent_archives.storage"))
 			return
 		}
@@ -408,6 +375,9 @@ func (svc *Service) listArchivedSessions(w http.ResponseWriter, r *http.Request)
 			svc.publishList(m.ID)
 		}
 		for _, row := range list {
+			if ctx.Err() != nil {
+				return
+			}
 			if row.Archived && !row.Assistant && (!row.HiddenByDirectory() || r.URL.Query().Get("include_hidden") == "1") && !(ext && svc.extensionHides(ctx, runSpace(row))) {
 				row.Manager = svc.id
 				row.NativeArchive = svc.nativeArchiveView(m.ID, archiveread.SessionIDOf(row))
@@ -415,12 +385,8 @@ func (svc *Service) listArchivedSessions(w http.ResponseWriter, r *http.Request)
 			}
 		}
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
-			return runtimeListID(out[i].MachineID, out[i].SessionID) < runtimeListID(out[j].MachineID, out[j].SessionID)
-		}
-		return out[i].UpdatedAt.After(out[j].UpdatedAt)
-	})
+	out = fleetinventory.ReadBy(ext && !readerGrant(ctx).scope.CoversEverything(), out, func(ids []string) map[string]bool { return svc.todosHidden(ctx, ids, nil) })
+	idleclose.SortArchivedSessions(out, runtimeListID)
 	apierr.WriteJSON(w, map[string]any{"sessions": out})
 }
 
@@ -469,6 +435,15 @@ func (svc *Service) agentArchiveTarget(ctx context.Context, mid, sid string) (pr
 			return proto.Session{}, archiveRefusal(http.StatusBadRequest, "", i18n.Err("hub-agent_archives.unsupported"))
 		}
 		row.MachineID = m.ID
+		if screencard.Ended(row) {
+			row.PendingInteractions = max(0, row.PendingInteractions-svc.withdrawScreenCards(row, func(ix proto.Interaction) bool {
+				latest, found := svc.logicalHistory().NodeSessionNoDB(row.MachineID, ix.SessionID)
+				return !found || screencard.Ended(latest) || svc.agentArchives.snapshot.Archived(row.MachineID, latest)
+			}))
+			if row.State == proto.StateNeedsYou && row.PendingInteractions == 0 {
+				row.State, row.BackgroundWorking = stateWithBackground(agentState(row, row.SeenAt), row)
+			}
+		}
 		return row, nil
 	}
 	return proto.Session{}, archiveRefusal(http.StatusNotFound, "", i18n.Err("hub-deleted_sessions.unknown"))
@@ -485,7 +460,7 @@ func (svc *Service) setAgentArchive(ctx context.Context, mid, sid string, archiv
 		return row, err
 	}
 	if archived && archiveread.ArchiveBusy(row) {
-		return row, archiveBusyRefusal(row, false)
+		return row, archiveRefusal(http.StatusConflict, "agent_busy", i18n.ErrEnglish("hub-agent_archives."+archiveread.BusyRefusalKey(row, false)))
 	}
 	changedAt, err := svc.noteAgentArchiveAt(ctx, row, archived)
 	if err != nil {
@@ -498,6 +473,7 @@ func (svc *Service) setAgentArchive(ctx context.Context, mid, sid string, archiv
 		row.SetArchiveSource(nil)
 	}
 	svc.publishList(row.MachineID)
+	svc.refreshDirectionTree(false)
 	return row, nil
 }
 
@@ -537,6 +513,24 @@ func (svc *Service) noteAgentArchive(ctx context.Context, s proto.Session, archi
 	return err
 }
 
+func (svc *Service) agentArchiveChangedAt(ctx context.Context, machine, sid string) (time.Time, error) {
+	if snap := svc.agentArchives.snapshot.Load(); snap != nil {
+		defer svc.agentArchives.snapshot.Read()()
+		return (*snap)[runtimeListID(machine, sid)].ChangedAt, nil
+	}
+	if svc.archiveStore() == nil {
+		return time.Time{}, nil
+	}
+	if err := svc.agentArchives.lock(ctx); err != nil {
+		return time.Time{}, err
+	}
+	defer svc.agentArchives.unlock()
+	if err := svc.loadAgentArchivesLocked(ctx); err != nil {
+		return time.Time{}, err
+	}
+	return svc.agentArchives.records[runtimeListID(machine, sid)].ChangedAt, nil
+}
+
 // noteAgentArchiveAt also returns the generation it wrote: a close started for this archive must complete only for
 // that same generation, not for a restore or re-archive written while its node call was out.
 func (svc *Service) noteAgentArchiveAt(ctx context.Context, s proto.Session, archived bool) (time.Time, error) {
@@ -550,34 +544,37 @@ func (svc *Service) noteAgentArchiveAt(ctx context.Context, s proto.Session, arc
 		b.unlock()
 		return time.Time{}, err
 	}
+	if err := ctx.Err(); err != nil {
+		b.unlock()
+		return time.Time{}, err
+	}
 	snapshot := archiveSnapshot(s)
 	snapshot.SessionID = archiveread.SessionIDOf(s) // a pane's row: its conversation's own id
 	key := runtimeListID(s.MachineID, snapshot.SessionID)
-	next := maps.Clone(b.records)
 	prev := b.records[key]
-	changedAt := archiveread.NextChangedAt(prev.ChangedAt, time.Now().UTC())
-	next[key] = agentArchive{
-		Session:       snapshot,
-		Archived:      archived,
-		ReadOnlyCodex: archived && archiveread.ReadOnlyCodexWait(s),
-		ChangedAt:     changedAt,
-		Source:        archiveSourceFrom(ctx),
+	if exp, hasExp := idleclose.ExpectedArchiveGen(ctx); hasExp && !prev.ChangedAt.Equal(exp) {
+		b.unlock()
+		return time.Time{}, idleclose.ErrArchiveGenerationChanged
 	}
+	next := maps.Clone(b.records)
+	rec, changedAt := idleclose.BuildArchiveRecord(prev, snapshot, s, archived, time.Now().UTC(), archiveSourceFrom(ctx))
+	next[key] = rec
 	if err := svc.saveAgentArchivesLocked(ctx, next); err != nil {
 		b.unlock()
 		return time.Time{}, err
 	}
 	delete(b.pending, key)
-	switch {
-	case next[key].PersonaOnly():
-	case !archived && prev.ReadOnlyCodex:
-	case !archived && prev.PersonaOnly() && !svc.nativeArchiveAsked(key): // so does lifting it, while the tool has none
-	default:
-		svc.nativeArchiveWanted(snapshot, archived) // the tool's own archive follows (agent_archive_native.go)
+	if idleclose.ShouldQueueNativeArchive(next[key], prev, archived, svc.nativeArchiveAsked(key)) {
+		svc.nativeArchives().WantedWithGuard(snapshot, archived, idleclose.RetirementToken(ctx), archived && idleclose.RequiresRetirementToken(s, archiveSourceFrom(ctx)))
 	}
 	b.unlock()
 	if archived {
+		svc.withdrawScreenCards(s, func(proto.Interaction) bool { return svc.agentArchives.snapshot.Archived(s.MachineID, s) })
+		svc.endDepartedCodexQuestions(s.MachineID)
 		markArchivedSessionRead(svc, ctx, s)
+		if !s.Assistant && s.Cwd != "" && s.Status == proto.StatusOffline {
+			svc.managedWorkspace().ReclaimOnArchiveAsync(ctx, s.MachineID, snapshot.SessionID, s.Cwd)
+		}
 	}
 	return changedAt, nil
 }

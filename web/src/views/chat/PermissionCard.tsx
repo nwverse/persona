@@ -13,7 +13,7 @@ import { lazyPage } from "../../lib/lazy-page";
 import { ownerApprovalAttempt, replyOwnerApproval } from "../../lib/owner-approval";
 import { stripPermissionProtocol, type PermissionContext } from "../../lib/permission-context";
 import { draftSha256 } from "../../lib/sha256";
-import { cardToolName } from "../../lib/turns";
+import { cardToolName } from "../../lib/turn-words";
 import type { AutoAllowOption, Interaction } from "../../lib/types";
 import { Button, cx, Kbd, Menu, SECRET_INPUT, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
@@ -21,7 +21,8 @@ import { Disclosure } from "../../ui/Disclosure";
 import { ErrorDetailsText } from "../../ui/ErrorNotice";
 import { useClamped } from "../../ui/use-clamped";
 import { isCommandInput, permissionDetail, permissionReason, summaryExtra } from "../../lib/tool-detail";
-import { DIFF_TOOLS, DiffBlocks, diffStats, editDiffs, lineDiff } from "./ActionRow";
+import { DIFF_TOOLS, diffStats, editDiffs, lineDiff } from "./ActionRow";
+import { DiffBlocks } from "./DiffBlocks";
 import { useChatCardTapGuard } from "./card-tap-guard";
 import { DecisionCardContext, useDecisionEditor } from "./decision-card";
 import { CommandInputCard } from "./CommandInputCard";
@@ -228,6 +229,7 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
   ];
   if (gated?.risk === "unknown" && impactLine !== "unknown") subtitleParts.push(t("chat-interactions.gated_script_unknown"));
   if (gated?.local_files) subtitleParts.push(t("chat-interactions.gated_local_files"));
+  if (ix.read_paths_unconfirmed) subtitleParts.push(t("chat-interactions.read_paths_unconfirmed"));
   const dangerousConfirm = isDangerousConfirmImpact(review.impact);
   const canOfferAlways = !dangerousConfirm && !hasHardBlocks && !ix.fields?.length && !sender.hasOptions && offersAlways(ix) && !editable.changed;
   // The hub's own choices: offered also for outward actions, since each one is scoped, expires or is revocable, and

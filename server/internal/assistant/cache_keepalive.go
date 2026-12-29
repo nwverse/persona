@@ -3,13 +3,8 @@ package assistant
 import (
 	"context"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func cacheKeepaliveOf(v Settings) assistantwire.CacheKeepalive {
-	return assistantwire.NewCacheKeepalive(v.CacheKeepalive, v.CacheKeepaliveMinutes, v.CacheKeepaliveMax, v.CacheKeepaliveCloudCode)
-}
 
 // putCacheKeepalive attests the exact registry role, never the broader supervision
 // or model-following flags. The node additionally requires a native Claude launcher.
@@ -23,7 +18,7 @@ func (s *Service) putCacheKeepalive(ctx context.Context, machine, id string, mai
 		if id == v.BackgroundSupervisor {
 			return
 		}
-		if archived, known := s.archivedSet(); !known || archived[id] != "" {
+		if archived, known := s.archive().Machines(); !known || archived[id] != "" {
 			return
 		}
 		// Eligibility must not add an RPC to every send or background read. The
@@ -32,7 +27,7 @@ func (s *Service) putCacheKeepalive(ctx context.Context, machine, id string, mai
 			return
 		}
 	}
-	p["cache_keepalive"] = cacheKeepaliveOf(v)
+	p["cache_keepalive"] = v.Keepalive.Policy()
 }
 
 // inventoryAssistant reads the assistant mark the way the apps get it. A node never sets Session.Assistant in its
@@ -43,7 +38,7 @@ func (s *Service) inventoryAssistant(machine string, c proto.Session) bool {
 		return true
 	}
 	m, ok := s.fleetMachine(machine)
-	return ok && m.isAssistant(c)
+	return ok && fleetIsAssistant(m, c)
 }
 
 func (s *Service) cacheKeepaliveRefs(ctx context.Context, v Settings) []SessionRef {

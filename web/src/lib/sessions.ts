@@ -1,6 +1,6 @@
 // Derived lists the sidebar, the home page and the palette share.
 import { useEffect, useMemo, useSyncExternalStore } from "react";
-import { credentialOwner, errorText } from "./api";
+import { credentialOwner, errorText, isAppTooOld } from "./api";
 import { CompleteSessions } from "./complete-sessions";
 import { afterFirstMessages, isMainFirstScreenPending } from "./first-screen-gate";
 import { heldOnlyNeeds } from "./attention-reads";
@@ -21,7 +21,7 @@ import { foldRows } from "./folded-rows";
 import { sideFoldOn } from "./side-fold";
 import { heldLaunchRows, observeLaunchRows } from "./launch-handoff";
 import { cardSessionRow, getState, onHubEvent, subscribe, useStore, type State } from "./store";
-import { SESSIONS_LIST_FEATURE, type ListCounts } from "./session-list";
+import { AWAY_HINT_MS, onPageBack, pageAway, SESSIONS_LIST_FEATURE, type ListCounts } from "./session-list";
 import { runtimeAgents, runtimeSessions, supportsPagedAgents } from "./runtime-list";
 import { heldRows } from "./seen-outbox";
 import { holdNotedSeen } from "./seen-rows";
@@ -80,6 +80,7 @@ function withLegacyView(session: Session, view: AgentView): Session {
 
 /** Apply the old-manager fallback before excluding hidden rows or folding children. */
 export function listedAgents(rows: Session[], cards: readonly Interaction[] = [], mutes?: AgentMutes): Session[] {
+  rows = rows.filter((s) => !s.unlisted);
   let sessions = rows;
   if (rows.some((s) => !s.view)) {
     const fallback = defaultManager();
@@ -97,7 +98,9 @@ export function listedAgents(rows: Session[], cards: readonly Interaction[] = []
     }
     sessions = rows.map((s) => resolved.get(s) ?? s);
   }
-  return foldRows(directoryVisible(sessions)).filter((s) => !s.assistant && !s.archived);
+  const ordinary = foldRows(directoryVisible(sessions)).filter((s) => !s.assistant && !s.archived).filter((s) => !s.hidden_in_agents);
+  const moved = sessions.filter((s) => Boolean(s.assistant && s.listed_in_agents && !s.archived && !s.hidden_by_directory)).filter((s) => !s.hidden_in_agents);
+  return moved.length ? [...ordinary, ...moved] : ordinary;
 }
 
 /** The agents the lists show and count: without the child sessions folded under one of them, each parent in its folded
@@ -147,9 +150,10 @@ function createFullCache(owner: string) {
   const hidden = () => document.visibilityState === "hidden";
   const valid = () => !stopped && credentialOwner() === owner && getState().features.includes(SESSIONS_LIST_FEATURE);
   const read = async (immediate = false) => {
-    if (!started || !valid()) return;
+    if (!started || !valid() || isAppTooOld()) return;
     if (!consumers || pending || (!immediate && hidden())) { dirty = true; urgent ||= immediate; return; }
-    const delay = nextReadAt - Date.now();
+    // nobody looking at the page (pageAway): AWAY_HINT_MS after the last read, until it is looked at again (onVis)
+    const delay = nextReadAt + (pageAway() ? AWAY_HINT_MS - FULL_LIST_REFRESH_MS : 0) - Date.now();
     if (!immediate && delay > 0) {
       // Hints share one fixed trailing deadline, even across consumer handoffs.
       trailing ??= setTimeout(() => {
@@ -187,8 +191,10 @@ function createFullCache(owner: string) {
           fullSnapshot = { ...fullSnapshot, error };
           fullChanged();
         }
-        dirty = true;
-        if (consumers) retry = setTimeout(() => { retry = undefined; void read(true); }, FULL_LIST_RETRY_MS);
+        if (!isAppTooOld()) {
+          dirty = true;
+          if (consumers) retry = setTimeout(() => { retry = undefined; void read(true); }, FULL_LIST_RETRY_MS);
+        }
       }
     } finally {
       pending = false;
@@ -208,9 +214,14 @@ function createFullCache(owner: string) {
     void read(event === "hello");
   }));
   const onVis = () => {
+    if (trailing !== undefined && !pageAway()) { // looked at again: the away wait gives way to the shown one
+      clearTimeout(trailing);
+      trailing = undefined;
+      dirty = true;
+    }
     if (!hidden() && valid() && consumers && dirty && !pending && retry === undefined) void read(urgent);
   };
-  document.addEventListener("visibilitychange", onVis);
+  const offBack = onPageBack(onVis);
   const dispose = () => {
     if (stopped) return;
     stopped = true;
@@ -218,7 +229,7 @@ function createFullCache(owner: string) {
     clearTimeout(retry);
     clearTimeout(trailing);
     clearTimeout(expiry);
-    document.removeEventListener("visibilitychange", onVis);
+    offBack();
     off.forEach((unsubscribe) => unsubscribe());
     fullCache = undefined;
     fullSnapshot = { ...EMPTY_FULL_LIST, epoch: fullSnapshot.epoch + 1 };
@@ -336,7 +347,7 @@ const completeRows = shareRecent((on: boolean, bounded: boolean, loaded: boolean
   const current = new Map(Object.values(by).flat().map((s) => [key(s), s]));
   const sessions = heldLaunchRows(full.sessions.filter((s) => !before.has(key(s)) || current.has(key(s))).map((s) => {
     const next = current.get(key(s));
-    return next && next !== before.get(key(s)) ? next : s;
+    return next && !next.unlisted && next !== before.get(key(s)) ? next : s;
   }), launches, Date.now());
   return { sessions, loaded: full.loaded, error: full.error };
 });
@@ -351,7 +362,7 @@ export function stateCounts(all: Session[], interactions: readonly Interaction[]
   // it is counted Working, as the overview lists it, in neither the number nor the badge (the hub's `supervisor_held`)
   const held = supervisorHeldOnly(interactions);
   for (const s of all) {
-    if (s.hidden_by_directory) continue;
+    if (s.hidden_by_directory || s.hidden_in_agents) continue;
     const st = stateOf(s);
     if (s.view?.counted) { c.needs++; c.badge++; }
     if (s.view && st === "needs_you") continue;
@@ -387,7 +398,7 @@ export function boundedCounts(counts: Pick<ListCounts, "state" | "background_wai
 /** `badge` without `open`, the agent on screen: it says it is waiting itself, so a count of only it would tell nothing.
  *  `quietCounted`: `badge` is the hub's own count, which has quiet agents in it. `held`: open agent was excluded for grading. */
 export function othersWaiting(badge: number, open: Session | undefined, quietCounted = false, held = false): number {
-  return Math.max(0, badge - (open && !open.assistant && !open.hidden_by_directory && (open.view ? open.view.counted : (quietCounted || !open.quiet) && !held && foldedState(open) === "needs_you") ? 1 : 0));
+  return Math.max(0, badge - (open && (!open.assistant || open.listed_in_agents) && !open.hidden_by_directory && !open.hidden_in_agents && (open.view ? open.view.counted : (quietCounted || !open.quiet) && !held && foldedState(open) === "needs_you") ? 1 : 0));
 }
 
 const scopedAgentCounts = () => runtimeAgents.getSnapshot().counts;

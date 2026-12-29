@@ -227,9 +227,16 @@ func digestWithWebBundles(m *Manifest, pages []webBundleCapability) string {
 		// LarkTokenKinds: supplying the access tokens of the user's Feishu / Lark apps (contributes.lark_token_providers)
 		// is agreed to like a permission (nil for any other extension, so every other digest stays byte-identical).
 		LarkTokenKinds []string `json:"lark_token_kinds,omitempty"`
+		// DeploymentVerifierScopes: verifying deployments for these (environment, host/repository) pairs is agreed to
+		// like a permission (nil for any other extension, so every other digest stays byte-identical).
+		DeploymentVerifierScopes []string `json:"deployment_verifier_scopes,omitempty"`
+		// QuickActions: the exact id, input bounds, audience, sources and occurrence requirement of every restricted
+		// shortcut (nil for extensions without one, so every other digest stays byte-identical). The old shortcuts
+		// surface alone never grants these.
+		QuickActions []quickActionConsent `json:"quick_actions,omitempty"`
 	}{m.Runtime != nil, m.Permissions.normalized(), m.Topics(), m.Surfaces(), m.NodeProgram().consent(), m.ToolsConsent(), sendsAsUserIDs(m), outboundSenderIDs(m),
 		hostIntegrationConsent(m), sortedSchemes(m), sortedRepositoryHosts(m), sortedWebShellIDs(m), agentSkillIDs(m), mcpToolConsent(m), scheduleIDs(m), pages, uploadConsent(m),
-		m.LarkTokenKinds()})
+		m.LarkTokenKinds(), m.DeploymentVerifierScopes(), quickActionConsents(m)})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
@@ -260,11 +267,42 @@ func hostIntegrationConsent(m *Manifest) []string {
 	return out
 }
 
+// newHostIntegrations returns m's host integrations whose IDs old did not declare.
+// Matching by ID keeps Added and MorePermissions aligned with hostIntegrationConsent
+// so a compatible version-range update is not treated as a new capability grant.
+func newHostIntegrations(old, m *Manifest) []HostIntegrationSpec {
+	var had []string
+	if old != nil {
+		had = hostIntegrationConsent(old)
+	}
+	var out []HostIntegrationSpec
+	for _, h := range m.HostIntegrations {
+		if !slices.Contains(had, h.ID) {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
 // sortedSchemes are the schemes m's secret_providers claim, sorted: what the digest holds of them.
 func sortedSchemes(m *Manifest) []string {
 	out := slices.Clone(m.Schemes())
 	slices.Sort(out)
 	return slices.Compact(out)
+}
+
+// newSecretSchemes returns the secret_providers schemes m claims that old did not.
+func newSecretSchemes(old, m *Manifest) []string {
+	var had, out []string
+	if old != nil {
+		had = old.Schemes()
+	}
+	for _, s := range m.Schemes() {
+		if !slices.Contains(had, s) && !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // sortedRepositoryHosts are the hosts m's repository_providers claim, sorted: what the digest holds of them.
@@ -415,6 +453,20 @@ func newRepositoryHosts(old, m *Manifest) []string {
 	for _, h := range m.RepositoryHosts() {
 		if !slices.Contains(had, h) && !slices.Contains(out, h) {
 			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// newDeploymentVerifierScopes are the deployment verifier scope keys m claims that old did not (old nil: all of them).
+func newDeploymentVerifierScopes(old, m *Manifest) []string {
+	var had, out []string
+	if old != nil {
+		had = old.DeploymentVerifierScopes()
+	}
+	for _, s := range m.DeploymentVerifierScopes() {
+		if !slices.Contains(had, s) && !slices.Contains(out, s) {
+			out = append(out, s)
 		}
 	}
 	return out
@@ -571,6 +623,17 @@ func repositoryProviderLine(l i18n.Lang, title string, hosts []string) Permissio
 		Detail: permissionText(l, "repository_provider_detail", i18n.Args{"hosts": strings.Join(hosts, permissionText(l, "list_separator"))})}
 }
 
+// deploymentVerifierLine is the line for an extension that verifies deployments for these (environment, target)
+// scopes: Persona sends repository, commit and optional PR URL to it for read-only deployment checks.
+func deploymentVerifierLine(l i18n.Lang, title string, scopes []string) PermissionLine {
+	shown := make([]string, len(scopes))
+	for i, s := range scopes {
+		shown[i] = formatDeploymentScope(s)
+	}
+	return PermissionLine{Key: "deployment_verifier", Title: permissionText(l, title),
+		Detail: permissionText(l, "deployment_verifier_detail", i18n.Args{"scopes": strings.Join(shown, permissionText(l, "list_separator"))})}
+}
+
 // browserSitesLine is the disclosure beside browser.run: the exact origins an extension declared, or the warning
 // for a legacy grant that has no declaration yet.
 func browserSitesLine(l i18n.Lang, p Permissions) (PermissionLine, bool) {
@@ -650,9 +713,6 @@ func nodeLines(l i18n.Lang, r, old *NodeRuntime) []PermissionLine {
 	}
 	if r.Permissions.MacOSPrivacy && (old == nil || !old.Permissions.MacOSPrivacy) {
 		out = append(out, permissionLine(l, "node_macos_privacy"))
-	}
-	if r.Permissions.AgentRuntimes && (old == nil || !old.Permissions.AgentRuntimes) {
-		out = append(out, permissionLine(l, "node_agent_runtimes"))
 	}
 	return out
 }
@@ -764,7 +824,10 @@ func explainWith(l i18n.Lang, m *Manifest, config json.RawMessage, ts Translatio
 		out = append(out, larkTokenProviderLine(l, "lark_token_provider_title", kinds))
 	}
 	if hosts := newRepositoryHosts(nil, m); len(hosts) > 0 {
-		out = append(out, repositoryProviderLine(l, "repository_provider_title", hosts))
+		out = append(out, repositoryProviderLine(l, "repository_provider_title", repositoryHostTexts(l, m, hosts, config)))
+	}
+	if scopes := newDeploymentVerifierScopes(nil, m); len(scopes) > 0 {
+		out = append(out, deploymentVerifierLine(l, "deployment_verifier_title", scopes))
 	}
 	if to := m.ContributesTo(); len(to) > 0 {
 		out = append(out, PermissionLine{Key: "contributes_to", Title: permissionText(l, "contributes_title"),
@@ -828,6 +891,10 @@ func explainWith(l i18n.Lang, m *Manifest, config json.RawMessage, ts Translatio
 			title = permissionText(l, "surfaces_external_title")
 		}
 		out = append(out, PermissionLine{Key: "ui_surfaces", Title: title, Detail: surfacesDetail(l, m, surfaces)})
+	}
+	if names := quickActionNames(m, nil); len(names) > 0 {
+		out = append(out, PermissionLine{Key: "quick_actions", Title: permissionText(l, "quick_actions_title"),
+			Detail: permissionText(l, "shortcuts_title") + strings.Join(names, permissionText(l, "list_separator"))})
 	}
 	if pages := webBundleCapabilities(m); len(pages) > 0 {
 		out = append(out, webBundlesLine(l, "web_bundles_title", pages))
@@ -916,13 +983,7 @@ func addedWith(l i18n.Lang, old, m *Manifest, config json.RawMessage, ts Transla
 	if more := NewTools(old, m); len(more) > 0 {
 		out = append(out, toolsLine(l, more, permissionText(l, "tools_more_title")))
 	}
-	var moreIntegrations []HostIntegrationSpec
-	for _, h := range m.HostIntegrations {
-		if !slices.Contains(old.HostIntegrations, h) {
-			moreIntegrations = append(moreIntegrations, h)
-		}
-	}
-	if len(moreIntegrations) > 0 {
+	if moreIntegrations := newHostIntegrations(old, m); len(moreIntegrations) > 0 {
 		out = append(out, hostIntegrationLines(l, moreIntegrations, permissionText(l, "host_integrations_title")))
 	}
 	var hosts []string
@@ -987,20 +1048,17 @@ func addedWith(l i18n.Lang, old, m *Manifest, config json.RawMessage, ts Transla
 	if m.Permissions.AuthRelay && !old.Permissions.AuthRelay {
 		out = append(out, permissionLine(l, "auth_relay"))
 	}
-	var schemes []string
-	for _, s := range m.Schemes() {
-		if !slices.Contains(old.Schemes(), s) {
-			schemes = append(schemes, s)
-		}
-	}
-	if len(schemes) > 0 {
+	if schemes := newSecretSchemes(old, m); len(schemes) > 0 {
 		out = append(out, secretProviderLine(l, "secret_provider_more_title", schemes))
 	}
 	if kinds := newLarkTokenKinds(old, m); len(kinds) > 0 {
 		out = append(out, larkTokenProviderLine(l, "lark_token_provider_more_title", kinds))
 	}
 	if hosts := newRepositoryHosts(old, m); len(hosts) > 0 {
-		out = append(out, repositoryProviderLine(l, "repository_provider_more_title", hosts))
+		out = append(out, repositoryProviderLine(l, "repository_provider_more_title", repositoryHostTexts(l, m, hosts, config)))
+	}
+	if scopes := newDeploymentVerifierScopes(old, m); len(scopes) > 0 {
+		out = append(out, deploymentVerifierLine(l, "deployment_verifier_more_title", scopes))
 	}
 	var to []string
 	for _, owner := range m.ContributesTo() {
@@ -1043,6 +1101,10 @@ func addedWith(l i18n.Lang, old, m *Manifest, config json.RawMessage, ts Transla
 	}
 	if len(surfaces) > 0 {
 		out = append(out, PermissionLine{Key: "ui_surfaces", Title: permissionText(l, "surfaces_more_title"), Detail: surfacesDetail(l, m, surfaces)})
+	}
+	if names := quickActionNames(m, old); len(names) > 0 {
+		out = append(out, PermissionLine{Key: "quick_actions", Title: permissionText(l, "quick_actions_more_title"),
+			Detail: permissionText(l, "shortcuts_title") + strings.Join(names, permissionText(l, "list_separator"))})
 	}
 	if pages := expandedWebBundles(old, m); len(pages) > 0 {
 		out = append(out, webBundlesLine(l, "web_bundles_more_title", pages))
@@ -1138,6 +1200,30 @@ func newChannels(old, m *Manifest) []channel.Item {
 		}
 	}
 	return out
+}
+
+// quickActionNames lists the titles of new or changed quick actions (old=nil lists every one). A changed input,
+// audience, source or occurrence constraint counts as new consent even when the action id and title stay the same.
+func quickActionNames(m *Manifest, old *Manifest) []string {
+	before := map[string]string{}
+	if old != nil {
+		for _, s := range old.Shortcuts() {
+			if s.Quick != nil {
+				before[s.ID] = QuickActionFingerprint(s)
+			}
+		}
+	}
+	var names []string
+	for _, s := range m.Shortcuts() {
+		if s.Quick == nil {
+			continue
+		}
+		if old != nil && before[s.ID] == QuickActionFingerprint(s) {
+			continue
+		}
+		names = append(names, s.Title)
+	}
+	return names
 }
 
 // surfacesDetail describes consented UI placements while preserving extension-authored titles.

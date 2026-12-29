@@ -102,14 +102,14 @@ var (
 // its long frames. An attribute leaves as "persona.web." and the name the page sent it under, only on the kinds of span
 // that carry it and, for an integer, only from 0 to its most; kind, status and source are the manager's own.
 var (
-	keyWebKind   = listed(key{name: "persona.web.kind", kind: kindEnum, values: []string{"http", "long_frame", "op", "page"}})
+	keyWebKind   = listed(key{name: "persona.web.kind", kind: kindEnum, values: []string{"http", "long_frame", "net", "op", "page", "probe"}})
 	keyWebStatus = listed(key{name: "persona.web.status", kind: kindEnum,
 		values: []string{"cancelled", "failed", "hidden", "ok", "timeout"}})
 	keyWebSource = listed(key{name: "persona.web.source", kind: kindSource})
 
 	webAttrs = listedWeb(map[string]webAttr{
-		"page":          {on: []string{"op", "long_frame"}, kind: kindPage},
-		"build":         {on: []string{"page", "op", "http", "long_frame"}, kind: kindHash}, // the page's own build (its entry script's hash)
+		"page":          {on: []string{"op", "long_frame", "probe"}, kind: kindPage},
+		"build":         {on: []string{"page", "op", "http", "long_frame", "net", "probe"}, kind: kindHash}, // the page's own build (its entry script's hash)
 		"op":            {on: []string{"long_frame"}, kind: kindOp},
 		"input":         {on: []string{"op"}, kind: kindEnum, values: []string{"hub", "key", "pointer", "route", "wheel"}},
 		"from":          {on: []string{"op"}, kind: kindPage},
@@ -133,9 +133,9 @@ var (
 		"long_frames":   {on: []string{"page"}, kind: kindInt, most: webCount},
 		"ops":           {on: []string{"page"}, kind: kindInt, most: webCount},
 		"blocking":      {on: []string{"page", "long_frame"}, kind: kindInt, most: webMs},
-		"route":         {on: []string{"http"}, kind: kindRoute},
-		"method":        {on: []string{"http"}, kind: kindEnum, values: webMethods},
-		"status_code":   {on: []string{"http"}, kind: kindInt, most: 599},
+		"route":         {on: []string{"http", "net"}, kind: kindRoute},
+		"method":        {on: []string{"http", "net"}, kind: kindEnum, values: webMethods},
+		"status_code":   {on: []string{"http", "net"}, kind: kindInt, most: 599},
 		"render":        {on: []string{"long_frame"}, kind: kindInt, most: webMs},
 		"layout":        {on: []string{"long_frame"}, kind: kindInt, most: webMs},
 		"script_ms":     {on: []string{"long_frame"}, kind: kindInt, most: webMs},
@@ -145,8 +145,59 @@ var (
 		"char_pos":      {on: []string{"long_frame"}, kind: kindInt, most: 1 << 30},
 		"invoker_type": {on: []string{"long_frame"}, kind: kindEnum, values: []string{"classic-script", "event-listener",
 			"module-script", "other", "reject-promise", "resolve-promise", "user-callback"}},
+
+		// The page's link (web.go webNetNames): the connection as navigator.connection and navigator.onLine say, on an
+		// operation, a page view and a net span; a dropped socket's or a retried request's attempts, a drop's cause, how
+		// long the page was hidden or offline in it and its whole length (a net span itself covers at most its last
+		// minutes, so its start stays in the window); a drop's close code, and how long of it the page was frozen
+		// (Chrome's freeze / resume) or the computer slept (#38408), and the same of the silence before it (#39567); the
+		// requests an operation sent again.
+		"net.state":          {on: webNetOn, kind: kindEnum, values: []string{"offline", "online"}},
+		"net.type":           {on: webNetOn, kind: kindEnum, values: webNetTypes},
+		"net.effective_type": {on: webNetOn, kind: kindEnum, values: []string{"2g", "3g", "4g", "slow-2g"}},
+		"net.rtt":            {on: webNetOn, kind: kindInt, most: webMs},
+		"net.downlink_kbps":  {on: webNetOn, kind: kindInt, most: 10_000_000},
+		"net.save_data":      {on: webNetOn, kind: kindEnum, values: []string{"off", "on"}},
+		"attempts":           {on: []string{"net"}, kind: kindInt, most: 10_000},
+		"cause":              {on: []string{"net"}, kind: kindEnum, values: []string{"hidden", "offline", "other", "restart"}},
+		"hidden_ms":          {on: []string{"net"}, kind: kindInt, most: webWeekMs},
+		"offline_ms":         {on: []string{"net"}, kind: kindInt, most: webWeekMs},
+		"down_ms":            {on: []string{"net"}, kind: kindInt, most: webWeekMs},
+		"close_code":         {on: []string{"net"}, kind: kindInt, most: 4999},
+		"frozen_ms":          {on: []string{"net"}, kind: kindInt, most: webWeekMs},
+		"slept_ms":           {on: []string{"net"}, kind: kindInt, most: webWeekMs},
+		"quiet_ms":           {on: []string{"net"}, kind: kindInt, most: webWeekMs},
+		"quiet_hidden_ms":    {on: []string{"net"}, kind: kindInt, most: webWeekMs},
+		"quiet_frozen_ms":    {on: []string{"net"}, kind: kindInt, most: webWeekMs},
+		"quiet_slept_ms":     {on: []string{"net"}, kind: kindInt, most: webWeekMs},
+		"retries":            {on: []string{"op"}, kind: kindInt, most: 1000},
+		// the layout probe (web/src/lib/rum/layout-probe.ts): its times in microseconds, the page's counts, whether the
+		// page has shown the inbox, and seconds since the last route change and since the page loaded
+		"layout_us":     {on: []string{"probe"}, kind: kindInt, most: webMs * 1000},
+		"style_us":      {on: []string{"probe"}, kind: kindInt, most: webMs * 1000},
+		"composer_us":   {on: []string{"probe"}, kind: kindInt, most: webMs * 1000},
+		"counts_us":     {on: []string{"probe"}, kind: kindInt, most: webMs * 1000},
+		"elements":      {on: []string{"probe"}, kind: kindInt, most: 10_000_000},
+		"sheets":        {on: []string{"probe"}, kind: kindInt, most: webCount},
+		"rules":         {on: []string{"probe"}, kind: kindInt, most: 10_000_000},
+		"has_rules":     {on: []string{"probe"}, kind: kindInt, most: 10_000_000},
+		"fonts":         {on: []string{"probe"}, kind: kindInt, most: webCount},
+		"fonts_loading": {on: []string{"probe"}, kind: kindInt, most: webCount},
+		"animations":    {on: []string{"probe"}, kind: kindInt, most: 10_000_000},
+		"inbox":         {on: []string{"probe"}, kind: kindInt, most: 1},
+		"since_route_s": {on: []string{"probe"}, kind: kindInt, most: 1 << 30},
+		"age_s":         {on: []string{"probe"}, kind: kindInt, most: 1 << 30},
 	})
 )
+
+// The kinds of web span that carry the connection, its types as NetworkInformation.type names them, and a week in
+// milliseconds: the longest a drop or an offline stretch is counted.
+var (
+	webNetOn    = []string{"op", "page", "net"}
+	webNetTypes = []string{"bluetooth", "cellular", "ethernet", "mixed", "none", "other", "unknown", "wifi", "wimax"}
+)
+
+const webWeekMs = 7 * 24 * 3600 * 1000
 
 // webAttr is an attribute a web span may carry: the kinds of span that carry it, its kind of value, and an integer's
 // largest value. key is how it leaves (listedWeb sets it).
@@ -189,13 +240,22 @@ var (
 )
 
 // The node's part of a send the hub handed it (node.go): from the node receiving it to the Agent's input being
-// written, under the hub's message.send, with each phase on the way as its milliseconds since the node received it.
+// written (to the node's look at the transcript after typing, for a terminal's Claude: Wrote), under the hub's
+// message.send, with each phase on the way as its milliseconds since the node received it.
 var (
-	spanNode = listedSpan("message.node")
+	spanNode             = listedSpan("message.node")
+	SpanNodeSessionItems = listedSpan("session.items")
+	SpanNodeSessionInfo  = listedSpan("session.info")
+	SpanNodeMachineHerdr = listedSpan("machine.herdr")
 
 	nodePhaseKeys = listedPhases("persona.node.t.", "checkpoint_waited", "typing_locked", "model_checked",
-		"agent_resolved", "profile_selected", "files_selected", "auth_checked", "preflight_done", "lifecycle_locked",
-		"preparation_joined", "start_attempt_failed", phaseInputWritten)
+		"agent_resolved", "profile_selected", "files_selected", "auth_checked", "preflight_done",
+		"codex_runner_requested", "codex_runner_started", "codex_initialized", "codex_thread_requested", "codex_thread_opened",
+		"codex_registered", "codex_handshake", "codex_spawn_ready", "codex_turn_sent", "codex_input_accepted",
+		"codex_list_wait", "codex_list_wait_done", "lifecycle_locked",
+		"catalog_checked", "policy_checked", "context_received", "preparation_joined", "start_attempt_failed", phaseInputWritten,
+		phaseConfirmed, phaseUnconfirmed, phaseRuntimeCalled, phaseRuntimeAnswered, "runtime_turn", "runtime_credentials",
+		"runtime_worker", "runtime_process", "runtime_session", "runtime_sent")
 	// the way the send went in (Via): the assistant's own session (assistantSend), a Codex app-server's turn or queue,
 	// the desktop app, an outside Claude's inbox, a runtime, typed into a terminal
 	keyNodeRoute = listed(key{name: "persona.node.route", kind: kindEnum,
@@ -209,6 +269,32 @@ var (
 
 	metricRelayPulls = listedMetric(metricDef{name: "persona.relay.pulls", unit: "{pull}", kind: "counter",
 		desc: "A manager's pulls of its nodes' spans, by what each pull got", keys: []key{keyRelayOutcome}})
+)
+
+// Memory assembly and source refresh: only coarse receiver, scene, reason and outcome classes. Entry ids, session
+// ids, space slugs, contribution names, generations and reason text are log fields at most, never metric labels.
+var (
+	keyMemoryReceiver = listed(key{name: "receiver", kind: kindEnum, values: []string{"main", "leader", "other"}})
+	keyMemoryScene    = listed(key{name: "scene", kind: kindEnum, values: []string{"owner_main", "owner_leader",
+		"owner_private_space", "work_space", "dev_agent_handoff", "outward", "lockscreen_push", "third_party_ext", "unknown", "other"}})
+	keyMemoryResult = listed(key{name: "result", kind: kindEnum, values: []string{"accepted", "duplicate", "stale", "invalid"}})
+	keyMemoryReason = listed(key{name: "reason", kind: kindEnum, values: []string{"cold", "event", "generation_changed",
+		"fallback_ttl", "day_rollover", "retry", "unknown", "other"}})
+	keyMemoryOutcome = listed(key{name: "outcome", kind: kindEnum, values: []string{"ok", "partial", "failed", "discarded"}})
+
+	memoryStandingKeys = []key{keyMemoryReceiver, keyMemoryScene}
+	memoryRefreshKeys  = []key{keyMemoryReason, keyMemoryOutcome}
+
+	metricMemoryStandingBytes = listedMetric(metricDef{name: "persona.memory.standing.bytes", unit: "By", kind: "histogram",
+		desc: "Rendered bytes of the full standing-memory section, by receiver and caller scene", keys: memoryStandingKeys})
+	metricMemoryStandingOver = listedMetric(metricDef{name: "persona.memory.standing.over_limit", unit: "{section}", kind: "counter",
+		desc: "Standing sections above their warning threshold; every entry is still sent", keys: memoryStandingKeys})
+	metricMemoryChanged = listedMetric(metricDef{name: "persona.memory.changed", unit: "{notification}", kind: "counter",
+		desc: "Hub handling of memory.changed notifications, by result", keys: []key{keyMemoryResult}})
+	metricMemoryPulls = listedMetric(metricDef{name: "persona.memory.entries.pulls", unit: "{refresh}", kind: "counter",
+		desc: "Merged memory-source refreshes, by trigger reason and outcome", keys: memoryRefreshKeys})
+	metricMemoryCacheRefresh = listedMetric(metricDef{name: "persona.memory.cache.refresh", unit: "{refresh}", kind: "counter",
+		desc: "Memory batch-cache read completions, by trigger reason and outcome", keys: memoryRefreshKeys})
 )
 
 // A node's spans its manager pulls (nodespans.go) carry which of the user's computers they came from as a keyed hash
@@ -260,6 +346,12 @@ var (
 	keyBusKind      = listed(key{name: "persona.bus.kind", kind: kindEnum, values: []string{"event", "method", "reply"}})
 	keyBusName      = listed(key{name: "persona.bus.name", kind: kindToken})
 
+	// A session items read's request span only (ItemsRead): which read it is and how the hub's cache answered it.
+	keyItemsRead = listed(key{name: "persona.items.read", kind: kindEnum, values: []string{"after", "before",
+		"before_clear", "fold_range", "latest", "navigation", "strict", "user_inputs"}})
+	keyItemsCache = listed(key{name: "persona.items.cache", kind: kindEnum, values: []string{"absent", "assistant",
+		"hit", "images", "not_cacheable", "range", "rev", "stale"}})
+
 	trafficKeys = []key{keyRoute, keyStatus, keyPlatform, keyEvent, keyAction}
 	busKeys     = []key{keyBusDirection, keyBusKind, keyBusName}
 
@@ -270,11 +362,19 @@ var (
 	metricTime = listedMetric(metricDef{name: "persona.hub.request.time", unit: "ms", kind: "counter",
 		desc: "Time spent on them, summed: divided by persona.hub.requests it is the mean", keys: trafficKeys})
 	metricBusFrames = listedMetric(metricDef{name: "persona.hub.bus.frames", unit: "{frame}", kind: "counter",
-		desc: "Frames on the bus between the hub and its managers (while PERSONA_BUS_STATS=1)", keys: busKeys})
+		desc: "Frames on the bus between the hub and its managers", keys: busKeys})
 	metricBusSize = listedMetric(metricDef{name: "persona.hub.bus.size", unit: "By", kind: "counter",
 		desc: "Bytes of those frames", keys: busKeys})
 	metricFirstToken = listedMetric(metricDef{name: "persona.turn.first_token", unit: "ms", kind: "histogram",
 		desc: "Time from a message the hub handed to an Agent to the Agent's first streamed token"})
+)
+
+// What the spans above do not show, so a gap in a trace view can be told from a program that stood still.
+var (
+	metricRequestsOver = listedMetric(metricDef{name: "persona.trace.requests.over_limit", unit: "{request}", kind: "counter",
+		desc: "Requests whose sampled trace the hub did not continue, their device being over its limit for the minute"})
+	metricSpansDropped = listedMetric(metricDef{name: "persona.trace.spans.dropped", unit: "{span}", kind: "counter",
+		desc: "Spans dropped because the queue to the exporter was full"})
 )
 
 // allowlist is every name telemetry may send, one per line, sorted within its section: the file
@@ -323,9 +423,13 @@ func allowlist() string {
 		b.WriteString(s + "\n")
 	}
 	// The web app's spans (service.name persona-web) are named by their kind: a page view by its page, an operation by
-	// its name, a request by its method and route, a long frame as such.
+	// its name, a request by its method and route, a long frame as such, a span of the page's link by one of its names.
 	b.WriteString("\n[web spans]\n")
-	b.WriteString("http <METHOD> <route>\nlong_frame long_frame\nop <op>\npage <page>\n")
+	b.WriteString("http <METHOD> <route>\nlong_frame long_frame\n")
+	for _, name := range webNetNames {
+		b.WriteString("net " + name + "\n")
+	}
+	b.WriteString("op <op>\npage <page>\n")
 	return b.String()
 }
 

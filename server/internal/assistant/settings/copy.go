@@ -22,6 +22,8 @@ import (
 
 // Only these booleans travel between assistants. Credentials, approvals and grants, routing and paths,
 // identity and avatar, other Labs choices, and free-form text all stay with their owners.
+// CopyMainBackgroundFolded stays accepted for explicit legacy requests (routed through the unified legacy fold
+// handler), while defaultPortableKeys omits it once timeline takeover is available.
 var portableKeys = [...]assistantwire.SettingsCopyKey{
 	assistantwire.CopyIdleAutoCompact,
 	assistantwire.CopyMainBackgroundFolded,
@@ -30,14 +32,26 @@ var portableKeys = [...]assistantwire.SettingsCopyKey{
 	assistantwire.CopySupervisedTasksQuietUnread,
 }
 
+var defaultPortableKeys = [...]assistantwire.SettingsCopyKey{
+	assistantwire.CopyIdleAutoCompact,
+	assistantwire.CopyMainTasksQuiet,
+	assistantwire.CopyRecentTaskChats,
+	assistantwire.CopySupervisedTasksQuietUnread,
+}
+
 // CopyPreference binds a saved boolean and its resolved value from the existing profile rules.
 type CopyPreference struct {
-	saved    **bool
-	resolved bool
+	saved, resolved bool
+	save            func(bool)
 }
 
 func BindCopyPreference(saved **bool, resolved bool) CopyPreference {
-	return CopyPreference{saved: saved, resolved: resolved}
+	return OwnedCopyPreference(*saved != nil, resolved, func(on bool) { *saved = &on })
+}
+
+// OwnedCopyPreference is a preference its own package keeps: whether it was ever saved, its value, and how to save it.
+func OwnedCopyPreference(saved, resolved bool, save func(bool)) CopyPreference {
+	return CopyPreference{saved: saved, resolved: resolved, save: save}
 }
 
 // CopyPreferences is a snapshot for reads or a mutable profile under its owner's existing write lock.
@@ -50,7 +64,7 @@ func (p CopyPreferences) snapshot(manager assistantwire.ManagerID, keys []assist
 	for _, key := range keys {
 		pref := p[key]
 		// Include presence so setting an explicit value equal to the default still changes the revision.
-		_, _ = fmt.Fprintf(digest, "%s:%t:%t\n", key, *pref.saved != nil, pref.resolved)
+		_, _ = fmt.Fprintf(digest, "%s:%t:%t\n", key, pref.saved, pref.resolved)
 		values = append(values, assistantwire.SettingsCopyValue{Key: key, Value: pref.resolved})
 	}
 	return values, assistantwire.SettingsCopyRevision(hex.EncodeToString(digest.Sum(nil)))
@@ -126,7 +140,7 @@ func copyHTTP(h copyHost, apply bool) http.HandlerFunc {
 		}
 		keys := req.Keys
 		if len(keys) == 0 {
-			keys = portableKeys[:]
+			keys = defaultPortableKeys[:]
 		}
 		values, revision := profile.snapshot(source, keys)
 		if apply && req.SourceRevision != revision {
@@ -230,7 +244,8 @@ func CopyTargetHandler(h copyHost) func(context.Context, assistantwire.SettingsC
 			for i, value := range edit.Values {
 				if current[i].Value != value.Value {
 					pref := profile[value.Key]
-					*pref.saved, pref.resolved = new(value.Value), value.Value
+					pref.save(value.Value)
+					pref.saved, pref.resolved = true, value.Value
 					profile[value.Key] = pref
 				}
 			}
@@ -249,6 +264,39 @@ func CopyTargetHandler(h copyHost) func(context.Context, assistantwire.SettingsC
 			return assistantwire.SettingsCopyOutcome{Status: assistantwire.SettingsCopyUnknown}, nil
 		}
 	}
+}
+
+// ApplyCopyWithFold runs a settings-copy target update inside updateProfile, routing any change to
+// CopyMainBackgroundFolded through applyFold so an adopted public timeline updates atomically with the profile.
+func ApplyCopyWithFold[S any](
+	ctx context.Context,
+	updateProfile func(context.Context, func(*S, ProfileEdit) error) error,
+	foldField func(*S) **bool,
+	resolveFold func(context.Context, *bool) bool,
+	bind func(*S, bool) CopyPreferences,
+	applyFold func(context.Context, *S, ProfileEdit, *bool) (func(context.Context), error),
+	fn func(CopyPreferences) error,
+) error {
+	var publish func(context.Context)
+	err := updateProfile(ctx, func(v *S, write ProfileEdit) error {
+		ptr := foldField(v)
+		before := *ptr
+		if err := fn(bind(v, resolveFold(ctx, before))); err != nil {
+			return err
+		}
+		if *ptr != before {
+			target := *ptr
+			*ptr = before
+			var foldErr error
+			publish, foldErr = applyFold(ctx, v, write, target)
+			return foldErr
+		}
+		return nil
+	})
+	if err == nil && publish != nil {
+		publish(ctx)
+	}
+	return err
 }
 
 // Labs preferences share the same unset, off and on JSON states for both Settings v2 and Tasks Kernel.

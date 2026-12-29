@@ -27,6 +27,7 @@ type DispatchStartArgs struct {
 	Capability           string                `json:"capability"`
 	Tier                 string                `json:"tier"`
 	PlacementConstraints *PlacementConstraints `json:"placement_constraints"`
+	ToolEnv              map[string]string     `json:"tool_env,omitempty"`
 	MessageID            DispatchMessageID     `json:"message_id"`
 	Worktree             struct {
 		Branch string `json:"branch"`
@@ -69,6 +70,9 @@ type LaunchDraftInput struct {
 	PlanThen             string `json:"plan_then,omitempty"`
 	ReadonlyWork         bool   `json:"readonly_work,omitempty"`
 	Todo                 string `json:"todo_id,omitempty"`
+	// ReadonlyElsewhere lets read-only work whose role has no Agent that enforces it on this computer run on another one
+	// there that does (ReadonlyFallbackOutsideRole). It never makes the work writable. Never read from a request.
+	ReadonlyElsewhere bool `json:"-"`
 }
 
 // LaunchDefaultsInput carries one defaults layer (SpaceDefault, ModelConfig, or parent Custody) into launchadapt.Facts.
@@ -161,38 +165,53 @@ type LaunchSourcesWire struct {
 	Capability string `json:"capability,omitempty"`
 }
 
+// ReadonlyFallbackWire records a tier candidate skipped because this host could not enforce read-only mode.
+type ReadonlyFallbackWire struct {
+	Preferred string `json:"preferred"`
+	Actual    string `json:"actual"`
+	Reason    string `json:"reason"`
+}
+
+// ReadonlyFallbackOutsideRole is the Reason of a read-only launch on an Agent that is not one of its role's: none of
+// those enforces read-only on the computer. Preferred and Actual are then names for people.
+const ReadonlyFallbackOutsideRole = "role_cannot_enforce_readonly"
+
 // ResolvedLaunchWire is the single persisted and preflight-reused snapshot of launch.ResolvedLaunch.
 type ResolvedLaunchWire struct {
-	DelegatedReadScopes *DelegatedReadScopes `json:"delegated_read_scopes,omitempty"`
-	Machine             wireids.MachineID    `json:"machine_id"`
-	Runtime             string               `json:"runtime"`
-	Agent               string               `json:"agent,omitempty"`
-	Channel             string               `json:"channel"`
-	Model               string               `json:"model,omitempty"`
-	Effort              string               `json:"effort,omitempty"`
-	WireModel           string               `json:"wire_model,omitempty"`
-	WireEffort          string               `json:"wire_effort,omitempty"`
-	Folded              bool                 `json:"folded,omitempty"`
-	Tier                proto.EdgeTier       `json:"tier,omitempty"`
-	Speed               string               `json:"speed,omitempty"`
-	Host                string               `json:"host,omitempty"`
-	Workdir             string               `json:"workdir,omitempty"`
-	Branch              string               `json:"branch,omitempty"`
-	Capability          string               `json:"capability"`
-	Outbound            string               `json:"outbound"`
-	PlanThen            string               `json:"plan_then,omitempty"`
-	LegacyLauncher      string               `json:"legacy_launcher,omitempty"`
-	LegacyMode          string               `json:"legacy_mode"`
-	ConfiguredMode      string               `json:"configured_mode,omitempty"`
-	ParentMachine       wireids.MachineID    `json:"parent_machine,omitempty"`
-	ParentSession       wireids.SessionID    `json:"parent_session,omitempty"`
-	Todo                string               `json:"todo_id,omitempty"`
-	Preset              string               `json:"preset,omitempty"`
-	RequestedPreset     string               `json:"requested_preset,omitempty"`
-	PresetDisplayName   string               `json:"preset_display_name,omitempty"`
-	ActualModel         string               `json:"actual_model,omitempty"`
-	Sources             LaunchSourcesWire    `json:"sources"`
-	Notices             []LaunchNoticeWire   `json:"notices,omitempty"`
+	DelegatedReadScopes *DelegatedReadScopes       `json:"delegated_read_scopes,omitempty"`
+	BoundaryConstraints *proto.BoundaryConstraints `json:"boundary_constraints,omitempty"`
+	Machine             wireids.MachineID          `json:"machine_id"`
+	Runtime             string                     `json:"runtime"`
+	Agent               string                     `json:"agent,omitempty"`
+	Channel             string                     `json:"channel"`
+	Model               string                     `json:"model,omitempty"`
+	Effort              string                     `json:"effort,omitempty"`
+	WireModel           string                     `json:"wire_model,omitempty"`
+	WireEffort          string                     `json:"wire_effort,omitempty"`
+	Folded              bool                       `json:"folded,omitempty"`
+	Tier                proto.EdgeTier             `json:"tier,omitempty"`
+	Speed               string                     `json:"speed,omitempty"`
+	Host                string                     `json:"host,omitempty"`
+	Workdir             string                     `json:"workdir,omitempty"`
+	Branch              string                     `json:"branch,omitempty"`
+	Capability          string                     `json:"capability"`
+	Outbound            string                     `json:"outbound"`
+	PlanThen            string                     `json:"plan_then,omitempty"`
+	LegacyLauncher      string                     `json:"legacy_launcher,omitempty"`
+	LegacyMode          string                     `json:"legacy_mode"`
+	ConfiguredMode      string                     `json:"configured_mode,omitempty"`
+	ParentMachine       wireids.MachineID          `json:"parent_machine,omitempty"`
+	ParentSession       wireids.SessionID          `json:"parent_session,omitempty"`
+	Todo                string                     `json:"todo_id,omitempty"`
+	Preset              string                     `json:"preset,omitempty"`
+	RequestedPreset     string                     `json:"requested_preset,omitempty"`
+	PresetDisplayName   string                     `json:"preset_display_name,omitempty"`
+	ActualModel         string                     `json:"actual_model,omitempty"`
+	ReadonlyFallback    *ReadonlyFallbackWire      `json:"readonly_fallback,omitempty"`
+	Sources             LaunchSourcesWire          `json:"sources"`
+	Notices             []LaunchNoticeWire         `json:"notices,omitempty"`
+	// ReadonlyMode records the assistant policy at launch resolution. Empty and unknown values retain sandbox enforcement.
+	ReadonlyMode string `json:"readonly_mode,omitempty"`
 }
 
 // TaskCardBody carries a task wake or the launch binding recorded before its session exists.
@@ -229,6 +248,21 @@ func (r ResolvedLaunchWire) EffectiveModel() string {
 		return ""
 	}
 	return r.Model
+}
+
+// EffectiveEffort returns the resolved canonical reasoning effort when explicitly chosen or configured,
+// and empty when the launcher/channel runs its own default or an auto/default placeholder.
+func (r ResolvedLaunchWire) EffectiveEffort() string {
+	if r.Sources.Effort == "launcher_default" {
+		return ""
+	}
+	effort := cmp.Or(strings.TrimSpace(r.Effort), strings.TrimSpace(r.WireEffort))
+	switch strings.ToLower(effort) {
+	case "", "auto", "default":
+		return ""
+	default:
+		return effort
+	}
 }
 
 // PreserveFinePermission restores fine-grained legacy permission_mode (e.g. acceptEdits, auto, default, dontAsk)
@@ -310,6 +344,14 @@ func (r ResolvedLaunchWire) DefaultsInput() LaunchDefaultsInput {
 
 // SameExplicitChoices reports whether r and other agree on every dimension explicitly requested by the caller.
 func (r ResolvedLaunchWire) SameExplicitChoices(other ResolvedLaunchWire) bool {
+	return r.SameExplicitChoicesForModel(other, "")
+}
+
+// SameExplicitChoicesForModel reports whether r and other agree on every dimension explicitly requested by the caller.
+// For Claude launches, a tier alias (opus, sonnet, haiku, fable) resolving to or from a concrete Claude model of the
+// same tier — or refreshing to another concrete model of that same tier when requestedModel is that alias — is treated
+// as the same choice as long as the [1m] context-window marker matches.
+func (r ResolvedLaunchWire) SameExplicitChoicesForModel(other ResolvedLaunchWire, requestedModel string) bool {
 	if proto.IsAgyAccountLauncher(r.LegacyLauncher) && (r.Machine != other.Machine || r.LegacyLauncher != other.LegacyLauncher) {
 		return false
 	}
@@ -329,7 +371,7 @@ func (r ResolvedLaunchWire) SameExplicitChoices(other ResolvedLaunchWire) bool {
 	if r.Sources.Channel == "explicit" && r.Channel != other.Channel && !standIn && !(sameLegacy && (r.Runtime == "unknown" || other.Runtime == "unknown")) {
 		return false
 	}
-	if r.Sources.Model == "explicit" && r.Model != other.Model {
+	if r.Sources.Model == "explicit" && !sameExplicitResolvedModel(r, other, requestedModel) {
 		return false
 	}
 	if r.Sources.Effort == "explicit" && r.Effort != other.Effort {
@@ -341,9 +383,117 @@ func (r ResolvedLaunchWire) SameExplicitChoices(other ResolvedLaunchWire) bool {
 	return true
 }
 
+func sameExplicitResolvedModel(r, other ResolvedLaunchWire, requestedModel string) bool {
+	if r.Model == other.Model {
+		return true
+	}
+	if r.Runtime != "claude" || other.Runtime != "claude" {
+		return false
+	}
+	if hasOneMillionMarker(cmp.Or(r.WireModel, r.Model)) != hasOneMillionMarker(cmp.Or(other.WireModel, other.Model)) {
+		return false
+	}
+	rTier := claudeTierAliasBase(r.Model)
+	oTier := claudeTierAliasBase(other.Model)
+	if rTier != "" && oTier != "" {
+		return rTier == oTier
+	}
+	if rTier != "" {
+		return claudeModelMatchesTier(other.Model, rTier)
+	}
+	if oTier != "" {
+		return claudeModelMatchesTier(r.Model, oTier)
+	}
+	if reqTier := claudeTierAliasBase(requestedModel); reqTier != "" {
+		return claudeModelMatchesTier(r.Model, reqTier) && claudeModelMatchesTier(other.Model, reqTier)
+	}
+	return false
+}
+
+func hasOneMillionMarker(id string) bool {
+	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(id)), proto.OneMillionSuffix)
+}
+
+func claudeTierAliasBase(id string) string {
+	switch strings.ToLower(proto.TrimModelWindow(strings.TrimSpace(id))) {
+	case "opus":
+		return "opus"
+	case "sonnet":
+		return "sonnet"
+	case "haiku":
+		return "haiku"
+	case "fable":
+		return "fable"
+	default:
+		return ""
+	}
+}
+
+func claudeModelMatchesTier(model, tier string) bool {
+	base := strings.ToLower(proto.TrimModelWindow(strings.TrimSpace(model)))
+	if idx := strings.LastIndex(base, "/"); idx >= 0 {
+		base = base[idx+1:]
+	}
+	if base == "" {
+		return false
+	}
+	if base == tier {
+		return true
+	}
+	if !strings.HasPrefix(base, "claude") && !strings.HasPrefix(base, tier) {
+		return false
+	}
+	tokens := strings.FieldsFunc(base, func(r rune) bool {
+		return r == '-' || r == '_' || r == '.' || r == ' '
+	})
+	matched := false
+	for _, tok := range tokens {
+		if tok == "opusplan" {
+			return false
+		}
+		if tok == tier || (strings.HasPrefix(tok, tier) && len(tok) > len(tier) && tok[len(tier)] >= '0' && tok[len(tier)] <= '9') {
+			matched = true
+			continue
+		}
+		if tok == "opus" || tok == "sonnet" || tok == "haiku" || tok == "fable" {
+			return false
+		}
+	}
+	return matched
+}
+
+// WithReadonlyMode records the assistant policy without changing the other resolved choices.
+func (r ResolvedLaunchWire) WithReadonlyMode(mode string) ResolvedLaunchWire {
+	r.ReadonlyMode = mode
+	return r
+}
+
+// PromptOnlyReadonly reports whether a read-only Claude Code or Codex launch explicitly uses instructions alone.
+// Other read-only launches require hard protection.
+func (r ResolvedLaunchWire) PromptOnlyReadonly() bool {
+	return r.Capability == "readonly" && r.ReadonlyMode == "prompt" && (r.Runtime == "claude" || r.Runtime == "codex")
+}
+
+// EnforcesReadonly reports whether the resolved readonly capability requires the node's hard dispatch guard.
+func (r ResolvedLaunchWire) EnforcesReadonly() bool {
+	return r.Capability == "readonly" && !r.PromptOnlyReadonly()
+}
+
+// TaskEnforcesReadonly keeps a missing resolved snapshot fail closed and shares launch and card policy.
+func TaskEnforcesReadonly(readonly bool, r *ResolvedLaunchWire) bool {
+	return readonly && (r == nil || r.EnforcesReadonly())
+}
+
 // ApplyToParams writes r onto node session.start params (exec turn + legacy compat fields)
 // and returns the effective legacy launcher name for fingerprint stamping.
 func (r ResolvedLaunchWire) ApplyToParams(params map[string]any, modeSupported bool) string {
+	// The legacy permission mode does not express the capability: a readonly Claude task may deliberately start in
+	// bypassPermissions while the hub still holds a readonly ceiling. Clear stale markers before resumes too.
+	if r.EnforcesReadonly() {
+		params["enforce_readonly"] = true
+	} else {
+		delete(params, "enforce_readonly")
+	}
 	if resume, _ := params["resume_session_id"].(string); resume != "" {
 		if r.Runtime != "" {
 			params["exec"] = proto.ExecTurn{Spec: r.ExecSpec()}
@@ -381,14 +531,6 @@ func (r ResolvedLaunchWire) ApplyToParams(params map[string]any, modeSupported b
 			params["permission_mode"] = r.LegacyMode
 		}
 	}
-	// The legacy permission mode does not express the capability: a readonly Claude task may deliberately start in
-	// bypassPermissions while the hub still holds a readonly ceiling. This independent boolean reaches the node's
-	// pre-execution hook and is never inferred from the mode (Y1).
-	if r.Capability == "readonly" {
-		params["enforce_readonly"] = true
-	} else {
-		delete(params, "enforce_readonly")
-	}
 	if r.Workdir != "" {
 		if _, set := params["cwd"]; !set {
 			params["cwd"] = r.Workdir
@@ -420,6 +562,9 @@ type LaunchRefusalError struct {
 	Launcher  string            `json:"launcher,omitempty"`
 	Available []string          `json:"available,omitempty"`
 	Cause     error             `json:"-"`
+	// RecheckLaunchers identifies successor candidates on this machine only.
+	// Launcher separately authorizes placement recovery on other machines.
+	RecheckLaunchers []string `json:"-"`
 }
 
 func (e *LaunchRefusalError) Error() string { return e.Message }

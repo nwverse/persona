@@ -1,3 +1,5 @@
+//go:build !node_shard || node_agy
+
 package node
 
 import (
@@ -13,138 +15,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-func TestAgyPresenceConversation(t *testing.T) {
-	lock := func(id string) string { return "/home/u/.gemini/antigravity-cli/presence/" + id + ".lock" }
-	for _, tc := range []struct {
-		name  string
-		files []string
-		want  string
-	}{
-		{"one", []string{"/dev/null", lock(agyTestID), "socket:[1]"}, agyTestID},
-		{"same twice", []string{lock(agyTestID), lock(agyTestID)}, agyTestID},
-		{"two conversations", []string{lock(agyTestID), lock(agyOtherTestID)}, ""},
-		{"not a presence dir", []string{"/tmp/other/" + agyTestID + ".lock"}, ""},
-		{"not a conversation", []string{lock("settings")}, ""},
-		{"none", nil, ""},
-	} {
-		if got := agyPresenceConversation(tc.files); got != tc.want {
-			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
-		}
-	}
-}
-
-func TestProcLocksHasDevIno(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		table string
-		major uint32
-		minor uint32
-		ino   uint64
-		want  bool
-	}{
-		{
-			name:  "matching FLOCK ADVISORY WRITE",
-			table: "1: FLOCK  ADVISORY  WRITE 12345 08:01:67890 0 EOF\n",
-			major: 8, minor: 1, ino: 67890, want: true,
-		},
-		{
-			name:  "matching hex major and minor lowercase",
-			table: "8: FLOCK  ADVISORY  WRITE 9 00:2c:3445397 0 EOF\n",
-			major: 0, minor: 0x2c, ino: 3445397, want: true,
-		},
-		{
-			name:  "matching uppercase hex and large major/minor and 64-bit inode",
-			table: "42: FLOCK  ADVISORY  WRITE 0 103:10A0B1:9007199254740993 0 EOF\n",
-			major: 0x103, minor: 0x10a0b1, ino: 9007199254740993, want: true,
-		},
-		{
-			name:  "matching MANDATORY FLOCK WRITE with tabs and CRLF",
-			table: "7:\tFLOCK\tMANDATORY\tWRITE\t88\tfe:0f:123456\t0\tEOF\r\n",
-			major: 0xfe, minor: 0x0f, ino: 123456, want: true,
-		},
-		{
-			name: "match on later line after unrelated entries",
-			table: "1: POSIX  ADVISORY  WRITE 100 08:01:67890 0 EOF\n" +
-				"2: FLOCK  ADVISORY  READ  101 08:01:67890 0 EOF\n" +
-				"3: -> FLOCK  ADVISORY  WRITE 102 08:01:67890 0 EOF\n" +
-				"4: FLOCK  ADVISORY  WRITE 103 08:01:67890 0 EOF\n",
-			major: 8, minor: 1, ino: 67890, want: true,
-		},
-		{
-			name:  "waiter line with arrow does not hold lock",
-			table: "8: -> FLOCK  ADVISORY  WRITE 12 00:2c:3445397 0 EOF\n",
-			major: 0, minor: 0x2c, ino: 3445397, want: false,
-		},
-		{
-			name:  "shared FLOCK READ does not match",
-			table: "1: FLOCK  ADVISORY  READ  12345 08:01:67890 0 EOF\n",
-			major: 8, minor: 1, ino: 67890, want: false,
-		},
-		{
-			name:  "POSIX lock does not match",
-			table: "1: POSIX  ADVISORY  WRITE 12345 08:01:67890 0 EOF\n",
-			major: 8, minor: 1, ino: 67890, want: false,
-		},
-		{
-			name:  "OFDLCK does not match",
-			table: "1: OFDLCK ADVISORY  WRITE -1 08:01:67890 0 EOF\n",
-			major: 8, minor: 1, ino: 67890, want: false,
-		},
-		{
-			name:  "LEASE does not match",
-			table: "1: LEASE  ACTIVE    WRITE 12345 08:01:67890 0 EOF\n",
-			major: 8, minor: 1, ino: 67890, want: false,
-		},
-		{
-			name:  "wrong major",
-			table: "1: FLOCK  ADVISORY  WRITE 12345 09:01:67890 0 EOF\n",
-			major: 8, minor: 1, ino: 67890, want: false,
-		},
-		{
-			name:  "wrong minor",
-			table: "1: FLOCK  ADVISORY  WRITE 12345 08:02:67890 0 EOF\n",
-			major: 8, minor: 1, ino: 67890, want: false,
-		},
-		{
-			name:  "wrong inode",
-			table: "1: FLOCK  ADVISORY  WRITE 12345 08:01:67891 0 EOF\n",
-			major: 8, minor: 1, ino: 67890, want: false,
-		},
-		{
-			name:  "empty table",
-			table: "",
-			major: 8, minor: 1, ino: 67890, want: false,
-		},
-		{
-			name: "malformed and truncated lines ignored",
-			table: "\n" +
-				"garbage line\n" +
-				": FLOCK ADVISORY WRITE 1 08:01:67890 0 EOF\n" +
-				"abc: FLOCK ADVISORY WRITE 1 08:01:67890 0 EOF\n" +
-				"1: FLOCK ADVISORY WRITE notpid 08:01:67890 0 EOF\n" +
-				"1: FLOCK ADVISORY WRITE 1 08:01:67890\n" +
-				"1: FLOCK ADVISORY WRITE 1 08:01:67890 0\n" +
-				"1: FLOCK ADVISORY WRITE 1 08:01 0 EOF\n" +
-				"1: FLOCK ADVISORY WRITE 1 zz:01:67890 0 EOF\n" +
-				"1: FLOCK ADVISORY WRITE 1 08:01:notino 0 EOF\n",
-			major: 8, minor: 1, ino: 67890, want: false,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := procLocksHasDevIno([]byte(tc.table), tc.major, tc.minor, tc.ino); got != tc.want {
-				t.Fatalf("procLocksHasDevIno(%q, %d, %d, %d) = %v, want %v", tc.table, tc.major, tc.minor, tc.ino, got, tc.want)
-			}
-			// The sweep's one read of the table agrees (#21257).
-			if got := procLocksHeld([]byte(tc.table))[lockedFile{tc.major, tc.minor, tc.ino}]; got != tc.want {
-				t.Fatalf("procLocksHeld(%q) has %d:%d:%d = %v, want %v", tc.table, tc.major, tc.minor, tc.ino, got, tc.want)
-			}
-		})
-	}
-}
 
 func writeAgyPresenceFile(t *testing.T, dir, id string) string {
 	t.Helper()
@@ -173,74 +48,6 @@ func writeAgyTranscriptAt(t *testing.T, dir, id, rel string, mtime time.Time) st
 	return p
 }
 
-func withAgyPresenceHooks(t *testing.T, probe func(string) agyLockState, clock func() time.Time) {
-	t.Helper()
-	oldProbe, oldNow := agyPresenceLockProbe, agyPresenceNow
-	if probe != nil {
-		agyPresenceLockProbe = probe
-	}
-	if clock != nil {
-		agyPresenceNow = clock
-	}
-	t.Cleanup(func() {
-		agyPresenceLockProbe = oldProbe
-		agyPresenceNow = oldNow
-	})
-}
-
-func TestAgyPresenceHeldFallback(t *testing.T) {
-	dir := t.TempDir()
-	now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
-
-	state := agyLockMissing
-	withAgyPresenceHooks(t, func(string) agyLockState { return state }, func() time.Time { return now })
-
-	// No presence file: never held even when the transcript was just written.
-	writeAgyTranscriptAt(t, dir, agyTestID, agyTranscriptPath, now.Add(-5*time.Second))
-	if agyPresenceHeld(dir, agyTestID) {
-		t.Fatal("missing presence file read as held")
-	}
-
-	// Lock table explicitly says held: held even with no transcript.
-	state = agyLockHeld
-	if !agyPresenceHeld(dir, agyOtherTestID) {
-		t.Fatal("lock-table held state read as free")
-	}
-
-	// Lock table explicitly says free: NOT held even when transcript was just written.
-	state = agyLockFree
-	if agyPresenceHeld(dir, agyTestID) {
-		t.Fatal("lock-table free state fell back to transcript mtime")
-	}
-
-	// Unknown lock state (non-Linux or unreadable /proc/locks): falls back to recent transcript writes.
-	state = agyLockUnknown
-	if agyPresenceHeld(dir, agyOtherTestID) {
-		t.Fatal("presence file without transcript read as held")
-	}
-	if !agyPresenceHeld(dir, agyTestID) {
-		t.Fatal("presence file with recent transcript.jsonl write read as free")
-	}
-
-	// Exact active-window boundary (60s): quiet again.
-	writeAgyTranscriptAt(t, dir, agyTestID, agyTranscriptPath, now.Add(-agyPresenceActiveWindow))
-	if agyPresenceHeld(dir, agyTestID) {
-		t.Fatal("stale transcript at active-window boundary read as held")
-	}
-
-	// Recent transcript_full.jsonl takes precedence over an older transcript.jsonl.
-	writeAgyTranscriptAt(t, dir, agyTestID, agyFullTranscriptPath, now.Add(-10*time.Second))
-	if !agyPresenceHeld(dir, agyTestID) {
-		t.Fatal("presence file with recent transcript_full.jsonl write read as free")
-	}
-
-	// Both stale: not held.
-	writeAgyTranscriptAt(t, dir, agyTestID, agyFullTranscriptPath, now.Add(-2*time.Minute))
-	if agyPresenceHeld(dir, agyTestID) {
-		t.Fatal("stale transcripts read as held")
-	}
-}
-
 // A herdr-core terminal running agy is an agy pane whose conversation is the presence lock its agy holds (#13603).
 func TestHerdrCoreAgyTerminal(t *testing.T) {
 	old := agyPresenceOf
@@ -255,7 +62,7 @@ func TestHerdrCoreAgyTerminal(t *testing.T) {
 	byStatus := herdrcore.Terminal{Address: "t51", Cwd: "/w", Status: &herdrcore.Status{App: "antigravity", State: "done"},
 		Foreground: &herdrcore.Foreground{Pid: 42, Name: "agy", Argv: []string{"agy"}}}
 	a := fromTerminal(byStatus)
-	if a.Agent != agyAgent || a.AgentStatus != proto.StatusDone || reportedAgyConversation(a) != agyTestID {
+	if a.Agent != agyAgent || a.AgentStatus != proto.StatusDone || panebind.ReportedConversation(a) != agyTestID {
 		t.Fatalf("status antigravity: %+v session %+v", a, a.AgentSession)
 	}
 	byProgram := herdrcore.Terminal{Address: "t52", Cwd: "/w", Foreground: &herdrcore.Foreground{Pid: 7, Argv: []string{"/usr/local/bin/agy"}}}
@@ -270,13 +77,8 @@ func TestHerdrCoreAgyTerminal(t *testing.T) {
 
 	n, _, _ := herdrNode(t)
 	id := otherSession(a)
-	n.mu.Lock()
-	n.agents[id] = a
-	if n.hostAgents == nil {
-		n.hostAgents = map[string][]host.Agent{}
-	}
-	n.hostAgents[host.HerdrCore] = []host.Agent{a}
-	n.mu.Unlock()
+	seedLiveAgent(n, id, a)
+	seedHostAnswer(n, host.HerdrCore, 1, []host.Agent{a}, nil)
 	if got := n.agyConversation(id, a.PaneID); got != agyTestID {
 		t.Fatalf("herdr-core pane conversation %q, want %q", got, agyTestID)
 	}
@@ -305,6 +107,22 @@ func TestAgyCompanionRowCallsGoToItsPane(t *testing.T) {
 	}
 	if pane, _, held := n.agyOpenCall("session.items", acpRow); held || pane != "" {
 		t.Fatal("a read of the companion's row was taken from the companion")
+	}
+}
+
+// A message addressed to one conversation is refused, with nothing typed, when the pane has another one open.
+func TestAgyPaneSendRefusesAnotherConversationsEcho(t *testing.T) {
+	n, f, home := herdrNode(t)
+	seedAgents(t, n, f, agyTestAgent(agyTestPane, home, agyTestID))
+	stubAgyNativePrompt(t, n, f, agyTestPane, agyTestID)
+	a, ok := n.agent(agyTestRow)
+	if !ok {
+		t.Fatal("pane agent missing")
+	}
+	_, err, handled := n.workAgentCalls(context.Background(), "session.send", agyTestRow, a, json.RawMessage(`{"text":"hello"}`),
+		paneMessage{Text: "hello", EchoSession: agyAgent + "-" + agyOtherTestID})
+	if !handled || refusalCode(err) != proto.CodeStaleRoute || len(f.trace("agent.prompt")) != 0 {
+		t.Fatalf("handled=%v err=%v prompts=%v", handled, err, f.trace("agent.prompt"))
 	}
 }
 
@@ -453,16 +271,11 @@ func TestAgyPresenceFallbackAllowsCompanionOwnWork(t *testing.T) {
 
 	n.runtimes = newRuntimeRegistry()
 	companion := n.runtimes.add(nodePeer)
-	companion.ready = true
-	companion.hello = runtimeHello{
-		Runtime: agyAgent,
-		Agent:   agyAgent,
-		Name:    "Antigravity",
+	hello := runtimeHello{Runtime: agyAgent, Agent: agyAgent, Name: "Antigravity"}
+	hello.Caps.Send, hello.Caps.Interrupt, hello.Caps.Rewind, hello.Caps.Fork = true, true, true, true
+	if _, _, err := n.runtimes.registerHello(companion, hello, nil, nil); err != nil {
+		t.Fatal(err)
 	}
-	companion.hello.Caps.Send = true
-	companion.hello.Caps.Interrupt = true
-	companion.hello.Caps.Rewind = true
-	companion.hello.Caps.Fork = true
 	n.runtimes.setSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusIdle}})
 
 	// 1. A failed companion call must not mask a subsequent external write.
@@ -523,7 +336,7 @@ func TestAgyPresenceFallbackAllowsCompanionOwnWork(t *testing.T) {
 	if _, err := request(t, n, "session.interrupt", map[string]any{"session_id": acpRow}); err != nil {
 		t.Fatalf("unsettled interrupt refused: %v", err)
 	}
-	setNow(getNow().Add(agyExportSettleWindow + 5*time.Second))
+	setNow(getNow().Add(panebind.ExportSettleWindow + 5*time.Second))
 	writeAgyTranscriptAt(t, dir, agyTestID, agyFullTranscriptPath, getNow())
 	mu.Lock()
 	interruptResult = map[string]any{"ok": true, "settled": true}
@@ -533,7 +346,7 @@ func TestAgyPresenceFallbackAllowsCompanionOwnWork(t *testing.T) {
 	}
 
 	// 5. After settled interrupt + 15s export settle window, an external terminal agy write IS refused.
-	setNow(getNow().Add(agyExportSettleWindow + 2*time.Second))
+	setNow(getNow().Add(panebind.ExportSettleWindow + 2*time.Second))
 	writeAgyTranscriptAt(t, dir, agyTestID, agyFullTranscriptPath, getNow())
 	setNow(getNow().Add(time.Second))
 	if _, err := request(t, n, "session.send", map[string]any{"session_id": acpRow, "text": "External", "client_msg_id": "m3"}); refusalCode(err) != codeAgyInTerminal {
@@ -564,7 +377,7 @@ func TestAgyPresenceFallbackAllowsCompanionOwnWork(t *testing.T) {
 	n.runtimes.setSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusWorking}})
 	newSend(nil, false)
 	oldInterrupt(nil, true)
-	setNow(getNow().Add(agyExportSettleWindow + 5*time.Second))
+	setNow(getNow().Add(panebind.ExportSettleWindow + 5*time.Second))
 	writeAgyTranscriptAt(t, dir, agyTestID, agyFullTranscriptPath, getNow())
 	if _, _, held := n.agyOpenCall("session.send", acpRow); held {
 		t.Fatal("stale settled interrupt cleared a newer active companion turn")
@@ -572,7 +385,7 @@ func TestAgyPresenceFallbackAllowsCompanionOwnWork(t *testing.T) {
 
 	// 8. Companion disconnect while a turn is active clears active state (never stuck active).
 	n.runtimes.remove(companion)
-	setNow(getNow().Add(agyExportSettleWindow + 2*time.Second))
+	setNow(getNow().Add(panebind.ExportSettleWindow + 2*time.Second))
 	writeAgyTranscriptAt(t, dir, agyTestID, agyFullTranscriptPath, getNow())
 	if _, _, held := n.agyOpenCall("session.send", acpRow); !held {
 		t.Fatal("external write after companion disconnect was not refused")
@@ -693,7 +506,7 @@ func TestOrcaAgyPanePresenceMergesCompanionRow(t *testing.T) {
 			args += fmt.Sprintf("%d S+ 01:00 agy\n", pid)
 			env += fmt.Sprintf("%d agy ORCA_PANE_KEY=%s\n", pid, pane)
 		}
-		procs.set(pane, parseOrcaPSEnv(env, parseOrcaPSArgs(args, time.Now()), nil)[pane]...)
+		procs.set(pane, orca.ParsePSEnv(env, orca.ParsePSArgs(args, time.Now()), nil)[pane]...)
 	}
 	setProcesses(4242)
 	paneRow := otherSession(host.Agent{Agent: agyAgent, PaneID: paneID})

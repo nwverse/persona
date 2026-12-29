@@ -11,9 +11,30 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+func TestQueuedLeaderDecisionFreshness(t *testing.T) {
+	s, f, task := newSupervisedService(t)
+	waitsForReview(t, s, f, task.ID, "Choose a rollout")
+	reviewTask(t, s, task.ID, rolloutDecision())
+	settleService(t, s)
+	before := len(f.noticesTo("conv1"))
+	decision := superviseSignal{Todo: task.ID, Kind: sigEscalated, To: "conv1", DecisionAskedAt: askOf(s, task.ID).AskedAt}
+	stuck := superviseSignal{Todo: task.ID, Kind: sigLeaderStuck, To: "conv1", Key: "stuck"}
+	msg := digestRelayMsg([]superviseSignal{decision, stuck}, time.Now())
+	failSupervisionIf(t, s.queueRelay("conv1", msg) != 1, "decision did not enter the queue")
+	acceptancetest.Edit(s.accept, task.ID, func(a *acceptance.Ask) { a.AcceptedAt = time.Now() })
+	drainQueuedDigest(t, s, f)
+	failSupervisionIf(t, s.queuedFor("conv1") != 0, "completed decision still queued")
+	got := f.noticesTo("conv1")[before:]
+	if len(got) != 1 || !strings.Contains(got[0], "signal=leader_stuck") || strings.Contains(got[0], "signal=escalated") {
+		t.Fatalf("expected only the stuck leader to wake Main: %q", got)
+	}
+}
 
 func TestQueuedRoutineSignalsStayQuietWhenTaskWaitsForUser(t *testing.T) {
 	s, f, tasks := queuedDigestFixture(t, "Waiting for owner", "Still active")
@@ -301,6 +322,13 @@ func TestQueuedDigestUncertainDeliveryKeepsIdentity(t *testing.T) {
 
 func TestQueuedDigestDoesNotRememberDrainedSignals(t *testing.T) {
 	s, f, _ := queuedDigestFixture(t, "Reviewed example")
+	s.relays.mu.Lock()
+	markSending(&s.relays, "conv1")
+	s.relays.mu.Unlock()
+	failSupervisionIf(t, len(s.queuedDigestSignals("conv1")) != 0, "signals on their way could go into a later digest too")
+	s.relays.mu.Lock()
+	s.relays.sending.Release("conv1")
+	s.relays.mu.Unlock()
 	drainQueuedDigest(t, s, f)
 	failSupervisionIf(t, len(s.queuedDigestSignals("conv1")) != 0, "already delivered signals could be merged into a later digest")
 }

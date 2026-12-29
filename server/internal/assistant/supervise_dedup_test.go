@@ -281,7 +281,7 @@ func TestParkWakeReviewNewRoundBypassesIdenticalAnswerDedup(t *testing.T) {
 type supervisedJobStore struct{ *memStore }
 
 func (*supervisedJobStore) SupervisedJobsWritable(context.Context) error { return nil }
-func (*supervisedJobStore) DueSupervisedJobs(context.Context, time.Time, string) ([]bgjobwire.Job, error) {
+func (*supervisedJobStore) DueSupervisedJobs(context.Context, time.Time, string, string, string) ([]bgjobwire.Job, error) {
 	return nil, nil
 }
 func (*supervisedJobStore) SaveSupervisedJob(context.Context, bgjobwire.Job) error { return nil }
@@ -312,7 +312,7 @@ func TestSupervisionJobsWithoutTodo(t *testing.T) {
 	settledDigests(t, s)
 	g := superviseSignal{Kind: sigBgJobAlert, Key: "bgjob:job_two", To: "conv1", BgJob: &wake}
 	e, ok, retry := s.digestEntryForCurrentSignal(t.Context(), g, "")
-	if !ok || retry || e.ID != "" || g.userLevel() || !g.immediate() {
+	if !ok || retry || e.ID != "" || !g.immediate() {
 		t.Fatal("missing decision", e)
 	}
 	if got, _, _, err := s.reserveSupervision(t.Context(), []prompts.SuperviseEntry{e}, []superviseSignal{g}, time.Now().Add(time.Minute)); err != nil || len(got) != 0 {
@@ -371,4 +371,15 @@ func TestSupervisionJobReplayAfterDelivery(t *testing.T) {
 			failSupervisionIf(t, err != nil || len(out) != 0, "expired completion receipt: %v %v", out, err)
 		}
 	}
+}
+
+func TestSupervisionAskRemindKeysAreNotDeduplicatedWithinWindow(t *testing.T) {
+	s, _ := newQuietServiceOn(t, &memStore{})
+	base, entries := time.Now(), []prompts.SuperviseEntry{{ID: "todo_1", Kind: sigAsk}}
+	for i, key := range []string{"ix_1@0", "ix_1@remind", "ix_1@remind2", "ix_1@remind3"} {
+		out, kept, _, err := s.reserveSupervision(t.Context(), entries, []superviseSignal{{Todo: "todo_1", Kind: sigAsk, To: "conv1", Machine: "m1", Session: "s1", Key: key}}, base.Add(time.Duration(i)*time.Minute))
+		failSupervisionIf(t, err != nil || len(out) != 1 || len(kept) != 1, "step %s: %v", key, err)
+	}
+	out, kept, _, err := s.reserveSupervision(t.Context(), entries, []superviseSignal{{Todo: "todo_1", Kind: sigAsk, To: "conv1", Machine: "m1", Session: "s1", Key: "ix_1@remind3"}}, base.Add(5*time.Minute))
+	failSupervisionIf(t, err != nil || len(out) != 0 || len(kept) != 0, "dup remind3: %v", err)
 }

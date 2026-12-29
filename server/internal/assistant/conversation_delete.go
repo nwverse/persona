@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"slices"
 	"sort"
@@ -14,9 +15,14 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
+	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
+	"github.com/nwverse/persona/server/internal/assistant/reconcile"
+	"github.com/nwverse/persona/server/internal/assistant/searchindex"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -67,7 +73,7 @@ func (s *Service) loadDeletedConversations(ctx context.Context) error {
 	}
 	rows := map[string]deletedConversation{}
 	if st != nil {
-		if _, err := st.Setting(ctx, deletedConversationsKey, &rows); err != nil {
+		if _, err := st.Setting(bgDeletionReadCtx(ctx), deletedConversationsKey, &rows); err != nil {
 			return err
 		}
 	}
@@ -87,12 +93,24 @@ func (s *Service) loadDeletedConversationsCached(ctx context.Context) error {
 			return nil
 		}
 		if !b.loadedAt.IsZero() {
-			if age := b.clock().Sub(b.loadedAt); age >= 0 && age < deletedConversationsTTL {
+			if age := b.clock().Sub(b.loadedAt); age >= 0 && age < bgDeletionCacheTTL(ctx, deletedConversationsTTL) {
 				return nil
 			}
 		}
 	}
 	return s.loadDeletedConversations(ctx)
+}
+
+// deletedConversationRows returns a copy of the deletion ledger rows, loading or refreshing the cached ledger under
+// its lock. Callers outside this file use it instead of touching the book's lock or map directly.
+func (s *Service) deletedConversationRows(ctx context.Context) ([]deletedConversation, error) {
+	b := &s.deletedConversations
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := s.loadDeletedConversations(ctx); err != nil {
+		return nil, err
+	}
+	return slices.Collect(maps.Values(b.rows)), nil
 }
 
 // deletedConversationsSnapshot returns the cached deletion ledger, loading or
@@ -176,7 +194,7 @@ func (s *Service) conversationDeletedError(ctx context.Context) error {
 }
 
 func (s *Service) conversationAvailable(ctx context.Context, machine, id string) error {
-	if err := checkReservedWebBundleSessions(id); err != nil || id == "" {
+	if err := logicalhistory.CheckReservedWebBundleSessions(id); err != nil || id == "" {
 		return err
 	}
 	_, deleted, err := s.deletedConversation(ctx, machine, id)
@@ -252,7 +270,7 @@ func (s *Service) deletionRows(ctx context.Context, machine string, list []proto
 	list = list[:w]
 	if complete {
 		var missing []deletedConversation
-		d := s.physicalDevices()
+		d := s.logicalHistory().PhysicalDevices()
 		var canonical string
 		if d != nil && machine != "" {
 			canonical = d.Canonical(machine)
@@ -286,50 +304,66 @@ func (s *Service) deletionRows(ctx context.Context, machine string, list []proto
 }
 
 func (s *Service) deleteConversation(ctx context.Context, machine, id string) error {
+	_, err := s.deleteConversationWithOptions(ctx, machine, id, false)
+	return err
+}
+
+func (s *Service) deleteConversationWithOptions(ctx context.Context, machine, id string, endDirection bool) (bool, error) {
 	if s.isLeader(ctx, id) {
-		if err := s.repairDirectionLeaders(ctx); err != nil {
-			return err
+		if err := s.repairDirectionLeaders(ctx); errors.Is(err, settings.ErrProfileConflict) {
+			return false, &rpc.Error{Code: "cleanup_conflict", Message: i18n.T(s.lang(ctx), "extension-status.settings_moved")}
+		} else if err != nil {
+			return false, err
 		}
 	}
 	// Writes still out on a node for it come back first, with no lock held (conversation_inflight.go).
-	s.conversationsOut.drain(ctx, id, conversationDeleteDrain)
+	s.conversationGuard.drain(ctx, id, conversationDeleteDrain)
 	// Main replacement and sending cannot race the eligibility check and commit.
-	s.main.mu.Lock()
-	defer s.main.mu.Unlock()
-	s.conversationWrites.Lock()
-	defer s.conversationWrites.Unlock()
+	defer s.mainConversation().Hold().Release()
+	defer s.conversationGuard.HoldExclusive()()
 	if !validSessionID(id) || machine == "" {
-		return &rpc.Error{Code: "bad_request", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.invalid")}
+		return false, &rpc.Error{Code: "bad_request", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.invalid")}
 	}
 	if s.devs != nil && !s.devs.Has(machine) {
-		return &rpc.Error{Code: "not_found", Message: i18n.T(s.lang(ctx), "devices-api.unknown_machine")}
+		return false, &rpc.Error{Code: "not_found", Message: i18n.T(s.lang(ctx), "devices-api.unknown_machine")}
 	}
-	if s.devs != nil {
-		machine = s.devs.Canonical(machine)
+	machine, err := s.deletionMachine(machine, id)
+	if err != nil {
+		return false, err // a marker under the wrong id would leave the root and its content behind
 	}
 	if row, ok, err := s.deletedConversation(ctx, machine, id); err != nil {
-		return err
+		return false, err
 	} else if ok {
 		if _, durable := s.store().(durableConversationDeletions); durable {
 			s.refreshDurableConversationDeletion(ctx, machine, id, row)
 		}
-		return s.finishDeletedConversation(ctx, machine, id)
+		return false, s.finishDeletedConversation(ctx, machine, id)
 	}
-	if s.conversationsOut.busy(id) { // a write is still out on a node for it
-		return &rpc.Error{Code: "conversation_busy", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.busy")}
+	if s.conversationGuard.busy(id) { // a write is still out on a node for it
+		return false, &rpc.Error{Code: "conversation_busy", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.busy")}
 	}
 	cfg := s.settings(ctx)
-	if cfg.Main == id || s.isBackground(ctx, id) {
-		return &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.protected")}
+	seat, _ := s.activeSupervisor(ctx, id)
+	isLead := seat.IsDirection() || s.isLeader(ctx, id)
+	isGrouped, err := s.tags.GroupedForDelete(ctx, s, cfg.ConversationGroups, cfg.ConversationTagFilters, id, s.archive().Has(id))
+	if err != nil {
+		return false, err
 	}
-	if seat, _ := s.activeSupervisor(ctx, id); seat.IsDirection() || s.isLeader(ctx, id) {
-		// A lead chat is protected until its direction ends (#11392).
-		// Unpinning only changes where the chat appears.
-		return &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.lead_protected")}
+	if key := convpins.DeleteProtectionKeyForWithGroup(cfg.Main == id || s.isBackground(ctx, id), isLead, convpins.HasPin(cfg.PinnedConversations, id), isGrouped, endDirection); key != "" {
+		return false, &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), key)}
+	}
+	var d direction
+	var loaded bool
+	if endDirection {
+		d, _, loaded = s.directionSnapshot(ctx, id)
+	}
+	endingDirection, canHandBack, err := convpins.PrepareDeleteDirection(endDirection, isLead, loaded, d.Outside != nil, d.EndedAt != nil, s.lang(ctx), errDirectionUnavailable)
+	if err != nil {
+		return false, err
 	}
 	c, found := s.session(ctx, machine, id)
 	if !found || !c.Assistant {
-		return &rpc.Error{Code: "not_found", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.unknown")}
+		return false, &rpc.Error{Code: "not_found", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.unknown")}
 	}
 	if s.fleetOn() {
 		if row, ok := s.decoratedSession(machine, id); ok {
@@ -338,33 +372,93 @@ func (s *Service) deleteConversation(ctx context.Context, machine, id string) er
 	}
 	waiting, readable := s.relayWaitingFor(id)
 	if !readable {
-		return i18n.Err("assistant-conversation_delete.queue_unavailable")
+		return false, i18n.Err("assistant-conversation_delete.queue_unavailable")
 	}
 	if c.Starting || c.Status == proto.StatusWorking || c.Status == proto.StatusBlocked || c.PendingInteractions > 0 || backgroundRunning(c) ||
 		(c.Compaction != nil && c.Compaction.State == proto.CompactionRunning) || len(c.Queued) > 0 || waiting {
-		return &rpc.Error{Code: "conversation_busy", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.busy")}
+		return false, &rpc.Error{Code: "conversation_busy", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.busy")}
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return err
+		return false, err
 	}
-	s.todos.mu.RLock()
-	responsible := false
-	for _, task := range s.todos.todos {
-		if task.DoneAt == nil && !task.Cancelled() && (task.Origin == id || task.Supervision != nil && task.Supervision.Supervisor == id) {
-			responsible = true
-			break
+	visitOpenTodos := func(yield func(origin, supervisor string) bool) {
+		s.todos.mu.RLock()
+		defer s.todos.mu.RUnlock()
+		for _, task := range s.todos.todos {
+			if task.DoneAt == nil && !task.Cancelled() && !yield(task.Origin, supervisorOf(*task)) {
+				return
+			}
 		}
 	}
-	s.todos.mu.RUnlock()
-	if responsible {
-		return &rpc.Error{Code: "conversation_busy", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.tasks_active")}
+	mainReady := canHandBack && cfg.Main != "" && cfg.Main != id && s.transferTarget(ctx, cfg, cfg.Main) == nil
+	blocked, needsHandBack := convpins.DeleteEndTasksPlan(id, cfg.Main, canHandBack, mainReady, visitOpenTodos)
+	if blocked {
+		return false, &rpc.Error{Code: "conversation_busy", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.tasks_active")}
+	}
+	directionEnded, err := convpins.RunDeleteDirectionEnd(id, endingDirection, needsHandBack, s.lang(ctx),
+		func() (bool, error) { r, e := s.editPin(ctx, convpins.EndDirectionForDelete(id)); return r.Ended, e },
+		func() bool { seat, _ := s.activeSupervisor(ctx, id); return seat.IsDirection() },
+		func() { s.handBackDirectionTasks(context.WithoutCancel(ctx), id) },
+		visitOpenTodos)
+	if err != nil {
+		return directionEnded, err
 	}
 	row := deletedConversation{Machine: machine, ID: id, Space: spaceOf(c), At: time.Now().UTC()}
 	if err := s.commitConversationDeletion(ctx, row); err != nil {
-		return err
+		return directionEnded, err
 	}
 	s.directionTreeSoon()
-	return s.finishDeletedConversation(ctx, machine, id)
+	return directionEnded, s.finishDeletedConversation(ctx, machine, id)
+}
+
+// searchIndex gets the chat search index on first use, including for a Service a test builds as a literal.
+func (s *Service) searchIndex() *searchindex.Component {
+	if c := s.search.Load(); c != nil {
+		return c
+	}
+	s.search.CompareAndSwap(nil, assembly.NewSearchIndex(s, s, assembly.SearchIndexPorts{
+		ConversationAvailable: s.conversationAvailable,
+		ConversationDeleted: func(ctx context.Context, machine, id string) (bool, error) {
+			_, deleted, err := s.deletedConversation(ctx, machine, id)
+			return deleted, err
+		},
+		Conversations: func(ctx context.Context) ([]proto.Session, string) {
+			return s.conversations(ctx, true, "")
+		},
+		DeletionFence:      func() sync.Locker { return s.conversationGuard.ReadLocker() },
+		DeletionLedger:     s.searchDeletionLedger,
+		LogicalIndexCached: s.logicalHistory().LogicalIndexCached,
+		MachineID: func(ctx context.Context) string {
+			return s.settings(ctx).MachineID
+		},
+		OwnerLines:      s.searchOwnerLines,
+		PhysicalAliases: s.physicalAliases,
+		StoreDurable:    func() bool { return s.todoDB() != nil },
+	}))
+	return s.search.Load()
+}
+
+// searchDeletionLedger reads the cached deleted-conversation rows and each computer's names once. A nil ledger means
+// there are no rows or the snapshot could not be read.
+func (s *Service) searchDeletionLedger(ctx context.Context) func(machine, session string) bool {
+	rows, err := s.deletedConversationsSnapshot(ctx)
+	if err != nil || len(rows) == 0 {
+		return nil
+	}
+	aliasesByMachine := map[string][]string{}
+	return func(machine, session string) bool {
+		aliases, ok := aliasesByMachine[machine]
+		if !ok {
+			aliases = s.physicalAliases(machine)
+			aliasesByMachine[machine] = aliases
+		}
+		for _, alias := range aliases {
+			if _, found := lookupRuntimeListID(rows, alias, session); found {
+				return true
+			}
+		}
+		return false
+	}
 }
 
 // finishDeletedConversation is what a deletion takes along once its tombstone is committed: the conversation's chat
@@ -373,7 +467,7 @@ func (s *Service) finishDeletedConversation(ctx context.Context, machine, id str
 	if err := s.supervisors(ctx).EndSpaceConversation(ctx, id, "deleted"); err != nil {
 		return err
 	}
-	if pins := slices.Clone(s.settings(ctx).PinnedConversations); convpins.DropPin(&pins, id) { // no pin: profile and cache stay as they are
+	if pins, placed := slices.Clone(s.settings(ctx).PinnedConversations), slices.Clone(s.settings(ctx).AgentConversations); convpins.DropPin(&pins, id) || convpins.DropPlacement(&placed, id) { // no pin/placement: profile and cache stay as they are
 		if _, err := s.editPin(ctx, convpins.Cleanup(id)); errors.Is(err, settings.ErrProfileConflict) {
 			return &rpc.Error{Code: "cleanup_conflict", Message: i18n.T(s.lang(ctx), "extension-status.settings_moved")}
 		} else if err != nil {
@@ -382,9 +476,9 @@ func (s *Service) finishDeletedConversation(ctx context.Context, machine, id str
 	}
 	s.invalidateSpaceCatalog()
 	s.clearConversationOriginDevice(id)
-	s.logicalChanged()
+	s.logicalHistory().ConversationDeleted(machine, id)
 	s.historyWake()
-	if err := errors.Join(s.searchIndex().Drop(ctx, machine, id), s.ownerWords().DropConversation(ctx, machine, id)); err != nil {
+	if err := errors.Join(s.searchIndex().Drop(ctx, machine, id), s.ownerWords().DropConversation(ctx, machine, id), s.startingAssistants.Profiles().ForgetSession(ctx, s.store(), id, s.canonical(machine))); err != nil {
 		return err
 	}
 	// A deleted conversation takes its user-defined tags and direction filing with it; a missing record is fine.
@@ -401,13 +495,19 @@ func (s *Service) finishDeletedConversation(ctx context.Context, machine, id str
 	return nil
 }
 
-// A pin racing with deletion must either protect this chat or see its tombstone.
+// A pin or sidebar group racing with deletion must either protect this chat or see its tombstone.
 func (s *Service) commitConversationDeletion(ctx context.Context, row deletedConversation) error {
 	s.prefs.change.Lock()
 	defer s.prefs.change.Unlock()
 	machine, id := row.Machine, row.ID
-	if s.isLeader(ctx, id) {
-		return &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.lead_protected")}
+	cfg := s.settings(ctx)
+	isLead := s.isLeader(ctx, id)
+	isGrouped, err := s.tags.GroupedForDelete(ctx, s, cfg.ConversationGroups, cfg.ConversationTagFilters, id, s.archive().Has(id))
+	if err != nil {
+		return err
+	}
+	if key := convpins.DeleteProtectionKeyWithGroup(false, isLead, convpins.HasPin(cfg.PinnedConversations, id), isGrouped); key != "" {
+		return &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), key)}
 	}
 	st := s.store()
 	if st == nil {
@@ -451,58 +551,30 @@ func (s *Service) commitConversationDeletion(ctx context.Context, row deletedCon
 	return nil
 }
 
+// deletionMachine is the id conversation id is deleted under: its root's, else the computer's current one.
+func (s *Service) deletionMachine(machine, id string) (string, error) {
+	root, err := s.readRootMachine(s.canonical(machine), id)
+	if err != nil {
+		s.logf("delete conversation %s/%s: read its root: %v", machine, short(id), err)
+		return "", i18n.Err("assistant-conversation_delete.err_unreadable")
+	}
+	return root, nil
+}
+
 func (s *Service) conversationDeleteRoutes() {
-	s.handle(assistantwire.ConversationDeletePreviewRoute, func(w http.ResponseWriter, r *http.Request) {
-		if !fullRole(r) {
-			apierr.Write(w, http.StatusForbidden, i18n.Err("http-status.forbidden"))
-			return
-		}
-		id, machine := r.PathValue("id"), r.URL.Query().Get("machine_id")
-		if !validSessionID(id) || machine == "" {
-			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-conversation_delete.invalid"))
-			return
-		}
+	convpins.ConversationDeleteRoutes(s.handle, validSessionID, func(ctx context.Context, machine, id string) (int, error) {
 		st, ok := s.store().(interface {
 			CountConversationAssistantPages(context.Context, string, string) (int, error)
 		})
 		if !ok {
-			apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
-			return
+			return 0, convpins.ErrUnavailable
 		}
-		count, err := st.CountConversationAssistantPages(r.Context(), s.canonical(machine), id)
+		machine, err := s.deletionMachine(machine, id) // as deleteConversation counts them
 		if err != nil {
-			apierr.Call(w, err)
-			return
+			return 0, err
 		}
-		apierr.WriteJSON(w, map[string]int{"dashboard_count": count})
-	})
-	s.handle("DELETE /api/v1/assistant/conversations/{id}", func(w http.ResponseWriter, r *http.Request) {
-		if !fullRole(r) {
-			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-model_pick.err_role"))
-			return
-		}
-		var in struct {
-			Machine string `json:"machine_id"`
-		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil {
-			apierr.Write(w, 400, err)
-			return
-		}
-		if err := s.deleteConversation(r.Context(), in.Machine, r.PathValue("id")); err != nil {
-			var re *rpc.Error
-			if errors.As(err, &re) && (re.Code == "bad_request" || re.Code == "not_found") {
-				status := http.StatusBadRequest
-				if re.Code == "not_found" {
-					status = http.StatusNotFound
-				}
-				apierr.WriteCode(w, status, re.Code, err)
-			} else {
-				apierr.Call(w, err)
-			}
-			return
-		}
-		apierr.WriteJSON(w, map[string]any{"ok": true, "deleted": true})
-	})
+		return st.CountConversationAssistantPages(ctx, machine, id)
+	}, s.deleteConversationWithOptions)
 }
 
 // Guard every conversation route, including feeds and view actions. A delete
@@ -523,13 +595,7 @@ func (s *Service) deletedConversationRequest(r *http.Request) error {
 	return s.conversationIDAvailable(r.Context(), id)
 }
 
-func conversationContentEvent(kind string) bool {
-	switch kind {
-	case string(assistantwire.FeedItemChanged), string(assistantwire.ConversationTopicsChanged), "assistant_view", "assistant_view_action", "assistant_view_block":
-		return true
-	}
-	return false
-}
+func conversationContentEvent(kind string) bool { return reconcile.ConversationContentEvent(kind) }
 
 func (s *Service) conversationIDAvailable(ctx context.Context, id string) error {
 	b := &s.deletedConversations
@@ -577,7 +643,7 @@ func conversationWrite(method string) bool {
 		return true
 	}
 	switch method {
-	case "assistant.send", "session.send", DeviceSessionSendOnce, "session.start", "session.resume", "session.fork", "session.rewind", assistantwire.DeviceAssistantAnswerAgain, assistantwire.DeviceAssistantResumeTurn, DeviceAssistantCompact:
+	case "assistant.send", "session.send", DeviceSessionSendOnce, "session.start", devicewire.MethodResumeSessionOnce, proto.MethodSessionSendUnseen, "session.resume", "session.fork", "session.rewind", assistantwire.DeviceAssistantAnswerAgain, assistantwire.DeviceAssistantResumeTurn, DeviceAssistantCompact:
 		return true
 	}
 	return false
@@ -590,7 +656,7 @@ func (s *Service) conversationParamsAvailable(ctx context.Context, machine strin
 	if ids == [3]string{} {
 		return nil
 	}
-	if err := checkReservedWebBundleSessions(ids[:]...); err != nil {
+	if err := logicalhistory.CheckReservedWebBundleSessions(ids[:]...); err != nil {
 		return err
 	}
 	var err error

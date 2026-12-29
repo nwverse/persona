@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/testkit"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/orcart"
@@ -48,12 +50,7 @@ func orcaCodexNode(t *testing.T, launcher string) (*Node, *orcarttest.Fake, *fak
 	// (notRunningRefusal); the node has no record of opening it, so the resume opens a new terminal (keptPane).
 	o.SetTerminals(orcarttest.Terminal("term_old", "tabOld", "leafOld", "wt-proj", cwd, "refs/heads/main", "zsh", ""))
 	n.state.put(startThread, sessionState{Launcher: launcher, Cwd: cwd, Pane: "orca:tabOld:leafOld", StartedAt: time.Now().Add(-time.Hour)})
-	n.mu.Lock()
-	if n.lastPanes == nil {
-		n.lastPanes = map[string]string{}
-	}
-	n.lastPanes[startThread] = "orca:tabOld:leafOld"
-	n.mu.Unlock()
+	seedLastPanes(n, map[string]string{startThread: "orca:tabOld:leafOld"})
 	return n, o, procs, cwd
 }
 
@@ -88,7 +85,7 @@ func orcaStartFiles(t *testing.T, o *orcarttest.Fake, procs *fakeProcs) func() [
 		files = append(files, f)
 		mu.Unlock()
 		if pane := orcaFakePane(handle); pane != "" {
-			procs.set(pane, orcaProc{pid: 4747, agent: "codex", start: time.Now()})
+			procs.set(pane, orca.NewProc(4747, "codex", "", time.Now(), ""))
 		}
 		return reply
 	})
@@ -289,6 +286,40 @@ func TestOrcaSupervisorResumesAStoppedCodex(t *testing.T) {
 	}
 }
 
+func TestKeyedResumeRPCReplaysAfterNodeRestart(t *testing.T) {
+	withCodexLaunchers(t, map[string][]string{"cx": {"codex"}})
+	n, host, procs, cwd := orcaCodexNode(t, "cx")
+	if err := n.saveStopCause(t.Context(), startThread, proto.StopTaskCompleted); err != nil {
+		t.Fatal(err)
+	}
+	n.state.stopped(startThread, proto.StopTaskCompleted)
+	launches := orcaStartFiles(t, host, procs)
+	creates := func() int { return host.Count("terminal.create") }
+	key := proto.NewStartIdempotencyKey(time.Now())
+	params := map[string]any{"resume_session_id": startThread, "resume_automatic": true}
+	params["idempotency_key"] = key
+	if _, err := request(t, n, "session.start", params); err == nil || len(launches()) != 0 || creates() != 0 {
+		t.Fatalf("ordinary start key resumed a session: %v, terminal.create=%d", err, creates())
+	}
+	delete(params, "idempotency_key")
+	params["resume_key"] = key
+	params["session_id"] = "a-different-session"
+	if _, err := request(t, n, devicewire.MethodResumeSessionOnce, params); err == nil || len(launches()) != 0 || creates() != 0 {
+		t.Fatalf("mixed session identity resumed a session: %v, terminal.create=%d", err, creates())
+	}
+	delete(params, "session_id")
+	for _, node := range []*Node{n, {dir: n.dir, home: n.home}} {
+		out, err := request(t, node, devicewire.MethodResumeSessionOnce, params)
+		got, _ := out["session"].(map[string]any)
+		if err != nil || got["session_id"] != startThread || len(launches()) != 1 || creates() != 1 {
+			t.Fatalf("keyed resume: session=%v, error=%v, launches=%v, terminal.create=%d", got, err, launches(), creates())
+		}
+	}
+	if got := launches(); len(got) != 1 || got[0].Prompt != "" || got[0].Dir != cwd || strings.Join(got[0].Argv, " ") != "codex resume "+startThread {
+		t.Fatalf("resume changed the original session or included input: %+v", got)
+	}
+}
+
 // Codex takeover goes to Orca when it is the start host: an Orca-only computer used to have "no terminal engine"
 // for it (#17044).
 func TestCodexTakeoverHostIncludesOrca(t *testing.T) {
@@ -311,63 +342,38 @@ func orcaFakePane(handle string) string {
 	return fmt.Sprintf("tab_%d:leaf_%d", idx, idx)
 }
 
-// A stopped TRAE CLI session resumes in Orca as on herdr (#17044): a new terminal in the worktree holding its
-// directory, `cd` there, `<launcher> resume <id>`; the start waits for that TRAE CLI to show the session in the
-// terminal. Before #17044 it was refused (orca_resume).
-func TestOrcaResumesAStoppedTraex(t *testing.T) {
-	n, _, o, procs, home := orcaNode(t)
+// A stopped TRAE CLI session keeps its read-only history and identity, but the main repository no longer resumes it in
+// a terminal: active TRAE runs on the runtime/remote-driver extension. session.start therefore refuses with the
+// generic unsupported-family error and creates no terminal or typed resume command (W7-3c).
+func TestOrcaRefusesToResumeRetiredTraex(t *testing.T) {
+	n, _, o, _, home := orcaNode(t)
 	n.shellSettled = true
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	o.SetWorktrees(orcarttest.Worktree("wt-proj", cwd, "refs/heads/main"))
-	const id, pid = "01a00000-0000-7000-8000-0000000000e1", 5151
+	const id = "01a00000-0000-7000-8000-0000000000e1"
 	writeMetaRollout(t, n.traexHome(), id, `{"id":"`+id+`","cwd":"`+cwd+`"}`, time.Now().Add(-time.Hour))
 	n.state.put(id, sessionState{Launcher: traexAgent, Cwd: cwd, Pane: "orca:tabOld:leafOld", StartedAt: time.Now().Add(-time.Hour)})
-	withProcessArgvStub(t, func(p int) ([]string, error) {
-		if p == pid {
-			return []string{traexAgent, "resume", id}, nil
-		}
-		return nil, os.ErrNotExist
-	})
-	var mu sync.Mutex
 	var typed []string
 	o.Handle("terminal.send", func(p map[string]any) any {
 		text, _ := p["text"].(string)
 		handle, _ := p["terminal"].(string)
 		_, line, _ := strings.Cut(strings.TrimSuffix(text, "\r"), " && ")
 		if cmd, ok := startFileCommand(line); ok {
-			mu.Lock()
 			typed = append(typed, cmd)
-			mu.Unlock()
-			if pane := orcaFakePane(handle); pane != "" && strings.Contains(cmd, "resume") {
-				procs.set(pane, orcaProc{pid: pid, agent: traexAgent, start: time.Now()})
-			}
 		}
 		return map[string]any{"send": map[string]any{"handle": handle, "accepted": true, "bytesWritten": len(text)}}
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	res, err := requestCtx(t, ctx, n, "session.start", map[string]any{"resume_session_id": id})
-	if err != nil {
-		mu.Lock()
-		defer mu.Unlock()
-		t.Fatalf("resume: %v (typed %q, calls %v)", err, typed, o.Trace("terminal.create", "terminal.send"))
+	_, err := requestCtx(t, ctx, n, "session.start", map[string]any{"resume_session_id": id})
+	if err == nil || !strings.Contains(err.Error(), `unsupported agent type "traex"`) {
+		t.Fatalf("resume error = %v, want the retired-traex unsupported-family refusal", err)
 	}
-	if s, _ := res["session"].(map[string]any); s == nil || s["session_id"] != id || s["pane_id"] != "orca:tab_1:leaf_1" {
-		t.Errorf("session = %v", res["session"])
+	if calls := o.Trace("terminal.create"); len(calls) != 0 {
+		t.Errorf("terminal.create after a refused TRAE resume: %v", calls)
 	}
-	if c := o.Trace("terminal.create"); len(c) != 1 || !strings.Contains(c[0], `"worktree":"id:wt-proj"`) {
-		t.Errorf("terminal.create %v", c)
-	}
-	if s := strings.Join(o.Trace("terminal.send"), "\n"); !strings.Contains(s, "cd -- "+shellQuote(cwd)) {
-		t.Errorf("not started in the session's directory: %s", s)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(typed) != 1 || !strings.Contains(typed[0], traexAgent+" resume "+shellQuote(id)) {
-		t.Errorf("typed %q", typed)
-	}
-	if st, _ := n.state.get(id); st.Pane != "orca:tab_1:leaf_1" || st.Launcher != traexAgent || st.Cwd != cwd {
-		t.Errorf("state = %+v", st)
+	if len(typed) != 0 {
+		t.Errorf("typed a resume command after refusal: %q", typed)
 	}
 }
 

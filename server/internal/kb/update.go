@@ -13,22 +13,35 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
 // Ingest durably archives a source's messages. Nonempty IDs are scoped by the
 // exact source and chat, and first-write-wins: replay or an edited body with the
-// same ID adds nothing. Missing IDs retain legacy append behavior. Old Markdown
-// has no recoverable IDs, so only messages ingested with receipts are replay-safe.
+// same ID never adds another line. Live replays can still supply missing document
+// links. Missing IDs retain legacy append behavior. Old Markdown has no recoverable
+// IDs, so only messages ingested with receipts are replay-safe.
+// A committed day replacement or source metadata update also records its
+// source revision through the ingest intent, for independent event consumers.
 //
 // With a selection (Engine.Selection), every message goes through it first (Selection.Evaluate): only what it
 // stores is written, with its rule's days, and the mine rule's context is kept per chat between batches
 // (select_context.go). A chat outside the selection (Selected false) is archived as before.
 func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []SourceMessage) (int, error) {
+	if err := memorypurge.CheckWork(ctx); err != nil {
+		return 0, err
+	}
 	if e.Store.ReadOnly() {
 		return 0, ErrReadOnly
 	}
+	syncIndex := false
+	defer func() {
+		if syncIndex {
+			e.Store.syncIndexIfExists()
+		}
+	}()
 	// Reserve live ingestion through attachment preparation too: a replay must
 	// not overwrite the first version's files. History and compression can still
 	// run while a connector downloads, so reread their metadata before commit.
@@ -39,10 +52,41 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 	defer e.settleSuperseded(ChatID(src.Name(), sc.ID))
 	cut := e.textCutoff()
 	e.Store.chatMu.Lock()
-	c, exists, r, err := e.Store.ingestState(src.Name(), sc, cut)
+	c, exists, rv, err := e.Store.ingestStateView(src.Name(), sc)
 	e.Store.chatMu.Unlock()
 	if err != nil {
 		return 0, err
+	}
+	zone := e.Store.Zone()
+	cutDayExists := map[string]bool{}
+	var batchSeen map[string]time.Time
+	receiptLive := func(mid string) (time.Time, bool) {
+		if mid == "" {
+			return time.Time{}, false
+		}
+		if at, ok := batchSeen[mid]; ok {
+			return at, true
+		}
+		at, ok := rv.lookupID(mid)
+		if !ok {
+			return time.Time{}, false
+		}
+		if at.Before(cut) {
+			day := at.In(zone).Format("2006-01-02")
+			if present, cached := cutDayExists[day]; cached {
+				if !present {
+					return time.Time{}, false
+				}
+			} else {
+				_, serr := os.Stat(e.Store.path(KindChat, c.ID, "messages", day+".md"))
+				present = !os.IsNotExist(serr)
+				cutDayExists[day] = present
+				if !present {
+					return time.Time{}, false
+				}
+			}
+		}
+		return at, true
 	}
 	if err := attributeChat(c, src); err != nil {
 		return 0, err
@@ -67,10 +111,13 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 	}
 	span := 0
 	var win mineWindow
+	replayCut := cut
 	if selecting {
-		if !sel.ReadChat(ret, facts).Read {
+		plan := sel.ReadChat(ret, facts)
+		if !plan.Read {
 			return unchanged()
 		}
+		replayCut = e.CutoffFor(plan.Days)
 		if span = sel.MineContext(facts.Source); span > 0 {
 			if win, err = e.Store.mineWindow(c.ID, src.Name(), sc.ID); err != nil {
 				return 0, err
@@ -83,6 +130,38 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 		late bool // stored with a later message of the owner's: older than lines written before it
 	}
 	var picks []pick
+	// A stored line already passed selection, possibly only through its neighbours. A receipt
+	// without a line is an alignment and still needs a local selection decision.
+	replayDocs := make(map[string]time.Time)
+	collectReplayDocs := func(text string, at time.Time) {
+		for _, u := range messageDocLinks(text) {
+			if at.After(replayDocs[u]) {
+				replayDocs[u] = at
+			}
+		}
+	}
+	collectAlignedDocs := func(m SourceMessage) {
+		if !strings.Contains(m.Text, "://") {
+			return
+		}
+		if selecting {
+			d := sel.Evaluate(ret, facts, MessageFactsOf(m))
+			if !d.Store || m.At.Before(e.CutoffFor(d.Days)) {
+				return
+			}
+		} else if m.At.Before(cut) {
+			return
+		}
+		collectReplayDocs(m.Text, m.At)
+	}
+	// An alignment-only batch for a new chat leaves no chat or receipts. Do no item
+	// lookups in that case. A mixed batch can use the new chat once it commits.
+	noteReplayDocs := func() {
+		for u, at := range replayDocs {
+			e.noteDoc(u, c, at)
+		}
+	}
+	var windowReplays []SourceMessage
 	// dups: messages another source already archived (Engine.Align), by ID: received, never written.
 	var dups map[string]time.Time
 	// repairs: already-received larksync messages arriving with a resolved SenderName to backfill pre-#15486 "?:" lines.
@@ -93,20 +172,26 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		if _, seen := r.IDs[m.ID]; m.ID != "" && seen {
+		if at, seen := receiptLive(m.ID); seen {
+			if _, stored := rv.lookupLine(m.ID); !stored {
+				collectAlignedDocs(m)
+			} else if !at.Before(replayCut) && strings.Contains(m.Text, "://") {
+				collectReplayDocs(m.Text, at)
+			}
 			if exists && syncSource(src) && !m.Mine && strings.TrimSpace(m.SenderName) != "" {
-				if lr, hasLine := r.Lines[m.ID]; hasLine && !lr.Mine && lr.Hash != "" {
+				if lr, hasLine := rv.lookupLine(m.ID); hasLine && !lr.Mine && lr.Hash != "" {
 					repairs = append(repairs, m)
 				}
 			}
 			if exists && (m.ReactionsUpdated || len(m.Reactions) > 0) {
-				if lr, hasLine := r.Lines[m.ID]; hasLine && lr.Hash != "" {
+				if lr, hasLine := rv.lookupLine(m.ID); hasLine && lr.Hash != "" {
 					reactionUpdates = append(reactionUpdates, m)
 				}
 			}
 			continue
 		}
 		if e.Align != nil && e.Align(src, sc, m) {
+			collectAlignedDocs(m)
 			if m.ID != "" {
 				if dups == nil {
 					dups = map[string]time.Time{}
@@ -115,13 +200,49 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 			}
 			continue
 		}
+		if selecting && span > 0 {
+			if idx, wm, ok := win.lookup(m.ID); ok {
+				if wm.Stored && strings.Contains(m.Text, "://") {
+					// The first copy still has to pass its pick's retention cutoff.
+					windowReplays = append(windowReplays, m)
+				}
+				if wm.Stored || !(m.ReactionsUpdated || len(m.Reactions) > 0) {
+					continue
+				}
+				merged := mergeWindowReactionMessage(wm.M, m)
+				if d := sel.Evaluate(ret, facts, MessageFactsOf(merged)); d.Store {
+					picks = append(picks, pick{m: merged, d: d, late: true})
+					win.Before[idx] = windowMessage{Stored: true, M: SourceMessage{ID: merged.ID, At: merged.At}}
+				}
+				continue
+			}
+		}
+		if m.ReactionsUpdated {
+			// Out-of-band reaction refresh for a message not already archived or staged in mineWindow:
+			// never backfill unarchived history on another user's reaction, and never perturb the
+			// live chronological mineWindow; only promote when the owner placed a reaction.
+			if !hasOwnerReaction(m) {
+				continue
+			}
+			if !selecting {
+				if !m.At.Before(cut) {
+					picks = append(picks, pick{
+						m:    m,
+						d:    Decision{Store: true, Days: or(e.TextDays, 365), AttachmentDays: e.AttachmentDaysFor(src.Name())},
+						late: !c.LastAt.IsZero() && m.At.Before(c.LastAt),
+					})
+				}
+				continue
+			}
+			if d := sel.Evaluate(ret, facts, MessageFactsOf(m)); d.Store {
+				picks = append(picks, pick{m: m, d: d, late: !c.LastAt.IsZero() && m.At.Before(c.LastAt)})
+			}
+			continue
+		}
 		if !selecting {
 			if !m.At.Before(cut) {
 				picks = append(picks, pick{m: m, d: Decision{Store: true, Days: or(e.TextDays, 365), AttachmentDays: e.AttachmentDaysFor(src.Name())}})
 			}
-			continue
-		}
-		if span > 0 && win.seen(m.ID) {
 			continue
 		}
 		mf := MessageFactsOf(m)
@@ -144,7 +265,7 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 		}
 		d := sel.Evaluate(ret, facts, mf)
 		if d.Store {
-			picks = append(picks, pick{m: m, d: d})
+			picks = append(picks, pick{m: m, d: d, late: !c.LastAt.IsZero() && m.At.Before(c.LastAt)})
 		}
 		if span > 0 {
 			win.push(m, d.Store, span)
@@ -163,7 +284,8 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 		if m.At.Before(e.CutoffFor(p.d.Days)) {
 			continue
 		}
-		if _, seen := r.IDs[m.ID]; m.ID != "" && seen {
+		if at, seen := receiptLive(m.ID); seen {
+			collectReplayDocs(m.Text, at)
 			continue
 		}
 		l := e.buildLine(ctx, src.Download, c, m, false, p.d.AttachmentDays)
@@ -172,9 +294,17 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 		}
 		lines = append(lines, ingestLine{Line: l, rule: p.d.Rule, late: p.late})
 		if m.ID != "" {
-			r.IDs[m.ID] = m.At
+			if batchSeen == nil {
+				batchSeen = make(map[string]time.Time)
+			}
+			batchSeen[m.ID] = m.At
 		}
 		kept = append(kept, m)
+	}
+	for _, m := range windowReplays {
+		if at, stored := receiptLive(m.ID); stored {
+			collectReplayDocs(m.Text, at)
+		}
 	}
 	needChatNameFill := exists && syncSource(src) && sc.Name != "" && c.Name == ""
 	if len(repairs) > 0 || needChatNameFill {
@@ -185,10 +315,13 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 			c.Name = sc.Name
 		}
 	}
+	allowRefAdd := !selecting || sel.EffectiveMessageRule(facts.Source, RuleMine).On
 	if len(reactionUpdates) > 0 {
-		if err := e.updateMessageReactions(src, sc, cut, reactionUpdates); err != nil {
+		refsUpdated, err := e.updateMessageReactions(src, sc, cut, reactionUpdates, allowRefAdd)
+		if err != nil {
 			return 0, err
 		}
+		syncIndex = syncIndex || refsUpdated
 	}
 	if len(lines) == 0 {
 		if err := saveWindow(); err != nil {
@@ -199,6 +332,9 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 				return 0, err
 			}
 		}
+		if exists {
+			noteReplayDocs()
+		}
 		// A chat not stored yet keeps no receipts for its duplicates: an empty chat would list beside the one that
 		// has the messages. They are asked about again when they come again.
 		return unchanged()
@@ -206,15 +342,37 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	committed := false
+	defer func() {
+		if committed {
+			noteReplayDocs()
+		}
+	}()
 	e.Store.chatMu.Lock()
-	defer e.Store.chatMu.Unlock()
-	c, _, r, err = e.Store.ingestState(src.Name(), sc, cut)
+	chatLocked := true
+	defer func() {
+		if chatLocked {
+			e.Store.chatMu.Unlock()
+		}
+	}()
+	c, exists, rv, err = e.Store.ingestStateView(src.Name(), sc)
 	if err != nil {
 		return 0, err
 	}
 	if err := attributeChat(c, src); err != nil {
 		return 0, err
 	}
+	// A history page can commit while the live source downloads. Recheck
+	// the refreshed archive receipts before publishing any prepared line.
+	batchSeen = nil
+	n := 0
+	for i, m := range kept {
+		if _, seen := receiptLive(m.ID); !seen {
+			kept[n], lines[n] = m, lines[i]
+			n++
+		}
+	}
+	kept, lines = kept[:n], lines[:n]
 	entries := messageReceiptEntries{IDs: dups}
 	for i, m := range kept {
 		if m.ID != "" {
@@ -225,7 +383,20 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 				entries.Lines = map[string]messageReceiptLine{}
 			}
 			entries.IDs[m.ID] = m.At
-			entries.Lines[m.ID] = messageReceiptLine{Hash: receiptLineHash(lines[i].Line), Mine: m.Mine}
+			entries.Lines[m.ID] = messageReceiptLine{
+				Hash:       receiptLineHash(lines[i].Line),
+				Mine:       m.Mine,
+				AuthorType: sourceArchivedAuthorType(m.AuthorType),
+			}
+			if allowRefAdd {
+				if keys := ownerReactionKeys(m); len(keys) > 0 {
+					ref := reactionRefFromLine(m.ID, m.At, lines[i].Line.Sender, lines[i].Line.Text, keys)
+					if nextRefs, changed := upsertChatReactionRef(c.ReactionRefs, ref); changed {
+						c.ReactionRefs = nextRefs
+						syncIndex = true
+					}
+				}
+			}
 		}
 		e.notePerson(c, src.Name(), m)
 		c.Mine = c.Mine || m.Mine
@@ -246,9 +417,12 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 		usual = sel.UsualRule(ret, facts)
 		c.Rule = usual
 	}
-	if err := e.Store.commitIngest(c, lines, archiveDelta[messageReceiptEntries]{Gen: r.Gen, Entries: entries}, selecting, usual); err != nil {
+	if err := memorypurge.CommitWork(ctx, func() error {
+		return e.Store.commitIngest(c, lines, archiveDelta[messageReceiptEntries]{Gen: rv.gen, Entries: entries}, selecting, usual)
+	}); err != nil {
 		return 0, err
 	}
+	committed = true
 	if stateChanged {
 		e.chatStateChanged(c)
 	}
@@ -256,8 +430,54 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 	if err := saveWindow(); err != nil {
 		e.logf("selection context of %s: %v", c.ID, err)
 	}
+	people := slices.Clone(c.People)
+	refreshGroupMembers := !exists && c.Kind == "group" && c.Name != ""
+	e.Store.chatMu.Unlock()
+	chatLocked = false
 	e.index(KindChat, c.ID, c.Name, c.Tagging, c.OneLine, c.LastAt)
+	if refreshGroupMembers {
+		e.refreshGroupMemberSummaries(people)
+	}
 	return len(lines), nil
+}
+
+// mergeWindowReactionMessage combines a previously staged unarchived mineWindow message with a
+// later reaction-bearing re-emission, preserving the staged body/sender metadata when omitted.
+func mergeWindowReactionMessage(base, incoming SourceMessage) SourceMessage {
+	merged := base
+	merged.Reactions = incoming.Reactions
+	merged.ReactionsUpdated = incoming.ReactionsUpdated
+	if incoming.SenderID != "" {
+		merged.SenderID = incoming.SenderID
+	}
+	if incoming.SenderName != "" {
+		merged.SenderName = incoming.SenderName
+	}
+	if incoming.SenderType != "" {
+		merged.SenderType = incoming.SenderType
+	}
+	if incoming.AuthorType != "" {
+		merged.AuthorType = incoming.AuthorType
+	}
+	if incoming.Type != "" {
+		merged.Type = incoming.Type
+	}
+	if incoming.Text != "" {
+		merged.Text = incoming.Text
+	}
+	if !incoming.At.IsZero() {
+		merged.At = incoming.At
+	}
+	if len(incoming.Media) > 0 {
+		merged.Media = incoming.Media
+	}
+	if len(incoming.SenderHandles) > 0 {
+		merged.SenderHandles = incoming.SenderHandles
+	}
+	merged.Mine = merged.Mine || incoming.Mine
+	merged.Mentioned = merged.Mentioned || incoming.Mentioned
+	merged.MentionedAll = merged.MentionedAll || incoming.MentionedAll
+	return merged
 }
 
 // receiveOnly records the IDs of dups (messages another source already archived) in a stored chat's receipts without
@@ -265,7 +485,7 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 func (e *Engine) receiveOnly(src Source, sc SourceChat, cut time.Time, dups map[string]time.Time) error {
 	e.Store.chatMu.Lock()
 	defer e.Store.chatMu.Unlock()
-	c, exists, r, err := e.Store.ingestState(src.Name(), sc, cut)
+	c, exists, rv, err := e.Store.ingestStateView(src.Name(), sc)
 	if err != nil || !exists {
 		return err
 	}
@@ -273,7 +493,7 @@ func (e *Engine) receiveOnly(src Source, sc SourceChat, cut time.Time, dups map[
 		return err
 	}
 	return e.Store.commitIngest(c, nil, archiveDelta[messageReceiptEntries]{
-		Gen: r.Gen, Entries: messageReceiptEntries{IDs: dups},
+		Gen: rv.gen, Entries: messageReceiptEntries{IDs: dups},
 	}, false, "")
 }
 
@@ -291,7 +511,16 @@ var ErrNotFound = kbwire.ErrNotFound
 
 // Get reads one entity. recentChars bounds a chat's latest messages in bytes, a recording's transcript in characters
 // (0: none).
-func (e *Engine) Get(kind, id string, recentChars int) (*Detail, error) {
+func (e *Engine) Get(kind, id string, recentChars int) (detail *Detail, err error) {
+	if e.ArchiveHidden(kind, id) {
+		return nil, ErrNotFound
+	}
+	revision := memorypurge.Revision()
+	defer func() {
+		if revision != memorypurge.Revision() {
+			detail, err = nil, memorypurge.ErrRevoked
+		}
+	}()
 	if kind == KindRecording {
 		id, _ = RecordingID(id) // the phone's UUID in any case
 	}
@@ -315,7 +544,6 @@ func (e *Engine) Get(kind, id string, recentChars int) (*Detail, error) {
 	var hub HubTranscript
 	var speakerTurns *SpeakerTurnsFile
 	var raw []byte
-	var err error
 	var project *Project
 	if kind == KindRecording {
 		// Its files with its meeting.json, the hub's transcript and speaker turns, read together: detail.segments is
@@ -393,9 +621,13 @@ func (e *Engine) Get(kind, id string, recentChars int) (*Detail, error) {
 		}
 		if recentChars > 0 {
 			raw := recording["transcript.md"]
+			if hasRecMeta && recMeta.DateOnly() != "" && len(raw) > 0 {
+				// Older transcript headers projected UTC midnight into the archive zone.
+				raw = []byte(e.Store.renderTranscript(&recMeta, d.Segments))
+			}
 			d.Recent = clip(string(raw), recentChars)
 		}
-		if e.recordings == nil { // without the recording module: what waits for it is said, never rewritten
+		if !e.recordingSupplied() { // without the recording module: what waits for it is said, never rewritten
 			if r, ok := e.Store.Recording(id); ok {
 				d.Paused = e.recordingPaused(r)
 			}
@@ -474,6 +706,10 @@ func KindTags(list []Entry, n int) []string {
 			count[t]++
 		}
 	}
+	return rankedTags(count, n)
+}
+
+func rankedTags(count map[string]int, n int) []string {
 	tags := make([]string, 0, len(count))
 	for t := range count {
 		tags = append(tags, t)
@@ -596,9 +832,10 @@ func (e *Engine) applyUserFields(kind, id string, uu UserUpdate) (string, error)
 		err = e.writeTree(out, tree)
 	}
 	if err == nil && profile != nil && uu.OpID == "" {
-		_, err = e.putProfile(out, UserWriter, profile)
-	} else if err == nil && kind == KindPerson {
-		err = e.writePersonSummary(out)
+		_, err = e.Store.putProfile(out, UserWriter, profile, time.Now())
+	}
+	if err == nil && kind == KindPerson {
+		err = e.savePersonSummary(out, uu.retainSummary)
 	}
 	return out, err
 }
@@ -610,7 +847,7 @@ func (e *Engine) putProfile(pid, writer string, p *PersonProfile) (*PersonProfil
 	if err != nil {
 		return before, err
 	}
-	return before, e.writePersonSummary(pid)
+	return before, e.savePersonSummary(pid, false)
 }
 
 func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer string) (string, error) {
@@ -645,10 +882,20 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 		if err != nil {
 			return "", err
 		}
+		// A refresh must not turn a non-owner or partitioned edit into shared material.
+		if (uu.LocalOnly || uu.NotOwner) && (u.Log != "" || u.Summary != "") {
+			p.LocalOnly = true
+		}
 		if uu.ProjectMode != nil {
 			p.Mode = *uu.ProjectMode
 			if p.Mode == "full" {
 				p.Mode = ""
+			}
+		}
+		if uu.SummaryPolicy != nil {
+			p.SummaryPolicy = *uu.SummaryPolicy
+			if p.SummaryPolicy == "auto" {
+				p.SummaryPolicy = ""
 			}
 		}
 		if uu.SourceURLs != nil {
@@ -849,7 +1096,9 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 		}
 		replay.summary = u.Summary
 		// The chat is read again under chatMu and only the user's fields change: what an ingest wrote meanwhile stays.
+		var prevName string
 		c, ok, err := e.Store.editChatAs(id, true, func(c *Chat) {
+			prevName = c.Name
 			tagUpdate(u, &c.Tagging)
 			applySensitiveCategories(uu.SensitiveCategories, &c.Tagging)
 			protectUpdate(u, &c.Tagging, le)
@@ -902,6 +1151,9 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			}
 		}
 		e.index(KindChat, c.ID, c.Name, c.Tagging, c.OneLine, c.LastAt)
+		if c.Kind == "group" && c.Name != "" && c.Name != prevName {
+			e.refreshGroupMemberSummaries(c.People)
+		}
 		return c.ID, nil
 	case KindPerson:
 		if u.Status != "" && u.Status != "active" && u.Status != "ignored" && u.Status != "self" {
@@ -1115,7 +1367,7 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			if err != nil {
 				return "", err
 			}
-			if err := e.Store.writeTopicSummary(t, f.Points); err != nil {
+			if err := e.Store.saveTopicSummary(t, f.Points); err != nil {
 				return "", err
 			}
 		}

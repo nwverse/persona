@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { expect, it, vi } from "vitest";
 import fixture from "../../../spec/fixtures/navigation/sidebar-page-aliases.json";
-import { adoptSidebarPrefs, arrangePages, getSidebarPrefs, onSidebarPrefsSaved, readPrefs, setPageOrder } from "./sidebar-pages";
+import { adoptSidebarPrefs, arrangePages, getSidebarPrefs, onSidebarPrefsSaved, readPrefs } from "./sidebar-pages";
+import { setPageOrder } from "./sidebar-page-more";
 
 it("projects Harmony's saved sidebar aliases and saves an edit using shared page IDs", () => {
   const web = readPrefs(fixture.web);
@@ -13,8 +14,8 @@ it("projects Harmony's saved sidebar aliases and saves an edit using shared page
 
   expect(harmony).toEqual(web);
   expect(arrangePages(pages, harmony)).toEqual({
-    shown: [{ k: "routines" }, { k: "home" }],
-    more: [{ k: "kb" }],
+    shown: [{ k: "routines" }],
+    more: [{ k: "kb" }, { k: "home" }],
     keys: ["routines", "kb", "home"],
   });
   setPageOrder(["kb", "home", "routines"]);

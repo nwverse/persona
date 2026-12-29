@@ -534,4 +534,45 @@ describe("memory pages of other chats", () => {
     cache.writeMemoryPage(scope(), page({ sessionID: "long", items: [] }));
     expect(has("long")).toBe(false);
   });
+
+  it("copies and measures an item once, however often the chat is saved and however many tails are tried (#39469)", () => {
+    let reads = 0;
+    const counted = (seq: number, text: string) => Object.defineProperty(item(seq), "text", { enumerable: true, get() { reads++; return text; } });
+    for (const [sessionID, text, length] of [["small", "ok", 300], ["over", "x".repeat(20_000), 300]] as const) {
+      const items = Array.from({ length }, (_, i) => counted(i + 1, text));
+      reads = 0;
+      cache.writeMemoryPage(scope(), page({ sessionID, items }));
+      expect(reads).toBe(length);
+      const kept = cache.readMemoryPage(scope(), "machine-demo", sessionID)!.items;
+      for (let more = 1; more <= 10; more++) {
+        items.push(counted(length + more, text));
+        cache.writeMemoryPage(scope(), page({ sessionID, items: [...items] }));
+      }
+      expect(reads).toBe(length + 10);
+      const next = cache.readMemoryPage(scope(), "machine-demo", sessionID)!;
+      expect(next.items.at(-1)).toEqual(item(length + 10, "assistant", { text }));
+      expect(next.items.find((row) => row.seq === kept.at(-1)!.seq)).toBe(kept.at(-1));
+      expect(next.hasMore).toBe(sessionID === "over");
+    }
+  });
+});
+
+describe("hasImageBody fast check", () => {
+  it("matches JSON.stringify(parsed, withoutImageBodies) !== JSON.stringify(parsed) across image payload shapes", () => {
+    const cases: Array<[string, unknown, boolean]> = [
+      ["clean feed", { items: [{ id: "1", text: "hello" }] }, false],
+      ["lazy image without data", { items: [{ image: { lazy: true, url: "/a.png" } }] }, false],
+      ["image with inline data", { items: [{ image: { data: "AAAA", mime: "image/png" } }] }, true],
+      ["nested data:image URI inside lazy image", { items: [{ image: { lazy: true, preview: "data:image/png;base64,abc" } }] }, true],
+      ["base64 typed payload", { items: [{ part: { type: "base64", data: "AAAA" } }] }, true],
+      ["image mime with data", { items: [{ part: { mime: "image/jpeg", data: "BBBB" } }] }, true],
+      ["image media_type with data", { items: [{ part: { media_type: "image/webp", data: "CCCC" } }] }, true],
+      ["non-image mime with data", { items: [{ part: { mime: "application/pdf", data: "DDDD" } }] }, false],
+      ["array named image containing base64 string", { items: [{ image: ["plain", "data:image/gif;base64,R0lG"] }] }, true],
+      ["array named image with clean entries", { items: [{ image: [{ lazy: true }, "plain"] }] }, false],
+    ];
+    for (const [label, sample, expected] of cases) {
+      expect(cache.hasImageBody(sample), label).toBe(expected);
+    }
+  });
 });

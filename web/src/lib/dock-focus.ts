@@ -1,3 +1,5 @@
+import { overlayAbove } from "./overlay-open";
+
 // The keyboard's place after a card above the composer is answered (#5154): the button pressed goes (the card turns
 // into its Answered receipt) or is disabled while it sends, and the browser drops the focus onto the page's body, so the
 // next words typed go nowhere and Tab starts over from the sidebar. The chat puts it back in its composer instead.
@@ -15,6 +17,30 @@ export function lostWith(last: Element | null, active: Element | null, body: Ele
  *  focusing and blurring "the composer" never takes one of those by mistake. */
 export const COMPOSER_INPUT = "[data-composer-input]";
 
+/** The Starter preview and chat's type-anywhere shortcut share the same typing intent. Space scrolls the preview. */
+export function isComposerTypingKey(e: KeyboardEvent, subject?: Element | null): boolean {
+  return !e.defaultPrevented && !e.isComposing && e.keyCode !== 229 && !e.metaKey && !e.ctrlKey && !e.altKey &&
+    e.key.length === 1 && e.key !== " " &&
+    !(subject ? overlayAbove(subject) : document.querySelector("[role=dialog],[role=menu]")) &&
+    window.getSelection()?.isCollapsed !== false;
+}
+
+// A preview can hold focus for scrolling and links. Only an explicit request to type should
+// reopen its editor, even if the preview already has focus.
+const previewEditors = new WeakMap<HTMLElement, () => void>();
+
+export function registerPreviewEditor(pane: HTMLElement, edit: () => void) {
+  previewEditors.set(pane, edit);
+  return () => { previewEditors.delete(pane); };
+}
+
+export function focusComposerInput(target: HTMLElement | null | undefined, options?: FocusOptions) {
+  if (!target) return;
+  const edit = previewEditors.get(target);
+  if (edit) edit();
+  else target.focus(options);
+}
+
 const EDITABLE = "input, textarea, select, [contenteditable=''], [contenteditable='true']";
 
 /** Whether the focus is already somewhere a person may be typing or choosing (another field, or inside a dialog or
@@ -22,5 +48,9 @@ const EDITABLE = "input, textarea, select, [contenteditable=''], [contenteditabl
 export function focusTaken(active: Element | null, own: Element | null, body: Element | null = document.body): boolean {
   if (!active || active === body || active === own) return false;
   if (active.matches(EDITABLE) || (active as HTMLElement).isContentEditable) return true;
-  return Boolean(active.closest("[role=dialog], [role=alertdialog], [role=menu], [role=listbox]"));
+  const host = "[role=dialog], [role=alertdialog], [role=menu], [role=listbox]";
+  const overlay = active.closest(host);
+  // The narrow side panel's own dialog hosts the composer: focus on another control in that same panel is not
+  // inside another dialog; a nested dialog or menu, or any dialog for a composer outside one, still is.
+  return Boolean(overlay && overlay !== own?.closest(host));
 }

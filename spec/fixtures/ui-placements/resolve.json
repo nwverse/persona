@@ -1,0 +1,164 @@
+{
+  "cases": [
+    {
+      "name": "web_resolved_all_forms",
+      "input": {
+        "host": "web"
+      },
+      "expected": {
+        "resolved": [
+          {
+            "scope": "web:regular",
+            "region_id": "core/agents.history-actions",
+            "mount": "context_menu",
+            "count_rule": "overflow",
+            "limit": 3,
+            "variant": "standard",
+            "indent": {
+              "heading_units": 1,
+              "row_units": 2,
+              "anchor": "disclosure"
+            },
+            "entries": [
+              {
+                "id": "core/agents.history-filter",
+                "visibility": "pinned",
+                "slot": "primary",
+                "variant": "compact",
+                "source": "override"
+              },
+              {
+                "id": "core/agents.history-refresh",
+                "visibility": "more",
+                "source": "adopted"
+              },
+              {
+                "id": "core/agents.history-archive",
+                "visibility": "hidden",
+                "source": "released"
+              }
+            ]
+          },
+          {
+            "scope": "web:regular",
+            "region_id": "core/navigation.sidebar-conversations",
+            "count_rule": "content",
+            "limit": 0,
+            "entries": [
+              {
+                "id": "core/navigation.new-chat",
+                "visibility": "pinned",
+                "source": "released"
+              }
+            ]
+          },
+          {
+            "scope": "web:compact",
+            "region_id": "core/agents.history-actions",
+            "count_rule": "none",
+            "entries": [
+              {
+                "id": "core/agents.history-filter",
+                "visibility": "pinned",
+                "source": "released"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "ios_resolved_count_rules",
+      "input": {
+        "host": "ios"
+      },
+      "expected": {
+        "resolved": [
+          {
+            "scope": "ios:compact",
+            "region_id": "core/navigation.phone-tabs",
+            "count_rule": "protected_total",
+            "limit": 5,
+            "entries": [
+              {
+                "id": "core/navigation.tab-assistant",
+                "visibility": "pinned",
+                "source": "released"
+              },
+              {
+                "id": "core/navigation.tab-agents",
+                "visibility": "pinned",
+                "source": "adopted"
+              },
+              {
+                "id": "core/navigation.tab-inbox",
+                "visibility": "hidden",
+                "source": "override"
+              }
+            ]
+          },
+          {
+            "scope": "ios:regular",
+            "region_id": "core/message.text-selection",
+            "count_rule": "truncate",
+            "limit": 4,
+            "entries": [
+              {
+                "id": "core/message.copy",
+                "visibility": "pinned",
+                "source": "released"
+              },
+              {
+                "id": "core/message.promote-side-question",
+                "visibility": "pinned",
+                "source": "adopted"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "other_hosts_resolved",
+      "input": {
+        "host": "android"
+      },
+      "expected": {
+        "resolved": [
+          {
+            "scope": "android:compact",
+            "region_id": "core/message.actions",
+            "mount": "quick_actions",
+            "count_rule": "overflow",
+            "limit": 4,
+            "entries": [
+              {
+                "id": "core/message.copy",
+                "visibility": "pinned",
+                "source": "released"
+              }
+            ]
+          },
+          {
+            "scope": "android:regular",
+            "region_id": "core/message.actions",
+            "mount": "context_menu",
+            "count_rule": "none",
+            "entries": [
+              {
+                "id": "core/message.copy",
+                "visibility": "pinned",
+                "source": "released"
+              },
+              {
+                "id": "core/message.promote-side-question",
+                "visibility": "hidden",
+                "source": "released"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

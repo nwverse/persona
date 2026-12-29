@@ -14,11 +14,13 @@ import (
 
 // routeLinkedInteractions gives one to-do the existing card: the session's tied to-do when it lists it, else the first
 // that lists its worker. A released worker is listed only for its linked park. Non-owners keep their park, not a second ask.
-func routeLinkedInteractions(list []Facts) {
+func (r *relatedFacts) routeLinkedInteractions() {
+	list := r.list
 	type sessionKey struct{ machine, session string }
 	listing := map[sessionKey][]string{}
-	for _, f := range list {
-		linked := parkEvidenceInteractionID(&f) != ""
+	for i := range list {
+		f := &list[i]
+		linked := parkEvidenceInteractionID(f) != ""
 		for _, a := range f.Agents {
 			if a.DismissedAt != nil || a.StartError != "" || a.ReleasedAt != nil && !linked {
 				continue
@@ -47,13 +49,13 @@ func routeLinkedInteractions(list []Facts) {
 		}
 		home := listing[key][0]
 	tied:
-		for _, f := range list {
-			for _, s := range f.Sessions {
+		for j := range list {
+			for _, s := range list[j].Sessions {
 				if s.MachineID != key.machine || s.SessionID != key.session {
 					continue
 				}
 				if s.Archived || s.IsDeleted() {
-					home = pinnedParkHome(list, id)
+					home = r.pinnedParkHome(id)
 					break tied
 				}
 				if s.Todo != nil && slices.Contains(listing[key], s.Todo.ID) {
@@ -71,14 +73,14 @@ func routeLinkedInteractions(list []Facts) {
 		evidence.InteractionID = ""
 		parked.Evidence = &evidence
 		sv.Parked = &parked
-		list[i].Supervision = &sv
+		r.edit(i).Supervision = &sv
 	}
 }
 
 // A retired worker can show the card only on a to-do whose park pins it. Pick one such home in list order.
-func pinnedParkHome(list []Facts, id string) string {
-	for i := range list {
-		f := &list[i]
+func (r relatedFacts) pinnedParkHome(id string) string {
+	for i := range r.list {
+		f := r.at(i)
 		if parkEvidenceInteractionID(f) != id {
 			continue
 		}
@@ -121,10 +123,9 @@ type RowVisitor func(int, assistantwire.TodoSummary, *assistantwire.TodoWait, st
 // own placement for Core Tasks. Both use the same related execution evidence.
 func VisitReadRows(list []Facts, now time.Time, ranked bool, visit, visitOwn RowVisitor) {
 	related := relateAt(list, now)
-	routeLinkedInteractions(related)
-	placed := make([]placement, len(related))
-	for i := range related {
-		placed[i] = place(&related[i], now)
+	placed := make([]placement, len(list))
+	for i := range list {
+		placed[i] = place(related.at(i), now)
 	}
 	if ranked {
 		rank(related, placed, now)
@@ -132,8 +133,8 @@ func VisitReadRows(list []Facts, now time.Time, ranked bool, visit, visitOwn Row
 	for i, p := range placed {
 		visitPlacement(visit, i, p)
 		if visitOwn != nil {
-			if len(related[i].Steps) > 0 {
-				own := related[i]
+			if f := related.at(i); len(f.Steps) > 0 {
+				own := *f
 				own.Steps = nil
 				p = place(&own, now)
 			}
@@ -164,7 +165,8 @@ func visitPlacement(visit RowVisitor, i int, p placement) {
 //   - To do: by due (overdue, today, later), then priority (high, normal, low), then the newest.
 //   - Just finished and Done: the newest first.
 //   - Someday: the soonest back first, then the newest.
-func rank(list []Facts, placed []placement, now time.Time) {
+func rank(related relatedFacts, placed []placement, now time.Time) {
+	list := related.list // IDs and prerequisite edges are independent of derived fields.
 	bySection := map[assistantwire.TodoListSection][]int{}
 	for i := range placed {
 		bySection[placed[i].Section] = append(bySection[placed[i].Section], i)
@@ -176,7 +178,7 @@ func rank(list []Facts, placed []placement, now time.Time) {
 	for section, rows := range bySection {
 		keys := make(map[int]rankKey, len(rows))
 		for _, i := range rows {
-			k := rankKeyOf(&list[i], &placed[i], now)
+			k := rankKeyOf(related.at(i), &placed[i], now)
 			if section == assistantwire.TodoListSectionNeedsYou && blocked != nil {
 				k.canWait = placed[i].CanWait
 				k.downstreamBlocked = blocked[list[i].ID]
@@ -317,17 +319,23 @@ func compareRank(section assistantwire.TodoListSection, a, b rankKey) int {
 // list that is open. Such a step is no row of its own in the counts (its parent counts once, proposal 3.4 "Steps roll
 // up"); a step whose parent is closed or not listed counts as a row.
 func carried(list []Facts, views []assistantwire.TodoSummary) []bool {
-	open := map[string]*Facts{}
-	for i := range list {
-		if views[i].Phase != assistantwire.TodoPhaseDone {
-			open[list[i].ID] = &list[i]
-		}
-	}
+	var open map[string]*Facts
 	out := make([]bool, len(list))
-	for i, f := range list {
+	for i := range list {
+		f := &list[i]
+		if f.PartOf == "" || f.PartOf == f.ID || outsideDecisionRow(*f) {
+			continue
+		}
+		if open == nil {
+			open = make(map[string]*Facts, len(list))
+			for j := range list {
+				if views[j].Phase != assistantwire.TodoPhaseDone {
+					open[list[j].ID] = &list[j]
+				}
+			}
+		}
 		parent := open[f.PartOf]
-		out[i] = f.PartOf != "" && f.PartOf != f.ID && parent != nil && !outsideDecisionRow(f) &&
-			(parent.Canonical == nil || views[i].Section != assistantwire.TodoListSectionNeedsYou)
+		out[i] = parent != nil && (parent.Canonical == nil || views[i].Section != assistantwire.TodoListSectionNeedsYou)
 	}
 	return out
 }
@@ -338,12 +346,17 @@ func isOpen(v assistantwire.TodoSummary) bool {
 }
 
 // Counts are the list's numbers (proposal 3.7, #10226): open, every to-do that is not closed, in any section but
-// Someday; needs_you, the to-dos in Needs you, quiet tasks left out as the badge leaves them out; in_progress, the rows
-// of Working and Waiting; and the rows of each section, every section named. A step its parent carries is counted
-// with its parent only. views[i] is list[i]'s.
+// Someday; needs_you, the immediate alerts excluding quiet tasks, decisions due for recheck and Can wait decisions
+// held for the briefing; in_progress, the rows of Working and Waiting; and the rows of each section, every section
+// named. A step its parent carries is counted with its parent only. views[i] is list[i]'s.
 func Counts(list []Facts, views []assistantwire.TodoSummary) assistantwire.TodoCounts {
+	needs, _ := RowAttention(list, views)
+	return countRows(list, views, carried(list, views), needs)
+}
+
+func countRows(list []Facts, views []assistantwire.TodoSummary, steps, needs []bool) assistantwire.TodoCounts {
 	c := assistantwire.TodoCounts{}
-	for i, skip := range carried(list, views) {
+	for i, skip := range steps {
 		v := views[i]
 		if skip {
 			continue
@@ -352,7 +365,7 @@ func Counts(list []Facts, views []assistantwire.TodoSummary) assistantwire.TodoC
 		if isOpen(v) {
 			c.Open++
 		}
-		if v.Section == assistantwire.TodoListSectionNeedsYou && !list[i].Quiet {
+		if needs[i] {
 			c.NeedsYou++
 		}
 		if v.Section == assistantwire.TodoListSectionWorking || v.Section == assistantwire.TodoListSectionWaiting {
@@ -366,20 +379,22 @@ func Counts(list []Facts, views []assistantwire.TodoSummary) assistantwire.TodoC
 // yet), then each project with an open to-do, by slug (bytes), with its part of N. titles are the knowledge base's
 // project titles by slug; a project it does not name is titled by its slug. views[i] is list[i]'s.
 func Places(list []Facts, views []assistantwire.TodoSummary, titles map[string]string) assistantwire.TodoPlaces {
-	counts := Counts(list, views)
+	steps := carried(list, views)
+	needs, _ := RowAttention(list, views)
+	counts := countRows(list, views, steps, needs)
 	out := assistantwire.TodoPlaces{Counts: counts, Places: []assistantwire.TodoPlace{
 		{ID: assistantwire.TodoPlaceKindAll, Kind: assistantwire.TodoPlaceKindAll, NeedsYou: counts.NeedsYou},
 		{ID: assistantwire.TodoPlaceKindToday, Kind: assistantwire.TodoPlaceKindToday},
 		{ID: assistantwire.TodoPlaceKindUpcoming, Kind: assistantwire.TodoPlaceKindUpcoming},
 	}}
 	needsYou := map[string]int{}
-	for i, skip := range carried(list, views) {
+	for i, skip := range steps {
 		f, v := &list[i], views[i]
 		if skip || f.Project == "" || !isOpen(v) {
 			continue
 		}
 		n := needsYou[f.Project]
-		if v.Section == assistantwire.TodoListSectionNeedsYou && !f.Quiet {
+		if needs[i] {
 			n++
 		}
 		needsYou[f.Project] = n

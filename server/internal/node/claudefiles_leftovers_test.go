@@ -1,10 +1,11 @@
+//go:build !node_shard || node_claude
+
 package node
 
 import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -73,84 +74,4 @@ func TestLiveClaudesPassesOverPIDsNoProcessHas(t *testing.T) {
 	}
 }
 
-// Where processes are not listed (runningPIDs nil: not Linux, or /proc unreadable) every file is checked as before.
-func TestLiveClaudesWithoutProcessListChecksEveryFile(t *testing.T) {
-	dir := t.TempDir()
-	sessions := filepath.Join(dir, "sessions")
-	writeRegistration(t, sessions, os.Getpid(), ownProcStart())
-	gone := writeRegistration(t, sessions, 4_000_001, "1")
-
-	prev := runningPIDs
-	runningPIDs = func() map[int]bool { return nil }
-	t.Cleanup(func() { runningPIDs = prev })
-
-	n := &Node{sessionScope: &nodeSessionScope{claude: dir}}
-	got := n.liveClaudes()
-	if len(got) != 1 || got[0].pid != os.Getpid() {
-		t.Fatalf("live claudes %+v, want only pid %d", got, os.Getpid())
-	}
-	n.cfiles.mu.Lock()
-	_, readGone := n.cfiles.files[gone]
-	n.cfiles.mu.Unlock()
-	if !readGone {
-		t.Errorf("without a process list the exited claude's file was not checked")
-	}
-}
-
-// A sessions directory is listed again only when its modification time moved, and never kept from a listing made
-// within claudeFileRacy of that time (a file created in the same clock tick would leave it as it was).
-func TestClaudeFilesListsADirectoryAgainOnlyWhenItChanged(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "sessions")
-	writeRegistration(t, dir, 101, "1")
-	old := time.Now().Add(-time.Minute).Truncate(time.Second)
-	if err := os.Chtimes(dir, old, old); err != nil {
-		t.Fatal(err)
-	}
-	var c claudeFiles
-	if got := c.jsonNames(dir); !slices.Equal(got, []string{"101.json"}) {
-		t.Fatalf("first listing %v", got)
-	}
-
-	// A file added with the directory's time put back: the kept listing is what this call returns.
-	writeRegistration(t, dir, 102, "1")
-	if err := os.Chtimes(dir, old, old); err != nil {
-		t.Fatal(err)
-	}
-	if got := c.jsonNames(dir); !slices.Equal(got, []string{"101.json"}) {
-		t.Fatalf("unchanged directory listed again: %v", got)
-	}
-
-	// Its time moved: listed again, sorted, other names left out.
-	if err := os.WriteFile(filepath.Join(dir, "102.0123.key"), []byte("k"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	moved := old.Add(10 * time.Second)
-	if err := os.Chtimes(dir, moved, moved); err != nil {
-		t.Fatal(err)
-	}
-	if got := c.jsonNames(dir); !slices.Equal(got, []string{"101.json", "102.json"}) {
-		t.Fatalf("changed directory listed %v, want both files", got)
-	}
-
-	// Modified just now: listed every time until the time is older than claudeFileRacy.
-	writeRegistration(t, dir, 103, "1")
-	now := time.Now()
-	if err := os.Chtimes(dir, now, now); err != nil {
-		t.Fatal(err)
-	}
-	c.jsonNames(dir)
-	writeRegistration(t, dir, 104, "1")
-	if err := os.Chtimes(dir, now, now); err != nil {
-		t.Fatal(err)
-	}
-	if got := c.jsonNames(dir); len(got) != 4 {
-		t.Fatalf("racy listing kept: %v", got)
-	}
-
-	if err := os.RemoveAll(dir); err != nil {
-		t.Fatal(err)
-	}
-	if got := c.jsonNames(dir); got != nil {
-		t.Fatalf("removed directory listed %v", got)
-	}
-}
+// Pure directory-listing cache and nil-process-list scan tests live in agentexec/claude/file_cache_test.go.

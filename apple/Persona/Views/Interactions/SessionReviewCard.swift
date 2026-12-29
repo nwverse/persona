@@ -6,16 +6,13 @@ import SwiftUI
 /// reviews (never styled green/positive), and the two original answer buttons keyed by the full `q.question`.
 struct SessionReviewCard: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.cardFormCap) private var formCap
+    @Environment(\.cardLocked) private var cardLocked
     var interaction: Interaction
 
     @State private var expanded = false
     @State private var busyAction: (uid: String, label: String)?
     @State private var lastAttemptedLabel: String?
     @State private var reportNaturalHeight: CGFloat = 0
-    @State private var contentHeight: CGFloat = 0
-    @State private var footerHeight: CGFloat = 0
-    @State private var failureHeight: CGFloat = 0
 
     private static let collapsedReportMaxHeight: CGFloat = 220
 
@@ -74,59 +71,44 @@ struct SessionReviewCard: View {
         (interaction.reviewReport ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var contentCap: CGFloat? {
-        guard formCap > 0, formCap.isFinite else { return nil }
-        let fixed = (footerHeight > 0 ? footerHeight + Theme.Space.m : 0) + (failure != nil ? failureHeight + Theme.Space.m : 0)
-        let available = max(formCap - fixed, Theme.Size.tapTarget)
-        return min(contentHeight == 0 ? available : contentHeight, available)
-    }
-
     var body: some View {
         if let q = question, let pair = optionPair {
-            VStack(alignment: .leading, spacing: Theme.Space.m) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: Theme.Space.s) {
-                        kickerRow
-                        Text(titleText)
-                            .font(Theme.Font.secondaryStrong)
-                            .foregroundStyle(.primary)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityIdentifier("session-review-card.title")
+            CardForm {
+                VStack(alignment: .leading, spacing: Theme.Space.s) {
+                    kickerRow
+                    Text(titleText)
+                        .font(Theme.Font.secondaryStrong)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("session-review-card.title")
 
-                        if !reportText.isEmpty {
-                            reportBox
-                        }
-
-                        if SessionReviewPresentation.isAdvisoryOnly(reviewKind: interaction.reviewKind) {
-                            HStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
-                                ThemedIcon(Theme.Icon.info)
-                                    .font(Theme.Font.label)
-                                    .foregroundStyle(.secondary)
-                                Text("Advisory only — never auto-approves")
-                                    .font(Theme.Font.label)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            .accessibilityIdentifier("session-review-card.advisory")
-                        }
+                    if !reportText.isEmpty {
+                        reportBox
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
-                }
-                .scrollBounceBehavior(.basedOnSize)
-                .frame(height: contentCap)
 
+                    if SessionReviewPresentation.isAdvisoryOnly(reviewKind: interaction.reviewKind) {
+                        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
+                            ThemedIcon(Theme.Icon.info)
+                                .font(Theme.Font.label)
+                                .foregroundStyle(.secondary)
+                            Text("Advisory only — never auto-approves")
+                                .font(Theme.Font.label)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .accessibilityIdentifier("session-review-card.advisory")
+                    }
+                }
+            } answers: {
                 if let failure, !isSending {
                     AnswerFailureRow(message: failure) {
                         if let label = lastAttemptedLabel ?? optionPair?.send.label {
                             submit(question: q, label: label)
                         }
                     }
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { failureHeight = $0 }
                 }
 
                 footer(question: q, sendOption: pair.send, dismissOption: pair.dismiss)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { footerHeight = $0 }
             }
             .accessibilityIdentifier("session-review-card")
         } else {
@@ -208,7 +190,7 @@ struct SessionReviewCard: View {
     }
 
     private func submit(question: Question, label: String) {
-        guard !isSending, !answerLocked else { return }
+        guard !cardLocked, !isSending, !answerLocked else { return }
         Haptics.tap()
         let uid = interaction.uid
         busyAction = (uid: uid, label: label)

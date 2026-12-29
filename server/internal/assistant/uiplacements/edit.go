@@ -146,6 +146,9 @@ func Decide(current Layout, recommendation Recommendation, batch Batch, fresh Re
 	if len(batch.commands) == 0 {
 		return out.Err(bad("operations"))
 	}
+	if failure := validateTimelineBatch(batch.commands); failure != nil {
+		return out.Err(failure)
+	}
 	next := current
 	for _, command := range batch.commands {
 		if command == nil {
@@ -262,10 +265,21 @@ func (command setIndent) edit(layout *Layout, rec Recommendation) Fail {
 
 func (c clearOverride) edit(l *Layout, r Recommendation) Fail {
 	confirmation := c.confirmation
-	if confirmation.leaf.leaf == "binding" || !confirmation.valid(*l, r) {
+	if confirmation.leaf.leaf == "binding" || !confirmation.valid(*l, r) && !confirmation.dormant(*l, r) {
 		return bad("override")
 	}
 	return clearLeaf(l, r, confirmation)
+}
+
+// dormant reports a presentation stored for an offered entry that no host has accepted here. It has no effect until
+// the entry is accepted, so taking it back is always safe.
+func (c Confirmation) dormant(layout Layout, r Recommendation) bool {
+	t := c.target
+	if t.key.IsNone() || !t.knownRegion(r) || t.active(r).entry(t.entryID()).binding.IsNone() {
+		return false
+	}
+	stored := layout.overrides.at(t.location).entry(t.entryID()).presentation
+	return c.leaf.copyPresentation(stored, EntryPresentation{}) != (EntryPresentation{})
 }
 
 func (c Confirmation) valid(layout Layout, r Recommendation) bool {
@@ -390,7 +404,9 @@ func adoptLeaf(l *Layout, r Recommendation, c Confirmation) Fail {
 		entry := bucket.entry(id)
 		source := recommended.entry(id)
 		entry.binding = source.binding
-		if before.entry(id).presentation.visibility.IsNone() {
+		// Without a stored visibility the entry keeps its released place at every mount, and the plan can tell it from
+		// one whose visibility somebody confirmed.
+		if before.entry(id).presentation.visibility.IsNone() && !r.hidesShipped(t) {
 			if !source.presentation.visibility.IsNone() && !r.choicesFor(t).allowsVisibility(visibilityOf(source.presentation.visibility)) {
 				return bad("visibility")
 			}

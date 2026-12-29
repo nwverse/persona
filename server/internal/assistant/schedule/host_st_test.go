@@ -264,6 +264,8 @@ func (h *hostST) ValidateScheduleTodo(_ context.Context, _ string, id *string) e
 // assistant's own.
 func (h *hostST) SkillOwner() string { return assistantwire.AssistantID }
 
+func (h *hostST) SignalScheduledTodoSaveFailed(Task, ScheduleRun, string) {}
+
 // SkillCatalogFor is the root's skillCatalogFor: its tool inventory's SkillCatalog (tooltelemetry), over the
 // Service's machines and calls, and the assistant's directory on a machine (assistantCwd), which is none on a machine
 // that has not reported its home, as none of the hub's here has. What else the root gives the inventory (guests, the
@@ -280,7 +282,7 @@ func (h *hostST) SkillCatalogFor(ctx context.Context, machine, sid string, param
 	return inv.SkillCatalog(ctx, machine, sid, params)
 }
 
-// modelsHostST is the models component's Host as the root's Service answered it (models_wire.go's modelsHost) for
+// modelsHostST is the models component's Host as the root's Service answered it (kernel/assembly/models.go's modelsHost) for
 // these tests: the platform's base, and what the models ask of the schedule.
 type modelsHostST struct {
 	*tagsModelHost
@@ -290,6 +292,9 @@ type modelsHostST struct {
 
 // Lang is the root's lang, the user's language: the base's.
 func (h *modelsHostST) Lang(ctx context.Context) i18n.Lang { return h.FakeBase.Lang(ctx) }
+
+// PhysicalDeviceLayer is absent from this lightweight fixture; quota documents simply do not exist here.
+func (h *modelsHostST) PhysicalDeviceLayer() models.DeviceLayer { return nil }
 
 // Settings is the root's modelSettings (profile.go): the effective settings, with no main machine, permission mode,
 // limit fallbacks or collaboration roles saved.

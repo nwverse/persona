@@ -66,7 +66,8 @@ nonisolated enum ForwardMessage {
     static func body(_ raw: String, machine: String? = nil, limit: Int = ForwardMessage.limit) -> String {
         let parsed = ContextRef.parse(MessageSource.strippingMetadata(raw))
         var parts: [String] = []
-        for r in parsed.refs where r.isQuote {
+        // A picked skill (#6171) was for that chat's Agent, not something the message says.
+        for r in parsed.refs where r.isQuote && r.kind != ContextRef.skillKind {
             let lines = [r.quoteHeading] + r.text.components(separatedBy: "\n")
             parts.append(lines.map { "> " + $0 }.joined(separator: "\n"))
         }
@@ -341,7 +342,17 @@ extension AppModel {
                 }
                 // held to the hub's pictures, the rest as files to the assistant's computer (#12973)
                 let spill = MessagePhotos.spill(into: draft.held.files, machine: hubRef(assistantConfig?.machineID ?? hubMachineID), model: self)
-                for img in images { MessagePhotos.add(img, to: &draft.held.images, model: self, limits: imageLimits(), spill: spill) }
+                let limits = imageLimits()
+                if !images.isEmpty {
+                    let pending = images
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        for img in pending {
+                            guard let encoded = await MessagePhotos.encodeAsync(img, maxSide: CGFloat(limits.maxSide)) else { continue }
+                            MessagePhotos.addPreencoded(encoded, original: img, to: &draft.held.images, model: self, limits: limits, spill: spill)
+                        }
+                    }
+                }
                 selectedTab = .assistant
                 #if os(iOS)
                 if let shell = tabRouter as? ShellState {

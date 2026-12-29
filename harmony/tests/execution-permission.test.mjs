@@ -1,0 +1,162 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { registerHooks, stripTypeScriptTypes } from 'node:module';
+import test from 'node:test';
+
+registerHooks({
+  load(url, context, next) {
+    if (url.endsWith('.ts')) {
+      const source = readFileSync(new URL(url), 'utf8');
+      return { format: 'module', source: stripTypeScriptTypes(source), shortCircuit: true };
+    }
+    return next(url, context);
+  }
+});
+
+const mod = await import('../entry/src/main/ets/core/ExecutionPermission.ts');
+
+test('parses plan permission review and tracks deferred tasks', () => {
+  const review = mod.parsePlanPermissionReview({
+    ready_count: 1,
+    blocked_count: 1,
+    permissions: [
+      {
+        requested: 'auto',
+        effective: 'bypassPermissions',
+        source: 'agent',
+        revision: 'r1',
+        allowed_modes: ['default', 'auto', 'bypassPermissions'],
+        machine: 'mac',
+        role_id: 'builder',
+        role: 'Builder',
+        workspace: '/repo',
+        launcher: 'claude',
+        host: 'herdr',
+        agent: 'Claude Code'
+      },
+      {
+        effective: 'plan',
+        source: 'role',
+        reason: 'readonly',
+        allowed_modes: ['plan']
+      }
+    ]
+  });
+  assert.equal(review.ready_count, 1);
+  assert.equal(review.blocked_count, 1);
+  assert.equal(review.permissions[0].role, 'Builder');
+  assert.equal(review.permissions[1].reason, 'readonly');
+
+  const deferredPlan = {
+    id: 'p1',
+    state: 'started',
+    tasks: [
+      { title: 'A', todo_id: 't1' },
+      { title: 'B', todo_id: 'external', permission_deferred: true }
+    ]
+  };
+  assert.equal(mod.planHasDeferredTasks(deferredPlan), true);
+  assert.equal(mod.planIsPendingStart(deferredPlan), true);
+  assert.equal(mod.planPendingTaskCount(deferredPlan), 1);
+
+  const donePlan = { id: 'p2', state: 'started', tasks: [{ title: 'A', todo_id: 't1' }] };
+  assert.equal(mod.planHasDeferredTasks(donePlan), false);
+  assert.equal(mod.planIsPendingStart(donePlan), false);
+});
+
+test('resolves execution permission choice, one-time override, and unsupported fallback', () => {
+  const offer = mod.parseExecutionPermission({
+    revision: 'rev-1',
+    role_label: 'Builder',
+    machine: 'mac-studio',
+    host: 'herdr',
+    agent: 'Claude Code',
+    workspace: '/app',
+    mode: 'auto',
+    source: 'agent',
+    allowed_modes: ['default', 'auto']
+  });
+  const choice = mod.resolveExecutionChoice(offer, 'Mac Studio', 'default');
+  assert.equal(choice.selectedMode, 'default');
+  assert.equal(choice.isAdjusted, true);
+  assert.equal(choice.isBlocked, false);
+  assert.equal(choice.runtimeLine, 'Mac Studio · herdr · Claude Code');
+
+  const unsupported = mod.parseExecutionPermission({
+    revision: 'rev-2',
+    mode: 'auto',
+    source: 'agent',
+    reason: 'unsupported',
+    allowed_modes: ['default']
+  });
+  const blocked = mod.resolveExecutionChoice(unsupported, 'Mac', '');
+  assert.equal(blocked.canFallbackToDefault, true);
+  assert.equal(blocked.isBlocked, true);
+  const unblocked = mod.resolveExecutionChoice(unsupported, 'Mac', 'default');
+  assert.equal(unblocked.isBlocked, false);
+  assert.equal(unblocked.selectedMode, 'default');
+});
+
+test('detects execution offers, stricter roles, supervision scopes, and strips read-only fields', () => {
+  assert.equal(mod.askHasExecutionOffer({ options: [{ label: 'Start', execution_permission: { mode: 'auto', revision: 'r1' } }] }), true);
+  assert.equal(mod.askHasExecutionOffer({ options: [{ label: 'Start' }] }), false);
+  assert.equal(mod.isStricterThanDefault('default', 'auto'), true);
+  assert.equal(mod.isStricterThanDefault('bypassPermissions', 'auto'), false);
+  assert.equal(mod.supervisionScopeOf({ agent_card_supervision: 'supervised' }), 'supervised');
+  assert.equal(mod.supervisionScopeOf({ agent_cards_to_owner: true }), 'off');
+  assert.equal(mod.isExecutionPermissionChangedError('execution_permission_changed', 409), true);
+  assert.equal(mod.isPermissionPreviewChangedError('permission_preview_changed', 409), true);
+
+  const stripped = mod.stripReadOnlyPlanTaskFields({
+    title: 'Fix',
+    permission_deferred: true,
+    permission_confirmation: { mode: 'auto' },
+    native_permission: 'auto'
+  });
+  assert.deepEqual(stripped, { title: 'Fix' });
+});
+
+test('keeps a cause a newer server sends as it came, and never confirms it', () => {
+  const row = { requested: 'bypassPermissions', reason: 'unverified', owner_confirmable: true, revision: 'r1' };
+  const newer = mod.parseTaskPermissionPreview({ ...row, unverified_cause: 'from_a_newer_server' });
+  assert.equal(mod.previewToWireObject(newer).unverified_cause, 'from_a_newer_server');
+  assert.equal(newer.owner_confirmable, undefined);
+  const known = mod.parseTaskPermissionPreview({ ...row, unverified_cause: 'agent_unknown' });
+  assert.equal(known.owner_confirmable, true);
+});
+
+test('formats launch_failed unverified_detail, {name} guidance substitution, and decision offer unverified causes', () => {
+  const preview = mod.parseTaskPermissionPreview({
+    requested: 'auto',
+    effective: 'default',
+    source: 'agent',
+    revision: 'r3',
+    reason: 'unverified',
+    unverified_cause: 'launch_failed',
+    unverified_detail: 'launcher exited with status 1',
+    machine: 'studio-mac'
+  });
+  assert.deepEqual(mod.unverifiedPlanCopy(preview), {
+    why: 'perm_launch_failed',
+    next: 'perm_launch_failed_next',
+    detail: 'launcher exited with status 1'
+  });
+  assert.equal(
+    mod.formatPermissionGuidanceText('Couldn’t verify this task’s launch settings on {name}.', 'Mac Studio', ''),
+    'Couldn’t verify this task’s launch settings on Mac Studio.'
+  );
+
+  const offer = mod.parseExecutionPermission({
+    revision: 'o1',
+    mode: 'auto',
+    source: 'agent',
+    machine: 'studio-mac',
+    reason: 'unverified',
+    unverified_cause: 'launch_failed'
+  });
+  assert.equal(offer.unverifiedCause, 'launch_failed');
+  assert.deepEqual(mod.unverifiedOfferCopy(offer), {
+    why: 'perm_launch_failed',
+    next: 'perm_offer_launch_failed_next'
+  });
+});

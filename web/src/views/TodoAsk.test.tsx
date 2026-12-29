@@ -9,7 +9,8 @@ import { registerComposer } from "../lib/links";
 import { ApiError } from "../lib/api";
 import { getState } from "../lib/store";
 import { boardSectionOf } from "../lib/task-board";
-import { askTake, askTone, awaitsReview, openAsk, sortTodos, type Todo, type TodoAsk } from "../lib/todos";
+import { awaitsReview, openAsk, sortTodos, type Todo, type TodoAsk } from "../lib/todos";
+import { askTake, askTone } from "../lib/todos-ask";
 import { getFeedState, setRoute } from "../lib/feed";
 
 vi.hoisted(() => {
@@ -117,6 +118,21 @@ describe("an ask, as the hub sends it", () => {
 });
 
 describe("the task panel's ask line", () => {
+  it.each(["line", "report"])("takes a writable continuation from the %s to the task instead of accepting silently", async (entry) => {
+    const repair = todo({ manager: "office", ask: {
+      ...decide, recommend: "Start fixes", options: [
+        { label: "Start fixes", leads_to: "Apply changes", grants_execute: true,
+          execution_permission: { mode: "auto", source: "role", allowed_modes: ["auto"], revision: "v1" } },
+        { label: "Keep report", leads_to: "" },
+      ],
+    } });
+    await act(async () => root.render(entry === "line" ? <TodoAskLine todo={repair} /> : <TodoAskPanel todo={repair} />));
+    const review = [...host.querySelectorAll("button")].find((button) => button.textContent === t("assistant-decisionrow.execution_review"))!;
+    act(() => review.click());
+    expect(accepts()).toEqual([]);
+    expect(navigate).toHaveBeenCalledWith({ name: "todos", id: repair.id, manager: "office" });
+  });
+
   it("says what it waits on and the recommendation, with OK", async () => {
     await drawAskLines([todo()]);
     const row = askRow()!;

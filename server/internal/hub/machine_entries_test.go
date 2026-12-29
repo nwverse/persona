@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -110,7 +111,7 @@ func TestTheHubKeepsWhatEachManagerReported(t *testing.T) {
 	// m-0a0a0a goes away (lap seen until then); the hub stops without handing over (a crash). Meanwhile a manager
 	// left the roster and a machine left hub.json: the next hub reads neither.
 	gone := time.Now().UTC().Add(-time.Second)
-	h.devicesGone("m-0a0a0a")
+	h.devicesGone("m-0a0a0a", h.deviceGeneration("m-0a0a0a"))
 	waitFor(t, "the first hub's writes done", func() bool { return entriesSettled(h) })
 	r = keptEntries(t, st)
 	r["x-left"] = map[string]reportedEntry{"box": {Cfg: json.RawMessage(`{"id":"box"}`)}}
@@ -284,7 +285,7 @@ func TestRecordReachIsTheOwnersReport(t *testing.T) {
 		Machines: []devicewire.State{{Machine: proto.Machine{ID: "lap", Name: "Lap", Kind: "ssh", Online: true}, Connected: true}},
 		Entries:  []devicewire.RecMachine{{ID: "lap", Kind: "ssh", Avail: true, RTTMS: 7}},
 	})
-	got := map[string]recMachine{}
+	got := map[string]federation.RecMachine{}
 	for _, r := range h.recordEntries() {
 		got[r.ID] = r
 	}
@@ -292,8 +293,8 @@ func TestRecordReachIsTheOwnersReport(t *testing.T) {
 		t.Fatalf("the record: %+v", got)
 	}
 	// m-0a0a0a goes away: the hub cannot reach lap through it now.
-	h.devicesGone("m-0a0a0a")
-	got = map[string]recMachine{}
+	h.devicesGone("m-0a0a0a", h.deviceGeneration("m-0a0a0a"))
+	got = map[string]federation.RecMachine{}
 	for _, r := range h.recordEntries() {
 		got[r.ID] = r
 	}

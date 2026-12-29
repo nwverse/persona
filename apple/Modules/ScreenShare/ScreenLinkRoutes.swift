@@ -12,33 +12,13 @@ import PersonaScreenKit
 enum ScreenRoutes {
     nonisolated static let log = Logger(subsystem: "persona", category: "screen-link")
 
-    /// Direct routes ship on since the acceptance before real devices passed (#6398); false again turns them off in the
-    /// next build, and the hub's `screen_link_off` keeps every live screen on its relays without one. A DEBUG build
-    /// launched with -showScreenRoutes has them whatever this says.
-    nonisolated static let releaseEnabled = true
+    /// Whether this phone asks the hub for a screen session: direct routes shipped on (#6398) and follow the Settings
+    /// switch (on by default); the hub's `screen_link_off` still keeps every live screen on its relays when needed.
+    nonisolated static var enabled: Bool { ScreenRoutePrefs.automatic }
 
-    /// Whether this app offers direct routes at all (Settings shows the switch only then).
-    nonisolated static var offered: Bool {
-        #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("-showScreenRoutes") { return true }
-        #endif
-        return releaseEnabled
-    }
-
-    /// Whether this phone asks the hub for a screen session: offered, and the Settings switch on (it is by default).
-    nonisolated static var enabled: Bool { offered && ScreenRoutePrefs.automatic }
-
-    /// The video over UDP on direct routes (#7873), never on cellular: on in release builds since the live check against
-    /// a real Mac. False turns it off again; a DEBUG build launched with -showScreenUDP has it either way. It needs
-    /// direct routes on: the same Settings switch covers it.
-    nonisolated static let udpReleaseEnabled = true
-
-    nonisolated static var udpEnabled: Bool {
-        #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("-showScreenUDP") { return enabled }
-        #endif
-        return udpReleaseEnabled && enabled
-    }
+    /// The video over UDP on direct routes (#7873), never on cellular: shipped on and covered by the same Settings
+    /// switch as direct routes.
+    nonisolated static var udpEnabled: Bool { enabled }
 
     /// The Settings switch went off: live sessions go back to their relays and close their direct connections now.
     @MainActor static func turnedOff() {
@@ -61,27 +41,37 @@ enum ScreenRoutes {
     /// Each live screen's routes as last measured and the one in use, by pair (the DEBUG command channel reads them).
     @MainActor static var latest: [String: (routes: [String: LinkStats], current: String, change: PathChange?)] = [:]
 
+    @MainActor static func remove(pair: String) {
+        listeners[pair] = nil
+        meters[pair] = nil
+        flows[pair] = nil
+        latestFlow[pair] = nil
+        latest[pair] = nil
+        ScreenLinkRegistry.shared.remove(pair)
+    }
+
     /// A session opened for pair: register it for the video stream and start probing its direct routes.
     nonisolated static func opened(_ s: ScreenLinkSession, pair: String, group: String, machine: String) {
         ScreenLinkRegistry.shared.set(s, for: pair)
-        if udpEnabled { Task { await s.enableUDP(ScreenUDPSetup { ScreenUDPAESGCM(key: $0) }) } }
+        let useUDP = udpEnabled
         Task { @MainActor in
+            // Close can remove the pair before this hop runs.
+            guard listeners[pair] != nil else {
+                ScreenLinkRegistry.shared.remove(pair)
+                return
+            }
             let p = ScreenLinkProber(session: s, pair: pair, group: group, machine: machine)
             probers[pair] = p
+            if useUDP { Task { await s.enableUDP(ScreenUDPSetup { ScreenUDPAESGCM(key: $0) }) } }
             await p.run()
             probers[pair] = nil
-            listeners[pair] = nil
-            meters[pair] = nil
-            flows[pair] = nil
-            latestFlow[pair] = nil
-            latest[pair] = nil
-            ScreenLinkRegistry.shared.remove(pair)
+            remove(pair: pair)
         }
     }
 
     /// One of the hub's relays of pair's live screen opened again to rejoin its session (attach), nil without the hub.
     @MainActor static func reopenRelay(group: String, machine: String, pair: String, video: Bool) -> ScreenLinkRelaySocket? {
-        guard let api = AppModel.shared.api(group) else { return nil }
+        guard listeners[pair] != nil, let api = AppModel.shared.api(group) else { return nil }
         let port = AppModel.shared.screenPort(MachineRef(group: group, id: machine)) // a Linux desktop's own VNC port (#18142)
         let path = video ? "/api/v1/machines/\(machine)/screen/video/connect" : RFBWebSocket.path(machine: machine, port: port)
         return ScreenLinkRelaySocket(RFBWebSocket(api: api, path: path, pair: pair, protocols: [ScreenLinkWire.subprotocol], attach: true))
@@ -351,8 +341,9 @@ actor ScreenLinkProber {
             case let .routes(routes, current, decision):
                 let stats = routes[current], why = paths?.unavailable, pair = pair
                 await MainActor.run {
-                    ScreenRoutes.meters[pair]?(stats, why)
+                    guard let meter = ScreenRoutes.meters[pair] else { return }
                     ScreenRoutes.latest[pair] = (routes, current, ScreenRoutes.latest[pair]?.change)
+                    meter(stats, why)
                 }
                 if case let .move(to, reason) = decision {
                     let kind = routes[to]?.kind.rawValue ?? "?"
@@ -375,8 +366,9 @@ actor ScreenLinkProber {
             case let .flow(status):
                 let pair = pair
                 await MainActor.run {
-                    ScreenRoutes.flows[pair]?(status)
+                    guard let flow = ScreenRoutes.flows[pair] else { return }
                     ScreenRoutes.latestFlow[pair] = status
+                    flow(status)
                 }
             case let .reopen(video):
                 let group = group, machine = machine, pair = pair

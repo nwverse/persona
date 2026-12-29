@@ -4,23 +4,22 @@ package assistant
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-// supervisorRef is the direction conversation that supervises the decisionAgentReplyService
-// fixture's to-do (newSupervisedService: settings.Main = "conv1" on the assistant machine).
+// supervisorRef is the direction conversation that supervises the decisionAgentReplyService fixture's to-do (newSupervisedService: settings.Main = "conv1" on the assistant machine).
 func supervisorRef() SessionRef {
 	return SessionRef{MachineID: "server", SessionID: "conv1"}
 }
 
-// An exact option label typed in the supervisor / direction conversation settles that
-// conversation's own pending decision card and is delivered to the worker Agent, the same way
-// an answer on the card or task_decided with told_agent=false is (review P1: the record-only
-// path left the worker with no answer even though the card closed).
+// An exact option label typed in the supervisor / direction conversation settles that conversation's own pending decision card and is delivered to the worker Agent, the same way an answer on the card or task_decided with told_agent=false is (review P1: the record-only path left the worker with no answer even though the card closed).
 func TestSupervisorConversationExactChoiceSettles(t *testing.T) {
 	s, f, todo := decisionAgentReplyService(t)
 	a := askOf(s, todo.ID)
@@ -45,9 +44,7 @@ func TestSupervisorConversationExactChoiceSettles(t *testing.T) {
 	}
 }
 
-// A lone option letter in the supervisor conversation must not settle the card: that
-// conversation is the owner's main chat, where a one-letter message usually answers something
-// unrelated. It is treated as free text: the default pauses and the card is handed back.
+// A lone option letter in the supervisor conversation must not settle the card: that conversation is the owner's main chat, where a one-letter message usually answers something unrelated. It is treated as free text: the default pauses and the card is handed back.
 func TestSupervisorConversationLoneLetterDoesNotSettle(t *testing.T) {
 	s, f, todo := decisionAgentReplyService(t)
 	s.userSpokeText(context.Background(), supervisorRef(), "B")
@@ -71,8 +68,7 @@ func TestSupervisorConversationLoneLetterDoesNotSettle(t *testing.T) {
 	}
 }
 
-// Free text in the supervisor conversation pauses the default and hands the decision back to
-// that conversation's supervisor via decision_reply, without guessing an option.
+// Free text in the supervisor conversation pauses the default and hands the decision back to that conversation's supervisor via decision_reply, without guessing an option.
 func TestSupervisorConversationFreeTextHandsBack(t *testing.T) {
 	s, f, todo := decisionAgentReplyService(t)
 	s.userSpokeText(context.Background(), supervisorRef(), "let me think about the rollout risk first")
@@ -88,22 +84,22 @@ func TestSupervisorConversationFreeTextHandsBack(t *testing.T) {
 	})
 }
 
-// A provenance-marked message reaching the supervisor conversation is not the owner answering:
-// it neither settles nor withdraws the pending card.
+// A provenance-marked message reaching the supervisor conversation is not the owner answering: it neither settles nor withdraws the pending card.
 func TestSupervisorConversationProvenanceIgnored(t *testing.T) {
 	s, f, todo := decisionAgentReplyService(t)
 	before := askOf(s, todo.ID)
-	s.userSpokeText(context.Background(), supervisorRef(),
-		prompts.RenderSideConversation("an unrelated request from another conversation"))
+	for _, msg := range []string{
+		prompts.RenderSideConversation("an unrelated request from another conversation"),
+		"/compact",
+		"Persona has 4 bugs we need to review and fix",
+		"Persona 有 4 个 bug 需要我们排查并修复", // i18n-ignore: CJK test fixture
+	} {
+		s.userSpokeText(context.Background(), supervisorRef(), msg)
+	}
 	got := askOf(s, todo.ID)
-	if got == nil || got.AgentReply != nil || !got.DueAt.Equal(before.DueAt) || got.Chosen != "" {
-		t.Fatalf("a side conversation changed the supervisor's pending decision: %+v", got)
-	}
-	if signalled(s, f, todo.ID, sigDecisionReply, "task_decided") {
-		t.Fatal("a side conversation emitted a decision_reply signal")
-	}
-	if todoNow(s, todo.ID).Supervision.State != reviewNeedsUser {
-		t.Fatal("the pending decision left needs_user")
+	if got == nil || got.AgentReply != nil || !got.DueAt.Equal(before.DueAt) || got.Chosen != "" ||
+		signalled(s, f, todo.ID, sigDecisionReply, "task_decided") || todoNow(s, todo.ID).Supervision.State != reviewNeedsUser {
+		t.Fatalf("provenance/unrelated message mutated waiting decision: %+v", got)
 	}
 	// A genuine owner message right after still settles the card.
 	deliveredSupervisorChoice(t, s, supervisorRef(), askOf(s, todo.ID).Options[0].Label, "choice-after-relay")
@@ -112,8 +108,7 @@ func TestSupervisorConversationProvenanceIgnored(t *testing.T) {
 	}
 }
 
-// A text-less spoke (a hook with no payload) cannot answer a supervisor card: there are no
-// owner words to match or hand back, so the decision is left untouched.
+// A text-less spoke (a hook with no payload) cannot answer a supervisor card: there are no owner words to match or hand back, so the decision is left untouched.
 func TestSupervisorConversationEmptyTextIgnored(t *testing.T) {
 	s, f, todo := decisionAgentReplyService(t)
 	before := askOf(s, todo.ID)
@@ -129,8 +124,7 @@ func TestSupervisorConversationEmptyTextIgnored(t *testing.T) {
 	}
 }
 
-// addSecondSupervisedTodo puts another needs_user to-do supervised by conv1 with its own decide
-// ask next to the fixture's to-do, so one message faces two open cards at once.
+// addSecondSupervisedTodo puts another needs_user to-do supervised by conv1 with its own decide ask next to the fixture's to-do, so one message faces two open cards at once.
 func addSecondSupervisedTodo(t *testing.T, s *Service) Todo {
 	t.Helper()
 	now := time.Now().UTC()
@@ -140,45 +134,36 @@ func addSecondSupervisedTodo(t *testing.T, s *Service) Todo {
 		Agents:      []TodoAgent{},
 	}
 	putTodo(s, second)
-	s.accept.mu.Lock()
-	defer s.accept.mu.Unlock()
-	if !s.accept.loaded {
+	if !s.accept.Loaded() {
 		t.Fatal("accept book not loaded")
 	}
-	s.accept.asks[second.ID] = &acceptAsk{
-		Conclusion: true, Outcome: outcomeDecide, Reason: "rollback strategy",
+	acceptancetest.Put(s.accept, second.ID, acceptance.Ask{
+		Conclusion: true, Outcome: acceptance.OutcomeDecide, Reason: "rollback strategy",
 		Recommend: "snapshot", AskedAt: now, DueAt: now.Add(time.Hour),
 		Options: []DecisionOption{
 			{Label: "snapshot", LeadsTo: "restore a snapshot"},
 			{Label: "redeploy", LeadsTo: "ship the previous build"},
 		},
-	}
+	})
 	return second
 }
 
-// When the same supervisor conversation holds several open cards, even a label that exactly
-// matches one card is not applied silently: every open card is handed back for an explicit,
-// unambiguous choice, and none is settled.
+// When the same supervisor conversation holds several open cards, even a label that exactly matches one card is not applied silently: only the matched card is handed back for an explicit, unambiguous choice, while unrelated open cards stay untouched.
 func TestSupervisorConversationMultipleCardsNotSilentlySettled(t *testing.T) {
 	s, f, todo := decisionAgentReplyService(t)
 	second := addSecondSupervisedTodo(t, s)
-	first := askOf(s, todo.ID)
-	// The message exactly names the first card's non-recommended option.
-	msg := first.Options[1].Label
-	s.userSpokeText(context.Background(), supervisorRef(), msg)
-	for _, id := range []string{todo.ID, second.ID} {
-		got := askOf(s, id)
-		if got == nil || got.AgentReply == nil || !got.AcceptedAt.IsZero() || got.Chosen != "" {
-			t.Fatalf("card %s was silently settled instead of handed back: %+v", id, got)
-		}
-		if todoNow(s, id).Supervision.State != reviewNeedsUser {
-			t.Fatalf("card %s left needs_user", id)
-		}
+	first, secondBefore := askOf(s, todo.ID), askOf(s, second.ID)
+	s.userSpokeText(context.Background(), supervisorRef(), first.Options[1].Label)
+	gotFirst := askOf(s, todo.ID)
+	if gotFirst == nil || gotFirst.AgentReply == nil || !gotFirst.AcceptedAt.IsZero() || gotFirst.Chosen != "" || todoNow(s, todo.ID).Supervision.State != reviewNeedsUser {
+		t.Fatalf("matched card %s was silently settled instead of handed back: %+v", todo.ID, gotFirst)
 	}
-	waitFor(t, "both hand-offs", func() bool {
-		return signalled(s, f, todo.ID, sigDecisionReply, "task_decided") &&
-			signalled(s, f, second.ID, sigDecisionReply, "task_decided")
-	})
+	waitFor(t, "matched card hand-off", func() bool { return signalled(s, f, todo.ID, sigDecisionReply, "task_decided") })
+	gotSecond := askOf(s, second.ID)
+	if gotSecond == nil || gotSecond.AgentReply != nil || !gotSecond.AcceptedAt.IsZero() || gotSecond.Chosen != "" ||
+		!gotSecond.DueAt.Equal(secondBefore.DueAt) || todoNow(s, second.ID).Supervision.State != reviewNeedsUser || signalled(s, f, second.ID, sigDecisionReply, "task_decided") {
+		t.Fatalf("unrelated card %s was modified by card 1's option label: %+v", second.ID, gotSecond)
+	}
 }
 
 // leaderRef is an independent direction conversation distinct from the main chat (conv1).
@@ -186,8 +171,7 @@ func leaderDirectionRef() SessionRef {
 	return SessionRef{MachineID: "server", SessionID: "lead1"}
 }
 
-// putLeaderDecisionTodo registers a needs_user to-do supervised by lead1 with its own decide
-// ask, mirroring a card an independent direction raised through task_plan/task_review.
+// putLeaderDecisionTodo registers a needs_user to-do supervised by lead1 with its own decide ask, mirroring a card an independent direction raised through task_plan/task_review.
 func putLeaderDecisionTodo(t *testing.T, s *Service) Todo {
 	t.Helper()
 	now := time.Now().UTC()
@@ -197,24 +181,21 @@ func putLeaderDecisionTodo(t *testing.T, s *Service) Todo {
 		Agents:      []TodoAgent{},
 	}
 	putTodo(s, leader)
-	s.accept.mu.Lock()
-	defer s.accept.mu.Unlock()
-	if !s.accept.loaded {
+	if !s.accept.Loaded() {
 		t.Fatal("accept book not loaded")
 	}
-	s.accept.asks[leader.ID] = &acceptAsk{
-		Conclusion: true, Outcome: outcomeDecide, Reason: "rollback strategy",
+	acceptancetest.Put(s.accept, leader.ID, acceptance.Ask{
+		Conclusion: true, Outcome: acceptance.OutcomeDecide, Reason: "rollback strategy",
 		Recommend: "snapshot", AskedAt: now, DueAt: now.Add(time.Hour),
 		Options: []DecisionOption{
 			{Label: "snapshot", LeadsTo: "restore a snapshot"},
 			{Label: "redeploy", LeadsTo: "ship the previous build"},
 		},
-	}
+	})
 	return leader
 }
 
-// decisionReplyTarget reads the queued decision_reply signal's explicit To and the conversation
-// digestTo would deliver it to, so a regression cannot hide behind the pending-key alone.
+// decisionReplyTarget reads the queued decision_reply signal's explicit To and the conversation digestTo would deliver it to, so a regression cannot hide behind the pending-key alone.
 func decisionReplyTarget(t *testing.T, s *Service, id string) (to, routed string) {
 	t.Helper()
 	b := &s.supervise
@@ -227,9 +208,7 @@ func decisionReplyTarget(t *testing.T, s *Service, id string) (to, routed string
 	return g.To, s.digestTo(context.Background(), s.settings(context.Background()), g)
 }
 
-// A free-text reply in an independent direction conversation must hand the pending card back to
-// that direction, not the main conversation: the decision_reply signal names the leader
-// explicitly, so digestTo no longer falls back to Main for its needs_user card (#12430 retest).
+// A free-text reply in an independent direction conversation must hand the pending card back to that direction, not the main conversation: the decision_reply signal names the leader explicitly, so digestTo no longer falls back to Main for its needs_user card (#12430 retest).
 func TestLeaderDirectionFreeTextHandsBackToLeader(t *testing.T) {
 	s, f, _ := decisionAgentReplyService(t)
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
@@ -250,8 +229,7 @@ func TestLeaderDirectionFreeTextHandsBackToLeader(t *testing.T) {
 	}
 }
 
-// A lone letter in an independent direction is free text there (the P1 fix), and its hand-back
-// must also reach the direction that owns the card rather than the main conversation.
+// A lone letter in an independent direction is free text there (the P1 fix), and its hand-back must also reach the direction that owns the card rather than the main conversation.
 func TestLeaderDirectionLoneLetterHandsBackToLeader(t *testing.T) {
 	s, f, _ := decisionAgentReplyService(t)
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
@@ -269,8 +247,7 @@ func TestLeaderDirectionLoneLetterHandsBackToLeader(t *testing.T) {
 	}
 }
 
-// A card supervised by the main conversation keeps the legacy no-To routing, so an active
-// background supervisor still receives its hand-back the way it did before.
+// A card supervised by the main conversation keeps the legacy no-To routing, so an active background supervisor still receives its hand-back the way it did before.
 func TestMainConversationDecisionReplyKeepsLegacyRouting(t *testing.T) {
 	s, f, todo := decisionAgentReplyService(t) // settings.Main = conv1, the fixture's supervisor
 	s.userSpokeText(context.Background(), supervisorRef(), "let me think it over")
@@ -283,9 +260,7 @@ func TestMainConversationDecisionReplyKeepsLegacyRouting(t *testing.T) {
 	}
 }
 
-// An exact choice in an independent direction settles the card and reaches the worker Agent,
-// while the direction keeps no spurious hand-back signal. It reuses the standard fixture, whose
-// to-do has a live worker session, and moves its supervision to a leader first.
+// An exact choice in an independent direction settles the card and reaches the worker Agent, while the direction keeps no spurious hand-back signal. It reuses the standard fixture, whose to-do has a live worker session, and moves its supervision to a leader first.
 func TestLeaderDirectionExactChoiceDeliversToWorker(t *testing.T) {
 	s, f, todo := decisionAgentReplyService(t)
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
@@ -309,10 +284,7 @@ func TestLeaderDirectionExactChoiceDeliversToWorker(t *testing.T) {
 	}
 }
 
-// An owner reply in the task's own Agent chat keeps the shared, legacy routing even when an
-// independent leader supervises the task: its decision_reply carries no explicit To, so
-// digestTo's needs_user escalation to the main conversation and digestTarget's runtime-policy
-// handling still apply (review P1: the supervisor-conversation fix must not reroute this path).
+// An owner reply in the task's own Agent chat keeps the shared, legacy routing even when an independent leader supervises the task: its decision_reply carries no explicit To, so digestTo's needs_user escalation to the main conversation and digestTarget's runtime-policy handling still apply (review P1: the supervisor-conversation fix must not reroute this path).
 func TestAgentChatReplyOnLeaderTaskKeepsLegacyRouting(t *testing.T) {
 	s, f, todo := decisionAgentReplyService(t)
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
@@ -337,25 +309,14 @@ func TestAgentChatReplyOnLeaderTaskKeepsLegacyRouting(t *testing.T) {
 	}
 }
 
-// A supervisor-conversation hand-back must keep routing to its owning direction across a manager
-// restart. The persisted reply records its supervisor origin; the recovery sweep rebuilds the
-// explicit leader destination instead of the shared no-To signal that would escalate a
-// needs_user card back to Main.
-//
-// Both managers hold their digest (heldSuperviseTimings): the restart comes while the hand-back
-// is still untold, and the test reads what the sweep queued. With a 20 ms gather, a loaded
-// machine let the first manager's digest tell it before the restart, so the sweep rightly had
-// nothing to recover, or let the new manager's digest take the queued signal first (#17829).
+// A supervisor-conversation hand-back must keep routing to its owning direction across a manager restart. The persisted reply records its supervisor origin; the recovery sweep rebuilds the explicit leader destination instead of the shared no-To signal that would escalate a needs_user card back to Main. Both managers hold their digest (heldSuperviseTimings): the restart comes while the hand-back is still untold, and the test reads what the sweep queued. With a 20 ms gather, a loaded machine let the first manager's digest tell it before the restart, so the sweep rightly had nothing to recover, or let the new manager's digest take the queued signal first (#17829).
 func TestSupervisorHandBackRoutingSurvivesRestart(t *testing.T) {
 	st := &memStore{}
 	first, f := newQuietServiceTimed(t, st, heldSuperviseTimings())
 	setSettings(t, first, func(v *Settings) { v.Leaders = []string{"lead1"} })
-	first.accept.mu.Lock()
-	if !first.loadAcceptLocked(context.Background()) {
-		first.accept.mu.Unlock()
+	if !first.accept.Ready(context.Background()) {
 		t.Fatal("the accept book could not be loaded")
 	}
-	first.accept.mu.Unlock()
 	leader := putLeaderDecisionTodo(t, first)
 	first.userSpokeText(context.Background(), leaderDirectionRef(), "let me think about the rollout risk first")
 	waitFor(t, "the leader hand-off", func() bool {
@@ -379,20 +340,39 @@ func TestSupervisorHandBackRoutingSurvivesRestart(t *testing.T) {
 	}
 }
 
-// A can_wait decision held for a briefing has no card and the owner has never seen this round.
-// Any message in its supervisor conversation must leave the hold, the card and the ask untouched:
-// neither release it for hand-back nor settle an option label.
+// A change to a decision held for a briefing reaches the conversations' work counted before it (#39237): answered in words, or aged out by a shorter Can wait SLA, the counted work is the fresh count, no longer the held one.
+func TestBriefingHoldChangesReachCountedWork(t *testing.T) {
+	for _, change := range []func(*Service, Todo){
+		func(s *Service, todo Todo) {
+			mustDo(t, s.answeredInWords(context.Background(), todo.ID, askOf(s, todo.ID).AskedAt))
+		},
+		func(s *Service, _ Todo) {
+			setSettings(t, s, func(v *Settings) { v.TodosV2CanWaitSLAHours = intPtr(24) })
+		},
+	} {
+		s, _, todo := decisionAgentReplyService(t)
+		work := func() string {
+			return fmt.Sprint(s.todos.workCache.TodoWorkCached(time.Now(), s.todos.gen.Load(), s.withTodoWorkSource))
+		}
+		acceptancetest.Edit(s.accept, todo.ID, func(a *acceptance.Ask) {
+			a.ForBriefing, a.NoCard, a.AskedAt = true, true, time.Now().Add(-30*time.Hour) // held under the 48-hour default
+		})
+		s.todos.workCache.Invalidate()
+		held := work()
+		change(s, todo)
+		got := work()
+		s.todos.workCache.Invalidate()
+		if fresh := work(); got != fresh || got == held {
+			t.Fatalf("counted work %s after the change, want the fresh count %s, not the held %s", got, fresh, held)
+		}
+	}
+}
+
+// A can_wait decision held for a briefing has no card and the owner has never seen this round. Any message in its supervisor conversation must leave the hold, the card and the ask untouched: neither release it for hand-back nor settle an option label.
 func TestHeldForBriefingDecisionIgnoresSupervisorConversation(t *testing.T) {
 	s, f, todo := decisionAgentReplyService(t)
-	s.accept.mu.Lock()
-	a := s.accept.asks[todo.ID]
-	if a == nil {
-		s.accept.mu.Unlock()
-		t.Fatal("no decide ask to hold for a briefing")
-	}
-	a.ForBriefing, a.NoCard = true, true
-	s.accept.mu.Unlock()
-	if !s.waitsForBriefing(todo.ID) {
+	acceptancetest.Edit(s.accept, todo.ID, func(a *acceptance.Ask) { a.ForBriefing, a.NoCard = true, true })
+	if heldNow, _ := s.briefingHolds()(todo.ID); !heldNow {
 		t.Fatal("the fixture ask is not held for a briefing")
 	}
 	before := askOf(s, todo.ID)
@@ -413,11 +393,9 @@ func TestHeldForBriefingDecisionIgnoresSupervisorConversation(t *testing.T) {
 	}
 }
 
-// An active "Don't handle" dismissal hides the round from the supervisor reverse-lookup: neither
-// an exact option label nor free text may reopen, hand back or settle it. Undoing the dismissal
-// restores normal answering.
+// An active "Don't handle" dismissal hides the round from the supervisor reverse-lookup: neither an exact option label nor free text may reopen, hand back or settle it. Undoing the dismissal restores normal answering.
 func TestDismissedDecisionIgnoresSupervisorConversation(t *testing.T) {
-	// A real store is required: with no store, chooseOption fails on errAcceptStore before it can
+	// A real store is required: with no store, chooseOption fails on acceptance.ErrStore before it can
 	// deliver or record, which would mask whether the dismissal gate actually blocks settlement.
 	// The fixture is built by hand because memStore has no task_plans table for the plan flow.
 	st := &memStore{}
@@ -429,33 +407,25 @@ func TestDismissedDecisionIgnoresSupervisorConversation(t *testing.T) {
 			Reviews: []TaskReview{{At: now, Verdict: reviewNeedsUser, Note: "needs an owner choice"}}},
 	}
 	putTodo(s, todo)
-	s.accept.mu.Lock()
-	if !s.loadAcceptLocked(context.Background()) {
-		s.accept.mu.Unlock()
+	if !s.accept.Ready(context.Background()) {
 		t.Fatal("the accept book could not be loaded")
 	}
-	s.accept.asks[todo.ID] = &acceptAsk{
-		Conclusion: true, Outcome: outcomeDecide, Reason: "rollback strategy",
+	acceptancetest.Put(s.accept, todo.ID, acceptance.Ask{
+		Conclusion: true, Outcome: acceptance.OutcomeDecide, Reason: "rollback strategy",
 		Recommend: "snapshot", AskedAt: now, DueAt: now.Add(time.Hour),
 		Options: []DecisionOption{
 			{Label: "snapshot", LeadsTo: "restore a snapshot"},
 			{Label: "redeploy", LeadsTo: "ship the previous build"},
 		},
-	}
-	s.accept.mu.Unlock()
+	})
 	review := triageLatestReview(todoNow(s, todo.ID).Supervision)
 	if review == nil {
 		t.Fatal("the fixture has no needs_user review")
 	}
-	dismiss := func(undone bool) {
-		s.reviewDismissals.mu.Lock()
-		s.reviewDismissals.loaded = true
-		s.reviewDismissals.byTodo = map[string]taskReviewDismissal{
-			todo.ID: {decisionReview: decisionReview{ReviewAt: review.At, DismissalID: "dismiss-1"}, Undone: undone},
-		}
-		s.reviewDismissals.mu.Unlock()
+	hidden, err := s.changeDecisionDismissal(context.Background(), todo.ID, review.At, "", false)
+	if err != nil {
+		t.Fatal(err)
 	}
-	dismiss(false)
 	want := "redeploy" // the non-recommended option, so chooseOption takes its full delivery path
 	deliveredSupervisorChoice(t, s, supervisorRef(), want, "dismissed-choice-1")
 	if got := askOf(s, todo.ID); got == nil || got.Chosen != "" || !got.AcceptedAt.IsZero() || got.AgentReply != nil {
@@ -475,7 +445,9 @@ func TestDismissedDecisionIgnoresSupervisorConversation(t *testing.T) {
 		t.Fatal("the dismissed decision left needs_user")
 	}
 	// Undo restores the ordinary path: the same exact label now settles the round once delivered.
-	dismiss(true)
+	if _, err := s.changeDecisionDismissal(context.Background(), todo.ID, review.At, hidden.DismissalID, true); err != nil {
+		t.Fatal(err)
+	}
 	deliveredSupervisorChoice(t, s, supervisorRef(), want, "dismissed-choice-2")
 	if got := askOf(s, todo.ID); got == nil || got.AcceptedAt.IsZero() || got.Chosen != want {
 		t.Fatalf("the decision did not answer after Undo: %+v", got)

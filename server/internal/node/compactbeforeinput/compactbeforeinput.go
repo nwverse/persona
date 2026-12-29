@@ -18,6 +18,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modelretry/httpstatus"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -34,7 +35,7 @@ const (
 // transientFailureMarkers are provider/runtime errors worth one later retry. The match is case-insensitive against
 // the recorded compaction error.
 var transientFailureMarkers = []string{
-	"summarization produced empty response", "502", "503", "504", "529", "upstream", "timeout", "deadline exceeded",
+	"summarization produced empty response", "upstream", "timeout", "deadline exceeded",
 	"overloaded", "connection reset", "eof", "bad gateway",
 }
 
@@ -162,6 +163,9 @@ func RetryEligible(retried bool, attemptStartedAt time.Time, run *proto.Compacti
 		return false
 	}
 	failure := strings.ToLower(run.Error)
+	if httpstatus.Has(failure, "502", "503", "504", "529") {
+		return true
+	}
 	for _, marker := range transientFailureMarkers {
 		if strings.Contains(failure, marker) {
 			return true
@@ -289,25 +293,27 @@ func RunIdle(ctx context.Context, g Gate, id string, in IdleInput) error {
 		c.ContextTokens < 10000 || c.ContextTokens > 10000000 || in.source == nil || v.agent != "claude" {
 		return nil
 	}
-	busy, compacting, tokens := v.busy, v.compacting, v.contextTokens
-	if busy && !compacting {
+	compacting := v.hasCompaction()
+	if v.turnBusy() && !compacting {
 		return nil
 	}
-	if tokens > 0 {
-		g.RecordIdleContext(id, tokens)
+	if v.contextTokens > 0 {
+		g.RecordIdleContext(id, v.contextTokens)
 	}
-	if !compacting {
-		now := time.Now().UTC()
-		if !g.ClaimIdleAttempt(id, c, now) {
-			return nil
-		}
-		if err := g.StartCompaction(ctx, now, "auto"); err != nil {
-			return err
-		}
-		g.Logf("assistant %s: compacting before unattended delivery", g.ShortID(id))
-	} else {
+	if compacting {
 		return g.Refusal(assistantwire.CodeConversationCompacting, i18n.T(i18n.From(ctx), "assistant-start.compacting"), nil)
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	if !g.ClaimIdleAttempt(id, c, now) {
+		return nil
+	}
+	if err := g.StartCompaction(ctx, now, "auto"); err != nil {
+		return err
+	}
+	g.Logf("assistant %s: compacting before unattended delivery", g.ShortID(id))
 
 	tick := time.NewTicker(PollInterval)
 	defer tick.Stop()

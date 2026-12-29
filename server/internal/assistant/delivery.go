@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -58,8 +60,8 @@ func (d *TodoDelivery) held() bool {
 // deliveryClosable: a task delivered so far may be closed.
 func deliveryClosable(state string) bool { return state == deliveryLive || state == deliveryNone }
 
-func (t Todo) hasStructuredDelivery(brief TaskBrief) bool {
-	return t.hasTaskRuntime() || brief.workModeDeclared() || brief.CompletionModeNow.Valid()
+func (t Todo) hasStructuredDelivery(brief briefs.TaskBrief) bool {
+	return t.hasTaskRuntime() || brief.WorkModeWasDeclared() || brief.CompletionModeNow.Valid()
 }
 
 // judgedDelivery validates the legacy done judge's JSON fields. Gate text is for display.
@@ -91,6 +93,32 @@ func deliveryStage(state string) string {
 		return "deploy"
 	}
 	return ""
+}
+
+// displayStage projects progress for readers without advancing the task's recorded stage.
+func (t Todo) displayStage(delivery *TodoDelivery) string {
+	if t.StageKind == "general" {
+		return t.Stage
+	}
+	var prs taskview.PRProgress
+	observe := func(p *TodoPRStatus) {
+		if p != nil && p.URL != "" {
+			prs.Observe(p.State, p.Review, p.Checks, p.Draft, p.Conflicts)
+		}
+	}
+	primary := t.PRStatus
+	if t.PRURL != "" {
+		primary = prFacts(t, t.PRURL)
+	}
+	observe(primary)
+	for i := range t.OtherPRs {
+		observe(&t.OtherPRs[i])
+	}
+	floor := ""
+	if delivery != nil {
+		floor = deliveryStage(delivery.State)
+	}
+	return prs.Stage(t.Stage, floor, t.PRURL != "" && primary == nil || len(t.PRs) > len(t.OtherPRs))
 }
 
 // setTaskDelivery keeps the delivery in the stage ledger and on the to-do.
@@ -134,12 +162,10 @@ func (s *Service) writeTaskDelivery(ctx context.Context, id string, d TodoDelive
 	cur.Delivery = &d
 	next := maps.Clone(b.stages)
 	next[id] = cur
-	if st := s.store(); st != nil {
-		if err := st.PutSetting(ctx, reportStagesKey, next); err != nil {
-			s.logf("task %s: delivery: %v", id, err)
-			b.mu.Unlock()
-			return false
-		}
+	if err := s.putStages(ctx, id, next); err != nil {
+		s.logf("task %s: delivery: %v", id, err)
+		b.mu.Unlock()
+		return false
 	}
 	b.stages = next
 	b.mu.Unlock()
@@ -316,9 +342,9 @@ func deliverySummary(t Todo) string {
 // oldest snapshotApprovalLimit of its own).
 func (s *Service) snapshotApprovals(ctx context.Context, web string) []prompts.SnapshotApproval {
 	var list []Todo
-	for _, t := range s.todosOf(ctx, "*") {
+	for _, t := range s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil }) {
 		t.Delivery = currentDelivery(t)
-		if t.Origin != "" && t.DoneAt == nil && t.Delivery.waitsForOwner() {
+		if t.Delivery.waitsForOwner() {
 			list = append(list, t)
 		}
 	}

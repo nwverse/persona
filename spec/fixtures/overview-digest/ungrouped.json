@@ -1,0 +1,17 @@
+{
+  "generated_at": "2026-12-05T12:00:00Z",
+  "axis": "category",
+  "named_clusters": "none",
+  "clusters": [
+    {
+      "key": "ungrouped",
+      "axis": "category",
+      "total": 1,
+      "open": 1,
+      "buckets": { "todo": 1 },
+      "lifecycle": { "unset": 1 },
+      "age_buckets": { "lt_1d": 1 }
+    }
+  ],
+  "totals": { "items": 1, "open": 1, "clusters": 1 }
+}

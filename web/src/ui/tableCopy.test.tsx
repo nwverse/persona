@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { createElement } from "react";
+import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Markdown } from "./Markdown";
@@ -92,14 +93,19 @@ describe("Markdown table copy button", () => {
     const doc = new DOMParser().parseFromString(html, "text/html");
     const button = doc.querySelector("button");
     expect(button?.getAttribute("aria-label")).toBe("复制表格");
-    // it shows with the cap it sits on (audit item 77): on hover, and while the button has the keyboard's focus, not
-    // after a click (a clicked button keeps the focus, and the cap would stay over the header taking no clicks)
+    // it shows with the cap it sits on (audit item 77), by the rules in table-tools.css: while the mouse is on the header
+    // row or on it, and while anything in the table has the keyboard's focus, not after a click (a clicked button keeps
+    // the focus, and the cap would stay over the header taking no clicks)
     const cap = button?.closest("[data-table-copy]");
     expect(cap?.className).toContain("opacity-0");
-    expect(cap?.className).toContain("group-hover/table:opacity-100");
-    expect(cap?.className).toContain("has-[:focus-visible]:opacity-100");
-    expect(cap?.className).not.toContain("focus-within");
-    expect(button?.className).toContain("focus-visible:pointer-events-auto");
+    expect(cap?.className).not.toContain("hover/table");
+    expect(cap?.className).not.toContain("focus");
+    const css = readFileSync("src/ui/table-tools.css", "utf8");
+    for (const when of [":has(> table > thead:hover)", ":has(:focus-visible)"]) {
+      expect(css).toContain(`.md-table${when} > [data-table-copy]`);
+      expect(css).toContain(`.md-table${when} > [data-table-copy] > button`);
+    }
+    expect(css).not.toContain("focus-within");
     expect(doc.querySelector("table button")).toBeNull();
   });
 
@@ -110,6 +116,7 @@ describe("Markdown table copy button", () => {
         reports.push(cb);
       }
       observe() {}
+      unobserve() {}
       disconnect() {}
     });
     const read = vi.spyOn(HTMLElement.prototype, "offsetTop", "get").mockReturnValue(30);
@@ -122,10 +129,45 @@ describe("Markdown table copy button", () => {
     const cap = host.querySelector<HTMLElement>(".md-table > [data-table-copy]")!;
     expect(read).not.toHaveBeenCalled();
     expect(cap.style.top).toBe("");
-    act(() => reports[0]([], {} as ResizeObserver));
+    act(() => reports[0]([{ target: host.querySelector("table")! } as unknown as ResizeObserverEntry], {} as ResizeObserver));
     // the cap lies on the header row, the button inset in it
     expect(cap.style.top).toBe("30px");
     expect(cap.querySelector("button")).not.toBeNull();
+    act(() => root.unmount());
+  });
+
+  it("reads every table in a report before writing any cap, so they share one layout", async () => {
+    const reports: ResizeObserverCallback[] = [];
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(cb: ResizeObserverCallback) {
+        reports.push(cb);
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    });
+    const order: string[] = [];
+    vi.spyOn(HTMLElement.prototype, "offsetTop", "get").mockImplementation(() => (order.push("read"), 30));
+    const top = Object.getOwnPropertyDescriptor(CSSStyleDeclaration.prototype, "top")!;
+    vi.spyOn(CSSStyleDeclaration.prototype, "top", "set").mockImplementation(function (this: CSSStyleDeclaration, v: string) {
+      order.push("write");
+      top.set!.call(this, v);
+    });
+    const { act } = await import("react");
+    const { createRoot } = await import("react-dom/client");
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    act(() => root.render(createElement(Markdown, { text: `${md}\n\nBetween.\n\n${md}` })));
+    const tables = [...host.querySelectorAll("table")];
+    expect(tables).toHaveLength(2);
+    expect(reports).toHaveLength(1);
+    act(() => reports[0](tables.map((target) => ({ target }) as unknown as ResizeObserverEntry), {} as ResizeObserver));
+    expect(order).toEqual(["read", "read", "write", "write"]);
+    // a second report with nothing moved writes nothing
+    order.length = 0;
+    act(() => reports[0](tables.map((target) => ({ target }) as unknown as ResizeObserverEntry), {} as ResizeObserver));
+    expect(order).toEqual(["read", "read"]);
     act(() => root.unmount());
   });
 

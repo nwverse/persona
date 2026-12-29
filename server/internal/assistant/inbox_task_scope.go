@@ -46,6 +46,3 @@ func (s *Service) scopeInboxTasks(sc inboxScope, tasks []prompts.InboxTask) []pr
 		return ok && sc.repo != "" && taskOfRepo(t, sc.repo), t.Title + "\n" + t.Notes, ok
 	})
 }
-
-func foldSpace(s string) string                            { return taskapp.FoldSpace(s) }
-func judgeEvidence(task prompts.InboxTask, ev string) bool { return taskapp.JudgeEvidence(task, ev) }

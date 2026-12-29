@@ -3,7 +3,7 @@ import { stateOf } from "./format";
 import { isBlockingBackground } from "./types";
 import type { Session, Subagent, Workflow } from "./types";
 import type { SessionLookup, Todo } from "./todos";
-import { backgroundCommandLine, backgroundWaitLine, waitingOnWorkflow, workflowCounts, type WaitLine } from "./workflow-reads";
+import { backgroundCommandLine, backgroundWaitLine, waitingOnWorkflow, type WaitLine } from "./workflow-reads";
 import { runningChildren } from "./child-sessions";
 import { timeOrNaN } from "./times";
 
@@ -74,13 +74,15 @@ export interface BackgroundActivity {
   streaming: boolean;
   outgoing: boolean;
   awaiting: boolean;
+  /** A pending tool or thought in the current foreground turn takes precedence over a stale background flag (#40410). */
+  foregroundPending?: boolean;
 }
 
 /** The one background kind that represents an ended turn, in display priority order. Null leaves the turn live. A
  *  command requires the hub's explicit background_working flag: a foreground turn, and an older hub without the flag,
  *  keep their old rendering even when background tasks are listed. */
 export function backgroundTurn(s: Session | undefined, subagents: Subagent[] | undefined, activity: BackgroundActivity): { kind: BackgroundTurnKind; line?: WaitLine } | null {
-  if (!s || activity.streaming || activity.outgoing || activity.awaiting) return null;
+  if (!s || activity.streaming || activity.outgoing || activity.awaiting || activity.foregroundPending) return null;
   if (waitingOnWorkflow(s)) return { kind: "workflow" };
   if (waitingOnSubagents(s, subagents)) return { kind: "subtasks" };
   const wait = backgroundWaitLine(s);
@@ -102,17 +104,4 @@ export function taskBackgroundWork(todo: Todo | undefined, lookup: SessionLookup
   const workflows = work.flatMap((w) => w.workflow ? [w.workflow] : []).sort((a, b) => (b.started_at ?? "").localeCompare(a.started_at ?? ""));
   return { tasks: work.reduce((n, w) => n + w.tasks, 0), subagents: work.reduce((n, w) => n + w.subagents, 0),
     workflows: work.reduce((n, w) => n + w.workflows, 0), workflow: workflows[0] };
-}
-
-/** Same phase and done/started count as the Agent's running footer; other work stays explicit. */
-export function backgroundWorkLine(work: BackgroundWork | undefined): string | undefined {
-  if (!work) return undefined;
-  const parts: string[] = [];
-  if (work.workflows) {
-    parts.push([t("chat-runningstatusbar.background_workflow"), work.workflow?.phase, work.workflow ? workflowCounts(work.workflow) : undefined,
-      work.workflows > 1 ? t("chat-runningstatusbar.more_workflows", { count: work.workflows - 1 }) : undefined].filter(Boolean).join(" · "));
-  }
-  if (work.tasks) parts.push(t("assistant-tasks.background_tasks_running", { count: work.tasks }));
-  if (work.subagents) parts.push(t("assistant-tasks.subagents_count_running", { count: work.subagents }));
-  return parts.join(" · ") || t("assistant-tasks.background_running");
 }

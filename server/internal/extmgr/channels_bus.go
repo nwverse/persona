@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/extmgr/channelcall"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -54,19 +55,20 @@ func (h *Manager) channelsAppCall(ctx context.Context, p assistantwire.AppCall) 
 			return nil, false, nil
 		}
 		var a struct {
-			InteractionID string `json:"interaction_id"`
-			Action        string `json:"action"`
-			Channel       string `json:"channel"`
-			Kind          string `json:"kind"`
-			ApprovalReply bool   `json:"approval_reply"`
-			MessageID     string `json:"message_id"`
-			ParentID      string `json:"parent_id"`
-			ChatID        string `json:"chat_id"`
-			Clarify       bool   `json:"clarify"`
-			Text          string `json:"text"`
-			ClientMsgID   string `json:"client_msg_id"`
-			MachineID     string `json:"machine_id"`
-			SessionID     string `json:"session_id"`
+			InteractionID string    `json:"interaction_id"`
+			Action        string    `json:"action"`
+			Channel       string    `json:"channel"`
+			Kind          string    `json:"kind"`
+			ApprovalReply bool      `json:"approval_reply"`
+			MessageID     string    `json:"message_id"`
+			ParentID      string    `json:"parent_id"`
+			ChatID        string    `json:"chat_id"`
+			Clarify       bool      `json:"clarify"`
+			Text          string    `json:"text"`
+			ClientMsgID   string    `json:"client_msg_id"`
+			MachineID     string    `json:"machine_id"`
+			SessionID     string    `json:"session_id"`
+			CreatedAt     time.Time `json:"created_at"`
 		}
 		if err := json.Unmarshal(p.Params, &a); err != nil {
 			return nil, true, err
@@ -85,7 +87,7 @@ func (h *Manager) channelsAppCall(ctx context.Context, p assistantwire.AppCall) 
 			}
 			expected := assistantwire.OwnerApprovalProof{MessageID: a.MessageID, ParentID: a.ParentID, ChatID: a.ChatID, Text: a.Text}
 			var proof assistantwire.OwnerApprovalProof
-			proof, err = h.takeOwnerApproval(a.Action, a.Channel, strings.TrimSpace(a.InteractionID), a.Kind, expected)
+			proof, err = h.chans.in.actions.TakeApproval(a.Action, a.Channel, strings.TrimSpace(a.InteractionID), a.Kind, expected)
 			if err == nil {
 				out = map[string]any{"owner_approval_proof": proof}
 			}
@@ -93,7 +95,7 @@ func (h *Manager) channelsAppCall(ctx context.Context, p assistantwire.AppCall) 
 			// The assistant answers a card from a channel only with the owner's action handed over with that press or
 			// message in that channel (a card's for that card, a message's for a kind it takes typed), once
 			// (fleet_routes.go channelResolve there; kind is the queue's).
-			err = h.takeOwnerAction(a.Action, a.Channel, strings.TrimSpace(a.InteractionID), a.Kind)
+			err = h.chans.in.actions.Take(a.Action, a.Channel, strings.TrimSpace(a.InteractionID), a.Kind, a.CreatedAt)
 			if err == nil && a.Clarify {
 				out = map[string]any{"clarification_proof": h.clarificationProofs.issue(question)}
 			} else {
@@ -112,39 +114,40 @@ func (h *Manager) channelsAppCall(ctx context.Context, p assistantwire.AppCall) 
 
 func (h *Manager) feishuCall(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	var a struct {
-		ReplyTo    string             `json:"reply_to"`
-		Card       string             `json:"card"`
-		Fallback   string             `json:"fallback"`
-		FullAnswer bool               `json:"full_answer"`
-		UUID       string             `json:"uuid"`
-		NoDetour   bool               `json:"no_detour"` // feishu.post / feishu.text: a reply to a parent that is gone fails, it is not sent into the chat
-		Text       string             `json:"text"`
-		MessageID  string             `json:"message_id"`
-		Emoji      string             `json:"emoji"`
-		ReactionID string             `json:"reaction_id"`
-		Key        string             `json:"key"`
-		Kind       string             `json:"kind"`
-		Name       string             `json:"name"`
-		Data       []byte             `json:"data"`
-		MachineID  string             `json:"machine_id"`
-		AsFile     bool               `json:"as_file"` // feishu.resource: the message's inline image slots are full
-		OpenID     string             `json:"open_id"`
-		Enabled    *bool              `json:"enabled"`
-		Features   map[string]bool    `json:"features"`
-		CotID      string             `json:"cot_id"`
-		Events     []botcard.CotEvent `json:"events"`
-		Reason     string             `json:"reason"`
-		ChatID     string             `json:"chat_id"`   // feishu.post / feishu.text: the chat to send into (default: the owner's)
-		Handoff    string             `json:"handoff"`   // feishu.text: a proxy reply (bots_handoff.go)
-		Guest      string             `json:"guest"`     // feishu.text / feishu.cot_create / feishu.guest_end: a guest turn (bots_guest.go)
-		Confirmed  bool               `json:"confirmed"` // feishu.text: the owner approved the draft
-		Outcome    string             `json:"outcome"`   // feishu.handoff_end
-		InThread   bool               `json:"in_thread"` // feishu.post / feishu.text: a reply goes into the parent's thread
-		Exclusive  bool               `json:"exclusive"` // feishu.pin: the bot's other pins in the chat come off
-		CardID     string             `json:"card_id"`   // feishu.card_*: the card entity
-		Element    string             `json:"element"`   // feishu.card_stream: the element streamed into
-		Sequence   int64              `json:"sequence"`  // feishu.card_*: the write's place, larger than the last
-		Streaming  bool               `json:"streaming"` // feishu.card_settings
+		ReplyTo         string             `json:"reply_to"`
+		Card            string             `json:"card"`
+		Fallback        string             `json:"fallback"`
+		FullAnswer      bool               `json:"full_answer"`
+		UUID            string             `json:"uuid"`
+		NoDetour        bool               `json:"no_detour"`         // feishu.post / feishu.text: a reply to a parent that is gone fails, it is not sent into the chat
+		UserCardContent bool               `json:"user_card_content"` // feishu.messages: request full Card JSON 2.0 content for one interactive card
+		Text            string             `json:"text"`
+		MessageID       string             `json:"message_id"`
+		Emoji           string             `json:"emoji"`
+		ReactionID      string             `json:"reaction_id"`
+		Key             string             `json:"key"`
+		Kind            string             `json:"kind"`
+		Name            string             `json:"name"`
+		Data            []byte             `json:"data"`
+		MachineID       string             `json:"machine_id"`
+		AsFile          bool               `json:"as_file"` // feishu.resource: the message's inline image slots are full
+		OpenID          string             `json:"open_id"`
+		Enabled         *bool              `json:"enabled"`
+		Features        map[string]bool    `json:"features"`
+		CotID           string             `json:"cot_id"`
+		Events          []botcard.CotEvent `json:"events"`
+		Reason          string             `json:"reason"`
+		ChatID          string             `json:"chat_id"`   // feishu.post / feishu.text: the chat to send into (default: the owner's)
+		Handoff         string             `json:"handoff"`   // feishu.text: a proxy reply (bots_handoff.go)
+		Guest           string             `json:"guest"`     // feishu.text / feishu.cot_create / feishu.guest_end: a guest turn (bots_guest.go)
+		Confirmed       bool               `json:"confirmed"` // feishu.text: the owner approved the draft
+		Outcome         string             `json:"outcome"`   // feishu.handoff_end
+		InThread        bool               `json:"in_thread"` // feishu.post / feishu.text: a reply goes into the parent's thread
+		Exclusive       bool               `json:"exclusive"` // feishu.pin: the bot's other pins in the chat come off
+		CardID          string             `json:"card_id"`   // feishu.card_*: the card entity
+		Element         string             `json:"element"`   // feishu.card_stream: the element streamed into
+		Sequence        int64              `json:"sequence"`  // feishu.card_*: the write's place, larger than the last
+		Streaming       bool               `json:"streaming"` // feishu.card_settings
 		// This optional constraint can only narrow a reminder post to its original private-chat pairing.
 		TodoReminderPairing *struct {
 			Owner    string    `json:"owner"`
@@ -169,6 +172,7 @@ func (h *Manager) feishuCall(ctx context.Context, method string, params json.Raw
 		if set.Owner != nil {
 			st.Owner, st.PairedAt = set.Owner.OpenID, set.Owner.At
 			st.Chats = botSendChats(set)
+			st.OwnerChatID = assistantwire.FeishuChatID(set.Owner.ChatID)
 			st.HomeChat = set.homeChat()
 			for _, chat := range set.TopicChats {
 				if mode := chat.TodoMode.Effective(); mode != assistantwire.TopicAnswerOnly {
@@ -185,10 +189,14 @@ func (h *Manager) feishuCall(ctx context.Context, method string, params json.Raw
 				}
 			}
 		}
-		if h.cfg != nil {
-			st.PublicURL = h.cfg.PublicURL
-		}
+		st.PublicURL = h.publicURL() // the hub's own when it says, so every link built from the status agrees (#36081)
 		return st, nil
+	case assistantwire.FeishuGroupKBScopeGet:
+		if err := h.loadBotSettings(ctx); err != nil {
+			return nil, err
+		}
+		_, set := h.botAPI()
+		return set.groupKBScope(strings.TrimSpace(a.ChatID)), nil
 	case assistantwire.FeishuConfigure:
 		return map[string]any{}, h.configureFeishu(ctx, a.Enabled, a.Features)
 	case assistantwire.FeishuTest:
@@ -406,6 +414,14 @@ func (h *Manager) feishuCall(ctx context.Context, method string, params json.Raw
 		}
 		return map[string]any{}, api.Unreact(ctx, a.MessageID, a.ReactionID)
 	case assistantwire.FeishuMessages:
+		if a.UserCardContent {
+			if cardReader, ok := api.(interface {
+				MessageCardContent(context.Context, string) ([]botcard.Item, error)
+			}); ok {
+				items, err := cardReader.MessageCardContent(ctx, a.MessageID)
+				return map[string]any{"items": items}, err
+			}
+		}
 		items, err := api.Message(ctx, a.MessageID)
 		return map[string]any{"items": items}, err
 	case assistantwire.FeishuUserName:
@@ -500,6 +516,9 @@ func (h *Manager) channelsCall(ctx context.Context, method string, params json.R
 		return map[string]any{"channels": list, "target_overrides": overrides}, nil
 	case assistantwire.ChannelsSend:
 		return h.channelSendPiece(ctx, a.Channel, a.SendParams, a.ToneCard)
+	case assistantwire.ChannelsEdit:
+		pc, _ := h.extensionChannel(a.Channel)
+		return map[string]any{}, channelcall.Edit(ctx, h.channelProgram(a.Channel), pc.item.Capabilities, params)
 	case assistantwire.ChannelsTyping:
 		return map[string]any{}, h.extensionCall(ctx, a.Channel, channel.MTyping, channel.TypingParams{On: a.On}, nil)
 	case assistantwire.ChannelsEnable:

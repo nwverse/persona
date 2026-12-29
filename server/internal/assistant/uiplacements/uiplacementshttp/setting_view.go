@@ -48,9 +48,13 @@ func indexBuckets(buckets []w.UIPlacementBucket) map[w.UIPlacementTarget]w.UIPla
 
 // Get groups identical projections across devices. Array order is display order.
 func (s Setting) Get(ctx context.Context) (string, error) {
-	state, _, err := s.read(ctx)
+	state, _, _, _, _, err := s.read(ctx)
 	if err != nil {
 		return "", err
+	}
+	// s.read already reconciled the canonical fold (before takeover) or derived timeline fold (after takeover).
+	if s.bots.now() {
+		showBots(&state)
 	}
 	defaults, err := recommended(state)
 	if err != nil {

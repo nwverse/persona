@@ -1,40 +1,25 @@
 package node
 
 import (
-	"bufio"
-	"bytes"
-	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"golang.org/x/sync/singleflight"
 
-	"github.com/nwverse/persona/server/internal/agentexec/agy"
-	"github.com/nwverse/persona/server/internal/osproc"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // The models a launcher's agent offers, for "New Agent"'s model picker (docs/assistant/model-config.md "Choosing a model for a new Agent"): the
 // list its own /model menu shows. That list is in no config file — settings.json and config.toml hold the default
 // model and the gateway; the CLI makes the list from its aliases and what the gateway's /models answers — so the node
-// asks the CLI itself, run the way the launcher runs it: Claude Code answers its initialize control request (headless,
-// stream-json) with `models`, Codex's app-server answers model/list, and Antigravity, the Cursor CLI and TRAE CLI print
-// their catalogs.
-// Nothing is sent to a model. The node also reads a managed provider's gateway models (launcher_gateway_models.go):
-// the CLI's answer has them only when its discovery cache was that gateway's.
+// asks the CLI itself, run the way the launcher runs it. Each CLI has a source that knows how (model_adapters.go); this
+// file picks it once, keeps its answer and sets its deadline. Nothing is sent to a model.
 
 // launcherModelsTTL: a list is kept this long per launcher (and managed launcher's settings); refresh skips it.
 const launcherModelsTTL = 10 * time.Minute
@@ -55,16 +40,6 @@ const managedModelProbeEnv = "PERSONA_MANAGED_MODEL_PROBE"
 // launcher does not fix itself.
 const modelCheckProbe = "persona-model-override-check"
 
-// catalogAgents lists the CLI agents that answer with a model catalog, and whether their shell wrappers need the
-// --model forwarding probe.
-var catalogAgents = map[string]struct{ checkForward bool }{
-	"claude":    {checkForward: true},
-	"codex":     {checkForward: true},
-	traexAgent:  {checkForward: true},
-	agyAgent:    {checkForward: false},
-	cursorAgent: {checkForward: false},
-}
-
 var launcherModelsCache = struct {
 	sync.Mutex
 	at     map[string]time.Time
@@ -76,7 +51,7 @@ var launcherModelsCache = struct {
 // machine config); empty: what it runs. A launcher whose agent has no list to ask for (a compatible CLI, a runtime's) answers
 // with its agent and no models.
 func (n *Node) launcherModels(ctx context.Context, name, agentType string, refresh bool) (proto.LauncherModels, error) {
-	if name != "claude" && !validNodeLauncherName(name) {
+	if !validNodeLauncherName(name) && n.runtimeOf(name) == nil {
 		return proto.LauncherModels{}, fmt.Errorf("invalid launcher %q", name)
 	}
 	if proto.IsExternalLauncher(name) {
@@ -117,95 +92,92 @@ func (n *Node) launcherModels(ctx context.Context, name, agentType string, refre
 			res = proto.LauncherModels{Agent: agyAgent}
 		}
 		res, err := n.liveRuntimeModels(ctx, h, runtimeName, name, refresh, res)
-		if err != nil || res.Agent == "claude" {
+		if err != nil {
 			return res, err
 		}
-		return n.withLocalModelsOverlay(ctx, name, res), nil
+		return n.withLocalDefault(ctx, name, true, res), nil
 	}
-	agent := n.launcherModelsAgent(ctx, name, agentType)
-	if agent == ompAgent {
-		// omp accepts a typed model on a new herdr or Orca start, unless its launcher pins it.
-		res := proto.LauncherModels{Agent: agent, Models: []proto.AgentModel{}}
-		if err := n.checkOmpStartModel(ctx, name, modelCheckProbe); err != nil {
-			res.Locked = err.Error()
-		} else {
-			res.SupportsStartModel = true
-		}
-		return res, nil
+	return n.catalogModels(ctx, name, n.launcherModelsAgent(ctx, name, agentType), refresh)
+}
+
+// catalogModels asks the source of the CLI launcher name runs, or answers with what it kept of it. Which CLI that is
+// decides nothing here.
+func (n *Node) catalogModels(ctx context.Context, name, agent string, refresh bool) (proto.LauncherModels, error) {
+	source, ok := n.modelCatalog(agent)
+	if !ok {
+		return n.withLocalDefault(ctx, name, false, proto.LauncherModels{Agent: agent, Models: []proto.AgentModel{}}), nil
 	}
-	if agent == agyAgent && (assistantLauncherPurpose(ctx) || n.startKind(ctx) == agyAgent) {
-		// The companion is unavailable on this path. Its catalog must stay separate from the pane's cached list.
-		return proto.LauncherModels{Agent: agyAgent, Models: []proto.AgentModel{}}, nil
+	ask := agentexec.CatalogAsk{Launcher: name, Refresh: refresh}
+	if scoped, ok := source.(agentexec.ScopedCatalog); ok {
+		ask.Scope = scoped.Scope(ctx, name)
 	}
-	spec, hasCatalog := catalogAgents[agent]
-	if !hasCatalog {
-		return n.withLocalModelsOverlay(ctx, name, proto.LauncherModels{Agent: agent, Models: []proto.AgentModel{}}), nil
+	if ask.Scope.Unkept {
+		answer, err := source.Models(ctx, ask)
+		return answer.Models, err
 	}
-	key := n.home + "\x00" + name + "\x00" + agent + "\x00" + n.catalogFingerprint(name)
-	var codexHome, codexModel, codexEffort string
-	if agent == "codex" {
-		var stamp string
-		codexHome, codexModel, codexEffort, stamp = n.launcherCodexModelConfig(ctx, name)
-		key += "\x00" + codexHome + "\x00" + codexModel + "\x00" + stamp
-	}
-	var onStore func()
-	if agent == agyAgent {
-		onStore = func() {
-			if n.hasLiveAgyPane() {
-				n.notifySessionsSoon()
-			}
+	key := n.home + "\x00" + name + "\x00" + agent + "\x00" + n.catalogFingerprint(name) + ask.Scope.Key
+	var notify bool
+	stored := func() {
+		if notify {
+			n.notifySessionsSoon()
 		}
 	}
-	res, err := readLauncherModelsCache(key, refresh, onStore, func() (proto.LauncherModels, error) {
-		res := proto.LauncherModels{Agent: agent, Models: []proto.AgentModel{}}
+	res, err := readLauncherModelsCache(key, refresh, stored, func() (proto.LauncherModels, error) {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), launcherModelsTimeout)
 		defer cancel()
-		var models, gateway []proto.AgentModel
-		var localDefault *proto.LocalCLIDefault
-		var listErr error
-		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			models, localDefault, listErr = n.listAgentModels(ctx, name, agent)
-		}()
-		// A managed provider's gateway models, read here: the CLI's own answer has them only when its one cache file
-		// was this gateway's (launcher_gateway_models.go).
-		if m, ok := n.managedLauncher(name); ok && agent == "claude" {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				gateway = n.gatewayModels(ctx, m)
-			}()
+		answer, err := source.Models(ctx, ask)
+		if errors.Is(err, agentexec.ErrCatalogSilent) {
+			err = fmt.Errorf("%s 在 %d 秒内没有给出模型列表", name, int(launcherModelsTimeout.Seconds()))
 		}
-		// Whether a picked model reaches the agent at all: a launcher that fixes its own --model would start with
-		// that one whatever is picked (the start refuses it).
-		if spec.checkForward {
-			if _, err := n.launcherModelCheck(ctx, name, modelCheckProbe); err != nil {
-				res.Locked = err.Error()
-			}
-		}
-		wg.Wait()
-		if listErr != nil {
-			return proto.LauncherModels{}, listErr
-		}
-		if agent == "codex" && name == "codex" && len(models) == 0 {
-			models = readCodexHomeModels(cmp.Or(codexHome, n.codexHome()))
-		}
-		if agent == "codex" {
-			models = configuredCodexModelDefault(codexModel, codexEffort, models)
-		}
-		res.Models = withGatewayModels(models, gateway)
-		res.LocalDefault = localDefault
-		if agent == cursorAgent {
-			res.EffortRule = proto.EffortRuleListed
-		}
-		return res, nil
+		notify = answer.Notify
+		return answer.Models, err
 	})
 	if err != nil {
-		return proto.LauncherModels{}, err
+		fallback, ok := source.(agentexec.CatalogFallback)
+		if !ok || ctx.Err() != nil {
+			return proto.LauncherModels{}, err
+		}
+		retry := fallback.Fallback(ctx, ask, err)
+		if retry == nil {
+			return proto.LauncherModels{}, err
+		}
+		if res, ok = n.retryLauncherModels(ctx, key, refresh, retry); !ok {
+			return proto.LauncherModels{}, err
+		}
 	}
-	return n.withLocalModelsOverlay(ctx, name, res), nil
+	return n.withLocalDefault(ctx, name, false, res), nil
+}
+
+// retryLauncherModels reads a list from its source's second place. It is answered and not kept: the CLI is asked first
+// again next time, and the list kept under key goes when it was to be refreshed or is too old to show.
+func (n *Node) retryLauncherModels(ctx context.Context, key string, refresh bool, retry agentexec.CatalogRetry) (proto.LauncherModels, bool) {
+	launcherModelsCache.Lock()
+	seen := launcherModelsCache.at[key]
+	launcherModelsCache.Unlock()
+	got := launcherModelsCache.flight.DoChan("retry\x00"+retry.Key(), func() (any, error) {
+		answer, err := retry.Models(context.WithoutCancel(ctx))
+		if err != nil {
+			return nil, err
+		}
+		launcherModelsCache.Lock()
+		// A list the CLI gave meanwhile is newer than this one and stays.
+		if at, ok := launcherModelsCache.at[key]; ok && at.Equal(seen) && (refresh || time.Since(at) >= launcherModelsStale) {
+			delete(launcherModelsCache.at, key)
+			delete(launcherModelsCache.got, key)
+		}
+		launcherModelsCache.Unlock()
+		if answer.Notify {
+			n.notifySessionsSoon()
+		}
+		return answer.Models, nil
+	})
+	select {
+	case r := <-got:
+		res, ok := r.Val.(proto.LauncherModels)
+		return res, ok && r.Err == nil
+	case <-ctx.Done():
+		return proto.LauncherModels{}, false
+	}
 }
 
 func readLauncherModelsCache(key string, refresh bool, onStore func(), load func() (proto.LauncherModels, error)) (proto.LauncherModels, error) {
@@ -247,33 +219,16 @@ func readLauncherModelsCache(key string, refresh bool, onStore func(), load func
 	return v.(proto.LauncherModels), nil
 }
 
-func (n *Node) withLocalModelsOverlay(ctx context.Context, name string, res proto.LauncherModels) proto.LauncherModels {
-	_, managed := n.managedLauncher(name)
-	codexHome := n.codexHome()
-	if res.Agent == "codex" {
-		if cfgHome, cfgModel, cfgEffort, _ := n.launcherCodexModelConfig(ctx, name); cfgHome != "" || cfgModel != "" || cfgEffort != "" {
-			if cfgHome != "" {
-				codexHome = cfgHome
-			}
-			if cfgModel != "" {
-				res.Models = configuredCodexModelDefault(cfgModel, cfgEffort, res.Models)
-			} else if !managed {
-				res.Models = applyCodexConfigDefaults(codexHome, res.Models)
-			}
-		} else if !managed {
-			res.Models = applyCodexConfigDefaults(codexHome, res.Models)
-		}
-	}
-	if res.Agent == "codex" {
-		if !managed && codexHome != "" {
-			res.LocalDefault = codexLocalDefault(codexHome, res.Models)
-		}
+// withLocalDefault completes a list with what its CLI's own configuration on this computer selects. connected: a
+// runtime gave the list.
+func (n *Node) withLocalDefault(ctx context.Context, name string, connected bool, res proto.LauncherModels) proto.LauncherModels {
+	source, _ := n.modelCatalog(res.Agent)
+	configured, ok := source.(agentexec.DefaultingCatalog)
+	if !ok {
+		res.LocalDefault = nil
 		return res
 	}
-	if res.Agent != "claude" || res.LocalDefault == nil {
-		res.LocalDefault = n.localCLIDefault(res.Agent, name, res.Models)
-	}
-	return res
+	return configured.LocalDefault(ctx, agentexec.CatalogListed{Launcher: name, Connected: connected, Models: res})
 }
 
 // knownLauncher: asking a launcher for its models runs it under the login shell, so only what this machine offers as a
@@ -358,849 +313,3 @@ func (n *Node) launcherModelsAgent(ctx context.Context, name, agentType string) 
 	}
 	return "claude" // a probe that failed: as claude, like every other start
 }
-
-// agentModelsCommand asks the launcher for its agent's models in dir. Managed Claude and Codex launchers skip the
-// shell when the executable and its interpreter are already available.
-func (n *Node) agentModelsCommand(ctx context.Context, name, agent, dir string, traexArgs ...string) (*exec.Cmd, error) {
-	m, managed := n.managedLauncher(name)
-	var args []string
-	var claudeConfigDir string
-	if agent == "claude" {
-		var configDirs []string
-		if managed && managedClaudeUsesDefaultGatewayProfile(m) {
-			// The default profile can hold another gateway's model settings and discovery cache.
-			claudeConfigDir = filepath.Join(dir, "claude-config")
-			if err := os.Mkdir(claudeConfigDir, 0o700); err != nil {
-				return nil, fmt.Errorf("create temporary Claude config directory: %w", err)
-			}
-			configDirs = []string{claudeConfigDir}
-		}
-		// No hooks: this claude is no session of the user's (Persona's own, or a hook of theirs, would see one start).
-		ours := filepath.Join(dir, "settings.json")
-		if err := os.WriteFile(ours, []byte(`{"disableAllHooks":true}`), 0o600); err != nil {
-			return nil, err
-		}
-		args = []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-			"--settings", n.claudeSettings(ctx, name, ours, dir, configDirs...)}
-	}
-	if managed && (agent == "claude" && canProbeManagedClaudeDirectly() || agent == "codex" && canProbeManagedCodexDirectly()) {
-		if agent == "codex" {
-			args = []string{"app-server"}
-		}
-		cmd := exec.CommandContext(ctx, n.bin, append([]string{"launch", name}, args...)...)
-		cmd.Dir = dir
-		cmd.Env = append(cmd.Environ(), managedModelProbeEnv+"=1")
-		if claudeConfigDir != "" {
-			cmd.Env = append(withoutEnv(cmd.Env, []string{"CLAUDE_CONFIG_DIR"}), "CLAUDE_CONFIG_DIR="+claudeConfigDir)
-		}
-		if agent == "codex" && m.BaseURL != "" && !slices.Contains(envNames(managedEnv(m)), "CODEX_HOME") {
-			codexHome := filepath.Join(dir, "codex-home")
-			if err := os.Mkdir(codexHome, 0o700); err != nil {
-				return nil, fmt.Errorf("create temporary Codex home: %w", err)
-			}
-			cmd.Env = append(withoutEnv(cmd.Env, []string{"CODEX_HOME"}), "CODEX_HOME="+codexHome)
-		}
-		return cmd, nil
-	}
-	shell, err := interactiveShell()
-	if err != nil {
-		return nil, err
-	}
-	launcher := n.launcherForScript(name)
-	switch agent {
-	case agyAgent:
-		launcher += " models"
-		if a := agy.FileSignInAssignment(n.agyDataRoot()); a != "" {
-			launcher = "export " + a + "; " + launcher
-		}
-	case cursorAgent:
-		// The built-in "cursor" launcher runs cursor-agent, not the Cursor editor's "cursor" CLI on PATH.
-		if name == cursorAgent {
-			launcher = "cursor-agent"
-		}
-		launcher = `builtin printf '\036'; NO_COLOR=1 ` + launcher + ` models`
-	case traexAgent:
-		// Frame the JSON separately from output printed by the interactive shell's startup files.
-		launcher = `builtin printf '\036'; ` + launcher + ` "$@"`
-		args = traexArgs
-		if len(args) == 0 {
-			args = []string{"debug", "models"}
-		}
-	case "codex":
-		if managed {
-			launcher += " app-server"
-		} else {
-			launcher = n.codexAppServerScript(name)
-		}
-	default:
-		launcher += ` "$@"`
-	}
-	if runtime.GOOS == "windows" {
-		launcher = n.launcherForScript(name)
-		switch agent {
-		case agyAgent:
-			launcher += " models"
-			launcher = powerShellAgyFileSignIn(n.agyDataRoot(), launcher)
-		case traexAgent:
-			launcher = "[Console]::Out.Write([char]30); " + launcher
-			if len(args) == 0 {
-				args = []string{"debug", "models"}
-			}
-		case "codex":
-			launcher += " app-server"
-		}
-	}
-	if claudeConfigDir != "" {
-		// The shell's startup files may export a different profile. Pin this probe's profile on the launcher command.
-		launcher = localEnvironment("CLAUDE_CONFIG_DIR", claudeConfigDir, launcher)
-	}
-	cmd := exec.CommandContext(ctx, shell, append([]string{shellFlag(shell), launcher, "persona"}, args...)...)
-	if runtime.GOOS == "windows" {
-		cmd = shellCLICommand(ctx, shell, launcher, args)
-	}
-	cmd.Dir = dir
-	if claudeConfigDir != "" {
-		cmd.Env = append(withoutEnv(cmd.Environ(), []string{"CLAUDE_CONFIG_DIR"}), "CLAUDE_CONFIG_DIR="+claudeConfigDir)
-	}
-	return cmd, nil
-}
-
-// listAgentModels asks the launcher's agent for its catalog in an empty directory and returns any proven profile default.
-func (n *Node) listAgentModels(ctx context.Context, name, agent string) ([]proto.AgentModel, *proto.LocalCLIDefault, error) {
-	dir, err := os.MkdirTemp("", "persona-models-")
-	if err != nil {
-		return nil, nil, err
-	}
-	defer os.RemoveAll(dir)
-	cmd, err := n.agentModelsCommand(ctx, name, agent, dir)
-	if err != nil {
-		return nil, nil, err
-	}
-	killGroupOnCancel(cmd)
-	switch agent {
-	case agyAgent:
-		models, err := discoverAgyModels(ctx, cmd, name)
-		return models, nil, err
-	case cursorAgent:
-		models, err := readFramedModels(ctx, cmd, name, cursorModelList)
-		return models, nil, err
-	case traexAgent:
-		models, err := readFramedModels(ctx, cmd, name, traexModelList)
-		if (err == nil && len(models) > 0) || ctx.Err() != nil {
-			return models, nil, err
-		}
-		// Older versions may only have the public catalog, which omits per-model effort metadata.
-		fallback, fallbackErr := n.agentModelsCommand(ctx, name, agent, dir, "models", "--json")
-		if fallbackErr != nil {
-			return nil, nil, errors.Join(err, fallbackErr)
-		}
-		killGroupOnCancel(fallback)
-		models, fallbackErr = readFramedModels(ctx, fallback, name, traexModelList)
-		if fallbackErr != nil {
-			return nil, nil, errors.Join(err, fallbackErr)
-		}
-		return models, nil, nil
-	}
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, nil, err
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, nil, err
-	}
-	var stderr tailBuffer
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		return nil, nil, fmt.Errorf("start %s: %w", name, err)
-	}
-	defer func() {
-		_ = cmd.Cancel() // the whole group: it would sit waiting for a message
-		_ = cmd.Wait()
-	}()
-	type result struct {
-		models []proto.AgentModel
-		err    error
-	}
-	done := make(chan result, 1)
-	go func() {
-		var r result
-		if agent == "codex" {
-			r.models, r.err = codexModelList(stdin, stdout)
-		} else {
-			r.models, r.err = claudeModelList(stdin, stdout)
-		}
-		done <- r
-	}()
-	select {
-	case r := <-done:
-		if r.err != nil {
-			if detail := catalogErrorDetail(stderr.String()); detail != "" {
-				return nil, nil, fmt.Errorf("%s 没有给出模型列表：%w（%s）", name, r.err, detail)
-			}
-			return nil, nil, fmt.Errorf("%s 没有给出模型列表：%w", name, r.err)
-		}
-		if agent == "claude" {
-			models, local := n.launcherSettingsModelDefault(ctx, name, dir, r.models)
-			return models, local, nil
-		}
-		return r.models, nil, nil
-	case <-ctx.Done():
-		return nil, nil, fmt.Errorf("%s 在 %d 秒内没有给出模型列表", name, int(launcherModelsTimeout.Seconds()))
-	}
-}
-
-func catalogErrorDetail(parts ...string) string {
-	var nonEmpty []string
-	for _, p := range parts {
-		if s := strings.TrimSpace(p); s != "" {
-			nonEmpty = append(nonEmpty, s)
-		}
-	}
-	if len(nonEmpty) == 0 {
-		return ""
-	}
-	return textfmt.LauncherErrorSummary(redactSecrets(strings.Join(nonEmpty, "\n")), 200)
-}
-
-func readFramedModels(ctx context.Context, cmd *exec.Cmd, name string, parse func([]byte) ([]proto.AgentModel, error)) ([]proto.AgentModel, error) {
-	catalog, err := readFramedCatalog(ctx, cmd, name)
-	if err != nil {
-		return nil, err
-	}
-	return parse(catalog)
-}
-
-// readFramedCatalog runs a one-shot catalog command prefixed with 0x1e (Record Separator), isolating the CLI's output
-// from ~/.zshrc banners and summarizing shell-free failure details on non-zero exit.
-func readFramedCatalog(ctx context.Context, cmd *exec.Cmd, name string) ([]byte, error) {
-	var stderr tailBuffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if ctx.Err() != nil {
-		return nil, fmt.Errorf("%s models: %w", name, ctx.Err())
-	}
-	if err != nil {
-		_, afterMarker, hasMarker := bytes.Cut(out, []byte{0x1e})
-		if !hasMarker {
-			afterMarker = out
-		}
-		if detail := catalogErrorDetail(stderr.String(), string(afterMarker)); detail != "" {
-			return nil, fmt.Errorf("%s models failed: %w (%s)", name, err, detail)
-		}
-		return nil, fmt.Errorf("%s models failed: %w", name, err)
-	}
-	_, catalog, ok := bytes.Cut(out, []byte{0x1e})
-	if !ok {
-		return nil, fmt.Errorf("%s model catalog: missing catalog marker", name)
-	}
-	return catalog, nil
-}
-
-// cursorModelList parses `cursor-agent models` output ("<id> - <display name> [(current, default)]") and folds
-// multi-level effort variants into one row per base model (keeping -fast tracks as their own folded row).
-func cursorModelList(out []byte) ([]proto.AgentModel, error) {
-	type rawEntry struct {
-		id        string
-		name      string
-		isCurrent bool
-		isDefault bool
-	}
-	clean := textfmt.StripTerminalEscapes(string(out))
-	var raw []rawEntry
-	seen := map[string]bool{}
-	sc := bufio.NewScanner(strings.NewReader(clean))
-	for sc.Scan() {
-		line := strings.TrimSpace(strings.Map(func(r rune) rune {
-			switch r {
-			case '\u200b', '\u200c', '\u200d', '\ufeff':
-				return -1
-			default:
-				return r
-			}
-		}, sc.Text()))
-		if line == "" || strings.EqualFold(line, "Available models") || strings.HasPrefix(line, "Tip:") {
-			continue
-		}
-		if strings.EqualFold(line, "No models available for this account.") {
-			return nil, errors.New("Cursor CLI has no models available for this account")
-		}
-		body, isCurrent, isDefault := cutCursorModelTags(line)
-		id, name, hasSep := strings.Cut(body, " - ")
-		if hasSep {
-			id, name = strings.TrimSpace(id), strings.TrimSpace(name)
-		} else if strings.IndexFunc(body, unicode.IsSpace) >= 0 {
-			continue
-		} else {
-			id, name = body, body
-		}
-		if !proto.ValidModelID(id) || seen[id] {
-			continue
-		}
-		seen[id] = true
-		raw = append(raw, rawEntry{id: id, name: cmp.Or(name, id), isCurrent: isCurrent, isDefault: isDefault})
-	}
-	if err := sc.Err(); err != nil {
-		return nil, err
-	}
-	if len(raw) == 0 {
-		return nil, errors.New("Cursor CLI model catalog returned no models")
-	}
-
-	explicitGroups := map[string]int{}
-	for _, r := range raw {
-		if gid, eff, _ := splitCursorModelVariant(r.id); eff != "" {
-			explicitGroups[gid]++
-		}
-	}
-	type groupItem struct {
-		rawEntry
-		effort string
-	}
-	type modelGroup struct {
-		id    string
-		fast  bool
-		items []groupItem
-	}
-	groups := map[string]*modelGroup{}
-	var order []string
-	for _, r := range raw {
-		gid, eff, fast := splitCursorModelVariant(r.id)
-		if eff != "" && explicitGroups[gid] == 1 && !slices.ContainsFunc(raw, func(o rawEntry) bool { return o.id == gid }) {
-			// A single level-like ID with no sibling variants stays a standalone model.
-			gid, eff = r.id, ""
-		} else if eff == "" && explicitGroups[r.id] > 0 {
-			// A bare base ID alongside explicit level variants (e.g. gpt-5.3-codex) stands for medium.
-			gid, eff = r.id, "medium"
-		}
-		g := groups[gid]
-		if g == nil {
-			g = &modelGroup{id: gid, fast: fast}
-			groups[gid] = g
-			order = append(order, gid)
-		}
-		g.items = append(g.items, groupItem{rawEntry: r, effort: eff})
-	}
-
-	uiEfforts := []string{"minimal", "low", "medium", "high", "xhigh", "max"}
-	models := make([]proto.AgentModel, 0, len(order))
-	currentIdx, defaultIdx := -1, -1
-	for _, gid := range order {
-		g := groups[gid]
-		idx := len(models)
-		hasCur := slices.ContainsFunc(g.items, func(it groupItem) bool { return it.isCurrent })
-		hasDef := slices.ContainsFunc(g.items, func(it groupItem) bool { return it.isDefault })
-		if hasCur && currentIdx < 0 {
-			currentIdx = idx
-		}
-		if hasDef && defaultIdx < 0 {
-			defaultIdx = idx
-		}
-		if len(g.items) == 1 && g.items[0].effort == "" {
-			it := g.items[0]
-			models = append(models, proto.AgentModel{ID: it.id, Name: it.name})
-			continue
-		}
-		effortModels := make(map[string]string, len(g.items))
-		var aliases []string
-		activeEffort := ""
-		for _, it := range g.items {
-			if it.effort != "" && effortModels[it.effort] == "" {
-				effortModels[it.effort] = it.id
-			}
-			if it.id != gid && !slices.Contains(aliases, it.id) {
-				aliases = append(aliases, it.id)
-			}
-			if it.isCurrent && it.effort != "" && slices.Contains(uiEfforts, it.effort) {
-				activeEffort = it.effort
-			} else if activeEffort == "" && it.isDefault && it.effort != "" && slices.Contains(uiEfforts, it.effort) {
-				activeEffort = it.effort
-			}
-		}
-		var efforts []string
-		var effortOptions []proto.ModelEffortOption
-		for _, level := range uiEfforts {
-			if concrete := effortModels[level]; concrete != "" {
-				efforts = append(efforts, level)
-				effortOptions = append(effortOptions, proto.ModelEffortOption{ID: proto.EffortID(level), Model: concrete})
-			}
-		}
-		defEffort := activeEffort
-		if defEffort == "" && len(efforts) > 0 {
-			switch {
-			case slices.Contains(efforts, "high"):
-				defEffort = "high"
-			case slices.Contains(efforts, "medium"):
-				defEffort = "medium"
-			default:
-				defEffort = efforts[len(efforts)-1]
-			}
-		}
-		models = append(models, proto.AgentModel{
-			ID:            gid,
-			Name:          stripCursorEffortName(g.items[0].name, g.fast),
-			Efforts:       efforts,
-			DefaultEffort: defEffort,
-			EffortOptions: effortOptions,
-			EffortModels:  effortModels,
-			Aliases:       aliases,
-		})
-	}
-	if currentIdx >= 0 {
-		models[currentIdx].Default = true
-	} else if defaultIdx >= 0 {
-		models[defaultIdx].Default = true
-	}
-	return models, nil
-}
-
-func splitCursorModelVariant(id string) (groupID, effort string, fast bool) {
-	stem := id
-	if base, ok := strings.CutSuffix(stem, "-fast"); ok && base != "" {
-		fast, stem = true, base
-	}
-	for _, suf := range []struct{ raw, norm string }{
-		{"extra-high", "xhigh"},
-		{"minimal", "minimal"},
-		{"medium", "medium"},
-		{"xhigh", "xhigh"},
-		{"none", "none"},
-		{"high", "high"},
-		{"low", "low"},
-		{"max", "max"},
-	} {
-		if base, ok := strings.CutSuffix(stem, "-"+suf.raw); ok && base != "" {
-			if fast {
-				return base + "-fast", suf.norm, true
-			}
-			return base, suf.norm, false
-		}
-	}
-	return id, "", fast
-}
-
-func stripCursorEffortName(name string, fast bool) string {
-	s := strings.TrimSpace(name)
-	hadFast := false
-	if fast && len(s) > 5 && strings.EqualFold(s[len(s)-5:], " fast") {
-		hadFast = true
-		s = strings.TrimSpace(s[:len(s)-5])
-	}
-	lower := strings.ToLower(s)
-	for _, tail := range []string{" extra high", " xhigh", " minimal", " medium", " high", " low", " none", " max"} {
-		if strings.HasSuffix(lower, tail) && len(s) > len(tail) {
-			s = strings.TrimSpace(s[:len(s)-len(tail)])
-			break
-		}
-	}
-	if (fast || hadFast) && (len(s) < 5 || !strings.EqualFold(s[len(s)-5:], " fast")) {
-		s += " Fast"
-	}
-	return cmp.Or(s, name)
-}
-
-func cutCursorModelTags(line string) (body string, isCurrent, isDefault bool) {
-	open := strings.LastIndex(line, " (")
-	if open <= 0 || !strings.HasSuffix(line, ")") || open+2 == len(line)-1 {
-		return line, false, false
-	}
-	for part := range strings.SplitSeq(line[open+2:len(line)-1], ",") {
-		switch strings.TrimSpace(part) {
-		case "current":
-			isCurrent = true
-		case "default":
-			isDefault = true
-		default:
-			return line, false, false
-		}
-	}
-	return strings.TrimSpace(line[:open]), isCurrent, isDefault
-}
-
-// Both catalogs use config_name for -m. The debug catalog has the visibility and effort fields.
-func traexModelList(out []byte) ([]proto.AgentModel, error) {
-	type row struct {
-		codexCachedModel
-		ID   string `json:"config_name"`
-		Name string `json:"name"`
-	}
-	var doc struct {
-		Models []row `json:"models"`
-	}
-	var catalog []row
-	out = bytes.TrimSpace(out)
-	var err error
-	if len(out) > 0 && out[0] == '{' {
-		err = json.Unmarshal(out, &doc)
-		catalog = doc.Models
-	} else {
-		err = json.Unmarshal(out, &catalog)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("decode TRAE CLI model catalog: %w", err)
-	}
-	models := []proto.AgentModel{}
-	seen := map[string]bool{}
-	for _, m := range catalog {
-		if !m.visible() || !proto.ValidModelID(m.ID) || seen[m.ID] {
-			continue
-		}
-		seen[m.ID] = true
-		efforts, def, _ := m.efforts()
-		efforts = proto.ProjectEfforts(efforts, proto.CodexEffortLevels)
-		if !slices.Contains(efforts, def) {
-			def = ""
-		}
-		models = append(models, proto.AgentModel{ID: m.ID, Name: firstOf(m.Name, m.DisplayName, m.Slug, m.ID),
-			Description: m.Description, Efforts: efforts, DefaultEffort: def})
-	}
-	return models, nil
-}
-
-// discoverAgyModels waits for the catalog command to exit so a failed discovery cannot cache a partial list.
-func discoverAgyModels(ctx context.Context, cmd *exec.Cmd, name string) ([]proto.AgentModel, error) {
-	var stderr, stdoutTail tailBuffer
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("start %s models: %w", name, err)
-	}
-	stopReading := context.AfterFunc(ctx, func() { _ = stdout.Close() })
-	defer stopReading()
-	models, windows, parseErr := agyModelListWithWindows(io.TeeReader(stdout, &stdoutTail))
-	if parseErr != nil && ctx.Err() == nil {
-		_ = cmd.Cancel()
-	}
-	waitErr := cmd.Wait()
-	if ctx.Err() != nil {
-		return nil, fmt.Errorf("%s models: %w", name, ctx.Err())
-	}
-	if err := errors.Join(parseErr, waitErr); err != nil {
-		if detail := catalogErrorDetail(dropShellStartupNoise(stderr.String()), stdoutTail.String()); detail != "" {
-			return nil, fmt.Errorf("%s models failed: %w (%s)", name, err, detail)
-		}
-		return nil, fmt.Errorf("%s models failed: %w", name, err)
-	}
-	if len(models) == 0 {
-		return nil, fmt.Errorf("%s models returned no models", name)
-	}
-	recordAgyModelWindows(windows)
-	recordAgyModelCatalog(models)
-	return models, nil
-}
-
-// agyModelList reads the same tab-separated catalog as the Antigravity companion, retaining the first row per ID.
-// Effort suffixes identify variants of the same model and advertise the levels present in the catalog.
-func agyModelList(r io.Reader) ([]proto.AgentModel, error) {
-	models, _, err := agyModelListWithWindows(r)
-	return models, err
-}
-
-// agyModelListWithWindows parses `agy models` rows and also extracts any explicit context window token counts
-// declared in extra tab-separated columns without guessing when omitted.
-func agyModelListWithWindows(r io.Reader) ([]proto.AgentModel, map[string]int, error) {
-	var models []proto.AgentModel
-	seen := map[string]bool{}
-	var windows map[string]int
-	scanner := bufio.NewScanner(r)
-	for scanner.Scan() {
-		id, rest, ok := strings.Cut(strings.TrimSpace(scanner.Text()), "\t")
-		if !ok || id == "" || strings.IndexFunc(id, unicode.IsSpace) >= 0 || seen[id] {
-			continue
-		}
-		name, extra, hasExtra := strings.Cut(strings.TrimLeft(rest, "\t"), "\t")
-		if name == "" {
-			name = id
-		}
-		seen[id] = true
-		models = append(models, proto.AgentModel{ID: id, Name: name})
-		if hasExtra {
-			for col := range strings.SplitSeq(extra, "\t") {
-				if w := parseAgyModelWindow(col); w > 0 {
-					if windows == nil {
-						windows = map[string]int{}
-					}
-					windows[strings.ToLower(id)] = w
-					models[len(models)-1].ContextWindow = w
-					break
-				}
-			}
-		}
-	}
-	groups := proto.CatalogVariantGroups(models)
-	for i := range models {
-		model := &models[i]
-		if proto.IsOrchestratorModelID(model.ID) {
-			model.Orchestrator = inferAgyOrchestratorSpec(model.ID, seen)
-			continue
-		}
-		base := proto.TrimModelWindow(model.ID)
-		if prefix, level, ok := proto.SplitModelEffortSuffix(base); ok && len(groups[strings.ToLower(prefix)]) > 1 {
-			model.DefaultEffort, base = level, prefix
-		}
-		// A lone suffix is part of the name. It cannot establish a fixed
-		// effort for the row merely by appearing in its own catalog.
-		variants := groups[strings.ToLower(base)]
-		for _, level := range proto.EffortLevels {
-			if variants[level] != "" {
-				model.Efforts = append(model.Efforts, level)
-			}
-		}
-	}
-	return models, windows, scanner.Err()
-}
-
-func inferAgyOrchestratorSpec(id string, seen map[string]bool) *proto.OrchestratorSpec {
-	trimmed := strings.TrimSpace(id)
-	if !proto.IsOrchestratorModelID(trimmed) {
-		return nil
-	}
-	seenLower := make(map[string]string, len(seen))
-	for k := range seen {
-		seenLower[strings.ToLower(k)] = k
-	}
-	variant := "carbon"
-	if rest, ok := strings.CutPrefix(strings.ToLower(trimmed), "gemini-pro-orchestrator-"); ok && rest != "" {
-		variant = rest
-	} else if rest, ok := strings.CutPrefix(strings.ToLower(trimmed), "gemini-orchestrator-"); ok && rest != "" {
-		variant = rest
-	}
-	planner := pickAgyOrchestratorVariant("gemini-4-"+variant, seenLower)
-	executor := pickAgyOrchestratorVariant("gemini-4-hydrogen", seenLower)
-	if planner == "" && executor == "" {
-		return nil
-	}
-	return &proto.OrchestratorSpec{
-		DefaultPlanner:  planner,
-		DefaultExecutor: executor,
-	}
-}
-
-func pickAgyOrchestratorVariant(prefix string, seenLower map[string]string) string {
-	if prefix == "" {
-		return ""
-	}
-	if exact, ok := seenLower[strings.ToLower(prefix+"-high")]; ok {
-		return exact
-	}
-	for _, level := range []string{"max", "xhigh", "high", "medium", "low"} {
-		if exact, ok := seenLower[strings.ToLower(prefix+"-"+level)]; ok {
-			return exact
-		}
-	}
-	return seenLower[strings.ToLower(prefix)]
-}
-
-// claudeModelList asks a headless claude (stream-json both ways) for the models of its /model menu.
-func claudeModelList(w io.Writer, r io.Reader) ([]proto.AgentModel, error) {
-	req := `{"type":"control_request","request_id":"persona-models","request":{"subtype":"initialize"}}` + "\n"
-	if _, err := io.WriteString(w, req); err != nil {
-		return nil, err
-	}
-	var models []struct {
-		Value           string   `json:"value"`
-		ResolvedModel   string   `json:"resolvedModel"`
-		DisplayName     string   `json:"displayName"`
-		Description     string   `json:"description"`
-		SupportsEffort  bool     `json:"supportsEffort"`
-		SupportedEffort []string `json:"supportedEffortLevels"`
-	}
-	err := jsonLines(r, func(line []byte) (bool, error) {
-		var msg struct {
-			Type     string `json:"type"`
-			Response struct {
-				Subtype   string          `json:"subtype"`
-				RequestID string          `json:"request_id"`
-				Error     string          `json:"error"`
-				Response  json.RawMessage `json:"response"`
-			} `json:"response"`
-		}
-		if json.Unmarshal(line, &msg) != nil || msg.Type != "control_response" || msg.Response.RequestID != "persona-models" {
-			return false, nil
-		}
-		if msg.Response.Subtype == "error" {
-			return true, errors.New(msg.Response.Error)
-		}
-		var body struct {
-			Models json.RawMessage `json:"models"`
-		}
-		if err := json.Unmarshal(msg.Response.Response, &body); err != nil {
-			return true, err
-		}
-		if len(body.Models) == 0 || string(body.Models) == "null" {
-			return true, errors.New("这个版本的 Claude Code 不提供模型列表，升级后再试")
-		}
-		return true, json.Unmarshal(body.Models, &models)
-	})
-	if err != nil {
-		return nil, err
-	}
-	out := make([]proto.AgentModel, 0, len(models))
-	seen := map[string]bool{}
-	for _, m := range models {
-		// An id listed again is left out, the first stays: Claude Code lists "default" twice when its settings say
-		// "model": "default", and the Android panel closed on two rows of one model (#9998).
-		if m.Value == "" || seen[m.Value] {
-			continue
-		}
-		seen[m.Value] = true
-		a := proto.AgentModel{ID: m.Value, Name: m.DisplayName, Description: m.Description, Default: m.Value == "default"}
-		if m.ResolvedModel != m.Value {
-			a.Resolved = m.ResolvedModel
-		}
-		if a.Name == "" {
-			a.Name = m.Value
-		}
-		if m.SupportsEffort {
-			// Only the levels a start takes (node.validModes); the order is the CLI's, weakest first.
-			for _, e := range m.SupportedEffort {
-				if slices.Contains(proto.EffortLevels, e) {
-					a.Efforts = append(a.Efforts, e)
-				}
-			}
-		}
-		out = append(out, a)
-	}
-	return out, nil
-}
-
-// codexModelList asks a codex app-server (JSON-RPC over stdio) for model/list, page by page; hidden models are left
-// out as its own picker does.
-func codexModelList(w io.Writer, r io.Reader) ([]proto.AgentModel, error) {
-	lines := make(chan []byte)
-	readErr := make(chan error, 1)
-	stop := make(chan struct{})
-	defer close(stop)
-	go func() {
-		readErr <- jsonLines(r, func(line []byte) (bool, error) {
-			select {
-			case lines <- append([]byte(nil), line...):
-				return false, nil
-			case <-stop:
-				return true, nil
-			}
-		})
-		close(lines)
-	}()
-	call := func(id int, method string, params any, into any) error {
-		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
-		if _, err := w.Write(append(b, '\n')); err != nil {
-			return err
-		}
-		for line := range lines {
-			var msg struct {
-				ID     *int            `json:"id"`
-				Method string          `json:"method"`
-				Result json.RawMessage `json:"result"`
-				Error  *struct {
-					Message string `json:"message"`
-				} `json:"error"`
-			}
-			if json.Unmarshal(line, &msg) != nil || msg.ID == nil || *msg.ID != id || msg.Method != "" {
-				continue // a notification, or a request of the server's: nothing this asks for
-			}
-			if msg.Error != nil {
-				return errors.New(msg.Error.Message)
-			}
-			if into == nil {
-				return nil
-			}
-			return json.Unmarshal(msg.Result, into)
-		}
-		if err := <-readErr; err != nil {
-			return err
-		}
-		return io.ErrUnexpectedEOF
-	}
-	if err := call(1, "initialize", map[string]any{"clientInfo": map[string]any{"name": "persona", "title": "Persona", "version": "1"}}, nil); err != nil {
-		return nil, err
-	}
-	if _, err := w.Write([]byte(`{"jsonrpc":"2.0","method":"initialized"}` + "\n")); err != nil {
-		return nil, err
-	}
-	var out []proto.AgentModel
-	cursor := ""
-	for page := 0; page < 20; page++ {
-		params := map[string]any{}
-		if cursor != "" {
-			params["cursor"] = cursor
-		}
-		var res struct {
-			Data []struct {
-				Model         string              `json:"model"`
-				ID            string              `json:"id"`
-				DisplayName   string              `json:"displayName"`
-				Description   string              `json:"description"`
-				Hidden        bool                `json:"hidden"`
-				IsDefault     bool                `json:"isDefault"`
-				DefaultEffort string              `json:"defaultReasoningEffort"`
-				ServiceTiers  []proto.ServiceTier `json:"serviceTiers"`
-				Efforts       []struct {
-					Effort string `json:"reasoningEffort"`
-				} `json:"supportedReasoningEfforts"`
-			} `json:"data"`
-			NextCursor *string `json:"nextCursor"`
-		}
-		if err := call(2+page, "model/list", params, &res); err != nil {
-			return nil, err
-		}
-		for _, m := range res.Data {
-			id := m.Model // what -m / thread/start take; id names the preset
-			if id == "" {
-				id = m.ID
-			}
-			if m.Hidden || id == "" {
-				continue
-			}
-			a := proto.AgentModel{ID: id, Name: m.DisplayName, Description: m.Description, Default: m.IsDefault, DefaultEffort: m.DefaultEffort, ServiceTiers: m.ServiceTiers}
-			if a.Name == "" {
-				a.Name = id
-			}
-			for _, e := range m.Efforts {
-				if e.Effort != "" {
-					a.Efforts = append(a.Efforts, e.Effort)
-				}
-			}
-			if len(a.Efforts) == 0 && a.DefaultEffort == "none" { // a model that takes no level (a gateway catalog's) has no default one
-				a.DefaultEffort = ""
-			}
-			out = append(out, a)
-		}
-		if res.NextCursor == nil || *res.NextCursor == "" {
-			break
-		}
-		cursor = *res.NextCursor
-	}
-	if out == nil {
-		out = []proto.AgentModel{}
-	}
-	return out, nil
-}
-
-// jsonLines calls fn with each line of r that looks like a JSON object (an interactive zsh may print banners first)
-// until fn says it is done.
-func jsonLines(r io.Reader, fn func([]byte) (bool, error)) error {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64*1024), 16<<20) // a gateway's whole catalogue arrives on one line
-	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
-		if len(line) > 0 && line[0] != '{' && bytes.IndexByte(line, '{') > 0 {
-			line = []byte(strings.TrimSpace(textfmt.StripTerminalEscapes(string(line))))
-		}
-		if len(line) == 0 || line[0] != '{' {
-			continue
-		}
-		if done, err := fn(line); done || err != nil {
-			return err
-		}
-	}
-	if err := sc.Err(); err != nil {
-		return err
-	}
-	return io.ErrUnexpectedEOF
-}
-
-type tailBuffer = osproc.TailBuffer

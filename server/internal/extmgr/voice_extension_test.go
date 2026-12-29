@@ -229,6 +229,9 @@ func TestVoiceManifest(t *testing.T) {
 	if parsed.Kind() != "voice" || parsed.Name != i18n.T(i18n.En, "hub-voice_extension.manifest_name") || !parsed.Permissions.FullHub() || !slices.Equal(parsed.Activation(), []string{extension.OnStartup}) {
 		t.Fatalf("%+v", parsed)
 	}
+	if every := extension.EveryScope(); !slices.Contains(every, extension.ScopeAgentsRead) || !slices.Contains(every, extension.ScopeAgentsControl) {
+		t.Fatalf("a relayed manager's token of every scope for the voice extension lacks its event socket or call report scopes: %v", every)
+	}
 	wantSecrets := append([]string{voiceSecretKey, voiceSTTSecretKey, voiceTTSSecretKey}, voiceAvatarSecrets...)
 	if len(parsed.Secrets) != len(wantSecrets) {
 		t.Fatalf("the keys are optional secrets: %+v", parsed.Secrets)
@@ -349,8 +352,8 @@ func TestVoiceTakesOverTheHubJSONEntry(t *testing.T) {
 		if reg.Get(voiceExtensionID) != nil {
 			t.Fatal("the entry is the built-in: no second one")
 		}
-		if q := reg.Get("talk2"); q == nil || q.Record.Source != extension.SourceHubJSON {
-			t.Fatal("only the first entry is taken over")
+		if q := reg.Get("talk2"); q == nil || q.Record.Source != extension.SourceHubJSON || !strings.Contains(q.Problem, "talk, talk2") {
+			t.Fatal("the second configured entry must report the conflict")
 		}
 		if q := reg.Get("node-voice"); q == nil || q.Record.Source != extension.SourceHubJSON {
 			t.Fatal("another program stays hub.json's")
@@ -1097,6 +1100,15 @@ func TestVoiceDialDisabledAndEnabled(t *testing.T) {
 	}
 	_ = conn.CloseNow()
 	release()
+	if err := h.extensions.reg.SetContribution(t.Context(), "talk", "voice", "talk", false, "test"); err != nil {
+		t.Fatal(err)
+	}
+	_, visible := h.voiceChannel(t.Context())
+	_, modelErr := h.extensionModelChoices(t.Context(), "talk")
+	code, _ := call(t, h.routes(), "GET", "/api/v1/extensions/talk/info", h.cfg.Token, "")
+	if _, _, err := h.VoiceDial(t.Context()); !errors.Is(err, ErrNoVoice) || visible || modelErr == nil || code != 404 || len(h.report().VoiceExtensions) != 0 {
+		t.Fatalf("disabled voice still reachable: dial %v channel %t models %v HTTP %d", err, visible, modelErr, code)
+	}
 }
 
 // Pipeline dialect setup/needs_setup transitions, stt_key secret delivery, and keyless local endpoint activation (#32085).

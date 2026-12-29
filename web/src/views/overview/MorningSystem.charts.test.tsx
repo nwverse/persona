@@ -157,6 +157,38 @@ describe("MorningSystem overview charts", () => {
   }, 60_000);
 });
 
+describe("MorningSystem offline computers", () => {
+  it("keeps the computer name visible and lets the reason wrap", async () => {
+    const offline: Machine = {
+      id: "mac-offline",
+      name: "Synthetic offline laptop",
+      online: false,
+      error_code: "link_offline",
+    } as Machine;
+    const reason = t("lib-add-computer.code_link_offline");
+
+    host = document.createElement("div");
+    document.body.append(host);
+    const r = createRoot(host);
+    root = r;
+    await act(async () => {
+      r.render(<Computers machines={[offline]} offlineText={() => reason} />);
+    });
+
+    const row = host.querySelector<HTMLElement>('[data-computer-row="mac-offline"]')!;
+    const name = row.querySelector<HTMLElement>("[data-computer-name]")!;
+    const detail = row.querySelector<HTMLElement>("[data-computer-offline]")!;
+    expect(row).not.toBeNull();
+    expect(name.textContent).toBe("Synthetic offline laptop");
+    expect(detail.textContent).toBe(reason);
+    expect(name.className).toContain("break-words");
+    expect(detail.className).toContain("min-w-0");
+    expect(detail.className).toContain("block");
+    expect(detail.className).toContain("whitespace-normal");
+    expect(detail.className).not.toContain("truncate");
+  });
+});
+
 describe("MorningSystem Hub errors", () => {
   async function renderErrors(errors: number) {
     apiMock.mockImplementation((path) => {
@@ -174,7 +206,7 @@ describe("MorningSystem Hub errors", () => {
 
   it("keeps the running status informational at zero errors", async () => {
     await renderErrors(0);
-    expect(apiMock).toHaveBeenCalledWith("/hub/update", undefined);
+    expect(apiMock).toHaveBeenCalledWith("/hub/update", { signal: expect.any(AbortSignal) });
     expect(host.querySelector("button[aria-haspopup='dialog']")).toBeNull();
     expect(apiMock.mock.calls.some(([path]) => path === "/hub/errors/summary")).toBe(false);
   });
@@ -190,5 +222,90 @@ describe("MorningSystem Hub errors", () => {
     expect(apiMock.mock.calls.filter(([path]) => path === "/hub/errors/summary")).toHaveLength(1);
     expect(button.getAttribute("aria-expanded")).toBe("true");
     expect(document.querySelector("[role='dialog']")).not.toBeNull();
+  });
+});
+
+describe("MorningSystem live rate", () => {
+  const liveReport = {
+    window_seconds: 180,
+    bucket_seconds: 5,
+    series_started_at: 1_788_480_000,
+    series_ended_at: 1_788_480_180,
+    generated_at: 1_788_480_182,
+    state: "live",
+    basis: "output",
+    latest_tps: 64.2,
+    avg_tps: 31.5,
+    tpm: 1890,
+    latest_rpm: 9,
+    avg_rpm: 5.2,
+    active_sessions: 3,
+    points: [20, 40, 64.2],
+    rpm_points: [12, 12, 24],
+    sessions: [1, 2, 3],
+    machines: [
+      {
+        machine: "mac-a", name: "Mac A", online: true, supported: true, state: "live",
+        latest_tps: 64.2, avg_tps: 31.5, tpm: 1890, latest_rpm: 9, avg_rpm: 5.2, active_sessions: 3, output: 5670, requests: 15,
+      },
+      {
+        machine: "mac-b", name: "Mac B", online: true, supported: true, state: "idle",
+        latest_tps: 0, avg_tps: 0, tpm: 0, latest_rpm: 0, avg_rpm: 0, active_sessions: 0, output: 0, requests: 0,
+      },
+    ],
+    models: [{ name: "claude-sonnet-4-6", output: 5670, requests: 15, tps: 31.5, rpm: 5.2 }],
+    launchers: [],
+  };
+
+  it("stays quiet without requesting live-rate on older hubs", async () => {
+    storeFake.features = ["usage_day"];
+    host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(
+        <>
+          <Tokens />
+          <Computers machines={machines} offlineText={(m) => m.id} />
+        </>,
+      );
+    });
+    expect(apiMock.mock.calls.some(([p]) => p.startsWith("/machines/live-rate"))).toBe(false);
+    expect(host.querySelector("[data-overview-live-rate]")).toBeNull();
+    expect(host.querySelector("[data-computer-live-rate]")).toBeNull();
+  });
+
+  it("shows fleet live TPS/RPM in Tokens and inline live rate only on active machines in Computers", async () => {
+    storeFake.features = ["usage_day", "machines_live_rate"];
+    apiMock.mockImplementation((path: string) => {
+      if (path.startsWith("/machines/live-rate")) return Promise.resolve(liveReport);
+      return routeApi(path);
+    });
+    host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(
+        <>
+          <Tokens />
+          <Computers machines={machines} offlineText={(m) => m.id} />
+        </>,
+      );
+    });
+    await act(async () => {});
+    const fleetStrip = host.querySelector<HTMLAnchorElement>("[data-overview-live-rate]")!;
+    expect(fleetStrip).not.toBeNull();
+    expect(fleetStrip.textContent).toContain("64 tok/s");
+    expect(fleetStrip.textContent).toContain("9");
+    expect(fleetStrip.textContent).toContain("3");
+    expect(fleetStrip.getAttribute("href")).toContain("/machines");
+    expect(fleetStrip.title).toBe(t("machines-usage.live_basis_note"));
+
+    const activeRow = host.querySelector<HTMLElement>('[data-computer-live-rate="mac-a"]')!;
+    expect(activeRow).not.toBeNull();
+    expect(activeRow.textContent).toContain("64 tok/s");
+    expect(activeRow.textContent).toContain("9");
+    // Idle machine stays quiet
+    expect(host.querySelector('[data-computer-live-rate="mac-b"]')).toBeNull();
   });
 });

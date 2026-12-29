@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -29,7 +30,9 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/telemetry"
 	"github.com/nwverse/persona/server/internal/transcript"
+	"github.com/nwverse/persona/server/internal/tunnel"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
@@ -68,7 +71,8 @@ type MachineConfig struct {
 	// ClaudeGlobalHooks: the node puts report-only hooks into its default claude config directory (hub/config.go).
 	ClaudeGlobalHooks bool `json:"claude_global_hooks,omitempty"`
 	// UsageWindows false: the node does not read the agents' subscription rate-limit windows (hub/config.go, #2432).
-	UsageWindows *bool `json:"usage_windows,omitempty"`
+	UsageWindows                  *bool    `json:"usage_windows,omitempty"`
+	UsageWindowsDisabledProviders []string `json:"usage_windows_disabled_providers,omitempty"`
 	// ExtraPath are directories in front of the node's PATH (hub/config.go, #10127).
 	ExtraPath []string `json:"extra_path,omitempty"`
 }
@@ -92,8 +96,9 @@ type Machine struct {
 	ctx   context.Context
 	stop  context.CancelFunc
 
-	spooled   spoolSeen        // spool_ids of what a resident node replayed (spooldedupe.go)
-	readSched readPriorityGate // per-machine foreground read/watch priority over bulk backfill
+	spooled     spoolSeen        // spool_ids of what a resident node replayed (spooldedupe.go)
+	readSched   readPriorityGate // per-machine foreground read/watch priority over bulk backfill
+	capManifest capManifestState // cached read-only capability manifest (capability_manifest.go)
 
 	mu   sync.Mutex
 	peer *rpc.Peer
@@ -118,13 +123,17 @@ type Machine struct {
 	dialErrAt           time.Time
 	lastSeen            time.Time
 	sessions            []proto.Session
+	sessionOffsets      proto.SessionOffsets     // first row per ID, installed with sessions under mu
 	sessionsListed      bool                     // the current connection has really supplied a snapshot, successful empty ones included
 	initialListDone     bool                     // at least one sessions.list RPC succeeded on the current connection
 	sessionsComplete    bool                     // the latest accepted session list itself is complete (combined with initialListDone on read)
+	sessionGeneration   *byte                    // unique identity of the installed node connection, under mu
 	sessionsReady       chan struct{}            // closed once the current connection's first sessions.list has been handled
 	lists               proto.SessionListDecoder // decodes the node's lists, only the sessions whose bytes changed (onEvent)
 	listBase            listBase                 // the node's last list as it wrote it: what its sessions.patch applies to
 	sessionRevision     uint64                   // advanced by sessions.changed, independent of node transcript revisions
+	deltaRevision       uint64                   // advanced on every mutation to m.sessions, separate from sessionRevision
+	deltaRing           [8]SessionDelta          // recent per-revision deltas indexed by deltaRevision % len(deltaRing), under mu
 	sessionListSeq      uint64                   // allocated in sessions.list request order
 	appliedListSeq      uint64                   // greatest request sequence accepted into sessions
 	sessionsUnforwarded bool                     // an accepted sessions.list response still needs a forwarding pass
@@ -142,6 +151,7 @@ type Machine struct {
 	deploying            bool
 	deployErr            string
 	deployFailedInstance proto.NodeInstanceID
+	deploySizeCliff      bootstrapSizeCliffState
 	deployPhase          string
 	deploySource         string
 	deployVersion        string
@@ -153,9 +163,16 @@ type Machine struct {
 	// deployIdleSkip: set while an automatic update of a node that cannot hand over waits for its machine to be idle
 	// (deploy.go waitAutoDeployIdle); a manual Redeploy closes it, and the run goes on at once.
 	deployIdleSkip chan struct{}
+	// startsOut counts the calls that start or bring back a session (putsAgentUp) the node has yet to answer: no row of
+	// its list says one is under way. startsBegun counts every one there was (deploy_idle.go stdioRestartHolders).
+	startsOut, startsBegun atomic.Int64
 	// deployNotice: the last target a failed automatic update was told to the owner for (deploy_notice.go), under its
 	// own lock: deciding reads and writes the Store.
 	deployNotice deployNoticeState
+	// deployRecordMu serializes deployment record transitions between startRPCDeploymentRunOf
+	// and pauseQueuedSizeCliffRecord so a queued pause cannot clobber a concurrently started deploy.
+	// Always acquired outside mu.
+	deployRecordMu sync.Mutex
 	// via is how the connection runs (local | ssh | tailcat | link | service | hub), path how tailcat's packets go.
 	via, path                  string
 	directFailed, switchedBack time.Time
@@ -164,6 +181,7 @@ type Machine struct {
 	deployRetry                time.Duration // how long a node update waits before asking a busy node again (tests: shorter)
 	deployIdleCheckTimeout     time.Duration // per-probe sessions.list timeout while waiting for idle (deploy_idle.go; tests: shorter)
 	deployIdleLogEvery         time.Duration // how often at most the wait for idle logs a change of what holds it (deploy_idle.go)
+	deployIdleLogRepeat        time.Duration // how often the wait for idle is logged again while what holds it stays the same
 	reconnectGrace             time.Duration // shown as it was this long after its node disconnected (warm.go; tests: shorter)
 	reloadUntil                time.Time     // a resident announced exec; never extends display/reconnect grace
 	storeWait                  time.Duration // how long a node event waits on the store (nodeStoreWait; tests: shorter)
@@ -172,6 +190,12 @@ type Machine struct {
 	stateWriterOnce sync.Once
 	stateWriter     *nodeStateWriter
 	stateWriterMu   sync.Mutex // guards stateWriter for state.load, which reads it off the read loop
+	// claudeDirsWriterOnce/claudeDirsWriter coalesce claude.dirs writes behind a dirty-bit backoff worker.
+	claudeDirsWriterOnce sync.Once
+	claudeDirsWriter     *claudeDirsWriter
+	claudeDirsWriterMu   sync.Mutex
+	// connEpoch advances on every m.serve connection to fence stale metrics and versioned state puts.
+	connEpoch atomic.Uint64
 	// eventQueueOnce/eventQueue move all non-stream node events off Peer.Serve's read loop onto one
 	// ordered worker goroutine per Machine (machine_event_queue.go, #18578).
 	eventQueueOnce  sync.Once
@@ -242,8 +266,9 @@ type Machine struct {
 	// changes.
 	localNote string
 	// dialTailcat replaces dialing the node over tailcat, probeDirect checking that ssh works (tests).
-	dialTailcat func(context.Context) (net.Conn, error)
-	probeDirect func(context.Context) error
+	dialTailcat  func(context.Context) (net.Conn, error)
+	resetTailcat func()
+	probeDirect  func(context.Context) error
 	// dialNode replaces every way to the node with a connection to an in-process one (tests).
 	dialNode func(context.Context) (net.Conn, error)
 
@@ -253,6 +278,7 @@ type Machine struct {
 	routeRev  uint64 // the serving connection's route generation, for late probes and callbacks
 	uid       string
 	next      *nodeConn
+	liveConns map[*nodeConn]struct{}
 	parked    string
 	svc       serviceState
 	// attWake wakes a service machine's sender of the "Needs you" summary (attentionLoop); one wake waits at most.
@@ -261,8 +287,13 @@ type Machine struct {
 
 func newMachine(d *Devices, cfg MachineConfig) *Machine {
 	m := &Machine{cfg: cfg, d: d, watched: map[string]bool{}, lastSeq: map[string]int{}, kick: make(chan struct{}, 1),
-		timings: defaultTailcatTimings, deployRetry: 2 * time.Second, deployIdleLogEvery: deployIdleLogEvery, reconnectGrace: reconnectGrace,
+		timings: defaultTailcatTimings, deployRetry: 2 * time.Second, deployIdleLogEvery: deployIdleLogEvery, deployIdleLogRepeat: deployIdleLogRepeat, reconnectGrace: reconnectGrace,
 		linkUp: make(chan struct{}, 1), first: make(chan struct{}), attWake: make(chan struct{}, 1), storeWait: nodeStoreWait}
+	if d != nil {
+		if floor := d.metrics.activeEpochOf(cfg.ID); floor > 0 {
+			m.connEpoch.Store(floor)
+		}
+	}
 	m.setName(cfg.Name)
 	if dial := d.opts.DialNode; dial != nil {
 		m.dialNode = dial(cfg.ID)
@@ -274,6 +305,20 @@ func newMachine(d *Devices, cfg MachineConfig) *Machine {
 		m.err = "waiting for the connector"
 	}
 	return m
+}
+
+// advanceConnEpoch raises connEpoch to at least floor so a replacement Machine starts
+// strictly ahead of any previously observed connection epoch for the same machine ID.
+func (m *Machine) advanceConnEpoch(floor uint64) {
+	for {
+		cur := m.connEpoch.Load()
+		if cur >= floor {
+			return
+		}
+		if m.connEpoch.CompareAndSwap(cur, floor) {
+			return
+		}
+	}
 }
 
 // sameConfig: a and b are the same entry but perhaps for the name, which a running machine takes as it is (rename).
@@ -529,7 +574,7 @@ type nodePipe struct {
 	lastErr func() string
 	close   func() // ends it and waits until it is gone
 	// activity is when bytes last moved either way (tailcat only: watchTailcat pings only an idle connection).
-	activity *activityConn
+	activity *tunnel.ActivityConn
 }
 
 // shutdownStepTimeout bounds draining a node's pipes once its process is gone.
@@ -555,14 +600,13 @@ func (m *Machine) open(ctx context.Context, via string) (*nodePipe, error) {
 		return m.dialService(ctx)
 	}
 	if via == "tailcat" {
-		dctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		dctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		c, err := m.tailcatDial(dctx)
 		if err != nil {
 			return nil, err
 		}
-		ac := &activityConn{Conn: c, now: m.timings.now}
-		ac.touch()
+		ac := tunnel.TrackActivity(c, m.timings.now)
 		return &nodePipe{r: ac, w: ac, lastErr: func() string { return "" }, close: func() { _ = c.Close() }, activity: ac}, nil
 	}
 	if via == "ssh" && m.nodeCmd == nil {
@@ -653,7 +697,9 @@ func (m *Machine) open(ctx context.Context, via string) (*nodePipe, error) {
 	}, nil
 }
 
-func (m *Machine) callOnce(ctx context.Context, method string, params any, out any, snapshot *sessionSnapshot) error {
+func (m *Machine) callOnce(ctx context.Context, method string, params any, out any, snapshot *sessionSnapshot) (resultErr error) {
+	invoked := false
+	defer markNodePreflight(method, &invoked, &resultErr)
 	m.mu.Lock()
 	p := m.peer
 	info := m.info
@@ -680,6 +726,13 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 	}
 	if p != nil && devicewire.IsSessionStart(method) && !nodeHas(info, nodeproto.StartIdempotency) && proto.KeyOfStart(params) != "" {
 		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "assistant-tasks.start_replay_requires_update")}
+	}
+	if !nodeHas(info, nodeproto.VisitorCodex) && proto.VisitorCodexRequest(params) {
+		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: "This computer's Persona needs an update to run visitor sessions.", Data: json.RawMessage(`{"capability":"visitor_codex_v1"}`)}
+	}
+	if missing := proto.MissingVisitorCapability(info, params); missing != "" {
+		// An older node does not recognize the visitor mark and would run the session with the owner's local tools and memory.
+		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: "This computer's Persona needs an update to run visitor sessions.", Data: json.RawMessage(`{"capability":"` + missing + `"}`)}
 	}
 	if info.Version != "" && info.EngineHosts == nil && devicewire.IsSessionStart(method) && proto.StartHost(params) != "" {
 		// An older node ignores host and would start in its engine instead (#2576): refused, nothing started.
@@ -909,7 +962,7 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 		return err
 	}
 	// A peer is reported online for the handshake before it has received its managed launcher catalog.
-	if method == assistantwire.DeviceLaunchersModels && launchersReady != nil {
+	if runsLauncher(method) && launchersReady != nil && m.awaitsCatalog(ctx, method, launchersReady) {
 		select {
 		case <-launchersReady:
 		case <-p.Done():
@@ -970,14 +1023,69 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 			method = nodeproto.SourceSend
 		}
 	}
+	if gate := m.d.opts.SideEffectGate; gate != nil && !isReadOnlyDeviceMethod(method) {
+		releaseGate, gerr := gate.Acquire(ctx, "devices:"+method)
+		if gerr != nil {
+			return rpc.NotSent(gerr)
+		}
+		defer releaseGate()
+	}
+	invoked = true
 	if dial, ok := params.(devicewire.PortDial); method == devicewire.MethodPortDial && ok && dial.ID != "" {
 		return m.callPortDial(ctx, p, dial, out)
+	}
+	if tp := telemetry.Traceparent(ctx); tp != "" {
+		ctx = rpc.WithTraceIfUnset(ctx, tp)
+	}
+	if m.d != nil && emitsNodeSpanMethod(method) {
+		if wireTP := rpc.Trace(ctx); wireTP != "" {
+			m.d.handedTrace(m.cfg.ID, wireTP)
+		}
 	}
 	err := p.Call(ctx, method, params, out)
 	if err != nil && errors.Is(err, rpc.ErrNotSent) && !errors.Is(err, context.Canceled) && (p.Lost() || m.expectedReload()) {
 		return reconnectingNotSent(err)
 	}
 	return err
+}
+
+// emitsNodeSpanMethod reports whether method produces a relayed telemetry span on the node, so only calls that can
+// actually relay a span consume a slot in nodeSpans' bounded handed-trace table.
+func emitsNodeSpanMethod(method string) bool {
+	switch method {
+	case "session.send", proto.MethodSessionSendUnseen, nodeproto.SourceSend,
+		assistantwire.DeviceSessionSendOnce,
+		"assistant.send", assistantwire.DeviceAssistantAnswerAgain, assistantwire.DeviceAssistantResumeTurn,
+		"session.items", "session.info",
+		"herdr.server.status", "herdr.server.start", "herdr.sessions.list":
+		return true
+	default:
+		return false
+	}
+}
+
+func isReadOnlyDeviceMethod(method string) bool {
+	if method == "manager.handover" || strings.HasPrefix(method, "manager.handover.") {
+		return false
+	}
+	if devicewire.IsReadCallMethod(method) {
+		return true
+	}
+	switch method {
+	case "ping", proto.MethodDebugTraceQuery, "telemetry.spans",
+		"sessions.history", "sessions.exists", "session.item", "session.image",
+		"session.skills", "session.echo_status",
+		"herdr.server.status", "herdr.sessions.list",
+		"launchers.list", "launchers.models", "start.status",
+		"machine.diagnose", "machine.storage.usage",
+		"fs.list", "fs.read", "fs.stat", "fs.task.list",
+		"task.workspace.capabilities", "update.inventory", "usage.windows",
+		"agentbot.roster", "agentbot.items", "agentbot.describe", "agentbot.history",
+		"clipboard.get", "preview.servers",
+		"assistant.segment.check", "assistant.segment.receipt":
+		return true
+	}
+	return false
 }
 
 // taskExecutionParams selects the protocol before the first send to the connected node.
@@ -1130,41 +1238,136 @@ func (m *Machine) forgetSeqLocked(id string) {
 
 // setSessionsEvent installs a sessions.changed list with its reported completeness without marking initial sessions.list done.
 func (m *Machine) setSessionsEvent(list []proto.Session, complete bool) bool {
-	return m.setSessionsState(list, false, complete)
+	return m.setSessionsStateDelta(list, false, complete, SessionDelta{full: true})
+}
+
+func (m *Machine) setSessionsPatchEvent(list []proto.Session, complete bool, delta SessionDelta) bool {
+	return m.setSessionsStateDelta(list, false, complete, delta)
 }
 
 func (m *Machine) setSessionsState(list []proto.Session, markInitial, complete bool) bool {
-	m.takeRows(list)
+	return m.setSessionsStateDelta(list, markInitial, complete, SessionDelta{full: true})
+}
+
+// recordDeltaLocked advances deltaRevision and stores delta in the ring buffer (m.mu held).
+// Every code path that mutates m.sessions must call recordDeltaLocked so SessionDeltaSince never misses a change.
+func (m *Machine) recordDeltaLocked(delta SessionDelta) {
+	m.deltaRevision++
+	if delta.full {
+		delta = SessionDelta{revision: m.deltaRevision, full: true}
+	} else {
+		delta.revision = m.deltaRevision
+	}
+	m.deltaRing[m.deltaRevision%uint64(len(m.deltaRing))] = delta
+}
+
+func (m *Machine) setSessionsStateDelta(list []proto.Session, markInitial, complete bool, delta SessionDelta) bool {
+	offsets := m.takeRows(list)
 	m.mu.Lock()
 	annotated, fences := m.reconcileRouteLeasesLocked(list)
-	m.sessions = list
+	m.sessions, m.sessionOffsets = list, offsets
 	m.sessionsListed = true
 	if markInitial {
 		m.initialListDone = true
 	}
 	m.sessionsComplete = complete
 	m.sessionRevision++
+	if !complete || annotated || delta.full {
+		m.recordDeltaLocked(SessionDelta{full: true})
+	} else {
+		m.recordDeltaLocked(delta)
+	}
 	m.sessionsUnforwarded = false
 	m.lastSeen = time.Now().UTC()
 	m.mu.Unlock()
+	m.d.bumpSessionsSeq()
 	m.lanes.observeSessions(list)
 	m.sendRouteFences(fences)
 	return annotated
+}
+
+// sessionDeltaSince returns the merged SessionDelta from sinceRev+1 through the machine's current deltaRevision.
+// When too many updates elapsed, or any intermediate update was a full snapshot, full is set to true.
+func (m *Machine) sessionDeltaSince(sinceRev uint64) SessionDelta {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.sessionDeltaBetweenLocked(sinceRev, m.deltaRevision)
+}
+
+// sessionDeltaBetweenLocked returns the merged SessionDelta from sinceRev+1 through untilRev. The caller holds m.mu.
+func (m *Machine) sessionDeltaBetweenLocked(sinceRev, untilRev uint64) SessionDelta {
+	cur := untilRev
+	if cur > m.deltaRevision {
+		cur = m.deltaRevision
+	}
+	if cur == 0 || sinceRev == 0 || sinceRev > cur || cur-sinceRev > uint64(len(m.deltaRing)) {
+		return SessionDelta{revision: cur, full: true}
+	}
+	if sinceRev == cur {
+		return SessionDelta{revision: cur}
+	}
+	if cur == sinceRev+1 {
+		d := m.deltaRing[cur%uint64(len(m.deltaRing))]
+		if d.revision != cur || d.full {
+			return SessionDelta{revision: cur, full: true}
+		}
+		return SessionDelta{
+			revision:     cur,
+			changed:      maps.Clone(d.changed),
+			removed:      maps.Clone(d.removed),
+			orderChanged: d.orderChanged,
+		}
+	}
+	merged := SessionDelta{revision: cur}
+	for rev := sinceRev + 1; rev <= cur; rev++ {
+		d := m.deltaRing[rev%uint64(len(m.deltaRing))]
+		if d.revision != rev || d.full {
+			return SessionDelta{revision: cur, full: true}
+		}
+		if d.orderChanged {
+			merged.orderChanged = true
+		}
+		for id := range d.removed {
+			if merged.changed != nil {
+				delete(merged.changed, id)
+			}
+			if merged.removed == nil {
+				merged.removed = make(map[string]struct{}, len(d.removed))
+			}
+			merged.removed[id] = struct{}{}
+		}
+		for id := range d.changed {
+			if merged.removed != nil {
+				delete(merged.removed, id)
+			}
+			if merged.changed == nil {
+				merged.changed = make(map[string]struct{}, len(d.changed))
+			}
+			merged.changed[id] = struct{}{}
+		}
+	}
+	if len(m.sessions) > 0 && len(merged.changed)*2 >= len(m.sessions) {
+		return SessionDelta{revision: cur, full: true}
+	}
+	return merged
 }
 
 // takeRows makes a node's listed rows the manager's, in place, before they are kept: on this machine, and each title
 // one a list can carry (transcript.ListTitle, #16343). A node from before that cut sends whatever its agents stored as
 // a title, a whole opening prompt among them; every reader of the kept list (the assistant, the archive, the list the
 // hub and the apps get) then has the cut one.
-func (m *Machine) takeRows(list []proto.Session) {
+func (m *Machine) takeRows(list []proto.Session) proto.SessionOffsets {
+	offsets := make(proto.SessionOffsets, len(list))
 	for i := range list {
 		list[i].MachineID = m.cfg.ID
 		list[i].Title = transcript.ListTitle(list[i].Title)
+		offsets.Record(list[i].SessionID, i)
 	}
+	return offsets
 }
 
-func (m *Machine) currentConnectionListCompleteLocked(now time.Time) bool {
-	if m.peer == nil || !m.online || !m.sessionsListed || !m.initialListDone || !m.sessionsComplete ||
+func (m *Machine) currentConnectionListedLocked(now time.Time) bool {
+	if m.peer == nil || !m.online || !m.sessionsListed ||
 		now.Before(m.warmUntil) || now.Before(m.reloadUntil) {
 		return false
 	}
@@ -1174,6 +1377,10 @@ func (m *Machine) currentConnectionListCompleteLocked(now time.Time) bool {
 	default:
 		return true
 	}
+}
+
+func (m *Machine) currentConnectionListCompleteLocked(now time.Time) bool {
+	return m.currentConnectionListedLocked(now) && m.initialListDone && m.sessionsComplete
 }
 
 func (m *Machine) sessionList() []proto.Session {
@@ -1201,6 +1408,13 @@ func (m *Machine) appendSessionListSnapshot(dst []proto.Session, now time.Time) 
 	return append(dst, m.sessions...), m.currentConnectionListCompleteLocked(now)
 }
 
+func (m *Machine) appendSessionListState(dst []proto.Session, now time.Time) ([]proto.Session, bool, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	listed := m.currentConnectionListedLocked(now)
+	return append(dst, m.sessions...), listed, listed && m.initialListDone && m.sessionsComplete
+}
+
 // sessionsWhere copies out the sessions keep accepts (Devices.SessionsWhere).
 func (m *Machine) sessionsWhere(keep func(*proto.Session) bool) []proto.Session {
 	m.mu.Lock()
@@ -1217,37 +1431,34 @@ func (m *Machine) sessionsWhere(keep func(*proto.Session) bool) []proto.Session 
 func (m *Machine) session(id string) (proto.Session, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for i := range m.sessions { // by index: a range value copies every (large) session it passes
-		if m.sessions[i].SessionID == id {
-			return m.sessions[i], true
-		}
-	}
-	return proto.Session{}, false
+	return m.sessionOffsets.Lookup(m.sessions, id)
 }
 
 // decodeSessions decodes a node's sessions.changed as json.Unmarshal does, false when it does not decode: only the
 // sessions whose bytes changed since its last list (proto.SessionListDecoder), unless the event is one
 // proto.ScanSessionList leaves to json.Unmarshal. raws are the rows' bytes, nil for a list json.Unmarshal decoded.
-func (m *Machine) decodeSessions(params json.RawMessage) (list []proto.Session, raws []string, incomplete bool, ok bool) {
+// present reports whether the event carried a "sessions" member, including an explicit null: that is a complete empty
+// list, while a missing member is an inventory the node did not give.
+func (m *Machine) decodeSessions(params json.RawMessage) (list []proto.Session, raws []string, incomplete, present bool, ok bool) {
 	if rest, rows, scanned := proto.ScanSessionList(params); scanned && proto.DecodeChangedSessions {
 		if len(rest) > 2 {
 			var meta struct {
 				Incomplete bool `json:"incomplete"`
 			}
 			if err := json.Unmarshal(rest, &meta); err != nil {
-				return nil, nil, false, false
+				return nil, nil, false, false, false
 			}
 			incomplete = meta.Incomplete
 		}
 		list, raws, err := m.lists.Decode(rows)
-		return list, raws, incomplete, err == nil
+		// ScanSessionList accepts only an array value for sessions, so the member is present here.
+		return list, raws, incomplete, true, err == nil
 	}
-	var p struct {
-		Sessions   []proto.Session `json:"sessions"`
-		Incomplete bool            `json:"incomplete"`
+	var p devicewire.SessionsListReply // the same members as a sessions.list answer
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, nil, false, false, false
 	}
-	err := json.Unmarshal(params, &p)
-	return p.Sessions, nil, p.Incomplete, err == nil
+	return p.Sessions, nil, p.Incomplete, p.SessionsPresent, true
 }
 
 // onEvent takes what is the manager's of a node's event, and passes every event on to the hub as it came.
@@ -1255,22 +1466,23 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 	if m.onNetStreamEvent(event, params) {
 		return // tunnel stream events (net-*) stay in the manager bridge (net_bridge.go)
 	}
-	if event == "hook.event" && m.spooled.repeat(params) {
+	if event == "hook.event" && m.repeatHookEvent(params) {
 		return // replayed twice by a resident node (spooldedupe.go)
 	}
 	var patchedList []proto.Session
 	var patchedRaws []string
+	var patchedDelta SessionDelta
 	patched := false
 	if event == nodeproto.EventSessionsPatch { // the rows that changed: taken as the whole list they make (session_list_patch.go)
-		full, list, raws, ask := m.listBase.apply(params)
+		full, list, raws, delta, ask := m.listBase.apply(params)
 		if full == nil {
 			if ask {
 				m.d.logf("[%s] a sessions.patch did not apply to the last list: asking the node for its whole list", m.cfg.ID)
-				m.queueNote(nodeproto.EventSessionsResync, json.RawMessage(`{}`))
+				m.requestWholeList(true)
 			}
 			return
 		}
-		event, params, patched, patchedList, patchedRaws = "sessions.changed", full, true, list, raws
+		event, params, patched, patchedList, patchedRaws, patchedDelta = "sessions.changed", full, true, list, raws, delta
 	}
 	m.noteClosed(event, params)
 	switch event {
@@ -1294,23 +1506,33 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 		defer m.sessionsEventMu.Unlock() // held through OnEvent and forward below
 		var list []proto.Session
 		var raws []string
-		var incomplete bool
+		var incomplete, present bool
 		var ok bool
 		if patched && patchedList != nil {
 			list, raws, ok = patchedList, patchedRaws, true
+			present = true // a patch rebuilds the whole list
 		} else {
-			list, raws, incomplete, ok = m.decodeSessions(params)
+			list, raws, incomplete, present, ok = m.decodeSessions(params)
 		}
 		if !ok {
 			m.listBase.forget()
 		} else {
-			if incomplete {
-				m.listBase.forget()
+			// A missing sessions member is an inventory the node did not give: treat it as incomplete. An explicit
+			// null is a complete empty list (nodes through v0.24 encode zero sessions as null).
+			complete := present && !incomplete
+			if !complete {
+				m.listBase.lost() // the node writes whole lists until a complete one: no request is outstanding
 			} else {
 				m.listBase.take(list, raws, patched)
 			}
-			if m.setSessionsEvent(list, !incomplete) {
-				if raw, err := json.Marshal(map[string]any{"sessions": list}); err == nil {
+			var annotated bool
+			if patched && complete {
+				annotated = m.setSessionsPatchEvent(list, true, patchedDelta)
+			} else {
+				annotated = m.setSessionsEvent(list, complete)
+			}
+			if annotated {
+				if raw, err := json.Marshal(sessionEventPayload(list, complete)); err == nil {
 					params = raw
 				}
 			}
@@ -1323,12 +1545,23 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 		}
 		if json.Unmarshal(params, &p) == nil {
 			m.mu.Lock()
+			var changed map[string]struct{}
 			for i := range m.sessions {
-				if r, ok := p.Revs[m.sessions[i].SessionID]; ok {
+				if r, ok := p.Revs[m.sessions[i].SessionID]; ok && m.sessions[i].Rev != r {
 					m.sessions[i].Rev = r
+					if changed == nil {
+						changed = make(map[string]struct{}, len(p.Revs))
+					}
+					changed[m.sessions[i].SessionID] = struct{}{}
 				}
 			}
+			if len(changed) > 0 {
+				m.recordDeltaLocked(SessionDelta{changed: changed})
+			}
 			m.mu.Unlock()
+			if len(changed) > 0 {
+				m.d.bumpSessionsSeq()
+			}
 		}
 	case "session.items":
 		var p struct {
@@ -1352,22 +1585,7 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 			m.mu.Unlock()
 		}
 	case "state.put":
-		var p struct {
-			SessionID string         `json:"session_id"`
-			State     db.NodeSession `json:"state"`
-		}
-		if json.Unmarshal(params, &p) != nil || p.SessionID == "" {
-			devicewire.ShareCreationLog(m.d.logf, "", "manager_persist", "invalid_state")
-			return
-		}
-		if hasCreationReceiptField(p.State) {
-			received := "received_without_receipt"
-			if p.State.CreationID != "" && p.State.Incarnation != "" {
-				received = "received_with_receipt"
-			}
-			devicewire.ShareCreationLog(m.d.logf, p.SessionID, "manager_persist", received)
-		}
-		m.persistNodeState(p.SessionID, p.State)
+		m.onStatePutForEpoch(0, params)
 		return // the manager's alone
 	case proto.EventModeSet:
 		m.onModeSet(params)
@@ -1404,6 +1622,12 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 			m.forgetIfStopped()
 		}
 		return
+	case proto.EventLiveRate:
+		if !m.stopped() {
+			m.d.onLiveRate(m.cfg.ID, params, time.Now())
+			m.forgetIfStopped()
+		}
+		return
 	}
 	if strings.HasPrefix(event, "net.") {
 		return // net.* events belong solely to the manager
@@ -1414,12 +1638,31 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 	m.d.forward(m.cfg.ID, event, params)
 }
 
-// nodeStoreWait bounds a store call a node's event makes on its connection's read loop (state.put, claude.dirs):
-// while Postgres does not answer, the loop would read nothing else of the node, replies to the manager's calls
-// included. A write given up stays lost until the node sends it again, which it does not do on reconnect: a session's
-// state when it next changes (a node restarted before that loads the hub's rows without it), its config dirs when it
-// sees one it had not seen since it started or one is unblocked. Each machine copies it (Machine.storeWait), so a test
-// shortens it on its own machine.
+func (m *Machine) onStatePutForEpoch(mgrEpoch uint64, params json.RawMessage) {
+	var p struct {
+		SessionID string         `json:"session_id"`
+		State     db.NodeSession `json:"state"`
+		Version   uint64         `json:"version,omitempty"`
+		ConnEpoch uint64         `json:"conn_epoch,omitempty"`
+	}
+	if json.Unmarshal(params, &p) != nil || p.SessionID == "" {
+		devicewire.ShareCreationLog(m.d.logf, "", "manager_persist", "invalid_state")
+		return
+	}
+	if hasCreationReceiptField(p.State) {
+		received := "received_without_receipt"
+		if p.State.CreationID != "" && p.State.Incarnation != "" {
+			received = "received_with_receipt"
+		}
+		devicewire.ShareCreationLog(m.d.logf, p.SessionID, "manager_persist", received)
+	}
+	m.persistNodeStateVersioned(p.SessionID, p.State, mgrEpoch, p.ConnEpoch, p.Version)
+}
+
+// nodeStoreWait bounds each Store attempt for node state/claude.dirs persistence and the bare/shutdown inline
+// fallback. Live Machines enqueue state.put and claude.dirs onto bounded async dirty-bit writers (with node-side
+// reconnect resync) so transient Postgres stalls never block the RPC read loop or silently drop updates. Each machine
+// copies it (Machine.storeWait), so tests can shorten it on their own machine.
 const nodeStoreWait = 10 * time.Second
 
 // storeCtx is the context of a store call a node event makes: not the machine's (the last put of a machine being let
@@ -1460,6 +1703,12 @@ func (m *Machine) onRequest(ctx context.Context, method string, params json.RawM
 	case "state.load":
 		m.awaitQueuedEvents(ctx) // flush prior queued events (including state.put) before awaiting stateWriter (#18578)
 		m.awaitQueuedStates(ctx) // read what the node put before it (machine_state_writer.go, #17974)
+		releaseLoad, acqErr := m.d.acquireStateLoad(ctx, nil)
+		if acqErr != nil {
+			return nil, acqErr
+		}
+		defer releaseLoad()
+		bgCtx := db.Background(ctx)
 		// Older managers ignore this selector and return the same sessions envelope.
 		var q struct {
 			ID string `json:"stop_session_id"`
@@ -1468,7 +1717,7 @@ func (m *Machine) onRequest(ctx context.Context, method string, params json.RawM
 			if store, ok := m.d.opts.Store.(interface {
 				NodeSessionStop(context.Context, string, string) (db.NodeSession, bool, error)
 			}); ok {
-				row, found, err := store.NodeSessionStop(ctx, m.cfg.ID, q.ID)
+				row, found, err := store.NodeSessionStop(bgCtx, m.cfg.ID, q.ID)
 				if err != nil {
 					return nil, err
 				}
@@ -1482,28 +1731,49 @@ func (m *Machine) onRequest(ctx context.Context, method string, params json.RawM
 		out := map[string]db.NodeSession{}
 		if s, ok := m.d.opts.Store.(nodeStateStore); ok {
 			var err error
-			if out, err = s.NodeSessions(ctx, m.cfg.ID); err != nil {
+			if out, err = s.NodeSessions(bgCtx, m.cfg.ID); err != nil {
 				return nil, err
 			}
 		}
-		answer := map[string]any{"sessions": out}
+		slSnap, slErr := m.d.stopLossSnapshotForMachine(bgCtx, m.cfg.ID)
+		if slErr != nil {
+			return nil, slErr
+		}
+		if slSnap.FallbackSeq > 0 {
+			var peerInfo *proto.NodeInfo
+			if conn, ok := ctx.Value(stateLoadConnKey{}).(*nodeConn); ok && conn != nil {
+				peerInfo = conn.negotiatedInfo.Load()
+			} else {
+				m.mu.Lock()
+				if m.peer != nil && (m.info.Protocol > 0 || m.info.Version != "") {
+					infoCopy := m.info
+					peerInfo = &infoCopy
+				}
+				m.mu.Unlock()
+			}
+			if !allowStateLoadStopLossSnapshot(peerInfo, true) {
+				return nil, errors.New("authoritative stop-loss snapshot unavailable")
+			}
+		}
+		answer := map[string]any{"sessions": out, "stop_loss": slSnap, "keeps_rewinds": true}
 		var request struct {
 			AgyIdleQuotas bool `json:"agy_idle_quotas"`
 		}
 		if store, ok := m.d.opts.Store.(agyIdleQuotaStore); ok && json.Unmarshal(params, &request) == nil && request.AgyIdleQuotas {
-			quotas, err := m.loadAgyIdleQuotas(ctx, store)
+			quotas, err := m.loadAgyIdleQuotas(bgCtx, store)
 			if err != nil {
 				return nil, err
 			}
 			answer["agy_idle_quotas"] = quotas
 		}
-		if m.personaSessionFilter(ctx) {
-			ids, err := m.olderPersonaStarts(ctx)
+		if m.personaSessionFilter(bgCtx) {
+			ids, err := m.olderPersonaStarts(bgCtx)
 			if err != nil {
 				return nil, err
 			}
 			answer["older_persona_starts"] = ids
 		}
+		m.hydrateSpoolDedupe(bgCtx) // hydrate before state.load unblocks node replaySpool
 		return answer, nil
 	case "usage.features": // what this manager keeps of the usage a node meters (usage_projects.go)
 		// temp_dirs: a temporary folder by its path, resolved like any directory (#16827), not only as :temp.
@@ -1513,12 +1783,6 @@ func (m *Machine) onRequest(ctx context.Context, method string, params json.RawM
 			features["sessions"] = true
 		}
 		return features, nil
-	case "usage.resplit.status": // the last week split by directory once (usage_resplit.go)
-		return m.d.usageResplitStatus(ctx, m.cfg.ID, params, time.Now())
-	case "usage.resplit":
-		sctx, cancel := m.storeCtx()
-		defer cancel()
-		return m.d.putUsageResplit(sctx, m.cfg.ID, params, time.Now())
 	case "usage.backfill.status": // the token usage backfill (usage_backfill.go)
 		return m.d.usageBackfillStatus(ctx, m.cfg.ID, params, time.Now())
 	case "usage.backfill":
@@ -1531,25 +1795,7 @@ func (m *Machine) onRequest(ctx context.Context, method string, params json.RawM
 	}
 	if method == "notify" {
 		if id := spoolID(params); id != "" { // replayed by a resident node (spooldedupe.go)
-			dup, busy := m.spooled.begin(id)
-			switch {
-			case dup:
-				return map[string]any{"sent": true, "duplicate": true}, nil
-			case busy: // the last try is still with the hub: this one is not sent, nor taken for sent
-				return nil, &rpc.Error{Code: nodeproto.ErrSpoolBusy, Message: "this notification is still being sent"}
-			}
-			out, err := m.passOn(ctx, method, params)
-			// Remembered once the hub took it, and also once it went out to the hub and the link dropped before the
-			// answer (rpc.ErrDropped): the hub may have pushed it, and it does not tell a repeat itself, so a try
-			// again would push it twice (at most once). Anything else failed is tried again.
-			dropped := errors.Is(err, rpc.ErrDropped)
-			m.spooled.end(id, err == nil || dropped)
-			if err != nil && !dropped && ctx.Err() == nil && (!m.d.busUp() || errors.Is(err, rpc.ErrClosed)) {
-				// It never reached the hub: this manager has no connection to it now. The node keeps it, counting no
-				// try.
-				return nil, &rpc.Error{Code: nodeproto.ErrHubAway, Message: "the manager cannot reach the hub now"}
-			}
-			return out, err
+			return m.handleSpooledNotify(ctx, id, method, params)
 		}
 	}
 	if method == "interaction.create" {
@@ -1586,6 +1832,9 @@ func (m *Machine) passOn(ctx context.Context, method string, params json.RawMess
 	if err != nil {
 		if ctx.Err() != nil { // the node's connection ended (ctx is its): the hub's part ends too
 			_ = m.d.opts.Hub.Notify(devicewire.EventRequestEnd, devicewire.RequestEnd{MachineID: m.cfg.ID, Request: key})
+			if errors.Is(err, ctx.Err()) && !errors.Is(err, rpc.ErrNotSent) { // the wait for the answer ended: the hub may have it
+				err = fmt.Errorf("%w: %w", rpc.ErrDropped, err)
+			}
 		}
 		return nil, err
 	}
@@ -1596,7 +1845,7 @@ func (m *Machine) passOn(ctx context.Context, method string, params json.RawMess
 // others wrote into the computer's Agent sessions (assistantwire.MethodOwnerLines, #22405). A node sends it only to a
 // manager that asked for it; should one come all the same, it stops here.
 func managerOnly(method string) bool {
-	return method == assistantwire.MethodOwnerLines || method == assistantwire.NodeGoalWait || method == assistantwire.NodeTerminalReclaim
+	return method == assistantwire.NodeVisitorBind || method == assistantwire.MethodOwnerLines || method == assistantwire.NodeGoalWait || method == assistantwire.NodeTerminalReclaim || method == assistantwire.NodeHeldRefused
 }
 
 // machinePending: a question, plan or permission from this machine is waiting on the phone.
@@ -1660,4 +1909,38 @@ func legacyRunnerCount(info proto.NodeInfo, online bool) int {
 		}
 	}
 	return len(sessions)
+}
+
+// runsLauncher: method has the node run a launcher, or say what one is. A new node method that does either belongs
+// here, or in devicewire.LauncherParam when the node reads the name from `launcher` or `name`.
+func runsLauncher(method string) bool {
+	if devicewire.IsSessionStart(method) || devicewire.LauncherParam(method) != "" {
+		return true
+	}
+	switch method {
+	// These name a launcher too.
+	case "session.switch", "session.modes", "session.a2a.send", "panes.agent", "model.run", "launchers.show",
+		"launchers.repair", "assistant.content", "assistant.segment.check", "assistant.segment.prepare",
+		assistantwire.DeviceAssistantAnswerAgain, assistantwire.DeviceAssistantResumeTurn, assistantwire.DeviceChannelStart,
+		assistantwire.DeviceCLICapabilities, assistantwire.DeviceSkillInspect, "skills.list",
+		// These name none, and run or read the one on the session's record.
+		"session.a2a.wake", "session.fork", "session.skills", "assistant.compact", proto.ClaudeTakeoverPrepare, proto.ClaudeTakeoverCommit:
+		return true
+	}
+	return false
+}
+
+// awaitsCatalog: method waits until this connection has its launcher catalog (sent). Model discovery always does; the
+// others only where the computer has a launcher of its own CLI registered (#4406), which its node would run as its
+// shell launcher of the same name until told. That is asked only while the catalog is still on its way.
+func (m *Machine) awaitsCatalog(ctx context.Context, method string, sent <-chan struct{}) bool {
+	if method == assistantwire.DeviceLaunchersModels {
+		return true
+	}
+	select {
+	case <-sent:
+		return false
+	default:
+	}
+	return m.d.opts.LocalLaunchers != nil && m.d.opts.LocalLaunchers(ctx, m.cfg.ID)
 }

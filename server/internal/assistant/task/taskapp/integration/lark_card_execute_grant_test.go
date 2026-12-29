@@ -158,6 +158,12 @@ func (s *larkGrantStore) EditTodo(_ context.Context, id string, e db.TodoEdit, u
 		due := *e.DueAt
 		row.DueAt = &due
 	}
+	if e.Done != nil {
+		row.DoneAt = nil
+		if *e.Done {
+			row.DoneAt = &updatedAt
+		}
+	}
 	row.UpdatedAt = updatedAt
 	s.todos[id] = row
 	cp := row
@@ -443,6 +449,8 @@ type larkGrantHub struct {
 	starts   []larkGrantStart
 	nextCard int
 	nextSess int
+	posting  func() // runs while a card is being sent
+	pushes   int
 }
 
 func newLarkGrantHub() *larkGrantHub {
@@ -584,6 +592,9 @@ func (h *larkGrantHub) AppCall(_ context.Context, call w.AppCall) (json.RawMessa
 			mid := fmt.Sprintf("om_card_%d", h.nextCard)
 			h.posts = append(h.posts, mid)
 			h.mu.Unlock()
+			if h.posting != nil {
+				h.posting()
+			}
 			return json.Marshal(map[string]any{"message_id": mid})
 		case w.FeishuUpdateCard, w.FeishuText:
 			return json.RawMessage(`{"ok":true}`), nil
@@ -593,7 +604,10 @@ func (h *larkGrantHub) AppCall(_ context.Context, call w.AppCall) (json.RawMessa
 }
 
 func (*larkGrantHub) CredentialRevoked(context.Context, string) (bool, error) { return false, nil }
-func (*larkGrantHub) NotifyRequest(context.Context, assistant.NotifyRequest) (assistant.NotifyResult, error) {
+func (h *larkGrantHub) NotifyRequest(context.Context, assistant.NotifyRequest) (assistant.NotifyResult, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.pushes++
 	return assistant.NotifyResult{}, nil
 }
 func (*larkGrantHub) Broadcast(context.Context, assistant.Broadcast) {}
@@ -632,6 +646,8 @@ type decisionSeed struct {
 	reversible bool
 	deadline   string
 	options    []map[string]any
+	reviews    string                                // the to-do's reviews before the decision, for one that already waits for the owner
+	posting    func(svc http.Handler, todoID string) // runs while the decision's card is being sent
 }
 
 func newLarkGrantEnv(t *testing.T, seed decisionSeed) (*larkGrantEnv, string, string) {
@@ -665,20 +681,22 @@ func newLarkGrantEnv(t *testing.T, seed decisionSeed) (*larkGrantEnv, string, st
 	if _, err := store.LinkTodoAgentWithSource(ctx, todoID, "box", "agent01", "Investigate and fix refresh race", "/code/app", "codex", "", "", "", linkedAt); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.PutTodoSupervision(ctx, db.TodoSupervisionRow{
-		TodoID:     todoID,
-		Supervisor: "m1",
-		State:      "pending_review",
-		Reviews:    json.RawMessage(`[]`),
-		UpdatedAt:  linkedAt,
-	}); err != nil {
+	supervision := db.TodoSupervisionRow{TodoID: todoID, Supervisor: "m1", State: "pending_review", Reviews: json.RawMessage(`[]`), UpdatedAt: linkedAt}
+	if seed.reviews != "" {
+		supervision.State, supervision.Reviews = "needs_user", json.RawMessage(seed.reviews)
+	}
+	if err := store.PutTodoSupervision(ctx, supervision); err != nil {
 		t.Fatal(err)
 	}
-	svc := assistant.New(assistant.Options{
+	svc := newService(assistant.Options{
 		Hub:   hub,
 		Store: func() assistant.Store { return store },
-		Logf:  t.Logf,
+		Logf:  safeTestLogf(t),
 	})
+	t.Cleanup(svc.Close)
+	if seed.posting != nil {
+		hub.posting = func() { seed.posting(svc, todoID) }
+	}
 	env := &larkGrantEnv{t: t, svc: svc, store: store, hub: hub, todoID: todoID}
 	cardID, askedAt := env.raiseDecision(seed)
 	return env, cardID, askedAt
@@ -744,30 +762,30 @@ func (e *larkGrantEnv) raiseDecision(seed decisionSeed) (cardID, askedAt string)
 
 func (e *larkGrantEnv) addReminderCardID(reminderID string) {
 	e.t.Helper()
+	e.editStoredAsk(func(ask map[string]any) {
+		msgs, _ := ask["messages"].([]any)
+		ask["messages"] = append(msgs, reminderID)
+	})
+}
+
+// editStoredAsk changes the to-do's decision as it is stored, and reads it again through a fresh service.
+func (e *larkGrantEnv) editStoredAsk(edit func(ask map[string]any)) {
+	e.t.Helper()
 	var asks map[string]map[string]any
 	ok, err := e.store.Setting(e.t.Context(), "assistant.acceptance", &asks)
 	if err != nil || !ok || asks[e.todoID] == nil {
 		e.t.Fatalf("missing acceptance setting: ok=%v err=%v", ok, err)
 	}
-	var msgs []string
-	if raw, ok := asks[e.todoID]["messages"].([]any); ok {
-		for _, item := range raw {
-			if s, ok := item.(string); ok {
-				msgs = append(msgs, s)
-			}
-		}
-	}
-	msgs = append(msgs, reminderID)
-	asks[e.todoID]["messages"] = msgs
+	edit(asks[e.todoID])
 	if err := e.store.PutSetting(e.t.Context(), "assistant.acceptance", asks); err != nil {
 		e.t.Fatal(err)
 	}
-	// Reload through a fresh service backed by the same store so the reminder card ID is active in memory.
-	e.svc = assistant.New(assistant.Options{
+	e.svc = newService(assistant.Options{
 		Hub:   e.hub,
 		Store: func() assistant.Store { return e.store },
-		Logf:  e.t.Logf,
+		Logf:  safeTestLogf(e.t),
 	})
+	e.t.Cleanup(e.svc.Close)
 }
 
 func (e *larkGrantEnv) decisions() []db.TodoDecisionRow {
@@ -817,23 +835,27 @@ func (e *larkGrantEnv) callTaskScope(decisionID string) proto.ToolResult {
 	})
 }
 
-func (e *larkGrantEnv) callTaskPlan() proto.ToolResult {
+// callTaskPlan plans the writable continuation on machine with launcher; "" leaves either to the hub.
+func (e *larkGrantEnv) callTaskPlan(machine, launcher string) proto.ToolResult {
 	e.t.Helper()
-	raw, err := json.Marshal(map[string]any{
-		"tasks": []map[string]any{{
-			"title":          "Continue writable fix on server",
-			"prompt":         "Apply the approved fix and verify tests.",
-			"machine":        "server",
-			"cwd":            "/code/app",
-			"launcher":       "codex",
-			"role":           "worker",
-			"readonly":       false,
-			"permission":     "default",
-			"continues":      e.todoID,
-			"continues_why":  "Continue on server with writable permission.",
-			"user_requested": true,
-		}},
-	})
+	task := map[string]any{
+		"title":          "Continue writable fix",
+		"prompt":         "Apply the approved fix and verify tests.",
+		"cwd":            "/code/app",
+		"role":           "worker",
+		"readonly":       false,
+		"permission":     "default",
+		"continues":      e.todoID,
+		"continues_why":  "Continue with writable permission.",
+		"user_requested": true,
+	}
+	if machine != "" {
+		task["machine"] = machine
+	}
+	if launcher != "" {
+		task["launcher"] = launcher
+	}
+	raw, err := json.Marshal(map[string]any{"tasks": []map[string]any{task}})
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -856,7 +878,100 @@ func (e *larkGrantEnv) waitForContinuationStart(wantMachine, wantPerm string) {
 	}
 }
 
-func (e *larkGrantEnv) assertExecuteUnlocked(wantChoice string) {
+// permissionChangedText starts assistant-reports.execution_permission_changed in the fixture's English.
+const permissionChangedText = "The execution permission or workspace has changed"
+
+func (e *larkGrantEnv) ownerHTTP(method, path string, body map[string]any) *httptest.ResponseRecorder {
+	e.t.Helper()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	req := httptest.NewRequestWithContext(e.t.Context(), method, path, strings.NewReader(string(raw)))
+	req.Header.Set(assistant.RoleHeader, "full")
+	req.Header.Set(w.PersonHeader, "1")
+	rec := httptest.NewRecorder()
+	e.svc.ServeHTTP(rec, req)
+	return rec
+}
+
+// writableOffer is the execution permission the owner's app shows on the writable option (#35900): the predecessor's
+// computer and workspace, the runtime that would run there, and the modes it can enforce.
+func (e *larkGrantEnv) writableOffer() *w.TodoExecutionPermission {
+	e.t.Helper()
+	rec := e.ownerHTTP(http.MethodGet, "/api/v1/todos/"+e.todoID, nil)
+	var view struct {
+		Todo struct {
+			Ask *struct {
+				Options []struct {
+					Label               string                     `json:"label"`
+					ExecutionPermission *w.TodoExecutionPermission `json:"execution_permission"`
+				} `json:"options"`
+			} `json:"ask"`
+		} `json:"todo"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil || rec.Code != http.StatusOK || view.Todo.Ask == nil {
+		e.t.Fatalf("todo view %d: %s (%v)", rec.Code, rec.Body.String(), err)
+	}
+	for _, o := range view.Todo.Ask.Options {
+		if offer := o.ExecutionPermission; o.Label == grantWritableChoice {
+			if offer == nil || offer.Revision == "" || offer.Reason != "" || offer.Machine != "box" || offer.Workspace != "/code/app" ||
+				offer.Launcher == "" || offer.Agent == "" || !slices.Contains(offer.AllowedModes, proto.ModeDefault) {
+				e.t.Fatalf("writable option offer = %+v", offer)
+			}
+			return offer
+		}
+	}
+	e.t.Fatalf("no writable option on the decision: %+v", view.Todo.Ask.Options)
+	return nil
+}
+
+// confirmInApp answers the writable option as the owner's app does since #35900: that option, the mode the owner
+// picked from its offer, and the offer's revision.
+func (e *larkGrantEnv) confirmInApp(askedAt string) *w.TodoExecutionPermission {
+	e.t.Helper()
+	offer := e.writableOffer()
+	rec := e.ownerHTTP(http.MethodPost, "/api/v1/todos/"+e.todoID+"/accept", map[string]any{"asked_at": askedAt,
+		"option": grantWritableChoice, "execution_mode": proto.ModeDefault, "execution_revision": offer.Revision})
+	if rec.Code != http.StatusOK {
+		e.t.Fatalf("app confirmation HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	return offer
+}
+
+// assertNeedsExplicitMode checks a Feishu press of the writable option: the card cannot carry an execution mode, and
+// a new writable grant needs one for the offered target (#35900), so the press is refused without recording anything
+// and the decision stays open for the app.
+func (e *larkGrantEnv) assertNeedsExplicitMode(what string, resp *botcard.CardResponse, err error) {
+	e.t.Helper()
+	var toast *botcard.Toast
+	if resp != nil {
+		toast = resp.Toast
+	}
+	if err != nil || toast == nil || toast.Type != "error" || !strings.Contains(toast.Content, permissionChangedText) {
+		e.t.Fatalf("%s = (%+v, %v), want the execution permission refusal", what, toast, err)
+	}
+	if rows := e.decisions(); len(rows) != 0 {
+		e.t.Fatalf("%s recorded decisions without an execution mode: %+v", what, rows)
+	}
+	e.assertExecuteBlocked("")
+}
+
+// assertRefusedWithoutMode is assertNeedsExplicitMode for an owner HTTP answer that names no execution mode.
+func (e *larkGrantEnv) assertRefusedWithoutMode(rec *httptest.ResponseRecorder) {
+	e.t.Helper()
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"code":"execution_permission_changed"`) {
+		e.t.Fatalf("answer without an execution mode = HTTP %d: %s, want 409 execution_permission_changed", rec.Code, rec.Body.String())
+	}
+	if rows := e.decisions(); len(rows) != 0 {
+		e.t.Fatalf("answer without an execution mode recorded decisions: %+v", rows)
+	}
+	e.assertExecuteBlocked("")
+}
+
+// assertExecuteUnlocked checks the owner's confirmed grant: card provenance bound to the offered target and mode, a
+// continuation elsewhere refused, and the continuation on that target started in the confirmed mode.
+func (e *larkGrantEnv) assertExecuteUnlocked(wantChoice string, offer *w.TodoExecutionPermission) {
 	e.t.Helper()
 	rows := e.decisions()
 	if len(rows) != 1 {
@@ -864,18 +979,26 @@ func (e *larkGrantEnv) assertExecuteUnlocked(wantChoice string) {
 	}
 	row := rows[0]
 	if row.Choice != wantChoice || row.Source != db.DecisionCard || !row.GrantsExecute ||
-		row.SourceMachine != "box" || row.SourceSession != "agent01" || !strings.HasPrefix(row.SourceMessage, "todo:decision@") {
-		e.t.Fatalf("decision provenance mismatch: %+v", row)
+		row.SourceMachine != "box" || row.SourceSession != "agent01" || !strings.HasPrefix(row.SourceMessage, "todo:decision@") ||
+		row.ExecutionMode != proto.ModeDefault || row.ExecutionWorkspace != offer.Workspace || row.ExecutionRole != offer.RoleHandle ||
+		row.ExecutionLauncher != offer.Launcher || row.ExecutionAgent != offer.Agent || row.ExecutionHost != offer.Host {
+		e.t.Fatalf("decision provenance mismatch: %+v (offer %+v)", row, offer)
 	}
 	scopeRes := e.callTaskScope(row.ID)
 	if scopeRes.IsError {
 		e.t.Fatalf("task_scope(work_mode=execute, decision_id=%s) failed: %+v", row.ID, scopeRes)
 	}
-	planRes := e.callTaskPlan()
-	if planRes.IsError {
-		e.t.Fatalf("task_plan(continues=%s) failed: %+v", e.todoID, planRes)
+	if planRes := e.callTaskPlan("server", "codex"); !planRes.IsError || len(planRes.Content) == 0 ||
+		!strings.Contains(planRes.Content[0].Text, permissionChangedText) || len(e.hub.recordedStarts()) != 0 {
+		e.t.Fatalf("task_plan on a target the owner did not confirm = %+v, starts %+v", planRes, e.hub.recordedStarts())
 	}
-	e.waitForContinuationStart("server", "default")
+	if planRes := e.callTaskPlan("", ""); planRes.IsError {
+		e.t.Fatalf("task_plan(continues=%s) on the confirmed target failed: %+v", e.todoID, planRes)
+	}
+	e.waitForContinuationStart("box", proto.ModeDefault)
+	if start := e.hub.recordedStarts()[0]; start.params["launcher"] != offer.Launcher || start.params["cwd"] != offer.Workspace {
+		e.t.Fatalf("continuation start %+v, want launcher %q in %q", start.params, offer.Launcher, offer.Workspace)
+	}
 }
 
 func (e *larkGrantEnv) assertExecuteBlocked(decisionID string) {
@@ -886,7 +1009,7 @@ func (e *larkGrantEnv) assertExecuteBlocked(decisionID string) {
 			e.t.Fatalf("task_scope unexpectedly accepted decision %q: %+v", decisionID, scopeRes)
 		}
 	}
-	planRes := e.callTaskPlan()
+	planRes := e.callTaskPlan("server", "codex")
 	if !planRes.IsError || len(planRes.Content) == 0 || !strings.Contains(planRes.Content[0].Text, "permission_escalation") {
 		e.t.Fatalf("task_plan unexpectedly permitted writable continuation: %+v", planRes)
 	}
@@ -895,36 +1018,33 @@ func (e *larkGrantEnv) assertExecuteBlocked(decisionID string) {
 	}
 }
 
+// A verified press of the current card reaches the writable option's decision, but since #35900 a new writable grant
+// needs an execution mode the owner picked for the offered target, which a Feishu card cannot carry: every such press
+// is refused and records nothing, and the owner's confirmation in the app grants the confirmed target.
 func TestFeishuIndividualCardOwnerDecisionProvenancePositive(t *testing.T) {
-	t.Run("verified recommendation button grants execute", func(t *testing.T) {
-		e, cardID, _ := newLarkGrantEnv(t, decisionSeed{recommend: grantWritableChoice})
+	t.Run("verified recommendation button leaves the grant to the app", func(t *testing.T) {
+		e, cardID, askedAt := newLarkGrantEnv(t, decisionSeed{recommend: grantWritableChoice})
 		resp, err := e.pressFeishuCard(map[string]any{"a": "accept", "id": e.todoID}, "", cardID, true)
-		if err != nil || resp == nil || resp.Toast == nil || resp.Toast.Type != "success" {
-			t.Fatalf("FeishuAction recommendation button = (%+v, %v), want success", resp, err)
-		}
-		e.assertExecuteUnlocked(grantWritableChoice)
+		e.assertNeedsExplicitMode("FeishuAction recommendation button", resp, err)
+		e.assertExecuteUnlocked(grantWritableChoice, e.confirmInApp(askedAt))
 	})
 
-	t.Run("verified explicit non-recommended option button grants execute", func(t *testing.T) {
-		e, cardID, _ := newLarkGrantEnv(t, decisionSeed{recommend: grantResearchChoice})
+	t.Run("verified explicit non-recommended option button leaves the grant to the app", func(t *testing.T) {
+		e, cardID, askedAt := newLarkGrantEnv(t, decisionSeed{recommend: grantResearchChoice})
 		resp, err := e.pressFeishuCard(map[string]any{"a": "accept", "id": e.todoID, "opt": grantWritableChoice}, "", cardID, true)
-		if err != nil || resp == nil || resp.Toast == nil || resp.Toast.Type != "success" {
-			t.Fatalf("FeishuAction explicit option = (%+v, %v), want success", resp, err)
-		}
-		e.assertExecuteUnlocked(grantWritableChoice)
+		e.assertNeedsExplicitMode("FeishuAction explicit option", resp, err)
+		e.assertExecuteUnlocked(grantWritableChoice, e.confirmInApp(askedAt))
 	})
 
-	t.Run("verified explicit recommended option button grants execute", func(t *testing.T) {
-		e, cardID, _ := newLarkGrantEnv(t, decisionSeed{recommend: grantWritableChoice})
+	t.Run("verified explicit recommended option button leaves the grant to the app", func(t *testing.T) {
+		e, cardID, askedAt := newLarkGrantEnv(t, decisionSeed{recommend: grantWritableChoice})
 		resp, err := e.pressFeishuCard(map[string]any{"a": "accept", "id": e.todoID, "opt": grantWritableChoice}, "", cardID, true)
-		if err != nil || resp == nil || resp.Toast == nil || resp.Toast.Type != "success" {
-			t.Fatalf("FeishuAction explicit recommended option = (%+v, %v), want success", resp, err)
-		}
-		e.assertExecuteUnlocked(grantWritableChoice)
+		e.assertNeedsExplicitMode("FeishuAction explicit recommended option", resp, err)
+		e.assertExecuteUnlocked(grantWritableChoice, e.confirmInApp(askedAt))
 	})
 
-	t.Run("verified overflow menu option grants execute", func(t *testing.T) {
-		e, cardID, _ := newLarkGrantEnv(t, decisionSeed{
+	t.Run("verified overflow menu option leaves the grant to the app", func(t *testing.T) {
+		e, cardID, askedAt := newLarkGrantEnv(t, decisionSeed{
 			recommend: grantResearchChoice,
 			options: []map[string]any{
 				{"label": grantResearchChoice, "leads_to": "Keep inspecting read-only on box"},
@@ -935,21 +1055,17 @@ func TestFeishuIndividualCardOwnerDecisionProvenancePositive(t *testing.T) {
 		})
 		encoded := url.Values{"opt": []string{grantWritableChoice}}.Encode()
 		resp, err := e.pressFeishuCard(map[string]any{"a": "accept", "id": e.todoID, "_menu": "1"}, encoded, cardID, true)
-		if err != nil || resp == nil || resp.Toast == nil || resp.Toast.Type != "success" {
-			t.Fatalf("FeishuAction overflow option = (%+v, %v), want success", resp, err)
-		}
-		e.assertExecuteUnlocked(grantWritableChoice)
+		e.assertNeedsExplicitMode("FeishuAction overflow option", resp, err)
+		e.assertExecuteUnlocked(grantWritableChoice, e.confirmInApp(askedAt))
 	})
 
-	t.Run("verified reminder card in ask.Messages grants execute", func(t *testing.T) {
-		e, _, _ := newLarkGrantEnv(t, decisionSeed{recommend: grantWritableChoice})
+	t.Run("verified reminder card in ask.Messages leaves the grant to the app", func(t *testing.T) {
+		e, _, askedAt := newLarkGrantEnv(t, decisionSeed{recommend: grantWritableChoice})
 		const reminderCard = "om_card_reminder_1"
 		e.addReminderCardID(reminderCard)
 		resp, err := e.pressFeishuCard(map[string]any{"a": "accept", "id": e.todoID}, "", reminderCard, true)
-		if err != nil || resp == nil || resp.Toast == nil || resp.Toast.Type != "success" {
-			t.Fatalf("FeishuAction reminder card = (%+v, %v), want success", resp, err)
-		}
-		e.assertExecuteUnlocked(grantWritableChoice)
+		e.assertNeedsExplicitMode("FeishuAction reminder card", resp, err)
+		e.assertExecuteUnlocked(grantWritableChoice, e.confirmInApp(askedAt))
 	})
 }
 
@@ -1131,32 +1247,58 @@ func TestFeishuIndividualCardOwnerDecisionProvenanceFailClosedMatrix(t *testing.
 		e.assertExecuteBlocked(rows[0].ID)
 	})
 
+	// A batch confirm takes only a recommendation that has a default, and a recommendation that grants execution has none
+	// any more: such a card is refused. One kept from before that is still confirmed, without the grant.
 	t.Run("Feishu batch card action never grants execute", func(t *testing.T) {
-		e, _, askedAt := newLarkGrantEnv(t, decisionSeed{
-			recommend:  grantWritableChoice,
-			whyOwner:   "priority",
-			reversible: true,
-			deadline:   "2h",
-		})
-		items, _ := json.Marshal([]map[string]string{{
-			"todo_id":           e.todoID,
-			"option":            grantWritableChoice,
-			"expected_ask_id":   "todo:decision@" + askedAt,
-			"expected_asked_at": askedAt,
-		}})
-		resp, err := e.pressFeishuCard(map[string]any{
-			"a":     "batch_decide",
-			"label": "Batch confirm",
-			"items": string(items),
-		}, "", "om_batch_card", true)
-		if err != nil || resp == nil || resp.Toast == nil || resp.Toast.Type != "success" {
-			t.Fatalf("batch_decide response = (%+v, %v), want success", resp, err)
+		withDefault := decisionSeed{recommend: grantResearchChoice, reversible: true, deadline: "2h"}
+		for _, tc := range []struct {
+			name     string
+			seed     decisionSeed
+			earlier  bool // kept from a version that gave a recommended grant a default
+			option   string
+			toast    string
+			recorded bool
+		}{
+			{"recommends the grant, kept with a default", decisionSeed{recommend: grantWritableChoice}, true, grantWritableChoice, "success", true},
+			{"recommends the grant", decisionSeed{recommend: grantWritableChoice}, false, grantWritableChoice, "warning", false},
+			{"names a grant that is not recommended", withDefault, false, grantWritableChoice, "warning", false},
+			{"recommends no grant", withDefault, false, grantResearchChoice, "success", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				e, _, askedAt := newLarkGrantEnv(t, tc.seed)
+				if tc.earlier {
+					e.editStoredAsk(func(ask map[string]any) {
+						ask["reversible"], ask["deadline"] = true, time.Now().UTC().Add(2*time.Hour)
+					})
+				}
+				items, _ := json.Marshal([]map[string]string{{
+					"todo_id":           e.todoID,
+					"option":            tc.option,
+					"expected_ask_id":   "todo:decision@" + askedAt,
+					"expected_asked_at": askedAt,
+				}})
+				resp, err := e.pressFeishuCard(map[string]any{
+					"a":     "batch_decide",
+					"label": "Batch confirm",
+					"items": string(items),
+				}, "", "om_batch_card", true)
+				if err != nil || resp == nil || resp.Toast == nil || resp.Toast.Type != tc.toast {
+					t.Fatalf("batch_decide response = (%+v, %v), want %s", resp, err, tc.toast)
+				}
+				rows := e.decisions()
+				if !tc.recorded {
+					if len(rows) != 0 {
+						t.Fatalf("a refused batch confirm recorded decisions: %+v", rows)
+					}
+					e.assertExecuteBlocked("")
+					return
+				}
+				if len(rows) != 1 || rows[0].Source != db.DecisionManual || rows[0].GrantsExecute {
+					t.Fatalf("Feishu batch card gained card provenance: %+v", rows)
+				}
+				e.assertExecuteBlocked(rows[0].ID)
+			})
 		}
-		rows := e.decisions()
-		if len(rows) != 1 || rows[0].Source != db.DecisionManual || rows[0].GrantsExecute {
-			t.Fatalf("Feishu batch card gained card provenance: %+v", rows)
-		}
-		e.assertExecuteBlocked(rows[0].ID)
 	})
 
 	t.Run("stale or wrong Context.MessageID is rejected without recording", func(t *testing.T) {
@@ -1185,6 +1327,12 @@ func TestFeishuIndividualCardOwnerDecisionProvenanceFailClosedMatrix(t *testing.
 
 		t.Run("superseded round 1 card pressed after round 2 replaces it", func(t *testing.T) {
 			e, round1Card, _ := newLarkGrantEnv(t, decisionSeed{recommend: grantWritableChoice})
+			// Round 2 is a new round: the supervisor sent the work back after asking round 1. Raised again in the same
+			// round, the decision would be a repeat of the card still waiting.
+			if res := e.svc.Tool(t.Context(), assistant.ToolCall{Name: "task_review", MachineID: "server", SessionID: "m1",
+				Arguments: json.RawMessage(`{"todo_id":"` + e.todoID + `","verdict":"rework","note":"Narrow the fix to the refresh path."}`)}); res.IsError {
+				t.Fatalf("rework: %+v", res)
+			}
 			round2Card, _ := e.raiseDecision(decisionSeed{recommend: grantWritableChoice})
 			if round1Card == round2Card {
 				t.Fatalf("expected distinct card IDs across rounds: %q", round1Card)
@@ -1235,34 +1383,54 @@ func TestHTTPOwnerDecisionRoutesProvenanceAudit(t *testing.T) {
 		return rec
 	}
 
-	t.Run("owner accept route 1-click recommendation preserves card grant", func(t *testing.T) {
+	// Since #35900 an owner answer to the writable option names the mode the owner picked from its offer and the offer's
+	// revision; one without them is refused with nothing recorded, and only the confirmed answer grants.
+	t.Run("owner accept route 1-click recommendation needs the explicit option and mode", func(t *testing.T) {
 		e, _, askedAt := newLarkGrantEnv(t, decisionSeed{recommend: grantWritableChoice})
-		rec := postJSON(t, e.svc, "/api/v1/todos/"+e.todoID+"/accept", map[string]any{"asked_at": askedAt}, "full", "1", "")
+		path := "/api/v1/todos/" + e.todoID + "/accept"
+		e.assertRefusedWithoutMode(postJSON(t, e.svc, path, map[string]any{"asked_at": askedAt}, "full", "1", ""))
+		offer := e.writableOffer()
+		// A mode belongs to the option it was picked for: the 1-click accept cannot carry one.
+		if rec := postJSON(t, e.svc, path, map[string]any{"asked_at": askedAt, "execution_mode": proto.ModeDefault,
+			"execution_revision": offer.Revision}, "full", "1", ""); rec.Code != http.StatusBadRequest {
+			t.Fatalf("1-click accept with a mode = HTTP %d: %s, want 400", rec.Code, rec.Body.String())
+		}
+		rec := postJSON(t, e.svc, path, map[string]any{"asked_at": askedAt, "option": grantWritableChoice,
+			"execution_mode": proto.ModeDefault, "execution_revision": offer.Revision}, "full", "1", "")
 		if rec.Code != http.StatusOK {
 			t.Fatalf("accept HTTP %d: %s", rec.Code, rec.Body.String())
 		}
-		e.assertExecuteUnlocked(grantWritableChoice)
+		e.assertExecuteUnlocked(grantWritableChoice, offer)
 	})
 
-	t.Run("owner accept route explicit option preserves card grant", func(t *testing.T) {
+	t.Run("owner accept route explicit option preserves card grant with its confirmed mode", func(t *testing.T) {
 		e, _, askedAt := newLarkGrantEnv(t, decisionSeed{recommend: grantResearchChoice})
-		rec := postJSON(t, e.svc, "/api/v1/todos/"+e.todoID+"/accept", map[string]any{"asked_at": askedAt, "option": grantWritableChoice}, "full", "1", "")
+		path := "/api/v1/todos/" + e.todoID + "/accept"
+		e.assertRefusedWithoutMode(postJSON(t, e.svc, path, map[string]any{"asked_at": askedAt, "option": grantWritableChoice}, "full", "1", ""))
+		offer := e.writableOffer()
+		e.assertRefusedWithoutMode(postJSON(t, e.svc, path, map[string]any{"asked_at": askedAt, "option": grantWritableChoice,
+			"execution_mode": proto.ModeDefault, "execution_revision": "stale-" + offer.Revision}, "full", "1", ""))
+		rec := postJSON(t, e.svc, path, map[string]any{"asked_at": askedAt, "option": grantWritableChoice,
+			"execution_mode": proto.ModeDefault, "execution_revision": offer.Revision}, "full", "1", "")
 		if rec.Code != http.StatusOK {
 			t.Fatalf("accept HTTP %d: %s", rec.Code, rec.Body.String())
 		}
-		e.assertExecuteUnlocked(grantWritableChoice)
+		e.assertExecuteUnlocked(grantWritableChoice, offer)
 	})
 
-	t.Run("owner asks answer route recommended and non-recommended options preserve card grant", func(t *testing.T) {
+	t.Run("owner asks answer route recommended and non-recommended options preserve card grant with its confirmed mode", func(t *testing.T) {
 		for _, recChoice := range []string{grantWritableChoice, grantResearchChoice} {
 			t.Run("recommend="+recChoice, func(t *testing.T) {
 				e, _, askedAt := newLarkGrantEnv(t, decisionSeed{recommend: recChoice})
 				path := "/api/v1/todos/" + e.todoID + "/asks/todo:decision@" + askedAt + "/answer"
-				rec := postJSON(t, e.svc, path, map[string]any{"option": grantWritableChoice}, "full", "1", "")
+				e.assertRefusedWithoutMode(postJSON(t, e.svc, path, map[string]any{"option": grantWritableChoice}, "full", "1", ""))
+				offer := e.writableOffer()
+				rec := postJSON(t, e.svc, path, map[string]any{"option": grantWritableChoice,
+					"execution_mode": proto.ModeDefault, "execution_revision": offer.Revision}, "full", "1", "")
 				if rec.Code != http.StatusOK {
 					t.Fatalf("asks answer HTTP %d: %s", rec.Code, rec.Body.String())
 				}
-				e.assertExecuteUnlocked(grantWritableChoice)
+				e.assertExecuteUnlocked(grantWritableChoice, offer)
 			})
 		}
 	})

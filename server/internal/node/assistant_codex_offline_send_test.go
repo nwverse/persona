@@ -1,9 +1,12 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,35 +14,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/codexapptest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func offlineCodexProcessTest(t *testing.T, raw string) (*Node, string) {
-	t.Helper()
-	n, trace, _ := offlineCodexWithHub(t, raw)
-	return n, trace
-}
-
-func offlineCodexWithHub(t *testing.T, raw string) (*Node, string, *fakeHub) {
-	t.Helper()
-	fakeCodexHome(t, raw)
-	trace := t.TempDir()
-	t.Setenv("PERSONA_FAKE_CODEX_TRACE", trace)
-	t.Setenv("PERSONA_FAKE_CODEX_COMPLETE", "1")
-	t.Setenv("PERSONA_FAKE_CODEX_LOOKUP_HOME", "1")
-	n := codexTestNode(t)
-	n.dir = filepath.Join(n.home, ".persona")
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil }
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
-	fixtureCodexIndex(n.codices)
-	hub := withFakeHub(t, n)
-	if _, err := request(t, n, "node.configure", map[string]any{"machine_id": "box", "manager_id": "assistant"}); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(n.stopAllAssistants)
-	return n, trace, hub
-}
 
 func clearOfflineCodexSources(n *Node) {
 	n.codices.mu.Lock()
@@ -52,25 +29,17 @@ func clearOfflineCodexSources(n *Node) {
 	n.mu.Unlock()
 }
 
-func clearOfflineCodexTrace(t *testing.T, trace string) {
-	t.Helper()
-	entries, err := os.ReadDir(trace)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, entry := range entries {
-		if err := os.Remove(filepath.Join(trace, entry.Name())); err != nil {
-			t.Fatal(err)
+func TestCodexAssistantStartTiming(t *testing.T) {
+	codexapptest.CheckStartTiming(t, func(t *testing.T) (*log.Logger, string, func(context.Context) error) {
+		n, trace := offlineCodexProcessTest(t, testThread)
+		n.configureCodex(proto.CodexConfig{})
+		t.Setenv("CODEX_HOME", n.legacyCodexHome())
+		cwd := prepareCategoriesDir(t, n, ".persona/assistant", []string{})
+		return n.logger, trace, func(ctx context.Context) error {
+			_, err := n.assistantSend(context.WithValue(ctx, sendTraceKey{}, "timing-test"), "", cwd, "codex", "First test input.", nil, "", "")
+			return err
 		}
-	}
-}
-
-func requireNoOfflineCodexFrames(t *testing.T, trace string) {
-	t.Helper()
-	entries, err := os.ReadDir(trace)
-	if err != nil || len(entries) != 0 {
-		t.Fatalf("unexpected native traffic: %v (%v)", entries, err)
-	}
+	})
 }
 
 func TestOfflineCodexAssistantColdOpaqueSend(t *testing.T) {
@@ -301,7 +270,7 @@ func TestOfflineCodexAssistantNewAlternateHomeColdResume(t *testing.T) {
 	}
 	stopAndWait([]*assistantProc{p})
 	clearOfflineCodexSources(n)
-	clearOfflineCodexTrace(t, trace)
+	codexapptest.ClearTrace(t, trace)
 	t.Setenv("CODEX_HOME", n.legacyCodexHome())
 	if _, err := requestCtx(t, ctx, n, "session.send", map[string]any{"session_id": wantID, "text": "continue in alternate home"}); err != nil {
 		t.Fatal(err)
@@ -349,7 +318,7 @@ func TestOfflineCodexAssistantLiveProcessChecksManager(t *testing.T) {
 				p.mu.Unlock()
 				return state.Status == proto.StatusIdle && observed
 			})
-			clearOfflineCodexTrace(t, trace)
+			codexapptest.ClearTrace(t, trace)
 			if _, err := request(t, n, "node.configure", map[string]any{"machine_id": "box", "manager_id": next.id}); err != nil {
 				t.Fatal(err)
 			}
@@ -441,24 +410,6 @@ func TestOfflineCodexAssistantColdCompactAfterList(t *testing.T) {
 	requireOfflineCodexFrame(t, trace, "thread-compact-start", map[string]string{"threadId": testThread})
 }
 
-func requireOfflineCodexFrame(t *testing.T, trace, method string, want map[string]string) {
-	t.Helper()
-	body, err := os.ReadFile(filepath.Join(trace, method))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var frame struct{ Params map[string]json.RawMessage }
-	if err := json.Unmarshal(body, &frame); err != nil {
-		t.Fatal(err)
-	}
-	for key, value := range want {
-		var got string
-		if err := json.Unmarshal(frame.Params[key], &got); err != nil || got != value {
-			t.Fatalf("%s %s = %q (%v), want %q", method, key, got, err, value)
-		}
-	}
-}
-
 func TestScheduledCodexFirstTurnAfterCatalogChange(t *testing.T) {
 	n, trace, hub := offlineCodexWithHub(t, testThread)
 	n.configureCodex(proto.CodexConfig{})
@@ -511,10 +462,7 @@ func TestEmptyCodexStartPersistence(t *testing.T) {
 				ex.Strict, ex.Origin = true, "task"
 			}
 			if tc.refuse {
-				// The fake server rejects a request whose trace cannot be written.
-				if err := os.Mkdir(filepath.Join(trace, "thread-read"), 0o700); err != nil {
-					t.Fatal(err)
-				}
+				codexapptest.RejectMethod(t, trace, "thread-read")
 			}
 			id, err := n.assistantSend(t.Context(), "", cwd, "codex", "", nil, "", "", ex)
 			if (err != nil) != tc.refuse || (id == "") != tc.refuse || fileExists(filepath.Join(trace, "turn-start")) {

@@ -82,9 +82,14 @@ func dialJob(t *testing.T, pl *Plugin) *manager {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { c.CloseNow() })
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		c.CloseNow()
+		<-done
+	})
 	m := &manager{t: t, c: c, frames: make(chan wire.TranscriptionFrame, 1024)}
 	go func() {
+		defer close(done)
 		defer close(m.frames)
 		for {
 			_, b, err := c.Read(ctx)
@@ -251,6 +256,41 @@ func TestInfo(t *testing.T) {
 	res.Body.Close()
 	if res.StatusCode != 404 {
 		t.Errorf("speech switched off: %d", res.StatusCode)
+	}
+}
+
+// TestTranscriptionInfoReportsRejectedASRKey pins the setup state after the
+// ASR service refuses the saved key: the manager must be told to replace it.
+// A TTS-only refusal must not mark transcription setup, and vice versa.
+func TestTranscriptionInfoReportsRejectedASRKey(t *testing.T) {
+	getInfo := func(pl *Plugin) map[string]any {
+		srv := httptest.NewServer(pl.Handler())
+		defer srv.Close()
+		res, err := http.Get(srv.URL + "/transcription/volc/info")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", res.StatusCode)
+		}
+		var v map[string]any
+		if err := json.NewDecoder(res.Body).Decode(&v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+
+	asrRejected := testPlugin(t, settingsForm{}, "saved-key")
+	asrRejected.board.set(serviceASR, &failure{service: serviceASR, kind: failForbidden}, 0, sourceUse)
+	if v := getInfo(asrRejected); v["setup"] != setupKeyRejected {
+		t.Fatalf("ASR refusal: setup = %v, want %q", v["setup"], setupKeyRejected)
+	}
+
+	ttsRejected := testPlugin(t, settingsForm{}, "saved-key")
+	ttsRejected.board.set(serviceTTS, &failure{service: serviceTTS, kind: failForbidden}, 0, sourceUse)
+	if v := getInfo(ttsRejected); v["setup"] != nil {
+		t.Fatalf("TTS refusal must not mark transcription setup: %v", v)
 	}
 }
 
@@ -857,6 +897,40 @@ func TestClassify(t *testing.T) {
 	for _, c := range cases {
 		if got := classify(c.status, c.code, c.msg); got != c.want {
 			t.Errorf("classify(%d, %d, %q) = %s, want %s", c.status, c.code, c.msg, got, c.want)
+		}
+	}
+}
+
+func TestClassifySpeakerPrecedence(t *testing.T) {
+	ttsCases := []struct {
+		status, code int
+		msg, want    string
+	}{
+		{429, 0, "speaker quota exceeded", failBusy},
+		{0, 55000031, "speaker concurrency limit exceeded", failBusy},
+		{503, 0, "speaker backend unavailable", failBusy},
+		{401, 0, "invalid api key for speaker", failForbidden},
+		{403, 0, "speaker permission denied", failVoice},
+		{0, 45000000, "speaker permission denied: voice not authorized", failVoice},
+	}
+	for _, c := range ttsCases {
+		if got := classify(c.status, c.code, c.msg); got != c.want {
+			t.Errorf("classify(%d, %d, %q) = %s, want %s", c.status, c.code, c.msg, got, c.want)
+		}
+	}
+	asrCases := []struct {
+		status, code int
+		msg, want    string
+	}{
+		{429, 0, "speaker diarization quota exceeded", failBusy},
+		{0, 55000031, "speaker concurrency limit reached", failBusy},
+		{401, 0, "unauthorized speaker request", failForbidden},
+		{403, 0, "speaker diarization access denied", failForbidden},
+		{0, 45000001, "enable_speaker_info: speaker separation unavailable", failFailed},
+	}
+	for _, c := range asrCases {
+		if got := classifyASR(c.status, c.code, c.msg); got != c.want {
+			t.Errorf("classifyASR(%d, %d, %q) = %s, want %s", c.status, c.code, c.msg, got, c.want)
 		}
 	}
 }

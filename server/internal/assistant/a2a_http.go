@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -59,9 +60,10 @@ type a2aWireTask struct {
 	Metadata  map[string]any `json:"metadata,omitempty"`
 }
 
-func a2aWireState(state string) string { return relaypriority.A2AWireState(state) }
-
-func (t *a2aTask) wire(history *int, artifacts bool) a2aWireTask {
+// a2aTaskWire projects a task to the A2A wire shape. It is a package function
+// rather than a method because a2aTask is now an alias of the non-local
+// a2ahop.Task type, on which root cannot declare methods.
+func a2aTaskWire(t *a2aTask, history *int, artifacts bool) a2aWireTask {
 	meta := map[string]any{"personaRevision": t.Revision, "personaTargetDisconnected": t.Disconnected}
 	if t.State == a2aQueued {
 		meta["personaQueued"] = true
@@ -78,7 +80,7 @@ func (t *a2aTask) wire(history *int, artifacts bool) a2aWireTask {
 	if t.QueueAlerted {
 		meta["personaQueueAlerted"] = true
 	}
-	if view := t.view(); !view.WaitingSince.IsZero() {
+	if view := t.View(); !view.WaitingSince.IsZero() {
 		meta["personaWaitingSince"] = view.WaitingSince
 		meta["personaWaitingSeconds"] = view.WaitingSeconds
 		meta["personaWaitingReason"] = view.WaitingReason
@@ -95,7 +97,7 @@ func (t *a2aTask) wire(history *int, artifacts bool) a2aWireTask {
 			out.History = append(out.History, *m)
 		}
 		if e.State != "" {
-			out.Status = a2aStatus{State: a2aWireState(e.State), Timestamp: e.At, Message: m}
+			out.Status = a2aStatus{State: relaypriority.A2AWireState(e.State), Timestamp: e.At, Message: m}
 		}
 		if e.State == a2aComplete && artifacts && m != nil {
 			out.Artifacts = append(out.Artifacts, a2aArtifact{ID: e.ID, Name: "Result", Parts: m.Parts})
@@ -256,7 +258,6 @@ func (s *Service) a2aRPC(w http.ResponseWriter, r *http.Request) {
 	case "SendMessage", "SendStreamingMessage":
 		t, err := s.a2aSendRPC(ctx, st, cfg, c, to, p)
 		if err == nil {
-			s.a2aSignal()
 			if req.Method == "SendStreamingMessage" {
 				s.a2aStream(w, r, st, cfg, c, t, resp, p.Configuration.HistoryLength)
 				return
@@ -265,7 +266,7 @@ func (s *Service) a2aRPC(w http.ResponseWriter, r *http.Request) {
 				t, err = s.a2aWait(ctx, st, cfg, c, t)
 			}
 			if err == nil {
-				resp.Result = map[string]any{"task": t.wire(p.Configuration.HistoryLength, true)}
+				resp.Result = map[string]any{"task": a2aTaskWire(t, p.Configuration.HistoryLength, true)}
 			}
 		}
 		if err != nil {
@@ -288,7 +289,7 @@ func (s *Service) a2aRPC(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			resp.Error = a2aRPCFailure(err)
 		} else {
-			resp.Result = t.wire(p.HistoryLength, true)
+			resp.Result = a2aTaskWire(t, p.HistoryLength, true)
 		}
 	case "ListTasks":
 		resp.Result, err = s.a2aListRPC(ctx, st, c, to, p)
@@ -311,7 +312,7 @@ func (s *Service) a2aHTTPTask(ctx context.Context, st a2aStore, cfg assistantwir
 		return nil, errA2AInvalid
 	}
 	t, err := s.a2aGet(ctx, st, cfg, c, id)
-	if err == nil && t.target() != to {
+	if err == nil && t.Target() != to {
 		return nil, errA2ANotFound
 	}
 	return t, err
@@ -343,14 +344,10 @@ func (s *Service) a2aSendRPC(ctx context.Context, st a2aStore, cfg assistantwire
 		}
 		return s.a2aStart(ctx, st, cfg, c, to, m.ID, m.ContextID, text, false, nil, opts)
 	}
-	t, err := s.a2aHTTPTask(ctx, st, cfg, c, to, m.TaskID)
-	if err != nil {
-		return nil, err
-	}
-	if m.ContextID != "" && m.ContextID != t.Context {
-		return nil, errA2AInvalid
-	}
-	return s.a2aMutate(ctx, st, cfg, c, t.ID, func(t *a2aTask) (bool, error) { return s.a2aContinueWithPlan(ctx, t, m.ID, text) })
+	return s.a2aContinueTask(ctx, st, cfg, c, m.TaskID, m.ID, text, a2ahop.ContinueOpts{
+		ExpectedTarget:  &to,
+		ExpectedContext: m.ContextID,
+	})
 }
 
 func (s *Service) a2aListRPC(ctx context.Context, st a2aStore, c a2aCaller, to a2aRef, p a2aRPCParams) (any, error) {
@@ -373,7 +370,7 @@ func (s *Service) a2aListRPC(ctx context.Context, st a2aStore, c a2aCaller, to a
 		if err != nil {
 			return nil, err
 		}
-		task := t.wire(p.HistoryLength, p.Artifacts != nil && *p.Artifacts)
+		task := a2aTaskWire(t, p.HistoryLength, p.Artifacts != nil && *p.Artifacts)
 		out = append(out, task)
 	}
 	n, err := st.A2ACount(ctx, c.Owner, to.Machine, to.Session, p.ContextID, state, p.StatusAfter)
@@ -419,7 +416,7 @@ func (s *Service) a2aStream(w http.ResponseWriter, r *http.Request, st a2aStore,
 	}
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
-	if !write(map[string]any{"task": t.wire(history, true)}) {
+	if !write(map[string]any{"task": a2aTaskWire(t, history, true)}) {
 		return
 	}
 	seq := len(t.Events)
@@ -443,7 +440,7 @@ func (s *Service) a2aStream(w http.ResponseWriter, r *http.Request, st a2aStore,
 			}
 			prefix := *t
 			prefix.Events = t.Events[:i+1]
-			wire := prefix.wire(history, true)
+			wire := a2aTaskWire(&prefix, history, true)
 			if event.State == a2aComplete && len(wire.Artifacts) != 0 &&
 				!write(map[string]any{"artifactUpdate": map[string]any{"taskId": t.ID, "contextId": t.Context, "artifact": wire.Artifacts[0], "lastChunk": true}}) {
 				return

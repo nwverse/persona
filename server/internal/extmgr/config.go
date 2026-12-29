@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/cliport"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension/denohost"
+	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
 	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/imessagewire"
@@ -45,8 +46,12 @@ type Config struct {
 	TrustedExtensionMarkets []string `json:"trusted_extension_markets,omitempty"`
 	// ExtensionMarket configures outbound marketplace reads and package downloads.
 	ExtensionMarket ExtensionMarketConfig `json:"extension_market,omitempty"`
+	// ExtensionEgress configures the sandbox egress proxy's outbound resolution.
+	ExtensionEgress ExtensionEgressConfig `json:"extension_egress,omitempty"`
 	// ExtensionResources configures per-extension soft memory limits (GOMEMLIMIT) and Linux OOM eviction priority.
 	ExtensionResources extensionResourcesConfig `json:"extension_resources,omitempty"`
+	// ExtensionMemoryEngines is the owner's optional memory provider and grant selection.
+	ExtensionMemoryEngines *memoryhost.Config `json:"extension_memory_engines,omitempty"`
 	// ExtensionSandboxGrants are the paths the owner lets one extension's macOS sandbox read, and the helper programs
 	// it may run, keyed by extension id or storage key (#31778, docs/extensions/extensions.md "Sandbox"). Only this
 	// machine's config sets them; an extension cannot. Absent: the default sandbox, unchanged.
@@ -79,6 +84,13 @@ type ExtensionMarketConfig struct {
 	Proxy string `json:"proxy,omitempty"`
 	// CAFile is the path to a PEM bundle appended to the system roots for the marketplace HTTP client only.
 	CAFile string `json:"ca_file,omitempty"`
+}
+
+// ExtensionEgressConfig configures the sandbox egress proxy's outbound resolution.
+type ExtensionEgressConfig struct {
+	// DoH is an optional DNS-over-HTTPS JSON endpoint (e.g. https://dns.google/resolve) queried through the hub's
+	// upstream proxy when one is active (#36332). Empty (default) uses the local resolver.
+	DoH string `json:"doh,omitempty"`
 }
 
 // RemoteImagesConfig is manager.json's remote_images: DoH is the DNS-over-HTTPS JSON API asked for a host's real
@@ -153,6 +165,9 @@ func loadConfig(dir, file string) (*Config, error) {
 			where = file
 		}
 		return cfg, fmt.Errorf("%s: connector_auto_confirm: %w", where, err)
+	}
+	if err := memoryhost.Validate(cfg.ExtensionMemoryEngines); err != nil {
+		return cfg, fmt.Errorf("extension_memory_engines: %w", err)
 	}
 	cfg.Bots.Feishu.checkTokenSource(&cfg.warnings)
 	if err := cfg.Lark.Validate(); err != nil { // was the hub's check at start; now the manager's, which uses it

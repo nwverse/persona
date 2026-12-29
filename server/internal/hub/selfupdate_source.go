@@ -1,15 +1,11 @@
 package hub
 
 import (
-	"errors"
-	"fmt"
-	"net"
-	"net/http"
-	"net/url"
-	"path"
-	"strings"
+	"context"
+	"time"
 
-	"github.com/nwverse/persona/server/internal/netproxy"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
+	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
@@ -18,57 +14,31 @@ import (
 // says otherwise without a new build, and update.proxy sends these requests alone through a proxy: the rest of what
 // the hub talks to never goes through it.
 
-const officialReleaseUpdateURL = "https://github.com/nwverse/persona/releases/latest/download"
-
 // Where the update source came from (updateView.UpdateFrom).
 const (
-	updateFromConfig = "hub.json"
-	updateFromBuild  = "build"
+	updateFromConfig = updateprogram.UpdateFromConfig
+	updateFromBuild  = updateprogram.UpdateFromBuild
 )
 
-// updateSource is the effective release source and where it came from.
-type updateSource struct {
-	url  string // where latest.json is, without a trailing slash; "" nowhere
-	from string // updateFromConfig or updateFromBuild; "" with no url
-	// proxy is update.proxy; nil: the environment's (HTTPS_PROXY…), as before there was a setting.
-	proxy *url.URL
-	// urlErr: update.url does not read, and there is no source (not the build's either: it is the one replaced).
-	// proxyErr: update.proxy does not read, and every check and download fails with it rather than going around it.
-	urlErr, proxyErr error
-}
+// updateSource is the effective release source and where it came from. Resolution and fields live in updateprogram;
+// the root keeps this short alias for its channel selection and tests.
+type updateSource = updateprogram.Source
 
 // updateSource is read again at every use: the tests give the hub its build after it was made.
 func (h *Hub) updateSource() updateSource {
-	s := updateSource{url: strings.TrimRight(strings.TrimSpace(h.build.UpdateURL), "/")}
-	privateOnly := h.cfg != nil && h.cfg.Security.PrivateNetworkOnly
-	if privateOnly {
-		s.url = "" // office network mode: only an update.url the organization gives (private_network.go)
-	}
-	if s.url != "" {
-		s.from = updateFromBuild
+	in := updateprogram.SourceInput{
+		Build: h.build, Version: h.version,
+		PrivateOnly: h.cfg != nil && h.cfg.Security.PrivateNetworkOnly,
+		HasConfig:   h.cfg != nil,
 	}
 	if h.cfg != nil {
-		if raw := strings.TrimSpace(h.cfg.Update.URL); raw != "" {
-			u, err := parseUpdateURL(raw)
-			s.url, s.from, s.urlErr = u, updateFromConfig, err
-			if err != nil {
-				s.from = ""
-			}
-		}
-		if p, err := netproxy.Parse(h.cfg.Update.Proxy); err != nil {
-			s.proxyErr = fmt.Errorf("hub.json update.proxy: %w", err) // netproxy leaves out user:pass
-		} else {
-			s.proxy = p
-		}
+		in.ConfiguredURL, in.ConfiguredProxy = h.cfg.Update.URL, h.cfg.Update.Proxy
 	}
-	if !privateOnly && s.url == "" && s.urlErr == nil && h.build.Channel == update.Release && strings.HasPrefix(h.version, "web-dev-") {
-		s.url, s.from = officialReleaseUpdateURL, updateFromBuild
-	}
-	return s
+	return updateprogram.ResolveSource(in)
 }
 
 // updateURL is where this hub looks for releases, or empty when there is no source.
-func (h *Hub) updateURL() string { return h.updateSource().url }
+func (h *Hub) updateURL() string { return h.updateSource().URL }
 
 // selfUpdates is Build.SelfUpdates with the update source hub.json may give.
 func (h *Hub) selfUpdates() bool {
@@ -77,84 +47,78 @@ func (h *Hub) selfUpdates() bool {
 	return b.SelfUpdates()
 }
 
-// parseUpdateURL reads hub.json's update.url: the directory latest.json is in, over https (http only to this machine:
-// nothing is signed, docs/operations/hub-update.md "Security"), or a file:// one (a private publisher's copy), with no
-// user and password, query or fragment. Its errors say why for people and never show the address, which may hold a
-// password.
-func parseUpdateURL(raw string) (string, error) {
-	raw = strings.TrimRight(raw, "/")
-	u, err := url.Parse(raw)
-	switch {
-	case err != nil:
-		return "", errors.New("it is not a URL")
-	case u.User != nil:
-		return "", errors.New("it carries a user or password")
-	case u.RawQuery != "" || u.ForceQuery || u.Fragment != "":
-		return "", errors.New("it has a query or fragment")
-	case path.Base(u.Path) == "latest.json":
-		return "", errors.New("it names latest.json; give the directory latest.json is in")
+// hubPorts is all the updater sees of h.
+func (u *updater) hubPorts(h *Hub) updateprogram.HubPorts {
+	return updateprogram.HubPorts{
+		Activity: hubActivity{h}, Writers: hubWriters{h}, Notifier: hubNotifier{h}, Clients: h,
+		Store: func() updateprogram.SettingsStore { return h.store }, Config: func() updateprogram.HubConfig { return updateConfig(h.cfg) },
+		Version: func() string { return h.version }, Build: func() update.Build { return h.build }, Logf: h.logf, Lang: h.userLang,
+		RequestLang: h.requestLang, Requester: upgradeRequestedBy, CheckObjectKeys: checkUniqueObjectKeys, Lifetime: func() context.Context { return h.deployCtx }, Process: h.process, Layers: h.layerInputs,
+		Source: h.updateSource, SelfUpdates: h.selfUpdates, Admission: h.admissionPolicy,
+		ManagerPlatforms: h.developmentManagerPlatforms, ComputerPlatforms: h.developmentComputerPlatforms,
+		Slot: func() *hubedge.Slot { return h.slot }, ControlPath: ControlPath,
+		Stopping: u.cutoverShutdown.Store, Stop: func() context.CancelFunc { return u.requestCutoverStop },
+		CutoverRegistry: hubCutoverRegistry, CutoverPolicy: hubCutoverPolicy, CutoverCompatibility: hubCutoverCompatibility,
+		ManagerReady: h.builtinManagerReady, ChildFailed: h.bus.childProbation.WakeIf,
+		ChildStep: func(gen int64, deadline time.Time, dbOK bool) (bool, string) {
+			return h.bus.childProbation.EvaluateConfirmStep(time.Now(), gen, deadline, dbOK, h.busConnOf(busAssistant) != nil, h.bus.handover.IsHolding(busAssistant))
+		},
+		MirrorSent: func(ctx context.Context) error {
+			if h.push == nil {
+				return nil
+			}
+			return h.push.mirrorSent(ctx)
+		},
+		NodesDue: h.queueDevicesConfig, ReloadLocalNode: syncLocalNode,
 	}
-	switch u.Scheme {
-	case "https":
-		if u.Hostname() == "" {
-			return "", errors.New("it has no host")
-		}
-	case "http":
-		if !loopbackHost(u.Hostname()) {
-			return "", errors.New("plain http:// is only for this machine (releases are not signed): use https://")
-		}
-	case "file":
-		if u.Host != "" || !strings.HasPrefix(u.Path, "/") {
-			return "", errors.New("a file:// address needs an absolute directory (file:///…)")
-		}
-	default:
-		return "", errors.New("only https:// and file:// addresses work")
-	}
-	return raw, nil
 }
 
-func loopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
+func updateConfig(c *Config) updateprogram.HubConfig {
+	if c == nil {
+		return updateprogram.HubConfig{}
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	return updateprogram.HubConfig{
+		Present: true, Listen: c.Listen, PrivateOnly: c.Security.PrivateNetworkOnly, AutoUpdateNodes: c.AutoUpdateNodes, Development: c.Update.Development,
+		DatabaseConfig: updateprogram.DatabaseConfig{Dir: c.dir, DatabaseURL: c.DatabaseURL, AssistantExternal: c.Assistant.External,
+			AssistantStartsBuiltin: c.Assistant.StartsBuiltin(), AssistantServiceBound: c.Assistant.ServiceBound()},
+	}
 }
 
-// proxyFor is the update client's Proxy: update.proxy for every request; one that does not read fails the request;
-// none, the environment's as before.
-func (u *updater) proxyFor(r *http.Request) (*url.URL, error) {
-	s := u.h.updateSource()
-	switch {
-	case s.proxyErr != nil:
-		return nil, s.proxyErr
-	case s.proxy != nil:
-		return s.proxy, nil
-	}
-	return http.ProxyFromEnvironment(r)
+type (
+	hubActivity struct{ h *Hub }
+	hubWriters  struct{ h *Hub }
+	hubNotifier struct{ h *Hub }
+)
+
+func (a hubActivity) Busy() []busyItem { return a.h.updateBusy() }
+func (a hubActivity) RefusalBusy(refusal error, shown []busyItem) []busyItem {
+	return a.h.idleRefusalBusy(refusal, shown)
+}
+func (a hubActivity) CheckIdle(reserve bool) error { return a.h.verifyIdleRoster(reserve) }
+func (a hubActivity) CheckAssistantIdle() error {
+	return a.h.assistantProc.Ask(func() error {
+		return a.h.verifyIdleOf(true, func(owner string) bool { return owner == busAssistant })
+	})
 }
 
-// proxyShown is a proxy as the log and the app show it: its scheme and host, never its user and password.
-func proxyShown(p *url.URL) string {
-	if p == nil {
-		return ""
-	}
-	return (&url.URL{Scheme: p.Scheme, Host: p.Host}).String()
+func (w hubWriters) PauseForSwitch(ctx context.Context) error { return w.h.pauseForSwitch(ctx) }
+func (w hubWriters) PauseAll(ctx context.Context) error       { return w.h.pauseDevelopmentWriters(ctx) }
+func (w hubWriters) Resume()                                  { w.h.resumeDevelopmentWriters() }
+
+func (n hubNotifier) Broadcast(view updateView) { n.h.broadcast(newHubUpdateEvent(view)) }
+func (n hubNotifier) Push(title, body string) {
+	n.h.push.send(map[string]any{"aps": map[string]any{
+		"alert": map[string]any{"title": title, "body": body}, "sound": "default", "thread-id": "hub_update",
+	}}, "hub_update", nil)
 }
 
-// logSource says at the start what hub.json's update section changes, and what in it does not read.
-func (u *updater) logSource() {
-	s := u.h.updateSource()
-	switch {
-	case s.urlErr != nil:
-		u.h.logf("update: hub.json update.url cannot be used (%v): not looking for releases", s.urlErr)
-	case s.from == updateFromConfig:
-		u.h.logf("update: releases from %s (hub.json update.url)", s.url)
-	}
-	switch {
-	case s.proxyErr != nil:
-		u.h.logf("update: %v: every check and download fails until it is fixed", s.proxyErr)
-	case s.proxy != nil:
-		u.h.logf("update: checks and downloads through %s (hub.json update.proxy)", proxyShown(s.proxy))
+// nodesEnabled is false without an updater: the persisted deployment policy has not been read.
+func (u *updater) nodesEnabled() bool { return u != nil && u.Coordinator.NodesEnabled() }
+
+func (u *updater) start(ctx context.Context) { u.Coordinator.Start(ctx, u.controlledBoot != nil) }
+
+func (u *updater) freshRelease(ctx context.Context) {
+	if u != nil {
+		u.Coordinator.FreshRelease(ctx)
 	}
 }

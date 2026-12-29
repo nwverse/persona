@@ -1,0 +1,393 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"unicode/utf8"
+
+	"github.com/nwverse/persona/sdk/go/ext"
+	"github.com/nwverse/persona/sdk/go/wire"
+)
+
+const (
+	// InboxPage is the full extension page. It is intentionally not a nav_page: this staging change does not alter
+	// the apps' navigation or replace the existing capture entry.
+	InboxPage = "inbox"
+	// ActiveCard is the overview projection. It shows counts and only entries that may be named outside the list.
+	ActiveCard = "active"
+
+	actionSave = "save"
+
+	// view.schema.json caps one field value at 2,000 characters. Capture notes may be larger, so a legacy full
+	// re-render must omit an oversized draft rather than return a view the hub rejects.
+	fieldValueMost = 2000
+)
+
+type pageState struct {
+	// Operation is generated with the form's first render and sent back with every submit. A lost action reply can be
+	// retried with the same page state and therefore the same client operation ID.
+	Operation string `json:"operation,omitempty"`
+}
+
+type page struct {
+	service     *Service
+	services    *atomic.Pointer[Service]
+	operationID func() (string, error)
+}
+
+func newPage(service *Service) *page {
+	return &page{service: service, operationID: newPageOperationID}
+}
+
+func newPageFromPointer(services *atomic.Pointer[Service]) *page {
+	return &page{services: services, operationID: newPageOperationID}
+}
+
+func (p *page) currentService() *Service {
+	if p.services != nil {
+		return p.services.Load()
+	}
+	return p.service
+}
+
+func (p *page) renderInbox(ctx context.Context, request *ext.UIRequest) (*wire.View, error) {
+	if request == nil {
+		return nil, &ext.Error{Code: "invalid", Message: "ui request is required"}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	state, _, err := p.state(request.State)
+	if err != nil {
+		return nil, err
+	}
+	return p.inboxView(ctx, request.Locale, state, "", "", "", false)
+}
+
+func (p *page) actionInbox(ctx context.Context, request *ext.UIRequest) (*wire.ActionResult, error) {
+	if request == nil {
+		return nil, &ext.Error{Code: "invalid", Message: "ui request is required"}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	state, hadState, err := p.state(request.State)
+	if err != nil {
+		return nil, err
+	}
+	note := request.Values["note"]
+	link := request.Values["link"]
+	if request.Action != actionSave {
+		view, err := p.inboxView(ctx, request.Locale, state, note, link, "", false)
+		return &wire.ActionResult{View: view}, err
+	}
+	service := p.currentService()
+	if service == nil || !service.Available() {
+		view, err := p.inboxView(ctx, request.Locale, state, note, link, "unavailable", false)
+		return &wire.ActionResult{View: view}, err
+	}
+	kind := KindText
+	if strings.TrimSpace(note) == "" && strings.TrimSpace(link) != "" {
+		kind = KindURL
+	}
+	receipt, createErr := service.Create(ctx, CreateInput{
+		ClientOperationID: state.Operation,
+		Source:            string(SourceWeb),
+		Kind:              string(kind),
+		Text:              note,
+		URL:               link,
+	})
+	if createErr != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		problem := "save_failed"
+		if errors.Is(createErr, ErrInvalidCapture) {
+			problem = "invalid"
+		}
+		if request.UIVersion >= 5 && hadState {
+			// Update only the error row when the client already holds state.Operation. The existing fields stay
+			// exactly as the client has them, including drafts longer than the field-value limit.
+			words := wordsFor(request.Locale)
+			return &wire.ActionResult{Items: []wire.Component{problemComponent(words.text(problem))}}, nil
+		}
+		view, err := p.inboxView(ctx, request.Locale, state, note, link, problem, false)
+		return &wire.ActionResult{View: view}, err
+	}
+
+	next, _, err := p.state("")
+	if err != nil {
+		return nil, err
+	}
+	// The capture is already committed, so keep returning the acknowledgement view even if refreshing the list fails.
+	view, err := p.inboxView(ctx, request.Locale, next, "", "", "", true)
+	if err != nil {
+		return nil, err
+	}
+	words := wordsFor(request.Locale)
+	toast := words.text("saved")
+	if receipt.Duplicate {
+		toast = words.text("duplicate")
+	}
+	return &wire.ActionResult{View: view, Toast: toast}, nil
+}
+
+func (p *page) state(raw string) (pageState, bool, error) {
+	var state pageState
+	if raw != "" {
+		_ = json.Unmarshal([]byte(raw), &state) // Malformed or old state simply starts a new operation.
+	}
+	if clientOperationIDPattern.MatchString(state.Operation) {
+		return state, true, nil
+	}
+	id, err := p.operationID()
+	if err != nil {
+		return pageState{}, false, err
+	}
+	state.Operation = id
+	return state, false, nil
+}
+
+func (p *page) inboxView(ctx context.Context, locale string, state pageState, note, link, problem string, keepAfterCommit bool) (*wire.View, error) {
+	words := wordsFor(locale)
+	view := &wire.View{Title: words.text("title"), State: ext.EncodeState(state), NoCache: true}
+	service := p.currentService()
+	if service == nil || !service.Available() {
+		view.Sections = []wire.Section{{Items: []wire.Component{{Type: wire.ComponentText, Text: words.text("unavailable")}}}}
+		return view, nil
+	}
+
+	formItems := []wire.Component{
+		{
+			Type: wire.ComponentField, Kind: wire.FieldKindMultiline, Key: "capture-note", Name: "note",
+			Label: words.text("form_note"), Value: boundedFieldValue(note), Placeholder: words.text("form_note_placeholder"),
+		},
+		{
+			Type: wire.ComponentField, Kind: wire.FieldKindText, Key: "capture-link", Name: "link",
+			Label: words.text("form_link"), Value: boundedFieldValue(link), Placeholder: words.text("form_link_placeholder"),
+		},
+		{
+			Type: wire.ComponentButton, Key: "capture-save", Title: words.text("save"),
+			Action: &wire.Action{ID: actionSave, Submit: true},
+		},
+	}
+	problemText := ""
+	if problem != "" {
+		problemText = words.text(problem)
+	}
+	if draftOversized(note, link) {
+		warning := words.text("draft_too_large")
+		if problemText == "" {
+			problemText = warning
+		} else if problem != "draft_too_large" {
+			problemText += " " + warning
+		}
+	}
+	if problemText == "" {
+		// Keep a stable key so UI version 5+ can replace this row in place after a failed action. A blank paragraph
+		// is valid in every protocol version and avoids relying on the newer Visible binding.
+		formItems = append(formItems, wire.Component{Type: wire.ComponentText, Key: "capture-problem", Text: " "})
+	} else {
+		formItems = append(formItems, problemComponent(problemText))
+	}
+	view.Sections = append(view.Sections, wire.Section{Key: "capture-compose", Items: formItems})
+
+	active, err := service.Active(ctx)
+	if err != nil {
+		if !keepAfterCommit && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		view.Sections = append(view.Sections, wire.Section{Items: []wire.Component{{
+			Type: wire.ComponentText, Text: words.text("list_failed"),
+		}}})
+		return view, nil
+	}
+	view.Sections = append(view.Sections, activeSection(words, active))
+	return view, nil
+}
+
+func draftOversized(note, link string) bool {
+	return utf8.RuneCountInString(note) > fieldValueMost || utf8.RuneCountInString(link) > fieldValueMost
+}
+
+func boundedFieldValue(value string) string {
+	if utf8.RuneCountInString(value) > fieldValueMost {
+		return ""
+	}
+	return value
+}
+
+func problemComponent(text string) wire.Component {
+	return wire.Component{Type: wire.ComponentText, Key: "capture-problem", Text: text}
+}
+
+func activeSection(words messages, active ActiveList) wire.Section {
+	section := wire.Section{Key: "capture-active", Title: words.text("active_title")}
+	if active.Waiting == 0 {
+		section.Items = []wire.Component{{Type: wire.ComponentText, Text: words.text("active_empty")}}
+		return section
+	}
+	section.Items = append(section.Items, wire.Component{
+		Type: wire.ComponentRow, Key: "capture-waiting", Title: words.count("waiting_count", active.Waiting),
+	})
+	if active.New > 0 {
+		section.Items = append(section.Items, wire.Component{
+			Type: wire.ComponentText, Key: "capture-pending", Style: wire.TextStyleSecondary,
+			Text: words.count("pending_count", active.New),
+		})
+	}
+	if active.Failed > 0 {
+		section.Items = append(section.Items, wire.Component{
+			Type: wire.ComponentText, Key: "capture-failed", Style: wire.TextStyleSecondary,
+			Text: words.count("failed_count", active.Failed),
+		})
+	}
+	if active.Sensitive > 0 {
+		section.Items = append(section.Items, wire.Component{
+			Type: wire.ComponentText, Key: "capture-sensitive", Style: wire.TextStyleSecondary,
+			Text: words.count("sensitive_count", active.Sensitive),
+		})
+	}
+	shown := min(len(active.Entries), 5)
+	usedKeys := make(map[string]struct{}, shown)
+	for _, entry := range active.Entries[:shown] {
+		subtitle := words.text("status_" + string(entry.Status))
+		if entry.Track != "" {
+			if subtitle != "" {
+				subtitle = entry.Track + " · " + subtitle
+			} else {
+				subtitle = entry.Track
+			}
+		}
+		section.Items = append(section.Items, wire.Component{
+			Type: wire.ComponentRow, Key: entryRowKey(entry.ID, usedKeys), Title: entry.Title, Subtitle: subtitle,
+		})
+	}
+	if len(active.Entries) > shown {
+		section.Footer = words.count("more_entries", len(active.Entries)-shown)
+	}
+	if active.More {
+		section.Footer = joinFooter(section.Footer, words.text("showing_newest"))
+	}
+	return section
+}
+
+func entryRowKey(id CaptureID, used map[string]struct{}) string {
+	const (
+		prefix = "capture-entry-"
+		keyMax = 128
+	)
+	base := ""
+	if id != "" {
+		candidate := prefix + string(id)
+		if utf8.RuneCountInString(candidate) <= keyMax {
+			base = candidate
+		}
+	}
+	if base == "" {
+		sum := sha256.Sum256([]byte(id))
+		base = prefix + hex.EncodeToString(sum[:16])
+	}
+	key := base
+	for suffix := 2; ; suffix++ {
+		if _, exists := used[key]; !exists {
+			used[key] = struct{}{}
+			return key
+		}
+		tail := "-" + strconv.Itoa(suffix)
+		if utf8.RuneCountInString(base)+len(tail) > keyMax {
+			sum := sha256.Sum256([]byte(id))
+			base = prefix + hex.EncodeToString(sum[:16])
+		}
+		key = base + tail
+	}
+}
+
+func joinFooter(first, second string) string {
+	if first == "" {
+		return second
+	}
+	return first + " " + second
+}
+
+func (p *page) renderCard(ctx context.Context, request *ext.UIRequest) (*wire.View, error) {
+	if request == nil {
+		return nil, &ext.Error{Code: "invalid", Message: "ui request is required"}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	words := wordsFor(request.Locale)
+	view := &wire.View{Title: words.text("title"), NoCache: true}
+	service := p.currentService()
+	if service == nil || !service.Available() {
+		view.Sections = []wire.Section{{Items: []wire.Component{{Type: wire.ComponentText, Text: words.text("unavailable")}}}}
+		return view, nil
+	}
+	active, err := service.Active(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		view.Sections = []wire.Section{{Items: []wire.Component{{Type: wire.ComponentText, Text: words.text("list_failed")}}}}
+		return view, nil
+	}
+	section := wire.Section{}
+	switch {
+	case active.Waiting == 0:
+		section.Items = []wire.Component{{Type: wire.ComponentText, Text: words.text("card_empty")}}
+	default:
+		section.Items = []wire.Component{{
+			Type: wire.ComponentMetric, Label: words.text("active_title"), Value: itoa(active.Waiting),
+			Detail: words.count("card_waiting", active.Waiting),
+		}}
+		if active.Sensitive > 0 {
+			section.Items = append(section.Items, wire.Component{
+				Type: wire.ComponentText, Style: wire.TextStyleSecondary,
+				Text: words.count("card_private", active.Sensitive),
+			})
+		}
+	}
+	view.Sections = []wire.Section{section}
+	return view, nil
+}
+
+// BriefLines renders the privacy-safe briefing. It is deliberately independent of the owner-only list view: only
+// entries already judged safe have a title or track, and every other row is represented by a count.
+func BriefLines(brief Brief, locale string) []string {
+	words := wordsFor(locale)
+	var lines []string
+	if brief.Waiting > 0 {
+		lines = append(lines, words.count("brief_waiting", brief.Waiting))
+	}
+	lines = append(lines, filedLines(words, brief)...)
+	if brief.Sensitive > 0 {
+		lines = append(lines, words.count("brief_count", brief.Sensitive))
+	}
+	return lines
+}
+
+// filedLines are the filed captures that may be named, then how many more there are.
+func filedLines(words messages, brief Brief) []string {
+	var lines []string
+	for _, entry := range brief.Entries {
+		lines = append(lines, filedLine(words, entry))
+	}
+	if brief.More > 0 {
+		lines = append(lines, words.count("brief_more", brief.More))
+	}
+	return lines
+}
+
+func filedLine(words messages, entry BriefEntry) string {
+	if entry.Track == "" {
+		return words.format("brief_filed", "{title}", entry.Title)
+	}
+	return words.format("brief_filed_track", "{title}", entry.Title, "{track}", entry.Track)
+}

@@ -1,17 +1,17 @@
 package node
 
 import (
-	"bytes"
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"os"
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/claudemodelpick"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch/claudemodelpick"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/procinfo"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -30,125 +30,6 @@ import (
 // (codex_effort.go), a Codex in a pane on the terminal route through Codex's own /model with arguments
 // (codex_terminal_modes.go), a headless Persona conversation in its own chip; every other agent has no command to type.
 
-// modelCommand is the line typed into Claude Code to switch the session to model: an id from the agent's own list
-// (aliases such as opus, a full id, a bracketed variant like opus[1m], a gateway's provider/model) or one the user
-// typed, held to the rule every model is (proto.ValidModelID, #1644). An empty model would open the picker, a model
-// with spaces or a leading dash would be more than one word, so none of them is built.
-func modelCommand(model string) (string, error) {
-	model = strings.TrimSpace(model)
-	if !proto.ValidModelID(model) {
-		return "", fmt.Errorf("invalid model %q", model)
-	}
-	return "/model " + model, nil
-}
-
-// modelOutcome reads what Claude Code printed after `/model <model>`: "Set model to …" is the change; a refusal is
-// returned with its words; anything else (the command still in the box, a picker) is not claimed as done.
-func modelOutcome(screen, model string) error {
-	flat := strings.Join(strings.Fields(screen), " ")
-	// Only what follows the command we typed counts: an earlier switch's line stays on screen.
-	if i := strings.LastIndex(flat, "/model "+model); i >= 0 {
-		flat = flat[i:]
-	}
-	if strings.Contains(flat, "Set model to") {
-		return nil
-	}
-	for _, bad := range []string{"not found", "Invalid model", "invalid model", "Unknown model", "not available", "does not exist"} {
-		if strings.Contains(flat, bad) {
-			return fmt.Errorf("Claude Code 没接受这个模型（%s），请在终端里确认", model)
-		}
-	}
-	return modelUnconfirmed{model}
-}
-
-// modelUnconfirmed is modelOutcome's answer when the screen shows neither the change nor a refusal.
-type modelUnconfirmed struct{ model string }
-
-func (e modelUnconfirmed) Error() string {
-	return fmt.Sprintf("模型可能没切到 %s，请在终端里确认", e.model)
-}
-
-// modelLook is the pause between two looks at the screen after typing (a test shortens it).
-var modelLook = 200 * time.Millisecond
-
-// modelRecordMost is how much of the transcript past the typing is read for the switch's record: more than that
-// written since and the record is not looked for any more.
-const modelRecordMost = 4 << 20
-
-// modelRecorded: Claude Code wrote this switch into the transcript at path since offset: the command with its
-// argument, then its output line "Set model to …", which it writes when it runs the command, whatever the screen
-// shows. read is false when the transcript could not be read (looked at again), or holds more than modelRecordMost
-// since offset.
-func modelRecorded(path string, offset int64, model string) (recorded, read bool) {
-	if path == "" {
-		return false, false
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return false, false
-	}
-	defer f.Close()
-	if _, err := f.Seek(offset, io.SeekStart); err != nil {
-		return false, false
-	}
-	added, err := io.ReadAll(io.LimitReader(f, modelRecordMost+1))
-	if err != nil || len(added) > modelRecordMost {
-		return false, false
-	}
-	return modelRecordIn(added, model), true
-}
-
-// modelRecordIn: added, what a transcript got since a `/model <model>` was typed, records that command as carried
-// out. The argument ties the record to this switch, and the output must be that command's own: the first one after
-// it, before any other command (a refused switch followed by another the user typed is not this one made).
-func modelRecordIn(added []byte, model string) bool {
-	i := bytes.LastIndex(added, []byte("<command-args>"+model+"</command-args>"))
-	if i < 0 {
-		return false
-	}
-	rest := added[i+1:]
-	out := bytes.Index(rest, []byte("<local-command-std"))
-	if out < 0 {
-		return false
-	}
-	if next := bytes.Index(rest, []byte("<command-name>")); next >= 0 && next < out {
-		return false
-	}
-	return bytes.HasPrefix(rest[out:], []byte("<local-command-stdout>Set model to"))
-}
-
-// modelPicker: Claude Code's /model picker is on screen (the command was taken as a bare /model, or a pick is open).
-func modelPicker(screen string) bool {
-	return strings.Contains(screen, "Select model") || (strings.Contains(screen, "Enter to confirm") && strings.Contains(screen, "Esc to exit"))
-}
-
-// pendingModel is a model the app switched to and the transcript has not shown yet.
-type pendingModel struct {
-	Model string
-	// From is the model the transcript showed when it was switched: while it still shows that one, no reply has been
-	// written since, so the app's pick stands.
-	From string
-	At   time.Time
-}
-
-// pendingModelTTL bounds how long a pick stands in for the transcript (a switch followed by no reply at all).
-const pendingModelTTL = time.Hour
-
-// awaitedModel is a switch typed into Claude Code that the wait after typing did not confirm. Claude Code can take
-// longer than that wait to run a typed command (twelve seconds were seen on a long session, #10810): the switch is
-// reported as unconfirmed, as before, and when Claude Code's own record of it shows in the transcript it is noted as
-// the pick it is, so the app shows the model the session really runs.
-type awaitedModel struct {
-	Model, From string
-	Path        string // the transcript
-	Offset      int64  // where it ended when the command was typed: only what follows is this command's record
-	Checked     int64  // its size at the last look: looked at again only once it grew
-	At          time.Time
-}
-
-// awaitedModelTTL is how long a typed switch is still looked for.
-const awaitedModelTTL = 5 * time.Minute
-
 func (n *Node) awaitModel(id string, a awaitedModel) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -165,38 +46,52 @@ func (n *Node) takeAwaitedModel(id string) {
 	if a == nil {
 		return
 	}
-	recorded, size := false, a.Checked
-	expired := time.Since(a.At) > awaitedModelTTL
-	if !expired {
+	now := time.Now()
+	size := a.Checked
+	if now.Sub(a.At) <= modelswitch.AwaitedModelTTL {
 		st, err := os.Stat(a.Path)
 		if err != nil || st.Size() == a.Checked {
 			return
 		}
-		read := false
-		if recorded, read = modelRecorded(a.Path, a.Offset, a.Model); !read {
-			if st.Size()-a.Offset <= modelRecordMost {
+		recorded, read := modelswitch.ModelRecorded(a.Path, a.Offset, a.Model)
+		if !read {
+			if st.Size()-a.Offset <= modelswitch.ModelRecordMost {
 				return // not read this time: looked at again
 			}
-			expired = true // too much written since: its record is not looked for any more
+			// Too much written since: its record is not looked for any more.
 		}
 		size = st.Size()
+		decision, checked, pick := modelswitch.AdvanceAwaitedDecision(
+			(*modelswitch.AwaitedSwitch)(a), now, size, read, recorded)
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		m := n.modes[id]
+		if m.Awaited != a { // another switch since
+			return
+		}
+		switch decision {
+		case modelswitch.AwaitedPromote:
+			m.Awaited, m.Model = nil, (*pendingModel)(pick)
+		case modelswitch.AwaitedDrop:
+			m.Awaited = nil
+		case modelswitch.AwaitedAdvance:
+			next := *a
+			next.Checked = checked
+			m.Awaited = &next
+		default:
+			return
+		}
+		n.modes[id] = m
+		return
 	}
+	// Expired past the TTL.
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	m := n.modes[id]
-	if m.Awaited != a { // another switch since
+	if m.Awaited != a {
 		return
 	}
-	switch {
-	case recorded:
-		m.Awaited, m.Model = nil, &pendingModel{Model: a.Model, From: a.From, At: time.Now()}
-	case expired:
-		m.Awaited = nil
-	default:
-		next := *a
-		next.Checked = size
-		m.Awaited = &next
-	}
+	m.Awaited = nil
 	n.modes[id] = m
 }
 
@@ -210,13 +105,7 @@ func (n *Node) shownModel(id, fromTranscript string) string {
 	if !ok || m.Model == nil {
 		return fromTranscript
 	}
-	if fromTranscript != m.Model.From || time.Since(m.Model.At) > pendingModelTTL {
-		return fromTranscript
-	}
-	if n.metaOf(id).modelAt.After(m.Model.At) {
-		return fromTranscript
-	}
-	return m.Model.Model
+	return modelswitch.ShownModelDecision((*modelswitch.ModePick)(m.Model), fromTranscript, time.Now(), n.metaOf(id).modelAt)
 }
 
 // transcriptModel is the model the session's transcript last shows, "" when there is none.
@@ -252,7 +141,7 @@ func (n *Node) noteModel(id, model, from string) {
 }
 
 // setModel switches a running Claude Code session to model.
-func (n *Node) setModel(ctx context.Context, id, model string, queued *queuedModel) error {
+func (n *Node) setModel(ctx context.Context, id, model string, queued *recordwire.QueuedModel) error {
 	if err := n.awaitStateLoaded(ctx); err != nil {
 		return err
 	}
@@ -268,7 +157,7 @@ func (n *Node) setModel(ctx context.Context, id, model string, queued *queuedMod
 			model = cmp.Or(n.claudeModelArg(st.Launcher, rawModel), "default")
 		}
 	}
-	cmd, err := modelCommand(model)
+	cmd, err := modelswitch.ModelCommand(model)
 	if err != nil {
 		return err
 	}
@@ -335,79 +224,30 @@ func (n *Node) setModel(ctx context.Context, id, model string, queued *queuedMod
 	} else {
 		record = ""
 	}
-	var before string
-	if queued != nil {
-		if before, err = n.queuedModelInputReady(ctx, id, pane, queued); err != nil {
-			return err
-		}
-	}
-	if err := n.prompt(ctx, pane, cmd); err != nil {
-		if r := deliveryRefusal(err); r != nil {
-			return r
-		}
-		return uncertain(err)
-	}
-	n.execution().Input().Typed(pane, cmd)
-	var last string
-	recorded, confirmed := false, false
-	for range 15 {
-		if ctx.Err() != nil {
-			break
-		}
-		if !sleepCtx(ctx, modelLook) {
-			break
-		}
-		if recorded, _ = modelRecorded(record, recordFrom, model); recorded {
-			break // Claude Code's own word, whatever the screen shows by now
-		}
-		s, err := n.readPane(ctx, pane, "visible", 60)
-		if err != nil {
-			if ctx.Err() != nil {
-				break
-			}
-			continue
-		}
-		if modelPicker(s) { // taken as a bare /model: leave it as we found it
-			_ = n.sendKeys(ctx, pane, "esc")
-			return fmt.Errorf("Claude Code 打开了模型选择器而没有直接切换，已取消")
-		}
-		if queued != nil && (s == before || !strings.Contains(strings.Join(strings.Fields(s), " "), cmd)) {
-			continue
-		}
-		last = s
-		if modelOutcome(s, model) == nil {
-			confirmed = true
-			break
-		}
-	}
-	if !recorded && !confirmed && ctx.Err() != nil {
-		if recorded, _ = modelRecorded(record, recordFrom, model); !recorded {
-			if record != "" {
-				// Typed, and Claude Code may yet run it: its record, when it comes, is taken up (takeAwaitedModel).
-				n.awaitModel(id, awaitedModel{Model: model, From: from, Path: record, Offset: recordFrom, Checked: recordFrom, At: time.Now()})
-			}
-			return ctx.Err()
-		}
-	}
-	if !recorded && !confirmed {
-		if err := modelOutcome(last, model); err != nil {
-			if errors.As(err, &modelUnconfirmed{}) && record != "" {
-				// Typed, and Claude Code may yet run it: its record, when it comes, is taken up (takeAwaitedModel).
-				n.awaitModel(id, awaitedModel{Model: model, From: from, Path: record, Offset: recordFrom, Checked: recordFrom, At: time.Now()})
-			}
-			return err
-		}
-	}
-	n.noteModel(id, model, from)
-	if queued == nil {
-		n.notifySessions()
-	}
-	return nil
+	return modelswitch.RunModelCommand(ctx, modelCommandPort{claudeSpeedDeps{n}}, id, pane, model, cmd, record, from, recordFrom, queued)
 }
+
+type modelCommandPort struct{ claudeSpeedDeps }
+
+func (p modelCommandPort) InputReady(ctx context.Context, id, pane string, q *recordwire.QueuedModel) (string, error) {
+	return p.n.terminalEdits().InputReady(ctx, id, pane, q)
+}
+
+func (p modelCommandPort) NoteModel(id, model, from string)      { p.n.noteModel(id, model, from) }
+func (p modelCommandPort) AwaitModel(id string, a awaitedModel)  { p.n.awaitModel(id, a) }
+func (p modelCommandPort) WaitForModel(ctx context.Context) bool { return sleepCtx(ctx, modelLook) }
+func (p modelCommandPort) DialogRefusal(text string) error       { return dialogRefusal(text) }
+func (p modelCommandPort) InputHeld(id, text string) bool {
+	return p.n.terminalAwaitingInput(id) || terminalInputHeld(text)
+}
+func (p modelCommandPort) Escape(ctx context.Context, pane string) error {
+	return p.n.sendKeys(ctx, pane, "esc")
+}
+func (p modelCommandPort) NotifySessions() { p.n.notifySessions() }
 
 // setModelAndModes applies a request of session.modes: the model first (the efforts a model takes depend on it),
 // then the mode and effort.
-func (n *Node) setModelAndModes(ctx context.Context, id, model, mode, effort string, queueEffort bool, queued *queuedModel) (pending, changed bool, applied string, err error) {
+func (n *Node) setModelAndModes(ctx context.Context, id, model, mode, effort string, queueEffort bool, queued *recordwire.QueuedModel) (pending, changed bool, applied string, err error) {
 	if err := n.awaitStateLoaded(ctx); err != nil {
 		return false, false, "", err
 	}
@@ -415,18 +255,19 @@ func (n *Node) setModelAndModes(ctx context.Context, id, model, mode, effort str
 	if isGuest && strings.TrimSpace(model) != "" {
 		return false, false, "", fmt.Errorf("guest sessions cannot switch models")
 	}
+	if n.isVisitorSession(id) && mode != "" && mode != proto.ModeDefault {
+		return false, false, "", refusal("visitor_session", "visitor sessions cannot escalate permission mode", nil)
+	}
+	if n.isRouterSession(id) && mode != "" && mode != proto.ModeDefault {
+		return false, false, "", refusal(assistantwire.CodeRouterPermissionUnsupported, "router sessions cannot escalate permission mode", nil)
+	}
 	if queued == nil && !n.isAssistantSession(id) && !isGuest {
-		if c, t, ok := n.codexEffortThread(id); ok {
-			if err := n.switchingRefusal(id); err != nil {
-				return false, false, "", err
+		if c, t, ok := n.codexEffortThreadCtx(ctx, id); ok {
+			wait, err := n.setCodexSettings(ctx, id, c, t, model, mode, effort)
+			if wait {
+				return effort != "", false, "queued", nil
 			}
-			if mode != "" {
-				return false, false, "", refusal(proto.CodeModesUnsupported, "Codex 的会话在手机上只能改思考强度和模型，权限模式要在电脑上改", map[string]any{"delivered": "none"})
-			}
-			if err := n.setCodexSettings(ctx, id, c, t, model, effort); err != nil {
-				return false, false, "", err
-			}
-			return false, strings.TrimSpace(model) != "" || strings.TrimSpace(effort) != "", "", nil
+			return false, err == nil && (mode != "" || strings.TrimSpace(model) != "" || strings.TrimSpace(effort) != ""), "", err
 		}
 		if src, found := n.codexSource(id); found && codexDesktopChat(src) {
 			if err := n.switchingRefusal(id); err != nil {
@@ -462,7 +303,7 @@ func (n *Node) setModelAndModes(ctx context.Context, id, model, mode, effort str
 						m = cmp.Or(n.claudeModelArg(st.Launcher, m), "default")
 					}
 				}
-				if _, err := modelCommand(m); err != nil {
+				if _, err := modelswitch.ModelCommand(m); err != nil {
 					return false, false, "", err
 				}
 			}
@@ -506,7 +347,7 @@ func (n *Node) setModelAndModes(ctx context.Context, id, model, mode, effort str
 		return false, changed, "", nil
 	}
 	var pendingPtr *bool
-	if queueEffort {
+	if queueEffort || queued == nil && model == "" && mode == "" && effort != "" && !isGuest && !n.isAssistantSession(id) {
 		pendingPtr = &pending
 	}
 	var modesChanged bool
@@ -529,7 +370,7 @@ func (n *Node) adoptClaudeTerminalModel(s *proto.Session, m quickMeta, pass *cod
 		return
 	}
 	model := "" // "default": the launcher's
-	if !isDefaultAlias(m.claudeModelSet) {
+	if !modelswitch.IsDefaultAlias(m.claudeModelSet) {
 		model = n.claudeModelArg(st.Launcher, m.claudeModelSet)
 	}
 	pending, pendingAt := "", time.Time{}
@@ -545,11 +386,7 @@ func (n *Node) adoptClaudeTerminalModel(s *proto.Session, m quickMeta, pass *cod
 	if started, _ := procinfo.StartTime(pid); !claudemodelpick.Current(m.claudeModelSetAt, started) {
 		return // pid 0 (no running claude) has no start time
 	}
-	n.state.update(id, func(v *sessionState) bool {
-		changed := v.Model != model || v.ModelFingerprint != ""
-		v.Model, v.ModelFingerprint = model, ""
-		return changed
-	})
+	n.state.claimTerminalModel(id, model)
 	n.noteSwitchedModel(id, proto.PendingSwitch{Model: model}) // the app's pick in memory is this one, or none
 	s.RequestedModel = &model
 }

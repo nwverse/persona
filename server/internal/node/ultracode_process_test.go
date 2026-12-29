@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -24,7 +24,7 @@ func ultracodeProcessNode(t *testing.T) (*Node, string) {
 		t.Fatal(err)
 	}
 	n.paths[ultraProcessTestID] = path
-	n.agents[ultraProcessTestID] = host.Agent{Agent: "claude", PaneID: "test-pane"}
+	seedLiveAgent(n, ultraProcessTestID, host.Agent{Agent: "claude", PaneID: "test-pane"})
 	return n, path
 }
 

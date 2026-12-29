@@ -1,15 +1,15 @@
+//go:build !node_shard || node_agy
+
 package node
 
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"maps"
 	"net"
 	"slices"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -68,65 +68,6 @@ func TestAgyConversationAliases(t *testing.T) {
 	}
 }
 
-// The node remembers the agyShownMost pane rows it listed last, and a row names the most recently listed of those that
-// showed its conversation, at most agyAliasesMost, in an order that does not change from one list to the next.
-func TestAgyAliasesNameTheRecentPanes(t *testing.T) {
-	n := &Node{}
-	at := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
-	pane := func(i int) string { return fmt.Sprintf("agy-w1-p%d", i) }
-	for i := range agyShownMost + 2 {
-		n.rememberAgyPanes(map[string]string{pane(i): agyTestID}, at.Add(time.Duration(i)*time.Second))
-	}
-	if len(n.agyShown) != agyShownMost {
-		t.Fatalf("%d panes remembered, want %d", len(n.agyShown), agyShownMost)
-	}
-	for _, i := range []int{0, 1} {
-		if _, ok := n.agyShown[pane(i)]; ok {
-			t.Fatalf("the oldest pane %s was kept", pane(i))
-		}
-	}
-	row := func() []proto.Session {
-		list := []proto.Session{{SessionID: "agy-" + agyTestID, Agent: agyAgent}, {SessionID: pane(agyShownMost), Agent: agyAgent}}
-		n.nameAgyAliases(list, nil)
-		return list
-	}
-	list := row()
-	var want []string
-	for i := agyShownMost + 1; len(want) < agyAliasesMost; i-- {
-		if i != agyShownMost { // listed: its row's id, not an alias
-			want = append(want, pane(i))
-		}
-	}
-	if got := list[0].Aliases(); !slices.Equal(got, want) {
-		t.Fatalf("aliases %v, want %v", got, want)
-	}
-	if got := list[1].Aliases(); got != nil {
-		t.Fatalf("a pane listed under its own id named %v", got)
-	}
-	if listKey(row()) != listKey(list) {
-		t.Fatal("the same panes named again changed the list key")
-	}
-}
-
-// A change of aliases alone changes the list key (#14395): the manager gets a row's new aliases with no other change.
-func TestListKeyNamesAliases(t *testing.T) {
-	key := func(aliases ...string) string {
-		s := proto.Session{SessionID: agyTestRow, Agent: agyAgent}
-		s.SetStartedAt(time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)) // a hierarchy with or without aliases
-		s.SetAliases(aliases)
-		return listKey([]proto.Session{s})
-	}
-	conv := "agy-" + agyTestID
-	if key(conv) != key(conv) {
-		t.Fatal("the same aliases keyed differently")
-	}
-	for _, other := range [][]string{nil, {"agy-" + agyOtherTestID}, {conv, "agy-w1-p2"}} {
-		if key(other...) == key(conv) {
-			t.Fatalf("aliases %v keyed as %v", other, []string{conv})
-		}
-	}
-}
-
 // Once a herdr agy pane closes, requests still addressing its pane-derived placeholder id (agy-w1-p1) resolve on the
 // node to the companion's agy-<conversation> row for reads and sends, without letting session.close archive it.
 func TestAgyGonePanePlaceholderResolvesToCompanion(t *testing.T) {
@@ -156,10 +97,6 @@ func TestAgyGonePanePlaceholderResolvesToCompanion(t *testing.T) {
 				"items":    []proto.Item{{ID: "i1", Seq: 1, Role: "assistant", Kind: proto.KindText, Text: "Companion reply"}},
 				"has_more": false, "history": "comp-h1", "to_seq": 1,
 			}, nil
-		case "session.send":
-			return map[string]any{"ok": true}, nil
-		case "session.close":
-			return map[string]any{"ok": true}, nil
 		}
 		return map[string]any{"ok": true}, nil
 	}
@@ -171,10 +108,11 @@ func TestAgyGonePanePlaceholderResolvesToCompanion(t *testing.T) {
 
 	n.runtimes = newRuntimeRegistry()
 	companion := n.runtimes.add(nodePeer)
-	companion.ready = true
-	companion.hello = runtimeHello{Runtime: agyAgent, Agent: agyAgent, Name: "Antigravity"}
-	companion.hello.Caps.Send = true
-	companion.hello.Caps.Close = true
+	hello := runtimeHello{Runtime: agyAgent, Agent: agyAgent, Name: "Antigravity"}
+	hello.Caps.Send, hello.Caps.Close = true, true
+	if _, _, err := n.runtimes.registerHello(companion, hello, nil, nil); err != nil {
+		t.Fatal(err)
+	}
 	n.runtimes.setSessions(companion, []proto.Session{
 		{SessionID: convRow, Agent: agyAgent, Cwd: home, Status: proto.StatusDone, Title: "Done work"},
 	})

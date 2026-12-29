@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -54,11 +55,9 @@ func (s *Service) supervisionPromptSetting(key, title, about, effect string, act
 			if s.store() == nil {
 				return nil, errors.New("no database on this hub")
 			}
+			assign := func(v *Settings) error { *field(v) = after; return nil }
 			applyFn := func(ctx context.Context) (string, error) {
-				_, err := s.updateSettingsChecked(ctx, func(v *Settings) error {
-					*field(v) = after
-					return nil
-				}, func(v Settings) error {
+				_, err := s.updateSettingsChecked(ctx, assign, func(v Settings) error {
 					if *field(&v) != before {
 						return approvalops.ErrStale
 					}
@@ -70,12 +69,13 @@ func (s *Service) supervisionPromptSetting(key, title, about, effect string, act
 				return i18n.T(s.lang(ctx), "assistant-settings_tool.supervision_prompt_saved"), nil
 			}
 			return &ownChange{
+				batchProfile:        &reversibleSetting{assign: assign},
 				applyChecksProposal: true,
 				preview:             &settingChangePreview{before: before, after: after},
 				proposalDigest:      settingProposalDigest(key, "set", before, after),
 				cardText: func(l i18n.Lang) string {
 					return i18n.T(l, "assistant-settings_tool.change_supervision_prompt", i18n.Args{
-						"title":  i18n.T(l, "assistant-settings_tool."+settingTitles[key]),
+						"title":  i18n.T(l, "assistant-settings_tool."+settings.CardTitleKey(key)),
 						"before": clipped(l, before), "after": clipped(l, after), "effect": i18n.T(l, effect),
 					})
 				},

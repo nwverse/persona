@@ -35,7 +35,7 @@ func TestSupervisedJobsEpochAndUniqueSource(t *testing.T) {
 	if err = d.SaveSupervisedJob(ctx, other); err == nil {
 		t.Fatal("duplicate source across supervisors")
 	}
-	jobs, err := d.DueSupervisedJobs(ctx, now.Add(time.Second), "demo")
+	jobs, err := d.DueSupervisedJobs(ctx, now.Add(time.Second), "builtin", "kb_history", "demo")
 	if err != nil || len(jobs) != 1 || jobs[0].Revision != 1 {
 		t.Fatalf("%+v %v", jobs, err)
 	}
@@ -144,7 +144,7 @@ func TestSupervisedJobManagementAndStoppedAtRoundTrip(t *testing.T) {
 	}
 }
 
-func TestHistorySupervisedJobsIncludesDisabledAndCompletedAndUniqueActiveIdentity(t *testing.T) {
+func TestSupervisedJobsByProbeIncludesDisabledAndCompletedAndUniqueActiveIdentity(t *testing.T) {
 	d := openSupervisedJobsDB(t)
 	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Microsecond)
@@ -161,7 +161,7 @@ func TestHistorySupervisedJobsIncludesDisabledAndCompletedAndUniqueActiveIdentit
 			t.Fatalf("save %s: %v", j.ID, err)
 		}
 	}
-	jobs, err := d.HistorySupervisedJobs(ctx)
+	jobs, err := d.SupervisedJobsByProbe(ctx, "builtin", "kb_history")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,6 +176,50 @@ func TestHistorySupervisedJobsIncludesDisabledAndCompletedAndUniqueActiveIdentit
 	if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
 		t.Fatalf("second enabled incomplete identity should hit the partial unique index: %v", err)
 	}
+}
+
+func TestSupervisedJobLatestReasonRoundTripAndMatterHealth(t *testing.T) {
+	d := openSupervisedJobsDB(t)
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	j := historyJobForTest("latest-reason", "source-latest", "builtin|kb_history||source-latest|", now)
+	j.AlertState = "stalled"
+	j.ReasonCode = "stalled"
+	j.LatestReasonCode = "extension_unavailable"
+	if err := d.SaveSupervisedJob(ctx, j); err != nil {
+		t.Fatal(err)
+	}
+	got, err := d.SupervisedJob(ctx, j.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.LatestReasonCode != "extension_unavailable" || got.ReasonCode != "stalled" {
+		t.Fatalf("initial reasons did not round-trip: episode=%q latest=%q", got.ReasonCode, got.LatestReasonCode)
+	}
+	got.LatestReasonCode = "driver_self_stop:asked"
+	if err := d.SaveSupervisedJob(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := d.SupervisedJob(ctx, j.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.LatestReasonCode != "driver_self_stop:asked" || updated.ReasonCode != "stalled" {
+		t.Fatalf("updated reasons: episode=%q latest=%q", updated.ReasonCode, updated.LatestReasonCode)
+	}
+	health, err := d.MatterHealth(ctx, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range health {
+		if row.Kind == "job" && row.ID == string(j.ID) {
+			if row.Reason != updated.LatestReasonCode {
+				t.Fatalf("MatterHealth reason=%q, want latest diagnostic %q", row.Reason, updated.LatestReasonCode)
+			}
+			return
+		}
+	}
+	t.Fatalf("job %q missing from MatterHealth: %+v", j.ID, health)
 }
 
 func TestSupervisedJobsQueryFiltersOwnerAndDueSource(t *testing.T) {
@@ -193,8 +237,48 @@ func TestSupervisedJobsQueryFiltersOwnerAndDueSource(t *testing.T) {
 	if rows, err := d.SupervisorJobs(ctx, "owner-b"); err != nil || len(rows) != 0 {
 		t.Fatalf("cross-owner query: rows=%+v err=%v", rows, err)
 	}
-	due, err := d.DueSupervisedJobs(ctx, now.Add(time.Second), "source-c")
+	due, err := d.DueSupervisedJobs(ctx, now.Add(time.Second), "builtin", "kb_history", "source-c")
 	if err != nil || len(due) != 1 || due[0].ID != j.ID {
 		t.Fatalf("source due query: rows=%+v err=%v", due, err)
+	}
+}
+
+// TestSupervisedJobsQueriesAreParameterizedByProbeIdentity proves the database
+// layer serves any registered source kind/target: a fictional identity is
+// filtered without editing SQL or adding a source-specific method.
+func TestSupervisedJobsQueriesAreParameterizedByProbeIdentity(t *testing.T) {
+	d := openSupervisedJobsDB(t)
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	fiction := bgjobwire.Job{
+		ID: "fiction-1", SupervisorID: "supervisor", Title: "Fiction line alpha",
+		ProbeKind: "builtin", ProbeTarget: "fiction_line", ProbeSpec: bgjobwire.ProbeSpec{Source: "alpha"},
+		PollIntervalSec: 60, StepTimeoutSec: 900, MaxRestSec: 86400, EscalateAfterSec: 1800,
+		RequireCursorMove: true, Enabled: true, DedupKey: "builtin|fiction_line||alpha|",
+		ObservedState: bgjobwire.StateUnknown, AlertState: "healthy",
+		NextPollAt: now, CreatedAt: now, UpdatedAt: now,
+	}
+	other := historyJobForTest("history-other", "alpha", "builtin|kb_history||alpha|", now)
+	for _, j := range []bgjobwire.Job{fiction, other} {
+		if err := d.SaveSupervisedJob(ctx, j); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rows, err := d.SupervisedJobsByProbe(ctx, "builtin", "fiction_line")
+	if err != nil || len(rows) != 1 || rows[0].ID != fiction.ID {
+		t.Fatalf("fictional probe inventory: rows=%+v err=%v", rows, err)
+	}
+	if rows, err := d.SupervisedJobsByProbe(ctx, "builtin", "kb_history"); err != nil || len(rows) != 1 || rows[0].ID != other.ID {
+		t.Fatalf("history inventory leaked across target: rows=%+v err=%v", rows, err)
+	}
+
+	due, err := d.DueSupervisedJobs(ctx, now.Add(time.Second), "builtin", "fiction_line", "alpha")
+	if err != nil || len(due) != 1 || due[0].ID != fiction.ID {
+		t.Fatalf("fictional scoped due query: rows=%+v err=%v", due, err)
+	}
+	due, err = d.DueSupervisedJobs(ctx, now.Add(time.Second), "builtin", "fiction_line", "missing")
+	if err != nil || len(due) != 0 {
+		t.Fatalf("unknown source key matched rows: rows=%+v err=%v", due, err)
 	}
 }

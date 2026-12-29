@@ -1,3 +1,5 @@
+//go:build !node_shard || node_runtime
+
 package node
 
 import (
@@ -10,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/localext/program"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -84,7 +87,7 @@ func TestClaudePluginWorktreeSettingsSurviveLaunchWrappers(t *testing.T) {
 	fakeClaudeManagedSettings(t)
 	n := codexTestNode(t)
 	n.dir = t.TempDir()
-	cwd := mkdir(t, filepath.Join(n.dir, nodePluginsDir, "plugin", "worktree"))
+	cwd := mkdir(t, filepath.Join(n.dir, program.DirName, "plugin", "worktree"))
 	ctx := context.Background()
 	launcher := proto.ManagedLauncher{Name: "gateway", BaseURL: "https://gw.example.com", Model: "provider/default"}
 	n.setManaged([]proto.ManagedLauncher{launcher})
@@ -187,35 +190,6 @@ func TestModelSourceChangesProcessFingerprintAndSurvivesResume(t *testing.T) {
 	}
 }
 
-func TestCodexProcessKeysUseEffectiveSource(t *testing.T) {
-	n := codexTestNode(t)
-	prepared := modelExecution{Model: "model-a", Fingerprint: "choice", ProcFingerprint: "provider"}
-	first := prepared
-	first.Source = modelhttp.Source{Role: "main", Session: "public-chat"}
-	for _, key := range []func(string, modelExecution) string{n.executionFingerprint, n.processKey} {
-		want := key("codex", prepared)
-		if key("codex", first) != want {
-			t.Fatal("assigning a session to the default source changed process identity")
-		}
-		changed := first
-		changed.Source.Role = "leader"
-		if key("codex", changed) == want {
-			t.Fatal("a role change must invalidate the process")
-		}
-		changed = first
-		changed.SupervisionInstructions = "Apply the updated review policy."
-		if key("codex", changed) == want {
-			t.Fatal("a policy change must invalidate the process")
-		}
-		taskImplicit := prepared
-		taskImplicit.Origin = "task"
-		taskExplicit := prepared
-		taskExplicit.Source = modelhttp.Source{Role: "background", Session: "task-chat"}
-		if key("codex", taskImplicit) == want {
-			t.Fatal("background task origin must not share a main-role process key")
-		}
-		if key("codex", taskImplicit) != key("codex", taskExplicit) {
-			t.Fatal("implicit task origin and explicit background source must share process identity")
-		}
-	}
-}
+// The effective-source process-key rule (session/role/origin sharing) moved to
+// node/agentexec/modelswitch/fingerprint_rules_test.go (W10-1b3). The node resume
+// round-trip suite above stays here.

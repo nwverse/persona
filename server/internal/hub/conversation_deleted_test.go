@@ -2,7 +2,6 @@ package hub
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -30,9 +29,7 @@ func TestPersonaDeletedTransport(t *testing.T) {
 	}
 	found := false
 	for len(c.out) > 0 {
-		var msg map[string]any
-		_ = json.Unmarshal(<-c.out, &msg)
-		if msg["type"] == "conversation_deleted" && msg["session_id"] == id {
+		if raw := <-c.out; strings.Contains(string(raw), `"type":"conversation_deleted"`) && strings.Contains(string(raw), `"session_id":"`+id+`"`) {
 			found = true
 		}
 	}
@@ -67,7 +64,7 @@ func TestPersonaDeletedTransport(t *testing.T) {
 	for len(c.out) > 0 {
 		<-c.out
 	}
-	h.itemsToSubscribers(n.m.cfg.ID, id, []proto.Item{{Text: "must not be sent"}}, itemSpan{}, false)
+	h.itemsToSubscribers(n.m.cfg.ID, id, []proto.Item{{Text: "must not be sent"}}, itemSpan{}, false, false)
 	h.sendBacklog(context.Background(), c, n.m, id, 0)
 	for len(c.out) > 0 {
 		if raw := <-c.out; strings.Contains(string(raw), `"type":"items"`) {

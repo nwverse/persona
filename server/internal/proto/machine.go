@@ -1,11 +1,30 @@
 package proto
 
 import (
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/sessionhost"
 )
+
+// CodeNodeUpdating: a read of a computer (a conversation's history, one of its items, its swarm board, a file's
+// details) while Persona updates the program there (Machine.Deploying, DeployPhase), refused instead of waiting out the
+// read's deadline (#35788): at once while the program restarts, after a short try while it is sent, installed,
+// switched over to or confirmed. 503, retryable, delivered none: nothing was done there, and the same read works once
+// the update ends.
+const CodeNodeUpdating = "node_updating"
+
+// MethodPreviewOpen opens a dev-server preview stream in the computer's headless browser.
+const MethodPreviewOpen = "preview.open"
+
+// MachineStatusTimedOut recognizes the connection errors retained by older managers.
+// A successful live connection takes precedence over any previous error.
+func MachineStatusTimedOut(detail string) bool {
+	text := strings.ToLower(detail)
+	return strings.Contains(text, "timed out") || strings.Contains(text, "timeout") ||
+		strings.Contains(text, "deadline exceeded") || strings.Contains(text, "no pong")
+}
 
 type Machine struct {
 	ID string `json:"id"`

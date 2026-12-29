@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -22,9 +23,14 @@ type instruments struct {
 	extensionTime                                metric.Int64Histogram
 	webTiming, webShift                          metric.Int64Histogram
 	relayPulls                                   metric.Int64Counter
+	requestsOver, spansDropped                   metric.Int64Counter
+	memoryStandingBytes                          metric.Int64Histogram
+	memoryStandingOver, memoryChanged            metric.Int64Counter
+	memoryPulls, memoryCacheRefresh              metric.Int64Counter
 
 	extensionMu      sync.Mutex
 	extensionMethods map[string]map[string]bool // by extension id, the methods sent apart in this run
+	busNative        atomic.Bool                // set once BusFrame records natively; suppresses totals() regex double-count
 }
 
 // An extension's methods (an HTTP relay's routes, which its callers choose) are sent apart up to extensionMostMethods
@@ -55,7 +61,11 @@ func newInstruments(m metric.Meter) *instruments {
 		extensionTime:  histogram(metricExtensionTime, 1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000),
 		webTiming:      histogram(metricWebTiming, 50, 100, 200, 500, 1000, 2000, 2500, 4000, 8000, 15000, 30000),
 		webShift:       histogram(metricWebShift, 10, 50, 100, 250, 500, 1000),
-		relayPulls:     counter(metricRelayPulls)}
+		relayPulls:     counter(metricRelayPulls),
+		requestsOver:   counter(metricRequestsOver), spansDropped: counter(metricSpansDropped),
+		memoryStandingBytes: histogram(metricMemoryStandingBytes, 4096, 8192, 16384, 24576, 32768, 49152, 65536, 98304, 131072),
+		memoryStandingOver:  counter(metricMemoryStandingOver), memoryChanged: counter(metricMemoryChanged),
+		memoryPulls: counter(metricMemoryPulls), memoryCacheRefresh: counter(metricMemoryCacheRefresh)}
 }
 
 // extensionMethod is method as extension id's calls send it: itself while it is one of the id's first
@@ -112,6 +122,84 @@ func ExtensionCall(id, method string, took time.Duration, failed bool) {
 func RelayPull(outcome string) {
 	if in := meterOf(); in != nil && slices.Contains(keyRelayOutcome.values, outcome) {
 		in.relayPulls.Add(context.Background(), 1, metric.WithAttributes(attribute.String(keyRelayOutcome.name, outcome)))
+	}
+}
+
+// enumAttr keeps a memory label inside its closed allowlist set.
+func enumAttr(k key, value, fallback string) attribute.KeyValue {
+	if !slices.Contains(k.values, value) {
+		value = fallback
+	}
+	return attribute.String(k.name, value)
+}
+
+// MemoryStanding records a full standing section's rendered byte size and, above warnBytes, one over-limit event.
+// The section is sent in full either way.
+func MemoryStanding(receiver, scene string, bytes, warnBytes int) {
+	in := meterOf()
+	if in == nil {
+		return
+	}
+	attrs := metric.WithAttributes(enumAttr(keyMemoryReceiver, receiver, "other"), enumAttr(keyMemoryScene, scene, "other"))
+	in.memoryStandingBytes.Record(context.Background(), int64(bytes), attrs)
+	if bytes > warnBytes {
+		in.memoryStandingOver.Add(context.Background(), 1, attrs)
+	}
+}
+
+// MemoryChanged records how the hub handled one memory.changed notification.
+func MemoryChanged(result string) {
+	if in := meterOf(); in != nil {
+		in.memoryChanged.Add(context.Background(), 1, metric.WithAttributes(enumAttr(keyMemoryResult, result, "invalid")))
+	}
+}
+
+// MemoryEntriesPull records one merged memory-source refresh.
+func MemoryEntriesPull(reason, outcome string) {
+	if in := meterOf(); in != nil {
+		attrs := metric.WithAttributes(enumAttr(keyMemoryReason, reason, "other"), enumAttr(keyMemoryOutcome, outcome, "failed"))
+		in.memoryPulls.Add(context.Background(), 1, attrs)
+	}
+}
+
+// MemoryCacheRefresh records one batch-cache read completion.
+func MemoryCacheRefresh(reason, outcome string) {
+	if in := meterOf(); in != nil {
+		attrs := metric.WithAttributes(enumAttr(keyMemoryReason, reason, "other"), enumAttr(keyMemoryOutcome, outcome, "failed"))
+		in.memoryCacheRefresh.Add(context.Background(), 1, attrs)
+	}
+}
+
+// BusFrame records one hub↔manager bus frame directly into OTel counters without PERSONA_BUS_STATS=1
+// log-line regex parsing. Once called, totals() still consumes "bus traffic minute=" lines (preventing
+// OTel log leakage) while skipping counter additions so PERSONA_BUS_STATS=1 never double-counts.
+func BusFrame(inbound bool, kind, name string, frameBytes int) {
+	in := meterOf()
+	if in == nil {
+		return
+	}
+	in.busNative.Store(true)
+	dir := "out"
+	if inbound {
+		dir = "in"
+	}
+	switch kind {
+	case "event", "method", "reply":
+	default:
+		kind = "method"
+	}
+	if name == "" {
+		name = "unknown"
+	}
+	attrs := metric.WithAttributes(
+		attribute.String(keyBusDirection.name, dir),
+		attribute.String(keyBusKind.name, kind),
+		attribute.String(keyBusName.name, name),
+	)
+	ctx := context.Background()
+	in.busFrames.Add(ctx, 1, attrs)
+	if frameBytes > 0 {
+		in.busSize.Add(ctx, int64(frameBytes), attrs)
 	}
 }
 
@@ -174,6 +262,9 @@ func (in *instruments) totals(message string) bool {
 	}
 	ctx := context.Background()
 	if bus {
+		if in.busNative.Load() {
+			return true
+		}
 		kind, name := "method", f["method"]
 		if ev, ok := f["event"]; ok {
 			kind, name = "event", ev

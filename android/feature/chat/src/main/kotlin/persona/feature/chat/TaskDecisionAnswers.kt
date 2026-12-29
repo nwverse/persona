@@ -32,6 +32,7 @@ import persona.core.contracts.api.TaskAnswerDelivery
 import persona.core.contracts.api.TodoAnswerDeliveryRecord
 import persona.core.contracts.api.TodoAnswerDeliveryStatus
 import persona.core.contracts.api.hubCodedFailure
+import persona.core.contracts.generated.TodoDecisionOption
 import persona.core.designsystem.*
 import persona.core.domain.tasks.AskDefault
 import persona.core.domain.tasks.AskResponse
@@ -42,9 +43,12 @@ import persona.core.domain.tasks.blockedChoice
 import persona.core.domain.tasks.blockedDecisionChoice
 import persona.core.domain.tasks.blockedDecisionTerminal
 import persona.core.domain.tasks.confirmsOptions
+import persona.core.domain.tasks.decisionEffect
+import persona.core.domain.tasks.structuredQuestion
 import persona.core.domain.tasks.decisionOptions
 import persona.core.domain.tasks.fallback
 import persona.core.domain.tasks.fixedResponses
+import persona.core.domain.tasks.isExecutionPermissionChanged
 import persona.core.domain.tasks.isRecordedDeliveryRefusal
 import persona.core.domain.tasks.recordedDeliveryRefusalReason
 
@@ -72,7 +76,7 @@ private data class BlockedRefusalState(
  * A decision answered on its row (#3804, docs/assistant/todos.md "Decisions the owner can answer"; the web's DecisionRow):
  * what is to be decided, where the task came from and stands in one line, each option with what it leads to (the
  * recommended one first and marked, and each option row directly clickable to choose or confirm it), what happens when
- * nobody answers, then the options as buttons, "Other…" (opens the task to answer in words) and a menu with the options
+ * nobody answers, then the options as buttons, "Other..." (opens the task to answer in words) and a menu with the options
  * that do not fit and the fixed answers. An option of a step that cannot be undone or that others will see takes two
  * presses: the first arms it ("Confirm: <option>" on the action bar and "Tap again to confirm" on the option row). Every
  * answer goes through the accept route with the round the owner read.
@@ -94,7 +98,6 @@ internal fun TaskDecisionAnswers(
     } else null
     val sending = "accept:${todo.id}" in busy
     val resources = LocalResources.current
-    val locale = LocalizedFormats.locale(LocalContext.current)
     val haptics = rememberHaptics()
     var armed by remember(todo.id, ask) { mutableStateOf<Int?>(null) }
     var answered by remember(todo.id, ask.askedAt) { mutableStateOf<DecisionAnswered?>(null) }
@@ -104,6 +107,10 @@ internal fun TaskDecisionAnswers(
     var declining by remember(todo.id, ask.askedAt) { mutableStateOf(false) }
     var failure by remember(todo.id, ask) { mutableStateOf<String?>(null) }
     var changed by remember(todo.id, ask) { mutableStateOf(false) }
+    var permissionChanged by remember(todo.id, ask.askedAt) { mutableStateOf(false) }
+    val executionOverrides = remember(todo.id, ask.askedAt, options.map { it.executionPermission?.revision }) {
+        mutableStateMapOf<Int, String>()
+    }
     var expanded by remember(todo.id, ask.askedAt) { mutableStateOf(false) }
     var questionOverflow by remember(todo.id, ask.askedAt, ask.asked) { mutableStateOf(false) }
     var backgroundOverflow by remember(todo.id, ask.askedAt, ask.background) { mutableStateOf(false) }
@@ -180,9 +187,6 @@ internal fun TaskDecisionAnswers(
         effectiveAnswered != null -> 0.65f
         else -> 1f
     }
-    val rowShape = PersonaTheme.shapes.controlShape
-    val wellFill = if (palette.sunken == palette.surface) palette.surfaceStrong else palette.sunken
-    val tapToConfirm = stringResource(R.string.chat_decision_tap_to_confirm)
 
     fun answerDisplayLabel(answer: AskAnswer): String = when (answer) {
         is AskAnswer.Option -> answer.label
@@ -198,12 +202,16 @@ internal fun TaskDecisionAnswers(
         val displayLabel = answerDisplayLabel(answer)
         lastSubmitted = answer to done
         lastSubmittedLabel = displayLabel
-        failure = null; changed = false; declining = false
+        failure = null; changed = false; permissionChanged = false; declining = false
         host.tasks.answerTaskWithDelivery(
             todo = todo,
             answer = answer,
             onError = { err ->
-                if (isRecordedDeliveryRefusal(err)) {
+                if (isExecutionPermissionChanged(err)) {
+                    armed = null
+                    executionOverrides.clear()
+                    permissionChanged = true
+                } else if (isRecordedDeliveryRefusal(err)) {
                     val coded = hubCodedFailure(err)
                     val term = if (!coded?.machineId.isNullOrBlank() && !coded?.sessionId.isNullOrBlank()) {
                         SessionKey(coded!!.machineId!!, coded.sessionId!!)
@@ -266,10 +274,45 @@ internal fun TaskDecisionAnswers(
             },
         )
     }
+    fun executionChoiceFor(index: Int): ExecutionPermissionChoice? {
+        val ep = options.getOrNull(index)?.executionPermission ?: return null
+        return ExecutionPermissionChoice(
+            effectiveMode = ep.mode,
+            source = ep.source,
+            roleLabel = ep.roleLabel?.takeIf(String::isNotBlank) ?: ep.roleHandle?.takeIf(String::isNotBlank),
+            runtimeLine = formatExecutionRuntimeLine(
+                machineName = ep.machine?.takeIf(String::isNotBlank)?.let(host.machineName),
+                host = ep.host,
+                agent = ep.agent,
+                launcher = ep.launcher,
+            ),
+            workspace = ep.workspace?.takeIf(String::isNotBlank),
+            allowedModes = ep.allowedModes,
+            reason = ep.reason,
+            overrideMode = executionOverrides[index],
+            revision = ep.revision,
+            requestedMode = ep.mode,
+            machineName = ep.machine?.takeIf(String::isNotBlank)?.let(host.machineName),
+            launcher = ep.launcher?.takeIf(String::isNotBlank),
+            unverifiedCause = ep.unverifiedCause?.raw, surface = ExecutionPermissionSurface.Decision,
+        )
+    }
     fun choose(index: Int) {
         if (!rowInteractive) return
+        val exec = executionChoiceFor(index)
+        if (exec?.isBlocked == true) return
         if (ask.confirmsOptions && armed != index) { armed = index; return }
-        answer(AskAnswer.Option(options[index].label), DecisionAnswered.Chosen(options[index].label))
+        val option = options[index]
+        val answer = if (exec != null) {
+            AskAnswer.Option(
+                label = option.label,
+                executionMode = exec.selectedMode,
+                executionRevision = exec.revision,
+            )
+        } else {
+            AskAnswer.Option(option.label)
+        }
+        answer(answer, DecisionAnswered.Chosen(option.label))
     }
     // Another way to answer: the task's own page from a list; on that page, the composer routed to the task.
     val other = onOpen ?: { host.tasks.setRoute(host.conversation, todo.id); host.sheet.value = null }
@@ -308,7 +351,10 @@ internal fun TaskDecisionAnswers(
         ) {
             if (onOpen != null) Text(todo.title, style = type.caption, color = palette.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(
-                cardLinkAnnotatedString(ask.asked, inlineCodeStyle = true),
+                cardLinkAnnotatedString(
+                    if (isBlockedOrRefused) ask.asked else ask.structuredQuestion,
+                    inlineCodeStyle = true,
+                ),
                 Modifier.testTag("decision-question"),
                 style = type.bodyStrong,
                 color = palette.ink,
@@ -329,82 +375,28 @@ internal fun TaskDecisionAnswers(
             }
             if (ask.forBriefing) ForBriefingMark()
             TodoCardLinks(ask.links, ask.link)
-            if (!isBlockedOrRefused) {
-                Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.sm)) {
-                    options.forEachIndexed { index, option ->
-                        val isArmed = ask.confirmsOptions && armed == index && effectiveAnswered == null
-                        val rowFill = if (isArmed) palette.accentSoft else wellFill
-                        val rowBorder = if (isArmed) palette.accent else palette.line
-                        val rowBorderWidth = if (isArmed) Tokens.Size.lineMedium else Tokens.Size.line
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = Tokens.MinTouch.android)
-                                .testTag("decision-leads-$index")
-                                .stableAlpha(rowAlpha)
-                                .clip(rowShape)
-                                .background(rowFill)
-                                .border(rowBorderWidth, rowBorder, rowShape)
-                                .clickable(enabled = rowInteractive, role = Role.Button, onClick = haptics.tapped { choose(index) })
-                                .semantics { if (isArmed) stateDescription = tapToConfirm }
-                                .padding(horizontal = Tokens.Space.m, vertical = Tokens.Space.s),
-                            verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs, Alignment.CenterVertically),
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
-                                ExactLinkTouchBounds {
-                                    Text(
-                                        cardLinkAnnotatedString(option.label),
-                                        Modifier.weight(1f, fill = false),
-                                        style = type.callout,
-                                        color = palette.ink,
-                                        maxLines = if (expanded) Int.MAX_VALUE else 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                        onTextLayout = { result -> if (!expanded) optionOverflow[index * 2] = result.hasVisualOverflow },
-                                    )
-                                }
-                                if (index == 0) JTag(stringResource(R.string.chat_decision_recommended))
-                            }
-                            option.leadsTo?.takeIf(String::isNotBlank)?.let {
-                                ExactLinkTouchBounds {
-                                    Text(
-                                        cardLinkAnnotatedString(it),
-                                        style = type.caption,
-                                        color = palette.ink2,
-                                        maxLines = if (expanded) Int.MAX_VALUE else 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                        onTextLayout = { result -> if (!expanded) optionOverflow[index * 2 + 1] = result.hasVisualOverflow },
-                                    )
-                                }
-                            }
-                            if (isArmed) {
-                                Text(tapToConfirm, Modifier.testTag("decision-leads-confirm-$index"), style = type.labelSmall,
-                                    color = palette.accent, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
-                    }
-                }
-            }
-            val fallback = when (val default = ask.fallback) {
-                is AskDefault.TakenAt -> stringResource(R.string.chat_decision_default_at,
-                    LocalizedFormats.format(default.at, LocalizedFormats.MONTH_DAY_TIME, locale))
-                AskDefault.Never -> stringResource(R.string.chat_decision_default_never)
-                null -> null
-            }
-            // what happens when nobody answers, then what waiting costs: one quiet line
-            val cost = ask.costOfWaiting?.takeIf(String::isNotBlank)?.let { stringResource(R.string.chat_decision_cost, it) }
-            val waits = if (fallback != null && cost != null) stringResource(persona.core.designsystem.R.string.designsystem_core_dot_joined, fallback, cost)
-                else fallback ?: cost
-            waits?.let {
-                Text(
-                    it,
-                    Modifier.testTag("decision-default"),
-                    style = type.caption,
-                    color = palette.ink2,
-                    maxLines = if (expanded) Int.MAX_VALUE else 3,
-                    overflow = TextOverflow.Ellipsis,
-                    onTextLayout = { result -> if (!expanded) waitsOverflow = result.hasVisualOverflow },
-                )
-            }
+            DecisionVisualEvidenceSection(
+                todoId = todo.id,
+                evidence = ask.visualEvidence,
+                manager = todo.manager ?: host.manager,
+                todoImages = host.tasks,
+                testTagPrefix = "decision-visual-evidence-${todo.id}",
+            )
+            DecisionOptionRows(
+                ask = ask,
+                options = options,
+                isBlockedOrRefused = isBlockedOrRefused,
+                armedIndex = armed.takeIf { effectiveAnswered == null },
+                expanded = expanded,
+                interactive = rowInteractive,
+                alpha = rowAlpha,
+                haptics = haptics,
+                optionOverflow = optionOverflow,
+                executionOverrides = executionOverrides,
+                executionChoiceFor = { executionChoiceFor(it) },
+                choose = { choose(it) },
+            )
+            DecisionDefaultLine(ask, expanded, onOverflow = { waitsOverflow = it })
             if (hasOverflow || expanded) {
                 JTextButton(
                     text = stringResource(
@@ -423,6 +415,11 @@ internal fun TaskDecisionAnswers(
                     color = palette.danger.text,
                 )
             }
+            if (permissionChanged) JNotice(
+                stringResource(persona.core.designsystem.R.string.designsystem_perm_changed_notice),
+                status = Status.NeedsYou,
+                modifier = Modifier.testTag("decision-perm-changed"),
+            )
             if (changed) Text(stringResource(R.string.chat_tray_accept_changed), style = type.caption, color = palette.cautionText)
             when (val done = effectiveAnswered) {
                 null -> {
@@ -449,54 +446,223 @@ internal fun TaskDecisionAnswers(
                             testTagPrefix = "decision-blocked",
                         )
                     } else {
-                        // a fixed answer given before (it still waits: Persona is to ask again with the background)
-                        if (!ask.response.isNullOrBlank()) Text(stringResource(R.string.chat_decision_responded), style = type.caption, color = palette.ink2,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        DecisionAnswers(
-                            options = options.mapIndexed { index, option ->
-                                JAction(if (armed == index) stringResource(R.string.chat_decision_confirm, option.label) else option.label,
-                                    subtitle = option.leadsTo?.takeIf(String::isNotBlank), enabled = enabled) { choose(index) }
-                            },
-                            other = JAction(stringResource(R.string.chat_decision_other), enabled = enabled, onClick = other),
-                            more = buildList {
-                                askDirection?.let(::add)
-                                ask.fixedResponses.forEach { response ->
-                                    val (label, detail) = when (response) {
-                                        AskResponse.DecideYourself -> R.string.chat_decision_decide_yourself to R.string.chat_decision_decide_yourself_detail
-                                        AskResponse.NotWhatIAsked -> R.string.chat_decision_not_what_i_asked to R.string.chat_decision_not_what_i_asked_detail
-                                        AskResponse.ExplainFirst -> R.string.chat_decision_explain_first to R.string.chat_decision_explain_first_detail
-                                    }
-                                    add(JAction(stringResource(label), subtitle = stringResource(detail), enabled = enabled) {
-                                        answer(AskAnswer.Response(response.code), DecisionAnswered.Responded)
-                                    })
-                                }
-                                // ending the task without an answer stays possible, as before the options (#3038)
-                                add(JAction(stringResource(R.string.chat_tray_finish_now), enabled = enabled, separatorBefore = true) {
-                                    failure = null; changed = false
-                                    host.tasks.finishTaskNow(todo, { failure = operationFeedback(it).text.resolve(resources) }, { changed = true })
-                                })
-                            },
-                            overflowLabel = stringResource(R.string.chat_decision_more), modifier = Modifier.testTag("decision-answers"), busy = sending,
-                        )
-                        DecisionSecondOpinionSection(
-                            todoId = todo.id,
-                            title = todo.title,
+                        DecisionAnswerActions(
+                            todo = todo,
                             ask = ask,
-                            manager = todo.manager ?: host.manager,
-                            reviewApi = host.review,
-                            enabled = enabled && !sending,
+                            options = options,
+                            host = host,
+                            armed = armed,
+                            enabled = enabled,
+                            sending = sending,
+                            executionChoiceFor = { executionChoiceFor(it) },
+                            askDirection = askDirection,
+                            other = other,
+                            choose = { choose(it) },
+                            answer = { given, done -> answer(given, done) },
+                            finishNow = JAction(stringResource(R.string.chat_tray_finish_now), enabled = enabled, separatorBefore = true) {
+                                failure = null; changed = false
+                                host.tasks.finishTaskNow(todo, { failure = operationFeedback(it).text.resolve(resources) }, { changed = true })
+                            },
                         )
-                        if (sending) JSpinner()
                     }
                 }
-                else -> Text(when (done) {
-                    is DecisionAnswered.Chosen -> stringResource(R.string.chat_decision_chosen, done.option)
-                    DecisionAnswered.Pending -> stringResource(persona.core.designsystem.R.string.designsystem_blocked_round_pending_delivery)
-                    DecisionAnswered.RecordedForSupervisor -> stringResource(persona.core.designsystem.R.string.designsystem_blocked_round_handed_to_supervisor)
-                    DecisionAnswered.Responded -> stringResource(R.string.chat_decision_responded)
-                    DecisionAnswered.Handled -> stringResource(R.string.chat_decision_handled)
-                }, Modifier.testTag("decision-done"), style = type.callout, color = palette.ink2, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                else -> DecisionDoneText(done)
             }
         }
     }
+}
+
+/** Each answer as a row that can be pressed, unless the round is blocked; [armedIndex] waits for its second press. */
+@Composable
+private fun DecisionOptionRows(
+    ask: TodoAsk,
+    options: List<TodoDecisionOption>,
+    isBlockedOrRefused: Boolean,
+    armedIndex: Int?,
+    expanded: Boolean,
+    interactive: Boolean,
+    alpha: Float,
+    haptics: (Haptic) -> Unit,
+    optionOverflow: MutableMap<Int, Boolean>,
+    executionOverrides: MutableMap<Int, String>,
+    executionChoiceFor: (Int) -> ExecutionPermissionChoice?,
+    choose: (Int) -> Unit,
+) {
+    val palette = PersonaTheme.palette
+    val type = PersonaTheme.type
+    val rowShape = PersonaTheme.shapes.controlShape
+    val wellFill = if (palette.sunken == palette.surface) palette.surfaceStrong else palette.sunken
+    val tapToConfirm = stringResource(R.string.chat_decision_tap_to_confirm)
+    if (!isBlockedOrRefused) {
+        Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.sm)) {
+            options.forEachIndexed { index, option ->
+                val isArmed = ask.confirmsOptions && armedIndex == index
+                val rowFill = if (isArmed) palette.accentSoft else wellFill
+                val rowBorder = if (isArmed) palette.accent else palette.line
+                val rowBorderWidth = if (isArmed) Tokens.Size.lineMedium else Tokens.Size.line
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = Tokens.MinTouch.android)
+                        .testTag("decision-leads-$index")
+                        .stableAlpha(alpha)
+                        .clip(rowShape)
+                        .background(rowFill)
+                        .border(rowBorderWidth, rowBorder, rowShape)
+                        .clickable(enabled = interactive, role = Role.Button, onClick = haptics.tapped { choose(index) })
+                        .semantics { if (isArmed) stateDescription = tapToConfirm }
+                        .padding(horizontal = Tokens.Space.m, vertical = Tokens.Space.s),
+                    verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs, Alignment.CenterVertically),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
+                        ExactLinkTouchBounds {
+                            Text(
+                                cardLinkAnnotatedString(option.label),
+                                Modifier.weight(1f, fill = false),
+                                style = type.callout,
+                                color = palette.ink,
+                                maxLines = if (expanded || !option.dropsFindings.isNullOrEmpty()) Int.MAX_VALUE else 2,
+                                overflow = TextOverflow.Ellipsis,
+                                onTextLayout = { result -> if (!expanded) optionOverflow[index * 2] = result.hasVisualOverflow },
+                            )
+                        }
+                        if (index == 0) JTag(stringResource(R.string.chat_decision_recommended))
+                    }
+                    option.decisionEffect.takeIf { it.isNotBlank() && option.executionPermission == null }?.let {
+                        ExactLinkTouchBounds {
+                            Text(
+                                cardLinkAnnotatedString(it),
+                                style = type.caption,
+                                color = palette.ink2,
+                                maxLines = if (expanded) Int.MAX_VALUE else 2,
+                                overflow = TextOverflow.Ellipsis,
+                                onTextLayout = { result -> if (!expanded) optionOverflow[index * 2 + 1] = result.hasVisualOverflow },
+                            )
+                        }
+                    }
+                    option.dropsFindings?.takeIf { it.isNotEmpty() }?.let { ids ->
+                        Text(stringResource(R.string.chat_decision_findings_to_drop), style = type.callout, color = palette.ink)
+                        Text(
+                            ids.joinToString("\n"),
+                            Modifier.fillMaxWidth().testTag("decision-drops-$index"),
+                            style = type.caption,
+                            color = palette.ink,
+                        )
+                    }
+                    executionChoiceFor(index)?.let { execChoice ->
+                        ExecutionPermissionBox(
+                            choice = execChoice,
+                            enabled = interactive,
+                            onSelectMode = { mode ->
+                                if (mode.isNullOrBlank()) executionOverrides.remove(index)
+                                else executionOverrides[index] = mode
+                            },
+                            testTagPrefix = "decision-exec-perm-$index",
+                        )
+                    }
+                    if (isArmed) {
+                        Text(tapToConfirm, Modifier.testTag("decision-leads-confirm-$index"), style = type.labelSmall,
+                            color = palette.accent, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** What happens when nobody answers and what waiting costs, on one quiet line. */
+@Composable
+private fun DecisionDefaultLine(ask: TodoAsk, expanded: Boolean, onOverflow: (Boolean) -> Unit) {
+    val locale = LocalizedFormats.locale(LocalContext.current)
+    val fallback = when (val default = ask.fallback) {
+        is AskDefault.TakenAt -> stringResource(R.string.chat_decision_default_at,
+            LocalizedFormats.format(default.at, LocalizedFormats.MONTH_DAY_TIME, locale))
+        AskDefault.Never -> stringResource(R.string.chat_decision_default_never)
+        null -> null
+    }
+    // what happens when nobody answers, then what waiting costs: one quiet line
+    val cost = ask.costOfWaiting?.takeIf(String::isNotBlank)?.let { stringResource(R.string.chat_decision_cost, it) }
+    val waits = if (fallback != null && cost != null) stringResource(persona.core.designsystem.R.string.designsystem_core_dot_joined, fallback, cost)
+        else fallback ?: cost
+    waits?.let {
+        Text(
+            it,
+            Modifier.testTag("decision-default"),
+            style = PersonaTheme.type.caption,
+            color = PersonaTheme.palette.ink2,
+            maxLines = if (expanded) Int.MAX_VALUE else 3,
+            overflow = TextOverflow.Ellipsis,
+            onTextLayout = { result -> if (!expanded) onOverflow(result.hasVisualOverflow) },
+        )
+    }
+}
+
+/** The options as buttons with "Other..." and the menu of fixed answers, then the second opinion. */
+@Composable
+private fun DecisionAnswerActions(
+    todo: Todo,
+    ask: TodoAsk,
+    options: List<TodoDecisionOption>,
+    host: AssistantTaskHost,
+    armed: Int?,
+    enabled: Boolean,
+    sending: Boolean,
+    executionChoiceFor: (Int) -> ExecutionPermissionChoice?,
+    askDirection: JAction?,
+    other: () -> Unit,
+    choose: (Int) -> Unit,
+    answer: (AskAnswer, DecisionAnswered) -> Unit,
+    finishNow: JAction,
+) {
+    // a fixed answer given before (it still waits: Persona is to ask again with the background)
+    if (!ask.response.isNullOrBlank()) Text(stringResource(R.string.chat_decision_responded), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2,
+        maxLines = 1, overflow = TextOverflow.Ellipsis)
+    DecisionAnswers(
+        options = options.mapIndexed { index, option ->
+            val exec = executionChoiceFor(index)
+            JAction(
+                if (armed == index) stringResource(R.string.chat_decision_confirm, option.label) else option.label,
+                subtitle = if (option.executionPermission == null) option.decisionEffect.takeIf(String::isNotBlank) else null,
+                enabled = enabled && exec?.isBlocked != true,
+            ) { choose(index) }
+        },
+        other = JAction(stringResource(R.string.chat_decision_other), enabled = enabled, onClick = other),
+        more = buildList {
+            askDirection?.let(::add)
+            ask.fixedResponses.forEach { response ->
+                val (label, detail) = when (response) {
+                    AskResponse.DecideYourself -> R.string.chat_decision_decide_yourself to R.string.chat_decision_decide_yourself_detail
+                    AskResponse.NotWhatIAsked -> R.string.chat_decision_not_what_i_asked to R.string.chat_decision_not_what_i_asked_detail
+                    AskResponse.ExplainFirst -> R.string.chat_decision_explain_first to R.string.chat_decision_explain_first_detail
+                }
+                add(JAction(stringResource(label), subtitle = stringResource(detail), enabled = enabled) {
+                    answer(AskAnswer.Response(response.code), DecisionAnswered.Responded)
+                })
+            }
+            // ending the task without an answer stays possible, as before the options (#3038)
+            add(finishNow)
+        },
+        overflowLabel = stringResource(R.string.chat_decision_more), modifier = Modifier.testTag("decision-answers"), busy = sending,
+    )
+    DecisionSecondOpinionSection(
+        todoId = todo.id,
+        title = todo.title,
+        ask = ask,
+        manager = todo.manager ?: host.manager,
+        reviewApi = host.review,
+        enabled = enabled && !sending,
+    )
+    if (sending) JSpinner()
+}
+
+/** How the round ended, in place of its answers. */
+@Composable
+private fun DecisionDoneText(done: DecisionAnswered) {
+    Text(when (done) {
+        is DecisionAnswered.Chosen -> stringResource(R.string.chat_decision_chosen, done.option)
+        DecisionAnswered.Pending -> stringResource(persona.core.designsystem.R.string.designsystem_blocked_round_pending_delivery)
+        DecisionAnswered.RecordedForSupervisor -> stringResource(persona.core.designsystem.R.string.designsystem_blocked_round_handed_to_supervisor)
+        DecisionAnswered.Responded -> stringResource(R.string.chat_decision_responded)
+        DecisionAnswered.Handled -> stringResource(R.string.chat_decision_handled)
+    }, Modifier.testTag("decision-done"), style = PersonaTheme.type.callout, color = PersonaTheme.palette.ink2, maxLines = 2, overflow = TextOverflow.Ellipsis)
 }

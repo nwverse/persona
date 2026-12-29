@@ -41,9 +41,7 @@ nonisolated enum RemindersImport {
         var cal = calendar
         if let zone = c.timeZone { cal.timeZone = zone }
         guard let date = cal.date(from: c) else { return (nil, nil) }
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime]
-        return (f.string(from: date), nil)
+        return (JSON.formatISO8601(date), nil)
     }
 
     /// What the hub takes in one request (`importBatchMax`, server/internal/assistant/todo_imports.go).
@@ -60,9 +58,7 @@ nonisolated enum RemindersImport {
 
     /// A stable hash of the batches (FNV-1a over their JSON), to tell whether they changed since they were last sent.
     static func hash(_ batches: [Batch]) -> String {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        guard let data = try? encoder.encode(batches) else { return "" }
+        guard let data = try? JSON.sortedEncoder.encode(batches) else { return "" }
         var h: UInt64 = 0xcbf2_9ce4_8422_2325
         for byte in data {
             h ^= UInt64(byte)
@@ -73,10 +69,10 @@ nonisolated enum RemindersImport {
 
     static var isEnabled: Bool { UserDefaults.standard.bool(forKey: enabledKey) }
 
-    /// Sends one batch through the personal-todos module route (#34278); a Hub without it takes the legacy reminders
-    /// route.
+    /// Sends one batch through the personal-todos module route (#34278); a Hub without the module system takes the
+    /// legacy route, while an explicitly switched-off module refuses without falling back.
     static func send(_ batch: Batch, api: APIClient) async throws {
-        _ = try await TaskRouteFallback.write(canonical: api.personalTodosModule) {
+        _ = try await TaskRouteFallback.personalWrite(api: api) {
             try await api.post("/api/v1/modules/personal-todos/import/reminders", body: batch)
         } legacy: {
             try await api.post("/api/v1/todos/import/reminders", body: batch)

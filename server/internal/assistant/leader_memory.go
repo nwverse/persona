@@ -24,18 +24,14 @@ const (
 	leaderDecisionsMaxCount = 12
 )
 
-// withLeaderMemory appends a leader conversation's bound-project extension memory and active scoped user decisions
+// withLeaderMemoryWith appends a leader conversation's bound-project extension memory and active scoped user decisions
 // to its snapshot. Because the node sends full snapshot sections on start, resume, and after compaction (and only
 // changed sections between turns), leaders deterministically receive these blocks without restarting their process.
-func (s *Service) withLeaderMemory(ctx context.Context, machine, session, snapshot string) string {
-	return s.withLeaderMemoryWith(ctx, machine, session, snapshot, nil)
-}
-
 func (s *Service) withLeaderMemoryWith(ctx context.Context, machine, session, snapshot string, dedup *memrecall.TurnDedup) string {
 	if !s.supervisionRoleOf(ctx, session).IsLeader() {
 		return snapshot
 	}
-	snapshot = appendSnapshotSection(snapshot, s.leaderRulebooksSectionWith(ctx, machine, session, dedup))
+	snapshot = appendSnapshotSection(snapshot, s.rulebooks().LeaderSection(ctx, machine, session, dedup, s.ownersPersonal, normalizeMemoryLine))
 	if !s.ownersPersonal(ctx, machine, session) {
 		return snapshot
 	}
@@ -79,78 +75,18 @@ func (s *Service) leaderProjectMemoryEntriesWith(ctx context.Context, machine, s
 	defer func() { s.journalMemory(ctx, session, "leader", "leader_project", delivered, slug) }()
 	f := assembleFor{}
 	s.checkMemoryApplicability(ctx, &f, session, "leader", slug)
-	left := leaderProjectMemoryMax
-	seenNorm := map[string]bool{}
-	addLine := func(source, raw string, whole ...bool) bool {
-		line := oneLine(prompts.ContextBody(raw))
-		if line == "" || left <= 0 {
-			return false
-		}
-		norm := normalizeMemoryLine(line)
-		if norm == "" || seenNorm[norm] {
-			return false
-		}
-		if len(line) > left {
-			if len(whole) > 0 && whole[0] || left < 32 {
-				return false
-			}
-			line = clipUTF8Bytes(line, left)
-			if line == "" {
-				return false
-			}
-		}
-		seenNorm[norm] = true
-		left -= len(line)
-		entries = append(entries, prompts.RecoveryEntry{Source: source, Text: line})
-		return true
-	}
-
-	// 1. Extension prompts/projects blocks.
-	if extBlocks := s.projectExtensionContext(ctx, []string{slug})[slug]; len(extBlocks) > 0 {
-		for _, blk := range extBlocks {
-			src := "project/" + slug + "/extension"
-			if blk.Name != "" {
-				src += "/" + blk.Name
-			}
-			for _, ln := range strings.Split(strings.ReplaceAll(blk.Text, "\r\n", "\n"), "\n") {
-				ln = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ln), "- "))
-				if ln == "" {
-					continue
-				}
-				if addLine(src, ln) {
-					dedup.Add("", normalizeMemoryLine(ln))
-				}
-				if left == 0 {
-					return name, entries
-				}
-			}
-		}
-	}
-
-	// 2. memory_sources entries bound to this project via unified memrecall.EntryProjectMatch.
 	b := s.cachedExtensionMemoryBatch(ctx)
-	if len(b.Entries) == 0 || left <= 0 {
-		return name, entries
-	}
 	checkDedup := dedup
 	if checkDedup == nil {
 		checkDedup = s.standingTurnDedup(ctx, machine, session, b)
 	}
-	visible := s.nonSensitiveExtensionEntries(ctx, session, b, f)
-	for _, entry := range memoryapp.ProjectHits(visible, slug, name, checkDedup, normalizeMemoryLine) {
-		e := entry.Assistant(f.MemoryLang)
-		text := e.Text
-		if f.MemoryCheck {
-			text += entry.Provenance(f.MemoryPlace, f.MemoryMain, f.MemoryLang)
-		}
-		if addLine("project/"+slug+"/memory/"+entry.ID(), text, f.MemoryCheck) {
-			dedup.Add(string(e.ID), normalizeMemoryLine(e.Text))
-			delivered = append(delivered, proto.AssistantEntry{ID: e.ID, MemoryExtension: e.MemoryExtension})
-		}
-		if left == 0 {
-			break
-		}
+	var tail func(memoryapp.Entry) string
+	if f.MemoryCheck {
+		tail = func(e memoryapp.Entry) string { return e.Provenance(f.MemoryPlace, f.MemoryMain, f.MemoryLang) }
 	}
+	blocks := s.projectExtensionContext(ctx, []string{slug})[slug]
+	visible := s.nonSensitiveExtensionEntries(ctx, session, b, f)
+	entries, delivered = memoryapp.LeaderProjectEntries(slug, name, f.MemoryLang, leaderProjectMemoryMax, blocks, visible, checkDedup, normalizeMemoryLine, tail)
 	return name, entries
 }
 

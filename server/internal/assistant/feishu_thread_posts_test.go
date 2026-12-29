@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -312,15 +314,6 @@ func TestThreadPostsNeedsYouNotHiddenByAnotherTopicsRun(t *testing.T) {
 
 // An agent with no name is "an agent", not two spaces: a bare directory mark is no name (the line's wording is the lark
 // module's, TestThreadPostTextWithoutAnAgentName there).
-func TestThreadNameOfAnAgentWithoutOne(t *testing.T) {
-	needsLarkLayer(t) // the chat is the lark module's
-	for _, name := range []string{"", ".", "/", "  "} {
-		if got := threadName(name); got != "" {
-			t.Fatalf("threadName(%q) = %q", name, got)
-		}
-	}
-}
-
 // A card asked in the topic itself (its run was asked there) is right there already: no line about it. One of an agent
 // whose todo has no thread is not said anywhere.
 func TestThreadPostsNoLineForACardInTheTopicItself(t *testing.T) {
@@ -484,10 +477,7 @@ func TestThreadPostsTodoAcceptedOrClosed(t *testing.T) {
 
 	// Accepted on the "Please verify" card (the todo stays open).
 	id := e.bound("验收", "omt_acc")
-	e.s.accept.mu.Lock()
-	e.s.loadAcceptLocked(ctx)
-	e.s.accept.asks[id] = &acceptAsk{MessageID: "om_card", Messages: []string{"om_card"}, AskedAt: time.Now()}
-	e.s.accept.mu.Unlock()
+	acceptancetest.Put(e.s.accept, id, acceptance.Ask{MessageID: "om_card", Messages: []string{"om_card"}, AskedAt: time.Now()})
 	if !e.s.accepted(ctx, id, "") {
 		t.Fatal("not accepted")
 	}
@@ -526,10 +516,7 @@ func TestThreadPostsAcceptedThenDoneIsOneLine(t *testing.T) {
 	ctx := context.Background()
 	e := newPostEnv(t)
 	id := e.bound("验收", testThread)
-	e.s.accept.mu.Lock()
-	e.s.loadAcceptLocked(ctx)
-	e.s.accept.asks[id] = &acceptAsk{MessageID: "om_card", Messages: []string{"om_card"}, AskedAt: time.Now()}
-	e.s.accept.mu.Unlock()
+	acceptancetest.Put(e.s.accept, id, acceptance.Ask{MessageID: "om_card", Messages: []string{"om_card"}, AskedAt: time.Now()})
 	e.s.accepted(ctx, id, "")
 	e.must("PATCH", "/api/v1/todos/"+id, `{"done":true}`)
 	e.clk.advance(threadPostSettle)

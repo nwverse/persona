@@ -27,6 +27,17 @@ var (
 	ErrBadDoc       = kbwire.ErrBadDoc
 )
 
+// RememberTag marks the owner's explicit memory_remember documents. Other document writers keep their own ownership;
+// this tag only lets the remember tool recognize revisions it may safely update and publish.
+const RememberTag = "memory-remember"
+
+var RememberTags = []string{RememberTag}
+
+// IsUserRemember reports whether item is an explicit owner remember written through PutUserDoc.
+func IsUserRemember(item *Item) bool {
+	return item != nil && item.Writer != nil && item.Writer.By == UserWriter && slices.Contains(item.Tags, RememberTag)
+}
+
 func badDoc(format string, args ...any) error {
 	return fmt.Errorf("%w: "+format, append([]any{ErrBadDoc}, args...)...)
 }
@@ -93,11 +104,12 @@ func (e *Engine) PutDoc(w DocWrite, writer, source string, now time.Time) (DocWr
 			Sensitive:  it.Sensitive,
 			Category:   it.Category,
 			ModifiedAt: it.ModifiedAt,
-		}, nil
+		}, st.publishPrivateSummary(KindDoc, id)
 	}
 	if !exists {
 		it = &Item{Kind: KindDoc, ID: id, Seen: now}
 	}
+	restrict := exists && norm.Sensitive && (!it.Sensitive || it.Category != norm.Category)
 	it.Source = source
 	it.Title = norm.Title
 	it.Summary = norm.Summary
@@ -125,27 +137,35 @@ func (e *Engine) PutDoc(w DocWrite, writer, source string, now time.Time) (DocWr
 	it.Locked = true
 	it.TaggedAt = now
 
+	itemRef := KindDoc + "/" + id
 	var linked []string
 	for _, slug := range norm.Projects {
-		if !slices.Contains(it.Excluded["projects"], slug) {
-			linked = append(linked, slug)
+		if taggingExcludes(&it.Tagging, "projects", slug) {
+			continue
 		}
+		p, ok := st.Project(slug)
+		if !ok || !p.Live() || taggingExcludes(&p.Tagging, "items", itemRef) {
+			continue
+		}
+		linked = append(linked, p.Slug)
 	}
 	it.Projects = addUnique(it.Projects, linked...)
 
 	if err := st.putEntity(KindDoc, id, it, &it.Tagging, true); err != nil {
 		return DocWriteResult{ID: norm.ID}, err
 	}
+	// Changed files are read directly until the incremental index catches up.
+	// A tighter visibility policy must also discard the prior physical entry.
+	if restrict {
+		st.SearchIndexPurge()
+	}
 	for _, slug := range linked {
-		if p, ok := st.Project(slug); ok && !slices.Contains(p.Items, KindDoc+"/"+id) {
-			p.Items = addUnique(p.Items, KindDoc+"/"+id)
+		if p, ok := st.Project(slug); ok && p.Live() && !taggingExcludes(&p.Tagging, "items", itemRef) && !slices.Contains(p.Items, itemRef) {
+			p.Items = addUnique(p.Items, itemRef)
 			if err := st.putEntity(KindProject, p.Slug, p, &p.Tagging, false); err != nil {
 				return DocWriteResult{ID: norm.ID}, err
 			}
 		}
-	}
-	if exists {
-		st.SearchIndexPurge()
 	}
 	e.index(KindDoc, id, it.Title, it.Tagging, it.Note, it.At)
 	return DocWriteResult{
@@ -155,7 +175,7 @@ func (e *Engine) PutDoc(w DocWrite, writer, source string, now time.Time) (DocWr
 		Sensitive:  it.Sensitive,
 		Category:   it.Category,
 		ModifiedAt: it.ModifiedAt,
-	}, nil
+	}, st.publishPrivateSummary(KindDoc, id)
 }
 
 func revisionOf(it *Item) int64 {
@@ -225,11 +245,9 @@ func (e *Engine) checkDocWrite(w DocWrite) (normalizedDocWrite, error) {
 	}
 	var projects []string
 	for _, slug := range w.Projects {
-		p, found := e.Store.Project(slug)
+		p, found := e.placedProject(slug)
 		if !found {
-			if p = e.FindProject(slug); p == nil {
-				return normalizedDocWrite{}, badDoc("no project %q", slug)
-			}
+			return normalizedDocWrite{}, badDoc("no project %q", slug)
 		}
 		projects = append(projects, p.Slug)
 	}

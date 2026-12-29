@@ -202,6 +202,7 @@ export interface UrgentCallCardInput {
   readonly question: string;
   readonly options: readonly string[];
   readonly summary: string;
+  readonly createdAt?: string;
 }
 
 export interface UrgentCallPendingDecision {
@@ -219,6 +220,9 @@ export interface UrgentCallStateBody {
   readonly transcript?: string;
 }
 
+export type UrgentTurnReceipt = 'delivered' | 'held' | 'failed' | 'settled' | 'unknown';
+export type UrgentTurnState = 'ready' | 'submitting' | 'held' | 'failed' | 'settled' | 'unknown';
+
 export interface UrgentCallTurnOutcome {
   readonly kind: 'confirm_needed' | 'resolved' | 'cancelled' | 'forward_text' | 'hang_up' | 'screen_only' | 'noop';
   readonly prompt: string;
@@ -226,6 +230,7 @@ export interface UrgentCallTurnOutcome {
   readonly resolvedCardId: string;
   readonly resolution?: Record<string, Object>;
   readonly resolvedSaid: string;
+  readonly replyText?: string;
 }
 
 const VALID_REPORT_STATES: readonly string[] = ['answered', 'declined', 'missed', 'ended', 'seen'];
@@ -237,8 +242,8 @@ const CONFIRM_WORDS: readonly string[] = [
   '確認', 'はい' // i18n-ignore
 ];
 const CANCEL_WORDS: readonly string[] = [
-  '不对', '不是', '取消', '重新', '不要', // i18n-ignore
-  'cancel', 'no', 'wrong', // i18n-ignore
+  '不对', '不是', '取消', '重新', '不要', '不确认', '别确认', // i18n-ignore
+  'cancel', 'no', 'wrong', "don't", 'do not', 'not confirm', 'not correct', // i18n-ignore
   'いいえ', '違う', 'キャンセル' // i18n-ignore
 ];
 const ALLOW_WORDS: readonly string[] = [
@@ -248,7 +253,7 @@ const ALLOW_WORDS: readonly string[] = [
 ];
 const DENY_WORDS: readonly string[] = [
   '不批准', '不同意', '不允许', '拒绝', '不行', // i18n-ignore
-  'deny', 'reject', "don't", // i18n-ignore
+  'deny', 'reject', "don't", 'do not', // i18n-ignore
   '却下', '拒否', 'だめ' // i18n-ignore
 ];
 const HANG_UP_WORDS: readonly string[] = [
@@ -461,6 +466,7 @@ export function launchOutboundCall(opts: OutboundCallLaunchOptions): Promise<Out
       resolve(mode);
     };
     timer = schedule(() => finish('walkie_talkie'), fallbackMs);
+    abortHandle.onAbort((): void => { finish('walkie_talkie'); });
     try {
       opts.requestRealtime(opts.machineId, opts.conversationId, {
         callId: opts.callId,
@@ -596,7 +602,7 @@ function escapeRegex(text: string): string {
 }
 
 export function urgentSpeechMatchesAny(said: string, words: readonly string[]): boolean {
-  const lower = (said || '').toLowerCase();
+  const lower = (said || '').toLowerCase().replace(/[\u2018\u2019\u02bc]/g, "'");
   const norm = normalizeUrgentSpeech(said);
   if (!norm) return false;
   for (const word of words) {
@@ -676,15 +682,69 @@ export function isStrictConfirmUtterance(said: string): boolean {
   return STRICT_CONFIRM_WORDS.includes(cleaned);
 }
 
+function parseGoDurationMs(raw: string): number {
+  if (!raw) return -1;
+  let idx = 0;
+  let totalMs = 0;
+  while (idx < raw.length) {
+    const rest = raw.slice(idx);
+    const match = /^(\d+(?:\.\d*)?|\.\d+)(ns|us|ms|s|m|h)/.exec(rest);
+    if (!match) return -1;
+    const value = Number(match[1]);
+    if (!Number.isFinite(value)) return -1;
+    const unit = match[2];
+    const scale =
+      unit === 'ns' ? 1e-6 :
+      unit === 'us' ? 1e-3 :
+      unit === 'ms' ? 1 :
+      unit === 's' ? 1000 :
+      unit === 'm' ? 60000 :
+      3600000;
+    totalMs += value * scale;
+    idx += match[0].length;
+  }
+  return totalMs;
+}
+
+function validGoTestFlagValue(name: string, val: string): boolean {
+  if (!val || /[\\/\x00\n\r]/.test(val) || val.includes('..')) return false;
+  if (name === '-count') {
+    if (!/^\d+$/.test(val)) return false;
+    const n = Number(val);
+    return Number.isInteger(n) && n >= 1 && n <= 100;
+  }
+  if (name === '-timeout') {
+    const ms = parseGoDurationMs(val);
+    return ms > 0 && ms <= 3600000;
+  }
+  if (name === '-run') {
+    return !val.startsWith('-');
+  }
+  return false;
+}
+
+function isSafeGoTestPackageArg(pkg: string): boolean {
+  if (pkg === '.' || pkg === './...') return true;
+  if (!pkg.startsWith('./')) return false;
+  const rest = pkg.slice(2);
+  if (!rest || /[\\\x00\n\r]/.test(rest)) return false;
+  const segments = rest.split('/');
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (seg !== '...' && (seg === '' || seg.startsWith('.'))) return false;
+  }
+  return true;
+}
+
 /**
  * Validates whether a permission summary describes a whitelisted read/local-test command eligible
- * for medium-risk voice confirmation (mirrors `server/internal/modules/voice/call_approval.go`):
+ * for medium-risk voice confirmation (mirrors `server/internal/modules/voice/outbound_call.go`):
  * zero-arg `npm test`, `make test`, `cargo test`, or in-workspace `go test` with safe flags only.
  */
 export function isWhitelistedLocalTestCommand(summary: string): boolean {
   const trimmed = (summary || '').trim();
   if (!trimmed || trimmed.length > 260) return false;
-  if (/[;|&$`><\r\n\\]/.test(trimmed)) return false;
+  if (!/^[A-Za-z0-9 ._/=:-]+$/.test(trimmed)) return false;
   const normalized = trimmed.replace(/\s+/g, ' ');
   if (normalized === 'npm test' || normalized === 'make test' || normalized === 'cargo test') {
     return true;
@@ -693,15 +753,12 @@ export function isWhitelistedLocalTestCommand(summary: string): boolean {
   if (tokens.length < 2 || tokens[0] !== 'go' || tokens[1] !== 'test') return false;
   for (let i = 2; i < tokens.length; i++) {
     const tok = tokens[i];
-    if (!tok || /(^|[\\/])\.\.([\\/]|$)/.test(tok) || tok.startsWith('/') || tok.startsWith('~')) return false;
+    if (!tok || tok.startsWith('--')) return false;
     if (tok.startsWith('-')) {
       const eqIdx = tok.indexOf('=');
       const flagName = eqIdx >= 0 ? tok.slice(0, eqIdx) : tok;
       if (SAFE_GO_TEST_BOOL_FLAGS.includes(flagName)) {
-        if (eqIdx >= 0) {
-          const val = tok.slice(eqIdx + 1);
-          if (val !== 'true' && val !== 'false') return false;
-        }
+        if (eqIdx >= 0) return false;
         continue;
       }
       if (SAFE_GO_TEST_VALUE_FLAGS.includes(flagName)) {
@@ -712,11 +769,12 @@ export function isWhitelistedLocalTestCommand(summary: string): boolean {
           if (i + 1 >= tokens.length) return false;
           val = tokens[++i];
         }
-        if (!val || val.includes('/') || /(^|[\\/])\.\.([\\/]|$)/.test(val)) return false;
+        if (!validGoTestFlagValue(flagName, val)) return false;
         continue;
       }
       return false;
     }
+    if (!isSafeGoTestPackageArg(tok)) return false;
   }
   return true;
 }
@@ -777,8 +835,18 @@ export class UrgentCallStateMachine {
   held: boolean = false;
   answeredAtMs: number = 0;
   outcome: string = '';
+  turnState: UrgentTurnState = 'ready';
+  private awaiting: UrgentCallTurnOutcome | undefined = undefined;
   threeTierPolicy: boolean = false;
   private nextLineId: number = 1;
+  private endedElapsedSec: number = -1;
+
+  private isAnsweredPhase(): boolean {
+    return this.phase === 'connecting' ||
+      this.phase === 'speaking' ||
+      this.phase === 'listening' ||
+      this.phase === 'confirming';
+  }
 
   setThreeTierPolicy(enabled: boolean): void {
     this.threeTierPolicy = enabled;
@@ -787,28 +855,60 @@ export class UrgentCallStateMachine {
   startRinging(info: UrgentCallInfo): void {
     this.info = info;
     this.phase = 'ringing';
+    this.card = undefined;
     this.pending = undefined;
     this.lines = [];
     this.muted = false;
     this.held = false;
     this.answeredAtMs = 0;
     this.outcome = '';
+    this.awaiting = undefined;
+    this.turnState = 'ready';
     this.threeTierPolicy = !!info.context_packet;
     this.nextLineId = 1;
+    this.endedElapsedSec = -1;
   }
 
   attachCard(card: UrgentCallCardInput | undefined): void {
-    this.card = card && card.answerableHere ? card : undefined;
+    if (this.phase === 'ended') {
+      this.card = undefined;
+      this.pending = undefined;
+      return;
+    }
+    const nextCard = card && card.answerableHere ? card : undefined;
+    const sameOptions = !!nextCard &&
+      !!this.card &&
+      nextCard.options.length === this.card.options.length &&
+      nextCard.options.every((opt: string, idx: number) => opt === this.card!.options[idx]);
+    const sameCard = !!nextCard &&
+      !!this.card &&
+      nextCard.id === this.card.id &&
+      nextCard.kind === this.card.kind &&
+      nextCard.createdAt === this.card.createdAt &&
+      nextCard.summary === this.card.summary &&
+      nextCard.question === this.card.question &&
+      sameOptions;
+    if (!sameCard && this.awaiting?.kind === 'resolved') {
+      this.awaiting = undefined;
+      this.turnState = 'unknown';
+    }
+    this.card = nextCard;
+    if (!sameCard && this.pending) {
+      this.pending = undefined;
+      if (this.phase === 'confirming') {
+        this.phase = 'listening';
+      }
+    }
   }
 
   answer(nowMs: number): void {
-    if (this.phase === 'ended') return;
-    this.answeredAtMs = nowMs;
+    if (this.phase !== 'ringing') return;
+    this.answeredAtMs = Number.isFinite(nowMs) && nowMs > 0 ? nowMs : 0;
     this.phase = 'connecting';
   }
 
   beginSpeaking(text: string): void {
-    if (this.phase === 'ended') return;
+    if (!this.isAnsweredPhase()) return;
     // Preserve `'confirming'` while reading back a pending decision so the UI and confirm gate stay aligned.
     if (!this.pending) {
       this.phase = 'speaking';
@@ -817,12 +917,12 @@ export class UrgentCallStateMachine {
   }
 
   finishSpeaking(): void {
-    if (this.phase === 'ended') return;
+    if (!this.isAnsweredPhase()) return;
     this.phase = this.pending ? 'confirming' : 'listening';
   }
 
   beginListening(): void {
-    if (this.phase === 'ended') return;
+    if (!this.isAnsweredPhase()) return;
     this.phase = this.pending ? 'confirming' : 'listening';
   }
 
@@ -840,11 +940,43 @@ export class UrgentCallStateMachine {
     return line;
   }
 
+  canSubmitTurn(): boolean {
+    return this.isAnsweredPhase() && !this.awaiting && this.turnState !== 'unknown';
+  }
+
+  // A read-back confirms the owner's intent. Only the Hub's receipt commits the call outcome.
+  private stageTurn(turn: UrgentCallTurnOutcome): UrgentCallTurnOutcome {
+    this.awaiting = turn;
+    this.turnState = 'submitting';
+    return turn;
+  }
+
+  awaitingTurn(turn: UrgentCallTurnOutcome): boolean {
+    return this.awaiting === turn && this.isAnsweredPhase();
+  }
+
+  settleTurn(turn: UrgentCallTurnOutcome, receipt: UrgentTurnReceipt): boolean {
+    if (!this.awaitingTurn(turn)) return false;
+    this.awaiting = undefined;
+    this.turnState = receipt === 'delivered' ? 'ready' : receipt;
+    if (turn.kind === 'resolved') {
+      if (receipt === 'delivered') this.outcome = turn.resolvedSaid;
+      if (receipt === 'delivered' || receipt === 'settled') this.card = undefined;
+    } else if (receipt === 'delivered' && !this.outcome) {
+      this.outcome = turn.forwardedText;
+    }
+    return true;
+  }
+
   /**
    * Builds a pending decision and transitions into mandatory `confirming` phase.
    * Never resolves immediately — requires an explicit `confirm` read-back step.
    */
   offerDecision(reply: UrgentCallReply, fromTap: boolean = false): UrgentCallTurnOutcome {
+    if (!this.canSubmitTurn()) {
+      this.pending = undefined;
+      return { kind: 'noop', prompt: '', forwardedText: '', resolvedCardId: '', resolvedSaid: '' };
+    }
     const card = this.card;
     if (!card || !card.answerableHere) {
       this.pending = undefined;
@@ -905,6 +1037,7 @@ export class UrgentCallStateMachine {
       return { kind: 'noop', prompt: '', forwardedText: '', resolvedCardId: '', resolvedSaid: '' };
     }
     this.pending = pending;
+    this.turnState = 'ready';
     this.phase = 'confirming';
     return {
       kind: 'confirm_needed',
@@ -919,15 +1052,29 @@ export class UrgentCallStateMachine {
    * Handles read-back confirmation (either spoken text or explicit Confirm/Cancel tap).
    */
   handleReadBack(said: string, explicitConfirm?: boolean): UrgentCallTurnOutcome {
-    const pending = this.pending;
-    const card = this.card;
-    if (!pending || !card || !card.answerableHere) {
+    if (!this.canSubmitTurn()) {
       this.pending = undefined;
-      this.phase = 'listening';
       return { kind: 'noop', prompt: '', forwardedText: '', resolvedCardId: '', resolvedSaid: '' };
     }
-    const strictMedium = this.threeTierPolicy && explicitConfirm === undefined &&
-      classifyUrgentApprovalTier(card) === 'medium';
+    const pending = this.pending;
+    const card = this.card;
+    if (!pending || !card || !card.answerableHere || pending.cardId !== card.id || pending.cardKind !== card.kind) {
+      this.pending = undefined;
+      if (this.phase === 'confirming') {
+        this.phase = 'listening';
+      }
+      return { kind: 'noop', prompt: '', forwardedText: '', resolvedCardId: '', resolvedSaid: '' };
+    }
+    const tier = classifyUrgentApprovalTier(card);
+    if (this.threeTierPolicy && explicitConfirm === undefined && tier === 'high') {
+      if (urgentSpeechMatchesAny(said, CANCEL_WORDS)) {
+        this.pending = undefined;
+        this.phase = 'listening';
+        return { kind: 'cancelled', prompt: '', forwardedText: '', resolvedCardId: '', resolvedSaid: '' };
+      }
+      return { kind: 'screen_only', prompt: card.summary || card.question, forwardedText: '', resolvedCardId: '', resolvedSaid: '' };
+    }
+    const strictMedium = this.threeTierPolicy && explicitConfirm === undefined && tier === 'medium';
     const decision = explicitConfirm === true
       ? 'confirm'
       : explicitConfirm === false
@@ -940,17 +1087,16 @@ export class UrgentCallStateMachine {
       this.phase = 'listening';
       return { kind: 'cancelled', prompt: '', forwardedText: '', resolvedCardId: '', resolvedSaid: '' };
     }
-    this.outcome = pending.said;
-    this.card = undefined;
     this.phase = 'listening';
-    return {
+    return this.stageTurn({
       kind: 'resolved',
       prompt: '',
       forwardedText: '',
       resolvedCardId: pending.cardId,
       resolution: pending.resolution,
-      resolvedSaid: pending.said
-    };
+      resolvedSaid: pending.said,
+      replyText: pending.actionKind === 'words' ? pending.said : ''
+    });
   }
 
   /**
@@ -958,7 +1104,7 @@ export class UrgentCallStateMachine {
    */
   handleOwnerTurn(said: string): UrgentCallTurnOutcome {
     const trimmed = (said || '').trim();
-    if (!trimmed || this.phase === 'ended') {
+    if (!trimmed || !this.canSubmitTurn()) {
       return { kind: 'noop', prompt: '', forwardedText: '', resolvedCardId: '', resolvedSaid: '' };
     }
     this.addLine('owner', trimmed);
@@ -971,8 +1117,7 @@ export class UrgentCallStateMachine {
       if (reply.kind === 'hang_up') {
         return { kind: 'hang_up', prompt: '', forwardedText: '', resolvedCardId: '', resolvedSaid: '' };
       }
-      if (!this.outcome) this.outcome = trimmed;
-      return { kind: 'forward_text', prompt: '', forwardedText: trimmed, resolvedCardId: '', resolvedSaid: '' };
+      return this.stageTurn({ kind: 'forward_text', prompt: '', forwardedText: trimmed, resolvedCardId: '', resolvedSaid: '' });
     }
     const approval = card.kind === 'permission' || card.kind === 'plan';
     const reply = classifyUrgentCallAnswer(trimmed, card.options, approval);
@@ -983,8 +1128,7 @@ export class UrgentCallStateMachine {
     if (offered.kind === 'confirm_needed' || offered.kind === 'screen_only') {
       return offered;
     }
-    if (!this.outcome) this.outcome = trimmed;
-    return { kind: 'forward_text', prompt: '', forwardedText: trimmed, resolvedCardId: '', resolvedSaid: '' };
+    return this.stageTurn({ kind: 'forward_text', prompt: '', forwardedText: trimmed, resolvedCardId: '', resolvedSaid: '' });
   }
 
   formatTranscript(youLabel: string = 'You'): string {
@@ -994,11 +1138,18 @@ export class UrgentCallStateMachine {
   }
 
   end(nowMs: number, youLabel: string = 'You'): Record<string, Object> {
-    this.phase = 'ended';
-    this.pending = undefined;
-    const elapsedSec = this.answeredAtMs > 0
-      ? Math.max(0, Math.floor((nowMs - this.answeredAtMs) / 1000))
-      : 0;
+    if (this.phase !== 'ended') {
+      this.phase = 'ended';
+      this.awaiting = undefined;
+      this.turnState = 'ready';
+      this.card = undefined;
+      this.pending = undefined;
+      const safeNow = Number.isFinite(nowMs) ? nowMs : this.answeredAtMs;
+      this.endedElapsedSec = this.answeredAtMs > 0
+        ? Math.max(0, Math.floor((safeNow - this.answeredAtMs) / 1000))
+        : 0;
+    }
+    const elapsedSec = this.endedElapsedSec >= 0 ? this.endedElapsedSec : 0;
     return buildUrgentCallStateBody(
       'ended',
       elapsedSec,

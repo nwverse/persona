@@ -116,10 +116,17 @@ internal fun TaskOwnerDecision(
                 }
             }
             TodoCardLinks(ask.links, ask.link)
+            DecisionVisualEvidenceSection(
+                todoId = todo.id,
+                evidence = ask.visualEvidence,
+                manager = todo.manager ?: host.manager,
+                todoImages = host.tasks,
+                testTagPrefix = "owner-decision-visual-evidence-${todo.id}",
+            )
             if (recheckWaiting) {
                 AcceptanceRecheckStatus(recheck = recheck, todoId = todo.id)
             }
-            if (ask.askedAt.isNotBlank() && (ask.outcome != "decide" || !ask.recommend.isNullOrBlank())) {
+            if (ask.askedAt.isNotBlank() && !ask.hasExecutionOffer && (ask.outcome != "decide" || !ask.recommend.isNullOrBlank())) {
                 Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
                     JButton(
                         stringResource(if (userCheck) R.string.chat_tray_pass else R.string.chat_tray_accept),
@@ -198,7 +205,7 @@ internal fun TaskDecisionCard(
         }
         ?: return
     Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
-        if (todo.isBlockedDecision || ask.decisionOptions.isNotEmpty()) {
+        if (todo.isBlockedDecision || ask.decisionOptions.isNotEmpty() || ask.hasExecutionOffer) {
             TaskDecisionAnswers(todo, ask, host, enabled, onOpen, onExpandedChange)
         } else {
             TaskDecisionRecommendation(todo, ask, host, enabled, onOpen)
@@ -246,6 +253,13 @@ private fun TaskDecisionRecommendation(todo: Todo, ask: TodoAsk, host: Assistant
             if (onOpen != null) Text(todo.title, style = PersonaTheme.type.bodyStrong, color = PersonaTheme.palette.ink)
             CardLinkText(parsed.text, style = PersonaTheme.type.callout.copy(color = PersonaTheme.palette.ink), inlineCodeStyle = true)
             TodoCardLinks(ask.links, ask.link)
+            DecisionVisualEvidenceSection(
+                todoId = todo.id,
+                evidence = ask.visualEvidence,
+                manager = todo.manager ?: host.manager,
+                todoImages = host.tasks,
+                testTagPrefix = "decision-rec-visual-evidence-${todo.id}",
+            )
             ask.recommend?.takeIf(String::isNotBlank)?.let {
                 CardLinkText(stringResource(R.string.chat_tray_recommended, it), style = PersonaTheme.type.caption.copy(color = PersonaTheme.palette.ink2))
             }

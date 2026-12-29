@@ -8,21 +8,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/secrets"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/assistant/secrets"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // secret_run (secrets/secret_run.go) and the hardening of cards with secret fields that came with it (#1137). The password is a made-up value; every test checks it never shows up where it must not.
-
 const testPassword = "hunter2-SECRET-xyz"
 
 // secretRig is a manager with the fleet on, the assistant's computer "server" and the target "mac" (a desktop machine), a node there that answers secret.run, and everything the manager writes, logs or tells kept for a look.
@@ -60,7 +57,7 @@ func newSecretRig(t *testing.T, st Store) *secretRig {
 		st = r.mem
 	}
 	r.s = withSettings(t, r.f, New(Options{Hub: r.f, Store: func() Store { return st }, Logf: r.logf, Devices: d}))
-	setSettings(t, r.s, func(v *Settings) { off := false; v.ToolFolding = &off }) // legacy secret_run flow fixture (#23568)
+	setSettings(t, r.s, func(v *Settings) { v.Tools.Fold(false) }) // legacy secret_run flow fixture (#23568)
 	r.s.fleetEnded = func(ix proto.Interaction, res *proto.Resolution) {
 		b, _ := json.Marshal(map[string]any{"ix": ix, "resolution": res})
 		r.mu.Lock()
@@ -75,7 +72,6 @@ func newSecretRig(t *testing.T, st Store) *secretRig {
 	}
 	return r
 }
-
 func (r *secretRig) logf(format string, args ...any) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -111,7 +107,6 @@ func (r *secretRig) node(machine string, params json.RawMessage) (any, error) {
 	}
 	return proto.SecretRunAnswer{Results: results}, nil
 }
-
 func (r *secretRig) counts() (checks, runs, owner int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -270,7 +265,6 @@ func TestSecretRunRunsWithAPasswordNothingElseSees(t *testing.T) {
 			t.Fatalf("summary %q lacks %q", ix.Summary, want)
 		}
 	}
-
 	if w := r.post(ix.ID, `{"allow":true,"values":{"password":"`+testPassword+`","note":"undeclared-SECRET-abc"}}`); w.Code != http.StatusOK {
 		t.Fatalf("answer: %d %s", w.Code, w.Body)
 	}
@@ -293,7 +287,6 @@ func TestSecretRunRunsWithAPasswordNothingElseSees(t *testing.T) {
 	if string(run.Password) != testPassword || run.TimeoutMS != 300_000 || len(run.Commands) != 2 || run.Commands[1] != "echo done && true" {
 		t.Fatalf("the node got %+v", run)
 	}
-
 	// One use: the same card answered again is the first answer again, and nothing runs a second time.
 	if w := r.post(ix.ID, `{"allow":true,"values":{"password":"another-SECRET-pw"}}`); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"already":true`) {
 		t.Fatalf("second answer: %d %s", w.Code, w.Body)
@@ -428,7 +421,7 @@ func TestSecretRunDismissAfterTheDeadlineIsExpired(t *testing.T) {
 	f.devices = []Device{{ID: "server", Name: "Server", Online: true}, {ID: "mac", Name: "Mac mini", Online: true}}
 	f.answerNode(proto.MethodSecretRun, func(string, json.RawMessage) (any, error) { return map[string]any{"ok": true}, nil })
 	s := newTestService(t, f) // no fleet: the card waits for an answer through Action only
-	setSettings(t, s, func(v *Settings) { off := false; v.ToolFolding = &off })
+	setSettings(t, s, func(v *Settings) { v.Tools.Fold(false) })
 	done := make(chan proto.ToolResult, 1)
 	go func() {
 		done <- s.Tool(context.Background(), ToolCall{Name: "secret_run", MachineID: "server", SessionID: "s1", Arguments: json.RawMessage(secretArgs)})
@@ -589,7 +582,6 @@ func TestSecretRunFailures(t *testing.T) {
 }
 
 // ---- cards with secret fields (the mail account's too) ----
-
 // The answer to a card with a secret field: the one waiting on it gets what was typed into the fields it declares,
 // nothing else; the history, the channels and the assistant are told it with the secret masked.
 func TestSecretFieldAnswerIsToldRedacted(t *testing.T) {
@@ -671,7 +663,6 @@ func TestSecretFieldAnswerIsNeverKept(t *testing.T) {
 }
 
 // ---- the password card can only be the tool's ----
-
 // forgedCard is a card from outside the tool that calls itself the password card.
 func forgedCard(id string) proto.Interaction {
 	input, _ := json.Marshal(map[string]any{"machine": "mac", "machine_name": "Mac", "purpose": "update",
@@ -712,29 +703,6 @@ func TestOnlyTheToolMakesThePasswordCard(t *testing.T) {
 		if told := ft.toldOf(assistantwire.EventFleetInteraction); len(told) != 0 {
 			t.Fatalf("the phone was told of %d forged %s cards", len(told), name)
 		}
-	}
-}
-
-// The device the hub found may approve a hand-off card reaches the manager's routes in the request's context, from
-// the relayed request's own field only: a header of any name does not put one there.
-func TestHandoffApproverComesFromTheHubOnly(t *testing.T) {
-	var got []string
-	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		a, ok := assistantwire.HandoffApproverOf(r.Context())
-		got = append(got, fmt.Sprintf("%v %s %s", ok, a.DeviceID, a.DeviceName))
-	})
-	forged := map[string][]string{"X-Persona-Handoff-Approver": {`{"device_id":"d9"}`}, "Handoff_approver": {"d9"}}
-	for _, req := range []assistantwire.HTTPRequest{
-		{Method: "POST", Path: "/api/v1/interactions/ix/resolve", Header: forged},
-		{Method: "POST", Path: "/api/v1/interactions/ix/resolve", HandoffApprover: &assistantwire.HandoffApprover{DeviceID: "d1", DeviceName: "iPhone"}},
-		{Method: "POST", Path: "/api/v1/interactions/ix/resolve", HandoffApprover: &assistantwire.HandoffApprover{}},
-	} {
-		if _, err := serveHTTP(context.Background(), h, req, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if want := []string{"false  ", "true d1 iPhone", "false  "}; !slices.Equal(got, want) {
-		t.Fatalf("approvers %q, want %q", got, want)
 	}
 }
 
@@ -806,7 +774,6 @@ func TestSecretRunNamesTheComputerUnambiguously(t *testing.T) {
 }
 
 // ---- the computer the conversation runs on disconnects ----
-
 // The computer the conversation runs on disconnects: the call came over that computer's node connection, whose end
 // cancels the call's context before the node is detached. The call ends with an error, the card leaves the queue, an
 // answer after that finds it over, and nothing runs.
@@ -884,7 +851,6 @@ func secretRunEnvPost(t *testing.T, r *secretRig, id, body string, proof ...*ass
 	r.s.fleetHandler(http.NotFoundHandler()).ServeHTTP(w, req)
 	return w
 }
-
 func secretRunEnvSummaryWarns(summary string, phrases []string) bool {
 	if !strings.Contains(summary, "PERSONA_SECRET") {
 		return false
@@ -922,7 +888,6 @@ func TestSecretRunEnvRunsOnlyAfterFreshWarningAndApproval(t *testing.T) {
 		r.mu.Unlock()
 		return r.node(machine, params)
 	})
-
 	done := r.call(secretRunEnvArgs)
 	ix := secretRunEnvCard(t, r, done)
 	r.mu.Lock()
@@ -983,7 +948,6 @@ func TestSecretRunEnvRunsOnlyAfterFreshWarningAndApproval(t *testing.T) {
 	if string(run.Password) != testPassword || len(run.Commands) != 2 || len(runs) != 1 || runs[0] != "env" {
 		t.Fatalf("node run = %+v, delivery fields %v", run, runs)
 	}
-
 	if w := secretRunEnvPost(t, r, ix.ID, `{"allow":true,"values":{"password":"another-SECRET-pw"}}`); w.Code != 200 || !strings.Contains(w.Body.String(), `"already":true`) {
 		t.Fatalf("second env answer: %d %s", w.Code, w.Body)
 	}
@@ -1091,7 +1055,6 @@ func TestSecretRunEnvChannelCanOnlyDecline(t *testing.T) {
 	r.wantNoRun()
 	r.noLeak("", testPassword)
 }
-
 func TestSecretRunEnvDeclined(t *testing.T) {
 	r := newSecretRig(t, nil)
 	done := r.call(secretRunEnvArgs)
@@ -1102,7 +1065,6 @@ func TestSecretRunEnvDeclined(t *testing.T) {
 	}
 	r.wantNoRun()
 }
-
 func TestSecretRunEnvRejectsHandoffOnlyScopedApprover(t *testing.T) {
 	r := newSecretRig(t, nil)
 	done := r.call(secretRunEnvArgs)
@@ -1121,7 +1083,6 @@ func TestSecretRunEnvRejectsHandoffOnlyScopedApprover(t *testing.T) {
 	}
 	r.wantNoRun()
 }
-
 func TestSecretRunEnvExpiresWithoutRunning(t *testing.T) {
 	old := secretRunCardWait
 	secretRunCardWait = 300 * time.Millisecond

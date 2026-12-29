@@ -41,7 +41,7 @@ struct InboxEventMarkLine: View {
 /// The small spinner of the inbox's rows, in the current style.
 struct InboxSpinner: View {
     var body: some View {
-        if AppStyle.current.usesBeautifulUI { BUISpinner(size: Theme.Size.dotXL) } else { ProgressView().controlSize(.mini) }
+        ThemedMiniSpinner()
     }
 }
 
@@ -467,6 +467,10 @@ struct InboxSuggestionCard: View {
                     Text(WhenText.text(of: at)).font(Theme.Font.caption).foregroundStyle(.secondary).fixedSize()
                 }
             }
+            if let publisher = s.replyPublisher {
+                Text("Suggested by \(publisher)")
+                    .font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
             if let notice = model.notice {
                 Label(notice, systemImage: Theme.Icon.info).font(Theme.Font.captionMedium).foregroundStyle(Theme.caution).lineLimit(1)
                     .accessibilityIdentifier("inbox.suggestion.stale")
@@ -585,11 +589,7 @@ struct InboxSuggestionButton: View {
             }
             .frame(maxWidth: fill ? .infinity : nil)
         }
-        if AppStyle.current.usesBeautifulUI {
-            button.buttonStyle(.bui(prominent ? .accent : .secondary))
-        } else {
-            button.themedButton(prominent: prominent)
-        }
+        button.buiActionButton(prominent: prominent)
     }
 }
 
@@ -764,7 +764,7 @@ struct InboxMarkdownBody: View {
 
     var body: some View {
         LineFold(lines: Self.foldedLines, id: "inbox-body-" + id) {
-            Markdown(MarkdownMemo.content(text))
+            Markdown(MarkdownMemo.lines(text))
                 .markdownSoftBreakMode(.lineBreak)
                 .markdownTheme(.persona)
                 .readingContent()
@@ -1196,6 +1196,16 @@ struct InboxEventPage: View {
             VStack(alignment: .leading, spacing: Theme.Space.l) {
                 header
                 InboxEventBlocks(item: item, model: suggestion, showsSummary: true, showsConversation: true, edit: { editing = true })
+                if item.doc == nil, item.connector == nil, item.moment == nil, item.larkConversation == nil,
+                   let mail = item.mailSummary {
+                    VStack(alignment: .leading, spacing: Theme.Space.s) {
+                        InboxBlockTitle(title: String(localized: "Original Email"))
+                        MailReaderView(item: item, summary: mail, accounts: accounts, embedded: true)
+                            .card(padding: Theme.Space.l)
+                    }
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("inbox.mail.inline")
+                }
                 InboxLineSection(tree: line)
             }
             .padding(.horizontal, Theme.Space.page)

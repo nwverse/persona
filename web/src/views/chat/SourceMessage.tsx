@@ -1,7 +1,8 @@
 import { useRpgRoleIcons } from "../../ui/RpgRoleIcon";
 import { lazy, Suspense, useId, useMemo } from "react";
 import { replaceContextBlocks } from "../../lib/compatibility";
-import { inboxForwardFallback, isRelayContext, sourceLabel } from "../../lib/message-source";
+import { injectedOf } from "../../lib/injected";
+import { inboxForwardFallback, RELAY_BODY, sourceLabel } from "../../lib/message-source";
 import { plainMarkdown } from "../../lib/plain-markdown";
 import { parseUserText } from "../../lib/turns";
 import type { UserMessage } from "../../lib/turns";
@@ -14,7 +15,8 @@ import { t } from "../../i18n";
 import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { CollaborationHeader, ROLE_ACTIVITY_SURFACE, roleActivityBinding } from "./CollaborationHeader";
-import { readSupervisionPrompt, supervisionFallbackText, type SupervisionPrompt } from "./supervision-prompt";
+import { readSupervisionPrompt, type SupervisionPrompt } from "./supervision-prompt";
+import { supervisionFallbackText } from "./supervision-prompt-text";
 import { supervisionTriggerLabel } from "./supervision-trigger";
 import { DisclosureButton } from "../../ui/Disclosure";
 import { MarkdownOnDemand } from "../../ui/MarkdownOnDemand";
@@ -29,6 +31,12 @@ import { LazyFileCards } from "./LazyFileCards";
 import { Thumb } from "./Steps";
 import { ContextGroup } from "./ContextGroup";
 import { hasSystemEventSummary } from "./system-event-summary";
+
+/** Only the verified relay control envelope is omitted; selected/knowledge contexts remain inspectable. */
+export function isRelayContext(context: { kind: string; title?: string; text: string }): boolean {
+  const body = RELAY_BODY.exec(context.text.trim());
+  return context.kind === "context" && /^来自对话「.*」$/u.test(context.title ?? "") && Boolean(body && body[1] === body[5]); // i18n-ignore: canonical relay title
+}
 
 export type SourceProps = {
   msg: UserMessage;
@@ -163,7 +171,7 @@ function SupervisionRoleActivity({ msg, mid, sid, activity }: SourceProps & { ac
           onClick={() => openSourceConversation(conversation)}>{t("chat-messages.open_source_conversation", { name: role.name ?? builtInName })}</button>}
         {contexts.length > 0 && <ContextGroup contexts={contexts} align="start" />}
         {msg.images.length > 0 && <div className="flex flex-wrap gap-1.5">{msg.images.map((image) => <Thumb key={image.id} item={image} mid={mid} sid={sid} />)}</div>}
-        {msg.photos && <AttachedPhotos paths={msg.photos} mid={mid} sid={sid} />}
+        {msg.photos && <AttachedPhotos paths={msg.photos} raw={msg.rawInput} mid={mid} sid={sid} />}
         {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
       </>}
     </div>
@@ -180,13 +188,21 @@ function RelayedSourceMessage({ msg, mid, sid }: SourceProps) {
   const detail = useId();
   const ids = sourceItemIds(msg);
   const extEvent = msg.injected?.kind === "extension_event";
-  const cut = (!msg.injected || promoted) && !(compactAutomated && extEvent) ? msg.rawInput?.find((item) => item.kind === "text" && item.full_size) : undefined;
+  const reveal = msg.revealInput === true;
+  const cut = (!msg.injected || promoted || reveal) && !(compactAutomated && extEvent) ? msg.rawInput?.find((item) => item.kind === "text" && item.full_size) : undefined;
   const full = useFullText(cut, mid, sid);
-  const original = full.text || (promoted && msg.injected && !msg.injected.detail && !extEvent ? msg.rawInput?.[0]?.text : undefined);
+  const original = full.text || ((promoted || reveal) && msg.injected && !msg.injected.detail && !extEvent ? msg.rawInput?.[0]?.text : undefined);
   const parsed = !collapsed && original ? parseUserText(original) : undefined;
-  // A folded scheduled prompt stays hidden in its trace. Promoted sources disclose their original on request.
-  const prompt = msg.promptHidden && !promoted ? undefined : msg.injected?.detail;
-  const text = collapsed ? "" : compactAutomated && extEvent ? (msg.injected?.detail || msg.injected?.line || "") : parsed?.text ?? (prompt || (msg.injected?.line ?? msg.text));
+  const rawTexts = reveal && msg.rawInput && msg.rawInput.length > 1 ? msg.rawInput.filter((item) => item.kind === "text") : undefined;
+  const coalescedPrompt = rawTexts && rawTexts.length > 1
+    ? rawTexts.map((item) => {
+      const inj = injectedOf(item);
+      return inj?.detail || parseUserText(item.text ?? "").text || inj?.line || item.text || "";
+    }).filter(Boolean).join("\n\n")
+    : undefined;
+  // A folded scheduled prompt stays hidden in its trace. Promoted sources and Background Activity drawer disclose their original on request.
+  const prompt = msg.promptHidden && !promoted && !reveal ? undefined : (coalescedPrompt || msg.injected?.detail);
+  const text = collapsed ? "" : compactAutomated && extEvent ? (msg.injected?.detail || msg.injected?.line || "") : coalescedPrompt || parsed?.text || (prompt || (msg.injected?.line ?? msg.text));
   const hasSummary = !promoted && hasSystemEventSummary(text);
   // folded, the words are clamped to three whole lines (line-clamp counts them across the Markdown's paragraphs; a
   // height cut halved one, #23466); past them (measured, or by their length before a layout) the shared fold's "Show
@@ -270,7 +286,7 @@ function RelayedSourceMessage({ msg, mid, sid }: SourceProps) {
       {!collapsed && <>
         {contexts.length > 0 && <ContextGroup contexts={contexts} align="start" />}
         {msg.images.length > 0 && <div className="flex flex-wrap gap-1.5">{msg.images.map((image) => <Thumb key={image.id} item={image} mid={mid} sid={sid} />)}</div>}
-        {msg.photos && <AttachedPhotos paths={msg.photos} mid={mid} sid={sid} />}
+        {msg.photos && <AttachedPhotos paths={msg.photos} raw={msg.rawInput} mid={mid} sid={sid} />}
         {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
         {full.more}
       </>}

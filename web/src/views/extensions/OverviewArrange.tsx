@@ -8,9 +8,10 @@
 import { useEffect, useId, useRef } from "react";
 import { t } from "../../i18n";
 import type { UIPlace } from "../../lib/extension-ui";
-import { ALWAYS_SHOWN, cardKey, getOverviewPrefs, overviewRevision, saveOverview, sectionKey, useOverviewKept, useOverviewPrefs, useSectionsLocal, type ArrangedItem, type CardSpan, type OverviewEntry, type SectionId } from "../../lib/overview-cards";
+import { ALWAYS_SHOWN, getOverviewPrefs, type ArrangedItem, type CardSpan, type OverviewEntry, type SectionId } from "../../lib/overview-cards";
+import { cardKey, overviewRevision, saveOverview, sectionKey, useOverviewKept, useOverviewPrefs, useSectionsLocal } from "../../lib/overview-card-more";
 import { changeEntry, dropEntry, entriesOf, moveEntry, written } from "../../lib/overview-edit";
-import { useStartPageSynced } from "../../lib/start-page";
+import { useStartPageSynced } from "../../lib/start-page-choice";
 import { Button, cx, IconButton, Switch, toast } from "../../ui/atoms";
 import { DisclosureBody, DisclosureHeader } from "../../ui/DisclosureSection";
 import { Icon } from "../../ui/icons";
@@ -39,7 +40,7 @@ export function OverviewArrange({ items, card, section, guided = false, toggleEx
       guided={guided}
       toggleExpanded={toggleExpanded}
       selected={selected.length}
-      order={guided ? selected.map((item) => "section" in item ? TITLE[item.section]() : item.card.title).join(" → ") : ""}
+      order={selected.map((item) => "section" in item ? TITLE[item.section]() : item.card.title).join(" → ")}
       total={items.length}
       hasCards={items.some((item) => "card" in item)}
       onDone={() => onDone?.()}
@@ -52,7 +53,7 @@ const PURPOSE: Record<SectionId, () => string> = {
   knowledge: () => t("extensions-overviewarrange.notes"),
   persona: () => t("extensions-overviewarrange.routines"),
   tokens: () => t("extensions-overviewarrange.usage"),
-  computers: () => t("extensions-overviewarrange.devices"),
+  computers: () => t("extensions-overviewarrange.computers"),
 };
 
 function SetupGuide({ order, hasCards, guided, toggleExpanded }: { order: string; hasCards: boolean; guided: boolean; toggleExpanded: () => void }) {

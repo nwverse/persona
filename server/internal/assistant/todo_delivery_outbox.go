@@ -85,10 +85,13 @@ func (s *Service) enqueueTodoWake(ctx context.Context, g superviseSignal, covers
 	if g.ClosedChildren != nil {
 		covers = append(covers, wakeDeliveryKey(superviseSignal{Todo: g.Todo, Kind: sigParentCloseout, Key: g.ClosedChildren.Key}))
 	}
-	if _, inserted, err := box.Enqueue(ctx, key, g, covers...); err != nil {
+	if entry, inserted, err := box.Enqueue(ctx, key, g, covers...); err != nil {
 		return err
 	} else if inserted {
 		s.signal(g)
+	} else if g.Kind == sigTodoReady && entry.State() == todoruntime.Acked() {
+		// Repair a missed wait write on replay without repeating the notification.
+		return s.releaseAfterWait(ctx, g, entry.Predates)
 	}
 	return nil
 }
@@ -193,32 +196,24 @@ func (s *Service) confirmTodoRelay(ctx context.Context, msg relayMsg) bool {
 }
 
 func (s *Service) activeTodoDeliveries(ctx context.Context) (map[todoruntime.Key]string, bool) {
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.relayLocked(ctx) {
-		return nil, false
-	}
 	active := make(map[todoruntime.Key]string)
 	mark := func(g superviseSignal, relayID string) {
 		for _, key := range g.Deliveries {
 			active[key] = relayID
 		}
 	}
-	for _, g := range b.st.SupervisePending {
-		mark(g, "")
-	}
-	for _, q := range b.st.Queue {
-		for _, msg := range q {
-			if msg.TodoDeliveryID != "" {
-				list, _ := decodeDigestSignals(msg.Signals)
-				for _, g := range list {
+	return active, s.superviseOutbox().Read(ctx, func(queues map[string][]relayMsg, pending map[string]superviseSignal) {
+		for _, g := range pending {
+			mark(g, "")
+		}
+		for msg, list := range queuedSupervision(queues) {
+			for _, g := range list {
+				if msg.TodoDeliveryID != "" {
 					mark(g, msg.TodoDeliveryID)
 				}
 			}
 		}
-	}
-	return active, true
+	})
 }
 
 func (s *Service) replayTodoOutbox(ctx context.Context) error {

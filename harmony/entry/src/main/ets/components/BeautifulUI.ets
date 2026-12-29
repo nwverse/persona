@@ -37,6 +37,7 @@ import { Motion } from '../design/Motion';
 import { PhoneOutlineIcon } from '../design/PhoneOutlineIcon';
 import { CraftDualShadowUnderlay, CraftSpecularTopRim, PhoneStyle } from '../design/PhoneStyle';
 import { Symbols } from '../design/Symbols';
+import { formatCount } from '../core/LocalePluralize';
 import { tr } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
 import { ToolGlyph } from '../design/ToolGlyph';
@@ -381,7 +382,7 @@ export struct BeautifulThinkingRail {
   @Computed get headerLabel(): string {
     if (this.working) return tr('craft_bui_thinking_working');
     if (this.steps.length > 1) {
-      return tr('craft_bui_thinking_done') + ' · ' + tr('craft_bui_thinking_steps_count').replace('{count}', String(this.steps.length));
+      return tr('craft_bui_thinking_done') + ' · ' + formatCount(tr, 'wave117_craft_bui_thinking_steps_count_one', 'craft_bui_thinking_steps_count', this.steps.length);
     }
     return tr('craft_bui_thinking_done');
   }
@@ -457,21 +458,23 @@ export struct BeautifulThinkingRail {
               iconScale: 14 / 24,
               color: this.working ? Colors.ai : Colors.secondary
             })
-            Text(this.headerLabel)
-              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('caption'))
-              .maxFontScale(Tokens.typeMaxScale('caption'))
-              .fontWeight(FontWeight.Medium)
-              .fontColor(Colors.secondary)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .onAreaChange((_old: Area, area: Area) => {
-                const w = Number(area.width);
-                const h = Number(area.height);
-                if (w > 0 && Math.abs(w - this.headerWidth) > 0.5) this.headerWidth = w;
-                if (h > 0 && Math.abs(h - this.headerHeight) > 0.5) this.headerHeight = h;
-              })
-              .overlay(this.shimmerBand(), { align: Alignment.TopStart })
+            Stack({ alignContent: Alignment.TopStart }) {
+              Text(this.headerLabel)
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.secondary)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .onAreaChange((_old: Area, area: Area) => {
+                  const w = Number(area.width);
+                  const h = Number(area.height);
+                  if (w > 0 && Math.abs(w - this.headerWidth) > 0.5) this.headerWidth = w;
+                  if (h > 0 && Math.abs(h - this.headerHeight) > 0.5) this.headerHeight = h;
+                })
+              this.shimmerBand()
+            }
             SymbolGlyph(Symbols.down)
               .fontSize('12vp')
               .fontColor([Colors.tertiary])
@@ -659,7 +662,7 @@ export struct BeautifulToolChipGroup {
         .responseRegion(ButtonStyles.touchRegion(28))
         .accessibilityText(this.anyRunning
           ? tr('craft_bui_tools_running')
-          : tr('craft_bui_tools_count').replace('{count}', String(this.tools.length)))
+          : formatCount(tr, 'wave117_craft_bui_tools_count_one', 'craft_bui_tools_count', this.tools.length))
         .accessibilityStateDescription(tr(this.expanded ? 'work_expanded' : 'work_collapsed'))
         .onClick(() => {
           Haptics.tap();
@@ -698,7 +701,7 @@ export struct BeautifulToolChipGroup {
             .borderRadius(Tokens.radiusBadge + 2)
             .border({ width: 1, color: Colors.beautifulCardRing, radius: Tokens.radiusBadge + 2 })
             .responseRegion(ButtonStyles.barTouchRegion(28))
-            .accessibilityText(tr('craft_bui_tools_count').replace('{count}', String(this.tools.length)))
+            .accessibilityText(formatCount(tr, 'wave117_craft_bui_tools_count_one', 'craft_bui_tools_count', this.tools.length))
             .onClick(() => {
               Haptics.tap();
               this.onToggleExpand();
@@ -1220,19 +1223,22 @@ export struct BeautifulApprovalCard {
 
   build() {
     if (this.activeQuestion) {
-      Column({ space: Tokens.spaceM }) {
-        // ArkUI passes the builder's question by value. Replace that binding on a new card or page.
-        ForEach([this.activeQuestion!], (question: ApprovalStepperQuestion) => {
-          this.questionBody(question)
-        }, (_question: ApprovalStepperQuestion) => this.identity + '.' + String(this.stepIndex))
-        Divider().color(Colors.beautifulCardRing).strokeWidth(0.5)
-        this.footerBar()
+      Stack({ alignContent: Alignment.Top }) {
+        Column({ space: Tokens.spaceM }) {
+          // ArkUI passes the builder's question by value. Replace that binding on a new card or page.
+          ForEach([this.activeQuestion!], (question: ApprovalStepperQuestion) => {
+            this.questionBody(question)
+          }, (_question: ApprovalStepperQuestion) => this.identity + '.' + String(this.stepIndex))
+          Divider().color(Colors.beautifulCardRing).strokeWidth(0.5)
+          this.footerBar()
+        }
+        .width('100%')
+        .padding(this.drawsSurface ? 14 : 0)
+        this.cardSpecularTopRim()
       }
       .width('100%')
-      .padding(this.drawsSurface ? 14 : 0)
       .backgroundColor(this.drawsSurface ? Colors.beautifulSurface : Color.Transparent)
       .background(this.cardDualShadowUnderlay)
-      .overlay(this.cardSpecularTopRim(), { align: Alignment.Top })
       .borderRadius(this.drawsSurface ? Tokens.radiusCard : 0)
       .border(this.drawsSurface ? {
         width: 1,

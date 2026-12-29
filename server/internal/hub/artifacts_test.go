@@ -1,3 +1,5 @@
+//go:build !hub_shard || hub_artifacts
+
 package hub
 
 import (
@@ -26,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/artifactrules"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/secretkey"
@@ -979,8 +982,7 @@ func TestArtifactsMemberHubForwardingAndAdmin409(t *testing.T) {
 	center.public.mu.Lock()
 	center.public.id = "center-hub"
 	center.public.mu.Unlock()
-	center.mesh.running = true
-	center.mesh.group = meshGroup{Center: "center-hub", Term: 1}
+	center.peerComponent().SetRunningGroup(true, federation.Group{Center: "center-hub", Term: 1})
 
 	// Publish one site on center Hub.
 	humanTok := artifactTestDevice(t, store, db.DeviceToken{Name: "web", Kind: "web", Role: roleFull})
@@ -1025,7 +1027,7 @@ func TestArtifactsMemberHubForwardingAndAdmin409(t *testing.T) {
 	sitePath := strings.TrimPrefix(pOut.Artifact.URL, "https://pages.example.com")
 
 	// Set up a member hub forwarding to center.servePeerHTTP.
-	member := &Hub{
+	member := withLive(&Hub{
 		cfg: &Config{
 			dir:       t.TempDir(),
 			PublicURL: "https://app.example.com",
@@ -1033,20 +1035,19 @@ func TestArtifactsMemberHubForwardingAndAdmin409(t *testing.T) {
 		},
 		logger: log.New(io.Discard, "", 0),
 		store:  newMeshStore(),
-	}
+	})
 	member.public.id = "member-hub"
-	member.mesh.running = true
-	member.mesh.group = meshGroup{Center: "center-hub", Term: 1}
+	member.peerComponent().SetRunningGroup(true, federation.Group{Center: "center-hub", Term: 1})
 	setAdmin(member, AdminConfig{Access: accessAny})
-	link := &peerLink{h: member, hubID: "center-hub", ctx: ctx}
+	link := &federation.Link{H: member.peerComponent(), HubID: "center-hub", Ctx: ctx}
 	member.setupPeerHTTP(link)
-	link.proxy.Transport = registrationTransport(func(req *http.Request) (*http.Response, error) {
+	link.Proxy.Transport = registrationTransport(func(req *http.Request) (*http.Response, error) {
 		rw := httptest.NewRecorder()
 		center.servePeerHTTP(rw, req)
 		return rw.Result(), nil
 	})
-	member.mesh.links = map[string]*peerLink{"center-hub": link}
-	member.mesh.view.Store(&meshView{self: "member-hub", hubs: map[string]*viewHub{"center-hub": {next: "center-hub", reachable: true}}})
+	member.peerComponent().SetLink("center-hub", link)
+	member.mesh.view.Store(federation.NewTopologyView("member-hub", map[string]*federation.ViewHub{"center-hub": {Next: "center-hub", Reachable: true}}))
 	memberHandler := member.routes()
 
 	// Member hub serves published site via mesh forward to center Hub.
@@ -1332,7 +1333,9 @@ func TestArtifactsPermanentDeleteUniform404GCAndAudit(t *testing.T) {
 		gotHdr := got.Header().Clone()
 		wantHdr := want.Header().Clone()
 		gotHdr.Del("X-Request-Id")
+		gotHdr.Del("X-Persona-Trace-Id")
 		wantHdr.Del("X-Request-Id")
+		wantHdr.Del("X-Persona-Trace-Id")
 		if fmt.Sprintf("%v", gotHdr) != fmt.Sprintf("%v", wantHdr) {
 			t.Fatalf("%s: header mismatch got=%v want=%v", label, gotHdr, wantHdr)
 		}
@@ -1429,12 +1432,12 @@ func TestArtifactsPermanentDeleteUniform404GCAndAudit(t *testing.T) {
 		t.Fatalf("SweepArtifactGarbage: %v", err)
 	}
 	for _, sha := range swept {
-		h.removeArtifactBlob(sha)
+		h.artifacts.blobs.Remove(h.cfg.dir, sha)
 	}
-	if h.artifactBlobExistsOnDisk(shaExcl) || h.artifactBlobExistsOnDisk(shaDraft) {
+	if h.artifacts.blobs.Exists(h.cfg.dir, shaExcl) || h.artifacts.blobs.Exists(h.cfg.dir, shaDraft) {
 		t.Fatalf("exclusive blobs were not removed from disk after sweep")
 	}
-	if !h.artifactBlobExistsOnDisk(shaShared) {
+	if !h.artifacts.blobs.Exists(h.cfg.dir, shaShared) {
 		t.Fatalf("shared blob was removed from disk while art2 still references it")
 	}
 	// Surviving art2 continues serving normally.

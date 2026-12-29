@@ -76,6 +76,7 @@ func archiveGenerationFixture(t *testing.T, row proto.Session) (*fleetTest, *db.
 	key := runtimeListID("mac", row.SessionID)
 	store := &archiveGenerationStore{DB: database, key: key}
 	ft := newFleetTestOn(t, overrideDB(store.DB, store))
+	ft.s.agentPrefs().LoadSnoozes(t.Context()) // before the first list, as fleetStart does; a late retry would republish it
 	t.Cleanup(func() { archiveGenerationDrainNative(ft.s, row.SessionID) })
 	ft.f.mu.Lock()
 	ft.f.sessions["mac"] = nil
@@ -113,6 +114,7 @@ func archiveGenerationStored(t *testing.T, database *db.DB, sid string) (agentAr
 func archiveGenerationRestart(t *testing.T, database *db.DB, row proto.Session) (*fleetTest, agentArchive, bool) {
 	t.Helper()
 	restarted := newFleetTestOn(t, database)
+	restarted.s.agentPrefs().LoadSnoozes(t.Context())
 	t.Cleanup(func() { archiveGenerationDrainNative(restarted.s, row.SessionID) })
 	restarted.d.setSessions("mac", []proto.Session{row})
 	if _, _, err := restarted.s.archivedRow(t.Context(), "mac", row.SessionID); err != nil {
@@ -275,9 +277,7 @@ func TestAgentArchiveGenerationAutomaticConcurrentReadersRestart(t *testing.T) {
 		t.Fatalf("restart regressed the automatic restore: loaded=%+v present=%v restore=%+v", loaded, ok, restoreWrite.record)
 	}
 	rows, changedAfterRestart, err := restarted.s.archivedSessions(t.Context(), "mac", []proto.Session{active}, restarted.s.archiveMark())
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	if changedAfterRestart || len(rows) != 1 || rows[0].Archived || rows[0].ArchiveChangedAt == nil || !rows[0].ArchiveChangedAt.Equal(restoreWrite.record.ChangedAt) {
 		t.Fatalf("restart did not preserve the restore ordering: changed=%v rows=%+v", changedAfterRestart, rows)
 	}
@@ -303,8 +303,7 @@ func TestAgentArchiveGenerationForceRollbackFencingRestart(t *testing.T) {
 			closeStarted := make(chan struct{})
 			finishClose := make(chan struct{})
 			closeErr := errors.New("archive generation close refused")
-			ft.d.mu.Lock()
-			ft.d.machines["mac"].call = func(method string, _ json.RawMessage) (any, error) {
+			ft.d.setArchiveCall(row.MachineID, func(method string, _ json.RawMessage) (any, error) {
 				if method == "session.close" {
 					close(closeStarted)
 					<-finishClose
@@ -314,8 +313,7 @@ func TestAgentArchiveGenerationForceRollbackFencingRestart(t *testing.T) {
 					return map[string]any{"native": nativeArchiveDone}, nil
 				}
 				return map[string]any{}, nil
-			}
-			ft.d.mu.Unlock()
+			})
 			done := make(chan error, 1)
 			go func() { done <- ft.s.forceArchiveConfirmation(t.Context(), "mac", row.SessionID) }()
 			<-closeStarted
@@ -504,15 +502,13 @@ func TestAgentArchiveGenerationForcePublishUsesCompletionMark(t *testing.T) {
 	playNativeNode(ft, "mac")
 	closeStarted := make(chan struct{})
 	finishClose := make(chan struct{})
-	ft.d.mu.Lock()
-	ft.d.machines["mac"].call = func(method string, _ json.RawMessage) (any, error) {
+	ft.d.setArchiveCall(row.MachineID, func(method string, _ json.RawMessage) (any, error) {
 		if method == "session.close" {
 			close(closeStarted)
 			<-finishClose
 		}
 		return map[string]any{"native": nativeArchiveDone}, nil
-	}
-	ft.d.mu.Unlock()
+	})
 	done := make(chan error, 1)
 	go func() { done <- ft.s.forceArchiveConfirmation(t.Context(), "mac", row.SessionID) }()
 	<-closeStarted

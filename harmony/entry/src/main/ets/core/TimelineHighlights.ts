@@ -9,6 +9,8 @@
  * Zero ArkUI imports so Node host tests and ArkTS can import directly.
  */
 
+import { starProof } from './StarredMessages.ts';
+
 export const HIGHLIGHT_MARKS = [
   'needs_you',
   'starred',
@@ -64,8 +66,6 @@ export const EDGE_SCRUB_HIGHLIGHT_GAP_MAX: number = 22;
 
 const MARK_RANK: ReadonlyMap<string, number> = new Map(HIGHLIGHT_MARKS.map((m, i) => [m, i]));
 const ORIGIN_SET: ReadonlySet<string> = new Set(HIGHLIGHT_ORIGINS);
-const POSITIONAL_ITEM_RE: RegExp = /^line\d+#\d+$/;
-const FINGERPRINT_HEX_RE: RegExp = /^[0-9a-fA-F]{32}$/;
 const LIVE_NEEDS_YOU_KINDS: ReadonlySet<string> = new Set([
   'question',
   'plan',
@@ -593,17 +593,9 @@ export function findTurnIndexBySeq(
   return best;
 }
 
-function isPositionalId(id: string): boolean {
-  return POSITIONAL_ITEM_RE.test(id);
-}
-
-function hasValidHexFingerprint(fp?: string): boolean {
-  return typeof fp === 'string' && FINGERPRINT_HEX_RE.test(fp.trim());
-}
-
 /**
  * Apply `StarInput.seq` mapping onto `UserInputPosition[]`, matching `star-seq-cases.json`
- * (`inputs[i].seq <= star.seq < inputs[i+1].seq`, requiring 32-hex `source_fingerprint` on positional IDs).
+ * (`inputs[i].seq <= star.seq < inputs[i+1].seq`, requiring matching positional `source_fingerprint` proofs).
  */
 export function applyStarSeqOverlay(
   inputs: readonly UserInputPosition[],
@@ -617,13 +609,11 @@ export function applyStarSeqOverlay(
   const markedIndices = new Set<number>();
   for (const star of stars) {
     if (!star.item_id) continue;
-    const positional = isPositionalId(star.item_id);
-    if (positional) {
-      if (!hasValidHexFingerprint(star.source_fingerprint)) continue;
-      if (itemFingerprints) {
-        const knownFp = itemFingerprints.get(star.item_id);
-        if (knownFp && knownFp.toLowerCase() !== star.source_fingerprint!.trim().toLowerCase()) continue;
-      }
+    const savedProof = starProof(star.item_id, star.source_fingerprint);
+    if (savedProof === undefined) continue;
+    if (savedProof && itemFingerprints && itemFingerprints.has(star.item_id)) {
+      const knownFp = itemFingerprints.get(star.item_id);
+      if (starProof(star.item_id, knownFp) !== savedProof) continue;
     }
     const direct = byId.get(star.item_id);
     if (direct !== undefined) {
@@ -687,16 +677,18 @@ export function overlayLocalHighlights<T extends { readonly id: string; readonly
   const itemFingerprint = new Map<string, string>();
   const toolUseItemIds = new Set<string>();
   for (const it of items) {
-    if (it.source_fingerprint) itemFingerprint.set(it.id, it.source_fingerprint.toLowerCase());
+    itemFingerprint.set(it.id, it.source_fingerprint || '');
     if (it.tool_use_id && activeToolUseIds.has(it.tool_use_id)) toolUseItemIds.add(it.id);
   }
 
   const fingerprintMatches = (entry: LocalStarOverlayEntry): boolean => {
-    if (!isPositionalId(entry.itemId)) return true;
-    const proof = (entry.proof || '').trim().toLowerCase();
-    const fp = itemFingerprint.get(entry.itemId) || '';
-    if (fp) return proof === fp;
-    return proof.length > 0;
+    const savedProof = starProof(entry.itemId, entry.proof);
+    if (savedProof === undefined) return false;
+    if (!savedProof) return true;
+    if (itemFingerprint.has(entry.itemId)) {
+      return starProof(entry.itemId, itemFingerprint.get(entry.itemId)) === savedProof;
+    }
+    return true;
   };
 
   const lineStarAdd = new Set<string>();
@@ -805,6 +797,8 @@ const NON_OWNER_DECISION_NEEDLES: readonly string[] = [
   'the assistant answered your questions',
   'answered by the assistant',
   'answered_by_assistant',
+  '助手按我的规则先替我答了', // i18n-ignore: matches agents/answer.md assistant-answered header
+  'アシスタントが私のルールに従って先に回答しました', // i18n-ignore: matches agents/answer.md assistant-answered header
   'taken by default',
   'nobody answered by the deadline',
   'answered_by_default',
@@ -819,6 +813,8 @@ const NON_OWNER_DECISION_NEEDLES: readonly string[] = [
   'did not answer',
   'did not pick an option',
   'nobody answered',
+  '分钟内没有人回答', // i18n-ignore: matches agents/question_timed_out.md (zh-Hans)
+  '分以内に誰も回答しませんでした', // i18n-ignore: matches agents/question_timed_out.md (ja)
   'did not wait for the answer',
   'no longer holds this turn',
   'ended without a supervisor answer'
@@ -854,8 +850,13 @@ function turnOriginForItem(it: HighlightClassifierItem, isLoop: boolean): string
   return 'system';
 }
 
+const AGY_TS_HEADER_RE: RegExp = /^(?:Created At: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\r?\nCompleted At: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})(?:\r?\n|$))+/;
+
 function stripToolResultTimestamp(text: string): string {
-  return text.replace(/^\[[^\]]*\]\s*/g, '').trim();
+  const withoutHeader = AGY_TS_HEADER_RE.test(text)
+    ? text.replace(AGY_TS_HEADER_RE, '').replace(/^Output:\r?\n/, '')
+    : text;
+  return withoutHeader.replace(/^\[[^\]]*\]\s*/g, '').trim();
 }
 
 function isOwnerAnsweredDecision(useItem: HighlightClassifierItem, resItem: HighlightClassifierItem): boolean {
@@ -1025,14 +1026,14 @@ export function classifyItemsTimelineHighlights(
       if (!res || res.is_error) return;
       if (isOwnerAnsweredDecision(use, res)) hasDecision = true;
       const { supervisionTool } = bareToolName(use.tool_name);
-      if (supervisionTool === 'notify_user') {
+      if (supervisionTool === 'notify_user' || supervisionTool === 'urgent_call') {
         promoted = true;
       } else if (supervisionTool === 'ask_user') {
         promoted = true;
         if (isOwnerAnsweredDecision(use, res)) hasDecision = true;
       } else if (supervisionTool === 'supervision_finish') {
         try {
-          const parsed = JSON.parse((res.text || '').trim()) as Record<string, Object>;
+          const parsed = JSON.parse(stripToolResultTimestamp(res.text || '')) as Record<string, Object>;
           if (parsed['visibility'] === 'user') promoted = true;
           else if (parsed['visibility'] === 'silent') silentFinish = true;
         } catch (_) {}
@@ -1043,11 +1044,11 @@ export function classifyItemsTimelineHighlights(
         const userCheck = Boolean(use.tool_input && use.tool_input['user_check'] === true);
         let bg = false;
         try {
-          const parsed = JSON.parse((res.text || '').trim()) as Record<string, Object>;
+          const parsed = JSON.parse(stripToolResultTimestamp(res.text || '')) as Record<string, Object>;
           bg = parsed['background'] === true;
         } catch (_) {}
         const internalAccepted = verdict === 'accepted' && !userCheck && bg;
-        if (!internalAccepted && verdict === 'needs_user') promoted = true;
+        if (!internalAccepted && (verdict === 'accepted' || verdict === 'needs_user')) promoted = true;
       }
     });
 

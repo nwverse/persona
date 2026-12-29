@@ -2,8 +2,16 @@ import { ConfigurationConstant } from '@kit.AbilityKit';
 import type { Configuration } from '@kit.AbilityKit';
 import { display, window } from '@kit.ArkUI';
 import { accessibility } from '@kit.AccessibilityKit';
-import { classifyFoldPosture, widthClassFromBreakpoint } from '../core/FoldPosture';
+import { classifyFoldPosture, NARROW_STACK_MAX_WIDTH_VP, selectHorizontalFoldCrease, widthClassFromBreakpoint } from '../core/FoldPosture';
 import type { FoldPostureKind } from '../core/FoldPosture';
+import { isUnfoldedFoldablePosture, safePxToVp, unfoldedComposerBottomPaddingVp } from '../core/FoldChromeLayout';
+import {
+  classifyFontScaleBand,
+  classifyVisualMorph,
+  resolveMorphVisualMetricsFromBand
+} from '../core/VisualMorphMatrix';
+import type { FontScaleBand, MorphVisualMetrics, VisualMorphKind } from '../core/VisualMorphMatrix';
+import { resolveActivePaneCountForMorph } from '../core/RuntimeMemoryBudget';
 
 class ViewerSystemBars {
   layoutFull: boolean;
@@ -26,6 +34,7 @@ export class NativeEnvironment {
   @Trace dark: boolean = false;
   @Trace fontScale: number = 1;
   @Trace safeBottomPx: number = 0;
+  @Trace safeBottomInsetPx: number = 0;
   @Trace safeTopPx: number = 0;
   @Trace keyboardHeightPx: number = 0;
   @Trace activeTextInputCount: number = 0;
@@ -57,6 +66,8 @@ export class NativeEnvironment {
   private avoidChanged: (event: window.AvoidAreaOptions) => void = (_event: window.AvoidAreaOptions): void => this.refreshWindow();
   private foldStatusListener: ((status: display.FoldStatus) => void) | undefined;
   private foldModeListener: ((mode: display.FoldDisplayMode) => void) | undefined;
+  private cachedMorphKey: string = '';
+  private cachedMorphMetrics: MorphVisualMetrics | undefined;
 
   viewingOrientation(): window.Orientation {
     const rect = this.windowRef?.getWindowProperties().windowRect;
@@ -116,6 +127,41 @@ export class NativeEnvironment {
 
   @Computed get isCompactSlab(): boolean {
     return this.windowWidthVp > 0 && this.windowWidthVp <= 380;
+  }
+
+  @Computed get isCoverPosture(): boolean {
+    return this.foldPosture === 'cover';
+  }
+
+  @Computed get visualMorph(): VisualMorphKind {
+    return classifyVisualMorph(this.foldPosture, this.isTriFold, this.windowWidthVp);
+  }
+
+  @Computed get activePaneCount(): number {
+    return resolveActivePaneCountForMorph(this.visualMorph);
+  }
+
+  @Computed get morphKey(): string {
+    const morph = this.visualMorph;
+    const band = classifyFontScaleBand(this.fontScale);
+    const compact = morph === 'slab' && this.windowWidthVp > 0 && this.windowWidthVp <= 380 ? '1' : '0';
+    return `${morph}:${band}:${compact}:${this.dark ? '1' : '0'}`;
+  }
+
+  get morphMetrics(): MorphVisualMetrics {
+    // Read ONLY @Computed morphKey so ArkUI V2 consumers never subscribe directly to raw
+    // @Trace width/fontScale fields on a cache miss.
+    const key = this.morphKey;
+    if (this.cachedMorphKey !== key || !this.cachedMorphMetrics) {
+      const parts = key.split(':');
+      const morph = parts[0] as VisualMorphKind;
+      const band = parts[1] as FontScaleBand;
+      const compact = parts[2] === '1';
+      const dark = parts[3] === '1';
+      this.cachedMorphKey = key;
+      this.cachedMorphMetrics = resolveMorphVisualMetricsFromBand(morph, band, compact, dark);
+    }
+    return this.cachedMorphMetrics;
   }
 
   get reduceMotion(): boolean {
@@ -187,7 +233,7 @@ export class NativeEnvironment {
     this.keyboardWillShowListener = undefined; this.keyboardWillHideListener = undefined;
     this.keyboardHeightPx = 0; this.keyboardTargetHeightPx = 0;
     this.keyboardAnimDurationMs = 0; this.keyboardAnimCurve = -1; this.keyboardAnimParams = [];
-    this.isFullScreen = false; this.windowHeightPx = 0;
+    this.isFullScreen = false; this.windowHeightPx = 0; this.safeBottomInsetPx = 0;
     this.unbindFoldListeners();
     if (!value) return;
     try { value.off('windowSizeChange', this.sizeChanged); value.off('windowRectChange', this.rectChanged); value.off('avoidAreaChange', this.avoidChanged); if (keyboard) value.off('keyboardHeightChange', keyboard); } catch (_) {}
@@ -226,7 +272,8 @@ export class NativeEnvironment {
     try {
       const rect = this.windowRef.getWindowProperties().windowRect;
       const bottom = this.windowRef.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR).bottomRect.height;
-      this.safeBottomPx = rect.top + rect.height - bottom;
+      this.safeBottomInsetPx = Number.isFinite(bottom) && bottom > 0 ? bottom : 0;
+      this.safeBottomPx = rect.top + rect.height - this.safeBottomInsetPx;
       this.keyboardHeightPx = this.windowRef.getWindowAvoidArea(window.AvoidAreaType.TYPE_KEYBOARD).bottomRect?.height || 0;
       const nextWidth = Number.isFinite(rect.width) ? rect.width : 0;
       const nextHeight = Number.isFinite(rect.height) ? rect.height : 0;
@@ -266,17 +313,10 @@ export class NativeEnvironment {
         this.foldDisplayMode = 0;
       }
       const region = foldable ? display.getCurrentFoldCreaseRegion() : undefined;
-      const valid = !!region && region.creaseRects.length > 0 && region.creaseRects.every((rect: display.Rect): boolean =>
-        Number.isFinite(rect.left) && Number.isFinite(rect.top) && Number.isFinite(rect.width) && Number.isFinite(rect.height) && rect.width > 0 && rect.height > 0);
-      this.nativeHoverAvailable = valid;
-      if (valid && region) {
-        const horizontal = region.creaseRects.find((rect: display.Rect): boolean => rect.width >= rect.height) || region.creaseRects[0];
-        this.creaseTopPx = horizontal.top;
-        this.creaseHeightPx = horizontal.height;
-      } else {
-        this.creaseTopPx = 0;
-        this.creaseHeightPx = 0;
-      }
+      const crease = selectHorizontalFoldCrease(region?.creaseRects);
+      this.nativeHoverAvailable = crease.valid && crease.isHorizontal;
+      this.creaseTopPx = crease.isHorizontal ? crease.topPx : 0;
+      this.creaseHeightPx = crease.isHorizontal ? crease.heightPx : 0;
     } catch (_) {
       this.isFoldable = false;
       this.foldStatus = 0;
@@ -293,6 +333,26 @@ export class NativeEnvironment {
       if (Number.isFinite(density) && density > 0) return density;
     } catch (_) {}
     return 3.2;
+  }
+  /** Bottom navigation-indicator avoid inset in vp, independent of non-zero window `rect.top`. */
+  safeBottomInsetVp(px2vp?: (pixels: number) => number): number {
+    if (this.safeBottomInsetPx <= 0) return 0;
+    const convert = px2vp ?? ((px: number): number => px / this.displayDensity());
+    return safePxToVp(this.safeBottomInsetPx, convert);
+  }
+  /** Unfolded foldable split resting composer bottom padding (`#45404`). */
+  unfoldedComposerBottomVp(fallbackBottomVp: number, px2vp?: (pixels: number) => number): number {
+    const isWideSplit = this.isFoldable &&
+      this.windowWidthVp >= NARROW_STACK_MAX_WIDTH_VP &&
+      isUnfoldedFoldablePosture(this.foldPosture, this.isFoldable);
+    return unfoldedComposerBottomPaddingVp(
+      this.foldPosture,
+      isWideSplit,
+      this.keyboardHeightPx > 0,
+      this.safeBottomInsetVp(px2vp),
+      fallbackBottomVp,
+      this.isFoldable
+    );
   }
   syncPosture(widthVp: number = 0, heightVp: number = 0, widthBreakpoint: number = -1): void {
     if (widthVp > 0) this.lastWidthVp = widthVp;

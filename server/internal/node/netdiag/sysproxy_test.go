@@ -1,6 +1,8 @@
 package netdiag
 
 import (
+	"github.com/nwverse/persona/server/internal/netproxy"
+
 	"strings"
 	"testing"
 )
@@ -53,7 +55,7 @@ func TestParseScutilProxyTopLevelAndPAC(t *testing.T) {
 	}
 }
 
-func TestFormatProxyURLValidation(t *testing.T) {
+func TestFormatProxyURLValidationBasic(t *testing.T) {
 	cases := []struct {
 		scheme, host, port, want string
 	}{
@@ -91,12 +93,12 @@ func TestNormalizeNoProxyTokenAllowlist(t *testing.T) {
 		"2001:db8::1":     "2001:db8::1",
 	}
 	for in, want := range cases {
-		if got := NormalizeNoProxyToken(in, false); got != want {
-			t.Errorf("NormalizeNoProxyToken(%q) = %q, want %q", in, got, want)
+		if got := netproxy.NormalizeNoProxyToken(in, false); got != want {
+			t.Errorf("netproxy.NormalizeNoProxyToken(%q) = %q, want %q", in, got, want)
 		}
 	}
 	// Shell NO_PROXY allows bare hostnames.
-	if got := NormalizeNoProxyToken("example.org", true); got != "example.org" {
+	if got := netproxy.NormalizeNoProxyToken("example.org", true); got != "example.org" {
 		t.Errorf("bare shell host = %q", got)
 	}
 }
@@ -115,7 +117,7 @@ func TestApplySystemProxyEnvMergesAndSyncs(t *testing.T) {
 		t.Fatalf("HTTP upper/lower not synced: %v", got)
 	}
 	np := LastEnvValue(got, "NO_PROXY")
-	for _, want := range []string{"existing.example", LoopbackNoProxy, ".corp.example"} {
+	for _, want := range []string{"existing.example", netproxy.LoopbackNoProxy, ".corp.example"} {
 		if !strings.Contains(np, want) {
 			t.Fatalf("NO_PROXY %q missing %q", np, want)
 		}
@@ -167,22 +169,22 @@ func TestParseShellProxyOutputFramed(t *testing.T) {
 	}
 }
 
-func TestValidateShellProxyURL(t *testing.T) {
+func TestValidateShellProxyURLBasic(t *testing.T) {
 	ok := []string{"http://proxy:8080", "socks5h://user:pass@host:1080", "host:3128", "https://host/"}
 	for _, in := range ok {
-		if ValidateShellProxyURL(in) == "" {
+		if netproxy.ValidateShellProxyURL(in) == "" {
 			t.Errorf("expected valid %q", in)
 		}
 	}
 	bad := []string{"ftp://host", "http://host:99999", "http://host with space", "http://host?q=1", "http://host/path", "http://[::1"}
 	for _, in := range bad {
-		if ValidateShellProxyURL(in) != "" {
-			t.Errorf("expected invalid %q, got %q", in, ValidateShellProxyURL(in))
+		if netproxy.ValidateShellProxyURL(in) != "" {
+			t.Errorf("expected invalid %q, got %q", in, netproxy.ValidateShellProxyURL(in))
 		}
 	}
 }
 
-func TestShellProxyTailBuffer(t *testing.T) {
+func TestShellProxyTailBufferSmallBuffer(t *testing.T) {
 	b := NewShellProxyTailBuffer(4)
 	if _, err := b.Write([]byte("abc")); err != nil {
 		t.Fatal(err)
@@ -197,10 +199,10 @@ func TestShellProxyTailBuffer(t *testing.T) {
 }
 
 func TestMergeNoProxyStarAndDedup(t *testing.T) {
-	if MergeNoProxy("*", "a") != "*" {
+	if netproxy.MergeNoProxy("*", "a") != "*" {
 		t.Fatal("star must short-circuit")
 	}
-	if got := MergeNoProxy("A.Example, b", "a.example,c"); got != "A.Example,b,c" {
+	if got := netproxy.MergeNoProxy("A.Example, b", "a.example,c"); got != "A.Example,b,c" {
 		t.Fatalf("merge = %q", got)
 	}
 }

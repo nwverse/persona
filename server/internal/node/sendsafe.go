@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,17 +10,21 @@ import (
 	"strings"
 	"time"
 
-	termherdr "github.com/nwverse/persona/server/internal/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/inputbox"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/engineport"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
-	"github.com/nwverse/persona/server/internal/sessionexec"
-	"github.com/nwverse/persona/server/internal/sessionexec/assistant"
 )
 
 // Typing into someone's terminal is the riskiest thing Persona does. Before a message goes into a running agent's
@@ -34,22 +39,17 @@ import (
 // without typing it again. See docs/protocol/protocol.md "Sending messages".
 
 // dialogKeys checks that the session's screen still shows the dialog a card was made from (same revision) and
-// returns the keys for option, worked out from the screen as it is now (an unnumbered list moves from where the cursor
-// is): keys nil when no option is named (the caller's keys stand). A changed or gone dialog refuses with
+// returns it with the keys for option, worked out from the screen as it is now (an unnumbered list moves from where the
+// cursor is): keys nil when no option is named (the caller's keys stand). A changed or gone dialog refuses with
 // prompt_changed, nothing pressed.
-func (n *Node) dialogKeys(ctx context.Context, id, rev, option string) (keys, pre []string, err error) {
+func (n *Node) dialogKeys(ctx context.Context, id, rev, option string) (d *screen.Dialog, keys, pre []string, err error) {
 	pane, err := n.paneFor(ctx, id)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	text, err := n.dialogScreen(ctx, pane)
-	if errors.Is(err, errDialogCut) {
-		return nil, nil, refusal(notDelivered, dialogCutMessage, nil)
+	if d, err = n.dialogIn(ctx, pane); err != nil {
+		return nil, nil, nil, err
 	}
-	if err != nil {
-		return nil, nil, err
-	}
-	d := screen.ParseDialog(text)
 	if !sameDialog(d, rev) && d != nil && d.CommandCut {
 		// A card made from the whole prompt (cardScreen, #23323): its revision covers the command from its first row,
 		// which the bottom rows do not show, so it is checked against the whole prompt, read again now. A card made
@@ -60,20 +60,94 @@ func (n *Node) dialogKeys(ctx context.Context, id, rev, option string) (keys, pr
 			}
 		}
 	}
-	if !sameDialog(d, rev) {
-		return nil, nil, n.promptChanged(id, pane, rev, d)
-	}
-	if option == "" {
-		return nil, nil, nil
+	if d, err = n.answerable(id, pane, rev, d); err != nil || option == "" {
+		return d, nil, nil, err
 	}
 	o := d.Option(option)
 	if o == nil {
-		return nil, nil, fmt.Errorf("the dialog has no option %q", option)
+		return nil, nil, nil, fmt.Errorf("the dialog has no option %q", option)
 	}
 	if o.Kind == screen.KindTypeSomething {
-		return []string{"enter"}, o.Keys, nil
+		return d, []string{"enter"}, o.Keys, nil
 	}
-	return o.Keys, nil, nil
+	return d, o.Keys, nil, nil
+}
+
+// dialogIn is the dialog on pane's screen, nil when there is none; one too long to read refuses an answer.
+func (n *Node) dialogIn(ctx context.Context, pane string) (*screen.Dialog, error) {
+	text, err := n.dialogScreen(ctx, pane)
+	if errors.Is(err, errDialogCut) {
+		return nil, refusal(notDelivered, dialogCutMessage, nil)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return screen.ParseDialog(text), nil
+}
+
+// answerable is d, read from pane, when it is the dialog with revision rev and may be answered; else the refusal. The
+// screen can be an old picture (#45688): what the session's hooks wait on goes before it.
+func (n *Node) answerable(id, pane, rev string, d *screen.Dialog) (*screen.Dialog, error) {
+	if !sameDialog(d, rev) {
+		return nil, n.promptChanged(id, pane, rev, d)
+	}
+	if n.activeAskTable().Replaced(id, d) {
+		n.logf("session %s: its hook waits on another question than dialog %s, which its screen shows", id, rev)
+		return nil, n.promptChanged(id, pane, rev, nil)
+	}
+	return d, nil
+}
+
+// dialogMulti answers the multi-select question of the dialog a card was made from (same revision), by until
+// (claude.AnswerMulti). A changed or gone dialog refuses with prompt_changed before any key.
+func (n *Node) dialogMulti(ctx context.Context, id, rev string, want []string, text string, until time.Time) error {
+	pane, err := n.paneFor(ctx, id)
+	if err != nil {
+		return err
+	}
+	d, err := n.dialogIn(ctx, pane)
+	if err != nil {
+		return err
+	}
+	if d == nil || !d.Multi {
+		return n.promptChanged(id, pane, rev, d)
+	}
+	if d, err = n.answerable(id, pane, rev, d); err != nil {
+		return err
+	}
+	text = strings.Join(strings.Fields(text), " ") // one line: a newline would be enter
+	if text != "" && !n.canTypeText(pane) {
+		return refusal(cannotType, cannotTypeMessage, nil)
+	}
+	wanted := map[string]bool{}
+	for _, k := range want {
+		if o := d.Option(k); o == nil || o.Kind != "" {
+			return fmt.Errorf("the dialog has no option %q to check", k)
+		}
+		wanted[k] = true
+	}
+	pressed, err := claude.AnswerMulti(ctx, pane, d, wanted, text, until, n.dialogPorts(id))
+	if pressed {
+		return uncertain(err)
+	}
+	return err
+}
+
+// dialogPorts are the terminal of session id for an answer under way: a dialog another question has replaced is none.
+func (n *Node) dialogPorts(id string) claude.DialogPorts {
+	return claude.DialogPorts{SendKeys: n.sendKeys, SendText: n.sendText,
+		Read: func(ctx context.Context, pane string) (*screen.Dialog, error) {
+			text, err := n.dialogScreen(ctx, pane)
+			if err != nil {
+				n.logf("session %s: reading pane %s for its dialog: %v", id, pane, err)
+				return nil, err
+			}
+			d := screen.ParseDialog(text)
+			if n.activeAskTable().Replaced(id, d) {
+				return nil, nil
+			}
+			return d, nil
+		}}
 }
 
 // sameDialog: d is the dialog whose revision a card carries. A hub from before #5538 made the card with the old
@@ -159,9 +233,13 @@ type sendOpts struct {
 	// CompactIfFull: the assistant's agent_send (#11137): a Claude Code or Codex Agent whose context is nearly full when
 	// the message would go in is compacted with its own /compact first (compact_before_send.go).
 	CompactIfFull bool `json:"compact_if_full"`
+	// Older managers set CompactIfFull on every nearly full wake. Only callers that saw
+	// idle_compact_if_full can require checked idle compaction before Agy task input.
+	RequireIdleCompact bool `json:"require_idle_compact,omitempty"`
 	// readBox: a screen that cannot be read refuses (unreadBoxRefusal) instead of passing for an empty box. After a
 	// command that may still sit in the box (ultracode.go), not knowing is not enough to type after it.
-	readBox bool
+	readBox       bool
+	lockedSession string // only a send holding this session's input lock may recover a takeback, or probe a herdr box
 	// boxByCaller: the caller reads Claude's box itself right after this check, to refuse in words of its own (an
 	// effort or speed change: claudeBox). On a plain screen the box is then left to it, not probed here as well.
 	boxByCaller bool
@@ -206,6 +284,18 @@ func refusal(code, message string, data map[string]any) error {
 	return &rpc.Error{Code: code, Message: message, Data: b}
 }
 
+// rawMap crosses a typed-port JSON document back to the untyped map the node's
+// legacy projection and runtime helpers mutate. The modelpool package carries
+// only json.RawMessage payloads; this conversion lives at the adapter.
+func rawMap(raw json.RawMessage) map[string]any {
+	var data map[string]any
+	_ = json.Unmarshal(raw, &data)
+	if data == nil {
+		return map[string]any{}
+	}
+	return data
+}
+
 // failure is a coded failure of something other than a message (a tab, a pane, a start's new tab): code and data for
 // the hub to word in the reader's language (apierr), message the default language's words. Unlike refusal it says
 // nothing about delivery.
@@ -243,7 +333,7 @@ func (n *Node) checkPaneFor(ctx context.Context, pane, kind string, opts sendOpt
 	}
 	n.refreshFinishedHerdrPane(pane)
 	if opts.readBox {
-		return unreadBoxRefusal()
+		return n.unreadScreen(pane, err)
 	}
 	return deliveryRefusal(host.Mark(err, host.ErrNotDelivered))
 }
@@ -261,6 +351,16 @@ func (n *Node) checkPaneReady(ctx context.Context, pane, kind string, opts sendO
 		}
 		return n.codexReady(ctx, pane, false)
 	}
+	// Before any key this check may press: the screen can show the picture from before the question came up (#45688).
+	if id := cmp.Or(opts.lockedSession, n.paneCaller(pane)); n.typesInto(pane) && n.waitsForInput(id) {
+		text, err := n.readPane(ctx, pane, "visible", 60)
+		if errors.Is(err, errTerminalFinished) {
+			return err
+		}
+		if !opts.DismissNotice || err != nil || !n.waitsOnNotice(id, text) {
+			return dialogRefusalOf(text, false)
+		}
+	}
 	// Claude in a host that reads screens without colors (host.PlainScreen: a draft and the grey placeholder look the
 	// same there), any other agent: the numbered approvals and pickers; then Claude's box, probed (plainBoxRefusal).
 	if kind != "claude" || n.plainScreen(pane) {
@@ -269,13 +369,13 @@ func (n *Node) checkPaneReady(ctx context.Context, pane, kind string, opts sendO
 			return err
 		}
 		if err != nil && opts.readBox {
-			return unreadBoxRefusal()
+			return n.unreadScreen(pane, err)
 		}
 		if err == nil && opts.DismissNotice {
 			if text, err = n.closeNotices(ctx, pane, text, false); err != nil {
 				return err
 			}
-			if kind == "claude" && effortPickerShown(text) {
+			if kind == "claude" && modelpool.EffortPickerShown(text) {
 				if text, err = n.closeStrayEffortPicker(ctx, pane, false); err != nil {
 					return err
 				}
@@ -289,7 +389,7 @@ func (n *Node) checkPaneReady(ctx context.Context, pane, kind string, opts sendO
 		}
 		return nil
 	}
-	unread := false  // the last read failed: it says nothing of the box
+	var unread error // why the last read failed (nil: it did not): it says nothing of the box
 	cut := false     // … because herdr cut its every answer (herdr.ErrTruncated): it is there, the screen is not
 	colored := false // the last read had colors: only they tell Claude's grey suggestion from a draft
 	partial := false // the last read is the screen's bottom rows only (bottomRead): a dialog's head may be above them
@@ -311,15 +411,15 @@ func (n *Node) checkPaneReady(ctx context.Context, pane, kind string, opts sendO
 				return "", readErr
 			}
 		}
-		unread, cut = err != nil, errors.Is(err, herdr.ErrTruncated)
+		unread, cut = err, errors.Is(err, herdr.ErrTruncated)
 		return s, nil
 	}
 	shown, err := read()
 	if err != nil {
 		return err
 	}
-	if unread && (opts.readBox || cut) {
-		return unreadBoxRefusal()
+	if unread != nil && (opts.readBox || cut) {
+		return n.unreadScreen(pane, unread)
 	}
 	// Only a whole screen tells a notice from a dialog whose head is above the bottom rows: Enter there would answer it.
 	if opts.DismissNotice && !partial {
@@ -327,7 +427,7 @@ func (n *Node) checkPaneReady(ctx context.Context, pane, kind string, opts sendO
 			return err
 		}
 		// A /effort picker left open is a settings picker, not a question: Esc closes it with nothing changed.
-		if effortPickerShown(screen.Plain(shown)) {
+		if modelpool.EffortPickerShown(screen.Plain(shown)) {
 			if _, err = n.closeStrayEffortPicker(ctx, pane, true); err != nil {
 				return err
 			}
@@ -348,25 +448,44 @@ func (n *Node) checkPaneReady(ctx context.Context, pane, kind string, opts sendO
 	}
 	// The words of a message Claude took back, still in its box: emptied first, or they would be glued to this one
 	// (withdrawn.go). A draft edited at the computer is not those words, and is refused below as before.
-	if code == screen.InputDraft && colored && !partial && n.clearWithdrawnDraft(ctx, pane, shown) {
+	if code == screen.InputDraft && colored && !partial && n.clearWithdrawnDraft(ctx, opts.lockedSession, pane, shown) {
 		time.Sleep(150 * time.Millisecond)
 		if shown, err = read(); err != nil {
 			return err
 		}
 		code, in = screen.CheckClaude(shown)
+		if unread != nil || partial || !colored || code == "" && !in.Box {
+			return n.unreadScreen(pane, errors.New("cannot verify empty input after withdrawal"))
+		}
+		if code == "" {
+			n.logf("session %s: emptied Claude's input box of the words it took back, before a send", opts.lockedSession)
+		}
+	}
+	// Read or drawn without colors (NO_COLOR), the box is asked: for a message only, never for a check of the node's own (#46483).
+	if code == screen.InputDraft && (!colored || in.Colorless) && n.holdsSuggestion(ctx, pane, opts) {
+		return nil
 	}
 	if code == screen.InputDraft && clearDraft != "" && in.Clearable == clearDraft {
 		if err := n.sendKeys(ctx, pane, screen.ClearKeys...); err != nil {
 			return refusal(code, draftMessage(in.Text), map[string]any{"draft": in.Text})
 		}
+		n.boxDrafts.Forget(pane) // the suggestion that comes back may read the same as the draft
 		time.Sleep(150 * time.Millisecond)
 		if shown, err = read(); err != nil {
 			return err
 		}
 		code, in = screen.CheckClaude(shown)
+		// The keys empty a draft and do nothing to a suggestion: the same text still there may be one in a style unknown here.
+		same := in.Clearable == clearDraft
+		if code == screen.InputDraft && (same || !colored || in.Colorless) && n.holdsSuggestion(ctx, pane, opts) {
+			return nil
+		}
+		if same {
+			in.Clearable = "" // a clear that has just failed is not offered again
+		}
 	}
-	if unread && (opts.readBox || cut) {
-		return unreadBoxRefusal()
+	if unread != nil && (opts.readBox || cut) {
+		return n.unreadScreen(pane, unread)
 	}
 	switch code {
 	case screen.DialogOpen:
@@ -395,8 +514,8 @@ func (n *Node) checkPaneReady(ctx context.Context, pane, kind string, opts sendO
 // whose user chose to clear that exact draft (clear_draft) has it cleared and the box confirmed free first
 // (clearClaudeBox). A host that cannot probe keeps the check from before the probe: only dialogs refuse.
 func (n *Node) plainBoxRefusal(ctx context.Context, pane, shown, clearDraft string) error {
-	text, _ := tuiPromptText(shown)
-	if promptTextEmpty(text) {
+	text, _ := modelpool.TuiPromptText(shown)
+	if modelpool.PromptTextEmpty(text) {
 		return nil
 	}
 	if h, _, err := n.paneHost(pane); err != nil {
@@ -408,22 +527,22 @@ func (n *Node) plainBoxRefusal(ctx context.Context, pane, shown, clearDraft stri
 	// own message and call it a draft (as herdr's check does).
 	for wait := time.Now().Add(2 * time.Second); n.ourInput(pane, text) && time.Now().Before(wait); {
 		if !sleepCtx(ctx, 100*time.Millisecond) {
-			return unreadBoxRefusal()
+			return n.unreadScreen(pane, ctx.Err())
 		}
 		s, err := n.readPane(ctx, pane, "visible", 60)
 		if errors.Is(err, errTerminalFinished) {
 			return err
 		}
 		if err != nil {
-			return unreadBoxRefusal()
+			return n.unreadScreen(pane, err)
 		}
-		if text, _ = tuiPromptText(s); promptTextEmpty(text) {
+		if text, _ = modelpool.TuiPromptText(s); modelpool.PromptTextEmpty(text) {
 			return nil
 		}
 	}
 	var box boxState
 	var err error
-	if clearDraft != "" && clearDraft == text && boxOneRow(text) {
+	if clearDraft != "" && clearDraft == text && inputbox.OneRow(text) {
 		box, err = n.clearClaudeBox(ctx, pane, text)
 	} else {
 		box, err = n.probedBox(ctx, pane, text)
@@ -442,7 +561,7 @@ func (n *Node) plainBoxRefusal(ctx context.Context, pane, shown, clearDraft stri
 	// Never the draft's text in the log.
 	n.logf("send to %s refused: text typed in the box (box probe)", pane)
 	data := map[string]any{"draft": box.text}
-	if boxOneRow(box.text) {
+	if inputbox.OneRow(box.text) {
 		data["clearable"] = box.text
 	}
 	return refusal(screen.InputDraft, draftMessage(box.text), data)
@@ -465,6 +584,14 @@ const (
 // box: nothing typed. The hub words it by its reason (apierr's notDeliveredKeys, #17057).
 func unreadBoxRefusal() error {
 	return refusal(notDelivered, i18n.T(i18n.Default, "rpc-errors.not_delivered_screen_unreadable"), map[string]any{"reason": "screen_unreadable"})
+}
+
+// unreadScreen is unreadBoxRefusal for a read of pane that failed with err: the error to the node's log with the pane
+// and its host, its class (never its words, which may carry paths) to the refusal's read_error (#36072).
+func (n *Node) unreadScreen(pane string, err error) error {
+	class := nodekit.ReadErrorClass(err, herdr.ErrTruncated, errTerminalFinished)
+	n.logf("send to %s refused: screen unreadable (%s host, %s): %v", pane, host.ParsePane(pane).Kind, class, err)
+	return refusal(notDelivered, i18n.T(i18n.Default, "rpc-errors.not_delivered_screen_unreadable"), map[string]any{"reason": "screen_unreadable", "read_error": class})
 }
 
 // shellOnlyRefusal refuses a send into a pane whose agent exited, its terminal back at the shell: nothing typed. The
@@ -544,7 +671,7 @@ func dialogRefusal(plain string) error { return dialogRefusalOf(plain, true) }
 // notice, since the dialog's head and other options may be above them.
 func dialogRefusalOf(plain string, whole bool) error {
 	head, notice := screen.DialogHead(plain), whole && screen.NoticeOnly(plain)
-	picker := whole && !notice && effortPickerShown(plain) // Esc closes it, nothing changed: dismiss_notice may (effort_picker.go)
+	picker := whole && !notice && modelpool.EffortPickerShown(plain) // Esc closes it, nothing changed: dismiss_notice may (effort_picker.go)
 	msg := dialogMessage
 	if head != "" {
 		msg = "电脑上的终端正开着一个对话框（「" + clipDialog(head, 120) + "」），这条消息没有发出去："
@@ -672,9 +799,7 @@ func (n *Node) notRunningRefusal(ctx context.Context, id string) error {
 	if _, ok := h.(host.Launcher); ok && h.Kind() != host.Orca {
 		return nil
 	}
-	n.mu.Lock()
-	pane := n.lastPanes[id]
-	n.mu.Unlock()
+	pane := n.panes.View().LastPane(id)
 	if pane != "" {
 		if ph, ref := n.hosts.Pane(pane); ph != nil {
 			if _, err := ph.Agent(ctx, ref); err == nil {

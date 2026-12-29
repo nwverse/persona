@@ -1,3 +1,5 @@
+//go:build !node_shard || node_host
+
 package node
 
 import (
@@ -7,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -39,7 +42,7 @@ func orcaWaiting(t *testing.T, pid int) (*Node, *orcarttest.Fake, *fakeProcs, st
 	o.SetTerminals(orcaTerm("term_1", "tab1", "leaf1", "claude"))
 	o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",
 		orcarttest.Agent("tab1:leaf1", "claude", "waiting")))
-	procs.set("tab1:leaf1", orcaProc{pid: pid, agent: "claude"})
+	procs.set("tab1:leaf1", orca.NewProc(pid, "claude", "", time.Time{}, ""))
 	return n, o, procs, home
 }
 
@@ -52,7 +55,7 @@ func TestOrcaForkAndResumeStayOnTheProcessSession(t *testing.T) {
 	stubOrcaPaneEnv(t, pid, "tab1:leaf1")
 	writeTranscript(t, home, orcaCwd, sidB, time.Now(), `{"type":"custom-title","customTitle":"parent"}`)
 	n.mu.Lock()
-	n.panes[pane] = sidB // the start/hook binding still names the parent
+	n.panes.Bind(n.paneGrants(), pane, sidB) // the start/hook binding still names the parent
 	n.mu.Unlock()
 
 	listed := byID(listSessions(t, n))
@@ -86,10 +89,10 @@ func TestOrcaForkAndResumeStayOnTheProcessSession(t *testing.T) {
 // A message to the session in that pane is typed there, including after the live list lost the row, and is not
 // refused open_elsewhere or resumed into a new terminal.
 func TestOrcaSendTypesIntoTheDrivenPane(t *testing.T) {
-	withSubmitGrace(t, 50*time.Millisecond)
 	const pane = "orca:tab1:leaf1"
 	pid := os.Getpid()
 	n, o, _, home := orcaWaiting(t, pid)
+	n.claudeTiming.Grace = 50 * time.Millisecond
 	stubOrcaPaneEnv(t, pid, "tab1:leaf1")
 	writeTranscript(t, home, orcaCwd, sidB, time.Now(), `{"type":"custom-title","customTitle":"parent"}`)
 	if byID(listSessions(t, n))[sidA].PaneID != pane {
@@ -101,17 +104,17 @@ func TestOrcaSendTypesIntoTheDrivenPane(t *testing.T) {
 	// The list no longer has the session, and a refresh cannot learn it from the process table. The process file
 	// and the pane variable still name this terminal.
 	n.mu.Lock()
-	n.agents = map[string]host.Agent{}
-	n.hostAgents = nil
+	seedLiveAgents(n, map[string]host.Agent{})
+	seedHostAnswer(n, host.Orca, 1, nil, nil)
 	n.processSessions = nil
-	n.panes[pane] = sidB
+	n.panes.Bind(n.paneGrants(), pane, sidB)
 	n.panePIDs[pane] = panePID{pid: 0, checked: time.Now()}
 	n.mu.Unlock()
 
 	if _, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "the card answer"}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(150 * time.Millisecond) // sleep-ok: past submitGrace, as TestOrcaSendChecksForADialogThenPrompts does
+	time.Sleep(150 * time.Millisecond) // sleep-ok: past the grace, as TestOrcaSendChecksForADialogThenPrompts does
 	pasted := false
 	for _, line := range o.Trace("terminal.send") {
 		if strings.Contains(line, "the card answer") {

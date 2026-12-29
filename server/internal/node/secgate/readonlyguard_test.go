@@ -6,7 +6,57 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/proto"
+	"pgregory.net/rapid"
 )
+
+func TestEnforcedReadonlyMode(t *testing.T) {
+	withPlan := proto.PermissionModeSetOf(proto.ModeDefault, proto.ModePlan, proto.ModeBypass)
+	for _, tc := range []struct {
+		agent string
+		modes proto.PermissionModeSet
+		want  string
+	}{
+		{"pi", withPlan, proto.ModePlan},
+		{"reviewbot", withPlan, proto.ModePlan},
+		{"reviewbot", proto.PermissionModeSetOf(proto.ModeDefault, proto.ModeBypass), proto.ModeDefault},
+		{"reviewbot", 0, proto.ModeDefault},
+		{"agy", withPlan, proto.ModeDefault},
+	} {
+		if got := EnforcedReadonlyMode(tc.agent, tc.modes); got != tc.want {
+			t.Errorf("enforced %s with %v: got %q, want %q", tc.agent, tc.modes.List(), got, tc.want)
+		}
+	}
+}
+
+func TestEnforcedReadonlyModeRapid(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		agent := rapid.OneOf(rapid.SampledFrom([]string{"agy", "pi"}), rapid.String()).Draw(t, "agent")
+		modes := proto.PermissionModeSet(rapid.Uint8().Draw(t, "modes"))
+		got := EnforcedReadonlyMode(agent, modes)
+		if got != proto.ModePlan && got != proto.ModeDefault {
+			t.Fatalf("unexpected enforced mode %q", got)
+		}
+		if (got == proto.ModePlan) != (agent != "agy" && modes.Has(proto.ModePlan)) {
+			t.Fatalf("agent %q modes %v selected %q", agent, modes.List(), got)
+		}
+		// Writable modes and unknown bits must never influence the selection.
+		if got != EnforcedReadonlyMode(agent, modes&proto.PermissionModeSetOf(proto.ModePlan)) {
+			t.Fatalf("unrelated mode bits changed the enforced mode for %q", agent)
+		}
+		request := rapid.OneOf(rapid.SampledFrom(proto.PermissionModes), rapid.String(), rapid.Just("")).Draw(t, "request")
+		modesCall := rapid.Bool().Draw(t, "modesCall")
+		if modelpool.ReadonlyModeAllowed(request, got, modesCall) != (request == "" || !modesCall && request == got) {
+			t.Fatalf("agent %q locked to %q, requested %q (modes=%t)", agent, got, request, modesCall)
+		}
+		reply := rapid.OneOf(rapid.SampledFrom(proto.PermissionModes), rapid.String(), rapid.Just("")).Draw(t, "reply")
+		if modelpool.ReadonlyModesReplyAllowed(request, reply, got) != (request == "" && (reply == "" || reply == got)) {
+			t.Fatalf("agent %q locked to %q, requested %q, reply %q", agent, got, request, reply)
+		}
+	})
+}
 
 func TestShouldDenyMatrix(t *testing.T) {
 	check := func(tool, command string, want bool) {
@@ -23,7 +73,7 @@ func TestShouldDenyMatrix(t *testing.T) {
 		check("Bash", cmd, false)
 	}
 	for _, cmd := range []string{
-		"ls > out", "cat < input", "ls 2>out", "touch out", "sed -i s/a/b/ input", "ls | tee out",
+		"cat < .env", "cat < ~/.ssh/id_ed25519", "ls > out", "ls 2>out", "touch out", "sed -i s/a/b/ input", "ls | tee out",
 		`python -c 'open("out","w").write("x")'`, "git checkout main", "git --version && touch out", "git --help checkout",
 		"git diff --output=out", "python help run", "find . -delete", "find . -exec touch out ';'", "find . -fprint out",
 		"find . -ok touch out ';'", "find . -fls out", "find -L .", "rg --pre tool pattern .", "grep x $(touch out)",
@@ -54,7 +104,7 @@ func TestShouldDenyMatrix(t *testing.T) {
 		t.Fatalf("EvaluateWithServer(spoofed server) = %+v, want deny_tool_not_readonly", v)
 	}
 
-	if ToolMatcher != "PowerShell|Write|Edit|MultiEdit|NotebookEdit|ExitPlanMode" {
+	if ToolMatcher != "PowerShell|Write|Edit|MultiEdit|NotebookEdit|EnterPlanMode|ExitPlanMode" {
 		t.Fatalf("ToolMatcher = %q, want built-in matcher", ToolMatcher)
 	}
 	if DispatchMatcher != "*" {
@@ -187,6 +237,64 @@ func TestLoopPaths(t *testing.T) {
 	cwd := t.TempDir()
 	if !LoopPaths("Bash", json.RawMessage(`{"command":"for f in a b; do cat $f; done"}`), cwd) || LoopPaths("Bash", json.RawMessage(`{"command":"for f in a; do cat $f > out; done"}`), cwd) {
 		t.Fatal("unexpected loop path proof")
+	}
+}
+
+func TestReadPaths(t *testing.T) {
+	cwd := t.TempDir()
+	if err := os.Symlink(t.TempDir(), filepath.Join(cwd, "elsewhere")); err != nil {
+		t.Fatal(err)
+	}
+	loopRaw := json.RawMessage(`{"command":"for f in a b; do cat $f; done"}`)
+	if loop, read := ReadPaths("Bash", loopRaw, cwd, cwd); !loop || !read {
+		t.Fatalf("loop=%v read=%v for a workspace loop", loop, read)
+	}
+	if loop, read := ReadPaths("Bash", json.RawMessage(`{"command":"ls"}`), cwd, cwd); loop || !read {
+		t.Fatalf("loop=%v read=%v for ls", loop, read)
+	}
+	// A card asked from the launch root while the hook runs in a physical
+	// subdirectory is the #40452 cwd-drift case: a bare inspection there is
+	// still proven once the subtree (symlinks resolved) is aligned.
+	if loop, read := ReadPaths("Bash", json.RawMessage(`{"command":"ls"}`), cwd, filepath.Dir(cwd)); loop || !read {
+		t.Fatalf("subdir cwd drift: loop=%v read=%v, want read proven", loop, read)
+	}
+	for _, c := range []struct {
+		tool, input, cardCwd string
+	}{{"Bash", `{"command":"ls elsewhere"}`, cwd}, {"Read", `{"file_path":"a"}`, cwd}} {
+		if loop, read := ReadPaths(c.tool, json.RawMessage(c.input), cwd, c.cardCwd); loop || read {
+			t.Errorf("proved %s %s from %s", c.tool, c.input, c.cardCwd)
+		}
+	}
+	externalRaw := json.RawMessage(`{"command":"example-api GET /me"}`)
+	for _, tc := range []struct {
+		dispatch, allowed, want bool
+	}{{true, true, true}, {true, false, false}, {false, true, false}} {
+		classify := func(cmd string, args []string, cwd string) (bool, bool) {
+			return cmd == "example-api", cmd == "example-api" && tc.allowed
+		}
+		if loop, read, externalRead := ReadPathsWithDispatch("Bash", externalRaw, cwd, cwd, tc.dispatch, classify); loop || read != tc.want || externalRead != (tc.dispatch && tc.allowed) {
+			t.Errorf("dispatch=%v allowed=%v: loop=%v read=%v external=%v, want false %v %v", tc.dispatch, tc.allowed, loop, read, externalRead, tc.want, tc.dispatch && tc.allowed)
+		}
+	}
+	if _, read, externalRead := ReadPathsWithDispatch("Bash", json.RawMessage(`{"command":"ls"}`), cwd, cwd, true, func(string, []string, string) (bool, bool) { return false, false }); !read || externalRead {
+		t.Errorf("generic command borrowed an external proof: read=%v external=%v", read, externalRead)
+	}
+}
+
+func TestExecutionCwdForBashPermissionRequest(t *testing.T) {
+	cwd := "/work/repo/sub"
+	if got := ExecutionCwdFor("PermissionRequest", "Bash", cwd); got != cwd {
+		t.Fatalf("Bash permission card should carry the real cwd: got %q", got)
+	}
+	for _, tc := range []struct{ event, tool string }{
+		{"PreToolUse", "Bash"},
+		{"PermissionRequest", "Read"},
+		{"PermissionRequest", "mcp__persona__mail_send"},
+		{"PostToolUse", "Bash"},
+	} {
+		if got := ExecutionCwdFor(tc.event, tc.tool, cwd); got != "" {
+			t.Fatalf("ExecutionCwdFor(%q,%q)=%q, want empty", tc.event, tc.tool, got)
+		}
 	}
 }
 

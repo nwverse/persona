@@ -6,10 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/revision"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -81,7 +83,7 @@ func TestTodoViewPushFollowsLinkedRuns(t *testing.T) {
 			t.Fatalf("a working run's to-do: %+v", v)
 		}
 		settled := func() int {
-			clock.advance(todoViewSettle + todosSettle)
+			clock.advance(revision.Settle + todosSettle)
 			return todosSent(e)
 		}
 		sent := todosSent(e)
@@ -164,7 +166,7 @@ func TestTodoViewPushOnceForManyRuns(t *testing.T) {
 				e.sessions(machine, changed...)
 			}
 		}
-		clock.advance(todoViewSettle + todosSettle)
+		clock.advance(revision.Settle + todosSettle)
 		if n := todosSent(e); n != sent+1 {
 			t.Fatalf("six runs asking at once sent %d todos events, want 1", n-sent)
 		}
@@ -212,89 +214,6 @@ func TestTodoViewPushWhenJustFinishedEnds(t *testing.T) {
 	})
 }
 
-// The clock checks the views at the earliest next_change_at, never sooner than a minute after its last check and
-// never sleeping longer than an hour.
-func TestTodoViewWakeBounds(t *testing.T) {
-	f := newFakeHub().withMachine()
-	e := &todoEnv{t: t, s: newStorelessService(t, f), f: f}
-	clock := todoViewClock(e)
-	b := &e.s.tview
-	now := clock.Now()
-	arm := func(next map[string]time.Time, woke time.Time) time.Time {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		b.stopWakeLocked()
-		b.next, b.woke = next, woke
-		e.s.todoViewArmLocked()
-		return b.wakeAt
-	}
-	soon := now.Add(10 * time.Minute)
-	if at := arm(map[string]time.Time{"a": now.Add(3 * time.Hour), "b": soon}, time.Time{}); !at.Equal(soon) {
-		t.Errorf("the earliest of two: %v, want %v", at, soon)
-	}
-	if at := arm(map[string]time.Time{"a": now.Add(24 * time.Hour)}, time.Time{}); !at.Equal(now.Add(todoViewWakeCap)) {
-		t.Errorf("a far one: %v, want the cap %v", at, now.Add(todoViewWakeCap))
-	}
-	if at := arm(map[string]time.Time{"a": now}, now.Add(-10*time.Second)); !at.Equal(now.Add(50 * time.Second)) {
-		t.Errorf("one due now, checked 10 s ago: %v, want a minute after that check", at)
-	}
-	if at := arm(nil, time.Time{}); !at.IsZero() {
-		t.Errorf("nothing to change: a check at %v", at)
-	}
-	// One due before the to-dos are loaded is looked at again a minute later, not at once over and over.
-	arm(map[string]time.Time{"a": now.Add(-time.Second)}, time.Time{})
-	b.mu.Lock()
-	seq := b.wakeSeq
-	b.mu.Unlock()
-	e.s.todoViewWake(seq)
-	b.mu.Lock()
-	at := b.wakeAt
-	b.mu.Unlock()
-	if !at.Equal(now.Add(todoViewWakeEvery)) {
-		t.Errorf("one due before the to-dos are loaded: a check at %v, want %v", at, now.Add(todoViewWakeEvery))
-	}
-}
-
-// What a row is filed under follows its section, reason, asks, marks and steps, never its line, since,
-// next_change_at or rank.
-func TestTodoClassLeavesOutTheLine(t *testing.T) {
-	at := time.Date(2026, 4, 1, 9, 0, 0, 0, time.UTC)
-	working := func(text string) *assistantwire.TodoLine {
-		return &assistantwire.TodoLine{Key: "working", Args: map[string]string{"text": text}}
-	}
-	base := assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseWorking, Section: assistantwire.TodoListSectionWorking,
-		Reason: assistantwire.TodoReasonAgentRunning, Line: working("a"), Since: at, NextChangeAt: at.Add(48 * time.Hour),
-		Rank: 2}
-	same := base
-	same.Line, same.Since, same.NextChangeAt, same.Rank = working("b"), at.Add(time.Minute), at.Add(49*time.Hour), 0
-	if todoClassOf(base) != todoClassOf(same) {
-		t.Error("the line, since, next_change_at or rank changed what the row is filed under")
-	}
-	for name, change := range map[string]func(*assistantwire.TodoSummary){
-		"section":  func(v *assistantwire.TodoSummary) { v.Section = assistantwire.TodoListSectionWaiting },
-		"reason":   func(v *assistantwire.TodoSummary) { v.Reason = assistantwire.TodoReasonBackground },
-		"asks":     func(v *assistantwire.TodoSummary) { v.Asks = []assistantwire.OwnerAsk{{ID: "run:server/s1@1"}} },
-		"inactive": func(v *assistantwire.TodoSummary) { v.Inactive = at },
-		"can_wait": func(v *assistantwire.TodoSummary) { v.CanWait = true },
-		"seen":     func(v *assistantwire.TodoSummary) { v.Seen = true },
-		"steps":    func(v *assistantwire.TodoSummary) { v.Steps = &assistantwire.TodoStepCount{Done: 1, Total: 2} },
-	} {
-		v := base
-		change(&v)
-		if todoClassOf(v) == todoClassOf(base) {
-			t.Errorf("%s: the row is filed alike", name)
-		}
-	}
-	// A run's ask whose card lands after it came to ask answers differently (its kind, its risk), with the same id.
-	asking := base
-	asking.Asks = []assistantwire.OwnerAsk{{ID: "run:server/s1@1", Kind: assistantwire.OwnerAskKindQuestion}}
-	carded := asking
-	carded.Asks = []assistantwire.OwnerAsk{{ID: "run:server/s1@1", Kind: assistantwire.OwnerAskKindTool, Interaction: "ix_1"}}
-	if todoClassOf(carded) == todoClassOf(asking) {
-		t.Error("a run's ask that got its card is filed alike")
-	}
-}
-
 // workingRun is a run on its way since began, its latest line activity.
 func workingRun(id string, began time.Time, activity string) proto.Session {
 	return proto.Session{SessionID: id, Title: "Hedge trimming", Status: proto.StatusWorking, State: proto.StateWorking,
@@ -322,7 +241,7 @@ func TestTodoViewPushFollowsAStep(t *testing.T) {
 		asks := asking(run, began.Add(40*time.Second))
 		storeRunAwaitingOwner(t, database, step, "run:server/s1@"+asks.StateSince.Format(time.RFC3339Nano))
 		e.sessions("server", asks)
-		clock.advance(todoViewSettle + todosSettle)
+		clock.advance(revision.Settle + todosSettle)
 		if n := todosSent(e); n != sent+1 {
 			t.Fatalf("the step's run asking sent %d todos events, want 1", n-sent)
 		}
@@ -353,7 +272,7 @@ func TestTodoViewSeenThenSteps(t *testing.T) {
 			step := run
 			step.Activity, step.UpdatedAt = fmt.Sprintf("trimming row %d", i+1), time.Now().UTC().Add(time.Duration(i+1)*time.Minute)
 			e.sessions("server", step)
-			clock.advance(todoViewSettle + todosSettle)
+			clock.advance(revision.Settle + todosSettle)
 			todoViewsNow(e) // as every app does after a push
 		}
 		if n := todosSent(e); n != sent+1 {
@@ -370,12 +289,6 @@ func TestTodoViewOnlyComputersWithRuns(t *testing.T) {
 	f := newFakeHub().withMachine()
 	e := &todoEnv{t: t, s: newStorelessService(t, f), f: f}
 	clock := todoViewClock(e)
-	armed := func() bool {
-		b := &e.s.tview
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		return b.armed
-	}
 	began := time.Now().UTC().Add(-time.Minute)
 	run := workingRun("s1", began, "measuring the hedge")
 	e.sessions("server", run)
@@ -383,20 +296,20 @@ func TestTodoViewOnlyComputersWithRuns(t *testing.T) {
 	e.must("PUT", "/api/v1/todos/"+id+"/agents/server/s1", "")
 	clock.advance(time.Minute)
 	todoViewsNow(e)
-	sent := todosSent(e)
+	sent, moves := todosSent(e), e.s.viewBook.Moves()
 
 	e.sessions("laptop", asking(workingRun("s9", began, ""), began.Add(10*time.Second)))
-	if armed() {
+	if e.s.viewBook.Moves() != moves {
 		t.Fatal("a computer no to-do has a run on set the recheck going")
 	}
 	if ids := e.s.todosOnRuns(map[string]bool{"laptop": true}); len(ids) != 0 {
 		t.Fatalf("to-dos on the laptop's runs: %v", ids)
 	}
 	e.sessions("server", asking(run, began.Add(20*time.Second)))
-	if !armed() {
+	if e.s.viewBook.Moves() == moves {
 		t.Fatal("the computer of a linked run did not set the recheck going")
 	}
-	clock.advance(todoViewSettle + todosSettle)
+	clock.advance(revision.Settle + todosSettle)
 	if n := todosSent(e); n != sent+1 {
 		t.Fatalf("the linked run asking sent %d todos events, want 1", n-sent)
 	}
@@ -420,7 +333,7 @@ func TestTodoViewFailedStepReadsAsTheList(t *testing.T) {
 			e.must("PATCH", "/api/v1/todos/"+id, `{"part_of":"`+parent+`"}`)
 		}
 		e.must("PUT", "/api/v1/todos/"+step+"/agents/server/s1", "")
-		e.linkUnlisted(failed, "server", "s2")
+		e.linkUnlisted(failed, "server", "s2", "the launcher is missing")
 		if err := e.s.failTodo(context.Background(), failed, "the launcher is missing"); err != nil {
 			t.Fatal(err)
 		}
@@ -438,7 +351,7 @@ func TestTodoViewFailedStepReadsAsTheList(t *testing.T) {
 		next := run
 		next.Activity, next.UpdatedAt = "trimming the top", began.Add(30*time.Second)
 		e.sessions("server", next)
-		clock.advance(todoViewSettle + todosSettle)
+		clock.advance(revision.Settle + todosSettle)
 		if n := todosSent(e); n != sent {
 			t.Fatalf("a step of the working run sent %d todos events, want none", n-sent)
 		}
@@ -455,7 +368,7 @@ func TestTodoViewOldReadKeepsTheClock(t *testing.T) {
 		clock.advance(time.Minute)
 		todoViewsNow(e)
 		ctx := context.Background()
-		gen := e.s.todoViewGen()
+		gen, writes := e.s.viewBook.Gen(), e.s.revision.Writes()
 		list, err := e.s.listedTodos(ctx, false) // the slow read: it started while the to-do was open
 		if err != nil {
 			t.Fatal(err)
@@ -471,7 +384,7 @@ func TestTodoViewOldReadKeepsTheClock(t *testing.T) {
 			t.Fatalf("a closed to-do nobody saw: %+v", v)
 		}
 		sent := todosSent(e)
-		if e.s.todoViewsSeen(gen, old, nil) {
+		if e.s.todoViewsSeen(gen, writes, old, nil) {
 			t.Fatal("views from before the push read as a change")
 		}
 		clock.advance(v.NextChangeAt.Sub(clock.Now()) + todosSettle)
@@ -481,7 +394,7 @@ func TestTodoViewOldReadKeepsTheClock(t *testing.T) {
 	})
 }
 
-// A difference a list read finds (a run whose change reached no recheck) is told once todoViewSettle passed, as one
+// A difference a list read finds (a run whose change reached no recheck) is told once revision.Settle passed, as one
 // push; a push before that tells it, and nothing more goes out.
 func TestTodoViewReadFoundWaitsTheSettle(t *testing.T) {
 	todoStores(t, func(t *testing.T, e *todoEnv, database *db.DB) {
@@ -509,7 +422,7 @@ func TestTodoViewReadFoundWaitsTheSettle(t *testing.T) {
 		if n := todosSent(e); n != sent {
 			t.Fatalf("%d todos events before the settle", n-sent)
 		}
-		clock.advance(todoViewSettle)
+		clock.advance(revision.Settle)
 		if n := todosSent(e); n != sent+1 {
 			t.Fatalf("the difference a read found sent %d todos events, want 1", n-sent)
 		}
@@ -519,7 +432,7 @@ func TestTodoViewReadFoundWaitsTheSettle(t *testing.T) {
 		e.f.setSessions("server", run)
 		todoViewsNow(e)
 		e.must("PATCH", "/api/v1/todos/"+other, `{"title":"Sweep the whole path"}`)
-		clock.advance(todoViewSettle + todosSettle)
+		clock.advance(revision.Settle + todosSettle)
 		if n := todosSent(e); n != sent+2 {
 			t.Fatalf("a difference a write's push told sent %d more todos events, want only the write's", n-sent-1)
 		}
@@ -560,7 +473,7 @@ func TestTodoViewPushFollowsACard(t *testing.T) {
 			storeRunAwaitingOwner(t, database, id, ix.ID)
 			ft.hold(ix)
 			ft.s.tellApps(ix)
-			clock.advance(todoViewSettle + todosSettle)
+			clock.advance(revision.Settle + todosSettle)
 			if n := todosSent(e); n != sent+1 {
 				t.Fatalf("a card on the linked run sent %d todos events, want 1", n-sent)
 			}
@@ -599,7 +512,7 @@ func TestTodoViewPushWhenTheAskGetsItsCard(t *testing.T) {
 			Question: "Trim the top too?", Options: []proto.QuestionOption{{Label: "Yes"}, {Label: "Not this time"}}}}}
 	ft.hold(ix)
 	ft.s.tellApps(ix)
-	clock.advance(todoViewSettle + todosSettle)
+	clock.advance(revision.Settle + todosSettle)
 	if n := todosSent(e); n != sent+1 {
 		t.Fatalf("the run's card landing sent %d todos events, want 1", n-sent)
 	}
@@ -607,7 +520,7 @@ func TestTodoViewPushWhenTheAskGetsItsCard(t *testing.T) {
 		v.Asks[0].Risk != assistantwire.OwnerAskRiskSafe {
 		t.Fatalf("after the card: %+v", v)
 	}
-	clock.advance(todoViewSettle + todosSettle)
+	clock.advance(revision.Settle + todosSettle)
 	if n := todosSent(e); n != sent+1 {
 		t.Fatalf("reading it again sent %d more todos events", n-sent-1)
 	}
@@ -629,12 +542,12 @@ func TestTodoViewFirstViewsAfterStartTell(t *testing.T) {
 		sent := todosSent(e)
 
 		todoViewsNow(e)
-		clock.advance(todoViewSettle + todosSettle)
+		clock.advance(revision.Settle + todosSettle)
 		if n := todosSent(e); n != sent+1 {
 			t.Fatalf("the first read after the start sent %d todos events, want 1", n-sent)
 		}
 		todoViewsNow(e)
-		clock.advance(todoViewSettle + todosSettle)
+		clock.advance(revision.Settle + todosSettle)
 		if n := todosSent(e); n != sent+1 {
 			t.Fatalf("a later read sent %d more todos events", n-sent-1)
 		}
@@ -668,16 +581,34 @@ func TestTodoViewStopsWithTheService(t *testing.T) {
 
 	e.sessions("server", asking(run, began.Add(40*time.Second))) // waits for the settle
 	todoViewsNow(e)                                              // and so does what this read finds
+	told, _ := e.s.viewBook.Views()
 	cancel()
 	e.sessions("server", asking(run, began.Add(50*time.Second)))
 	clock.advance(time.Hour)
 	if n := todosSent(e); n != sent {
 		t.Fatalf("%d todos events after the service stopped", n-sent)
 	}
-	b := &e.s.tview
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.woke.IsZero() || b.armed {
-		t.Fatalf("the views were looked at after the service stopped: woke %v, armed %v", b.woke, b.armed)
+	kept, _ := e.s.viewBook.Views()
+	told.Sort()
+	kept.Sort()
+	if !reflect.DeepEqual(kept, told) { // the closed one's view changed since, so a look would have kept another
+		t.Fatalf("the views were looked at after the service stopped: %+v, before %+v", kept, told)
+	}
+}
+
+// A row due before the to-dos are loaded is looked at again a minute later, not at once over and over, and not read.
+func TestTodoViewWakeBeforeTheTodosLoad(t *testing.T) {
+	f := newFakeHub().withMachine()
+	e := &todoEnv{t: t, s: newStorelessService(t, f), f: f}
+	clock := todoViewClock(e)
+	v, r := &e.s.viewBook, &e.s.revision
+	at := clock.Now().Add(time.Second)
+	v.CommitSeen(e.s, r, v.Gen(), r.Writes(), nil, map[string]time.Time{"a": at}, nil, false, false, false)
+	for range 3 {
+		clock.advance(at.Sub(clock.Now()))
+		at = at.Add(revision.WakeEvery)
+		if len(clock.timers) != 1 || !clock.timers[0].at.Equal(at) || e.s.todosLoaded() {
+			t.Fatalf("the next looks are %+v, want one at %v; the to-dos loaded: %v", clock.timers, at, e.s.todosLoaded())
+		}
 	}
 }

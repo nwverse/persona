@@ -46,7 +46,7 @@ func (e *routeEnv) feishuCards() func() int {
 func (e *routeEnv) announced(id string) bool {
 	e.s.chans.mu.Lock()
 	defer e.s.chans.mu.Unlock()
-	return e.s.chans.announced[id]
+	return e.s.chans.mem.Announced(id)
 }
 
 // With the switch on, a tool permission card of a supervised task stays off the owner's phone: it climbs leader → main
@@ -55,7 +55,6 @@ func (e *routeEnv) announced(id string) bool {
 // so a failure names the step.
 func TestQuietPermissionCardStaysWithItsSupervisor(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	shorten(t, &askHoldFor, 2*time.Minute)
 	pushQuietFor(t, e.s, true)
 	step := func(name string, f func(t *testing.T)) bool {
 		return t.Run(name, func(st *testing.T) {
@@ -127,7 +126,7 @@ func TestQuietPermissionCardStaysWithItsSupervisor(t *testing.T) {
 		}
 	})
 	step("with_the_leader", func(t *testing.T) {
-		if todo, ok := e.s.routedTo("ix1", "lead1", false); !ok || todo != e.todo.ID {
+		if todo, ok := e.s.fleet.cards.AnswersFrom("ix1", "lead1", false); !ok || todo != e.todo.ID {
 			t.Fatal("the card is not with the task's leader")
 		}
 	})
@@ -148,26 +147,25 @@ func TestQuietPermissionCardStaysWithItsSupervisor(t *testing.T) {
 // and long after, even with its supervisor busy, without an owner notification.
 func TestQuietOwnerOnlyCardHasNoDeadline(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	shorten(t, &askHoldFor, 2*time.Minute)
 	pushQuietFor(t, e.s, true)
 	e.raise(askPermission("ix1", "worker-1"))
 	e.noticeWith("lead1", "interaction_id=ix1")
 	start := time.Now()
 
-	e.s.askTick(start.Add(2 * askHoldFor)) // leader → main conversation
-	e.s.askTick(start.Add(4 * askHoldFor)) // main conversation → back to the leader, parked
-	e.s.askTick(start.Add(6 * askHoldFor)) // the hold expires again: the leader is reminded again
-	waitFor(t, "the internal reminder", func() bool { return len(workEventsOf(e.s, "ask_quiet_reminded")) > 0 })
+	e.s.askTick(start.Add(askHoldFor))     // leader → main conversation
+	e.s.askTick(start.Add(2 * askHoldFor)) // main conversation → back to the leader, parked
 	e.supervisorState(proto.StatusIdle, proto.StatusWorking)
 	e.s.askTick(start.Add(15 * time.Minute))
 	e.supervisorState(proto.StatusIdle, proto.StatusIdle)
+	e.s.askTick(start.Add(15*time.Minute + askHoldFor)) // the leader is reminded after the busy turn
+	waitFor(t, "the internal reminder", func() bool { return len(workEventsOf(e.s, "ask_quiet_reminded")) > 0 })
 	e.s.askTick(start.Add(time.Hour))
 	e.s.askTick(start.Add(2 * time.Hour))
 	e.settle()
 	if got := e.cardPushes("ix1"); len(got) != 0 {
 		t.Fatalf("the owner was pushed on a timeout: %v", got)
 	}
-	if todo, ok := e.s.routedTo("ix1", "lead1", false); !ok || todo != e.todo.ID {
+	if todo, ok := e.s.fleet.cards.AnswersFrom("ix1", "lead1", false); !ok || todo != e.todo.ID {
 		t.Fatal("the card is not parked with its leader")
 	}
 	if !e.lastShown("ix1").Delegating {
@@ -182,15 +180,14 @@ func TestQuietOwnerOnlyCardHasNoDeadline(t *testing.T) {
 // elapsed time, with internal reminders and no owner push.
 func TestQuietQuestionHasNoAbsoluteDeadline(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	shorten(t, &askHoldFor, 2*time.Minute)
 	pushQuietFor(t, e.s, true)
 	e.raise(askQuestion("ix1", "worker-1"))
 	e.noticeWith("lead1", "interaction_id=ix1")
 	start := time.Now()
 
+	e.s.askTick(start.Add(askHoldFor))
 	e.s.askTick(start.Add(2 * askHoldFor))
-	e.s.askTick(start.Add(4 * askHoldFor))
-	e.s.askTick(start.Add(6 * askHoldFor))
+	e.s.askTick(start.Add(3 * askHoldFor))
 	e.s.askTick(start.Add(30 * time.Minute))
 	e.settle()
 	if got := e.cardPushes("ix1"); len(got) != 0 {
@@ -202,7 +199,7 @@ func TestQuietQuestionHasNoAbsoluteDeadline(t *testing.T) {
 	if !e.lastShown("ix1").Delegating {
 		t.Fatal("the ordinary question left its supervisors")
 	}
-	if todo, ok := e.s.routedTo("ix1", "lead1", false); !ok || todo != e.todo.ID {
+	if todo, ok := e.s.fleet.cards.AnswersFrom("ix1", "lead1", false); !ok || todo != e.todo.ID {
 		t.Fatal("the ordinary question is not parked with its leader")
 	}
 }
@@ -228,7 +225,7 @@ func TestQuietOwnerOnlyNeedsYouReleaseStopsAtTheLastRung(t *testing.T) {
 	if got := e.cardPushes("ix1"); len(got) != 0 {
 		t.Fatalf("the owner was pushed because the main conversation needs them: %v", got)
 	}
-	if _, ok := e.s.routedTo("ix1", "conv1", false); !ok {
+	if _, ok := e.s.fleet.cards.AnswersFrom("ix1", "conv1", false); !ok {
 		t.Fatal("the card left the main conversation")
 	}
 	if got := len(e.heldNotices(e.todo.ID)); got != 0 {
@@ -239,7 +236,6 @@ func TestQuietOwnerOnlyNeedsYouReleaseStopsAtTheLastRung(t *testing.T) {
 // A parked card stays with its supervisor when the switch goes off: no timeout hands it to the owner either way.
 func TestParkedCardStaysWhenTheSwitchIsOff(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	shorten(t, &askHoldFor, time.Minute)
 	on := true
 	e.s.setQuietForTest(&on)
 	t.Cleanup(func() { e.s.setQuietForTest(nil) })
@@ -260,7 +256,7 @@ func TestParkedCardStaysWhenTheSwitchIsOff(t *testing.T) {
 	if n := e.pushesOf("ix1"); n != 0 {
 		t.Fatalf("pushed %d times once the switch was off", n)
 	}
-	if _, ok := e.s.routedTo("ix1", "lead1", false); !ok {
+	if _, ok := e.s.fleet.cards.AnswersFrom("ix1", "lead1", false); !ok {
 		t.Fatal("the card left its leader")
 	}
 }
@@ -269,7 +265,6 @@ func TestParkedCardStaysWhenTheSwitchIsOff(t *testing.T) {
 // leader, not to the owner; and nothing goes to the owner's held list either (a P1 would push with the switch off).
 func TestQuietOffPermissionCardGoesBackToItsSupervisor(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	shorten(t, &askHoldFor, 2*time.Minute)
 	pushQuietFor(t, e.s, false)
 	e.raise(askPermission("ix1", "worker-1"))
 	e.noticeWith("lead1", "interaction_id=ix1")
@@ -360,18 +355,6 @@ func TestEscalateRejectsAnUnknownWhyOwner(t *testing.T) {
 	}
 }
 
-func TestEscalateLevel(t *testing.T) {
-	for why, want := range map[string]string{"irreversible": "P0", "visible_to_others": "P0", "only_owner_knows": "P0",
-		"priority": "P1", "acceptance": "P1", "": "P1"} {
-		if got := escalateLevel(why, false); got != want {
-			t.Errorf("%q: %s, want %s", why, got, want)
-		}
-		if got := escalateLevel(why, true); got != "P0" {
-			t.Errorf("%q with p0: %s", why, got)
-		}
-	}
-}
-
 // With the switch on a supervised task's conclusion (task_review accepted) posts no card: the briefing and the board
 // keep it.
 func TestQuietConclusionPostsNoCard(t *testing.T) {
@@ -454,9 +437,8 @@ func TestHeldEscalationIsNotReEscalatable(t *testing.T) {
 	if shown := e.lastShown("ix1"); shown.PushLevel != assistantwire.LevelP1 {
 		t.Fatalf("held escalation interaction push_level = %q, want %q", shown.PushLevel, assistantwire.LevelP1)
 	}
-	e.s.fleet.mu.Lock()
-	storedLevel := e.s.fleet.interactions["ix1"].ix.PushLevel
-	e.s.fleet.mu.Unlock()
+	stored, _ := e.s.fleet.cards.View("ix1")
+	storedLevel := stored.Ix().PushLevel
 	if storedLevel != assistantwire.LevelP1 {
 		t.Fatalf("stored pending interaction push_level = %q, want %q", storedLevel, assistantwire.LevelP1)
 	}

@@ -12,14 +12,18 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
 // inAgentEnv is agentCommand's line for cmd in an sh-family pane of a node whose directory is dir, written out: what
 // tests that look at a whole typed command expect.
 func inAgentEnv(dir, cmd string, q func(string) string) string {
-	return "unset " + strings.Join(agentUnsetNames(), " ") + " && PERSONA_HOME=" + q(dir) + " " + agentMarkEnv + " " + opGuardCommandPrefix(dir, q, false) + cmd
+	return "unset " + strings.Join(agentUnsetNames(), " ") + " && PERSONA_HOME=" + q(dir) + " " + agentMarkEnv + " " + secgate.OpGuardCommandPrefix(dir, q, false) + cmd
 }
 
 // jsonPrefix is s as the fake herdr's trace prints it (JSON, & as \u0026) without its closing quote: what a check on
@@ -61,7 +65,7 @@ func TestGeneratedConfigNamesTheNodesDirectory(t *testing.T) {
 	}
 	bin := filepath.Join(home, "bin dir", "personad") // quoted in the hook commands
 	fakeProgram(t, bin, `printf '%s' "${PERSONA_HOME-unset}"`)
-	if err := writeGeneratedConfig(dir, bin, true); err != nil {
+	if err := (&Node{dir: dir, bin: bin}).writeClaudeConfig(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -76,10 +80,8 @@ func TestGeneratedConfigNamesTheNodesDirectory(t *testing.T) {
 	if err != nil || json.Unmarshal(b, &mcp) != nil {
 		t.Fatalf("mcp.json: %v %s", err, b)
 	}
-	for _, name := range []string{"persona", compat.MCPServer} {
-		if s := mcp.MCPServers[name]; s.Command != bin || s.Env["PERSONA_HOME"] != dir {
-			t.Fatalf("mcp.json %s: %+v", name, s)
-		}
+	if s := mcp.MCPServers["persona"]; len(mcp.MCPServers) != 1 || s.Command != bin || s.Env["PERSONA_HOME"] != dir {
+		t.Fatal(mcp.MCPServers)
 	}
 	t.Setenv("PERSONA_HOME", mcp.MCPServers["persona"].Env["PERSONA_HOME"])
 	if got := nodeclient.SocketPath(); got != filepath.Join(dir, "node.sock") {
@@ -138,7 +140,7 @@ func TestGeneratedConfigNamesTheNodesDirectory(t *testing.T) {
 			t.Errorf("doctor: %s is %s: %v", c.Name, c.State, c.Items)
 		}
 	}
-	if c := checkCommandPaths(dir); c.Status != DoctorOK {
+	if c := doctor.CheckCommandPathsIn(dir, i18n.Default); c.Status != DoctorOK {
 		t.Errorf("doctor: command paths %s: %s %v", c.Status, c.Detail, c.Items)
 	}
 }
@@ -185,7 +187,7 @@ func TestAgentCommandByShell(t *testing.T) {
 			t.Errorf("%s: %q\nwant %q", sh, got, want)
 		}
 	}
-	if got, want := n.agentCommand(cmd, shellQuote, "/opt/homebrew/bin/fish"), "PERSONA_HOME="+shellQuote(n.dir)+" "+agentMarkEnv+" "+agentWriteBoundaryOff+" "+opGuardCommandPrefix(n.dir, shellQuote, true)+cmd; got != want {
+	if got, want := n.agentCommand(cmd, shellQuote, "/opt/homebrew/bin/fish"), "PERSONA_HOME="+shellQuote(n.dir)+" "+agentMarkEnv+" "+agentWriteBoundaryOff+" "+secgate.OpGuardCommandPrefix(n.dir, shellQuote, true)+cmd; got != want {
 		t.Errorf("fish: %q, want %q", got, want)
 	}
 	if got := n.agentCommand(cmd, shellQuote, "/bin/zsh", "/opt/homebrew/bin/fish"); strings.HasPrefix(got, "unset") {
@@ -253,7 +255,7 @@ func TestAgentStartInRealShellsHasTheNodesDirectoryOnly(t *testing.T) {
 				for _, resume := range []bool{false, true} {
 					spec := claudeLaunch{Launcher: l}
 					line := n.agentCommand(withHerdrAgent(typedHerdrAgent(&herdrHost{}, "claude", bin),
-						n.claudeCommandLine(spec, "--session-id "+startID, shellQuote)), shellQuote, bin)
+						termherdr.ClaudeCommandLine(resumeBuildDeps{n: n}, spec, "--session-id "+startID, shellQuote)), shellQuote, bin)
 					if resume {
 						argv, ok := n.claudeResumeArgv(spec, startID)
 						if !ok {

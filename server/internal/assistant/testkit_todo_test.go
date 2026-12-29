@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -20,8 +19,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/coder/websocket"
 	"github.com/jackc/pgx/v5"
@@ -32,11 +29,14 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -462,201 +462,14 @@ func decisionAgentReplyService(t *testing.T) (*Service, *fakeHub, Todo) {
 	return s, f, todo
 }
 
-// parseRenderedCard decodes a botcard.Card JSON payload into its Feishu CardKit 2.0 wire structure.
-type renderedCard struct {
-	Schema string `json:"schema"`
-	Header *struct {
-		Title struct {
-			Content string `json:"content"`
-		} `json:"title"`
-		Template    string `json:"template"`
-		TextTagList []struct {
-			Tag  string `json:"tag"`
-			Text struct {
-				Content string `json:"content"`
-			} `json:"text"`
-			Color string `json:"color"`
-		} `json:"text_tag_list"`
-	} `json:"header"`
-	Body struct {
-		Elements []map[string]any `json:"elements"`
-	} `json:"body"`
-}
-
-var cardFontTagRe = regexp.MustCompile(`</?font[^>]*>`)
-
-func visibleCardMarkdownRunes(raw string) int {
-	plain := cardFontTagRe.ReplaceAllString(raw, "")
-	plain = html.UnescapeString(plain)
-	return utf8.RuneCountInString(plain)
-}
-
-// assertNoMidWordCut verifies that any ellipsis in text follows a clean word, CJK, or punctuation boundary
-// rather than slicing through the middle of an ASCII word, version, or URL token.
-func assertNoMidWordCut(t *testing.T, label, text, source string) {
-	t.Helper()
-	plain := html.UnescapeString(cardFontTagRe.ReplaceAllString(text, ""))
-	for _, line := range strings.Split(plain, "\n") {
-		idx := strings.Index(line, "…")
-		if idx < 0 {
-			continue
-		}
-		prefix := line[:idx]
-		if prefix == "" {
-			continue
-		}
-		// Extract the last ASCII/Latin token right before "…".
-		runes := []rune(prefix)
-		end := len(runes)
-		start := end
-		for start > 0 && isTokenRune(runes[start-1]) {
-			start--
-		}
-		if start == end {
-			continue // ended on CJK, space, or punctuation
-		}
-		tok := string(runes[start:end])
-		// Every trailing ASCII token before "…" must exist as a complete token in source (not a truncated prefix).
-		if !containsWholeToken(source, tok) {
-			t.Errorf("%s appears mid-word truncated at %q in line %q", label, tok+"…", line)
-		}
-	}
-}
-
-func containsWholeToken(source, tok string) bool {
-	if tok == "" {
-		return true
-	}
-	sr := []rune(source)
-	tr := []rune(tok)
-	for i := 0; i+len(tr) <= len(sr); i++ {
-		match := true
-		for j := range tr {
-			if unicode.ToLower(sr[i+j]) != unicode.ToLower(tr[j]) {
-				match = false
-				break
-			}
-		}
-		if !match {
-			continue
-		}
-		leftOK := i == 0 || !isTokenRune(sr[i-1])
-		rightOK := i+len(tr) == len(sr) || !isTokenRune(sr[i+len(tr)])
-		if leftOK && rightOK {
-			return true
-		}
-	}
-	return false
-}
-
-// countFeishuCardComponents counts all Feishu Card JSON 2.0 components in a card body, matching
-// botcard's recursive component counter (including collapsible_panel header title and standard_icon).
-func countFeishuCardComponents(els []any) int {
-	n := 0
-	for _, raw := range els {
-		el, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
-		n++
-		switch el["tag"] {
-		case "table":
-			rows, _ := el["rows"].([]any)
-			cols, _ := el["columns"].([]any)
-			n += (len(rows) + 1) * len(cols)
-		case "column_set":
-			cols, _ := el["columns"].([]any)
-			for _, rawCol := range cols {
-				col, _ := rawCol.(map[string]any)
-				n++
-				inner, _ := col["elements"].([]any)
-				n += countFeishuCardComponents(inner)
-			}
-		case "collapsible_panel":
-			if hdr, ok := el["header"].(map[string]any); ok {
-				if hdr["title"] != nil {
-					n++
-				}
-				if hdr["icon"] != nil {
-					n++
-				}
-			}
-			inner, _ := el["elements"].([]any)
-			n += countFeishuCardComponents(inner)
-		case "form", "interactive_container":
-			inner, _ := el["elements"].([]any)
-			n += countFeishuCardComponents(inner)
-		}
-	}
-	return n
-}
-
-// assertStyledDecisionPanelAndCardLimits verifies Feishu Card JSON 2.0 validity: overflow invariant,
-// byte limit (<= botcard.MaxBytes), component limit (<= 200), and that every collapsible_panel uses
-// botcard.Panel styling (rounded grey border, padding, and right-side down-small-ccm_outlined chevron).
-func assertStyledDecisionPanelAndCardLimits(t *testing.T, cardJSON string, expectPanel bool) {
-	t.Helper()
-	if err := botcard.ValidateOverflowActions(cardJSON); err != nil {
-		t.Fatalf("card violated overflow invariant: %v\n%s", err, cardJSON)
-	}
-	if len(cardJSON) > botcard.MaxBytes {
-		t.Fatalf("card JSON = %d bytes, exceeds MaxBytes %d", len(cardJSON), botcard.MaxBytes)
-	}
-	var root map[string]any
-	if err := json.Unmarshal([]byte(cardJSON), &root); err != nil {
-		t.Fatalf("unmarshal card JSON: %v\n%s", err, cardJSON)
-	}
-	body, _ := root["body"].(map[string]any)
-	els, _ := body["elements"].([]any)
-	if total := countFeishuCardComponents(els); total > 200 {
-		t.Fatalf("card component count = %d, exceeds Feishu limit 200", total)
-	}
-	panelCount := 0
-	for _, raw := range els {
-		el, ok := raw.(map[string]any)
-		if !ok || el["tag"] != "collapsible_panel" {
-			continue
-		}
-		panelCount++
-		hdr, _ := el["header"].(map[string]any)
-		titleObj, _ := hdr["title"].(map[string]any)
-		hdrTitle, _ := titleObj["content"].(string)
-		// The standalone screenshot group is open; a budget-driven fallback can keep images in
-		// the collapsed details panel, whose title is the details title instead.
-		isShots := hdrTitle == "Visual captures" || hdrTitle == "可视化截图" || hdrTitle == "スクリーンショット"
-		if exp, ok := el["expanded"].(bool); !ok || exp != isShots {
-			t.Errorf("collapsible_panel %q expanded = %v, want %v", hdrTitle, el["expanded"], isShots)
-		}
-		border, _ := el["border"].(map[string]any)
-		if border["color"] != "grey" || border["corner_radius"] != "6px" {
-			t.Errorf("collapsible_panel border = %v, want color=grey corner_radius=6px", el["border"])
-		}
-		if pad, _ := el["padding"].(string); pad == "" {
-			t.Errorf("collapsible_panel missing padding:\n%s", cardJSON)
-		}
-		icon, _ := hdr["icon"].(map[string]any)
-		if icon["tag"] != "standard_icon" || icon["token"] != "down-small-ccm_outlined" {
-			t.Errorf("collapsible_panel header.icon = %v, want standard_icon down-small-ccm_outlined", hdr["icon"])
-		}
-		if hdr["icon_position"] != "right" {
-			t.Errorf("collapsible_panel header.icon_position = %v, want right", hdr["icon_position"])
-		}
-	}
-	if expectPanel && panelCount == 0 {
-		t.Fatalf("expected at least one styled collapsible_panel:\n%s", cardJSON)
-	}
-}
-
 // pastDeadline moves task id's decision deadline into the past, as if it had passed.
 func pastDeadline(t *testing.T, s *Service, id string) {
 	t.Helper()
-	s.accept.mu.Lock()
-	defer s.accept.mu.Unlock()
-	a := s.accept.asks[id]
+	a := askOf(s, id)
 	if a == nil || a.Deadline.IsZero() {
 		t.Fatalf("task %s has no decision with a deadline: %+v", id, a)
 	}
-	a.Deadline = time.Now().Add(-time.Minute)
+	acceptancetest.Edit(s.accept, id, func(a *acceptance.Ask) { a.Deadline = time.Now().Add(-time.Minute) })
 }
 
 const askDeadlineArgsJSON = `{"why_owner":"priority","prior_decision":"none","new_context":"new fixture context","deadline":"%s","reversible":%s,"questions":[{"question":"Merge the release PR now?","header":"Merge",` +
@@ -843,10 +656,9 @@ func setDirectionSetting(s *Service, session, value string) chan directionSettin
 	return done
 }
 
-func answerDirectionSettingCard(t *testing.T, s *Service, id string, allow bool) {
+func answerDirectionSettingCard(t *testing.T, s *Service, id string, allow bool, want ...string) {
 	t.Helper()
-	raw, _ := json.Marshal(proto.Resolution{Allow: &allow})
-	if _, err := s.Action(context.Background(), Action{Op: "answer", InteractionID: id, Answer: raw}); err != nil {
+	if _, err := s.Action(context.Background(), Action{Op: "answer", InteractionID: id, Answer: standingJSON(t, proto.Resolution{Allow: &allow})}); !answerEnded(err, strings.Join(want, "")) {
 		t.Fatal(err)
 	}
 }
@@ -976,13 +788,7 @@ func directionEnv(t *testing.T, st *memStore) *todoEventEnv {
 }
 
 func (e *todoEventEnv) title(id, title string) {
-	b := &e.s.titles
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !e.s.titlesLocked(context.Background()) {
-		e.t.Fatal("titles not readable")
-	}
-	b.m[id] = &convTitle{MachineID: "m", Title: title, By: titleByUser, Started: time.Now()}
+	e.s.titleSet("m", id, title, titleByUser)
 }
 
 func (e *todoEventEnv) leaders(ids ...string) {
@@ -1033,24 +839,19 @@ func (m *orchPolicyMemStore) TodoRepositories(_ context.Context, id string) (rep
 func (m *orchPolicyMemStore) CreateTodoWithRepositories(context.Context, db.TodoRow, repository.CreateBindings) error {
 	return nil
 }
-
 func (m *orchPolicyMemStore) SetTodoRepositories(context.Context, string, repository.SetInput) (repository.TaskSet, error) {
 	return repository.TaskSet{}, nil
 }
-
 func (m *orchPolicyMemStore) SetTodoRepositoryLinks(context.Context, string, string, repository.LinksInput) (repository.TaskSet, error) {
 	return repository.TaskSet{}, nil
 }
-
 func (m *orchPolicyMemStore) TaskPlansQueued(_ context.Context, _ time.Time) ([]db.TaskPlanRow, error) {
 	return append([]db.TaskPlanRow(nil), m.plans...), nil
 }
-
 func (m *orchPolicyMemStore) CreateTaskPlan(_ context.Context, row db.TaskPlanRow) error {
 	m.plans = append(m.plans, row)
 	return nil
 }
-
 func (m *orchPolicyMemStore) TaskPlan(_ context.Context, id string) (*db.TaskPlanRow, error) {
 	for i := range m.plans {
 		if m.plans[i].ID == id {
@@ -1060,7 +861,9 @@ func (m *orchPolicyMemStore) TaskPlan(_ context.Context, id string) (*db.TaskPla
 	}
 	return nil, nil
 }
-
+func (m *orchPolicyMemStore) TaskPlansByID(_ context.Context, ids []string) ([]db.TaskPlanRow, error) {
+	return memPlanSliceByID(m.plans, ids), nil
+}
 func (m *orchPolicyMemStore) TaskPlans(_ context.Context, conv string) ([]db.TaskPlanRow, error) {
 	var out []db.TaskPlanRow
 	for _, r := range m.plans {
@@ -1070,21 +873,16 @@ func (m *orchPolicyMemStore) TaskPlans(_ context.Context, conv string) ([]db.Tas
 	}
 	return out, nil
 }
-
 func (m *orchPolicyMemStore) UpdateTaskPlan(_ context.Context, id, fromState, toState string, tasks json.RawMessage, at time.Time) (bool, error) {
 	for i := range m.plans {
 		if m.plans[i].ID == id && (fromState == "" || m.plans[i].State == fromState) {
-			m.plans[i].State = toState
-			m.plans[i].Tasks = tasks
-			m.plans[i].UpdatedAt = at
+			m.plans[i].State, m.plans[i].Tasks, m.plans[i].UpdatedAt = toState, tasks, at
 			return true, nil
 		}
 	}
 	return false, nil
 }
-
 func (m *orchPolicyMemStore) AppendFeed(context.Context, db.FeedRow) error { return nil }
-
 func (m *orchPolicyMemStore) Feed(context.Context, string, time.Time, int) ([]db.FeedRow, error) {
 	return nil, nil
 }
@@ -1281,9 +1079,9 @@ func startOutboxManager(t *testing.T, h *outboxHub, out OutboxStore, ext ...Exte
 	if len(ext) > 0 {
 		o.Extensions = ext[0]
 	}
-	b := NewBusHub(o)
+	b, store := NewBusHub(o), &memStore{}
 	b.client.MaxBackoff = 100 * time.Millisecond
-	svc := New(Options{Hub: b, Store: func() Store { return &memStore{} }, Logf: testLogf(t)})
+	svc := New(Options{Hub: b, Store: func() Store { return store }, Logf: testLogf(t)})
 	ctx, cancel := context.WithCancel(context.Background())
 	served := make(chan error, 1)
 	go func() { served <- b.Serve(ctx, svc) }()
@@ -1388,8 +1186,8 @@ type placementTaskStore struct {
 }
 
 func (st *placementTaskStore) TaskPlansQueued(_ context.Context, _ time.Time) ([]db.TaskPlanRow, error) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
+	st.planMu.Lock()
+	defer st.planMu.Unlock()
 	out := make([]db.TaskPlanRow, 0, len(st.plans))
 	for _, row := range st.plans {
 		out = append(out, row)
@@ -1717,8 +1515,8 @@ func createRequestAndPiece(t *testing.T, s *Service, origin, title, notes, partO
 	} else {
 		todo, err = s.createPlainTodo(ctx, title, notes, plan)
 	}
-	if err != nil {
-		t.Fatalf("create todo %q: %v", title, err)
+	if err != nil || (todo.ItemType == db.ItemTypeTask) != (origin != "") {
+		t.Fatalf("create todo %q as %q: %v", title, todo.ItemType, err)
 	}
 	return todo
 }
@@ -1897,7 +1695,7 @@ func (c *countingBatchPlanStore) reset() {
 // RequireAcceptedAfter root and naming a distinct started plan, batchPlansPlain plain rows (the first batchPlansClosed
 // closed), and one open decision ask. Every time is fixed, so the same build gives the same bytes on every read. With
 // a nil store the plans live in the service's memory; otherwise they live in st.
-func batchPlansService(tb testing.TB, st *countingBatchPlanStore) *Service {
+func batchPlansService(tb testing.TB, st *countingBatchPlanStore, omit ...string) *Service {
 	tb.Helper()
 	f := newFakeHub().withMachine()
 	var s *Service
@@ -1935,20 +1733,9 @@ func batchPlansService(tb testing.TB, st *countingBatchPlanStore) *Service {
 		s.todos.todos[pieceID] = &Todo{ID: pieceID, Title: "Gated piece " + pieceID, Origin: "conv1",
 			CreatedAt: pieceCreated, UpdatedAt: pieceCreated, Spaces: []TodoSpace{}, PartOf: rootID, PlanID: planID}
 		task := PlanTask{TodoID: pieceID, RequestGate: rootID, OwnerStarted: true}
-		if st == nil {
-			s.tasks.mu.Lock()
-			if s.tasks.plans == nil {
-				s.tasks.plans = map[string]*TaskPlan{}
-			}
-			s.tasks.plans[planID] = &TaskPlan{ID: planID, Conversation: "conv1", State: planStarted,
-				Tasks: []PlanTask{task}, CreatedAt: pieceCreated, UpdatedAt: pieceCreated}
-			s.tasks.mu.Unlock()
-		} else {
-			row := db.TaskPlanRow{ID: planID, Conversation: "conv1", State: planStarted,
-				Tasks: marshalPlanTasks([]PlanTask{task}), CreatedAt: pieceCreated, UpdatedAt: pieceCreated}
-			if err := st.planMemStore.CreateTaskPlan(context.Background(), row); err != nil {
-				tb.Fatal(err)
-			}
+		if len(omit) == 0 || omit[0] != planID {
+			mustSaveTestPlan(tb, s, &TaskPlan{ID: planID, Conversation: "conv1", State: planStarted,
+				Tasks: []PlanTask{task}, CreatedAt: pieceCreated, UpdatedAt: pieceCreated})
 		}
 	}
 	for j := range batchPlansPlain {
@@ -1967,12 +1754,9 @@ func batchPlansService(tb testing.TB, st *countingBatchPlanStore) *Service {
 	askAt := at(2*batchPlansPieces + batchPlansPlain).Add(time.Minute)
 	s.todos.todos[askTodoID].Supervision = &Supervision{State: reviewNeedsUser, UpdatedAt: askAt}
 	s.todos.mu.Unlock()
-	s.accept.mu.Lock()
-	s.accept.loaded = true
-	s.accept.asks = map[string]*acceptAsk{askTodoID: {
-		Conclusion: true, Outcome: outcomeDecide, AskedAt: askAt, Reason: "Choose the rollout order", Recommend: "Use the first option",
-	}}
-	s.accept.mu.Unlock()
+	acceptancetest.PutAll(s.accept, map[string]*acceptance.Ask{askTodoID: {
+		Conclusion: true, Outcome: acceptance.OutcomeDecide, AskedAt: askAt, Reason: "Choose the rollout order", Recommend: "Use the first option",
+	}})
 	return s
 }
 
@@ -1991,11 +1775,11 @@ func (s *todoReadScopeStore) ListTodos(ctx context.Context) ([]db.TodoRow, error
 	return s.Store.ListTodos(ctx)
 }
 
-func (s *todoReadScopeStore) ListTodoStates(ctx context.Context, ids []string) (map[string]db.TodoStateRow, error) {
+func (s *todoReadScopeStore) ListTodoStateChanges(ctx context.Context, ids []string, known map[string]string) (map[string]db.TodoStateRow, map[string]string, error) {
 	s.mu.Lock()
 	s.displays = append(s.displays, slices.Clone(ids))
 	s.mu.Unlock()
-	return s.Store.ListTodoStates(ctx, ids)
+	return s.Store.ListTodoStateChanges(ctx, ids, known)
 }
 
 func (s *todoReadScopeStore) ListTodoReadinessBlockers(ctx context.Context, ids []string) ([]db.TodoBlockerRow, error) {
@@ -2028,7 +1812,7 @@ func todoHandoffHTTPReq(t *testing.T, s *Service, method, path, body, role strin
 	return w
 }
 
-func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPerm string, srcSess proto.Session) (*threadEnv, Todo, TaskBrief) {
+func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPerm string, srcSess proto.Session) (*threadEnv, Todo, briefs.TaskBrief) {
 	t.Helper()
 	e := newThreadEnv(t, store)
 	ctx := context.Background()
@@ -2042,28 +1826,20 @@ func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPe
 	e.f.mu.Unlock()
 
 	todo, err := e.s.createTaskTodo(ctx, "Fix auth token refresh race", "Investigate and fix the refresh race.", "m1", "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	brief, err := e.s.putTaskBrief(ctx, briefRecord{
-		StartedBy: briefByOwner, Conversation: "m1", Goal: "Eliminate duplicate refresh calls under concurrent 401s",
-		Request:  &BriefRequest{Text: "Fix the refresh race and add regression tests", At: time.Now().UTC()},
+	mustDo(t, err)
+	brief, err := e.s.tbriefs.Create(ctx, e.s, briefs.BriefRecord{
+		StartedBy: briefs.ByOwner, Conversation: "m1", Goal: "Eliminate duplicate refresh calls under concurrent 401s",
+		Request:  &briefs.BriefRequest{Text: "Fix the refresh race and add regression tests", At: time.Now().UTC()},
 		DoneWhen: []string{"go test -race passes", "no duplicate refresh requests"}, OutOfBounds: []string{"Do not change wire schema"},
 	}, todo.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := e.s.linkTodoAgent(ctx, todo.ID, "box", srcSess.SessionID, todo.Title, "/code/app", srcAgent); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
+	mustDo(t, e.s.linkTodoAgent(ctx, todo.ID, "box", srcSess.SessionID, todo.Title, "/code/app", srcAgent))
 	if st := e.s.todoDB(); st != nil {
 		_, err := st.InsertTodoDecision(ctx, db.TodoDecisionRow{
 			ID: "dec_1", TodoID: todo.ID, Question: "How should refresh be serialized?", Choice: "Single-flight per token key",
 			Reason: "Avoids lock contention across unrelated tokens", Source: db.DecisionCard, CreatedAt: time.Now().UTC(),
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 	}
 	srcSess.MachineID = "box"
 	srcSess.Cwd = "/code/app"
@@ -2450,7 +2226,7 @@ func handoffTestTodos(t *testing.T, store Store) (*Service, *fakeHub, Todo, Todo
 				return nil, err
 			}
 			f.agentSent = append(f.agentSent, params)
-			return map[string]bool{"ok": true, "queued": true}, nil
+			return map[string]bool{"ok": true}, nil
 		},
 	}
 	f.mu.Unlock()
@@ -2974,9 +2750,7 @@ func seedTodos(t *testing.T, database *db.DB, rows ...db.TodoRow) {
 
 // newTodo makes a todo through the API, its id.
 func (e *todoEnv) newTodo(title string) string {
-	var created struct{ Todo Todo }
-	_ = json.Unmarshal(e.must("POST", "/api/v1/todos", `{"title":"`+title+`"}`).Body.Bytes(), &created)
-	return created.Todo.ID
+	return e.create(title).ID
 }
 
 // todoTool runs one of the todo tools from conversation conv1.
@@ -2988,12 +2762,8 @@ func (e *todoEnv) tool(name string, args map[string]any) (string, error) {
 // todoByID is the todo as the apps read it now.
 func (e *todoEnv) todo(id string) (Todo, bool) {
 	e.t.Helper()
-	var res struct{ Todos []Todo }
-	_ = json.Unmarshal(e.must("GET", "/api/v1/todos", "").Body.Bytes(), &res)
-	for _, t := range res.Todos {
-		if t.ID == id {
-			return t, true
-		}
+	if row := e.get(id); row != nil {
+		return *row, true
 	}
 	return Todo{}, false
 }
@@ -3034,7 +2804,7 @@ func lookupOf(list []proto.Session) triageLookup {
 // todoViewClock puts the views' clock, the pushes' settle and the direction tree on one fake clock, now.
 func todoViewClock(e *todoEnv) *fakeClock {
 	c := &fakeClock{now: time.Now()}
-	e.s.tview.now, e.s.tview.after = c.Now, c.After
+	e.s.viewBook.SetClockForTest(c.Now, c.After)
 	e.s.tpush.SetAfter(c.After)
 	e.s.dtree.after = c.After
 	return c
@@ -3055,10 +2825,6 @@ func manyTodosOn(n int, o Options) *Service {
 	b.todos = make(map[string]*Todo, n)
 	b.activeBySession, b.spacesByKey = map[[2]string]string{}, map[string]string{}
 	b.loaded = true
-	tb := &s.tbriefs
-	tb.mu.Lock()
-	tb.init()
-	brief := ""
 	for i := range n {
 		id := fmt.Sprintf("todo_bench%06d", i)
 		at := base.Add(time.Duration(i) * time.Minute)
@@ -3073,21 +2839,9 @@ func manyTodosOn(n int, o Options) *Service {
 				ExpectMinutes: 30, State: reviewAccepted, UpdatedAt: done, Reviews: []TaskReview{{At: done, Verdict: reviewAccepted,
 					Note: "merged and covered by a UI test", Checks: []ReviewCheck{{Criterion: "PR merged to main", Met: true,
 						Evidence: "merged at 3f2c1ab"}, {Criterion: "a test covers landscape", Met: true, Evidence: "LoginLandscapeUITests"}}}}}}
-		link := taskBriefLink{At: at}
-		if i%4 == 3 {
-			link.Brief, link.Continues, link.Reason = brief, fmt.Sprintf("todo_bench%06d", i-1), "the first agent stopped"
-		} else {
-			brief = fmt.Sprintf("brief_bench%06d", i)
-			link.Brief = brief
-			req := &BriefRequest{Text: "the login page crashes in landscape on the iPad, please fix it and add a test", At: at}
-			tb.briefs[brief] = &taskBrief{rec: briefRecord{ID: brief, CreatedAt: at, StartedBy: briefByOwner, Conversation: "conv1",
-				Request: req, Goal: "the login page no longer crashes in landscape",
-				DoneWhen: []string{"PR merged to main", "a test covers landscape"}, ExpectMinutes: 30}}
-		}
-		tb.links[id] = link
 	}
-	tb.mu.Unlock()
 	b.mu.Unlock()
+	briefstest.SeedMany(&s.tbriefs, s, n, base)
 	return s
 }
 
@@ -3204,10 +2958,10 @@ func (e *todoEnv) must(method, path, body string) *httptest.ResponseRecorder {
 // linkUnlisted links run mid/sid, which its computer does not list, to to-do id as PUT …/agents/{mid}/{sid} does,
 // without the route's check: the route refuses such a run on a computer that is on (#27110), but a to-do still holds
 // one linked while its computer was off, or one its computer stopped listing after the link.
-func (e *todoEnv) linkUnlisted(id, mid, sid string) {
+func (e *todoEnv) linkUnlisted(id, mid, sid string, startError ...string) {
 	e.t.Helper()
 	ctx := context.Background()
-	if err := e.s.linkTodoAgent(ctx, id, mid, sid, "", "", ""); err != nil {
+	if err := e.s.writeTodoAgentLink(ctx, id, mid, sid, "", "", "", strings.Join(startError, ""), "manual", "", false); err != nil {
 		e.t.Fatalf("link %s/%s to %s: %v", mid, sid, id, err)
 	}
 	e.s.superviseLinkedTodo(ctx, id)
@@ -3530,7 +3284,7 @@ func waitForTodoRelayDrain(t testing.TB, s *Service) {
 		r := &s.relays
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		for to := range r.draining {
+		for to := range r.sending.All() {
 			if q := r.st.Queue[to]; len(q) > 0 && q[0].TodoDeliveryID != "" {
 				return false
 			}
@@ -4136,7 +3890,7 @@ func waitingDecision() map[string]any {
 func acceptPutFails() *memOver {
 	m := &memOver{memStore: &memStore{}}
 	m.putSetting = func(ctx context.Context, key string, v any) error {
-		if key == acceptanceKey {
+		if key == acceptancetest.Key {
 			return errors.New("the store is away")
 		}
 		return m.memStore.PutSetting(ctx, key, v)
@@ -4308,4 +4062,46 @@ func useAdmissionSettings[T AdmissionSettings | string](t *testing.T, s *Service
 		}
 	}
 	s.admission.cached, s.admission.at = &cfg, time.Now()
+}
+
+func armStopAnswer(e *todoEnv, err error) {
+	e.t.Helper()
+	e.f.answerNode(deviceSessionStop, func(string, json.RawMessage) (any, error) {
+		return map[string]any{"stopped": false}, err
+	})
+}
+
+// stopCallIDs reads every session.stop target from the fake's recorded calls (custom node answers do
+// not populate f.stopped).
+func stopCallIDs(e *todoEnv) []string {
+	e.t.Helper()
+	e.f.mu.Lock()
+	defer e.f.mu.Unlock()
+	var ids []string
+	for _, c := range e.f.calls {
+		if c.Method != deviceSessionStop {
+			continue
+		}
+		var p struct {
+			SessionID string `json:"session_id"`
+		}
+		_ = json.Unmarshal(c.Params, &p)
+		ids = append(ids, p.SessionID)
+	}
+	return ids
+}
+
+func assertOneStopFor(t *testing.T, e *todoEnv, wantID string) {
+	t.Helper()
+	ids := stopCallIDs(e)
+	if len(ids) != 1 || ids[0] != wantID {
+		t.Fatalf("session.stop targets = %v, want exactly [%s]", ids, wantID)
+	}
+}
+
+func mustSaveTestPlan(tb testing.TB, s *Service, p *TaskPlan) {
+	tb.Helper()
+	if err := s.savePlan(tb.Context(), p); err != nil {
+		tb.Fatal(err)
+	}
 }

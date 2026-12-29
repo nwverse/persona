@@ -73,6 +73,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import persona.module.knowledge.recording.LarkMeetingCallbacks
 import persona.module.knowledge.recording.LarkMeetingUiState
+import persona.module.knowledge.recording.MeetingsCallbacks
+import persona.module.knowledge.recording.MeetingsUiState
 import persona.module.knowledge.recording.MeetingRecordingCallbacks
 import persona.module.knowledge.recording.MeetingRecordingUiState
 import persona.module.knowledge.recording.meetingRecorderSection
@@ -95,6 +97,11 @@ internal fun KnowledgeScreen(
     larkFeatureOn: Boolean = false,
     larkState: LarkMeetingUiState? = null,
     larkCallbacks: LarkMeetingCallbacks? = null,
+    meetingsFeatureOn: Boolean = false,
+    meetingsState: MeetingsUiState? = null,
+    meetingsCallbacks: MeetingsCallbacks? = null,
+    onStartLocalRecording: (() -> Unit)? = null,
+    onMeetingsTabVisible: (Boolean) -> Unit = {},
 ) {
     val page by model.page.collectAsStateWithLifecycle()
     val topicsCuration by model.topicsCuration.collectAsStateWithLifecycle()
@@ -106,15 +113,24 @@ internal fun KnowledgeScreen(
     val shown = if (search) page.groups.isNotEmpty() else page.entries.isNotEmpty()
     val isMeetingsTab = !search && (page.filter.kind == KnowledgeKind.Meetings || page.filter.kind == KnowledgeKind.Recordings)
     val currentLarkCallbacks by rememberUpdatedState(larkCallbacks)
+    val currentMeetingsCallbacks by rememberUpdatedState(meetingsCallbacks)
+    val currentMeetingsTabVisible by rememberUpdatedState(onMeetingsTabVisible)
     LaunchedEffect(isMeetingsTab) {
         currentLarkCallbacks?.onMeetingsTabVisible(isMeetingsTab)
+        currentMeetingsTabVisible(isMeetingsTab)
     }
     DisposableEffect(Unit) {
-        onDispose { currentLarkCallbacks?.onMeetingsTabVisible(false) }
+        onDispose {
+            currentLarkCallbacks?.onMeetingsTabVisible(false)
+            currentMeetingsTabVisible(false)
+        }
     }
     val onRefreshAll: () -> Unit = {
         model.refresh()
-        if (isMeetingsTab) currentLarkCallbacks?.onRefresh()
+        if (isMeetingsTab) {
+            currentLarkCallbacks?.onRefresh()
+            currentMeetingsCallbacks?.onRefresh()
+        }
     }
     // A regular-width root draws the sidebar button (LocalIsSidebarRoot); elsewhere this Back stays (iOS sidebarRootPage).
     JListPage(stringResource(R.string.knowledge_ui_title), onBack = if (LocalIsSidebarRoot.current) null else navigator::back, largeTitle = true,
@@ -156,6 +172,10 @@ internal fun KnowledgeScreen(
                         larkJoinAvailable = larkFeatureOn && larkState != null && !larkState.hiddenByHub,
                         larkState = larkState,
                         larkCallbacks = larkCallbacks,
+                        meetingsFeatureOn = meetingsFeatureOn && meetingsState != null && !meetingsState.hiddenByHub,
+                        meetingsState = meetingsState,
+                        meetingsCallbacks = meetingsCallbacks,
+                        onStartLocalRecording = onStartLocalRecording,
                     )
                 }
                 if (page.filter.kind == KnowledgeKind.Topics) {
@@ -389,6 +409,7 @@ internal fun KnowledgeDetailScreen(
     val allowBusyKey by model.allowBusyKey.collectAsStateWithLifecycle()
     val allowFailure by model.allowFailure.collectAsStateWithLifecycle()
     val projectLessons by model.projectLessons.collectAsStateWithLifecycle()
+    val projectMemory by model.projectMemory.collectAsStateWithLifecycle()
     val projectTreeWork by model.projectTreeWork.collectAsStateWithLifecycle()
     val sessionFlow = remember(model) { model.sessions?.sessions ?: flowOf(emptyList<Session>()) }
     val machineFlow = remember(model) { model.sessions?.machines ?: flowOf(emptyList<Machine>()) }
@@ -402,6 +423,7 @@ internal fun KnowledgeDetailScreen(
     var allLog by rememberSaveable(page.scope?.path) { mutableStateOf(false) }
     var allMatches by rememberSaveable(page.scope?.path) { mutableStateOf(false) }
     var allLessons by rememberSaveable(page.scope?.path) { mutableStateOf(false) }
+    var allMemory by rememberSaveable(page.scope?.path) { mutableStateOf(false) }
     var inboxDoneShown by rememberSaveable(page.scope?.path) { mutableStateOf(false) }
     var recent by rememberSaveable(page.scope?.path) { mutableStateOf(false) }
     var openLinks by rememberSaveable(page.scope?.path) { mutableStateOf(listOf<String>()) }
@@ -428,19 +450,20 @@ internal fun KnowledgeDetailScreen(
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(model, lifecycle) {
-        var away = false
+        model.setPageVisible(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> away = true
-                Lifecycle.Event.ON_START, Lifecycle.Event.ON_RESUME -> if (away) {
-                    away = false
-                    model.onForegroundResume()
-                }
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP, Lifecycle.Event.ON_DESTROY ->
+                    model.setPageVisible(false)
+                Lifecycle.Event.ON_RESUME -> model.setPageVisible(true)
                 else -> Unit
             }
         }
         lifecycle.addObserver(observer)
-        onDispose { lifecycle.removeObserver(observer) }
+        onDispose {
+            lifecycle.removeObserver(observer)
+            model.setPageVisible(false)
+        }
     }
     LaunchedEffect(model, lifecycle, navigator) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -609,6 +632,18 @@ internal fun KnowledgeDetailScreen(
                             onOpenDelete = model::openDeleteLesson,
                             onDismissNotice = model::dismissLessonNotice,
                         )
+                        projectMemorySection(
+                            state = projectMemory,
+                            showAll = allMemory,
+                            onToggleAll = { allMemory = !allMemory },
+                            onRetry = model::refreshProjectMemory,
+                            onQueryChange = model::updateMemoryQuery,
+                            onTypeFilterChange = model::updateMemoryTypeFilter,
+                            onClearFilters = model::clearMemoryFilters,
+                            onOpenRecord = model::openMemoryRecord,
+                            onOpenRetire = model::openRetireMemory,
+                            onDismissNotice = model::dismissMemoryNotice,
+                        )
                     }
                     if (KnowledgeKind.fromWire(detail.kind) != null) {
                         confirmedFactsSection(
@@ -710,6 +745,39 @@ internal fun KnowledgeDetailScreen(
             onSend = model::handOff,
             onDismiss = model::dismissMeetingHandoff)
     }
+    ProjectDetailDialogs(
+        model = model,
+        detail = detail,
+        entry = entry,
+        relationshipRemoval = relationshipRemoval,
+        projectLessons = projectLessons,
+        projectMemory = projectMemory,
+        projectTreeWork = projectTreeWork,
+        showMoveProject = showMoveProject,
+        onDismissMoveProject = { showMoveProject = false },
+        showRenameProject = showRenameProject,
+        onDismissRenameProject = { showRenameProject = false },
+        editingMilestone = editingMilestone,
+        onDismissMilestone = { editingMilestone = false to null },
+    )
+}
+
+@Composable
+private fun ProjectDetailDialogs(
+    model: KnowledgeDetailViewModel,
+    detail: KnowledgeDetail?,
+    entry: KnowledgeEntry?,
+    relationshipRemoval: RelationshipRemovalState?,
+    projectLessons: ProjectLessonsState,
+    projectMemory: ProjectMemoryState,
+    projectTreeWork: ProjectTreeWorkState,
+    showMoveProject: Boolean,
+    onDismissMoveProject: () -> Unit,
+    showRenameProject: Boolean,
+    onDismissRenameProject: () -> Unit,
+    editingMilestone: Pair<Boolean, KnowledgeMilestone?>,
+    onDismissMilestone: () -> Unit,
+) {
     relationshipRemoval?.takeIf { it.dialogOpen }?.let { relState ->
         RelationshipRemovalDialog(
             state = relState,
@@ -734,16 +802,32 @@ internal fun KnowledgeDetailScreen(
             onDismiss = model::closeDeleteLesson,
         )
     }
+    if (projectMemory.retiring != null) {
+        RetireProjectMemoryDialog(
+            state = projectMemory,
+            onReasonChange = model::updateRetireMemoryReason,
+            onConfirm = model::confirmRetireMemory,
+            onDismiss = model::closeRetireMemory,
+        )
+    } else {
+        projectMemory.selectedRecord?.let { record ->
+            ProjectMemoryReaderSheet(
+                record = record,
+                onRetire = { model.openRetireMemory(record) },
+                onDismiss = model::closeMemoryRecord,
+            )
+        }
+    }
     if (showMoveProject && detail != null) {
         MoveProjectSheet(
             projectId = detail.id,
             work = projectTreeWork,
             onPickTarget = { targetId, targetName ->
-                showMoveProject = false
+                onDismissMoveProject()
                 model.moveProject(targetId, targetName)
             },
             onRetryLoad = model::loadProjectMoveTargets,
-            onDismiss = { showMoveProject = false },
+            onDismiss = onDismissMoveProject,
         )
     }
     if (showRenameProject && entry != null) {
@@ -752,9 +836,9 @@ internal fun KnowledgeDetailScreen(
             busy = projectTreeWork.busy,
             error = projectTreeWork.error,
             onSave = { nextName ->
-                model.renameProject(nextName) { showRenameProject = false }
+                model.renameProject(nextName, onDismissRenameProject)
             },
-            onDismiss = { showRenameProject = false },
+            onDismiss = onDismissRenameProject,
         )
     }
     if (editingMilestone.first && detail != null) {
@@ -765,17 +849,18 @@ internal fun KnowledgeDetailScreen(
             error = projectTreeWork.error,
             onSave = { edit ->
                 val doneRes = if (edit.id == null) R.string.knowledge_ui_tree_milestone_added else R.string.knowledge_ui_tree_milestone_saved
-                model.saveMilestone(edit, doneRes) { editingMilestone = false to null }
+                model.saveMilestone(edit, doneRes, onDismissMilestone)
             },
             onRemove = currentMs?.id?.takeIf { it.isNotBlank() }?.let {
                 { msId ->
                     model.saveMilestone(
                         KnowledgeMilestoneEdit(id = msId, remove = true),
                         R.string.knowledge_ui_tree_milestone_removed,
-                    ) { editingMilestone = false to null }
+                        onDismissMilestone,
+                    )
                 }
             },
-            onDismiss = { editingMilestone = false to null },
+            onDismiss = onDismissMilestone,
         )
     }
 }
@@ -993,7 +1078,7 @@ private fun KnowledgeMarkdown(text: String) {
                     highlightText = palette.onMarker, highlightBackground = palette.marker),
                 typography = markdownTypography(h1 = type.largeTitle, h2 = type.title, h3 = type.headline,
                     h4 = type.bodyStrong, h5 = type.callout, h6 = type.caption,
-                    text = body, paragraph = body, code = type.code, inlineCode = type.code,
+                    text = body, paragraph = body, code = type.code, inlineCode = type.markdownInlineCode(body),
                     quote = type.callout.copy(color = palette.ink2), ordered = body,
                     bullet = body, list = body, table = body, alertTitle = type.bodyStrong,
                     textLink = TextLinkStyles(SpanStyle(color = palette.accent, textDecoration = TextDecoration.Underline))),

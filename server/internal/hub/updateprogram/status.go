@@ -39,20 +39,24 @@ type statusView struct {
 	AutoUpdateNodes  bool                      `json:"auto_update_nodes"`
 	AutoNotice       bool                      `json:"auto_notice"`
 	HideUpdateNotice bool                      `json:"hide_update_notice"`
-	LastCheck        *time.Time                `json:"last_check,omitempty"`
-	Confirmed        bool                      `json:"confirmed"`
-	Image            *ImageView                `json:"image,omitempty"`
+	// The effective scheduler interval; absent only from an older hub.
+	CheckIntervalMinutes int        `json:"check_interval_minutes,omitempty"`
+	LastCheck            *time.Time `json:"last_check,omitempty"`
+	Confirmed            bool       `json:"confirmed"`
+	Image                *ImageView `json:"image,omitempty"`
 
 	DevelopmentProgress *update.DevelopmentProgress         `json:"development_progress,omitempty"`
 	Upgrade             *proto.HubUpgradeStatus             `json:"upgrade,omitempty"`
 	ConfirmClientCompat string                              `json:"confirm_client_compat,omitempty"`
 	Layers              *assistantwire.RedactedUpdateLayers `json:"layers,omitempty"`
 
-	UpdateURL    string      `json:"update_url,omitempty"`
-	UpdateFrom   string      `json:"update_url_from,omitempty"`
-	UpdateProxy  string      `json:"update_proxy,omitempty"`
-	SourceBehind bool        `json:"source_behind,omitempty"`
-	Process      ProcessView `json:"process"`
+	UpdateURL    string `json:"update_url,omitempty"`
+	UpdateFrom   string `json:"update_url_from,omitempty"`
+	UpdateProxy  string `json:"update_proxy,omitempty"`
+	SourceBehind bool   `json:"source_behind,omitempty"`
+	// What the hub's front process waits for before it is replaced; absent when it does not, and from an older hub.
+	FrontProcessWait *FrontWaitView `json:"front_process_wait,omitempty"`
+	Process          ProcessView    `json:"process"`
 }
 
 // ImageView is the Docker image reference the app shows for a pinned tag.
@@ -79,6 +83,9 @@ type latestView struct {
 	Newer     bool       `json:"newer"`
 	Bad       bool       `json:"bad"`
 	Held      string     `json:"held,omitempty"`
+	// BuiltinExtensions are the standard extensions this newer release still carries (update.Manifest); absent when it
+	// does not say. The app asks the manager which features in use that leaves out.
+	BuiltinExtensions []string `json:"builtin_extensions,omitzero"`
 }
 
 // DevelopmentView is the web-development source section of the status view.
@@ -94,6 +101,7 @@ type developmentView struct {
 	BackupRetain             int    `json:"backup_retain,omitempty"`
 	BuiltinQuiesce           bool   `json:"builtin_quiesce,omitempty"`
 	CurrentCommit            string `json:"current_commit,omitempty"`
+	CurrentCommitAt          string `json:"current_commit_at,omitempty"`
 	CurrentUpdatedAt         string `json:"current_updated_at,omitempty"`
 }
 
@@ -121,6 +129,7 @@ const (
 	BusyConversationTurn     = "conversation_turn"
 	BusyConversationNeedsYou = "conversation_needs_you"
 	BusyMachineRedeploying   = "machine_redeploying"
+	BusyOther                = "other"
 )
 
 var (
@@ -243,7 +252,8 @@ func PublicUpdateView(v StatusView, lang i18n.Lang) StatusView {
 		Version: PublicUpdateVersion(v.Version), Build: v.Build, CanUpdate: v.CanUpdate,
 		CanCancel: v.CanCancel, Cancelling: v.Cancelling, SupportsPreview: v.SupportsPreview,
 		Auto: v.Auto, AutoUpdateNodes: v.AutoUpdateNodes, AutoNotice: v.AutoNotice, HideUpdateNotice: v.HideUpdateNotice, Confirmed: v.Confirmed,
-		LastCheck: v.LastCheck, SourceBehind: v.SourceBehind, Process: v.Process,
+		CheckIntervalMinutes: v.CheckIntervalMinutes,
+		LastCheck:            v.LastCheck, SourceBehind: v.SourceBehind, Process: v.Process,
 		Busy: make([]BusyItem, len(v.Busy)), Upgrade: PublicUpgradeStatus(v.Upgrade),
 	}
 	switch v.Channel {
@@ -297,7 +307,7 @@ func PublicUpdateView(v StatusView, lang i18n.Lang) StatusView {
 		// Only the count and a row identity are needed in the shared event. The authorized read can name the work.
 		out.Busy[i] = BusyItem{SessionID: strconv.Itoa(i + 1), Title: updateText(lang, "broadcast_busy")}
 		switch code := v.Busy[i].Code; code {
-		case BusyConversationTurn, BusyConversationNeedsYou, BusyMachineRedeploying:
+		case BusyConversationTurn, BusyConversationNeedsYou, BusyMachineRedeploying, BusyOther:
 			out.Busy[i].Code = code
 		}
 	}
@@ -320,6 +330,7 @@ func PublicUpdateView(v StatusView, lang i18n.Lang) StatusView {
 	if d := v.Development; d != nil {
 		out.Development = &DevelopmentView{Configured: d.Configured, Branch: "main", BackupRetain: d.BackupRetain,
 			BackupDirectoryIsDefault: d.BackupDirectoryIsDefault, BuiltinQuiesce: d.BuiltinQuiesce,
+			CurrentCommitAt:  PublicUpdateTimestamp(d.CurrentCommitAt),
 			CurrentUpdatedAt: PublicUpdateTimestamp(d.CurrentUpdatedAt)}
 		if updatePublicCommit.MatchString(d.CurrentCommit) {
 			out.Development.CurrentCommit = d.CurrentCommit
@@ -367,39 +378,9 @@ type broadcastEnvelope struct {
 	Update json.RawMessage `json:"update"`
 }
 
-// RedactedEvent is the wire event written to broadcasts and replay after projection.
-type redactedEvent struct {
-	Redacted bool               `json:"redacted,omitempty"`
-	Type     proto.HubEventType `json:"type"`
-	Update   StatusView         `json:"update"`
-}
-
-// RedactEnvelope projects a raw hub_update envelope for broadcast/replay. It returns matched=false when the body is
-// not a hub_update envelope; the caller then leaves the body unchanged.
-func RedactEnvelope(body []byte, lang i18n.Lang) (redacted []byte, matched bool, err error) {
-	var envelope BroadcastEnvelope
-	if err := json.Unmarshal(body, &envelope); err != nil {
-		return nil, false, err
-	}
-	if envelope.Type != string(proto.HubUpdateEventType) {
-		return nil, false, nil
-	}
-	var view StatusView
-	if err := json.Unmarshal(envelope.Update, &view); err != nil {
-		return nil, true, err
-	}
-	projected := RedactedEvent{Type: proto.HubUpdateEventType, Update: PublicUpdateView(view, lang)}
-	projected.Redacted = true
-	out, err := json.Marshal(projected)
-	return out, true, err
-}
-
 func updateText(lang i18n.Lang, name string, args ...i18n.Args) string {
 	return i18n.T(lang, "hub-selfupdate."+name, args...)
 }
 
-// Exported aliases to the envelope/event wire shapes used by the root broadcast and event-log adapters.
-type (
-	BroadcastEnvelope = broadcastEnvelope
-	RedactedEvent     = redactedEvent
-)
+// BroadcastEnvelope is the exported alias of the envelope the root broadcast and event-log adapters decode.
+type BroadcastEnvelope = broadcastEnvelope

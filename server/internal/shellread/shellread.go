@@ -133,8 +133,10 @@ func callReads(call *syntax.CallExpr) bool {
 		}
 	}
 	words := make([]string, 0, len(call.Args))
+	globPos := make([]int, 0, len(call.Args))
+	anyGlob := false
 	for i, w := range call.Args {
-		value, pattern, ok := literal(w)
+		value, pattern, firstGlob, ok := wordLiteralGlob(w, true)
 		if !ok {
 			return false
 		}
@@ -144,8 +146,198 @@ func callReads(call *syntax.CallExpr) bool {
 			return false
 		}
 		words = append(words, value)
+		if pattern != noPattern {
+			globPos = append(globPos, firstGlob)
+			anyGlob = true
+		} else {
+			globPos = append(globPos, -1)
+		}
 	}
-	return programReads(words[0], words[1:])
+	if !programReads(words[0], words[1:]) {
+		return false
+	}
+	if anyGlob && !globsSafeForProgram(words[0], words[1:], globPos[1:]) {
+		return false
+	}
+	return true
+}
+
+// globsSafeForProgram ensures unquoted shell globs only appear in positions where pathname expansion
+// (to 0, 1, or many matches) cannot escalate a read-only command into a file write, command execution,
+// secret disclosure, or option-boundary shift (e.g. under nullglob).
+func globsSafeForProgram(name string, args []string, globPos []int) bool {
+	switch name {
+	case "uniq", "gh", "docker", "kubectl", "lsof", "ps", "hostname", "env":
+		return false
+	case "sed":
+		return sedGlobsSafe(args, globPos)
+	case "awk":
+		return awkGlobsSafe(args, globPos)
+	case "yq":
+		return yqGlobsSafe(args, globPos)
+	case "printf":
+		return len(globPos) == 0 || globPos[0] < 0
+	case "rg":
+		return noGlobBeforeOptBoundary(args, globPos, true)
+	case "sort", "file", "tree", "fd", "fdfind":
+		return noGlobBeforeOptBoundary(args, globPos, false)
+	default:
+		return true
+	}
+}
+
+// noGlobBeforeOptBoundary rejects any unquoted glob preceding `--` (and, for ripgrep, preceding
+// `-e` / `--regexp` / short bundles ending in `e`), preventing nullglob from dropping a valued
+// option's argument and shifting a subsequent `--` or dangerous option out of its guarded position.
+func noGlobBeforeOptBoundary(args []string, globPos []int, checkRgPatternFlag bool) bool {
+	boundary := -1
+	for i, a := range args {
+		if a == "--" {
+			boundary = i
+			continue
+		}
+		if checkRgPatternFlag && (a == "-e" || a == "--regexp" ||
+			(len(a) > 2 && a[0] == '-' && a[1] != '-' && a[len(a)-1] == 'e')) {
+			boundary = i
+		}
+	}
+	for i := 0; i < boundary; i++ {
+		if globPos[i] >= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func sedGlobsSafe(args []string, globPos []int) bool {
+	afterEnd, hasE, seenPos := false, false, false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !afterEnd && a == "--" {
+			afterEnd = true
+			continue
+		}
+		if !afterEnd && strings.HasPrefix(a, "--") {
+			flag, _, inline := strings.Cut(a, "=")
+			if flag == "--expression" {
+				hasE = true
+				if !inline {
+					i++
+					if i >= len(args) || globPos[i] >= 0 {
+						return false
+					}
+				}
+			}
+			continue
+		}
+		if !afterEnd && strings.HasPrefix(a, "-") && len(a) > 1 {
+			for j := 1; j < len(a); j++ {
+				if a[j] == 'e' {
+					hasE = true
+					if j+1 == len(a) {
+						i++
+						if i >= len(args) || globPos[i] >= 0 {
+							return false
+						}
+					}
+					break
+				}
+			}
+			continue
+		}
+		if !seenPos && !hasE {
+			seenPos = true
+			if globPos[i] >= 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func awkGlobsSafe(args []string, globPos []int) bool {
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		switch {
+		case a == "--":
+			i++
+		case a == "-F" || a == "--field-separator" || a == "-v" || a == "--assign":
+			if i+1 >= len(args) || globPos[i+1] >= 0 {
+				return false
+			}
+			i += 2
+			continue
+		case strings.HasPrefix(a, "-F") && len(a) > 2,
+			strings.HasPrefix(a, "--field-separator="),
+			strings.HasPrefix(a, "-v") && len(a) > 2,
+			strings.HasPrefix(a, "--assign="):
+			i++
+			continue
+		}
+		break
+	}
+	// args[i] is the awk program; never allow shell glob expansion there.
+	if i >= len(args) || globPos[i] >= 0 {
+		return false
+	}
+	// File operands: require a literal `/` before the first unquoted glob metacharacter so
+	// expansion can never produce a bare `VAR=VAL` awk variable-assignment operand.
+	for k := i + 1; k < len(args); k++ {
+		if globPos[k] >= 0 && !strings.ContainsRune(args[k][:globPos[k]], '/') {
+			return false
+		}
+	}
+	return true
+}
+
+func yqGlobsSafe(args []string, globPos []int) bool {
+	seenSub, exprSeen, afterEnd := false, false, false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !afterEnd && a == "--" {
+			afterEnd = true
+			continue
+		}
+		if !afterEnd && !exprSeen && !seenSub && (a == "eval" || a == "e") {
+			if globPos[i] >= 0 {
+				return false
+			}
+			seenSub = true
+			continue
+		}
+		if !afterEnd && strings.HasPrefix(a, "--") {
+			flag, _, inline := strings.Cut(a, "=")
+			if !inline && (flag == "--output-format" || flag == "--input-format" || flag == "--indent") {
+				i++
+				if i >= len(args) || globPos[i] >= 0 {
+					return false
+				}
+			}
+			continue
+		}
+		if !afterEnd && strings.HasPrefix(a, "-") && len(a) > 1 {
+			for j := 1; j < len(a); j++ {
+				if a[j] == 'o' || a[j] == 'p' || a[j] == 'I' {
+					if j+1 == len(a) {
+						i++
+						if i >= len(args) || globPos[i] >= 0 {
+							return false
+						}
+					}
+					break
+				}
+			}
+			continue
+		}
+		if !exprSeen {
+			exprSeen = true
+			if globPos[i] >= 0 {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // Where a word has an unquoted pattern character (`*`, `?`, `[`, and zsh's `^`, `#`, `~`): none, first, or later.
@@ -161,8 +353,14 @@ const (
 func literal(w *syntax.Word) (string, int, bool) { return wordLiteral(w, true) }
 
 func wordLiteral(w *syntax.Word, allowHome bool) (value string, pattern int, ok bool) {
+	value, pattern, _, ok = wordLiteralGlob(w, allowHome)
+	return value, pattern, ok
+}
+
+func wordLiteralGlob(w *syntax.Word, allowHome bool) (value string, pattern int, firstGlob int, ok bool) {
+	firstGlob = -1
 	if w == nil {
-		return "", noPattern, false
+		return "", noPattern, -1, false
 	}
 	var b strings.Builder
 	for _, part := range w.Parts {
@@ -186,39 +384,45 @@ func wordLiteral(w *syntax.Word, allowHome bool) (value string, pattern int, ok 
 					switch {
 					case c == '~' && b.Len() == 0:
 						if !allowHome {
-							return "", noPattern, false
+							return "", noPattern, -1, false
 						}
 					case b.Len() == 0:
 						pattern = leadingPattern
+						if firstGlob < 0 {
+							firstGlob = 0
+						}
 					case pattern == noPattern:
 						pattern = innerPattern
+						if firstGlob < 0 {
+							firstGlob = b.Len()
+						}
 					}
 				case '{', '}':
-					return "", noPattern, false
+					return "", noPattern, -1, false
 				}
 				b.WriteByte(c)
 			}
 		case *syntax.SglQuoted:
 			if p.Dollar {
-				return "", noPattern, false
+				return "", noPattern, -1, false
 			}
 			b.WriteString(p.Value)
 		case *syntax.DblQuoted:
 			if p.Dollar {
-				return "", noPattern, false
+				return "", noPattern, -1, false
 			}
 			for _, inner := range p.Parts {
 				lit, ok := inner.(*syntax.Lit)
 				if !ok {
-					return "", noPattern, false
+					return "", noPattern, -1, false
 				}
 				b.WriteString(doubleQuotedLit(lit.Value))
 			}
 		default:
-			return "", noPattern, false
+			return "", noPattern, -1, false
 		}
 	}
-	return b.String(), pattern, true
+	return b.String(), pattern, firstGlob, true
 }
 
 // doubleQuotedLit removes the escapes a double-quoted string honors: `\$`, "\`", `\"`, `\\` and a line continuation.
@@ -288,6 +492,26 @@ func Static(line string) bool { _, ok := SplitStatic(line); return ok }
 
 func SplitStatic(line string) ([][]string, bool) { return SplitPipeline(line, StreamFilter) }
 
+// SingleCommandName identifies a literal, bare command in an otherwise denied
+// invocation. It leaves compound or unparseable syntax unattributed.
+func SingleCommandName(line string) string {
+	if len(line) > maxCommandBytes {
+		return ""
+	}
+	file, err := syntax.NewParser().Parse(strings.NewReader(line), "")
+	if err != nil || len(file.Stmts) != 1 {
+		return ""
+	}
+	call, ok := file.Stmts[0].Cmd.(*syntax.CallExpr)
+	if !ok || len(call.Args) == 0 {
+		return ""
+	}
+	if name, pattern, ok := wordLiteral(call.Args[0], false); ok && pattern == noPattern && BareName(name) {
+		return name
+	}
+	return ""
+}
+
 // SplitPipeline applies the caller's stdin policy to each downstream stage.
 func SplitPipeline(line string, filter func([]string) bool) ([][]string, bool) {
 	return CheckedPipeline(line, filter, nil)
@@ -295,6 +519,22 @@ func SplitPipeline(line string, filter func([]string) bool) ([][]string, bool) {
 
 // CheckedPipeline also validates every fixed loop operand in the caller's workspace.
 func CheckedPipeline(line string, filter func([]string) bool, check func(string) bool) ([][]string, bool) {
+	return CheckedPipelineWithOptions(line, filter, check, nil, false)
+}
+
+// CheckedPipelineWithOptions extends CheckedPipeline with an optional validator for `< file`
+// input redirections and optional allowance for non-leading `*` path globs (e.g. `src/*.go`).
+func CheckedPipelineWithOptions(line string, filter func([]string) bool, check func(string) bool, inputCheck func(string) bool, allowInnerGlob bool) ([][]string, bool) {
+	return checkedPipelineWithOptions(line, filter, check, inputCheck, allowInnerGlob, false)
+}
+
+// CheckedPipelineForDispatch matches CheckedPipelineWithOptions while also permitting clean absolute command paths
+// (validated by external read-only classifiers) without opening relative-path execution.
+func CheckedPipelineForDispatch(line string, filter func([]string) bool, check func(string) bool, inputCheck func(string) bool, allowInnerGlob bool) ([][]string, bool) {
+	return checkedPipelineWithOptions(line, filter, check, inputCheck, allowInnerGlob, true)
+}
+
+func checkedPipelineWithOptions(line string, filter func([]string) bool, check func(string) bool, inputCheck func(string) bool, allowInnerGlob, allowAbsCmd bool) ([][]string, bool) {
 	if len(line) > maxCommandBytes || strings.ContainsAny(line, "\x00\r") || strings.Contains(line, "\\\n") {
 		return nil, false
 	}
@@ -307,9 +547,14 @@ func CheckedPipeline(line string, filter func([]string) bool, check func(string)
 			return fixedLoop(file.Stmts[0], check)
 		}
 	}
-	return splitStatements(file.Stmts, filter)
+	return splitStatementsWithOptions(file.Stmts, filter, inputCheck, allowInnerGlob, allowAbsCmd)
 }
-func splitStatements(stmts []*syntax.Stmt, filter func([]string) bool) ([][]string, bool) {
+
+func splitStatements(stmts []*syntax.Stmt, filter func([]string) bool, inputCheck func(string) bool, allowInnerGlob bool) ([][]string, bool) {
+	return splitStatementsWithOptions(stmts, filter, inputCheck, allowInnerGlob, false)
+}
+
+func splitStatementsWithOptions(stmts []*syntax.Stmt, filter func([]string) bool, inputCheck func(string) bool, allowInnerGlob, allowAbsCmd bool) ([][]string, bool) {
 	var out [][]string
 	var visit func(*syntax.Stmt) bool
 	visit = func(st *syntax.Stmt) bool {
@@ -325,7 +570,15 @@ func splitStatements(stmts []*syntax.Stmt, filter func([]string) bool) ([][]stri
 				fd = r.N.Value
 			}
 			switch r.Op {
-			case syntax.RdrOut, syntax.RdrAll:
+			case syntax.RdrIn:
+				if inputCheck == nil || (fd != "" && fd != "0") {
+					return false
+				}
+				target, p, ok := wordLiteral(r.Word, false)
+				if !ok || p != noPattern || !inputCheck(target) {
+					return false
+				}
+			case syntax.RdrOut, syntax.AppOut, syntax.ClbOut, syntax.RdrAll, syntax.AppAll:
 				if fd != "" && fd != "1" && fd != "2" {
 					return false
 				}
@@ -369,13 +622,25 @@ func splitStatements(stmts []*syntax.Stmt, filter func([]string) bool) ([][]stri
 			var words []string
 			for _, w := range c.Args {
 				v, p, ok := wordLiteral(w, false)
-				// Git ancestry notation is literal in Bash.
-				if !ok || p != noPattern && !(len(words) > 0 && words[0] == "git" && p == innerPattern && strings.Contains(v, "~") && !strings.ContainsAny(v, "*?[#^")) {
+				if !ok {
 					return false
+				}
+				if p != noPattern {
+					// Git ancestry notation (`HEAD~1`) is literal in Bash.
+					isGitAncestry := len(words) > 0 && words[0] == "git" && p == innerPattern && strings.Contains(v, "~") && !strings.ContainsAny(v, "*?[#^")
+					// Safe non-leading `*` glob (e.g. `src/*.go`) when caller validates expanded paths.
+					isSafeInnerGlob := allowInnerGlob && len(words) > 0 && p == innerPattern && !strings.HasPrefix(v, "-") && !strings.ContainsAny(v, "?[#^~")
+					if !isGitAncestry && !isSafeInnerGlob {
+						return false
+					}
 				}
 				words = append(words, v)
 			}
-			if len(words) == 0 || !BareName(words[0]) {
+			validCmd := len(words) > 0 && BareName(words[0])
+			if allowAbsCmd && len(words) > 0 {
+				validCmd = DispatchCommandWord(words[0])
+			}
+			if !validCmd {
 				return false
 			}
 			out = append(out, words)

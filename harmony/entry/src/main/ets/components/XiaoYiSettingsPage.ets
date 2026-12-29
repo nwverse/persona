@@ -6,6 +6,7 @@ import { workspaceHorizontalPadding } from '../core/WorkspaceGrid';
 import { XIAOYI_INTENT_CATALOG } from '../core/XiaoYiIntentCatalog';
 import { Colors } from '../design/Colors';
 import { PhoneStyle } from '../design/PhoneStyle';
+import { formatCount } from '../core/LocalePluralize';
 import { tr } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
 import { ClientModel } from '../models/ClientModel';
@@ -70,6 +71,7 @@ export struct XiaoYiSettingsPage {
   @Local private pageWidthVp: number = 0;
   private mounted: boolean = false;
   private checkRevision: number = 0;
+  private suggestionsSeq: number = 0;
 
   private readonly previewStatusCard: AgentCardModel = parseAgentCardPayload({
     cardType: 'status',
@@ -102,6 +104,15 @@ export struct XiaoYiSettingsPage {
   aboutToDisappear(): void {
     this.mounted = false;
     this.checkRevision++;
+    this.suggestionsSeq++;
+  }
+
+  @Monitor('model', 'model.profile')
+  onProfileChanged(): void {
+    this.checkRevision++;
+    this.report = undefined;
+    this.checking = false;
+    this.statusNotice = '';
   }
 
   private hostContext(): common.Context | undefined {
@@ -117,6 +128,7 @@ export struct XiaoYiSettingsPage {
 
   private loadInitialState(): void {
     const rev = ++this.checkRevision;
+    const sugSeq = ++this.suggestionsSeq;
     // Query declared API 26 Skills independently so preferences/store never delay skill discovery.
     this.queryDeclaredSkills().then((skills: string[]) => {
       if (!this.mounted || rev !== this.checkRevision) return;
@@ -131,7 +143,7 @@ export struct XiaoYiSettingsPage {
     const ctx = this.hostContext();
     if (!ctx) return;
     IntentSuggestionsService.isEnabled(ctx).then((enabled: boolean) => {
-      if (!this.mounted || rev !== this.checkRevision) return;
+      if (!this.mounted || sugSeq !== this.suggestionsSeq) return;
       this.suggestionsEnabled = enabled;
     }).catch(() => {});
   }
@@ -154,24 +166,29 @@ export struct XiaoYiSettingsPage {
   private async toggleSuggestions(next: boolean): Promise<void> {
     const ctx = this.hostContext();
     if (!ctx || this.savingToggle) return;
+    const sugSeq = ++this.suggestionsSeq;
     this.savingToggle = true;
     this.statusNotice = '';
     try {
       const saved = await IntentSuggestionsService.setEnabled(ctx, next);
-      if (!this.mounted) return;
+      if (!this.mounted || sugSeq !== this.suggestionsSeq) return;
       if (saved) {
         this.suggestionsEnabled = next;
         if (next) {
           const outcome = await IntentSuggestionsService.shareStatusSuggestions(ctx, 0, 0);
-          if (this.mounted && outcome.status === 'unregistered') {
+          if (this.mounted && sugSeq === this.suggestionsSeq && outcome.status === 'unregistered') {
             this.statusNotice = tr('xiaoyi_suggestions_unregistered');
           }
         }
       } else {
         this.statusNotice = tr('cache_unavailable');
       }
+    } catch (_) {
+      if (this.mounted && sugSeq === this.suggestionsSeq) {
+        this.statusNotice = tr('cache_unavailable');
+      }
     } finally {
-      if (this.mounted) this.savingToggle = false;
+      if (this.mounted && sugSeq === this.suggestionsSeq) this.savingToggle = false;
     }
   }
 
@@ -189,8 +206,12 @@ export struct XiaoYiSettingsPage {
       this.report = result;
       this.skillCount = skills.length;
       this.skillNames = skills.join(', ');
+    } catch (_) {
+      if (this.mounted && rev === this.checkRevision) {
+        this.statusNotice = tr('xiaoyi_failed');
+      }
     } finally {
-      await hub.close();
+      try { await hub.close(); } catch (_) {}
       if (this.mounted && rev === this.checkRevision) this.checking = false;
     }
   }
@@ -301,7 +322,7 @@ export struct XiaoYiSettingsPage {
               Column() {
                 XiaoYiInfoRow({
                   label: tr('xiaoyi_agent_card_label'),
-                  value: tr('xiaoyi_agent_card_ready').replace('{count}', '6')
+                  value: formatCount(tr, 'xiaoyi_agent_card_ready_one', 'xiaoyi_agent_card_ready', 6)
                 })
                 Divider().color(Colors.divider).margin({ left: Tokens.page, right: Tokens.page })
                 XiaoYiInfoRow({

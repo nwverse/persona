@@ -9,7 +9,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -69,10 +72,34 @@ func TestDeadLetterNotifyStatus(t *testing.T) {
 	}
 }
 
-// TestDeadLetterPermanentRefusalIsVisible is the F3 regression: a permanently
-// refused worker report must (1) tell the worker plainly it never reached the
-// supervisor with a correction path, (2) raise exactly one hub notification,
-// and (3) leave a privacy-minimal ledger entry. Replay must not alert again.
+// Seed two refusals so tests of delivery outcomes exercise the alert path.
+func seedDeadLetterEscalation(t *testing.T, req Request) {
+	t.Helper()
+	if err := os.MkdirAll(ReportQueuePath(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		appendDeadLetterLedger(deadLetterEvent{
+			At: time.Now().UTC(), TodoID: deadLetterReportMetaOf(req).TodoID,
+			WorkerKey: deadLetterWorkerKey(req), Class: deadLetterClassOther, Notify: deadLetterNotifySuppressed,
+		})
+	}
+}
+
+func lastDeadLetterEvent(t *testing.T) deadLetterEvent {
+	t.Helper()
+	raw, err := os.ReadFile(deadLetterLedgerPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = bytes.TrimSpace(raw)
+	var ev deadLetterEvent
+	if err := json.Unmarshal(raw[bytes.LastIndexByte(raw, '\n')+1:], &ev); err != nil {
+		t.Fatal(err)
+	}
+	return ev
+}
+
 func TestDeadLetterPermanentRefusalIsVisible(t *testing.T) {
 	t.Setenv("PERSONA_HOME", t.TempDir())
 
@@ -92,6 +119,7 @@ func TestDeadLetterPermanentRefusalIsVisible(t *testing.T) {
 		Pane:          "pane-1",
 		Args:          json.RawMessage(`{"kind":"done","text":"SECRET-REPORT-BODY-XYZ","report_todo_id":"todo_123"}`),
 	}
+	seedDeadLetterEscalation(t, req)
 	line, err := DurableReportCall(t.Context(), req, func(context.Context, any) ([]byte, error) {
 		return refusal, nil
 	})
@@ -123,21 +151,20 @@ func TestDeadLetterPermanentRefusalIsVisible(t *testing.T) {
 	if alert.Class != deadLetterClassCriterionPR || alert.Pane != "pane-1" {
 		t.Fatalf("unexpected alert: %+v", alert)
 	}
+	if alert.PushLevel != assistantwire.LevelP1 || !alert.Error || alert.Silent {
+		t.Fatalf("third refusal must be urgent P1: %+v", alert)
+	}
+	if alert.Template == nil || alert.Template.Class != deadLetterClassCriterionPR || alert.Template.TodoID != "todo_123" || alert.Template.ReportID == "" {
+		t.Fatalf("unexpected alert template: %+v", alert.Template)
+	}
 	for _, leak := range []string{"SECRET-REPORT-BODY-XYZ", reason} {
 		if strings.Contains(alert.Body, leak) || strings.Contains(alert.Title, leak) {
 			t.Fatalf("alert leaks detail %q: %+v", leak, alert)
 		}
 	}
 
-	ledgerRaw, err := os.ReadFile(deadLetterLedgerPath())
-	if err != nil {
-		t.Fatalf("ledger missing: %v", err)
-	}
-	var ev deadLetterEvent
-	if err := json.Unmarshal(bytes.TrimSpace(ledgerRaw), &ev); err != nil {
-		t.Fatalf("ledger entry not JSON: %v", err)
-	}
-	if ev.Class != deadLetterClassCriterionPR || ev.TodoID != "todo_123" || ev.Notify != "sent" {
+	ev := lastDeadLetterEvent(t)
+	if ev.Class != deadLetterClassCriterionPR || ev.TodoID != "todo_123" || ev.Notify != "sent" || ev.PushLevel != assistantwire.LevelP1 {
 		t.Fatalf("unexpected ledger event: %+v", ev)
 	}
 
@@ -161,8 +188,6 @@ func TestDeadLetterPermanentRefusalIsVisible(t *testing.T) {
 	}
 }
 
-// TestDeadLetterAlertFailureDoesNotChangeResult keeps the worker result intact
-// when the hub notification cannot be sent.
 func TestDeadLetterAlertLocalizedByTerminalLanguage(t *testing.T) {
 	for _, lang := range []string{"en", "zh-Hans", "ja"} {
 		t.Run(lang, func(t *testing.T) {
@@ -172,8 +197,8 @@ func TestDeadLetterAlertLocalizedByTerminalLanguage(t *testing.T) {
 			if a.Title == "" || strings.Contains(a.Title, "node-report-deadletter") {
 				t.Fatalf("title not localized (%s): %q", lang, a.Title)
 			}
-			if !strings.Contains(a.Body, "todo_1") || !strings.Contains(a.Body, "r1") {
-				t.Fatalf("body missing IDs: %q", a.Body)
+			if strings.ContainsAny(a.Body, "{}") || !strings.Contains(a.Body, "todo_1") || !strings.Contains(a.Body, "r1") {
+				t.Fatalf("body has unresolved placeholders or missing IDs: %q", a.Body)
 			}
 			switch lang {
 			case "zh-Hans":
@@ -200,17 +225,11 @@ func TestDeadLetterSkippedAlertIsLedgeredNotSent(t *testing.T) {
 	refusal, _ := json.Marshal(proto.TextResult("kind must be progress", true))
 	req := Request{Name: "report_to_supervisor", CodexThreadID: "thread",
 		Args: json.RawMessage(`{"kind":"progress","text":"x"}`)}
+	seedDeadLetterEscalation(t, req)
 	if _, err := DurableReportCall(t.Context(), req, func(context.Context, any) ([]byte, error) { return refusal, nil }); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := os.ReadFile(deadLetterLedgerPath())
-	if err != nil {
-		t.Fatal(err)
-	}
-	var ev deadLetterEvent
-	if err := json.Unmarshal(bytes.TrimSpace(raw), &ev); err != nil {
-		t.Fatal(err)
-	}
+	ev := lastDeadLetterEvent(t)
 	if ev.Notify != deadLetterNotifySkipped {
 		t.Fatalf("Notify = %q, want %q", ev.Notify, deadLetterNotifySkipped)
 	}
@@ -227,6 +246,7 @@ func TestDeadLetterAlertFailureDoesNotChangeResult(t *testing.T) {
 	refusal, _ := json.Marshal(proto.TextResult("delivery_pr needs a bound delivery link", true))
 	req := Request{Name: "report_to_supervisor", CodexThreadID: "thread",
 		Args: json.RawMessage(`{"kind":"progress","text":"x","delivery_pr":"https://example.invalid/mr/1"}`)}
+	seedDeadLetterEscalation(t, req)
 	line, err := DurableReportCall(t.Context(), req, func(context.Context, any) ([]byte, error) { return refusal, nil })
 	if err != nil {
 		t.Fatal(err)
@@ -237,5 +257,145 @@ func TestDeadLetterAlertFailureDoesNotChangeResult(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(ReportQueuePath(), "dead-letter")); err != nil {
 		t.Fatalf("dead-letter move must still happen: %v", err)
+	}
+}
+
+func TestDeadLetterInteractiveEscalation(t *testing.T) {
+	for class, reason := range map[string]string{
+		deadLetterClassOther:       "invalid report argument",
+		deadLetterClassCriterionPR: "criteria[0].artifacts[0] (pr): invalid link",
+		deadLetterClassDeliveryPR:  "delivery_pr needs a bound delivery link",
+	} {
+		t.Run(class, func(t *testing.T) {
+			t.Setenv("PERSONA_HOME", t.TempDir())
+			var alerts []deadLetterAlert
+			oldAlert := deadLetterAlertFunc
+			deadLetterAlertFunc = func(a deadLetterAlert) (string, error) {
+				alerts = append(alerts, a)
+				return deadLetterNotifySent, nil
+			}
+			t.Cleanup(func() { deadLetterAlertFunc = oldAlert })
+
+			refusal, _ := json.Marshal(proto.TextResult(reason, true))
+			reject := func(context.Context, any) ([]byte, error) { return refusal, nil }
+			call := func(worker, todo string, escalate bool) {
+				t.Helper()
+				raw, _ := json.Marshal(map[string]string{"kind": "done", "text": "body", "report_todo_id": todo})
+				req := Request{Name: "report_to_supervisor", CodexThreadID: worker, Args: raw}
+				before := len(alerts)
+				line, err := DurableReportCall(t.Context(), req, reject)
+				var res proto.ToolResult
+				if err != nil || json.Unmarshal(line, &res) != nil || !res.IsError || len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, "NOT received") {
+					t.Fatalf("expected actionable refusal, got %s, %v", line, err)
+				}
+				ev := lastDeadLetterEvent(t)
+				if ev.Class != class || ev.TodoID != todo || ev.WorkerKey != deadLetterWorkerKey(req) {
+					t.Fatalf("unexpected event: %+v", ev)
+				}
+				if !escalate {
+					if len(alerts) != before || ev.Notify != "suppressed" || ev.PushLevel != "" {
+						t.Fatalf("expected suppression, got %+v and %+v", ev, alerts[before:])
+					}
+					return
+				}
+				if len(alerts) != before+1 || ev.Notify != deadLetterNotifySent || ev.PushLevel != assistantwire.LevelP1 {
+					t.Fatalf("expected escalation, got %+v and %+v", ev, alerts[before:])
+				}
+				a := alerts[before]
+				if !a.Error || a.Silent || a.PushLevel != assistantwire.LevelP1 || a.Template == nil || a.Template.Class != class {
+					t.Fatalf("unexpected alert: %+v", a)
+				}
+			}
+
+			call("one", "todo_a", false)
+			call("one", "todo_b", false)
+			call("one", "todo_a", false)
+			call("two", "todo_a", true)
+			call("two", "todo_a", true)
+			call("cli", "", false)
+			call("another", "", false)
+			call("cli", "", false)
+			call("cli", "", true)
+			entries, err := os.ReadDir(filepath.Join(ReportQueuePath(), "dead-letter"))
+			if err != nil || len(entries) != 9 {
+				t.Fatalf("expected all nine refusals on disk, got %d, %v", len(entries), err)
+			}
+		})
+	}
+}
+
+func TestDeadLetterEscalationWindowAndReplayUrgency(t *testing.T) {
+	t.Setenv("PERSONA_HOME", t.TempDir())
+	var alerts []deadLetterAlert
+	oldAlert := deadLetterAlertFunc
+	deadLetterAlertFunc = func(a deadLetterAlert) (string, error) {
+		alerts = append(alerts, a)
+		return deadLetterNotifySent, nil
+	}
+	t.Cleanup(func() { deadLetterAlertFunc = oldAlert })
+
+	// An expired refusal must not count toward the next two live attempts.
+	if err := os.MkdirAll(ReportQueuePath(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	appendDeadLetterLedger(deadLetterEvent{
+		At:     time.Now().UTC().Add(-deadLetterEscalationWindow - time.Minute),
+		TodoID: "todo_old",
+		Class:  deadLetterClassOther,
+		Notify: deadLetterNotifySent,
+	})
+	refusal, _ := json.Marshal(proto.TextResult("invalid report argument", true))
+	req := Request{Name: "report_to_supervisor", CodexThreadID: "thread-old",
+		Args: json.RawMessage(`{"kind":"done","text":"x","report_todo_id":"todo_old"}`)}
+	for range 2 {
+		if _, err := DurableReportCall(t.Context(), req, func(context.Context, any) ([]byte, error) { return refusal, nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(alerts) != 0 {
+		t.Fatalf("expired prior refusal must not escalate: %+v", alerts)
+	}
+
+	// Background replay of a queued argument-validation refusal cannot self-recover: always P1.
+	queuedReq := Request{Kind: "cli.call", Name: "report_to_supervisor", CodexThreadID: "thread-replay",
+		Args: json.RawMessage(`{"kind":"done","text":"x","report_todo_id":"todo_replay"}`)}
+	if _, err := DurableReportCall(t.Context(), queuedReq, func(context.Context, any) ([]byte, error) { return nil, ErrNoNode }); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReplayReports(t.Context(), func(context.Context, any) ([]byte, error) { return refusal, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if len(alerts) != 1 || alerts[0].PushLevel != assistantwire.LevelP1 || !alerts[0].Error || alerts[0].Silent {
+		t.Fatalf("replay refusal must alert at P1: %+v", alerts)
+	}
+}
+
+func TestDeadLetterNotifyTemplateValid(t *testing.T) {
+	var nilDL *nodeproto.DeadLetterNotify
+	if nilDL.Valid() {
+		t.Fatal("nil DeadLetterNotify must be invalid")
+	}
+	valid := []nodeproto.DeadLetterNotify{
+		{Class: nodeproto.DeadLetterClassDeliveryPR},
+		{Class: nodeproto.DeadLetterClassCriterionPR, TodoID: "todo_123", ReportID: "rep_456"},
+		{Class: nodeproto.DeadLetterClassOther, TodoID: nodeproto.DeadLetterTodoID(strings.Repeat("a", 128))},
+	}
+	for _, tc := range valid {
+		if !tc.Valid() {
+			t.Fatalf("expected valid: %+v", tc)
+		}
+	}
+	invalid := []nodeproto.DeadLetterNotify{
+		{Class: ""},
+		{Class: "unknown"},
+		{Class: nodeproto.DeadLetterClassOther, TodoID: " todo_1"},
+		{Class: nodeproto.DeadLetterClassOther, ReportID: "rep\n1"},
+		{Class: nodeproto.DeadLetterClassOther, TodoID: "a\x00b"},
+		{Class: nodeproto.DeadLetterClassOther, ReportID: nodeproto.DeadLetterReportID(strings.Repeat("x", 129))},
+	}
+	for _, tc := range invalid {
+		if tc.Valid() {
+			t.Fatalf("expected invalid: %+v", tc)
+		}
 	}
 }

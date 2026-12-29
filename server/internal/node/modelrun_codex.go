@@ -1,209 +1,224 @@
 package node
 
 import (
-	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/pelletier/go-toml/v2"
+	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/secgate/cmdrules"
 )
 
-func (n *Node) codexRunHome(dir string) (string, error) {
-	if n.dir != "" {
-		if home, err := os.MkdirTemp(n.dir, launcherCheckDir); err == nil {
-			return home, nil
-		}
-	}
-	return os.MkdirTemp(dir, launcherCheckDir)
+// codexResolvePorts supplies the node-owned source attribution, shim rewrite
+// and symlink guard operations the command-resolution core needs.
+func (n *Node) codexResolvePorts(ctx context.Context) modelpool.CodexResolvePorts {
+	return modelpool.NewCodexResolvePorts(
+		func() []string { return modelswitch.ModelSourceEnvironment(sourceproxy.SourceOrBackground(ctx), n.bin) },
+		codexstart.StartProgram,
+		guardCodexWritableSymlinks,
+		modelswitch.CodexModelSource,
+	)
 }
 
-func codexCatalogEnv() []string {
-	return slices.DeleteFunc(os.Environ(), func(entry string) bool {
-		name, _, _ := strings.Cut(entry, "=")
-		switch name {
-		case "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "NODE_EXTRA_CA_CERTS",
-			"SSL_CERT_FILE", "SSL_CERT_DIR", "SYSTEMROOT", "SystemRoot", "TMP", "TEMP", "TMPDIR", "LANG":
-			return false
-		default:
-			return true
-		}
-	})
+// codexRunDeps supplies the full codex run port set: command construction stays
+// on the Node because it owns managed launchers, probes and shell fallback.
+func (n *Node) codexRunDeps() modelpool.CodexRunDeps {
+	return modelpool.NewCodexRunDeps(
+		n.dir,
+		modelpool.NewCodexExecDeps(codexstart.StartProgram, agentExecutableOnDisk, killGroupOnCancel),
+		n.modelRunCodexCommand,
+		checkOutput,
+		func(s string) string { return clipText(redactCheck(s), 400) },
+	)
 }
 
-func writeCodexRunCatalog(ctx context.Context, run *exec.Cmd, home string) (string, error) {
-	// Codex's bundled model metadata can register tools independently of
-	// feature flags, including apply_patch and the clock. Read the installed
-	// CLI's bundled catalog without credentials or a provider request. Keep its
-	// model IDs, defaults and limits while removing those tool declarations.
-	bin, env := run.Path, codexCatalogEnv()
-	if runtime.GOOS == "windows" && strings.EqualFold(filepath.Base(bin), "pwsh.exe") {
-		var err error
-		bin, env, err = codexStartProgram(agentExecutableOnDisk("codex"), true, env)
+// modelRunCodexCommand returns the command and whether it came from a managed launcher.
+func (n *Node) modelRunCodexCommand(ctx context.Context, launcher string, args []string, dir string, input *os.File) (*exec.Cmd, bool, error) {
+	if provider, ok := n.managedLauncher(launcher); ok && provider.AgentType() == "codex" {
+		provider, err := n.readyManagedLauncher(ctx, launcher)
 		if err != nil {
-			return "", err
+			return nil, false, err
 		}
-	}
-	cmd := exec.CommandContext(ctx, bin, "debug", "models", "--bundled")
-	cmd.Dir = home
-	cmd.Env = append(env, "HOME="+home, "USERPROFILE="+home, "CODEX_HOME="+home,
-		"PATH="+envValue(run.Env, "PATH"))
-	catalog := &cappedBuffer{max: 4 << 20}
-	cmd.Stdout = catalog
-	killGroupOnCancel(cmd)
-	if err := cmd.Run(); err != nil || catalog.dropped > 0 {
-		return "", errors.New("codex: cannot read bundled model catalog")
-	}
-	data := codexToolFreeCatalog(catalog.buf)
-	if len(data) == 0 {
-		return "", errors.New("codex: invalid bundled model catalog")
-	}
-	return writeTempFile(home, "models.json", string(data))
-}
-
-func codexRunLogin(run *exec.Cmd, home string) (string, error) {
-	profile := envValue(run.Env, "CODEX_HOME")
-	if profile == "" {
-		userHome := envValue(run.Env, "HOME")
+		bin, err := agentExecutable("codex")
+		if err != nil {
+			return nil, false, err
+		}
+		if codexReadonlyConflict(provider.Args) {
+			return nil, false, errors.New("model.run: cannot isolate Codex launcher")
+		}
+		managed := managedEnv(provider)
+		env := append(withoutEnv(os.Environ(), envNames(managed)), managed...)
+		respArgs := provider.Args
 		if runtime.GOOS == "windows" {
-			userHome = cmp.Or(envValue(run.Env, "USERPROFILE"), userHome)
-		}
-		profile = filepath.Join(userHome, ".codex")
-	}
-	if !filepath.IsAbs(profile) {
-		profile = filepath.Join(run.Dir, profile)
-	}
-	auth, err := os.ReadFile(filepath.Join(profile, "auth.json"))
-	if os.IsNotExist(err) {
-		if key := envValue(run.Env, "OPENAI_API_KEY"); key != "" && envValue(run.Env, "CODEX_API_KEY") == "" && envValue(run.Env, "OPENAI_BASE_URL") == "" {
-			run.Env = append(withoutEnv(run.Env, []string{"CODEX_API_KEY"}), "CODEX_API_KEY="+key)
-		}
-		return profile, nil
-	}
-	if err != nil || os.WriteFile(filepath.Join(home, "auth.json"), auth, 0o600) != nil {
-		return "", errors.New("codex: cannot copy login into isolated home")
-	}
-	return profile, nil
-}
-
-func prepareCodexExec(ctx context.Context, run *exec.Cmd, home string, p proto.ModelRunParams) error {
-	catalogPath, err := writeCodexRunCatalog(ctx, run, home)
-	if err != nil {
-		return err
-	}
-	profile, err := codexRunLogin(run, home)
-	if err != nil {
-		return err
-	}
-	config, err := codexRunProvider(run, profile)
-	if err != nil {
-		return err
-	}
-	config["approval_policy"] = "never"
-	config["mcp_servers"] = map[string]any{}
-	config["web_search"] = "disabled"
-	config["agents"] = map[string]int{"max_depth": 0}
-	config["model_catalog_json"] = catalogPath
-	config["tools"] = map[string]any{
-		"experimental_request_user_input": map[string]bool{"enabled": false},
-		"update_plan":                     map[string]bool{"enabled": false},
-	}
-	if p.Effort != "" && p.Effort != effortAuto {
-		config["model_reasoning_effort"] = p.Effort
-	}
-	if p.System != "" {
-		path, err := writeTempFile(run.Dir, "system.md", p.System)
-		if err != nil {
-			return err
-		}
-		config["model_instructions_file"] = path
-	}
-	raw, err := toml.Marshal(config)
-	if err != nil {
-		return errors.New("codex: cannot encode isolated configuration")
-	}
-	run.Env = append(withoutEnv(run.Env, []string{"CODEX_HOME"}), "CODEX_HOME="+home)
-	return os.WriteFile(filepath.Join(home, "config.toml"), raw, 0o600)
-}
-
-func codexRunProvider(run *exec.Cmd, profile string) (map[string]any, error) {
-	settings := map[string]any{}
-	if envValue(run.Env, "CODEX_HOME") != "" || codexChoosesProvider(run.Args) {
-		raw, err := os.ReadFile(filepath.Join(profile, "config.toml"))
-		if !os.IsNotExist(err) && (err != nil || toml.Unmarshal(raw, &settings) != nil) {
-			return nil, errors.New("codex: cannot read launcher provider configuration")
-		}
-	}
-	config := map[string]any{}
-	args := slices.Clone(run.Args[:1])
-	for rest := run.Args[1:]; len(rest) > 0; {
-		arg := rest[0]
-		rest = rest[1:]
-		var override string
-		switch {
-		case arg == "-c" || arg == "--config":
-			if len(rest) == 0 {
-				return nil, errors.New("codex: missing launcher configuration value")
+			if !nodekit.IsWindowsNativeCodexBin(bin) {
+				return nil, false, errors.New("model.run: cannot isolate Codex launcher")
 			}
-			override, rest = rest[0], rest[1:]
-		case strings.HasPrefix(arg, "--config="):
-			override = strings.TrimPrefix(arg, "--config=")
-		case strings.HasPrefix(arg, "-c"):
-			override = strings.TrimPrefix(arg[2:], "=")
-		case arg == "--ignore-user-config":
-			continue
-		default:
-			args = append(args, arg)
-			continue
+		} else {
+			var launchArgs []string
+			var envMap map[string]string
+			bin, launchArgs, envMap, err = n.resolveAuditedCodexRun(Probe{File: bin, Shell: envListToMap(env)}, "", dir)
+			if err != nil {
+				return nil, false, err
+			}
+			env = append(withoutEnv(envList(envMap), envNames(managed)), managed...)
+			if provider.Model != "" {
+				launchArgs = agentexec.WithoutModelArgs(launchArgs)
+			}
+			respArgs = append(append([]string(nil), launchArgs...), provider.Args...)
 		}
-		if err := setSourceOverride(settings, override); err != nil {
-			return nil, err
+		argv := launchArgv("codex", args, respArgs, "", provider.Model, managed, "")
+		argv[0] = bin
+		cmd, err := n.resolvedCodexCommand(ctx, bin, argv, withOpGuardEnv(env, n.dir), dir, input)
+		return cmd, true, err
+	}
+	if cmd, handled, err := n.nativeModelRunCodexCommand(ctx, launcher, args, dir, input); handled {
+		return cmd, false, err
+	}
+	var bin string
+	var launch Probe
+	var err error
+	if words, ok := n.codexArgv(launcher); ok && len(words) == 1 && filepath.IsAbs(words[0]) && n.cachedScriptLauncher(launcher) == "" {
+		bin = words[0]
+		launch, err = shellEnvProbe(ctx)
+		if err == nil {
+			launch.Agent = "codex"
 		}
-		key, _, _ := strings.Cut(override, "=")
-		if key == "model" || key == "model_reasoning_effort" {
-			config[key] = settings[key]
+	} else {
+		launch, err = n.codexRunProbe(ctx, launcher)
+		if strings.EqualFold(filepath.Ext(launch.File), ".ps1") {
+			return nil, false, errors.New("model.run: cannot isolate Codex launcher")
+		}
+		if err == nil && launch.File != "" && launch.Shell == nil {
+			if shell, shellErr := shellEnvProbe(ctx); shellErr == nil {
+				launch.Shell = shell.Shell
+			}
 		}
 	}
-	run.Args = args
-	if id, _ := settings["model_provider"].(string); id != "" {
-		config["model_provider"] = id
-		providers, _ := settings["model_providers"].(map[string]any)
-		if provider, ok := providers[id].(map[string]any); ok {
-			delete(provider, "model_catalog_url")
-			config["model_providers"] = map[string]any{id: provider}
+	if err != nil {
+		return nil, false, err
+	}
+	var launchArgs []string
+	var env map[string]string
+	if runtime.GOOS == "windows" {
+		if launch.Agent != "codex" || launch.envUnknown || codexOnRemote(launch.Args) || codexReadonlyConflict(launch.Args) ||
+			strings.EqualFold(filepath.Ext(launch.File), ".ps1") {
+			return nil, false, errors.New("model.run: cannot isolate Codex launcher")
+		}
+		env = launch.Shell
+		if env == nil {
+			env = envListToMap(os.Environ())
+		}
+		for _, key := range launch.Unset {
+			delete(env, key)
+		}
+		maps.Copy(env, launch.Env)
+		if bin == "" && filepath.IsAbs(launch.program) {
+			bin = launch.program
+		}
+		if bin == "" {
+			bin = agentExecutableOnDisk("codex")
+		}
+		if !nodekit.IsWindowsNativeCodexBin(bin) {
+			return nil, false, errors.New("model.run: cannot isolate Codex launcher")
+		}
+		launchArgs = launch.Args
+	} else {
+		bin, launchArgs, env, err = n.resolveAuditedCodexRun(launch, bin, dir)
+		if err != nil {
+			return nil, false, err
 		}
 	}
-	return config, nil
+	argv := append([]string{bin}, launchArgs...)
+	cmd, err := n.resolvedCodexCommand(ctx, bin, append(argv, args...), envList(env), dir, input)
+	return cmd, false, err
 }
 
-func codexToolFreeCatalog(raw []byte) []byte {
-	// Pass through metadata from this binary so its own model catalog
-	// schema, pricing, context windows and reasoning defaults stay intact.
-	var catalog struct {
-		Models []map[string]json.RawMessage `json:"models"`
+func (n *Node) resolveAuditedCodexRun(launch Probe, bin, dir string) (string, []string, map[string]string, error) {
+	refuse := errors.New("model.run: cannot isolate Codex launcher")
+	env := envListToMap(os.Environ())
+	if launch.Shell != nil {
+		env = maps.Clone(launch.Shell)
 	}
-	if json.Unmarshal(raw, &catalog) != nil || len(catalog.Models) == 0 {
-		return nil
+	for _, key := range launch.Unset {
+		delete(env, key)
 	}
-	for _, model := range catalog.Models {
-		if len(model["slug"]) == 0 {
-			return nil
+	var seen []string
+	if launch.File != "" && launch.Agent == "" {
+		if codexCLIExecutable(launch.File) {
+			bin, launch.Agent = launch.File, "codex"
+		} else {
+			sp, err := scriptProbeIn(launch.File, n.home, nil)
+			if err != nil || sp.Agent != "codex" || sp.envUnknown || codexOnRemote(sp.Args) || codexScriptHasRemote(launch.File, n.home) || codexReadonlyConflict(sp.Args) {
+				return "", nil, nil, refuse
+			}
+			sp.Shell = launch.Shell
+			launch = sp
 		}
-		model["shell_type"] = json.RawMessage(`"disabled"`)
-		model["tool_mode"] = json.RawMessage(`"direct"`)
-		model["multi_agent_version"] = json.RawMessage(`"disabled"`)
-		model["apply_patch_tool_type"] = json.RawMessage(`null`)
-		model["experimental_supported_tools"] = json.RawMessage(`[]`)
-		model["supports_search_tool"] = json.RawMessage(`false`)
-		model["supports_experimental_context"] = json.RawMessage(`false`)
 	}
-	data, _ := json.Marshal(catalog)
-	return data
+	if launch.Agent != "codex" || launch.envUnknown || codexOnRemote(launch.Args) || codexReadonlyConflict(launch.Args) {
+		return "", nil, nil, refuse
+	}
+	if ch := launch.Env["CODEX_HOME"]; ch != "" && !filepath.IsAbs(ch) {
+		return "", nil, nil, refuse
+	}
+	maps.Copy(env, launch.Env)
+	if launch.File != "" && !codexCLIExecutable(launch.File) {
+		seen = append(seen, launch.File)
+	}
+	if bin == "" && filepath.IsAbs(launch.program) {
+		bin = launch.program
+	}
+	if bin == "" {
+		if len(seen) > 0 {
+			bin = nodekit.ResolveNextCodexOnPath(env["PATH"], dir, seen)
+		} else {
+			bin = cmdrules.ResolveBareExec("codex", env["PATH"], dir)
+		}
+	}
+	finalBin, finalArgs, finalEnv, missing, refused := nodekit.PeelCodexWrapperChain(bin, env["PATH"], dir, n.home, env, launch.Args, seen, codexCLIExecutable, codexWrapperProbeFn)
+	if missing {
+		return "", nil, nil, errors.New("model.run: Codex executable not found")
+	}
+	if refused {
+		return "", nil, nil, refuse
+	}
+	return finalBin, finalArgs, finalEnv, nil
+}
+
+func (n *Node) codexRunProbe(ctx context.Context, launcher string) (Probe, error) {
+	if launcher != "codex" || runtime.GOOS == "windows" {
+		return n.launcherProbe(ctx, launcher)
+	}
+	script := nodekit.CodexRunProbeFilePrelude(probeEnv, probeShellEnv, probeMarker) + `function __persona_run { codex "$@"; }
+if [[ -n "${ZSH_VERSION-}" ]] && (( $+functions[codex] )); then
+  functions[__persona_run]=$functions[codex]
+fi
+` + probeScript("__persona_run")
+	out, err := oneShot(loginShell(ctx, script)).Output()
+	if err != nil {
+		return Probe{}, err
+	}
+	launch, ok := parseProbe(string(out))
+	if launch.File != "" {
+		return launch, nil
+	}
+	if !ok {
+		return Probe{}, usagequota.ErrProbeUnseen
+	}
+	return launch, nil
+}
+
+func (n *Node) resolvedCodexCommand(ctx context.Context, bin string, argv, env []string, dir string, input *os.File) (*exec.Cmd, error) {
+	return modelpool.ResolveCodexCommand(ctx, bin, argv, env, dir, input, n.home, n.codexResolvePorts(ctx))
 }

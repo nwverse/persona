@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it } from "vitest";
-import { codeQuote, commentBlock, parseCommentBlock } from "./comments";
+import { commentBlock, parseCommentBlock } from "./comments";
+import { codeQuote } from "./comments-code";
 import { splitQuotes, parseQuotes } from "./drafts";
 import {
   orderedComments, pendingComment, pendingReview, pendingThreads, reviewDiff, reviewItems, reviewMessage, reviewURL, setPendingReview, type GitReview,

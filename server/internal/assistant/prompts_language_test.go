@@ -20,7 +20,7 @@ func TestGoldenInboxTriageLanguage(t *testing.T) {
 		h.in.model = model
 		h.f.hello.Locale = locale
 		it := goldenItems(t)["group"]
-		h.Service.inbox.items[it.ID] = it
+		h.Service.inbox.look().Items()[it.ID] = it
 		h.Service.triageOne(ctx, it)
 		c := onlyCall(t, calls())
 		if locale == "zh-Hans" {
@@ -39,7 +39,7 @@ func TestGoldenInboxDraftLanguage(t *testing.T) {
 		h.in.models[purposeDraft] = model
 		h.f.hello.Locale = locale
 		it := goldenItems(t)["dm"]
-		h.Service.inbox.items[it.ID] = it
+		h.Service.inbox.look().Items()[it.ID] = it
 		if _, err := h.Service.draftReply(ctx, it.ID, ""); err != nil {
 			t.Fatal(err)
 		}
@@ -77,7 +77,7 @@ func TestGoldenInboxGroupLanguage(t *testing.T) {
 	}
 }
 
-// The topic follows the user's language; the kind stays one of the Chinese words parseTitle reads.
+// The topic follows the user's language; the kind stays one of the Chinese words titleguard.Parse reads.
 func TestGoldenSessionTitleLanguage(t *testing.T) {
 	started := time.Date(2026, 11, 1, 2, 0, 0, 0, time.UTC)
 	for _, c := range []struct{ locale, reply, want string }{

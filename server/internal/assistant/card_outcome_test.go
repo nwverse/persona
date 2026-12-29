@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -25,7 +28,7 @@ import (
 // (its expiry, its withdrawal, someone answering for the user).
 func endOutbound(t *testing.T, s *Service, self, tool string, r proto.Resolution) {
 	t.Helper()
-	go func() {
+	testGo(t, func() {
 		tick := time.NewTicker(5 * time.Millisecond)
 		defer tick.Stop()
 		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); <-tick.C {
@@ -42,7 +45,7 @@ func endOutbound(t *testing.T, s *Service, self, tool string, r proto.Resolution
 			}
 		}
 		t.Error("no card on the phone")
-	}()
+	})
 }
 
 // unansweredEnds are the ways a card ends without the user's own answer, as the one waiting on it gets them.
@@ -114,7 +117,7 @@ func TestOutboundToolsUnansweredAreNotDeclined(t *testing.T) {
 
 // What each tool says when its card did not let it go: the user's decline only for their own decline on a device.
 func TestOutboundNotDoneWording(t *testing.T) {
-	if got := outboundNotDone(proto.OutcomeDeclined, "The user declined on the phone: no agent was started.", "no agent was started"); got != "The user declined on the phone: no agent was started." {
+	if got := outboundonce.NotDone(proto.OutcomeDeclined, "The user declined on the phone: no agent was started.", "no agent was started"); got != "The user declined on the phone: no agent was started." {
 		t.Fatalf("the user's decline: %q", got)
 	}
 	if out, err := todoNotAllowed(proto.OutcomeDeclined, nil); err != nil || out != "The user did not allow it on the phone: nothing changed." {
@@ -126,7 +129,7 @@ func TestOutboundNotDoneWording(t *testing.T) {
 	}
 	for _, outcome := range []string{proto.OutcomeExpired, proto.OutcomeWithdrawn, proto.OutcomeCleared, proto.OutcomeDismissed,
 		proto.OutcomeUnanswered, proto.OutcomeByAssistant, proto.OutcomeByDefault, proto.OutcomeByTerminal} {
-		if got := outboundNotDone(outcome, "The user declined on the phone: nothing was sent to that agent.", "nothing was sent to that agent"); !saysNobodyAnswered(got) ||
+		if got := outboundonce.NotDone(outcome, "The user declined on the phone: nothing was sent to that agent.", "nothing was sent to that agent"); !saysNobodyAnswered(got) ||
 			!strings.Contains(got, "nothing was sent to that agent") {
 			t.Errorf("agent_send, %s: %q", outcome, got)
 		}
@@ -222,13 +225,11 @@ func TestEscalatedAnswerForTheUserIsNoDecision(t *testing.T) {
 	e := newRouteEnv(t, database, true)
 	ctx := context.Background()
 	escalate := func(id string) proto.Interaction {
-		e.s.fleet.mu.Lock()
-		if e.s.askUp.escalated == nil {
-			e.s.askUp.escalated = map[string]escalatedCard{}
-		}
-		e.s.askUp.escalated[id] = escalatedCard{todo: e.todo.ID, at: time.Now()}
-		e.s.fleet.mu.Unlock()
-		return askPermission(id, "worker-1")
+		ix := askPermission(id, "worker-1")
+		pendCard(e.s, cardbooktest.Card{Ix: ix})
+		e.s.fleet.cards.ReleaseToUser([]string{id}, nil, cardbook.NewEscalation(e.todo.ID, false, false, "", "", ""),
+			func(proto.Interaction) string { return "" }, time.Now())
+		return ix
 	}
 	yes := true
 	e.s.escalatedResolved(ctx, escalate("ixe1"), proto.Resolution{Allow: &yes, AnsweredBy: proto.AnsweredByAssistant}, "resolved")

@@ -4,6 +4,8 @@
 // and completes the recording with full segments + ended_at so the hub's existing minutes pipeline runs without audio upload.
 import type { DesktopBridge, DesktopMeetingTranscriptionErrorCode, DesktopMeetingTranscriptionEvent } from "../../../lib/desktop-types";
 import { api } from "../../../lib/api";
+import { uuid } from "../../../lib/format";
+import type { MeetingExplainerStart } from "./kept-sound";
 import type { Caption, Recording } from "./recorder";
 
 export type MeetingTranscriptionMode = "hub" | "device";
@@ -104,6 +106,7 @@ export function deviceUploadBody(params: {
   bookmarks: number[];
   complete: boolean;
   now: number;
+  explainer?: MeetingExplainerStart;
 }): Record<string, unknown> {
   return {
     revision: params.revision,
@@ -117,6 +120,7 @@ export function deviceUploadBody(params: {
     room: { attendance: "notes" },
     segments: params.segments.map((s) => ({ start: s.start, end: s.end, text: s.text })),
     bookmarks: params.bookmarks.map((at) => ({ at, label: "" })),
+    ...(params.explainer ? { explainer: { enabled: params.explainer.enabled, ...(params.explainer.context !== undefined ? { context: params.explainer.context } : {}) } } : {}),
     complete: params.complete,
     ...(params.complete ? { ended_at: new Date(params.now).toISOString() } : {}),
   };
@@ -128,7 +132,7 @@ function defaultDeps(): DeviceRecorderDeps {
     upload: (id, body, opts) => api(`/recordings/${id}`, { method: "PUT", json: body, keepalive: opts?.keepalive }),
     postLive: (id, body) => api(`/recordings/${id}/live`, { method: "POST", json: body }),
     now: () => Date.now(),
-    uuid: () => crypto.randomUUID(),
+    uuid,
     language: () => normalizeMeetingLanguage(typeof navigator !== "undefined" ? navigator.language : "zh-CN"),
     setTimer: (f, ms) => setTimeout(f, ms),
     clearTimer: (t) => clearTimeout(t as ReturnType<typeof setTimeout>),
@@ -145,6 +149,9 @@ function errorInfo(err: unknown): { status?: number; code?: string; next?: numbe
   return { status, code, next };
 }
 
+/** Latest controller that has claimed a DesktopBridge's singleton native transcription helper. */
+const activeBridgeOwner = new WeakMap<DesktopBridge, DeviceMeetingController>();
+
 export class DeviceMeetingController {
   private readonly deps: DeviceRecorderDeps;
   private id = "";
@@ -155,7 +162,10 @@ export class DeviceMeetingController {
   private seconds = 0;
   private bookmarks: number[] = [];
   private segments: LiveSegment[] = [];
+  private initialExplainer: MeetingExplainerStart | undefined;
   private unsubscribe: (() => void) | undefined;
+  private ownedBridge: DesktopBridge | null = null;
+  private startInFlight = false;
   private clockTimer: unknown = null;
   private uploadTimer: unknown = null;
   private liveRetryTimer: unknown = null;
@@ -181,10 +191,11 @@ export class DeviceMeetingController {
     this.deps = { ...defaultDeps(), ...deps };
   }
 
-  async start(title: string): Promise<void> {
+  async start(title: string, explainer?: MeetingExplainerStart): Promise<void> {
     const bridge = this.deps.bridge();
     this.id = this.deps.uuid();
     this.title = title;
+    this.initialExplainer = explainer;
     this.startedAt = new Date(this.deps.now()).toISOString();
     this.language = normalizeMeetingLanguage(this.deps.language());
     this.revision = 0;
@@ -198,6 +209,8 @@ export class DeviceMeetingController {
     this.liveFailures = 0;
     this.ending = false;
     this.disposed = false;
+    this.ownedBridge = null;
+    this.startInFlight = false;
 
     this.cb.setInitial({
       phase: "starting",
@@ -232,22 +245,35 @@ export class DeviceMeetingController {
     }
 
     if (this.disposed || this.ending) return;
-    this.unsubscribe = bridge!.onMeetingTranscriptionEvent!((event) => this.onHelperEvent(event));
+    const activeBridge = bridge!;
+    activeBridgeOwner.set(activeBridge, this);
+    this.ownedBridge = activeBridge;
+    this.startInFlight = true;
+    this.unsubscribe = activeBridge.onMeetingTranscriptionEvent!((event) => this.onHelperEvent(event));
 
     try {
-      const res = await bridge!.startMeetingTranscription!({ lang: this.language });
+      const res = await activeBridge.startMeetingTranscription!({ lang: this.language });
+      this.startInFlight = false;
       if (this.disposed || this.ending) {
         this.detachBridge();
-        if (res.ok && !this.disposed) bridge!.cancelMeetingTranscription?.();
+        if (res.ok && this.ownsBridge(activeBridge)) {
+          activeBridge.cancelMeetingTranscription?.();
+        }
+        this.releaseBridge(activeBridge);
+        this.settleHelperEnd();
         return;
       }
       if (!res.ok) {
         this.detachBridge();
+        this.releaseBridge(activeBridge);
         this.cb.patch({ phase: "failed", error: mapHelperError(res.error ?? "unavailable"), link: "down" });
         return;
       }
     } catch {
+      this.startInFlight = false;
       this.detachBridge();
+      this.releaseBridge(activeBridge);
+      this.settleHelperEnd();
       if (this.disposed || this.ending) return;
       this.cb.patch({ phase: "failed", error: "failed", link: "down" });
       return;
@@ -259,8 +285,8 @@ export class DeviceMeetingController {
 
   pause(on: boolean): void {
     const rec = this.cb.state();
-    if (!rec || (rec.phase !== "recording" && rec.phase !== "paused")) return;
-    this.deps.bridge()?.pauseMeetingTranscription?.(on);
+    if (!rec || (rec.phase !== "recording" && rec.phase !== "paused") || !this.unsubscribe || !this.ownsBridge()) return;
+    (this.ownedBridge ?? this.deps.bridge())?.pauseMeetingTranscription?.(on);
     if (on) this.cb.meter(0);
     this.cb.patch({ phase: on ? "paused" : "recording" });
   }
@@ -282,7 +308,7 @@ export class DeviceMeetingController {
     this.cb.patch({ phase: "ending" });
 
     // Wait for the native helper to flush final sentences and emit `ended` (bounded by STOP_WAIT_MS).
-    const bridge = this.deps.bridge();
+    const bridge = this.ownedBridge ?? this.deps.bridge();
     if (bridge?.stopMeetingTranscription && this.unsubscribe) {
       await new Promise<void>((resolve) => {
         let settled = false;
@@ -297,15 +323,22 @@ export class DeviceMeetingController {
         this.helperEndResolve = done;
         this.stopWaitTimer = this.deps.setTimer(() => {
           this.stopWaitTimer = null;
-          if (!this.disposed) bridge.cancelMeetingTranscription?.();
+          if (!this.disposed && this.ownsBridge(bridge)) {
+            bridge.cancelMeetingTranscription?.();
+            if (!this.startInFlight) this.releaseBridge(bridge);
+          }
           done();
         }, STOP_WAIT_MS);
         bridge.stopMeetingTranscription?.();
       });
-    } else {
-      bridge?.cancelMeetingTranscription?.();
+    } else if (this.unsubscribe) {
+      if (this.ownsBridge(bridge)) {
+        bridge?.cancelMeetingTranscription?.();
+        if (!this.startInFlight) this.releaseBridge(bridge);
+      }
     }
     this.detachBridge();
+    if (!this.startInFlight) this.releaseBridge(bridge);
     if (this.disposed) return;
 
     // Flush remaining finalized lines to POST /live (best effort, bounded).
@@ -346,7 +379,11 @@ export class DeviceMeetingController {
     this.liveStopped = true;
     this.cb.guard(false);
     this.stopTimers();
-    this.deps.bridge()?.cancelMeetingTranscription?.();
+    const bridge = this.ownedBridge ?? this.deps.bridge();
+    if (this.unsubscribe && this.ownsBridge(bridge)) {
+      bridge?.cancelMeetingTranscription?.();
+      if (!this.startInFlight) this.releaseBridge(bridge);
+    }
     this.detachBridge();
     // pagehide keepalive bodies are capped (~64 KiB in Chromium), and a device-mode PUT does not persist the
     // segment arrays (the /live lines are the source of truth for minutes): send only the lightweight complete marker.
@@ -361,7 +398,11 @@ export class DeviceMeetingController {
     this.liveStopped = true;
     this.stopTimers();
     this.cb.meter(0);
-    this.deps.bridge()?.cancelMeetingTranscription?.();
+    const bridge = this.ownedBridge ?? this.deps.bridge();
+    if (this.ownsBridge(bridge)) {
+      bridge?.cancelMeetingTranscription?.();
+      if (!this.startInFlight) this.releaseBridge(bridge);
+    }
     this.detachBridge();
     this.cb.guard(false);
     // Back to the Quick Start without an error banner: the user cancelled the start.
@@ -374,15 +415,15 @@ export class DeviceMeetingController {
     this.stopTimers();
     this.deps.clearTimer(this.liveRetryTimer);
     this.liveRetryTimer = null;
-    this.helperEndResolve?.();
-    this.helperEndResolve = null;
+    this.settleHelperEnd();
     this.detachBridge();
+    if (!this.startInFlight) this.releaseBridge();
   }
 
   private onHelperEvent(event: DesktopMeetingTranscriptionEvent): void {
-    if (this.disposed) return;
+    if (this.disposed || !this.ownsBridge()) return;
     const rec = this.cb.state();
-    if (!rec) return;
+    if (!rec || rec.id !== this.id) return;
 
     switch (event.type) {
       case "ready": {
@@ -425,34 +466,46 @@ export class DeviceMeetingController {
       }
       case "error": {
         const mapped = mapHelperError(event.code);
-        this.helperEndResolve?.();
+        this.settleHelperEnd();
         if (rec.phase === "starting" && !this.ending) {
           this.clearReadyTimer();
           this.detachBridge();
+          if (!this.startInFlight) this.releaseBridge();
           this.cb.guard(false);
           this.cb.patch({ phase: "failed", error: mapped, link: "down" });
         } else if (!this.ending) {
-          this.cb.meter(0);
-          this.cb.patch({ error: mapped });
+          this.onHelperExitedMidRecording(mapped);
         }
         return;
       }
       case "ended": {
-        this.helperEndResolve?.();
+        this.settleHelperEnd();
         if (!this.ending && rec.phase === "starting") {
           this.clearReadyTimer();
           this.detachBridge();
+          if (!this.startInFlight) this.releaseBridge();
           this.cb.guard(false);
           this.cb.patch({ phase: "failed", error: "failed", link: "down" });
+        } else if (!this.ending && (rec.phase === "recording" || rec.phase === "paused")) {
+          this.onHelperExitedMidRecording("failed");
         }
         return;
       }
     }
   }
 
+  private onHelperExitedMidRecording(error: string): void {
+    this.detachBridge();
+    if (!this.startInFlight) this.releaseBridge();
+    this.deps.clearTimer(this.clockTimer);
+    this.clockTimer = null;
+    this.cb.meter(0);
+    this.cb.patch({ error, interim: null });
+  }
+
   private scheduleClock(): void {
     this.clockTimer = this.deps.setTimer(() => {
-      if (this.ending || this.disposed) return;
+      if (this.ending || this.disposed || !this.unsubscribe) return;
       const rec = this.cb.state();
       if (rec?.phase === "recording") {
         this.seconds += CLOCK_MS / 1000;
@@ -465,7 +518,13 @@ export class DeviceMeetingController {
   private scheduleUpload(): void {
     this.uploadTimer = this.deps.setTimer(() => {
       if (this.ending || this.disposed) return;
-      void this.uploadState(false).then((r) => r?.stop && this.cb.endedElsewhere?.(), () => {});
+      void this.uploadState(false).then(
+        (r) => {
+          if (this.disposed || this.ending) return;
+          if (r?.stop) this.cb.endedElsewhere?.();
+        },
+        () => {},
+      );
       this.scheduleUpload();
     }, UPLOAD_MS);
   }
@@ -494,9 +553,30 @@ export class DeviceMeetingController {
     if (!rec || rec.phase !== "starting") return;
     this.ending = true;
     this.detachBridge();
-    this.deps.bridge()?.cancelMeetingTranscription?.();
+    const bridge = this.ownedBridge ?? this.deps.bridge();
+    if (this.ownsBridge(bridge)) {
+      bridge?.cancelMeetingTranscription?.();
+      if (!this.startInFlight) this.releaseBridge(bridge);
+    }
     this.cb.guard(false);
     this.cb.patch({ phase: "failed", error: "model_unavailable", link: "down" });
+  }
+
+  private ownsBridge(bridge: DesktopBridge | undefined | null = this.ownedBridge): boolean {
+    return Boolean(bridge && activeBridgeOwner.get(bridge) === this);
+  }
+
+  private releaseBridge(bridge: DesktopBridge | undefined | null = this.ownedBridge): void {
+    if (bridge && activeBridgeOwner.get(bridge) === this) {
+      activeBridgeOwner.delete(bridge);
+    }
+    if (bridge === this.ownedBridge) this.ownedBridge = null;
+  }
+
+  private settleHelperEnd(): void {
+    const resolve = this.helperEndResolve;
+    this.helperEndResolve = null;
+    resolve?.();
   }
 
   private detachBridge(): void {
@@ -513,6 +593,8 @@ export class DeviceMeetingController {
     // Lightweight complete (pagehide keepalive): no segment/bookmark arrays — device lines live in /live.
     const segments = opts?.lightweight ? [] : this.segments;
     const bookmarks = opts?.lightweight ? [] : this.bookmarks;
+    const explainer = this.initialExplainer;
+    this.initialExplainer = undefined;
     const body = deviceUploadBody({
       revision: this.revision,
       startedAt: this.startedAt,
@@ -523,6 +605,7 @@ export class DeviceMeetingController {
       bookmarks,
       complete,
       now,
+      ...(explainer ? { explainer } : {}),
     });
     return this.deps.upload(this.id, body, { keepalive: opts?.keepalive });
   }
@@ -604,7 +687,7 @@ export class DeviceMeetingController {
           }
           try {
             const up = await this.uploadState(false);
-            if (this.disposed || this.liveStopped) return;
+            if (this.disposed || this.ending || this.liveStopped) return;
             if (up?.stop) {
               this.liveStopped = true;
               this.cb.endedElsewhere?.();

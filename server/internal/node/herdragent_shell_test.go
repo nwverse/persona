@@ -9,7 +9,22 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 )
+
+// This file is intentionally shard-untagged: fakeProgram writes a hand-written POSIX #! fake and is called by tests
+// outside the host cluster (agentenv, model_inject, omp_start_model, startenv, typedstart, op_guard, …), so the empty
+// shard compiles it. Keeping the literal here also preserves the node_hand_written_fakes.txt entry for this file.
+
+// fakeProgram writes an executable sh script running body.
+func fakeProgram(t *testing.T, path, body string) {
+	t.Helper()
+	writeFile(t, path, "#!/bin/sh\n"+body+"\n")
+	if err := os.Chmod(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // The command a Claude start types into a herdr pane, and herdr's resume of it (eval of resume_argv), run by real
 // shells (#3454): HERDR_AGENT=claude reaches the claude the launcher runs — a binary on the PATH, a function, an alias
@@ -73,7 +88,7 @@ func TestHerdrAgentReachesClaudeInRealShells(t *testing.T) {
 							n.claudeStartDir.Store(&l.startDir)
 						}
 						spec := claudeLaunch{Launcher: l.launcher}
-						line := withHerdrAgent(typedHerdrAgent(&herdrHost{}, "claude", bin), n.claudeCommandLine(spec, "--session-id "+startID, shellQuote))
+						line := withHerdrAgent(typedHerdrAgent(&herdrHost{}, "claude", bin), termherdr.ClaudeCommandLine(resumeBuildDeps{n: n}, spec, "--session-id "+startID, shellQuote))
 						args := []string{"--session-id", startID}
 						if resume {
 							argv, ok := n.claudeResumeArgv(spec, startID)
@@ -110,14 +125,5 @@ func TestHerdrAgentReachesClaudeInRealShells(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// fakeProgram writes an executable sh script running body.
-func fakeProgram(t *testing.T, path, body string) {
-	t.Helper()
-	writeFile(t, path, "#!/bin/sh\n"+body+"\n")
-	if err := os.Chmod(path, 0o700); err != nil {
-		t.Fatal(err)
 	}
 }

@@ -1,11 +1,15 @@
 // Background work in a chat (iOS TaskIndex / TaskNoteText / NoticeRow.wakeSummary / ActivityChips): which call started
 // a background task, what its notices say in words, and how a /loop and the session's background tasks read.
+// The background panel's and the subagent cards' own reads (a task's title, status and duration, a subagent's summary)
+// are in lib/task-more.ts, which loads with them.
 
 import { formatDate, t } from "../i18n";
-import type { BackgroundTask, Item, LoopInfo, Subagent, TaskNote } from "./types";
+import { isCompleteSessionRow } from "./complete-session-rows";
+import { sessionTaskOutcomes } from "./session-task-outcomes";
+import type { BackgroundTask, Item, LoopInfo, Session, Subagent, TaskNote } from "./types";
 import type { Step } from "./turns";
 import type { AgentStatus } from "./work-groups";
-import { launchedTaskID } from "./task-association";
+import { launchedBy } from "./task-association";
 export { attachedAgentNotices } from "./task-association";
 
 /** The id a nested subagent's card stands under among an exchange's steps (`withNestedSubagents`). */
@@ -31,7 +35,30 @@ export function emptyTaskIndex(): TaskIndex {
   return { notes: new Map(), reports: new Map(), calls: new Map(), started: new Set(), descriptions: new Map(), startedAt: new Map() };
 }
 
-export function buildTaskIndex(items: Item[]): TaskIndex {
+/** Terminal outcomes the node retains per session. A stop can kill the Claude process before its task-notification
+ *  is projected as an item: the transcript keeps that notification only as a queue-operation line, so the full
+ *  session row's `background_ended` is the authoritative outcome the call badge must fall back to. */
+const RETAINED_OUTCOME_STATUSES = new Set(["completed", "failed", "killed", "stopped", "ended"]);
+
+/** The chat, its earlier stretches and the background transcript share confirmed outcomes across row updates. */
+export function buildSessionTaskIndex(items: Item[], mid: string, sid: string, session: Session | undefined): TaskIndex {
+  const row = session?.machine_id === mid && session.session_id === sid ? session : undefined;
+  return buildTaskIndex(items, row?.background_ended, isCompleteSessionRow(row) ? row : undefined, sessionTaskOutcomes(mid, sid));
+}
+
+/** Keep the first specific outcome in evidence order, falling back to a generic end. */
+function preferOutcome(first: TaskNote | undefined, next: TaskNote | undefined): TaskNote | undefined {
+  if (!first || (next && first.status === "ended" && next.status !== "ended")) return next;
+  return first;
+}
+
+function rememberOutcome(outcomes: Map<string, TaskNote> | undefined, id: string, note: TaskNote) {
+  if (outcomes && outcomes.get(id) !== note) {
+    outcomes.set(id, { kind: note.kind, status: note.status, task_id: id, exit_code: note.exit_code });
+  }
+}
+
+export function buildTaskIndex(items: Item[], ended: BackgroundTask[] = [], complete?: Pick<Session, "background" | "updated_at">, outcomes?: Map<string, TaskNote>): TaskIndex {
   const x = emptyTaskIndex();
   const byTask = new Map<string, string>();
   const uses = new Map<string, Item>();
@@ -45,7 +72,7 @@ export function buildTaskIndex(items: Item[]): TaskIndex {
   for (const it of items) {
     if (it.kind === "tool_use" && it.tool_use_id) uses.set(it.tool_use_id, it);
     if (it.kind === "tool_result" && it.tool_use_id) {
-      const id = launchedTaskID(it.text ?? "");
+      const id = launchedBy(it);
       if (id) {
         byTask.set(id, it.tool_use_id);
         x.started.add(it.tool_use_id);
@@ -68,6 +95,44 @@ export function buildTaskIndex(items: Item[]): TaskIndex {
     if (agent && !isLaunchReceipt(it) && (it.kind === "tool_result" ? it.text?.trim() : n?.detail?.trim())) {
       x.reports.set(call, [...(x.reports.get(call) ?? []), it]);
     }
+  }
+  if (!ended.length && !complete && !outcomes) return x;
+  const retained = new Map<string, TaskNote>();
+  for (const t of ended) {
+    if (!t.id || !t.status || !RETAINED_OUTCOME_STATUSES.has(t.status)) continue;
+    const note: TaskNote = {
+      kind: t.kind || "task",
+      status: t.status,
+      title: t.description || t.command?.split("\n")[0] || "",
+      task_id: t.id,
+      exit_code: t.exit_code,
+      output_file: t.output_file,
+    };
+    retained.set(t.id, note);
+    // Keep a retained outcome even if the launch first appears when an earlier transcript window loads.
+    if (outcomes && !byTask.has(t.id)) {
+      const previous = outcomes.get(t.id);
+      if (note.status !== "ended" || !previous) rememberOutcome(outcomes, t.id, note);
+    }
+  }
+  const updated = Date.parse(complete?.updated_at ?? "");
+  const running = complete && new Set((complete.background ?? []).map((t) => t.id));
+  for (const [id, call] of byTask) {
+    const notes = x.notes.get(call) ?? [];
+    const notice = notes.findLast((n) => RETAINED_OUTCOME_STATUSES.has(n.status));
+    let outcome = preferOutcome(preferOutcome(notice, retained.get(id)), outcomes?.get(id));
+    // The node's retained outcomes can age out. Only a complete, current running list can prove a task is absent.
+    if (!outcome && running && !running.has(id)) {
+      const launchedAt = Date.parse(x.startedAt.get(call) ?? "");
+      const tool = uses.get(call)?.tool_name;
+      if (launchedAt <= updated && (tool === "Bash" || tool === "Monitor")) {
+        outcome = { kind: tool === "Monitor" ? "monitor" : "shell", status: "ended", task_id: id };
+      }
+    }
+    if (!outcome) continue;
+    describe(call);
+    rememberOutcome(outcomes, id, outcome);
+    if (outcome !== notes.findLast((n) => n.status !== "event")) x.notes.set(call, [...notes, outcome]);
   }
   return x;
 }
@@ -108,37 +173,30 @@ export function took(s: number): string {
 
 export type Tone = "green" | "red" | "neutral" | "orange";
 
+export function taskState(status: string | undefined) {
+  switch (status) {
+    case "completed": return "lib-tasks.state_done";
+    case "failed": return "lib-tasks.state_failed";
+    case "killed":
+    case "stopped": return "lib-tasks.state_stopped";
+    case "ended": return "lib-tasks.state_ended";
+    case "waiting": return "lib-tasks.state_waiting";
+  }
+}
+
 /** The outcome as a status pill (done green, failed red, stopped plain, waiting amber), with how long it ran. */
 export function taskPill(n: TaskNote, startedAt?: string, at?: string): { text: string; tone: Tone } | null {
   let ran = "";
   const s = Date.parse(startedAt ?? ""), e = Date.parse(at ?? "");
   if (n.status !== "event" && Number.isFinite(s) && Number.isFinite(e) && e > s) ran = took(Math.floor((e - s) / 1000));
   const withRan = (w: string) => (ran ? `${w} · ${ran}` : w);
-  switch (n.status) {
-    case "completed":
-    case "ended":
-      return { text: withRan(t("lib-tasks.state_done")), tone: "green" };
-    case "failed":
-      return { text: withRan(n.exit_code !== undefined ? t("lib-tasks.exit_code", { code: n.exit_code }) : t("lib-tasks.state_failed")), tone: "red" };
-    case "killed":
-    case "stopped":
-      return { text: withRan(t("lib-tasks.state_stopped")), tone: "neutral" };
-    case "waiting":
-      return { text: t("lib-tasks.state_waiting"), tone: "orange" };
-    case "event":
-      return { text: t("lib-tasks.state_event"), tone: "neutral" };
-  }
+  const state = taskState(n.status);
+  if (n.status === "event") return { text: t("lib-tasks.state_event"), tone: "neutral" };
+  if (n.status === "waiting") return { text: t("lib-tasks.state_waiting"), tone: "orange" };
+  if (n.status === "failed" && n.exit_code !== undefined) return { text: withRan(t("lib-tasks.exit_code", { code: n.exit_code })), tone: "red" };
+  if (state) return { text: withRan(t(state)), tone: n.status === "completed" ? "green" : n.status === "failed" ? "red" : "neutral" };
   if (n.exit_code !== undefined && n.exit_code !== 0) return { text: withRan(t("lib-tasks.exit_code", { code: n.exit_code })), tone: "red" };
   return null;
-}
-
-/** The badge on the call that started background work: "Background · running" / "Background · done" / "Background · 3 events". */
-export function taskBadge(notes: TaskNote[]): { text: string; failed: boolean } {
-  const events = notes.filter((n) => n.status === "event").length;
-  const last = [...notes].reverse().find((n) => n.status !== "event");
-  if (!last || last.status === "running" || last.kind === "agent" && !["completed", "failed", "killed", "stopped", "ended", "waiting"].includes(last.status ?? "")) return { text: events > 0 ? t("lib-tasks.badge_events", { count: events }) : t("lib-tasks.badge_running"), failed: false };
-  const state = last.status === "failed" ? t("lib-tasks.state_failed") : last.status === "killed" || last.status === "stopped" ? t("lib-tasks.state_stopped") : last.status === "waiting" ? t("lib-tasks.state_waiting") : last.status === "ended" ? t("lib-tasks.state_ended") : t("lib-tasks.state_done");
-  return { text: events > 0 ? t("lib-tasks.badge_state_events", { state, count: events }) : t("lib-tasks.badge_state", { state }), failed: taskFailed(last) };
 }
 
 /** A wake notice in one line: the hub's text when it read the notification (`task`), else worked out from an older
@@ -161,12 +219,6 @@ function firstLine(s: string): string {
 }
 
 // ── the session's /loop and background tasks ──
-
-/** The task, without the "/loop" command word. */
-export function loopTask(loop: LoopInfo): string {
-  const p = (loop.prompt ?? "").trim();
-  return p.startsWith("/loop") ? p.slice(5).trim() : p;
-}
 
 /** "Every 30 minutes" / "On schedule 33 17 * * *". */
 export function loopCadence(loop: LoopInfo): string {
@@ -212,34 +264,6 @@ export function loopNext(loop: LoopInfo, now: number): string {
   return t("lib-tasks.next_wake", { time: hhmm(next), until });
 }
 
-/** What tells the agent to end its /loop: nothing outside Claude can cancel a scheduled wakeup or its cron job. */
-export const STOP_LOOP_MESSAGE =
-  // i18n-ignore: an instruction to the agent, not interface text
-  "停止当前的 /loop：调用 ScheduleWakeup(stop: true) 结束循环（如果用 CronCreate 建过定时任务，用 CronDelete 删掉），不要再安排下一次唤醒，回复一句「循环已停止」即可。";
-
-/** A background task in one line: the description Claude gave, else the command. */
-export function backgroundTitle(task: BackgroundTask): string {
-  if (task.description) return task.description;
-  return task.command?.split("\n")[0] || (task.kind === "agent" ? t("lib-tasks.background_agent") : t("lib-tasks.kind_shell"));
-}
-
-/** A retained terminal outcome is authoritative; list membership is only the running fallback. */
-export function backgroundStatus(task: BackgroundTask, listedRunning: boolean): AgentStatus | undefined {
-  if (task.status === "killed" || task.status === "stopped") return "stopped";
-  if (task.status === "failed" || ((task.exit_code ?? 0) !== 0 && task.status !== "running")) return "failed";
-  if (["completed", "ended", "done"].includes(task.status ?? "") || (!listedRunning && task.exit_code === 0)) return "completed";
-  if (listedRunning || task.status === "running") return "running";
-  return undefined;
-}
-
-/** Elapsed time while running, or the recorded final duration. Never infer a final duration from the current clock. */
-export function backgroundDurationMs(task: BackgroundTask, running: boolean, now: number): number | null {
-  const started = Date.parse(task.started_at ?? "");
-  if (!Number.isFinite(started)) return null;
-  const end = running ? now : Date.parse(task.ended_at ?? "");
-  return Number.isFinite(end) ? Math.max(0, end - started) : null;
-}
-
 /** "40s" / "5m 12s" / "1h 5m". */
 export function elapsed(fromIso: string | undefined, now: number): string {
   const start = Date.parse(fromIso ?? "");
@@ -258,8 +282,6 @@ export function subagentTitle(a: Subagent): string {
 
 /** What an Agent / Task call returned when it only started the subagent in the background. */
 const LAUNCH_RECEIPT = /^\s*(?:Async agent launched|This is an internal ID for your use|Created the following subagent:|Subagent started:|Subagent conversationId:)/;
-/** The "agentId: …" line Claude Code appends to a subagent's report. */
-const AGENT_ID_LINE = /^\s*agentId:.*$/gm;
 
 /** The subagent an Agent / Task call launched, by the call's tool_use_id (a nested subagent's card: `subagentCall`). */
 export function subagentFor(all: Subagent[], use: Item): Subagent | undefined {
@@ -315,16 +337,6 @@ export function terminalCalls(items: Item[], index = buildTaskIndex(items)): Set
   return answered;
 }
 
-/** When a finished subagent ended (ms): at its result, but a background one's result is the launch receipt, written as
- *  it started, so at its last line (#5602: its card said it took no time). */
-export function subagentEnded(result: Item | undefined, meta: Subagent | undefined): number | undefined {
-  const at = (ts?: string) => {
-    const v = Date.parse(ts ?? "");
-    return Number.isFinite(v) ? v : undefined;
-  };
-  return isLaunchReceipt(result) ? (at(meta?.updated_at) ?? at(result?.ts)) : (at(result?.ts) ?? at(meta?.updated_at));
-}
-
 const sameTool = (x: Subagent["last_tool"], y: Subagent["last_tool"]) => x === y || (x?.id === y?.id && x?.name === y?.name && x?.summary === y?.summary);
 
 /** What of a subagent its card and list show: everything but `updated_at`, which moves with every line it writes. */
@@ -346,27 +358,6 @@ export function stableSubagents(prev: Subagent[] | undefined, next: Subagent[] |
     if (keys.length !== Object.keys(a).length || !keys.every(same)) return next;
   }
   return prev;
-}
-
-/** What the subagent reported, without its agentId line; a launch receipt says nothing yet (its latest words do). */
-export function agentSummary(result: Item | undefined, meta: Subagent | undefined): string {
-  const text = isLaunchReceipt(result) ? "" : (result?.text ?? "").replace(AGENT_ID_LINE, "").trim();
-  return text || meta?.last_text?.trim() || "";
-}
-
-/** A subagent's model as its card's chip says it (#5030): a Claude id as its family and version ("claude-haiku-4-5-20251001"
- *  → "Haiku 4.5", "claude-opus-4-8[1m]" → "Opus 4.8"), a GPT id as OpenAI writes it ("gpt-5.4-mini" → "GPT-5.4 Mini"),
- *  anything else in title case. A gateway's "<provider>/<model>" and a cloud route's "anthropic." prefix are dropped. */
-export function modelChipLabel(model: string | undefined): string {
-  let id = (model ?? "").trim().split("/").pop() ?? "";
-  id = id.replace(/\[1m\]$/i, "").replace(/-\d{8}$/, "").replace(/^(?:[a-z]{2}\.)?anthropic\./i, "");
-  if (!id) return "";
-  const word = (w: string) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase();
-  const claude = /^claude-([a-z]+)-(\d+)(?:-(\d+))?$/i.exec(id);
-  if (claude) return `${word(claude[1])} ${claude[3] ? `${claude[2]}.${claude[3]}` : claude[2]}`;
-  const gpt = /^gpt-([\d.]+)((?:-[a-z0-9]+)*)$/i.exec(id);
-  if (gpt) return `GPT-${gpt[1]}${gpt[2].split("-").filter(Boolean).map((w) => ` ${word(w)}`).join("")}`;
-  return id.split("-").filter(Boolean).map(word).join(" ");
 }
 
 /** A card for a subagent another subagent launched: its call is in that subagent's transcript, not in the chat's. */

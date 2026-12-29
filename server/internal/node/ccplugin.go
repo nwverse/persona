@@ -2,7 +2,6 @@ package node
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,16 +12,17 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
-	"sort"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Persona's Claude Code plugin (integrations/claude-code-plugin; docs/integrations/claude-integration.md "Owner input
@@ -47,489 +47,30 @@ import (
 // be the pid of that session's sessions/<pid>.json. No other process of the user, and no other session, can take a
 // session's messages; and nothing that comes in on the socket ever becomes a message, which only session.send makes.
 
-// ccPluginProtocol is the plugin protocol this node speaks (claude-plugin.status).
-const ccPluginProtocol = 1
-
-// ccPluginPrefix leads the plugin's endpoints.
-const ccPluginPrefix = "/claude-plugin/v1/"
-
+// Shared plugin protocol constants referenced by sibling root files and tests;
+// canonical values live in node/agentexec/claude/peer.
 const (
-	// ccPluginPollMost bounds how long a poll is held: under the 30 s after which Claude Code's fetch gives up.
-	ccPluginPollMost = 25 * time.Second
-	// ccPluginOtherRetry is how long a claude whose session the node does not deliver to this way (one in an engine's
-	// pane, the assistant's own, an SDK's) waits before it asks again.
-	ccPluginOtherRetry = 5 * time.Minute
-	// ccPluginStrangerRetry is how long a caller the node does not take for the session it names waits: a claude that
-	// has not written its sessions/<pid>.json yet asks again soon.
-	ccPluginStrangerRetry = 15 * time.Second
-	// ccPluginBodyMost bounds a request's body, and ccPluginRequestMost the whole request with its headers.
-	ccPluginBodyMost    = 64 << 10
-	ccPluginRequestMost = 256 << 10
-	// ccPluginStale is how long after its last poll a plugin still counts: an idle one polls again at once, a busy
-	// session's plugin keeps polling too (the node, not the plugin, tells whether the session rests).
-	ccPluginStale = 90 * time.Second
-	// ccPluginQueuedTTL bounds how long pre-queued session settings wait for a newly opened desktop session to poll.
-	ccPluginQueuedTTL = 2 * time.Minute
+	ccPluginStale            = peer.PluginStale
+	ccPluginCompactionTTL    = peer.PluginCompactionTTL
+	ccPluginCompactionEveryS = peer.PluginCompactionEveryS
+
+	deliveredUserInput = peer.DeliveredUserInput
+	deliveredRelayed   = peer.DeliveredRelayed
 )
 
+// Test-tunable waits mutated by shared testkit_shard_claude_test.go and model_switch_test.go.
 var (
-	// ccPluginPickupWait is how long a message waits for the session's plugin to take it: an idle plugin's next poll
-	// comes within moments of the last one ending.
-	ccPluginPickupWait = 3 * time.Second
-	// ccPluginRejoinWindow and ccPluginRejoinWait: for this long after the node started, a session whose claude can
-	// have the plugin (it is installed in that claude's config directory) but has not polled this node yet gets up to
-	// ccPluginRejoinWait for its first poll. A node that just restarted (an update, a deploy) knows no plugin until
-	// each polls again, which a plugin's backoff after the node went away puts a few seconds off; a message sent then
-	// went through the inbox (no_plugin), where a busy session can drop it without a trace.
-	ccPluginRejoinWindow = 3 * time.Minute
-	ccPluginRejoinWait   = 10 * time.Second
-	// ccPluginSubmitWait is the deadline the plugin gets: it submits nothing later than this after it was handed over.
-	ccPluginSubmitWait = 5 * time.Second
-	// ccPluginConfirmWait is how long the node looks for the prompt in the transcript, past ccPluginSubmitWait: only a
-	// message the plugin can no longer submit goes through the inbox instead.
-	ccPluginConfirmWait = 10 * time.Second
-
-	// ccPluginCompactionTTL is the defensive end for a compaction report whose matching end never arrived.
-	ccPluginCompactionTTL = 15 * time.Minute
-	// ccPluginCompactionEveryS is how often a running compaction's live line is refreshed. Clients drop an
-	// ordinary live line after 15 seconds.
-	ccPluginCompactionEveryS = 3
+	ccPluginPickupWait  = peer.PluginPickupWait
+	ccPluginSubmitWait  = peer.PluginSubmitWait
+	ccPluginConfirmWait = peer.PluginConfirmWait
 )
 
-// What session.send says about how a message for the owner went in (delivered_as), and why it went through the inbox
-// (relay_reason). Only messages that carried owner_input to a claude outside Persona's terminals have them.
-const (
-	deliveredUserInput = "user_input" // the plugin submitted it as the person's words
-	deliveredRelayed   = "relayed"    // through the session's peer inbox, as another session's message
-
-	relayNoPlugin = "no_plugin" // no plugin polls from this session's claude
-	relayBusy     = "busy"      // the session is in a state the plugin does not deliver in (its status file says neither)
-	// relayOutdated: the session works or waits on a dialog, and the plugin it loaded is one from before busy_input
-	// (0.1.0): it would hold its poll until the turn ends. Claude Code keeps the plugin a session loaded until that
-	// session starts again (an update says "Restart to apply changes", and a desktop session cannot run
-	// /reload-plugins), so the app says what to do on the computer.
-	relayOutdated    = "plugin_outdated"
-	relayUnavailable = "plugin_unavailable" // the plugin did not take it in time
-	relayRefused     = "plugin_refused"     // the plugin took it and did not submit it
-	relayUnconfirmed = "plugin_unconfirmed" // taken, and nothing showed it went in before its deadline
-)
-
-// ccPluginMessage is one message handed to a plugin, as the poll answers it.
-type ccPluginMessage struct {
-	ID         string `json:"id"`
-	Text       string `json:"text"`
-	DeadlineMS int64  `json:"deadline_ms"`
-}
-
-// ccPluginInterrupt asks the plugin to abort the running main-loop turn via $.turn.abort.
-type ccPluginInterrupt struct {
-	ID         string `json:"id"`
-	DeadlineMS int64  `json:"deadline_ms"`
-}
-
-// ccPluginSettings is a session-only model / effort override handed to a plugin on /poll.
-type ccPluginSettings struct {
-	ID     string `json:"id"`
-	Model  string `json:"model,omitempty"`
-	Effort string `json:"effort,omitempty"`
-}
-
-type ccPluginQueuedSettings struct {
-	settings ccPluginSettings
-	at       time.Time
-}
-
-// ccPluginDelivery is what a woken poll returns to the plugin.
-type ccPluginDelivery struct {
-	Messages    []ccPluginMessage  `json:"messages"`
-	Interrupt   *ccPluginInterrupt `json:"interrupt,omitempty"`
-	Settings    *ccPluginSettings  `json:"settings,omitempty"`
-	Permissions bool               `json:"permissions,omitempty"`
-	Elicitation bool               `json:"elicitation,omitempty"`
-}
-
-// ccPluginAck is what the plugin said became of a message, interrupt or settings update.
-type ccPluginAck struct {
-	Submitted bool
-	Reason    string
-}
-
-type ccPluginCaps struct {
-	busyInput   bool
-	interrupt   bool
-	settings    bool
-	permissions bool
-}
-
-// ccPluginEffort carries the time of the step itself so a later poll cannot outrank a newer session choice.
-type ccPluginEffort struct {
-	AtMS  int64  `json:"at_ms"`
-	Level string `json:"level,omitempty"`
-	Reset bool   `json:"reset,omitempty"`
-}
-
-// ccPluginSession is a session whose plugin polls this node.
-type ccPluginSession struct {
-	pid               int
-	version, engine   string
-	caps              ccPluginCaps
-	permAuthorized    bool
-	classicPassedOver bool
-	effort            ccPluginEffort
-	effortSeen        time.Time
-	seen              time.Time
-	// poll is the waiting poll's hand-off, nil while none waits; done ends it early (a newer poll).
-	poll chan ccPluginDelivery
-	done chan struct{}
-	acks map[string]chan ccPluginAck // messages, interrupts or settings handed over and not settled, by id
-}
-
-// ccPluginCompaction is a main-loop compaction Persona's plugin reported for a pane-less outside Claude.
-type ccPluginCompaction struct {
-	pid       int
-	procStart string
-	trigger   string
-	started   time.Time
-}
-
-// ccPluginRegistry is every session whose plugin polled this node since it started; its zero value is ready. The
-// permission ledger (pending/completed requests) is process-long when a Resident kernel is bound: every Node
-// generation shares it through resident.PermLedger (#33387 W6-3b). Without a Resident (ServeStandalone/tests) it
-// lazily owns a private ledger, so the zero value stays usable and behaviour is unchanged.
-type ccPluginRegistry struct {
-	refreshed    atomic.Int64 // last immediate process refresh, Unix nanoseconds
-	mu           sync.Mutex
-	sessions     map[string]*ccPluginSession
-	queued       map[string]ccPluginQueuedSettings
-	compactions  map[string]ccPluginCompaction
-	personaHooks map[string]ccPluginPersonaHook
-	// ledger is the permission authority. nil until bound to the shared
-	// Resident ledger or lazily created as this registry's private ledger.
-	ledger *resident.PermLedger
-}
-
-// permLedger returns the permission ledger, creating a private one for a
-// zero-value/standalone registry. The registry lock only guards the pointer
-// swap; ledger operations take the ledger's own lock afterwards, so the lock
-// order is registry.mu -> resident.PermLedger.mu and never reversed.
-func (r *ccPluginRegistry) permLedger() *resident.PermLedger {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.ledger == nil {
-		r.ledger = resident.NewPermLedger()
+// ccPluginServes reports whether the node hands the owner's messages to outside claudes and manual claudes without
+// Persona hooks. Tests may set n.ccPlugins.serveOverride to admit a stream-json claude.
+func (n *Node) ccPluginServes(c claudeProc) bool {
+	if n.ccPlugins.serveOverride != nil {
+		return n.ccPlugins.serveOverride(c)
 	}
-	return r.ledger
-}
-
-// bindPermLedger shares the process-long Resident ledger with every Node
-// generation assembled in AttachWithTransport. It runs once per Node before
-// Serve starts accepting plugin requests.
-func (r *ccPluginRegistry) bindPermLedger(l *resident.PermLedger) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.ledger = l
-}
-
-// beginCompaction records the start for id, replacing an older report of that session and expiring abandoned ones.
-func (r *ccPluginRegistry) beginCompaction(id string, c ccPluginCompaction, now time.Time) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.compactions == nil {
-		r.compactions = map[string]ccPluginCompaction{}
-	}
-	for other, old := range r.compactions {
-		if now.Sub(old.started) >= ccPluginCompactionTTL {
-			delete(r.compactions, other)
-		}
-	}
-	r.compactions[id] = c
-}
-
-// endCompaction ends id's report when it belongs to pid; an older process cannot end a newer session's report.
-func (r *ccPluginRegistry) endCompaction(id string, pid int) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if c, ok := r.compactions[id]; ok && c.pid == pid {
-		delete(r.compactions, id)
-	}
-}
-
-// compaction is id's report, if any. The caller checks whether its process still lives.
-func (r *ccPluginRegistry) compaction(id string) (ccPluginCompaction, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	c, ok := r.compactions[id]
-	return c, ok
-}
-
-// polled records a poll from session id's claude pid and makes it the session's waiting poll; the poll it replaces
-// (the same session's, still waiting) is ended. When settings were pre-queued for id and the plugin supports settings,
-// polled returns them immediately without leaving a waiting channel. When permission authorization changed (for example
-// the first authorized poll of a permissions-capable plugin), permAuthChanged is true and the caller responds at once
-// instead of holding the first poll for 25 s. It also reports changes to session metadata.
-func (r *ccPluginRegistry) polled(id string, pid int, version, engine string, caps ccPluginCaps, allowPerms, classicPassedOver bool, effort ccPluginEffort) (poll chan ccPluginDelivery, done chan struct{}, immediate *ccPluginSettings, permAuthChanged, metadataChanged bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.sessions == nil {
-		r.sessions = map[string]*ccPluginSession{}
-	}
-	now := time.Now()
-	for other, o := range r.sessions {
-		if o.poll == nil && len(o.acks) == 0 && now.Sub(o.seen) > ccPluginStale {
-			delete(r.sessions, other) // its claude exited or moved on; a live one polls again and is back
-		}
-	}
-	for qid, q := range r.queued {
-		if now.Sub(q.at) > ccPluginQueuedTTL {
-			delete(r.queued, qid)
-		}
-	}
-	s := r.sessions[id]
-	isNew := false
-	if s == nil || s.pid != pid {
-		s = &ccPluginSession{pid: pid, acks: map[string]chan ccPluginAck{}}
-		r.sessions[id] = s
-		isNew = true
-	}
-	if s.done != nil {
-		close(s.done)
-		s.poll, s.done = nil, nil
-	}
-	auth := caps.permissions && allowPerms
-	permAuthChanged = s.permAuthorized != auth
-	changed := isNew || s.caps != caps || permAuthChanged || s.classicPassedOver != classicPassedOver
-	// Only regular readback polls carry a snapshot. A timestamped reset on load or session change
-	// invalidates the previous snapshot without counting as evidence against a session setting.
-	if effort.AtMS > 0 && effort.AtMS >= s.effort.AtMS {
-		changed = changed || s.effort.Level != effort.Level || s.effort.Reset != effort.Reset || now.Sub(s.effortSeen) >= ccPluginStale
-		s.effort, s.effortSeen = effort, now
-	}
-	s.version, s.engine, s.caps, s.permAuthorized, s.classicPassedOver, s.seen = version, engine, caps, auth, classicPassedOver, now
-	if caps.settings {
-		if q, ok := r.queued[id]; ok {
-			delete(r.queued, id)
-			cp := q.settings
-			return nil, nil, &cp, permAuthChanged, changed
-		}
-	}
-	if permAuthChanged {
-		return nil, nil, nil, true, changed
-	}
-	s.poll, s.done = make(chan ccPluginDelivery, 1), make(chan struct{})
-	return s.poll, s.done, nil, false, changed
-}
-
-// pollEnded takes poll off session id when it is still the waiting one; ok false when a delivery was handed to it (or
-// a newer poll replaced it), which the caller then reads from it.
-func (r *ccPluginRegistry) pollEnded(id string, poll chan ccPluginDelivery) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	s := r.sessions[id]
-	if s == nil || s.poll != poll {
-		return false
-	}
-	s.poll, s.done = nil, nil
-	s.seen = time.Now()
-	return true
-}
-
-// session is session id's plugin while it polls from claude pid (a poll waits, or the last one ended a moment ago);
-// nil for none.
-func (r *ccPluginRegistry) session(id string, pid int) *ccPluginSession {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if s := r.sessions[id]; s != nil && s.pid == pid && (s.poll != nil || time.Since(s.seen) < ccPluginStale) {
-		return s
-	}
-	return nil
-}
-
-// observedEffort returns a snapshot and the process that supplied it while its plugin is live.
-func (r *ccPluginRegistry) observedEffort(id string) (ccPluginEffort, int) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	s := r.sessions[id]
-	if s != nil && !s.effort.Reset && s.effort.AtMS > 0 && time.Since(s.effortSeen) < ccPluginStale {
-		return s.effort, s.pid
-	}
-	return ccPluginEffort{}, 0
-}
-
-// busyInputCapable reports whether session id's polling plugin supports queueing owner messages while a turn runs.
-func (r *ccPluginRegistry) busyInputCapable(id string, pid int) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	s := r.sessions[id]
-	return s != nil && s.pid == pid && s.caps.busyInput && (s.poll != nil || time.Since(s.seen) < ccPluginStale)
-}
-
-// interruptCapable reports whether session id's polling plugin supports aborting the running turn via $.turn.abort.
-func (r *ccPluginRegistry) interruptCapable(id string, pid int) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	s := r.sessions[id]
-	return s != nil && s.pid == pid && s.caps.interrupt && (s.poll != nil || time.Since(s.seen) < ccPluginStale)
-}
-
-// settingsCapable reports whether session id's polling plugin supports session-scoped model/effort updates.
-func (r *ccPluginRegistry) settingsCapable(id string, pid int) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	s := r.sessions[id]
-	return s != nil && s.pid == pid && s.caps.settings && (s.poll != nil || time.Since(s.seen) < ccPluginStale)
-}
-
-// permissionsCapable reports whether session id's polling plugin is authorized and supports permission approval bridging.
-func (r *ccPluginRegistry) permissionsCapable(id string, pid int) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	s := r.sessions[id]
-	return s != nil && s.pid == pid && s.caps.permissions && s.permAuthorized && (s.poll != nil || time.Since(s.seen) < ccPluginStale)
-}
-
-// permissionsAuthorized reports whether session id's current poll authorization permits bridging permissions.
-func (r *ccPluginRegistry) permissionsAuthorized(id string, pid int) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	s := r.sessions[id]
-	return s != nil && s.pid == pid && s.permAuthorized
-}
-
-// classicPassedOver reports whether the session's plugin saw a main-loop tool call bypass classic.PreToolUse.
-func (r *ccPluginRegistry) classicPassedOver(id string, pid int) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	s := r.sessions[id]
-	return s != nil && s.pid == pid && s.classicPassedOver && (s.poll != nil || time.Since(s.seen) < ccPluginStale)
-}
-
-// cancelPermissions withdraws every active plugin permission card for one session and process.
-func (r *ccPluginRegistry) cancelPermissions(sessionID string, pid int) {
-	for _, p := range r.permLedger().CancelSession(sessionID, pid) {
-		p.CancelAsPassthrough()
-	}
-}
-
-// queueSettings stores desired model/effort settings for session id so the next settings-capable poll receives them
-// immediately (or wakes a currently waiting poll right away).
-func (r *ccPluginRegistry) queueSettings(id, model, effort string) {
-	if id == "" || (model == "" && effort == "") {
-		return
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.queued == nil {
-		r.queued = map[string]ccPluginQueuedSettings{}
-	}
-	prev := r.queued[id].settings
-	if model == "" {
-		model = prev.Model
-	}
-	if effort == "" {
-		effort = prev.Effort
-	}
-	upd := ccPluginSettings{
-		ID:     strings.ReplaceAll(newUUID(), "-", ""),
-		Model:  model,
-		Effort: effort,
-	}
-	if s := r.sessions[id]; s != nil && s.caps.settings && s.poll != nil {
-		s.poll <- ccPluginDelivery{Messages: []ccPluginMessage{}, Settings: &upd}
-		s.poll, s.done = nil, nil
-		delete(r.queued, id)
-		return
-	}
-	r.queued[id] = ccPluginQueuedSettings{settings: upd, at: time.Now()}
-}
-
-// moveQueuedSettings moves pre-queued settings from oldID to newID when Claude Desktop continues a resting session
-// under a new transcript UUID.
-func (r *ccPluginRegistry) moveQueuedSettings(oldID, newID string) {
-	if oldID == "" || newID == "" || oldID == newID {
-		return
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	q, ok := r.queued[oldID]
-	if !ok {
-		return
-	}
-	delete(r.queued, oldID)
-	if r.queued == nil {
-		r.queued = map[string]ccPluginQueuedSettings{}
-	}
-	r.queued[newID] = q
-}
-
-// expect makes room for the plugin's word on item mid, before it is handed over.
-func (r *ccPluginRegistry) expect(id, mid string) chan ccPluginAck {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	ch := make(chan ccPluginAck, 1)
-	if s := r.sessions[id]; s != nil {
-		s.acks[mid] = ch
-	}
-	return ch
-}
-
-// settle forgets item mid.
-func (r *ccPluginRegistry) settle(id, mid string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if s := r.sessions[id]; s != nil {
-		delete(s.acks, mid)
-	}
-}
-
-// acked passes the plugin's word on item mid on, false for an item the node is not waiting on.
-func (r *ccPluginRegistry) acked(id string, pid int, mid string, a ccPluginAck) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	s := r.sessions[id]
-	if s == nil || s.pid != pid {
-		return false
-	}
-	ch, ok := s.acks[mid]
-	if !ok {
-		return false
-	}
-	select {
-	case ch <- a:
-	default:
-	}
-	return true
-}
-
-// handOver gives d to session id's waiting poll from claude pid, waiting up to wait for one; false when none took it.
-func (r *ccPluginRegistry) handOver(ctx context.Context, id string, pid int, d ccPluginDelivery, wait time.Duration) bool {
-	if d.Messages == nil {
-		d.Messages = []ccPluginMessage{}
-	}
-	deadline := time.Now().Add(wait)
-	for {
-		r.mu.Lock()
-		s := r.sessions[id]
-		if s != nil && s.pid == pid && s.poll != nil {
-			s.poll <- d // room for one, and only handed over once: the poll is taken off below
-			s.poll, s.done = nil, nil
-			r.mu.Unlock()
-			return true
-		}
-		r.mu.Unlock()
-		if time.Now().After(deadline) {
-			return false
-		}
-		select {
-		case <-ctx.Done():
-			return false
-		case <-time.After(50 * time.Millisecond):
-		}
-	}
-}
-
-// ccPluginServes: the node hands the owner's messages to outside claudes and manual claudes without Persona hooks
-// (a variable so the live test can serve the stream-json claude it starts, which an SDK's entrypoint names).
-var ccPluginServes = func(n *Node, c claudeProc) bool {
 	if c.Spare || c.ParkedJobID != "" || !validID(c.SessionID) ||
 		(c.Kind != "" && c.Kind != "interactive" && c.Kind != "bg") {
 		return false
@@ -540,83 +81,56 @@ var ccPluginServes = func(n *Node, c claudeProc) bool {
 	return !n.hasPersonaHooks(c) && !n.isAssistantSession(c.SessionID)
 }
 
-// ccPluginStatus is one session in claude-plugin.status.
-type ccPluginStatus struct {
-	SessionID     string    `json:"session_id"`
-	PID           int       `json:"pid"`
-	PluginVersion string    `json:"plugin_version"`
-	EngineVersion string    `json:"engine_version"`
-	Polling       bool      `json:"polling"`
-	SeenAt        time.Time `json:"seen_at"`
-}
-
-// status lists the sessions whose plugin polled, those whose claude still runs (live: by session, its pid).
-func (r *ccPluginRegistry) status(live map[string]int) []ccPluginStatus {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	out := []ccPluginStatus{}
-	for id, s := range r.sessions {
-		if live[id] != s.pid {
-			delete(r.sessions, id) // its claude exited, or went on in another session (a /clear polls under the new id)
-			continue
-		}
-		out = append(out, ccPluginStatus{SessionID: id, PID: s.pid, PluginVersion: s.version, EngineVersion: s.engine,
-			Polling: s.poll != nil, SeenAt: s.seen.UTC()})
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].SessionID < out[j].SessionID })
-	return out
-}
-
 // ccPluginInput: session id, open in claude pid, has the plugin (its session row's capabilities.plugin_input).
 func (n *Node) ccPluginInput(id string, pid int) bool {
-	return n.ccPlugins.session(id, pid) != nil
+	return n.ccPlugins.Session(id, pid, time.Now()) != nil
 }
 
 // ccPluginSettingsCapable: session id, open in claude pid, has a polling plugin that supports session-scoped
 // model / effort switching.
 func (n *Node) ccPluginSettingsCapable(id string, pid int) bool {
-	return n.ccPlugins.settingsCapable(id, pid)
+	return n.ccPlugins.SettingsCapable(id, pid, time.Now())
 }
 
 // ccPluginPermissionsCapable: session id, open in claude pid, has a polling plugin authorized for permission bridging.
 func (n *Node) ccPluginPermissionsCapable(id string, pid int) bool {
-	return n.ccPlugins.permissionsCapable(id, pid)
+	return n.ccPlugins.PermissionsCapable(id, pid, time.Now())
 }
 
 // ccPluginClassicPassedOver: session id's plugin saw Claude Code pass classic hooks over it.
 func (n *Node) ccPluginClassicPassedOver(id string, pid int) bool {
-	return n.ccPlugins.classicPassedOver(id, pid)
+	return n.ccPlugins.ClassicPassedOver(id, pid, time.Now())
 }
 
 // queueCCPluginSettings queues session-scoped model / effort overrides for session id (e.g. a newly seeded or resting
 // desktop session whose claude process has not polled yet).
 func (n *Node) queueCCPluginSettings(id, model, effort string) {
-	n.ccPlugins.queueSettings(id, model, effort)
+	n.ccPlugins.QueueSettings(id, model, effort)
 }
 
 // ccPluginSetSettings sends a session-scoped model / effort switch to a live outside Claude session via Persona's
 // plugin, or queues it for a resting Claude Desktop session that will open in the app on next send.
 func (n *Node) ccPluginSetSettings(ctx context.Context, id, model, effort string) (handled bool, err error) {
 	if c, ok := n.outsideClaude(id); ok && outsidePane(c) == "" {
-		if !n.ccPlugins.settingsCapable(id, c.pid) {
+		if !n.ccPlugins.SettingsCapable(id, c.pid, time.Now()) {
 			return false, nil
 		}
 		if ctx.Err() != nil {
 			return true, ctx.Err()
 		}
-		upd := ccPluginSettings{
+		upd := peer.PluginSettings{
 			ID:     strings.ReplaceAll(newUUID(), "-", ""),
 			Model:  model,
 			Effort: effort,
 		}
-		acks := n.ccPlugins.expect(id, upd.ID)
-		defer n.ccPlugins.settle(id, upd.ID)
-		if !n.ccPlugins.handOver(ctx, id, c.pid, ccPluginDelivery{Messages: []ccPluginMessage{}, Settings: &upd}, ccPluginPickupWait) {
+		acks := n.ccPlugins.Expect(id, upd.ID)
+		defer n.ccPlugins.Settle(id, upd.ID)
+		if !n.ccPlugins.HandOver(ctx, id, c.pid, peer.PluginDelivery{Messages: []peer.PluginMessage{}, Settings: &upd}, ccPluginPickupWait) {
 			if ctx.Err() != nil {
 				return true, ctx.Err()
 			}
 			// Poll is momentarily reconnecting: queue it for the next poll rather than dropping the user's pick.
-			n.ccPlugins.queueSettings(id, model, effort)
+			n.ccPlugins.QueueSettings(id, model, effort)
 			return true, nil
 		}
 		timer := time.NewTimer(ccPluginSubmitWait)
@@ -637,7 +151,7 @@ func (n *Node) ccPluginSetSettings(ctx context.Context, id, model, effort string
 		if ctx.Err() != nil {
 			return true, ctx.Err()
 		}
-		n.ccPlugins.queueSettings(id, model, effort)
+		n.ccPlugins.QueueSettings(id, model, effort)
 		return true, nil
 	}
 	return false, nil
@@ -650,9 +164,12 @@ func (n *Node) desktopPluginReady() bool {
 	return st != nil && st.Version != "" && st.Version == st.Bundled
 }
 
-// ccPluginInstalledFor: Persona's plugin is installed and on in Claude Code config directory dir, so a claude started
-// there since has it loaded (a variable: tests stand in for the installer's status).
-var ccPluginInstalledFor = func(n *Node, dir string) bool {
+// ccPluginInstalledFor reports whether Persona's plugin is installed and on in Claude Code config directory dir, so a
+// claude started there since has it loaded. Tests may set n.ccPlugins.installedFor to stand in for installer status.
+func ccPluginInstalledFor(n *Node, dir string) bool {
+	if n.ccPlugins.installedFor != nil {
+		return n.ccPlugins.installedFor(dir)
+	}
 	st := n.claudePluginStatus()
 	if st == nil {
 		return false
@@ -666,15 +183,19 @@ var ccPluginInstalledFor = func(n *Node, dir string) bool {
 }
 
 // ccPluginRejoined: no plugin of session id's claude c has polled this node yet, the node started a moment ago, and c
-// can have one (ccPluginRejoinWindow); true once its first poll came within ccPluginRejoinWait.
+// can have one (peer.PluginRejoinWindow); true once its first poll came within rejoinWait.
 func (n *Node) ccPluginRejoined(ctx context.Context, c claudeProc, id string) bool {
-	if time.Since(n.bootAt) > ccPluginRejoinWindow || c.dir == "" || !ccPluginInstalledFor(n, filepath.Dir(c.dir)) {
+	if time.Since(n.boot.node) > peer.PluginRejoinWindow || c.dir == "" || !ccPluginInstalledFor(n, filepath.Dir(c.dir)) {
 		return false
 	}
-	deadline := time.Now().Add(ccPluginRejoinWait)
-	for n.ccPlugins.session(id, c.pid) == nil {
+	wait := n.ccPlugins.rejoinWait
+	if wait <= 0 {
+		wait = peer.PluginRejoinWait
+	}
+	deadline := time.Now().Add(wait)
+	for n.ccPlugins.Session(id, c.pid, time.Now()) == nil {
 		if time.Now().After(deadline) {
-			log.Printf("send %s: claude %d can have Persona's plugin and none polled within %s of this node starting", id, c.pid, ccPluginRejoinWait)
+			log.Printf("send %s: claude %d can have Persona's plugin and none polled within %s of this node starting", id, c.pid, wait)
 			return false
 		}
 		select {
@@ -717,24 +238,17 @@ func (n *Node) ccPluginStatusNow() map[string]any {
 	for _, c := range n.liveClaudes() {
 		live[c.SessionID] = c.pid
 	}
-	return map[string]any{"protocol": ccPluginProtocol, "sessions": n.ccPlugins.status(live)}
+	return map[string]any{"protocol": peer.PluginProtocol, "sessions": n.ccPlugins.Status(live)}
 }
 
-// isHTTPRequestLine: the socket's first line is an HTTP request's (the plugin's), not a JSON request.
-func isHTTPRequestLine(line []byte) bool {
-	return bytes.HasPrefix(line, []byte("POST /")) || bytes.HasPrefix(line, []byte("GET /"))
-}
+// isHTTPRequestLine delegates the HTTP-first-line predicate to peer.
+func isHTTPRequestLine(line []byte) bool { return peer.IsHTTPRequestLine(line) }
 
 // serveCCPluginHTTP answers one HTTP request on the node socket: the plugin's. first is the request's start, already
 // read; rest the connection's reader after it.
 func (n *Node) serveCCPluginHTTP(ctx context.Context, c net.Conn, first []byte, rest *bufio.Reader) {
-	// Interactive requests may carry large plans, tool inputs, or elicitation schemas.
-	bodyLimit, reqLimit := int64(ccPluginBodyMost), int64(ccPluginRequestMost)
-	if bytes.HasPrefix(first, []byte("POST "+ccPluginPrefix+"permission ")) ||
-		bytes.HasPrefix(first, []byte("POST "+ccPluginPrefix+"elicitation ")) {
-		bodyLimit, reqLimit = ccPluginPermBodyMost, ccPluginPermRequestMost
-	}
-	br := bufio.NewReader(io.LimitReader(io.MultiReader(bytes.NewReader(first), rest), reqLimit))
+	bodyLimit, reqLimit := peer.RequestLimits(first)
+	br := peer.NewHTTPRequestReader(first, rest, reqLimit)
 	req, err := http.ReadRequest(br)
 	if err != nil {
 		return
@@ -757,23 +271,23 @@ func (n *Node) serveCCPluginHTTP(ctx context.Context, c net.Conn, first []byte, 
 
 // ccPluginRequest is one of the plugin's requests, answered with a status and a JSON body.
 func (n *Node) ccPluginRequest(ctx context.Context, c net.Conn, method, path string, body []byte) (int, any) {
-	what, ok := strings.CutPrefix(path, ccPluginPrefix)
-	if !ok || method != http.MethodPost || (what != "poll" && what != "ack" && what != "compact" && what != "permission" && what != "elicitation" && what != "permission-done") {
+	what, ok := peer.PluginRoute(method, path)
+	if !ok {
 		return http.StatusNotFound, map[string]any{"error": "unknown"}
 	}
 	var in struct {
-		SessionID         string         `json:"session_id"`
-		PluginVersion     string         `json:"plugin_version"`
-		EngineVersion     string         `json:"engine_version"`
-		Capabilities      []string       `json:"capabilities"`
-		ClassicPassedOver bool           `json:"classic_passed_over"`
-		ObservedEffort    ccPluginEffort `json:"observed_effort"`
-		WaitMS            int64          `json:"wait_ms"`
-		ID                string         `json:"id"`
-		Submitted         bool           `json:"submitted"`
-		Reason            string         `json:"reason"`
-		Phase             string         `json:"phase"`
-		Trigger           string         `json:"trigger"`
+		SessionID         string            `json:"session_id"`
+		PluginVersion     string            `json:"plugin_version"`
+		EngineVersion     string            `json:"engine_version"`
+		Capabilities      []string          `json:"capabilities"`
+		ClassicPassedOver bool              `json:"classic_passed_over"`
+		ObservedEffort    peer.PluginEffort `json:"observed_effort"`
+		WaitMS            int64             `json:"wait_ms"`
+		ID                string            `json:"id"`
+		Submitted         bool              `json:"submitted"`
+		Reason            string            `json:"reason"`
+		Phase             string            `json:"phase"`
+		Trigger           string            `json:"trigger"`
 	}
 	if json.Unmarshal(body, &in) != nil || !validID(in.SessionID) {
 		return http.StatusBadRequest, map[string]any{"error": "invalid"}
@@ -781,23 +295,23 @@ func (n *Node) ccPluginRequest(ctx context.Context, c net.Conn, method, path str
 	pid, err := ccPluginPeerPID(c)
 	if err != nil || pid <= 0 {
 		// A system that does not say who is at the other end: nothing is handed to anyone.
-		return http.StatusForbidden, map[string]any{"error": "peer_unknown", "retry_ms": ccPluginOtherRetry.Milliseconds()}
+		return http.StatusForbidden, map[string]any{"error": "peer_unknown", "retry_ms": peer.PluginOtherRetry.Milliseconds()}
 	}
 	claude, ok := n.liveClaudeOf(pid)
 	if !ok || claude.SessionID != in.SessionID {
-		now, last := time.Now().UnixNano(), n.ccPlugins.refreshed.Load()
-		if now-last >= int64(2*time.Second) && n.ccPlugins.refreshed.CompareAndSwap(last, now) {
+		now, last := time.Now().UnixNano(), n.ccPlugins.Refreshed.Load()
+		if now-last >= int64(2*time.Second) && n.ccPlugins.Refreshed.CompareAndSwap(last, now) {
 			// Bypass the ordinary 30-second discovery cache and shared process snapshot.
 			n.refreshClaudeDirsOnce(true, nil)
 			claude, ok = n.liveClaudeOf(pid)
 		}
 	}
 	if !ok || claude.SessionID != in.SessionID {
-		return http.StatusForbidden, map[string]any{"error": "not_this_session", "retry_ms": ccPluginStrangerRetry.Milliseconds()}
+		return http.StatusForbidden, map[string]any{"error": "not_this_session", "retry_ms": peer.PluginStrangerRetry.Milliseconds()}
 	}
 	switch what {
 	case "ack":
-		n.ccPlugins.acked(in.SessionID, pid, in.ID, ccPluginAck{Submitted: in.Submitted, Reason: clipReason(in.Reason)})
+		n.ccPlugins.Acked(in.SessionID, pid, in.ID, peer.PluginAck{Submitted: in.Submitted, Reason: peer.ClipReason(in.Reason)})
 		return http.StatusOK, map[string]any{"ok": true}
 	case "compact":
 		return n.ccPluginReportCompaction(pid, claude, in.Phase, in.Trigger)
@@ -808,29 +322,19 @@ func (n *Node) ccPluginRequest(ctx context.Context, c net.Conn, method, path str
 	case "permission-done":
 		return n.ccPluginPermissionDone(pid, claude, body)
 	}
-	if !ccPluginServes(n, claude) {
+	if !n.ccPluginServes(claude) {
 		// A pane's claude takes typing, and the assistant's or an SDK's is driven by its own host: none of them gets
 		// messages this way.
-		return http.StatusOK, map[string]any{"messages": []ccPluginMessage{}, "retry_ms": ccPluginOtherRetry.Milliseconds()}
+		return http.StatusOK, map[string]any{"messages": []peer.PluginMessage{}, "retry_ms": peer.PluginOtherRetry.Milliseconds()}
 	}
-	wait := time.Duration(in.WaitMS) * time.Millisecond
-	if wait <= 0 || wait > ccPluginPollMost {
-		wait = ccPluginPollMost
-	}
-	caps := ccPluginCaps{
-		busyInput:   slices.Contains(in.Capabilities, "busy_input"),
-		interrupt:   slices.Contains(in.Capabilities, "interrupt"),
-		settings:    slices.Contains(in.Capabilities, "settings"),
-		permissions: slices.Contains(in.Capabilities, "permissions"),
-	}
-	allowPerms := caps.permissions && n.ccPluginServesPermissions(claude) && !in.ClassicPassedOver
-	effort := in.ObservedEffort
-	if !desktopEntrypoint(claude.Entrypoint) {
-		effort = ccPluginEffort{}
-	} else if effort.Level != effortAuto && !slices.Contains(proto.EffortLevels, effort.Level) {
-		effort.Level = ""
-	}
-	poll, done, immediate, permAuthChanged, changed := n.ccPlugins.polled(in.SessionID, pid, clipReason(in.PluginVersion), clipReason(in.EngineVersion), caps, allowPerms, in.ClassicPassedOver, effort)
+	wait := peer.ClampPollWait(in.WaitMS)
+	caps := peer.ParsePluginCaps(in.Capabilities)
+	allowPerms := caps.Permissions && n.ccPluginServesPermissions(claude) && !in.ClassicPassedOver
+	effort := peer.NormalizeObservedEffort(desktopEntrypoint(claude.Entrypoint), in.ObservedEffort, effortAuto, proto.EffortLevels)
+	poll, done, immediate, permAuthChanged, changed := n.ccPlugins.Polled(
+		in.SessionID, pid, peer.ClipReason(in.PluginVersion), peer.ClipReason(in.EngineVersion),
+		caps, allowPerms, in.ClassicPassedOver, effort, time.Now(),
+	)
 	if permAuthChanged && in.ClassicPassedOver {
 		n.ccPlugins.cancelPermissions(in.SessionID, pid)
 	}
@@ -838,74 +342,61 @@ func (n *Node) ccPluginRequest(ctx context.Context, c net.Conn, method, path str
 		n.notifySessionsSoon()
 	}
 	if immediate != nil {
-		return http.StatusOK, ccPluginDelivery{Messages: []ccPluginMessage{}, Settings: immediate, Permissions: allowPerms, Elicitation: allowPerms}
+		return http.StatusOK, peer.PluginDelivery{Messages: []peer.PluginMessage{}, Settings: immediate, Permissions: allowPerms, Elicitation: allowPerms}
 	}
 	if permAuthChanged {
-		return http.StatusOK, ccPluginDelivery{Messages: []ccPluginMessage{}, Permissions: allowPerms, Elicitation: allowPerms}
+		return http.StatusOK, peer.PluginDelivery{Messages: []peer.PluginMessage{}, Permissions: allowPerms, Elicitation: allowPerms}
 	}
 	t := time.NewTimer(wait)
 	defer t.Stop()
 	select {
 	case d := <-poll:
-		d.Permissions = n.ccPlugins.permissionsAuthorized(in.SessionID, pid)
+		d.Permissions = n.ccPlugins.PermissionsAuthorized(in.SessionID, pid)
 		d.Elicitation = d.Permissions
 		return http.StatusOK, d
 	case <-done:
 	case <-t.C:
 	case <-ctx.Done():
 	}
-	if !n.ccPlugins.pollEnded(in.SessionID, poll) {
+	if !n.ccPlugins.PollEnded(in.SessionID, poll, time.Now()) {
 		select {
 		case d := <-poll: // handed over as the poll ended
-			d.Permissions = n.ccPlugins.permissionsAuthorized(in.SessionID, pid)
+			d.Permissions = n.ccPlugins.PermissionsAuthorized(in.SessionID, pid)
 			d.Elicitation = d.Permissions
 			return http.StatusOK, d
 		default:
 		}
 	}
-	authorized := n.ccPlugins.permissionsAuthorized(in.SessionID, pid)
-	return http.StatusOK, ccPluginDelivery{Messages: []ccPluginMessage{}, Permissions: authorized, Elicitation: authorized}
+	authorized := n.ccPlugins.PermissionsAuthorized(in.SessionID, pid)
+	return http.StatusOK, peer.PluginDelivery{Messages: []peer.PluginMessage{}, Permissions: authorized, Elicitation: authorized}
 }
 
 // ccPluginReportCompaction records a main-loop compaction for a pane-less claude outside Persona's terminals. The
 // plugin's report only drives the live line when the session is watched: it changes nothing in the session or transcript.
 func (n *Node) ccPluginReportCompaction(pid int, c claudeProc, phase, trigger string) (int, any) {
-	if phase != "start" && phase != "end" {
+	if !peer.ValidCompactionReport(phase, trigger) {
 		return http.StatusBadRequest, map[string]any{"error": "invalid"}
 	}
-	if trigger != "manual" && trigger != "auto" && trigger != "plugin" && trigger != "precompute" {
-		return http.StatusBadRequest, map[string]any{"error": "invalid"}
-	}
-	if !ccPluginServes(n, c) || outsidePane(c) != "" || n.livePane(c.SessionID) != "" {
+	if !n.ccPluginServes(c) || outsidePane(c) != "" || n.livePane(c.SessionID) != "" {
 		return http.StatusOK, map[string]any{"ok": false}
 	}
 	switch phase {
 	case "start":
 		now := time.Now()
-		n.ccPlugins.beginCompaction(c.SessionID, ccPluginCompaction{
-			pid: pid, procStart: claudeFileStart(c.ProcStart), trigger: trigger, started: now,
+		n.ccPlugins.BeginCompaction(c.SessionID, peer.PluginCompaction{
+			Pid: pid, ProcStart: claudeFileStart(c.ProcStart), Trigger: trigger, Started: now,
 		}, now)
 	case "end":
-		n.ccPlugins.endCompaction(c.SessionID, pid)
+		n.ccPlugins.EndCompaction(c.SessionID, pid)
 	}
 	n.wakeCompactionLive(c.SessionID)
 	return http.StatusOK, map[string]any{"ok": true}
 }
 
-// clipReason keeps a short word from the plugin (a version, a reason) short.
-func clipReason(s string) string {
-	if len(s) > 64 {
-		return s[:64]
-	}
-	return s
-}
-
-// writeCCPluginHTTP writes one HTTP response with a JSON body and closes the exchange.
+// writeCCPluginHTTP marshals and writes one plugin HTTP response.
 func writeCCPluginHTTP(c net.Conn, status int, body any) {
 	b, _ := json.Marshal(body)
-	_ = c.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	_, _ = fmt.Fprintf(c, "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
-		status, http.StatusText(status), len(b), b)
+	peer.WriteHTTP(c, status, b)
 }
 
 // liveClaudeOf is the running claude whose process is pid.
@@ -918,36 +409,8 @@ func (n *Node) liveClaudeOf(pid int) (claudeProc, bool) {
 	return claudeProc{}, false
 }
 
-// ownerInputExact: params carry the owner mark exactly as the devices manager writes it, "owner_input": true, and no
-// other key that encoding/json would also read as it (OWNER_INPUT, Owner_Input…: its field match ignores case). The
-// devices manager strips every such key a caller sent (devices/owner_input.go); this keeps a node from honouring a
-// variant that reached it some other way (#9607).
-func ownerInputExact(params json.RawMessage) bool {
-	decoder := json.NewDecoder(bytes.NewReader(params))
-	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
-		return false
-	}
-	owner := false
-	for decoder.More() {
-		token, err := decoder.Token()
-		key, ok := token.(string)
-		var value json.RawMessage
-		if err != nil || !ok || decoder.Decode(&value) != nil {
-			return false
-		}
-		if strings.EqualFold(key, "owner_input") {
-			if owner || key != "owner_input" || string(value) != "true" {
-				return false
-			}
-			owner = true
-		}
-	}
-	if _, err := decoder.Token(); err != nil {
-		return false
-	}
-	_, err := decoder.Token()
-	return owner && err == io.EOF
-}
+// ownerInputExact delegates the strict owner-mark predicate to peer.
+func ownerInputExact(params json.RawMessage) bool { return peer.OwnerInputExact(params) }
 
 // ownerDelivery is where the send says how the owner's message went in (a tmux pane, the plugin or the inbox), for
 // session.send's answer.
@@ -979,38 +442,38 @@ func ownerDeliveryOf(ctx context.Context) *ownerDelivery {
 // integrations/claude-integration.md "Owner input through the Persona plugin"). Only a plugin that says busy_input
 // gets it then: an older one waits on its submit until that turn, polling nothing meanwhile.
 func (n *Node) ccPluginSend(ctx context.Context, c claudeProc, id, text string) (bool, string) {
-	if n.ccPlugins.session(id, c.pid) == nil && !n.ccPluginRejoined(ctx, c, id) {
-		return false, relayNoPlugin
+	if n.ccPlugins.Session(id, c.pid, time.Now()) == nil && !n.ccPluginRejoined(ctx, c, id) {
+		return false, peer.RelayNoPlugin
 	}
-	idle := claudeBgStatus[c.Status] == proto.StatusIdle
+	idle := claude.MapBgStatus(c.Status) == proto.StatusIdle
 	working := c.Status == "busy" || c.Status == "waiting"
 	switch {
 	case idle:
-	case working && n.ccPlugins.busyInputCapable(id, c.pid):
+	case working && n.ccPlugins.BusyInputCapable(id, c.pid, time.Now()):
 	case working:
-		return false, relayOutdated
+		return false, peer.RelayOutdated
 	default:
-		return false, relayBusy
+		return false, peer.RelayBusy
 	}
 	path := n.transcriptPath(id)
 	var offset int64
 	if st, err := os.Stat(path); err == nil {
 		offset = st.Size()
 	}
-	m := ccPluginMessage{ID: strings.ReplaceAll(newUUID(), "-", ""), Text: text, DeadlineMS: time.Now().Add(ccPluginSubmitWait).UnixMilli()}
-	acks := n.ccPlugins.expect(id, m.ID)
-	defer n.ccPlugins.settle(id, m.ID)
-	if !n.ccPlugins.handOver(ctx, id, c.pid, ccPluginDelivery{Messages: []ccPluginMessage{m}}, ccPluginPickupWait) {
-		return false, relayUnavailable
+	m := peer.PluginMessage{ID: strings.ReplaceAll(newUUID(), "-", ""), Text: text, DeadlineMS: time.Now().Add(ccPluginSubmitWait).UnixMilli()}
+	acks := n.ccPlugins.Expect(id, m.ID)
+	defer n.ccPlugins.Settle(id, m.ID)
+	if !n.ccPlugins.HandOver(ctx, id, c.pid, peer.PluginDelivery{Messages: []peer.PluginMessage{m}}, ccPluginPickupWait) {
+		return false, peer.RelayUnavailable
 	}
-	needle := ccPluginNeedle(text)
+	needle := peer.PluginNeedle(text)
 	deadline := time.Now().Add(ccPluginConfirmWait)
 	submitted := false
 	for {
 		if path == "" {
 			path = n.transcriptPath(id)
 		}
-		if path != "" && ccPluginSeen(path, offset, needle) {
+		if path != "" && peer.PluginSeen(path, offset, needle) {
 			return true, ""
 		}
 		if submitted && !idle {
@@ -1021,17 +484,17 @@ func (n *Node) ccPluginSend(ctx context.Context, c claudeProc, id, text string) 
 				return true, "" // its turn started with it (the plugin's submit resolves then); the line is late
 			}
 			log.Printf("send %s: the plugin took it and nothing showed it went in within %s", id, ccPluginConfirmWait)
-			return false, relayUnconfirmed
+			return false, peer.RelayUnconfirmed
 		}
 		select {
 		case a := <-acks:
 			if !a.Submitted {
 				log.Printf("send %s: the plugin did not submit it (%s)", id, a.Reason)
-				return false, relayRefused
+				return false, peer.RelayRefused
 			}
 			submitted = true
 		case <-ctx.Done():
-			return false, relayUnconfirmed
+			return false, peer.RelayUnconfirmed
 		case <-time.After(150 * time.Millisecond):
 		}
 	}
@@ -1041,16 +504,16 @@ func (n *Node) ccPluginSend(ctx context.Context, c claudeProc, id, text string) 
 // Returns true when the plugin confirmed the abort (or the turn settled while the abort was in flight); false when no
 // interrupt-capable plugin answered or it declined, leaving interruptOutside to fall back to the peer inbox.
 func (n *Node) ccPluginInterrupt(ctx context.Context, c claudeProc, id string) bool {
-	if c.Status != "busy" || !n.ccPlugins.interruptCapable(id, c.pid) {
+	if c.Status != "busy" || !n.ccPlugins.InterruptCapable(id, c.pid, time.Now()) {
 		return false
 	}
-	req := ccPluginInterrupt{
+	req := peer.PluginInterrupt{
 		ID:         strings.ReplaceAll(newUUID(), "-", ""),
 		DeadlineMS: time.Now().Add(ccPluginSubmitWait).UnixMilli(),
 	}
-	acks := n.ccPlugins.expect(id, req.ID)
-	defer n.ccPlugins.settle(id, req.ID)
-	if !n.ccPlugins.handOver(ctx, id, c.pid, ccPluginDelivery{Messages: []ccPluginMessage{}, Interrupt: &req}, ccPluginPickupWait) {
+	acks := n.ccPlugins.Expect(id, req.ID)
+	defer n.ccPlugins.Settle(id, req.ID)
+	if !n.ccPlugins.HandOver(ctx, id, c.pid, peer.PluginDelivery{Messages: []peer.PluginMessage{}, Interrupt: &req}, ccPluginPickupWait) {
 		return false
 	}
 	deadline := time.Now().Add(ccPluginSubmitWait)
@@ -1077,73 +540,134 @@ func (n *Node) ccPluginInterrupt(ctx context.Context, c claudeProc, id string) b
 	}
 }
 
-// ccPluginNeedle is the first words of text: at most 40 runes, to the end of its first line.
-func ccPluginNeedle(text string) string {
-	line, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
-	r := []rune(strings.TrimSpace(line))
-	if len(r) > 40 {
-		r = r[:40]
-	}
-	return string(r)
+// ccPluginPermRequest is the /permission request body: the hook input plus the
+// plugin's request id and wait bound.
+type ccPluginPermRequest struct {
+	hookInput
+	ReqID  string `json:"req_id"`
+	WaitMS int64  `json:"wait_ms"`
 }
 
-// ccPluginSeen: a line past offset is the plugin's prompt with needle in it (a user line Persona's plugin submitted as
-// the person's words), or the queue entry Claude Code writes when it takes it.
-func ccPluginSeen(path string, offset int64, needle string) bool {
-	if needle == "" {
-		return false
+// ccPluginPermDoneRequest is the /permission-done request body.
+type ccPluginPermDoneRequest struct {
+	SessionID string          `json:"session_id"`
+	ReqID     string          `json:"req_id"`
+	ReqIDs    []string        `json:"req_ids"`
+	ToolUseID string          `json:"tool_use_id"`
+	ToolName  string          `json:"tool_name"`
+	ToolInput json.RawMessage `json:"tool_input"`
+	TurnID    string          `json:"turn_id"`
+	AgentID   string          `json:"agent_id"`
+	Reason    string          `json:"reason"`
+}
+
+// Type aliases retained only for out-of-scope root test/consumer files
+// (model_switch_test.go, claudedesktop_models_test.go, claudedesktop_new_test.go).
+type (
+	ccPluginSettings = peer.PluginSettings
+	ccPluginDelivery = peer.PluginDelivery
+	ccPluginAck      = peer.PluginAck
+	ccPluginCaps     = peer.PluginCaps
+	ccPluginEffort   = peer.PluginEffort
+	ccPluginSession  = peer.PluginSession
+)
+
+// ccPluginRegistry wraps the peer state machine with the Node-generation-shared
+// permission ledger and per-Node test seams (keeping node.go untouched).
+type ccPluginRegistry struct {
+	peer.PluginRegistry
+	// ledger is the permission authority. nil until bound to the shared Resident
+	// ledger or lazily created as this registry's private ledger.
+	ledger *resident.PermLedger
+	// Per-Node overrides replacing former mutable package globals.
+	serveOverride func(claudeProc) bool
+	installedFor  func(string) bool
+	rejoinWait    time.Duration
+}
+
+// permLedger returns the permission ledger, creating a private one for a
+// zero-value/standalone registry. Lock order: registry lock -> ledger lock.
+func (r *ccPluginRegistry) permLedger() *resident.PermLedger {
+	r.Mu.Lock()
+	defer r.Mu.Unlock()
+	if r.ledger == nil {
+		r.ledger = resident.NewPermLedger()
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	if _, err := f.Seek(offset, io.SeekStart); err != nil {
-		return false
-	}
-	br := bufio.NewReaderSize(f, 64<<10)
-	for {
-		l, err := peerLine(br)
-		if ccPluginLineSeen(l, needle) {
-			return true
-		}
-		if err != nil {
-			return false
-		}
+	return r.ledger
+}
+
+// bindPermLedger shares the process-long Resident ledger with every Node
+// generation assembled in AttachWithTransport.
+func (r *ccPluginRegistry) bindPermLedger(l *resident.PermLedger) {
+	r.Mu.Lock()
+	defer r.Mu.Unlock()
+	r.ledger = l
+}
+
+// Minimal lowercase forwarders retained only for out-of-scope sibling callers
+// (sessions.go, claudestatus.go, claudebg.go, modes.go, claudedesktop_open.go,
+// claudedesktop_new_test.go).
+func (r *ccPluginRegistry) endCompaction(id string, pid int) { r.EndCompaction(id, pid) }
+func (r *ccPluginRegistry) compaction(id string) (peer.PluginCompaction, bool) {
+	return r.Compaction(id)
+}
+func (r *ccPluginRegistry) polled(id string, pid int, version, engine string, caps peer.PluginCaps, allowPerms, classicPassedOver bool, effort peer.PluginEffort) (chan peer.PluginDelivery, chan struct{}, *peer.PluginSettings, bool, bool) {
+	return r.Polled(id, pid, version, engine, caps, allowPerms, classicPassedOver, effort, time.Now())
+}
+func (r *ccPluginRegistry) observedEffort(id string) (peer.PluginEffort, int) {
+	return r.ObservedEffort(id, time.Now())
+}
+func (r *ccPluginRegistry) interruptCapable(id string, pid int) bool {
+	return r.InterruptCapable(id, pid, time.Now())
+}
+func (r *ccPluginRegistry) moveQueuedSettings(oldID, newID string) {
+	r.MoveQueuedSettings(oldID, newID)
+}
+
+func (r *ccPluginRegistry) notePersonaHook(sessionID string, pid int) {
+	r.NotePersonaHook(sessionID, pid, time.Now())
+	r.cancelPermissions(sessionID, pid)
+}
+
+func (r *ccPluginRegistry) hasActivePermission(sessionID string) bool {
+	return r.permLedger().HasActive(sessionID)
+}
+
+func (r *ccPluginRegistry) coversAsk(sessionID, toolUseID string) bool {
+	return r.permLedger().CoversAsk(sessionID, toolUseID)
+}
+
+func (r *ccPluginRegistry) cancelPermissions(sessionID string, pid int) {
+	for _, p := range r.permLedger().CancelSession(sessionID, pid) {
+		p.CancelAsPassthrough()
 	}
 }
 
-// ccPluginName is the plugin's name, as Claude Code writes it in a prompt's origin.
-const ccPluginName = "persona"
+func (r *ccPluginRegistry) completePerm(req ccPluginPermDoneRequest, pid int) []*resident.Perm {
+	key := ""
+	if req.ToolName != "" && req.ReqID == "" && len(req.ReqIDs) == 0 {
+		key = hooks.PermissionKey(hookInput{
+			SessionID: wireids.SessionID(req.SessionID),
+			AgentID:   hookwire.AgentID(req.AgentID),
+			ToolName:  req.ToolName,
+			ToolInput: hookwire.Payload(req.ToolInput),
+		})
+	}
+	proj := resident.NewPermCompleteRequest(req.SessionID, pid, req.ReqID, req.ReqIDs,
+		string(req.ToolUseID), req.AgentID, req.ToolName, key, req.Reason == "turn_complete")
+	return r.permLedger().Complete(proj, time.Now())
+}
 
-// ccPluginLineSeen: l is the plugin's prompt with needle, or a queue entry whose text has it.
-func ccPluginLineSeen(l []byte, needle string) bool {
-	if !bytes.Contains(l, []byte(`"queue-operation"`)) && !bytes.Contains(l, []byte(`"plugin"`)) {
-		return false
-	}
-	var e struct {
-		Type      string `json:"type"`
-		Operation string `json:"operation"`
-		Content   string `json:"content"`
-		Message   struct {
-			Content json.RawMessage `json:"content"`
-		} `json:"message"`
-		Origin *struct {
-			Kind   string `json:"kind"`
-			Name   string `json:"name"`
-			AsUser bool   `json:"asUser"`
-		} `json:"origin"`
-	}
-	if json.Unmarshal(l, &e) != nil {
-		return false
-	}
-	switch {
-	case e.Type == "queue-operation":
-		return e.Operation == "enqueue" && strings.Contains(e.Content, needle)
-	case e.Type == "user" && e.Origin != nil && e.Origin.Kind == "plugin" && e.Origin.Name == ccPluginName && e.Origin.AsUser:
-		var said string
-		_ = json.Unmarshal(e.Message.Content, &said)
-		return strings.Contains(said, needle)
-	}
-	return false
+// acquirePerm joins the process-long permission ledger.
+func (r *ccPluginRegistry) acquirePerm(req ccPluginPermRequest, pid int, permKey string) (entry *resident.Perm, startAsk, alreadyDone bool) {
+	proj := resident.NewPermRequest(string(req.SessionID), pid, req.ReqID, string(req.ToolUseID),
+		req.ToolName, string(req.AgentID), permKey)
+	return r.permLedger().Acquire(proj, time.Now())
+}
+
+// seedActivePermForTest installs one open permission entry (used by claudestatus_test.go).
+func (r *ccPluginRegistry) seedActivePermForTest(sessionID string) {
+	ledger := r.permLedger()
+	entry := resident.NewPermForTest(resident.NewPermRequest(sessionID, 0, "seed", "", "Bash", "", ""), time.Now())
+	ledger.SeedForTest(entry)
 }

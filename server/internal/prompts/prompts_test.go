@@ -82,10 +82,11 @@ func TestFilesEndWithANewline(t *testing.T) {
 	}
 }
 
-// Every template is used: rendered from Go here, or included by another template.
+// Every template is used: rendered from Go or included by another template. Tool-family declarations outside this
+// package may name a template, so the usage scan covers all of internal.
 func TestEveryTemplateIsUsed(t *testing.T) {
 	var src strings.Builder
-	_ = filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
+	_ = filepath.WalkDir("..", func(path string, d fs.DirEntry, err error) error {
 		if err == nil && !d.IsDir() && (strings.HasSuffix(path, ".md") || strings.HasSuffix(path, ".go") && !strings.HasSuffix(path, "_test.go")) {
 			raw, _ := os.ReadFile(path)
 			src.Write(raw)
@@ -206,7 +207,9 @@ func TestSmallPrompts(t *testing.T) {
 		RenderTranslateMailInput("", "S", "T"):  "主题：S\n\nT",
 		RenderCodexInstructions("mem"):          "mem",
 		SnapshotCut():                           "- 快照到此截断；其余用 agents_list、task_list 查；收件箱在 App 里看",
-		MCPBrowserGroupGuidance():               `Browser tools ("browser" group) are available on any ready Mac via persona_tools_search.`,
+		MCPToolGone("kb_get"):                   "kb_get is no longer available in this conversation: it was removed, turned off or is not permitted now. It stays in your tool list until the next compaction. Use persona_tools_search to find what is available.",
+		RenderOpeningSkills(nil):                "",
+		MCPBrowserGroupGuidance():               `Browser tools ("browser" group) are available on any ready Mac or Linux computer via persona_tools_search.`,
 	} {
 		if got != want {
 			t.Errorf("got %q, want %q", got, want)

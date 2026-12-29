@@ -46,6 +46,7 @@ export struct DetachedWindowContent {
   @Local sessionId: string = '';
   @Local title: string = '';
   @Local tab: number = 0;
+  @Local openedAtMs: number = 0;
 
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private floatWindow: NativeFloatWindow = nativeFloatWindow;
@@ -71,6 +72,7 @@ export struct DetachedWindowContent {
       this.sessionId = readLocalString(storage, 'sessionId', '');
       this.title = readLocalString(storage, 'title', tr('persona'));
       this.tab = readLocalNumber(storage, 'tab', 0);
+      this.openedAtMs = readLocalNumber(storage, 'openedAtMs', 0);
     } catch (_) {}
 
     this.reconcileOwnerBinding();
@@ -81,16 +83,46 @@ export struct DetachedWindowContent {
     this.reconcileOwnerBinding();
   }
 
+  @Monitor('floatWindow.syncRevision')
+  onSyncRevisionChanged(): void {
+    if (this.mode !== 'float_pulse') {
+      const res = this.floatWindow.syncHub.reconcileDetachedTarget(this.scope, this.hubId, this.machineId, this.sessionId, false);
+      if (res.action === 'close') {
+        this.ownerModel = undefined; this.boundRow = undefined;
+        this.closeSelfIfStillLive();
+        return;
+      }
+      if (res.targetTitle) {
+        this.title = res.targetTitle;
+      }
+    }
+    this.reconcileOwnerBinding();
+  }
+
+  private closeSelfIfStillLive(): void {
+    this.floatWindow.closeSubWindowIfIdentityMatches(this.activeKind(), {
+      hubId: this.hubId,
+      scope: this.scope,
+      machineId: this.machineId,
+      sessionId: this.sessionId,
+      openedAtMs: this.openedAtMs
+    }).catch(() => {});
+  }
+
   private reconcileOwnerBinding(): void {
     if (this.mode === 'float_pulse') return;
     const kind: DetachedWindowKind = isDetachedWindowKind(this.mode) ? this.mode : 'code';
     const owner = this.floatWindow.resolveOwner(this.scope, this.hubId);
     const row = owner ? this.floatWindow.resolveDetachedRow(kind, this.scope, this.machineId, this.sessionId) : undefined;
+    if (!owner || !row || (kind !== 'screen' && (row.kind !== 'session' || row.machine !== this.machineId ||
+      (row.session || row.id) !== this.sessionId || (!!row.group && row.group !== this.hubId) ||
+      (!!row.manager && row.manager !== this.manager)))) {
+      this.ownerModel = undefined; this.boundRow = undefined;
+      this.closeSelfIfStillLive();
+      return;
+    }
     this.ownerModel = owner;
     this.boundRow = row;
-    if (!owner || !row) {
-      this.floatWindow.closeSubWindow(kind).catch(() => {});
-    }
   }
 
   private detachedKindLabel(): string {
@@ -113,7 +145,7 @@ export struct DetachedWindowContent {
         ? Wire.payload(
             ['profile', 'manager', 'machine', 'session'],
             [
-              this.floatWindow.pulseHubId,
+              this.floatWindow.pulseTopProfile || this.floatWindow.pulseHubId,
               this.floatWindow.pulseTopManager,
               this.floatWindow.pulseTopMachine,
               this.floatWindow.pulseTopSession
@@ -220,6 +252,9 @@ export struct DetachedWindowContent {
           this.pulsePill(this.floatWindow.pulseNeedsYou, tr('needs_you'), Colors.needs, Colors.needsWash, 'float.pulse.needs')
           this.pulsePill(this.floatWindow.pulseWorking, tr('working'), Colors.working, Colors.workingWash, 'float.pulse.working')
           this.pulsePill(this.floatWindow.pulseUnread, tr('agent_group_unread'), Colors.unread, Colors.unreadWash, 'float.pulse.unread')
+          if (this.floatWindow.pulseSwarmCount > 0) {
+            this.pulsePill(this.floatWindow.pulseSwarmCount, tr('swarm_board_title'), Colors.working, Colors.workingWash, 'float.pulse.swarm')
+          }
         }
         .width('100%')
 
@@ -355,6 +390,7 @@ export struct DetachedWindowContent {
           Column() {
             SessionTools({
               model: this.ownerModel, placementFormFactor: 'regular',
+              detachedRow: this.boundRow, detachedScope: this.scope,
               initialTab: this.tab,
               compactHeader: true,
               onOpenLink: (address: string): void => {

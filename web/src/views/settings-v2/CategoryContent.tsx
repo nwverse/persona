@@ -1,11 +1,12 @@
 // Category content renderer for Settings v2 (#23352, #23508, #24153, #28869):
-// Routes all 18 Settings v2 categories and in-place subpages to their pages,
+// Routes all 19 Settings v2 categories and in-place subpages to their pages,
 // each page a chunk of its own behind a PageBoundary and Suspense.
 import { Suspense, type ReactNode } from "react";
 import type { SettingsV2Route } from "../../lib/settings/compat-routes";
 import type { IntegrationsRoute, IntegrationView } from "../../lib/settings-href";
 import { Loading } from "../../ui/atoms";
 import { PageBoundary } from "../PageBoundary";
+import { SettingsAdvancedReveal } from "../settings/SettingsParts";
 import type { ModelsPage } from "../settings/models-pages";
 import type { SettingsSection } from "../settings/nav";
 import {
@@ -28,6 +29,7 @@ import {
   RepositoriesPage,
   ShortcutSettings,
   SkillsPage,
+  backgroundAiPageNode,
 } from "./category-pages";
 import type { V2CategoryId } from "./registry";
 
@@ -58,6 +60,7 @@ export interface CategoryContentProps {
   manager: string | undefined;
   linkedManager: string | undefined;
   search: string;
+  revealAdvanced?: boolean;
   phone: boolean;
   integration: IntegrationsRoute | undefined;
   integrationsSplit: boolean;
@@ -67,6 +70,7 @@ export interface CategoryContentProps {
   onGoBack: () => void;
   onPageWide: (wide: boolean) => void;
   onOpenSettingsUrl: (url: string, owner?: string) => void;
+  onAssistantProfile?: (manager: string, profile: Record<string, unknown>) => void;
 }
 
 function CategoryPage({
@@ -88,6 +92,7 @@ function CategoryPage({
   onGoBack,
   onPageWide,
   onOpenSettingsUrl,
+  onAssistantProfile,
 }: CategoryContentProps) {
   const navigateForAssistant: CategoryContentProps["onNavigate"] = (cat, opts) =>
     onNavigate(cat, { ...opts, manager: linkedManager });
@@ -114,7 +119,18 @@ function CategoryPage({
     case "shortcuts":
       return <ShortcutSettings />;
     case "assistant":
-      return <AssistantPage manager={linkedManager} onIntegrations={() => navigateForAssistant("integrations")} />;
+      return (
+        <AssistantPage
+          manager={linkedManager}
+          phone={phone}
+          onIntegrations={() => navigateForAssistant("integrations")}
+          onNavigate={(cat, opts) =>
+            cat === "models" || cat === "integrations" || cat === "safety" || cat === "automation"
+              ? navigateForAssistant(cat, opts)
+              : onNavigate(cat, opts)
+          }
+        />
+      );
     case "memory":
       return (
         <MemoryPage
@@ -131,10 +147,13 @@ function CategoryPage({
           manager={linkedManager}
           onTriageModel={() => navigateForAssistant("models", { sub: "agent.triage", view: "uses" })}
           onOpenAdmission={() => navigateForAssistant("automation", { sub: "admission" })}
+          onAssistantProfile={onAssistantProfile}
         />
       );
     case "safety":
       return <PermissionsPage manager={linkedManager} />;
+    case "background-ai":
+      return backgroundAiPageNode();
     case "models":
       return (
         <ModelsPageV2
@@ -143,6 +162,8 @@ function CategoryPage({
           linkedManager={linkedManager}
           purpose={sub}
           onNavigate={navigateForAssistant}
+          onOpenIntegration={onOpenIntegration}
+          onAssistantProfile={onAssistantProfile}
         />
       );
     case "agents":
@@ -154,6 +175,7 @@ function CategoryPage({
         <SkillsPage
           manager={linkedManager}
           onOpenWriteBoundary={() => navigateForAssistant("safety", { anchor: "assistant-write-boundary" })}
+          onOpenIntegration={onOpenIntegration}
         />
       );
     case "integrations":
@@ -181,7 +203,7 @@ function CategoryPage({
         />
       );
     case "labs":
-      return <LabsPage />;
+      return <LabsPage onNavigate={onNavigate} />;
     default:
       return null;
   }
@@ -190,8 +212,10 @@ function CategoryPage({
 export function CategoryContent(props: CategoryContentProps) {
   const page = props.category === "automation" && props.isAdmissionSubpage ? "admission" : props.category;
   return (
-    <Lazy page={`settings-${page}`}>
-      <CategoryPage {...props} />
-    </Lazy>
+    <SettingsAdvancedReveal.Provider value={props.revealAdvanced ?? false}>
+      <Lazy page={`settings-${page}`}>
+        <CategoryPage {...props} />
+      </Lazy>
+    </SettingsAdvancedReveal.Provider>
   );
 }

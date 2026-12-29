@@ -31,6 +31,7 @@ import persona.core.contracts.api.AssistantPagesFeature
 import persona.core.contracts.api.AssistantRepository
 import persona.core.contracts.api.BackgroundSupervisor
 import persona.core.contracts.api.HubManagers
+import persona.core.contracts.api.MemoryDreamProposal
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PhIcon
 import persona.core.designsystem.icons.PersonaIcons
@@ -105,15 +106,29 @@ private fun AssistantSettingsDetails(
     // The outbox that binds the main conversation: told when a move clears it.
     val sender by rememberUpdatedState(LocalAssistantHost.current?.mainSender)
     val controller = remember(management, conversations) {
-        AssistantSettingsState(management.settingsApi(), StoredTimezoneChoice(context), mainChanged = { sender?.mainChanged() },
-            recentTaskChatsChanged = { conversations?.recentTaskChatsUpdater() ?: { _ -> } }) { moved() }
+        AssistantSettingsState(
+            management.settingsApi(),
+            StoredTimezoneChoice(context),
+            mainChanged = { sender?.mainChanged() },
+            recentTaskChatsChanged = { conversations?.recentTaskChatsUpdater() ?: { _ -> } },
+            onMoved = { moved() },
+            conversationTitles = {
+                conversations?.assistant?.value?.conversations
+                    ?.filter { !it.deleted && !it.archived && it.title.isNotBlank() }
+                    ?.associate { it.sessionId to it.title.trim() }
+                    .orEmpty()
+            },
+        )
     }
     val state by controller.state.collectAsStateWithLifecycle()
     val capabilitiesController = remember(management, owner) {
         SkillsCapabilitiesController(management.skillsCapabilitiesApi(), owner)
     }
     val capabilitiesState by capabilitiesController.state.collectAsStateWithLifecycle()
-    val dreamModel = remember(management) { MemoryDreamFeedbackModel(management) }
+    val dreamGroup = LocalManagerGroup.current
+    val dreamModel = remember(management, owner, dreamGroup) {
+        MemoryDreamFeedbackModel(management).also { it.bindScope("$owner|${dreamGroup.orEmpty()}") }
+    }
     val dreamFeedback by dreamModel.state.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val feedback = LocalAppFeedback.current
@@ -175,8 +190,10 @@ private fun AssistantSettingsDetails(
         }
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val dreamGroup = LocalManagerGroup.current
     val memoryDreamsVisible = part == SettingsPart.Memory || part == SettingsPart.MemoryDreamHistory || part == SettingsPart.MemoryDreamRun
+    LaunchedEffect(dreamModel, memoryDreamsVisible) {
+        dreamModel.setVisible(memoryDreamsVisible)
+    }
     LaunchedEffect(dreamModel, lifecycle, memoryDreamsVisible) {
         if (memoryDreamsVisible) lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { dreamModel.watch() }
     }
@@ -261,6 +278,7 @@ private fun AssistantSettingsDetails(
             scope.launch { val _ = controller.setAcceptLandingGuard(guard, on, expectedOwner = owner) }
         },
         onWorkspacePreference = { pref -> scope.launch { val _ = controller.setTaskWorkspacePreference(pref) } },
+        onReplyWakeDefault = { mode -> scope.launch { val _ = controller.setAgentReplyWakeDefault(mode) } },
         onTaskLessons = { on -> scope.launch { val _ = controller.setTaskLessons(on, expectedOwner = owner) } },
         onAgentTasks = { on -> scope.launch { val _ = controller.setAgentTasks(on) } },
         onWaitUntil = { on -> scope.launch { val _ = controller.setWaitUntil(on) } },
@@ -318,7 +336,11 @@ private fun AssistantSettingsDetails(
             onRefreshDreams = { scope.launch { dreamModel.load() } },
             onOpenDreamHistory = { part = SettingsPart.MemoryDreamHistory },
             onOpenDreamRun = { openDreamRun(it, fromHistory = false) },
-            onOpen = { memoryName = it; part = SettingsPart.MemoryFile })
+            onOpen = { memoryName = it; part = SettingsPart.MemoryFile },
+            proposalPolicy = dreamModel.policy,
+            onApproveProposal = { proposal -> scope.launch { dreamModel.approve(proposal.id.raw, expected = proposal) } },
+            onRejectProposal = { proposal -> scope.launch { dreamModel.reject(proposal.id.raw, expected = proposal) } },
+            onOpenProposalSource = { openMemoryDreamConversation(it, dreamGroup, onOpenConversation) })
         SettingsPart.MemoryFile -> MemoryFilePart(shown, memoryName, preview, onBack = { part = SettingsPart.Memory },
             onSave = controller::saveMemory,
             onDelete = { name -> if (controller.deleteMemory(name)) part = SettingsPart.Memory })
@@ -568,9 +590,16 @@ private fun SettingsHome(
             }))
         }
         if (config != null) {
+            val unifiedTier = config.effectivePermissionTier
             item("default-permission") {
-                AssistantDefaultPermission(config.defaultPermissionMode ?: "default", ready,
-                    state.permissionSupported && config.manager == owner, permission)
+                AssistantDefaultPermission(
+                    mode = config.defaultPermissionMode ?: "default",
+                    enabled = ready,
+                    supported = state.permissionSupported && config.manager == owner,
+                    onPick = permission,
+                    unifiedTier = unifiedTier,
+                    onOpenPermissions = onStandingAuthorizations,
+                )
             }
             item("where") { JSectionHeader(stringResource(R.string.assistant_settings_where_header)) }
             rows("where", listOf(
@@ -712,9 +741,22 @@ private fun SettingsHome(
             // #4927 / #5084 / #16475 / #18766: task follow-up (main supervises own tasks, orchestration policy, automatic supervision mode, background supervisor model).
             val supervisionMode = config.effectiveSupervisionMode
             val policy = config.effectiveOrchestrationPolicy
-            if (config.mainSupervisesOwnTasks != null || supervisionMode != null || policy != null) {
+            val showOrchestrationRow = unifiedTier != null || policy != null
+            if (config.mainSupervisesOwnTasks != null || supervisionMode != null || showOrchestrationRow) {
                 item("supervise") { JSectionHeader(stringResource(R.string.assistant_settings_supervise_header)) }
-                if (policy != null) {
+                if (unifiedTier != null) {
+                    item("orchestration-policy") {
+                        val slims = PromptSlimSwitch.entries.mapNotNull { switch -> switch.value(config)?.let { switch to it } }
+                        AssistantOrchestrationPolicyManagedCard(
+                            unifiedTier = unifiedTier,
+                            autonomous = policy == OrchestrationPolicy.Autonomous || unifiedTier == persona.core.contracts.api.PermissionTier.FullAccess,
+                            enabled = ownerReady,
+                            onOpenPermissions = onStandingAuthorizations,
+                            slims = slims,
+                            onSlim = promptSlim,
+                        )
+                    }
+                } else if (policy != null) {
                     item("orchestration-policy") {
                         // The prompt slimming switches the hub reports sit inside the card; read-only where Autonomous turned them on.
                         val slims = PromptSlimSwitch.entries.mapNotNull { switch -> switch.value(config)?.let { switch to it } }
@@ -763,7 +805,7 @@ private fun SettingsHome(
                             leadingIcon = PersonaIcons.model, enabled = ready, titleLines = 2, onClick = supervisorModel)
                     }
                 }
-                if (policy != null && superviseRows.isNotEmpty()) {
+                if (showOrchestrationRow && superviseRows.isNotEmpty()) {
                     item("orchestration-policy-spacer") { Spacer(Modifier.height(Tokens.Space.s)) }
                 }
                 rows("supervise", superviseRows)
@@ -808,6 +850,7 @@ private fun SettingsHome(
                 config = config,
                 busy = state.busy,
                 onToggle = parkWatchAutoApprove,
+                onOpenPermissions = onStandingAuthorizations,
             )
             autoCompactEntrySection(
                 config = config,
@@ -943,6 +986,10 @@ private fun MemoryPart(
     state: AssistantSettingsUiState, machine: Machine?, machineName: String, owner: String,
     dreamFeedback: MemoryDreamFeedbackState, onBack: () -> Unit, onRefresh: () -> Unit, onMemoryDreaming: (Boolean) -> Unit,
     onRefreshDreams: () -> Unit, onOpenDreamHistory: () -> Unit, onOpenDreamRun: (String) -> Unit, onOpen: (String) -> Unit,
+    proposalPolicy: MemoryDreamProposalPolicy = MemoryDreamProposalPolicy(),
+    onApproveProposal: (MemoryDreamProposal) -> Unit = {},
+    onRejectProposal: (MemoryDreamProposal) -> Unit = {},
+    onOpenProposalSource: (persona.core.navigation.HubPage.Conversation) -> Unit = {},
 ) {
     val memory = state.memory
     val entries = memory.entries.orEmpty()
@@ -979,6 +1026,15 @@ private fun MemoryPart(
             item("memory-dreaming-caption") {
                 Caption(stringResource(R.string.assistant_settings_memory_dreaming_footer))
             }
+        }
+        if (dreamFeedback.showsProposals) item("memory-dream-proposals") {
+            MemoryDreamProposalsSection(
+                state = dreamFeedback,
+                policy = proposalPolicy,
+                onApprove = { onApproveProposal(it) },
+                onCancel = { onRejectProposal(it) },
+                onOpenSource = onOpenProposalSource,
+            )
         }
         memoryDreamOverview(dreamFeedback, onRefreshDreams, onOpenDreamHistory, onOpenDreamRun)
         if (memory.failed) item("failed") {

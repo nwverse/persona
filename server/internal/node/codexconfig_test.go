@@ -1,3 +1,5 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
@@ -6,72 +8,13 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodel"
 )
 
-const sampleCodexConfig = `# my codex
-model = "gpt-old"   # the default one
-model_reasoning_effort = 'high'
-hide_agent_reasoning = false
-notify = ["a", "b"]
-
-[model_providers.example]
-name = "example"
-model = "not-top-level"
-
-[projects."/home/me/code"]
-trust_level = "trusted"
-`
-
 // Only top-level strings and bools are read; a key of the same name inside a table is not the setting.
-func TestCodexTopLevel(t *testing.T) {
-	v := tomlTopLevel(sampleCodexConfig)
-	if v["model"] != "gpt-old" || v["model_reasoning_effort"] != "high" || v["hide_agent_reasoning"] != false {
-		t.Fatalf("%v", v)
-	}
-	if _, ok := v["notify"]; ok {
-		t.Fatal("an array is not a setting we read")
-	}
-}
-
 // Setting replaces the line in place, adding goes before the first table, removing drops the line; everything else
 // in the file stays byte for byte.
-func TestCodexSetKeepsTheRest(t *testing.T) {
-	got := tomlSet(sampleCodexConfig, "model", "gpt-5.5")
-	want := `# my codex
-model = "gpt-5.5"
-model_reasoning_effort = 'high'
-hide_agent_reasoning = false
-notify = ["a", "b"]
-
-[model_providers.example]
-name = "example"
-model = "not-top-level"
-
-[projects."/home/me/code"]
-trust_level = "trusted"
-`
-	if got != want {
-		t.Fatalf("replace:\n%s", got)
-	}
-	got = tomlSet(sampleCodexConfig, "sandbox_mode", "workspace-write")
-	if want := `notify = ["a", "b"]
-sandbox_mode = "workspace-write"
-
-[model_providers.example]`; !strings.Contains(got, want) {
-		t.Fatalf("add:\n%s", got)
-	}
-	got = tomlSet(sampleCodexConfig, "hide_agent_reasoning", nil)
-	if strings.Contains(got, "hide_agent_reasoning") || !strings.Contains(got, "model_reasoning_effort = 'high'\nnotify") {
-		t.Fatalf("remove:\n%s", got)
-	}
-	if got := tomlSet("", "model", `a "quoted" one`); got != "model = \"a \\\"quoted\\\" one\"\n" {
-		t.Fatalf("empty file: %q", got)
-	}
-	if v := tomlTopLevel(tomlSet("", "model", `a "quoted" one`)); v["model"] != `a "quoted" one` {
-		t.Fatalf("round trip: %v", v)
-	}
-}
-
 // End to end on a node: reading, writing a value, rejecting one not in the list, and the file's other lines kept.
 func TestCodexSettingsOnTheNode(t *testing.T) {
 	home := t.TempDir()
@@ -227,95 +170,7 @@ func TestCodexModelValidationAndDynamicOptions(t *testing.T) {
 	if err := n.setCodexSetting("model", ""); err != nil {
 		t.Fatalf("clear invalid model failed: %v", err)
 	}
-	if got := readCodexConfigRawModel(codexDir); got != "" {
+	if got := codexmodel.ReadConfigRawModel(codexDir); got != "" {
 		t.Fatalf("expected model cleared from config.toml, got %q", got)
-	}
-}
-
-func TestCodexEffortReconciliationAndLocalDefault(t *testing.T) {
-	home := t.TempDir()
-	codexDir := filepath.Join(home, ".codex")
-	if err := os.MkdirAll(codexDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	cache := `{"models":[
-		{"slug":"gpt-5.5","display_name":"GPT-5.5","visibility":"list","default_reasoning_level":"medium","supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"high"}]},
-		{"slug":"gpt-6.2-sol","display_name":"GPT-6.2 Sol","visibility":"list","default_reasoning_level":"high","supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}]}
-	]}`
-	if err := os.WriteFile(filepath.Join(codexDir, "models_cache.json"), []byte(cache), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cfg := "model = \"gpt-6.2-sol\"\nmodel_reasoning_effort = \"low\"\n"
-	if err := os.WriteFile(filepath.Join(codexDir, "config.toml"), []byte(cfg), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	models := readCodexHomeModels(codexDir)
-	if len(models) != 2 || models[0].Default || !models[1].Default || models[1].DefaultEffort != "low" {
-		t.Fatalf("expected config.toml model_reasoning_effort to reconcile cache default effort, got %+v", models)
-	}
-
-	local := codexLocalDefault(codexDir, nil)
-	if local == nil || local.Model != "gpt-6.2-sol" || local.ModelName != "GPT-6.2 Sol" || local.Effort != "low" ||
-		local.OriginFile != "~/.codex/config.toml" || local.SettingsTarget != "codex" || local.Warning != "" {
-		t.Fatalf("unexpected codex local default: %+v", local)
-	}
-
-	// Unsupported config.toml effort falls back to model's supported default instead of advertising invalid effort.
-	cfgUnsupported := "model = \"gpt-6.2-sol\"\nmodel_reasoning_effort = \"medium\"\n"
-	if err := os.WriteFile(filepath.Join(codexDir, "config.toml"), []byte(cfgUnsupported), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	models = readCodexHomeModels(codexDir)
-	if models[1].DefaultEffort != "high" {
-		t.Fatalf("expected unsupported effort to keep model default high, got %+v", models[1])
-	}
-
-	// Invalid model in config.toml surfaces IgnoredModel, SuggestedModel, and Warning in LocalCLIDefault.
-	if err := os.WriteFile(filepath.Join(codexDir, "config.toml"), []byte("model = \"GPT-6.2 Sol\"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	broken := codexLocalDefault(codexDir, nil)
-	if broken == nil || broken.IgnoredModel != "GPT-6.2 Sol" || broken.SuggestedModel != "gpt-6.2-sol" ||
-		!strings.Contains(broken.Warning, "gpt-6.2-sol") || broken.OriginFile != "~/.codex/config.toml" {
-		t.Fatalf("unexpected broken codex local default: %+v", broken)
-	}
-}
-
-func TestCodexTopLevelAndSetRespectMultilineValues(t *testing.T) {
-	in := "instructions = \"\"\"\n[not_a_table]\nmodel = \"inside-string\"\n\"\"\"\nmodel = \"gpt-old\"\n\n[profiles.fast]\nmodel = \"table-model\"\n"
-	vals := tomlTopLevel(in)
-	if vals["model"] != "gpt-old" {
-		t.Fatalf("tomlTopLevel misread model across multiline string: %v", vals)
-	}
-	if _, bogus := vals["instructions"]; bogus {
-		t.Fatalf("tomlTopLevel misreported multiline string as scalar: %v", vals)
-	}
-	got := tomlSet(in, "model", "gpt-new")
-	want := "instructions = \"\"\"\n[not_a_table]\nmodel = \"inside-string\"\n\"\"\"\nmodel = \"gpt-new\"\n\n[profiles.fast]\nmodel = \"table-model\"\n"
-	if got != want {
-		t.Fatalf("tomlSet corrupted multiline top-level config:\ngot:\n%s\nwant:\n%s", got, want)
-	}
-
-	mlKey := "model = \"\"\"\ngpt-old\n\"\"\"\nhide_agent_reasoning = false\n"
-	if replaced := tomlSet(mlKey, "model", "gpt-new"); replaced != "model = \"gpt-new\"\nhide_agent_reasoning = false\n" {
-		t.Fatalf("tomlSet replacing multiline value left dangling lines:\n%s", replaced)
-	}
-	if removed := tomlSet(mlKey, "model", nil); removed != "hide_agent_reasoning = false\n" {
-		t.Fatalf("tomlSet removing multiline value left dangling lines:\n%s", removed)
-	}
-
-	// Empty single-line basic/literal strings remain valid scalars while triple-quoted strings do not.
-	if v, ok := tomlScalar(`""`); !ok || v != "" {
-		t.Fatalf("empty basic string scalar = (%v, %v)", v, ok)
-	}
-	if v, ok := tomlScalar(`''`); !ok || v != "" {
-		t.Fatalf("empty literal string scalar = (%v, %v)", v, ok)
-	}
-	if v, ok := tomlScalar(`"""hello"""`); ok {
-		t.Fatalf("triple basic string parsed as scalar %v", v)
-	}
-	if v, ok := tomlScalar(`'''hello'''`); ok {
-		t.Fatalf("triple literal string parsed as scalar %v", v)
 	}
 }

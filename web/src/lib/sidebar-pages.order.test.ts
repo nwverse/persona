@@ -3,9 +3,8 @@
 // extension disabled. Reordering the others keeps its saved place, so switched back on it is where the user put it; a page
 // that appears for the first time still lands where it would by default. A move is one change for the hub.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  arrangePages, getSidebarPrefs, keepAbsent, onSidebarPrefsSaved, ordered, placePage, resetSidebarPrefs, setPageOrder, setPageShown, undoSidebarReset, type SidebarPrefs,
-} from "./sidebar-pages";
+import { arrangePages, getSidebarPrefs, keepAbsent, onSidebarPrefsSaved, ordered, placePage, resetSidebarPrefs, setPageShown, undoSidebarReset, type SidebarPrefs } from "./sidebar-pages";
+import { setPageOrder } from "./sidebar-page-more";
 
 /** The pages there are by default, in the default order, with the health module on or off. */
 const DEFAULT_WITH_HEALTH = ["home", "inbox", "health", "todos", "routines", "kb", "settings"];
@@ -63,8 +62,8 @@ describe("a page switched off and on again", () => {
     expect(getSidebarPrefs().order).toEqual(["kb", "health", "home", "inbox", "todos", "routines", "settings"]);
     const back = arrangePages(DEFAULT_WITH_HEALTH.map((k) => ({ k })), getSidebarPrefs());
     expect(back.keys).toEqual(["kb", "health", "home", "inbox", "todos", "routines", "settings"]);
-    // Health still under More, as the user left it (Knowledge and Settings wait there by default)
-    expect(back.more.map((p) => p.k)).toEqual(["kb", "health", "routines", "settings"]);
+    // All built-in pages wait under More until explicitly shown (TOP_PAGES is empty since #44362)
+    expect(back.more.map((p) => p.k)).toEqual(["kb", "health", "home", "inbox", "todos", "routines", "settings"]);
   });
 
   it("lands a page that appears for the first time where it would by default, the user's order kept", () => {

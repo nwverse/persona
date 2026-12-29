@@ -36,6 +36,9 @@ import SwiftUI
     }
     /// The Tab Bar layout (#24480, `NavigationLayout.tabs`): the places lie along the foot, a tap switches them and the
     /// strip pages between them in the bar's order (`slot(for:)`). Off, the shell is the Separate layout's strip as it was.
+    var phoneChats = false
+    var phoneEditorOpen = false
+    var editingBar = false
     var tabBar = false {
         didSet {
             guard tabBar != oldValue else { return }
@@ -101,7 +104,7 @@ import SwiftUI
         if pinShown == key, pinDepth > 0 { pinBackToRoot += 1 }
         moreShown = false
         pinShown = key
-        pager.slide(to: slot)
+        pager.slide(to: slot, animated: !phoneChats)
     }
     /// How deep the More tab's own stack is: 0 at its cards, where the tab bar shows (#24480).
     var moreDepth = 0
@@ -145,7 +148,8 @@ import SwiftUI
         agentsBuilt = page == 1
         assistantBuilt = page == 0
         pager.slide(to: page, animated: false)
-        pager.settled = { [unowned self] slot in
+        pager.settled = { [weak self] slot in
+            guard let self else { return }
             // The slots after the last page are the pins and More, which are not pages: a drag that settles on one
             // shows it instead of selecting a page (#25697, #24480's third batch).
             if slot == moreSlot {
@@ -160,7 +164,8 @@ import SwiftUI
                 select(self.page(atSlot: slot))
             }
         }
-        pager.began = { [unowned self] in
+        pager.began = { [weak self] in
+            guard let self else { return }
             agentsBuilt = true; assistantBuilt = true
             // The pages, not the slots: in the Tab Bar layout the last slot is More, which is not a page (#25697).
             if placeCount > 2 { messagesBuilt = true }
@@ -168,7 +173,13 @@ import SwiftUI
     }
 
     /// The page in front, with the root of the page in front (pushed pages swipe back instead of opening the drawer).
-    var atRoot: Bool { page == 2 ? messagesAtRoot : page == 1 ? workAtRoot : chatAtRoot }
+    var atRoot: Bool {
+        if phoneChats {
+            if moreShown { return moreDepth == 0 && !editingBar }
+            if pinShown != nil { return pinDepth == 0 }
+        }
+        return page == 2 ? messagesAtRoot : page == 1 ? workAtRoot : chatAtRoot
+    }
 
     func setPageCount(_ count: Int) {
         placeCount = max(1, count)
@@ -204,14 +215,14 @@ import SwiftUI
     func showMore() {
         pinShown = nil
         if moreShown, moreDepth > 0 { moreBackToRoot += 1 } else { moreShown = true }
-        if let moreSlot { pager.slide(to: moreSlot) }
+        if let moreSlot { pager.slide(to: moreSlot, animated: !phoneChats) }
     }
 
     /// Away from More, back to the place the strip rests on.
     func leaveMore() {
         guard moreShown else { return }
         moreShown = false
-        pager.slide(to: slot(for: page))
+        pager.slide(to: slot(for: page), animated: !phoneChats)
     }
 
     /// Away from More and out of the stack it had open: what a space's place does as it hands its first message over
@@ -286,18 +297,30 @@ import SwiftUI
             ShellTrace.shared.note("select \(p)")
             #endif
         }
-        pager.slide(to: slot(for: p), animated: animated && routed)
+        pager.slide(to: slot(for: p), animated: animated && routed && !phoneChats)
         routed = true
         let tab = Self.tab(for: p)
         if let model, model.selectedTab != tab { model.selectedTab = tab }
     }
 
+    /// More and pinned tabs sit in front without changing `AppModel.selectedTab`; same-tab routes still need to leave them (#39284).
+    var isCoveringTab: Bool { moreShown || pinShown != nil }
+
     /// Routes that are not one of the primary strip pages land on Assistant (the inbox) or in the sheet (Settings),
     /// and the tab goes back to the page in front.
+    /// Keep a direct route out of a covered tab separate from a person's tap on an existing destination.
+    func pick(_ choice: ShellTabChoice) {
+        Keyboard.dismiss()
+        if case .page(1) = choice { model?.selectHomeTab(.chats) }
+        if case .page(0) = choice, !chatAtRoot { model?.assistantReveal += 1 }
+        choice.apply(to: self)
+    }
+
     func route(_ t: AppTab, in model: AppModel) {
         #if DEBUG
         ShellTrace.shared.note("route \(t)")
         #endif
+        if phoneChats && drawer.isOut { drawer.close() }
         switch t {
         case .assistant: select(0)
         case .chats: select(1)

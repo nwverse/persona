@@ -3,9 +3,10 @@
 // Clicking opens a compact sidebar-flush upward popover (`UsagePopover` in the lazy chunk), keeping chat unobstructed.
 import { Fragment, useRef, useState, type ReactNode } from "react";
 import { t as tr } from "../i18n";
+import { countUse } from "../lib/ui-placement-activation";
 import { markId } from "../lib/agent-kind";
 import { useSidebarUsageMode, useUsageAlertAt } from "../lib/sidebar-usage";
-import { canonicalUsageProvider, isBalanceAccount, isHistoricalCodexReading, liveAccounts, protectReserve, remainingPercent, remainingTone, selectSidebarUsageItems, sidebarUsageNeedsAttention, sidebarWindowTitle, sourceNames, tightestRemaining, usedPercent, usePinnedUsageAccounts, useUsagePercentScale, useUsageWindows, type RemainingTone, type UnconnectedProvider, type UsageAccount, type UsageWindow } from "../lib/usage-windows";
+import { canonicalUsageProvider, displayUsageAccounts, isBalanceAccount, isHistoricalCodexReading, liveAccounts, protectReserve, remainingPercent, remainingTone, selectSidebarUsageItems, sidebarUsageNeedsAttention, sidebarWindowTitle, sourceNames, tightestRemaining, usedPercent, usePinnedUsageAccounts, useUsagePercentScale, useUsageWindows, type UnconnectedProvider, type UsageAccount, type UsageWindow } from "../lib/usage-windows";
 import { AgentMark } from "../ui/AgentMark";
 import { cx } from "../ui/atoms";
 import { Icon } from "../ui/icons";
@@ -13,17 +14,19 @@ import { useEscapeClose } from "../ui/overlay";
 import { lazyDialog } from "./LazyOverlay";
 import type { RootOverlayProps } from "./shell/root-overlays";
 import type { SidebarUsageVariant } from "./sidebar-placements";
+import { USAGE_TONE_BG as TONE_BG, USAGE_TONE_TEXT as TONE_TEXT, UsageStripRingVisual } from "./UsageRing";
+export { TONE_BG, TONE_TEXT };
+
+function StripRing(props: Parameters<typeof UsageStripRingVisual>[0]) {
+  return UsageStripRingVisual(props);
+}
 import { UsageUnconnectedLoader } from "./UsageUnconnectedLoader";
 
 const UsagePopover = lazyDialog<RootOverlayProps<"core/shell.usage-popover"> & { open: boolean; onClose: () => void }>(
   () => import("./UsagePopover").then((m) => m.UsagePopover),
 );
 
-const clamp = (p: number) => Math.min(100, Math.max(0, p));
 const shown = (p: number) => `${Math.round(p)}%`;
-const RING_MASK = "radial-gradient(farthest-side, transparent calc(100% - 2.3px), #000 calc(100% - 1.9px))";
-export const TONE_BG: Record<RemainingTone, string> = { green: "bg-green", orange: "bg-orange", red: "bg-red" };
-export const TONE_TEXT: Record<RemainingTone, string> = { green: "text-green", orange: "text-orange", red: "text-red" };
 const ITEM_NAME = "min-w-0 flex-1 truncate text-submeta text-ink-2";
 const ITEM_VALUE = "shrink-0 whitespace-nowrap text-submeta tabular-nums";
 
@@ -49,62 +52,23 @@ function collisionLabel(account: UsageAccount, w?: UsageWindow): string {
   return (stripped || raw).slice(0, 4);
 }
 
-/** Inline circular ring with embedded provider/model mark for the single-row sidebar strip (#19559, #20073). */
-function StripRing({
-  value,
-  tone,
-  stale,
-  label,
-  agent,
-  markLabel,
-  compact,
-}: {
-  value?: number;
-  tone?: RemainingTone;
-  stale?: boolean;
-  label?: string;
-  agent?: string;
-  markLabel?: string;
-  compact?: boolean;
-}) {
-  if (value === undefined || !tone) {
-    return <span className="inline-block h-4 w-4 shrink-0 rounded-full border border-dashed border-ink-3" aria-hidden="true" />;
-  }
-  const v = clamp(value);
-  const size = compact ? 18 : 22;
-  const track = v === 0 && tone === "red" && !stale ? "color-mix(in srgb, var(--red) 35%, transparent)" : "var(--line-strong)";
-  return (
-    <span
-      role="progressbar"
-      aria-label={label}
-      aria-valuemin={0}
-      aria-valuemax={100}
-      aria-valuenow={Math.round(v)}
-      data-usage-ring
-      data-tone={tone}
-      className={cx("relative inline-flex shrink-0 items-center justify-center", stale && "opacity-60")}
-      style={{ width: size, height: size }}
-    >
-      <span
-        aria-hidden="true"
-        className={cx("pointer-events-none absolute inset-0 rounded-full", stale ? "text-ink-3" : TONE_TEXT[tone])}
-        style={{ background: `conic-gradient(currentColor ${v}%, ${track} 0)`, WebkitMaskImage: RING_MASK, maskImage: RING_MASK }}
-      />
-      <AgentMark agent={agent} label={markLabel} size={compact ? 9 : 11} decorative className="text-ink" />
-    </span>
-  );
-}
-
 const EMPTY_UNCONNECTED: readonly UnconnectedProvider[] = [];
 
 /** Adaptive bottom usage strip (#19559, #20073, #21634); unconnected items render only when no live, notice, or historical rows exist. */
-export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now = Date.now(), attentionOnly = false, variant = "summary" }: { accounts: UsageAccount[]; unconnected?: readonly UnconnectedProvider[]; now?: number; attentionOnly?: boolean; variant?: SidebarUsageVariant }) {
-  const [open, setOpen] = useState(false);
+export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now: fixed, attentionOnly = false, variant = "summary" }: { accounts: UsageAccount[]; unconnected?: readonly UnconnectedProvider[]; now?: number; attentionOnly?: boolean; variant?: SidebarUsageVariant }) {
+  const [open, setOpenState] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const setOpen = (next: boolean | ((cur: boolean) => boolean)) => {
+    setOpenState((cur) => {
+      const value = typeof next === "function" ? next(cur) : next;
+      if (!cur && value) countUse("core/navigation.sidebar-usage");
+      return value;
+    });
+  };
   useEscapeClose(open, () => setOpen(false));
   const pinnedIds = usePinnedUsageAccounts();
   const percentScale = useUsagePercentScale();
-  const live = liveAccounts(accounts, now);
+  const live = displayUsageAccounts(accounts, fixed);
   const { items } = selectSidebarUsageItems(live, pinnedIds, attentionOnly);
   const notices = live.filter((a) => !isBalanceAccount(a) && a.windows.length === 0 && Boolean(a.notice?.trim() || a.headline?.trim())).slice(0, 2);
 
@@ -121,6 +85,8 @@ export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now = Dat
   const totalCount = items.length + notices.length;
   const dense = totalCount >= 3;
   const compact = totalCount >= 4;
+  // A stale sign-in needs room for the explanation alongside a live account.
+  const wrap = dense || notices.some((a) => a.stale && a.hide_stale_windows);
 
   // Count resolved mark IDs across items so identical icons in dense mode receive a compact disambiguating tag.
   const markCounts = new Map<string, number>();
@@ -201,15 +167,26 @@ export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now = Dat
       `n:${a.id}`,
       <span
         data-usage-notice-strip={a.id}
-        className={cx("flex min-w-0 items-center gap-1.5 overflow-hidden", dense ? "basis-full" : "flex-1")}
+        className={cx("flex min-w-0 items-center gap-1.5 overflow-hidden", wrap ? "basis-full" : "flex-1")}
         title={`${a.name} · ${text}`}
       >
         <span className={cx("h-2 w-2 shrink-0 rounded-full bg-orange", a.stale && "opacity-60")} aria-hidden="true" />
-        <span className="min-w-0 truncate text-submeta text-ink-2">{a.name}</span>
-        <span className="min-w-0 flex-1 truncate text-submeta text-ink-3">{text}</span>
+        <span className={cx("min-w-0 truncate text-submeta text-ink-2", wrap && "max-w-1/2")}>{a.name}</span>
+        <span className={cx("min-w-0 flex-1 text-submeta text-ink-3", !wrap && "truncate")}>{text}</span>
       </span>,
     ]);
   }
+
+  const popoverProps = {
+    open,
+    accounts: live,
+    now: fixed,
+    unconnected,
+    anchor: triggerRef.current,
+    fitAnchor: true,
+    onClose: () => setOpen(false),
+  } satisfies Parameters<typeof import("./UsagePopover").UsagePopover>[0];
+  const popover = <UsagePopover {...popoverProps} />;
 
   if (variant === "compact" || variant === "icon") {
     const primary = items[0];
@@ -320,7 +297,7 @@ export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now = Dat
         data-usage-variant={variant}
         data-ui-placement="core/navigation.sidebar-usage"
       >
-        <UsagePopover open={open} accounts={live} unconnected={unconnected} anchor={triggerRef.current} fitAnchor onClose={() => setOpen(false)} />
+        {popover}
         <button
           ref={triggerRef}
           type="button"
@@ -352,7 +329,7 @@ export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now = Dat
 
   return (
     <div className="relative shrink-0 px-2.5 pb-2 pt-1" data-usage-bars data-ui-placement="core/navigation.sidebar-usage">
-      <UsagePopover open={open} accounts={live} unconnected={unconnected} anchor={triggerRef.current} fitAnchor onClose={() => setOpen(false)} />
+      {popover}
       <button
         ref={triggerRef}
         type="button"
@@ -365,7 +342,7 @@ export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now = Dat
         title={unconnectedTip ?? tr("usage.title")}
         className={cx(
           "touch-hit flex w-full items-center rounded-control text-left shadow-hairline transition-colors hover:bg-hover",
-          dense
+          wrap
             ? cx("flex-wrap gap-x-2 gap-y-1", compact ? "px-1.5 py-1.5" : "px-2 py-1")
             : "gap-1.5 px-2 py-1",
           open ? "bg-hover/80 ring-1 ring-accent" : "bg-surface",
@@ -373,7 +350,7 @@ export function UsageBars({ accounts, unconnected = EMPTY_UNCONNECTED, now = Dat
       >
         {entries.map(([key, node], i) => (
           <Fragment key={key}>
-            {i > 0 && !dense && <span className="h-3 w-px shrink-0 bg-line" aria-hidden="true" />}
+            {i > 0 && !wrap && <span className="h-3 w-px shrink-0 bg-line" aria-hidden="true" />}
             {node}
           </Fragment>
         ))}

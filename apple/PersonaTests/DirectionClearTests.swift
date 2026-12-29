@@ -117,7 +117,8 @@ struct DirectionClearTests {
         #expect(action.refusal?.message == "Fixture refusal")
         // Signing in, or picking a signed-in connection, and clearing again fixes it.
         #expect(action.offered && !action.failed && !action.canRetry)
-        #expect(hub.sent("POST", clear).count == 1 && hub.sent("GET", segments).count == 1 && refreshed == 0)
+        // One GET in prepare and one fresh epoch GET before POST clear; no post-refusal refresh.
+        #expect(hub.sent("POST", clear).count == 1 && hub.sent("GET", segments).count == 2 && refreshed == 0)
     }
 
     @Test func localExpiryAndCancelNeverTransmitAProof() async throws {
@@ -169,7 +170,7 @@ struct DirectionClearTests {
         #expect(store.items.map(\.id) == [old.id])
         store.showLive("Earlier live reply")
         let frame = #"{"type":"items","machine_id":"computer","session_id":"direction","items":[],"history":"new","from_seq":41,"to_seq":41,"clear_floor_seq":41}"#
-        guard case .items(_, let page, _, _, let span, _, _, _) = ServerEvent.decode(Data(frame.utf8)) else {
+        guard case .items(_, let page, _, _, let span, _, _, _, _) = ServerEvent.decode(Data(frame.utf8)) else {
             Issue.record("Expected a zero-width items frame")
             return
         }

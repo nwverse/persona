@@ -90,7 +90,7 @@ registerHooks({
     if (specifier === '../platform/SessionSnapshotWorker') return { url: 'w33b-stub:snapshot-worker', shortCircuit: true };
     if (context.parentURL?.endsWith('/ClientModel.ets')) {
       const realTargets = [
-        './Wire', './ClientBootstrap', './AssistantView', './DemoRepository', './NavigationContext', './ChatDraftStore',
+        './Wire', './ClientBootstrap', './ClientConnectionObserver', './AssistantView', './DemoRepository', './NavigationContext', './ChatDraftStore',
         './HubRepository', './MutationStore', './TaskRouteCompat', './Compatibility', './InteractionDecision',
         './AgentAttention', './SessionArchive', './SessionRelations',
         '../platform/IndexedArchiveStore', '../platform/HubTransport', '../platform/LocalStore'
@@ -163,29 +163,42 @@ registerHooks({
             async getRdbStore(_ctx, config) {
               if (globalThis.__w33bArchiveFactory) return globalThis.__w33bArchiveFactory(config.name);
               const data = new Map();
+              const runQuery = (sql, args = []) => {
+                let rows = [];
+                if (sql.startsWith('SELECT COALESCE(')) {
+                  rows = [[data.get('profiles') ?? '', data.get('selection_epoch') ?? '0']];
+                } else if (sql === 'SELECT key FROM client_state') {
+                  rows = Array.from(data.keys()).map(k => [k]);
+                } else if (sql.startsWith('SELECT key FROM client_state WHERE key >= ? AND key < ?')) {
+                  rows = Array.from(data.keys()).filter(k => k >= args[0] && k < args[1]).map(k => [k]);
+                } else if (sql.startsWith('SELECT value FROM client_state WHERE key = ?')) {
+                  if (data.has(args[0])) rows = [[data.get(args[0])]];
+                } else if (sql.startsWith('SELECT key FROM client_state WHERE substr(key,1,length(?)) = ?')) {
+                  rows = Array.from(data.entries())
+                    .filter(([k, v]) => k.startsWith(args[0]) && (!args[2] || v.includes(args[2])))
+                    .map(([k]) => [k]);
+                }
+                let idx = -1;
+                return {
+                  goToFirstRow() { if (!rows.length) return false; idx = 0; return true; },
+                  goToNextRow() { if (idx + 1 >= rows.length) return false; idx++; return true; },
+                  getString(i) { return rows[idx]?.[i] ?? ''; },
+                  close() {}
+                };
+              };
               return {
                 async executeSql(sql, args = []) {
                   if (sql.startsWith('CREATE TABLE')) return;
                   if (sql.startsWith('INSERT OR REPLACE INTO client_state')) data.set(args[0], args[1]);
-                  else if (sql.startsWith('DELETE FROM client_state WHERE key = ? AND value = ?')) {
+                  else if (sql.startsWith('INSERT OR IGNORE INTO client_state(key, value) SELECT ?, value FROM client_state WHERE key = ?')) {
+                    if (!data.has(args[0]) && data.has(args[1])) data.set(args[0], data.get(args[1]));
+                  } else if (sql.startsWith('DELETE FROM client_state WHERE key = ? AND value = ?')) {
                     if (data.get(args[0]) === args[1]) data.delete(args[0]);
                   } else if (sql.startsWith('DELETE FROM client_state WHERE key = ?')) data.delete(args[0]);
                 },
                 async insert(_t, row) { data.set(row.key, row.value); },
-                async querySql(sql, args = []) {
-                  let rows = [];
-                  if (sql === 'SELECT key FROM client_state') rows = Array.from(data.keys()).map(k => [k]);
-                  else if (sql.startsWith('SELECT value FROM client_state WHERE key = ?')) {
-                    if (data.has(args[0])) rows = [[data.get(args[0])]];
-                  }
-                  let idx = -1;
-                  return {
-                    goToFirstRow() { if (!rows.length) return false; idx = 0; return true; },
-                    goToNextRow() { if (idx + 1 >= rows.length) return false; idx++; return true; },
-                    getString(i) { return rows[idx]?.[i] ?? ''; },
-                    close() {}
-                  };
-                },
+                async querySql(sql, args = []) { return runQuery(sql, args); },
+                querySqlSync(sql, args = []) { return runQuery(sql, args); },
                 async beginTransaction() {},
                 async commit() {},
                 async rollBack() {},
@@ -254,10 +267,18 @@ registerHooks({
         format: 'module',
         shortCircuit: true,
         source: `
-          export class CredentialVault { async get() { return null; } async put() {} async remove() {} }
+          export class CredentialVault {
+            revision() { return 0; }
+            async pairingGeneration() { return 'gen-1'; }
+            async commitIfPaired(_id, _gen, commit) { await commit(); }
+            async removeIfMatches() { return true; }
+            async get() { return null; }
+            async put() {}
+            async remove() {}
+          }
           export class LocalAiBridge { allowHub(){} async initialize(){} async release(){} async purgeHub(){} async indexImage(){return false;} async searchImages(){return [];} async answerFromArchive(){return {query:'',answer:'',engine:'extractive_fallback',citations:[],promptBytes:0,redactionCount:0,rejectedCrossScopeCount:0,truncated:false};} getDiagnostics(){return {localChatModelSupported:false,ragSupported:false,retrievalSupported:false,visionSearchSupported:false,activeRagEngine:'extractive_fallback',indexedImageCount:0,lastError:''};} }
           export class ConfidentialVault { probeCapability(){return {capability:'SystemCapability.Security.ConfidentialSpace',capabilitySupported:false,enclaveAppConfigured:false,assetStoreReady:false,mode:'asset_store_fallback',lastProbeError:''};} async remove(){} async redactForLocalInference(_h,t){return {redactedText:t,redactionCount:0,categories:[],mode:'asset_store_fallback',enclaveUsed:false,fallbackReason:''};} }
-          export const nativePushKit = { diagnosticsSnapshot(){return {status:'idle',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, async inspectToken(){return {status:'unavailable',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, getTokenForCopy(){return '';} };
+          export const nativePushKit = { forgetHub() {}, diagnosticsSnapshot(){return {status:'idle',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, async inspectToken(){return {status:'unavailable',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, getTokenForCopy(){return '';} };
           export class SshTunnel { initialize() {} stop() {} async bind() {} async acquire() { return undefined; } async forget() {} }
           export class Pairing { static async reachable(p) { return p; } }
           export class PairingTarget {}
@@ -266,6 +287,9 @@ registerHooks({
           export const deviceLook = { async forgetHub() {} };
           export class ChatAttachments { static allowHub() {} static async forgetHub() {} static suppressStoredSnapshot() {} static async commitStoredSnapshot() {} }
           export function clearImagePreviews() {}
+          export function getCachedVersionCode() { return 1000000; }
+          export function getCachedBundleInfo() { return { name: 'com.persona.test', versionName: '1.0.0', versionCode: 1000000 }; }
+          export function isDebugBundle() { return false; }
           export const nativeNotifications = { async initialize() {}, async clear() {}, features() { return ['elicitation']; }, receive() {} };
           export const nativeLiveView = { async initialize() {}, async receiveFleetEvent() {}, async syncFromModel() {}, async stopNow() {}, setForeground() {} };
           export function clearWidgetSnapshot() {}
@@ -365,6 +389,67 @@ test('OfflineArchiveSearch: scope isolation, FTS5 query building, LIKE escaping,
   assert.equal(ranked[0].refId, 'c2');
   assert.ok(ranked[0].ranges.length >= 1);
   assert.ok(ranked[1].snippet.includes('deploy'));
+
+  // Surrogate pairs must never be split in half when slicing snippets
+  const hasLoneSurrogate = (s) => {
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if (c >= 0xd800 && c <= 0xdbff) {
+        const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+        if (next < 0xdc00 || next > 0xdfff) return true;
+        i++;
+      } else if (c >= 0xdc00 && c <= 0xdfff) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const emojiText = 'a' + '😀'.repeat(30) + ' needle ' + '🚀'.repeat(30);
+  const emojiSnippet = archiveSearchCore.extractArchiveSnippet(emojiText, ['needle'], 40);
+  assert.equal(hasLoneSurrogate(emojiSnippet.snippet), false, 'snippet must not split UTF-16 surrogate pairs');
+  assert.ok(emojiSnippet.snippet.includes('needle'));
+
+  // Highlight ranges must align to original UTF-16 indices even when toLowerCase() expands length (e.g. Turkish İ U+0130)
+  const dottedText = 'İİİ deploy İ';
+  const dottedRanges = archiveSearchCore.archiveHitSearchRanges(dottedText, ['deploy']);
+  assert.deepEqual(dottedRanges, [[4, 10]]);
+  assert.equal(dottedText.slice(dottedRanges[0][0], dottedRanges[0][1]), 'deploy');
+
+  // rankArchiveHits must not collide distinct chatKey/refId pairs that contain '|'
+  const pipeRanked = archiveSearchCore.rankArchiveHits([
+    { scope: s1, kind: 'message', refId: 'c', chatKey: 'a|b', title: 'Alpha', body: 'deploy one', timestamp: 1000 },
+    { scope: s1, kind: 'message', refId: 'b|c', chatKey: 'a', title: 'Beta', body: 'deploy two', timestamp: 2000 }
+  ], 'deploy', 10, 3000);
+  assert.equal(pipeRanked.length, 2);
+
+  // scoreArchiveCandidate must normalize mixed-case tokens, ignore empty/whitespace tokens, deduplicate tokens, and guard non-finite nowMs
+  const lowerScore = archiveSearchCore.scoreArchiveCandidate('Alpha Title', 'deploy plan', ['alpha', 'deploy'], 1000, 2000, 'message');
+  const mixedCaseScore = archiveSearchCore.scoreArchiveCandidate('Alpha Title', 'deploy plan', ['Alpha', 'DEPLOY'], 1000, 2000, 'message');
+  assert.ok(lowerScore > 0, 'lowercase tokens should score positively');
+  assert.equal(mixedCaseScore, lowerScore, 'mixed-case tokens must score identically to lowercase tokens');
+
+  assert.equal(
+    archiveSearchCore.scoreArchiveCandidate('Alpha Title', 'deploy plan', ['', '   '], 1000, 2000, 'message'),
+    0,
+    'empty or whitespace-only tokens must not award phantom matches'
+  );
+  assert.equal(
+    archiveSearchCore.scoreArchiveCandidate('Alpha Title', 'deploy plan', ['Alpha', '', 'alpha', 'DEPLOY', '   '], 1000, 2000, 'message'),
+    lowerScore,
+    'empty and duplicate tokens must not inflate score or break all-token bonus'
+  );
+
+  const nanNowScore = archiveSearchCore.scoreArchiveCandidate('Alpha Title', 'deploy plan', ['alpha'], 1000, Number.NaN, 'message');
+  assert.equal(Number.isFinite(nanNowScore) && nanNowScore > 0, true, 'non-finite nowMs must not produce NaN score');
+
+  // extractArchiveSnippet must fall back to default maxLen (140) when maxLen is NaN or non-finite
+  const longText = 'word '.repeat(60) + 'needle ' + 'tail '.repeat(60);
+  const defaultSnippet = archiveSearchCore.extractArchiveSnippet(longText, ['needle']);
+  const nanSnippet = archiveSearchCore.extractArchiveSnippet(longText, ['needle'], Number.NaN);
+  const infSnippet = archiveSearchCore.extractArchiveSnippet(longText, ['needle'], Number.POSITIVE_INFINITY);
+  assert.equal(nanSnippet.snippet, defaultSnippet.snippet, 'NaN maxLen must fall back to default snippet length');
+  assert.deepEqual(nanSnippet.ranges, defaultSnippet.ranges);
+  assert.equal(infSnippet.snippet, defaultSnippet.snippet, 'Infinity maxLen must fall back to default snippet length');
 });
 
 test('IndexedArchiveStore: real SQLite WAL + FTS5 search, scope isolation, purgeHub, clearOnDemo, and retention cap', async () => {
@@ -585,6 +670,57 @@ test('TransportBackpressureQueue: soft watermark (48) coalesces/evicts replaceab
   assert.equal(orderQueue.queuedFrames, 4);
   assert.notEqual(move2.frameId, move1.frameId);
   assert.ok(move2.frameId > key2.frameId && click1.frameId < move2.frameId);
+});
+
+test('TransportBackpressureQueue: oversized frames never evict waiting replaceable frames and non-finite inputs never corrupt limits or byte tracking', () => {
+  // 1. Oversized non-replaceable frame (> byteLimit) must reject immediately without evicting waiting replaceable frames.
+  const q = new backpressureCore.TransportBackpressureQueue(4, 10, 1024);
+  const motion1 = q.admit({ opcode: 2, byteLength: 128, replaceable: true, category: 'motion' });
+  const ping1 = q.admit({ opcode: 9, byteLength: 16, replaceable: true, category: 'ping' });
+  assert.equal(motion1.action, 'admit');
+  assert.equal(ping1.action, 'admit');
+  assert.equal(q.queuedFrames, 2);
+  assert.equal(q.queuedBytes, 144);
+
+  const oversized = q.admit({ opcode: 1, byteLength: 2048, replaceable: false });
+  assert.equal(oversized.action, 'reject_full');
+  assert.deepEqual(oversized.evictedFrameIds, []);
+  assert.equal(q.queuedFrames, 2);
+  assert.equal(q.queuedBytes, 144);
+
+  // +Infinity byteLength must also fail closed without evicting queued frames or poisoning totalBytes.
+  const infNonRep = q.admit({ opcode: 1, byteLength: Number.POSITIVE_INFINITY, replaceable: false });
+  assert.equal(infNonRep.action, 'reject_full');
+  assert.deepEqual(infNonRep.evictedFrameIds, []);
+  assert.equal(q.queuedFrames, 2);
+  assert.equal(q.queuedBytes, 144);
+
+  const infRep = q.admit({ opcode: 2, byteLength: Number.POSITIVE_INFINITY, replaceable: true, category: 'motion' });
+  assert.equal(infRep.action, 'drop_incoming');
+  assert.deepEqual(infRep.evictedFrameIds, []);
+  assert.equal(q.queuedFrames, 2);
+  assert.equal(q.queuedBytes, 144);
+
+  // 2. NaN / negative byteLength must not poison totalBytes to NaN (which would disable byteLimit checks).
+  const nanFrame = q.admit({ opcode: 1, byteLength: Number.NaN, replaceable: false });
+  assert.equal(nanFrame.action, 'admit');
+  assert.equal(q.queuedBytes, 144);
+  const fitsAfterEvict = q.admit({ opcode: 1, byteLength: 900, replaceable: false });
+  assert.equal(fitsAfterEvict.action, 'admit');
+  // Evicting motion1 (128 B) is sufficient (16 + 900 = 916 <= 1024 B), leaving ping1 intact.
+  assert.deepEqual(fitsAfterEvict.evictedFrameIds, [motion1.frameId]);
+  assert.equal(q.queuedBytes, 916);
+  // A 200 B frame cannot fit even if ping1 (16 B) were evicted (900 + 200 > 1024 B), so reject without evicting ping1.
+  const stillBounded = q.admit({ opcode: 1, byteLength: 200, replaceable: false });
+  assert.equal(stillBounded.action, 'reject_full');
+  assert.deepEqual(stillBounded.evictedFrameIds, []);
+  assert.equal(q.queuedBytes, 916);
+
+  // 3. Non-finite constructor bounds must fall back to defaults rather than producing NaN limits.
+  const badCtor = new backpressureCore.TransportBackpressureQueue(Number.NaN, Number.POSITIVE_INFINITY, Number.NaN);
+  assert.equal(badCtor.softWatermark, backpressureCore.TRANSPORT_SOFT_WATERMARK_FRAMES);
+  assert.equal(badCtor.hardCeiling, backpressureCore.TRANSPORT_HARD_CEILING_FRAMES);
+  assert.equal(badCtor.defaultByteLimit, backpressureCore.TRANSPORT_DEFAULT_BYTE_LIMIT);
 });
 
 test('HubTransport: uses NativeScreenVideo.fastXorMask and tiered backpressure without false send_queue_full teardowns', async () => {
@@ -1001,5 +1137,423 @@ test('ArkUI V2 & 4-locale offline_fts5_queue.json parity check (string.json unto
   const baseKeys = keySets.get('base');
   for (const loc of locales.slice(1)) {
     assert.deepEqual(keySets.get(loc), baseKeys, `locale key mismatch for ${loc}`);
+  }
+});
+
+test('OfflineOutboxQueue cleans up inFlightIds on storage failure/forgetHub/clearScope, preserves unknown state on late failed_pre_dispatch, and counts unpaired surrogates accurately', async () => {
+  const scope = JSON.stringify(['hubInFlight', 'mgr1']);
+  const target = JSON.stringify([scope, 'conversation', 'mac1', 'chat1']);
+  const chatKey = outboxCore.offlineOutboxChatKey(scope, target);
+
+  // 1. Storage failure during markSending must not leave stale inFlightIds preventing fail-closed normalization
+  const map = new Map();
+  let failNextPut = false;
+  const flakyStorage = {
+    async get(k) { return map.get(k) || ''; },
+    async put(k, v) {
+      if (failNextPut && k === chatKey) {
+        failNextPut = false;
+        // Simulate partial/ambiguous persistence where row is written as sending right before write error surfaces
+        map.set(k, v);
+        throw new Error('disk_io_error');
+      }
+      map.set(k, v);
+    },
+    async remove(k) { map.delete(k); }
+  };
+  const q1 = new outboxCore.OfflineOutboxQueue(flakyStorage);
+  await q1.stage(scope, target, 'op-fail', 'Hello', false, 1000);
+  failNextPut = true;
+  await assert.rejects(() => q1.markSending(scope, target, 'op-fail', 1001), /disk_io_error/);
+  const recovered = await q1.loadChat(scope, target, 1002);
+  assert.equal(recovered.items[0].status, 'paused', 'failed markSending must not keep inFlightIds alive across loadChat');
+  assert.equal(recovered.items[0].receiptState, 'unknown');
+  assert.equal(recovered.items[0].dispatchedBefore, true);
+
+  // 2. Late failed_pre_dispatch must NEVER downgrade an already-unknown/dispatched item back to retryable
+  const afterLatePreDispatch = await q1.settleDispatchResult(scope, target, 'op-fail', 'failed_pre_dispatch', 'late_err', 1003);
+  assert.equal(afterLatePreDispatch.items[0].status, 'paused', 'unknown item must stay paused on late failed_pre_dispatch');
+  assert.equal(afterLatePreDispatch.items[0].receiptState, 'unknown', 'unknown receiptState must never be downgraded to failed');
+  assert.equal(afterLatePreDispatch.items[0].dispatchedBefore, true, 'dispatchedBefore must stay true');
+
+  // 3. forgetHub + retired settleDispatchResult + allowScope must not retain stale inFlightIds
+  await q1.stage(scope, target, 'op-forget', 'Pending send', false, 1010);
+  await q1.markSending(scope, target, 'op-forget', 1011);
+  q1.forgetHub('hubInFlight');
+  await assert.rejects(() => q1.settleDispatchResult(scope, target, 'op-forget', 'sent', '', 1012), /scope_retired/);
+  q1.allowScope(scope);
+  const afterRepaired = await q1.loadChat(scope, target, 1013);
+  const forgottenItem = afterRepaired.items.find((it) => it.id === 'op-forget');
+  assert.equal(forgottenItem.status, 'paused', 'forgetHub must clear inFlightIds so persisted sending row normalizes fail-closed');
+  assert.equal(forgottenItem.receiptState, 'unknown');
+
+  // 4. UTF-8 byte cap must not undercount characters following an unpaired high surrogate
+  // 20_000 pairs of ('\ud800' + '中') = 20_000 * (3 + 3) = 120_000 UTF-8 bytes > 100_000 limit
+  // (Buggy code counts 20_000 * 4 = 80_000 bytes and erroneously accepts it!)
+  const unpairedOverflow = '\ud800中'.repeat(20_000);
+  await assert.rejects(
+    () => q1.stage(scope, target, 'op-surrogate', unpairedOverflow, false, 1020),
+    /chat_attachment_text_too_large/
+  );
+});
+
+test('OfflineOutboxQueue blocks writes after scope retirement across async awaits and preserves transferToDraft persist errors', async () => {
+  const scope = JSON.stringify(['hubRetire', 'mgr1']);
+  const target = JSON.stringify([scope, 'conversation', 'mac1', 'chat1']);
+  const chatKey = outboxCore.offlineOutboxChatKey(scope, target);
+  const idxKey = outboxCore.offlineOutboxIndexKey(scope);
+  const baseNow = Date.now();
+
+  // 1. forgetHub during transferToDraft persist (returning false) must NOT resurrect the deleted chat key
+  {
+    const map = new Map();
+    const writesAfterForget = [];
+    let forgotten = false;
+    let persistCalls = 0;
+    const storage = {
+      async get(k) { return map.get(k) || ''; },
+      async put(k, v) {
+        if (forgotten) writesAfterForget.push({ op: 'put', k });
+        map.set(k, v);
+      },
+      async remove(k) {
+        if (forgotten) writesAfterForget.push({ op: 'remove', k });
+        map.delete(k);
+      }
+    };
+    const q = new outboxCore.OfflineOutboxQueue(storage);
+    await q.stage(scope, target, 'op-draft-false', 'Draft text', false, baseNow);
+
+    await assert.rejects(
+      () => q.transferToDraft(scope, target, 'op-draft-false', async () => {
+        persistCalls++;
+        q.forgetHub('hubRetire');
+        map.clear();
+        forgotten = true;
+        return false;
+      }),
+      /scope_retired/
+    );
+    assert.equal(persistCalls, 1);
+    assert.deepEqual(writesAfterForget, [], 'rollback put must not run after forgetHub retires scope');
+    assert.equal(map.has(chatKey), false, 'forgotten hub chat key must stay deleted');
+  }
+
+  // 2. forgetHub during transferToDraft persist (returning true) must NOT write remaining items or index key
+  {
+    const map = new Map();
+    const writesAfterForget = [];
+    let forgotten = false;
+    let persistCalls = 0;
+    const storage = {
+      async get(k) { return map.get(k) || ''; },
+      async put(k, v) {
+        if (forgotten) writesAfterForget.push({ op: 'put', k });
+        map.set(k, v);
+      },
+      async remove(k) {
+        if (forgotten) writesAfterForget.push({ op: 'remove', k });
+        map.delete(k);
+      }
+    };
+    const q = new outboxCore.OfflineOutboxQueue(storage);
+    await q.stage(scope, target, 'op-keep', 'Keep me', false, baseNow);
+    await q.stage(scope, target, 'op-draft-true', 'Move me', false, baseNow + 1);
+
+    await assert.rejects(
+      () => q.transferToDraft(scope, target, 'op-draft-true', async () => {
+        persistCalls++;
+        q.forgetHub('hubRetire');
+        map.clear();
+        forgotten = true;
+        return true;
+      }),
+      /scope_retired/
+    );
+    assert.equal(persistCalls, 1);
+    assert.deepEqual(writesAfterForget, [], 'post-persist saveDoc must not write after forgetHub');
+    assert.equal(map.has(chatKey), false);
+    assert.equal(map.has(idxKey), false);
+  }
+
+  // 3. forgetHub during an in-flight storage.get in stage must NOT write the retired hub back to storage
+  {
+    const map = new Map();
+    const writesAfterForget = [];
+    let forgotten = false;
+    let triggerForgetOnNextGet = false;
+    let q;
+    const storage = {
+      async get(k) {
+        const val = map.get(k) || '';
+        if (triggerForgetOnNextGet && k === chatKey) {
+          triggerForgetOnNextGet = false;
+          q.forgetHub('hubRetire');
+          map.clear();
+          forgotten = true;
+        }
+        return val;
+      },
+      async put(k, v) {
+        if (forgotten) writesAfterForget.push({ op: 'put', k });
+        map.set(k, v);
+      },
+      async remove(k) {
+        if (forgotten) writesAfterForget.push({ op: 'remove', k });
+        map.delete(k);
+      }
+    };
+    q = new outboxCore.OfflineOutboxQueue(storage);
+    triggerForgetOnNextGet = true;
+    await assert.rejects(() => q.stage(scope, target, 'op-late-stage', 'Should not persist', false, baseNow + 10), /scope_retired/);
+    assert.deepEqual(writesAfterForget, [], 'saveDoc must not write chat or index keys after scope retirement');
+    assert.equal(map.size, 0);
+  }
+
+  // 4. transferToDraft must preserve the original persist error even if rollback storage.put also fails
+  {
+    const map = new Map();
+    let failRollbackPut = false;
+    let persistCalls = 0;
+    const storage = {
+      async get(k) { return map.get(k) || ''; },
+      async put(k, v) {
+        if (failRollbackPut && k === chatKey) {
+          failRollbackPut = false;
+          throw new Error('rollback_storage_broken');
+        }
+        map.set(k, v);
+      },
+      async remove(k) { map.delete(k); }
+    };
+    const q = new outboxCore.OfflineOutboxQueue(storage);
+    await q.stage(scope, target, 'op-err', 'Original draft', false, baseNow + 20);
+    await assert.rejects(
+      () => q.transferToDraft(scope, target, 'op-err', async () => {
+        persistCalls++;
+        failRollbackPut = true;
+        throw new Error('draft_store_full');
+      }),
+      /draft_store_full/
+    );
+    assert.equal(persistCalls, 1);
+  }
+
+  // 5. forgetHub before a scope has ever been touched must still block subsequent writes until allowScope
+  {
+    const map = new Map();
+    const storage = {
+      async get(k) { return map.get(k) || ''; },
+      async put(k, v) { map.set(k, v); },
+      async remove(k) { map.delete(k); }
+    };
+    const q = new outboxCore.OfflineOutboxQueue(storage);
+    const otherMgrScope = JSON.stringify(['hubRetire', 'mgr2']);
+    const otherMgrTarget = JSON.stringify([otherMgrScope, 'conversation', 'mac1', 'chat2']);
+    q.forgetHub('hubRetire');
+    await assert.rejects(() => q.stage(scope, target, 'op-unseen', 'Blocked', false, baseNow + 30), /scope_retired/);
+    assert.equal(map.size, 0, 'unseen scope of a forgotten hub must not write to storage');
+    q.allowScope(scope);
+    await q.stage(scope, target, 'op-reallowed', 'Allowed', false, baseNow + 31);
+    await assert.rejects(() => q.stage(otherMgrScope, otherMgrTarget, 'op-sibling', 'Still blocked', false, baseNow + 32), /scope_retired/);
+  }
+});
+
+test('OfflineOutboxQueue bounded seeded state-machine model preserves retirement fencing and dispatch safety', async () => {
+  const scope = JSON.stringify(['hubModel', 'mgr1']);
+  const target = JSON.stringify([scope, 'conversation', 'mac1', 'chat1']);
+  const chatKey = outboxCore.offlineOutboxChatKey(scope, target);
+
+  for (let seed = 1; seed <= 40; seed++) {
+    let state = seed >>> 0;
+    const nextRand = () => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return state;
+    };
+
+    const map = new Map();
+    let retired = false;
+    let failNextRollback = false;
+    let retiredWrites = 0;
+    let q;
+    const storage = {
+      async get(k) { return map.get(k) || ''; },
+      async put(k, v) {
+        if (retired) retiredWrites++;
+        if (failNextRollback && k === chatKey) {
+          failNextRollback = false;
+          throw new Error('rollback_io_fail');
+        }
+        map.set(k, v);
+      },
+      async remove(k) {
+        if (retired) retiredWrites++;
+        map.delete(k);
+      }
+    };
+    q = new outboxCore.OfflineOutboxQueue(storage);
+
+    const knownIds = [];
+    let now = Date.now();
+    for (let step = 0; step < 20; step++) {
+      now += 10;
+      const op = nextRand() % 7;
+      if (op === 0) {
+        const id = `op-${seed}-${step}`;
+        const autoSend = (nextRand() & 1) === 1;
+        try {
+          await q.stage(scope, target, id, `msg-${step}`, autoSend, now);
+          knownIds.push(id);
+        } catch (err) {
+          assert.equal(retired, true, `unexpected stage error while active: ${err}`);
+          assert.match(String(err), /scope_retired/);
+        }
+      } else if (op === 1 && knownIds.length > 0) {
+        const id = knownIds[nextRand() % knownIds.length];
+        const mode = nextRand() % 4;
+        try {
+          await q.transferToDraft(scope, target, id, async () => {
+            if (mode === 0) return true;
+            if (mode === 1) {
+              q.forgetHub('hubModel');
+              map.clear();
+              retired = true;
+              return (nextRand() & 1) === 1;
+            }
+            if (mode === 2) {
+              failNextRollback = true;
+              throw new Error('draft_persist_boom');
+            }
+            return false;
+          });
+        } catch (err) {
+          if (mode === 2 && !retired) {
+            assert.match(String(err), /draft_persist_boom/, 'persist error must not be masked by rollback failure');
+          } else {
+            assert.match(String(err), /scope_retired|draft_persist_boom|rollback_io_fail/);
+          }
+        }
+      } else if (op === 2 && knownIds.length > 0) {
+        const id = knownIds[nextRand() % knownIds.length];
+        try {
+          await q.claimForDispatch(scope, target, id, (nextRand() & 1) === 0 ? 'automatic' : 'manual', now);
+        } catch (err) {
+          assert.equal(retired, true);
+          assert.match(String(err), /scope_retired/);
+        }
+      } else if (op === 3 && knownIds.length > 0) {
+        const id = knownIds[nextRand() % knownIds.length];
+        const outcomes = ['sent', 'failed_pre_dispatch', 'failed_unknown'];
+        try {
+          await q.settleDispatchResult(scope, target, id, outcomes[nextRand() % 3], 'err', now);
+        } catch (err) {
+          assert.equal(retired, true);
+          assert.match(String(err), /scope_retired/);
+        }
+      } else if (op === 4) {
+        q.forgetHub('hubModel');
+        map.clear();
+        retired = true;
+      } else if (op === 5) {
+        q.allowScope(scope);
+        retired = false;
+        failNextRollback = false;
+      } else if (op === 6 && !retired) {
+        const loaded = await q.loadChat(scope, target, now);
+        for (const item of loaded.items) {
+          if (item.dispatchedBefore || item.receiptState === 'unknown') {
+            assert.equal(outboxCore.canAutoSendOfflineItem(item), false);
+          }
+        }
+      }
+      assert.equal(retiredWrites, 0, `seed ${seed} step ${step}: storage mutated while scope was retired`);
+    }
+  }
+});
+
+test('ClientMessagingController settles cleanly without rejecting when forgetting a Hub during offline drain or Send Now', async () => {
+  const sqliteDb = new DatabaseSync(':memory:');
+  setIndexedArchiveRdbFactoryForTest(async () => createSqliteAdapter(sqliteDb));
+  const model = createClient();
+  await model.initialize({});
+  try {
+    const setupHub = (hubId) => {
+      const profile = new HubProfile(hubId, 'Hub ' + hubId, `https://${hubId}.example.com/`);
+      profile.hubId = hubId;
+      profile.manager = 'mgr1';
+      model.profile = profile;
+      model.profiles = [profile];
+      const convRow = ResourceRow.from({
+        id: 'chat1',
+        session_id: 'chat1',
+        machine_id: 'mac1',
+        title: 'Main Chat',
+        assistant: true,
+        capabilities: { read: true, send: true }
+      }, 'conversation');
+      convRow.group = hubId;
+      convRow.manager = 'mgr1';
+      model.conversations = [convRow];
+      model.selected = convRow;
+      model.decisionReadyTarget = model.target();
+      model.operationState = '';
+      return profile;
+    };
+
+    // 1. Forgetting the Hub while drainAutoSendOfflineQueue has a send in flight must not reject with scope_retired.
+    setupHub('hubDrainForget');
+    model.connected = false;
+    assert.equal(await model.queueOfflineMessage('Auto send before forget', true), true);
+
+    let releaseDrainSend;
+    let drainSendStarted;
+    const drainSendEntered = new Promise((resolve) => { drainSendStarted = resolve; });
+    model.repository = {
+      sessionListRevision: 'r1',
+      async call() { return { interactions: [] }; },
+      async send() {
+        drainSendStarted();
+        await new Promise((resolve) => { releaseDrainSend = resolve; });
+        return { ok: true };
+      },
+      close() {}
+    };
+    model.connected = true;
+
+    const drainPromise = model.drainAutoSendOfflineQueue();
+    await drainSendEntered;
+    await model.forgetProfile('hubDrainForget');
+    releaseDrainSend();
+    await assert.doesNotReject(drainPromise, 'drainAutoSendOfflineQueue must not throw scope_retired after forgetProfile');
+
+    // 2. Forgetting the Hub while sendOfflineQueueItemNow has a send in flight must resolve cleanly (no rejection).
+    setupHub('hubManualForget');
+    model.connected = false;
+    assert.equal(await model.queueOfflineMessage('Manual send before forget', false), true);
+    const manualItemId = model.offlineQueueItems[0].id;
+
+    let releaseManualSend;
+    let manualSendStarted;
+    const manualSendEntered = new Promise((resolve) => { manualSendStarted = resolve; });
+    model.repository = {
+      sessionListRevision: 'r1',
+      async call() { return { interactions: [] }; },
+      async send() {
+        manualSendStarted();
+        await new Promise((resolve) => { releaseManualSend = resolve; });
+        return { ok: true };
+      },
+      close() {}
+    };
+    model.connected = true;
+
+    const manualPromise = model.sendOfflineQueueItemNow(manualItemId);
+    await manualSendEntered;
+    await model.forgetProfile('hubManualForget');
+    releaseManualSend();
+    await assert.doesNotReject(manualPromise, 'sendOfflineQueueItemNow must not throw scope_retired after forgetProfile');
+  } finally {
+    setIndexedArchiveRdbFactoryForTest(undefined);
+    await model.shutdown();
   }
 });
