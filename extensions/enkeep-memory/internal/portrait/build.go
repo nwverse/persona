@@ -1993,12 +1993,3 @@ func ResolveQuoteEvidenceForClaim(st *store.State, cl PortraitClaim, quotes []Po
 	}
 	return out
 }
-
-// ResolveQuoteEvidence is the single-quote form for callers that do not render a claim.
-func ResolveQuoteEvidence(st *store.State, cl PortraitClaim, q PortraitQuote) (entry.Evidence, bool) {
-	got := ResolveQuoteEvidenceForClaim(st, cl, []PortraitQuote{q})
-	if len(got) == 0 || !got[0].Found {
-		return entry.Evidence{}, false
-	}
-	return got[0].Evidence, true
-}

@@ -567,9 +567,6 @@ func evidenceSections(t tr, st *store.State, ev []entry.Evidence, sub, title str
 	for _, x := range ev[w.Offset : w.Offset+w.Limit] {
 		who := evidenceSpeaker(t, st, x)
 		source := t.sourceLabel(x.Source, "")
-		if x.Source == entry.SrcChat {
-			source = t.s("消息来源 · 知识库消息存档", "Messages · knowledge-base archive")
-		}
 		meta := strings.Join(nonEmpty(source, x.Day, who), " · ")
 		target := evidenceOpenTarget(x.Ref)
 		linkLabel := ""
@@ -619,6 +616,9 @@ func evidenceSpeaker(t tr, st *store.State, x entry.Evidence) string {
 		return t.s("助手笔记（不是你的原话）", "assistant note (not your words)")
 	}
 	if x.Role == "unverified" {
+		if ownerQuoteClass(st, x) == entry.OwnerQuoteAutomated {
+			return t.s("自动派发，不是你说的", "automated dispatch, not your words")
+		}
 		return t.s("来源待核", "source unverified")
 	}
 	switch ownerQuoteClass(st, x) {
@@ -924,7 +924,7 @@ func (a *app) peopleTab(t tr, st *store.State, s page) ([]wire.Section, *wire.Se
 	head := []wire.Component{
 		text(statusLine),
 		secondary(t.s(
-			"客观事实与承诺供通用召回；人物综合画像与原话评价通过 私人维度私密通道严格按场景隔离，绝不外泄到对外草稿、派活或锁屏。",
+			"客观事实与承诺供通用召回；人物综合画像与原话评价只在人物关系的私人通道里用，按场景隔离，不会出现在对外草稿、派活或锁屏。",
 			"Objective facts and commitments serve general recall; comprehensive portraits and your words use the relationships scene-gated channel and never leak into outbound drafts, dispatch, or lockscreen.")),
 		button(t.s("立即同步人物页", "Sync person pages now"), "people:sync", ""),
 		{Type: wire.ComponentButton, Title: t.s("添加人物 / 绑定别名", "Add person / bind alias"),

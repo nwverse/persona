@@ -130,14 +130,17 @@ func TestR3WrongReportedAndOverdueKeepWrongBadge(t *testing.T) {
 		Verdicts:   []entry.Verdict{{By: "user", Mark: "wrong", Note: "unsupported"}}}
 	a.c.St.Unlock()
 	s := page{Tab: tabPeople, Open: "card:person:lark-u2"}
-	v, _ := render(t, a, s, "zh-Hans")
+	v, raw := render(t, a, s, "zh-Hans")
+	if !strings.Contains(raw, "只在人物关系的私人通道里用，按场景隔离，不会出现在对外草稿、派活或锁屏") {
+		t.Fatal("people privacy wording was not updated")
+	}
 	for _, id := range []string{"e-reported-wrong", "e-overdue-wrong"} {
 		row := findActionComponent(v, "open:"+id)
 		if row == nil || row.Badge == nil || row.Badge.Text != "判了不对" {
 			t.Fatalf("%s badge = %+v", id, row)
 		}
-		if id == "e-reported-wrong" && !strings.Contains(row.Subtitle, "转述") {
-			t.Fatalf("reported attribution missing: %q", row.Subtitle)
+		if id == "e-reported-wrong" && (!strings.Contains(row.Subtitle, "转述") || strings.Contains(row.Subtitle, "消息来源 ·  2026")) {
+			t.Fatalf("reported attribution missing or malformed: %q", row.Subtitle)
 		}
 		if id == "e-overdue-wrong" && strings.Contains(row.Subtitle, "可能逾期") {
 			t.Fatalf("wrong overdue promise must not add another overdue warning: %q", row.Subtitle)
@@ -152,8 +155,8 @@ func TestR3PortraitQuotesResolveAllEvidenceFromClick(t *testing.T) {
 		r3Direct("chats/r3-a", "同一句话之一：本人"),
 		r3Other("chats/r3-a", "同一句话之二：别人", "甲"),
 		r3Automated("chats/r3-a", "同一句话之三：自动"),
-		r3Direct("chats/r3-b", "同句冲突"),
-		r3Automated("chats/r3-b", "同句冲突"),
+		r3Direct("agents/machine-a/conflict", "同句冲突"),
+		r3Automated("agents/machine-a/conflict", "同句冲突"),
 		r3Direct("chats/r3-d", "生成后另一个出处出现同句"),
 		r3Direct("", "没有编号的本人原话"),
 		r3Direct("chats/r3-other-ref", "没有编号但不得借别的出处"),
@@ -167,12 +170,15 @@ func TestR3PortraitQuotesResolveAllEvidenceFromClick(t *testing.T) {
 		{Ref: "chats/r3-a", Text: "同一句话之一：本人"},
 		{Ref: "chats/r3-a", Text: "同一句话之二：别人"},
 		{Ref: "chats/r3-a", Text: "同一句话之三：自动"},
-		{Ref: "chats/r3-b", Text: "同句冲突"},
+		{Ref: "agents/machine-a/conflict", Text: "同句冲突"},
 		{Ref: "chats/r3-c", Text: "生成后才到的同句新证据"},
 		{Ref: "chats/r3-d", Text: "生成后另一个出处出现同句"},
 		{Ref: "", Text: "没有编号的本人原话"},
 		{Ref: "", Text: "没有编号但不得借别的出处"},
 		{Ref: "chats/r3-e", Text: "自动派发原话"},
+		{Ref: "agents/machine-a/ordinary-cold", Text: "只剩冷层摘要的普通会话"},
+		{Ref: "agents/machine-a/auto-cold", Text: "只剩冷层摘要的自动会话"},
+		{Ref: "", Text: "只剩冷层摘要且没有编号"},
 	}
 	pt := portrait.New("zh-Hans")
 	sec, ok := pt.Section(entry.PortraitDimThinkingDecision)
@@ -190,18 +196,23 @@ func TestR3PortraitQuotesResolveAllEvidenceFromClick(t *testing.T) {
 	e := a.c.St.S.Entries[entryID]
 	e.Evidence = append(e.Evidence, r3Automated("chats/r3-c", "生成后才到的同句新证据"))
 	e.Evidence = append(e.Evidence, r3Automated("chats/r3-d-new", "生成后另一个出处出现同句"))
+	a.c.St.SeenSessions["machine-a/auto-cold"] = &store.SeenSession{ByPersona: true, SessionClass: entry.SessionDispatchedTask}
 	a.c.St.Unlock()
 
 	s := page{Tab: tabStart, Open: "pt:pt-r3-quotes"}
 	v, raw := render(t, a, s, "zh-Hans")
 	items := viewItems(v)
 	got := map[string]string{}
+	links := map[string]string{}
 	for i, it := range items {
 		if !strings.HasPrefix(it.Text, "「") || !strings.HasSuffix(it.Text, "」") || i+1 >= len(items) {
 			continue
 		}
 		quote := strings.TrimSuffix(strings.TrimPrefix(it.Text, "「"), "」")
 		got[quote] = items[i+1].Text
+		if i+2 < len(items) && items[i+2].Action != nil {
+			links[quote] = items[i+2].Action.Open
+		}
 	}
 	want := map[string]string{
 		"同一句话之一：本人":    "你",
@@ -213,11 +224,26 @@ func TestR3PortraitQuotesResolveAllEvidenceFromClick(t *testing.T) {
 		"没有编号的本人原话":    "你",
 		"没有编号但不得借别的出处": "来源待核",
 		"自动派发原话":       "自动派发，不是你说的",
+		"只剩冷层摘要的普通会话":  "来源待核",
+		"只剩冷层摘要的自动会话":  "自动派发，不是你说的",
+		"只剩冷层摘要且没有编号":  "来源待核",
 	}
 	for quote, speaker := range want {
 		if !strings.Contains(got[quote], speaker) {
 			t.Errorf("quote %q meta = %q, want speaker %q", quote, got[quote], speaker)
 		}
+	}
+	for quote, target := range map[string]string{
+		"只剩冷层摘要的普通会话": "persona://session/machine-a/ordinary-cold",
+		"只剩冷层摘要的自动会话": "persona://session/machine-a/auto-cold",
+		"同句冲突":        "persona://session/machine-a/conflict",
+	} {
+		if links[quote] != target {
+			t.Errorf("quote %q link = %q, want %q", quote, links[quote], target)
+		}
+	}
+	if links["只剩冷层摘要且没有编号"] != "" {
+		t.Fatalf("quote without ref emitted link %q", links["只剩冷层摘要且没有编号"])
 	}
 	for _, internal := range []string{"chats/", "agents/"} {
 		if strings.Contains(raw, internal) {

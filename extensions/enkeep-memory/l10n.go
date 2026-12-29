@@ -157,6 +157,9 @@ func (t tr) sourceLabel(code, name string) string {
 	case "seed":
 		return t.s("最初确认记录", "confirmed seed record")
 	case entry.SrcChat:
+		if strings.TrimSpace(name) == "" {
+			return t.s("消息来源 · 知识库消息存档", "Messages · knowledge-base archive")
+		}
 		return t.s("消息来源 · ", "Messages · ") + name
 	case entry.SrcKB:
 		return t.s("知识库", "Knowledge base")

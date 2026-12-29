@@ -343,7 +343,7 @@ func (a *app) portraitClaimPage(t tr, st *store.State, id string, states ...page
 	for i, q := range quoteValues {
 		ev, ok := resolved[i].Evidence, resolved[i].Found
 		if !ok {
-			ev = entry.Evidence{Source: q.Source, Day: q.Day, Role: "unverified"}
+			ev = entry.Evidence{Source: q.Source, Ref: q.Ref, Day: q.Day, Role: "unverified"}
 		}
 		ev.Quote, ev.QuoteRef = q.Text, ""
 		evidence = append(evidence, ev)
