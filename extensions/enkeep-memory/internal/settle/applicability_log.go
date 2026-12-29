@@ -222,7 +222,7 @@ func ApplicabilityBasisKindAllowed(by ApplicabilityLogBy, kind string) bool {
 	return false
 }
 
-// ValidApplicabilityLogBy reports whether by is one of the four grades.
+// ValidApplicabilityLogBy reports whether by is one of the three grades.
 func ValidApplicabilityLogBy(by ApplicabilityLogBy) bool {
 	switch by {
 	case ApplicabilityByUser, ApplicabilityByReading, ApplicabilityByPeriodic:
@@ -537,7 +537,7 @@ func SelectApplicabilityCorrections(events []ApplicabilityLogEvent, entryID stri
 			stats.Periodic++
 			continue
 		case ApplicabilityByReading:
-			if ev.By == ApplicabilityByReading && ev.Type == ApplicabilityRevoke && byID[strings.TrimSpace(ev.Revokes)] == ApplicabilityByUser {
+			if ev.Type == ApplicabilityRevoke && byID[strings.TrimSpace(ev.Revokes)] == ApplicabilityByUser {
 				stats.ReadingRevokesUser++
 				continue
 			}
@@ -582,7 +582,7 @@ func SelectClaimsCorrections(events []ApplicabilityLogEvent, entryID string, gro
 			stats.Periodic++
 			continue
 		case ApplicabilityByReading:
-			if ev.By == ApplicabilityByReading && ev.Type == ApplicabilityRevoke && byID[strings.TrimSpace(ev.Revokes)] == ApplicabilityByUser {
+			if ev.Type == ApplicabilityRevoke && byID[strings.TrimSpace(ev.Revokes)] == ApplicabilityByUser {
 				stats.ReadingRevokesUser++
 				continue
 			}
@@ -665,7 +665,7 @@ func NewApplicabilityCorrectionIndex(events []ApplicabilityLogEvent) *Applicabil
 		case ApplicabilityByPeriodic:
 			continue
 		case ApplicabilityByReading:
-			if ev.By == ApplicabilityByReading && ev.Type == ApplicabilityRevoke && byID[strings.TrimSpace(ev.Revokes)] == ApplicabilityByUser {
+			if ev.Type == ApplicabilityRevoke && byID[strings.TrimSpace(ev.Revokes)] == ApplicabilityByUser {
 				continue
 			}
 			cc = ClaimsCorrection{Event: toApplicabilityCorrection(ev), Reading: true}
