@@ -527,6 +527,16 @@ describe("index.html zero-dependency boot guard", () => {
     expect(JSON.stringify(env.beacons)).not.toContain("private");
   });
 
+  it("does not rearm the watchdog on late progress after startup recovery takes over", () => {
+    vi.useFakeTimers();
+    const { w } = installBootGuard();
+    w.__personaBootReport!("boot_error", "Startup catalog unavailable");
+    w.__personaBootProgress!("react-shell");
+    vi.advanceTimersByTime(10_001);
+    expect(navigator.sendBeacon).toHaveBeenCalledOnce();
+    expect(document.getElementById("persona-boot-fallback")).toBeNull();
+  });
+
   it("retries a scrubbed offline report until acknowledged", async () => {
     Object.defineProperty(navigator, "onLine", { value: false, configurable: true });
     const env = installBootGuard({ href: "/?token=private", server: 204 });

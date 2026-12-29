@@ -577,6 +577,7 @@
         retryReport();
 
         window.__personaBootReport = function (reason, message, assetPath, reloadAttempted) {
+          recovering = true;
           stopWatching();
           sendReport(reason, message, assetPath || extractAssetPath(message), Boolean(reloadAttempted));
         };

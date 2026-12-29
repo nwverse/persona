@@ -1,5 +1,5 @@
 import { StrictMode, createElement, useLayoutEffect, useState, type ReactElement } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, type Root } from "react-dom/client";
 // The modules with a page of their own (the live screen, /screen/<machine>): never the whole list (it says why).
 import { standalonePage } from "./modules/standalone";
 import { takeImportLinkOnStart } from "./lib/import-link";
@@ -49,10 +49,12 @@ settleSidebarConversationTreeMigration();
 applyLook();
 
 const mount = document.getElementById("root")!;
+let root: Root | undefined;
 try {
   // The shell uses only inline styles and the product name. Even a missing catalog leaves it visible.
   const shellCommit = new Promise<ShowPage>((ready) => {
-    createRoot(mount, { onCaughtError: logCaughtError }).render(<BootShell ready={ready} />);
+    root = createRoot(mount, { onCaughtError: logCaughtError });
+    root.render(<BootShell ready={ready} />);
   });
   startEarlyReads();
   // app-first includes modules that call t() at evaluation time, including via back-close.
@@ -126,5 +128,7 @@ try {
     void import("./app-after-render").catch(() => {});
   }
 } catch (error) {
+  // unmount synchronously cancels a pending shell commit before recovery takes over the DOM.
+  root?.unmount();
   recoverStartup(mount, error);
 }

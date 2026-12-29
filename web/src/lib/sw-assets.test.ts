@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { afterEach, expect, it, vi } from "vitest";
+import { keepCompleteShell } from "./sw-shell";
 import { cachedAsset, fetchAsset, openCache } from "./sw-assets";
 
 const request = new Request("https://example.test/assets/main-1.js");
@@ -54,4 +55,50 @@ it("renews the body deadline only on actual bytes and aborts a stalled body", as
   expect(signal.aborted).toBe(true);
   stream.close();
   expect([...new Uint8Array(await result.arrayBuffer())]).toEqual([0, 1, 2]);
+});
+
+async function streamingCache() {
+  vi.useFakeTimers();
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const fetcher = vi.fn(async (_req: RequestInfo, _init: RequestInit) => new Response(
+    new ReadableStream<Uint8Array>({ start(controller) { stream = controller; } }),
+  ));
+  const writes = new Map<RequestInfo | URL, string>();
+  const put = vi.fn(async (key: RequestInfo | URL, response: Response) => {
+    writes.set(key, await response.text());
+  });
+  vi.stubGlobal("fetch", fetcher);
+  vi.stubGlobal("caches", { open: async () => ({ put, match: async () => undefined, keys: async () => [] }) });
+  const cache = await openCache("test");
+  const response = await fetchAsset(request);
+  return { stream, signal: fetcher.mock.calls[0]![1].signal!, response, cache, put, writes };
+}
+
+it("keeps the complete shell after a startup asset streams for twelve seconds", async () => {
+  const { stream, signal, response, cache, put, writes } = await streamingCache();
+  const kept = keepCompleteShell(new Response("shell"), cache, cache, async () => response, 10, () => [request.url]);
+  for (let i = 0; i < 3; i++) {
+    await vi.advanceTimersByTimeAsync(4000);
+    stream.enqueue(new TextEncoder().encode(String(i)));
+  }
+  expect(put).not.toHaveBeenCalled();
+  stream.close();
+  expect(await kept).toBe(true);
+  expect(signal.aborted).toBe(false);
+  expect([...writes]).toEqual([[request.url, "012"], ["/", "shell"]]);
+});
+
+it("aborts after eight seconds without bytes and never writes a partial asset", async () => {
+  const { stream, signal, response, cache, put } = await streamingCache();
+  const failed = expect(cache.put(request, response.clone())).rejects.toThrow("stalled");
+  stream.enqueue(new Uint8Array([1]));
+  await vi.advanceTimersByTimeAsync(4000);
+  stream.enqueue(new Uint8Array());
+  await vi.advanceTimersByTimeAsync(3999);
+  expect(signal.aborted).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  await failed;
+  expect(signal.aborted).toBe(true);
+  stream.close();
+  expect(put).not.toHaveBeenCalled();
 });

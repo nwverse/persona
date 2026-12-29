@@ -156,7 +156,17 @@ async function run(name, { path = "/", latency = 0, slow = false, warm = false, 
       await page.waitForURL((url) => !url.searchParams.has("safe_ui"), { waitUntil: "commit" });
     } else {
       assert.ok(metrics.app >= metrics["react-shell"]);
-      if (stream) assert.ok(metrics.app - metrics["react-shell"] > 10_000);
+      if (stream) {
+        assert.ok(metrics.app - metrics["react-shell"] > 10_000);
+        const asset = requests.find((file) => file.startsWith("/assets/app-first-"));
+        assert.ok(asset);
+        const bytes = (await readFile(new URL("../dist" + asset, import.meta.url))).length;
+        await page.waitForFunction(async ({ asset, bytes }) => {
+          const cached = await caches.match(asset);
+          return cached && (await cached.arrayBuffer()).byteLength === bytes;
+        }, { asset, bytes }, { timeout: 8000, polling: 250 });
+        metrics.cachedBytes = bytes;
+      }
       if (name === "weak" || stream) {
         const end = await page.evaluate(() => performance.getEntriesByType("resource")
           .find((r) => r.name.includes("/assets/app-first-"))?.responseEnd);
