@@ -44,6 +44,7 @@ export function SpaceTasksEntryPanel({ slug, spaceTitle, readOnly, onMutated }: 
   readOnly?: boolean;
   onMutated?: () => void;
 }) {
+  const [renderedSlug, setRenderedSlug] = useState(slug);
   const [tasks, setTasks] = useState<Task[] | null>(null);
   const [loadError, setLoadError] = useState(false);
   const [name, setName] = useState("");
@@ -57,6 +58,16 @@ export function SpaceTasksEntryPanel({ slug, spaceTitle, readOnly, onMutated }: 
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
+  if (renderedSlug !== slug) {
+    setRenderedSlug(slug);
+    setTasks(null);
+    setLoadError(false);
+    setFormError("");
+    setCreating(false);
+    setBusyId(null);
+    setConfirmDeleteId(null);
+  }
+
   const mountedRef = useRef(true);
   const epochRef = useRef(0);
   const loadSeqRef = useRef(0);
@@ -69,7 +80,7 @@ export function SpaceTasksEntryPanel({ slug, spaceTitle, readOnly, onMutated }: 
     onMutatedRef.current = onMutated;
   });
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -79,6 +90,16 @@ export function SpaceTasksEntryPanel({ slug, spaceTitle, readOnly, onMutated }: 
       busyIdRef.current = null;
     };
   }, []);
+
+  useLayoutEffect(() => {
+    if (prevSlugRef.current !== slug) {
+      prevSlugRef.current = slug;
+      epochRef.current += 1;
+      loadSeqRef.current += 1;
+      creatingRef.current = false;
+      busyIdRef.current = null;
+    }
+  }, [slug]);
 
   const load = useCallback(async () => {
     const epoch = epochRef.current;
@@ -95,19 +116,6 @@ export function SpaceTasksEntryPanel({ slug, spaceTitle, readOnly, onMutated }: 
   }, [slug]);
 
   useEffect(() => {
-    if (prevSlugRef.current !== slug) {
-      prevSlugRef.current = slug;
-      epochRef.current += 1;
-      loadSeqRef.current += 1;
-      creatingRef.current = false;
-      busyIdRef.current = null;
-      setTasks(null);
-      setLoadError(false);
-      setFormError("");
-      setCreating(false);
-      setBusyId(null);
-      setConfirmDeleteId(null);
-    }
     void load();
   }, [slug, load]);
 
@@ -155,12 +163,14 @@ export function SpaceTasksEntryPanel({ slug, spaceTitle, readOnly, onMutated }: 
   const toggle = async (task: Task, enabled: boolean) => {
     if (busyIdRef.current || !mountedRef.current) return;
     const epoch = epochRef.current;
+    loadSeqRef.current += 1;
     busyIdRef.current = task.id;
     setBusyId(task.id);
     setTasks((list) => list?.map((x) => (x.id === task.id ? { ...x, enabled } : x)) ?? list);
     try {
       const saved = await setSpaceTaskEnabled(task, enabled);
       if (!mountedRef.current || epochRef.current !== epoch) return;
+      loadSeqRef.current += 1;
       setTasks((list) => list?.map((x) => (x.id === task.id ? saved : x)) ?? list);
       onMutatedRef.current?.();
     } catch {
