@@ -3,6 +3,7 @@ package transcript
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -56,6 +57,7 @@ type TurnResumeBoundary struct {
 	continuationInterrupted bool
 	continuationEnded       bool
 	continuationSeen        bool
+	endMark                 proto.Item // the owner segment's own end, zero when it has none or worked on
 	lastActivity            time.Time
 }
 
@@ -122,7 +124,26 @@ func (b TurnResumeBoundary) OwnerItems(items []proto.Item) []proto.Item {
 	return itemsBetween(items, max(b.ownerSeq, b.cutOffSeq-1), b.lastSeq)
 }
 
-// LaterItems is the same for what follows the owner's own segment, the continuation included.
+// EndedByItself reports that the transcript closes the owner's own segment with nothing done after it. An end that
+// row's compaction wrote is none.
+func (b TurnResumeBoundary) EndedByItself(row proto.Session, items []proto.Item) bool {
+	return b.endMark.Kind != "" && slices.ContainsFunc(WithoutCompactionEnds(row, items), func(it proto.Item) bool {
+		return it.Kind == b.endMark.Kind && it.Seq == b.endMark.Seq && it.ID == b.endMark.ID
+	})
+}
+
+// HandedOver reports that the owner's own segment ended in a handoff to the owner. A question they have not answered
+// also outlives a call that the stop cut off behind it.
+func (b TurnResumeBoundary) HandedOver(items []proto.Item) bool {
+	return awaitingOwnerAnswer(itemsBetween(items, b.ownerSeq, b.lastSeq)) || LastCallReachedUser(b.OwnerItems(items))
+}
+
+// ContinuationHandedOver is the same for what follows the owner's own segment.
+func (b TurnResumeBoundary) ContinuationHandedOver(items []proto.Item) bool {
+	return awaitingOwnerAnswer(itemsBetween(items, b.lastSeq, math.MaxInt)) || LastCallReachedUser(b.LaterItems(items))
+}
+
+// LaterItems is what OwnerItems is, for what follows the owner's own segment, the continuation included.
 func (b TurnResumeBoundary) LaterItems(items []proto.Item) []proto.Item {
 	return itemsBetween(items, max(b.lastSeq, b.cutOffSeq-1), math.MaxInt)
 }
@@ -421,6 +442,9 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 	silentFinish := false
 	reactionFinish := -1
 	interruptedAt := 0 // the notice of the restart that stopped the turn
+	// An earlier segment can be recorded in full only after a later attempt was claimed. What it left without a
+	// result is judged again, as the current one is.
+	var earlier []resumeSegment
 	if systemTurn {
 		reactionFinish = silentReactionIndex(items[ownerIndex:])
 	}
@@ -459,9 +483,9 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 			if phase != phaseOwner || (!atClaim && !atRestart) {
 				return out, TurnResumeStopped
 			}
+			interruptedAt = it.Seq
 			out.lastSeq, out.lastItemID = it.Seq, it.ID
 			if atRestart {
-				interruptedAt = it.Seq
 				// The runtime interrupts only a turn at work, however long ago the
 				// transcript last showed any of it: one command can run for an hour.
 				if it.TS.After(out.lastActivity) {
@@ -490,6 +514,8 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 					// turn. Never borrow the answer of an unrelated inserted round.
 					anonymous = anonymous || it.ClientMsgID == ""
 					phase = phasePrevious
+					earlier = append(earlier, resumeSegment{uses, results, interruptedAt})
+					uses, results, interruptedAt = make(map[string]proto.Item), make(map[string]proto.Item), 0
 					answeredBefore, endedBefore, previousCut = previousAnswered, previousEnded, false
 					continue
 				}
@@ -505,8 +531,8 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 					phase = phaseInserted
 					continue
 				}
-				// Only the latest continuation's tool outcomes can block its replay.
 				if continuationID != "" {
+					earlier = append(earlier, resumeSegment{uses, results, interruptedAt})
 					uses, results = make(map[string]proto.Item), make(map[string]proto.Item)
 					interruptedAt = 0
 				}
@@ -559,8 +585,14 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 				out.ownerFailure = failureText(it)
 			case it.Kind == "turn_duration":
 				answerEnded = true
+				if out.ownerFailure == "" {
+					out.endMark = it
+				}
 			case it.Role == "assistant" || it.Kind == proto.KindToolResult:
 				out.ownerFailure = ""
+			}
+			if failed || it.Kind != "turn_duration" && (it.Role == "assistant" || it.Kind == proto.KindToolResult) {
+				out.endMark = proto.Item{}
 			}
 			if !failed && clearsResumeAnswer(it) {
 				ownerAnswered, out.failedAfterAnswer = false, false
@@ -593,7 +625,15 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 				ownerAnswered, answerEnded, out.failedAfterAnswer = true, false, false
 			}
 		case phasePrevious:
-			previousCut = previousCut || it.Kind == proto.KindNotice && it.Text == InterruptedNotice
+			if it.Kind == proto.KindNotice && it.Text == InterruptedNotice {
+				previousCut, interruptedAt = true, it.Seq
+			}
+			switch it.Kind {
+			case proto.KindToolUse:
+				uses[it.ToolUseID] = it
+			case proto.KindToolResult:
+				results[it.ToolUseID] = it
+			}
 			if !previousCut && startsNewWork(it) {
 				previousAnswered, previousEnded = answeredBefore, endedBefore
 			}
@@ -644,20 +684,21 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 	out.continuationInterrupted = currentIdentified && phase == phaseContinuation && cause == proto.StopRestart && !out.continuationEnded
 	// Every call with a durable result is complete: --resume keeps its result in the history
 	// and the continuation never re-executes it. Tool names are not an eligibility gate.
-	var dangling []TurnResumeDanglingCall
-	for id, use := range uses {
-		result, ok := results[id]
-		if !ok || result.Seq < use.Seq || unknownToolOutcome(result) {
-			atRestart := ok && interruptedAt > 0 && result.Seq > interruptedAt
-			dangling = append(dangling, TurnResumeDanglingCall{
-				name:      canonicalAutoResumeToolName(use.ToolName),
-				summary:   summarizeToolInput(use.ToolInput),
-				atRestart: atRestart,
-			})
-			if !ok || result.Seq < use.Seq || atRestart || cutOffResult(result, cause) {
-				out.cutOffSeq = max(out.cutOffSeq, use.Seq)
+	current := resumeSegment{uses, results, interruptedAt}
+	dangling, cutOff := current.dangling(cause)
+	out.cutOffSeq = cutOff
+	out.toolCalls = len(uses)
+	later := maps.Clone(results)
+	for _, segment := range slices.Backward(earlier) {
+		for id := range segment.uses {
+			if result, ok := later[id]; ok && segment.results[id].Kind == "" {
+				segment.results[id] = result // recorded behind the next prompt
 			}
 		}
+		left, _ := segment.dangling(cause)
+		dangling = append(dangling, left...)
+		out.toolCalls += len(segment.uses)
+		maps.Copy(later, segment.results)
 	}
 	sort.Slice(dangling, func(i, j int) bool {
 		if dangling[i].name != dangling[j].name {
@@ -665,9 +706,34 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 		}
 		return dangling[i].summary < dangling[j].summary
 	})
-	out.toolCalls = len(uses)
 	out.dangling = dangling
 	return out, TurnResumeEligible
+}
+
+// resumeSegment is what one prompt's work called, and where a restart interrupted it.
+type resumeSegment struct {
+	uses, results map[string]proto.Item
+	interruptedAt int
+}
+
+// dangling lists the calls whose outcome is unknown, and the last of them that the stop cut off.
+func (s resumeSegment) dangling(cause proto.StopCause) (calls []TurnResumeDanglingCall, cutOffSeq int) {
+	for id, use := range s.uses {
+		result, ok := s.results[id]
+		if ok && result.Seq >= use.Seq && !unknownToolOutcome(result) {
+			continue
+		}
+		atRestart := ok && s.interruptedAt > 0 && result.Seq > s.interruptedAt
+		calls = append(calls, TurnResumeDanglingCall{
+			name:      canonicalAutoResumeToolName(use.ToolName),
+			summary:   summarizeToolInput(use.ToolInput),
+			atRestart: atRestart,
+		})
+		if !ok || result.Seq < use.Seq || atRestart || cutOffResult(result, cause) {
+			cutOffSeq = max(cutOffSeq, use.Seq)
+		}
+	}
+	return calls, cutOffSeq
 }
 
 // isTurnFailure: it is the error a turn broke off with.
@@ -793,6 +859,18 @@ func awaitingOwnerDecision(items []proto.Item) bool {
 				call.taskReviewVerdict == "accepted" && call.taskReviewUserCheck {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// awaitingOwnerAnswer is awaitingOwnerDecision for a question of this turn alone. A review that waits for the owner
+// holds up one task, not the rest of the turn's work.
+func awaitingOwnerAnswer(items []proto.Item) bool {
+	paired, _ := PairedToolResults(items)
+	for i, result := range paired {
+		if name, _ := supervisionToolCall(items[i]); name == "ask_user" && !result.IsError && OwnerAnsweredDecisionTool(items[i], *result) == "" {
+			return true
 		}
 	}
 	return false

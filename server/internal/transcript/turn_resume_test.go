@@ -574,7 +574,8 @@ func TestCodexRestartNoticeBoundary(t *testing.T) {
 	}
 	stop := abort[0]
 	stop.Seq = 13
-	if _, why := AssessTurnResumeSettled(append(items, stop), "owner-1", 11, nil, id); why != TurnResumeStopped {
+	// Without a cause the interrupt can be the restart's own, so it does not read as a stop.
+	if _, why := AssessTurnResumeSettled(append(items, stop), "owner-1", 11, nil, id); why != TurnResumeBadBoundary {
 		t.Fatalf("continuation stop: %q", why)
 	}
 }

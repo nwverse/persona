@@ -70,6 +70,32 @@ func resumed(owner bool) func(*testing.T, *db.DB) {
 	}
 }
 
+// A question the owner has not answered yet keeps the recovery from claiming or sending a continuation, whatever the
+// transcript of the interrupted turn shows behind it.
+func TestOpenQuestionHoldsRestartContinuation(t *testing.T) {
+	e := scopeEnv(t, proto.Item{ClientMsgID: "turn-resume:tok"}, resumed(true))
+	ctx := t.Context()
+	rows, err := e.db.RecoverableTurns(ctx, "m1", "conv-side", 1)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("interrupted turn: %d rows, %v", len(rows), err)
+	}
+	turn := rows[0]
+	fence := db.TurnResumeFence{Machine: "m1", Session: "conv-side", ClientMsgID: turn.ClientMsgID, Epoch: 1, SegmentID: turn.SegmentID,
+		SegmentMachine: turn.SegmentMachine, SegmentSession: turn.SegmentSession, OwnerGeneration: turn.OwnerGeneration, StopGeneration: turn.StopGeneration,
+		CheckpointSeq: 1, CheckpointRef: "ref", PreviousClaimToken: "tok"}
+	if ok, err := e.db.TurnResumeDispatchCurrent(ctx, fence, "tok"); err != nil || !ok {
+		t.Fatalf("before the question: dispatch %v %v", ok, err)
+	}
+	e.ask("conv-side", nil)
+	if ok, err := e.db.TurnResumeDispatchCurrent(ctx, fence, "tok"); err != nil || ok {
+		t.Fatalf("with the question open: dispatch %v %v", ok, err)
+	}
+	claim, err := e.db.ClaimTurnResume(ctx, fence, "next", time.Minute)
+	if err != nil || claim == nil || claim.Reason != db.TurnClaimApproval || claim.Permanent {
+		t.Fatalf("with the question open: claim %+v %v", claim, err)
+	}
+}
+
 var typedByOwner = proto.Item{ClientMsgID: "phone-1"}
 
 // dispatched records conv-side as started by conv-main.
