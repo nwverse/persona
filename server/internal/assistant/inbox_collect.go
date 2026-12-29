@@ -528,9 +528,7 @@ func (s *Service) inboxReplayItems(chatID string, messageIDs []string) (string, 
 // Only a positive mergeability observation can rearm a conflict.
 func (s *Service) publishReviewConflict(ctx context.Context, todoID string, status TodoPRStatus) error {
 	if status.Mergeable && !status.Conflicts && status.State == "open" && status.HeadOID != "" && status.BaseOID != "" {
-		s.inbox.HoldRounds()
-		defer s.inbox.ReleaseRounds()
-		return inboxcontext.ResolveConflict(ctx, s.store(), status.URL, status.HeadOID, status.CheckedAt)
+		return s.inbox.ObserveClean(ctx, status.URL, status.HeadOID, status.BaseOID, status.CheckedAt)
 	}
 	if !inboxcontext.ReviewConflictPublishable(status.Own, status.State, status.Conflicts, status.HeadOID, status.BaseOID) {
 		return nil
@@ -550,14 +548,13 @@ func (s *Service) publishDeploymentSkip(ctx context.Context, f assistantwire.Dep
 	return inboxcontext.PublishDeploymentSkip(ctx, f, now, s.lang(ctx), inboxPostSource, s.publishSyntheticInbox)
 }
 
-func (s *Service) publishSyntheticInbox(ctx context.Context, source, identity string, thing connector.InboxThing) (bool, error) {
+func (s *Service) publishSyntheticInbox(ctx context.Context, source, identity, base string, thing connector.InboxThing) (bool, error) {
 	if err := s.inboxReady(ctx); err != nil {
 		return false, err
 	}
-	b := &s.inbox
-	b.HoldRounds()
-	defer b.ReleaseRounds()
-	added, err := inboxcontext.PublishSynthetic(ctx, s.store(), identity, thing, func(event connector.InboxThing) error {
+	s.inbox.HoldRounds()
+	defer s.inbox.ReleaseRounds()
+	added, err := inboxcontext.PublishSynthetic(ctx, s.store(), identity, base, thing, func(event connector.InboxThing) error {
 		return s.saveSyntheticInbox(ctx, source, event)
 	})
 	if err == nil && s.inboxTodoForwardOn(ctx) {
@@ -572,27 +569,11 @@ func (s *Service) saveSyntheticInbox(ctx context.Context, source string, thing c
 	name := b.names[source]
 	b.srcMu.RUnlock()
 	s.inbox.SyncRuleVisibility(ctx)
-	b.Hold()
-	b.externalCapture = s.externalInboxDB() != nil
-	// This already-tiered activity skips model admission, including on an extension.
-	batch := b.BeginRound(true)
-	changed := b.applyConnector(source, name, []connector.InboxThing{thing}, thing.At)
-	// Keep the ordinary mute and rollback rules, scoped to this new activity.
-	for _, it := range changed {
-		batch.Select(it.ID)
-	}
-	changed = append(changed, b.RoundMuted(b.ApplyMutesLocked(thing.At, batch.Selection()))...)
-	b.Release()
-	// Resolve scoped-source admission just like an ordinary collection. Until
-	// this finishes, externalChecking deliberately excludes legacy forwarding.
-	s.prepareExternalInbox(ctx, changed)
-	b.Hold()
-	changed, _ = b.sortBatch(batch, changed, thing.At)
-	b.SettleRound()
-	writes := b.RoundSaved(changed)
-	b.EndRound()
-	b.Release()
-	if failed := s.inbox.SaveUndo(ctx, changed, s.inbox.UndoWrites(writes, "synthetic Inbox item")); len(failed) != 0 {
+	changed, saved := b.SaveScopedRound(ctx, thing.At, func() []*InboxItem {
+		b.externalCapture = s.externalInboxDB() != nil
+		return b.applyConnector(source, name, []connector.InboxThing{thing}, thing.At)
+	}, s.prepareExternalInbox, b.sortBatch)
+	if !saved {
 		return fmt.Errorf("synthetic Inbox item could not be saved")
 	}
 	s.observeCriterionInboxEvents(ctx, changed)

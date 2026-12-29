@@ -144,7 +144,7 @@ func (h externalDispatch) Gate(ctx context.Context, work w.ExternalInboxWork, cf
 		// Query task facts and receipts only after releasing the Inbox lock.
 		defer func() {
 			if tier != TierNoise && s.stalePRWake(ctx, &snap) {
-				tier = TierNoise
+				tier, err = TierNoise, b.RememberSuppression(ctx, work, &snap)
 			}
 		}()
 	}

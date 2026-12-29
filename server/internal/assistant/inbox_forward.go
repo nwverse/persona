@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/task/links"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -928,6 +929,7 @@ func (s *Service) openTodoRepositories(ctx context.Context, ids []string) (map[s
 }
 
 type todoForwardDelivery struct {
+	stale        bool // Leave the row intact without recording a delivery.
 	status       string
 	machineID    string
 	sessionID    string
@@ -946,21 +948,26 @@ func (s *Service) stalePRWake(ctx context.Context, it *InboxItem) bool {
 	if it.Connector == nil || it.Kind != "review_conflict" && it.Kind != inboxcontext.DeploymentSkipKind {
 		return false
 	}
-	var latest TodoPRStatus
 	url := normalizePRKey(it.Connector.URL)
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		if p := t.PRStatus; p != nil && p.CheckedAt.After(latest.CheckedAt) && normalizePRKey(p.URL) == url {
-			latest = *p
+	matches := func(p TodoPRStatus) bool { return normalizePRKey(p.URL) == url }
+	tasks, err := s.todos.read(records.WithHeaderOnly(records.ForLiveWork(ctx)), nil, func(t *Todo) bool {
+		return t.PRStatus != nil && matches(*t.PRStatus) || slices.ContainsFunc(t.OtherPRs, matches)
+	})
+	if err != nil {
+		return false
+	}
+	var latest inboxcontext.LatestPR
+	for _, t := range tasks {
+		if p := t.PRStatus; p != nil && matches(*p) {
+			latest.Observe(p.State, p.HeadOID, p.Mergeable, p.Conflicts, p.CheckedAt)
 		}
 		for _, p := range t.OtherPRs {
-			if p.CheckedAt.After(latest.CheckedAt) && normalizePRKey(p.URL) == url {
-				latest = p
+			if matches(p) {
+				latest.Observe(p.State, p.HeadOID, p.Mergeable, p.Conflicts, p.CheckedAt)
 			}
 		}
 	}
-	s.todos.mu.RUnlock()
-	return inboxcontext.StalePRWake(ctx, s.store(), it.Kind, it.Connector.URL, string(it.Connector.HeadOID), it.UpdatedAt, latest.State, latest.HeadOID, latest.Mergeable && !latest.Conflicts, latest.CheckedAt)
+	return latest.Stale(ctx, s.store(), it.Kind, it.Connector.URL, string(it.Connector.HeadOID), it.UpdatedAt)
 }
 
 func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, it *InboxItem, snap InboxItem, m todoForwardMatch) {
@@ -987,7 +994,8 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, it *InboxItem, 
 
 	// Re-check that the to-do is still open right before delivery.
 	curTodo, ok := s.todoNow(m.todo.ID)
-	if !ok || !taskOpen(curTodo) || s.stalePRWake(ctx, &snap) {
+	// A deployment skip can still settle an exact wait before its generic wake is filtered.
+	if !ok || !taskOpen(curTodo) || (snap.Source != inboxPostSource || snap.Kind != inboxcontext.DeploymentSkipKind) && s.stalePRWake(ctx, &snap) {
 		_ = s.finishTodoForward(ctx, inboxTodoForwardRecord{InboxItemID: snap.ID, TodoID: m.todo.ID}, false)
 		return
 	}
@@ -1012,6 +1020,10 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, it *InboxItem, 
 	envelope := formatInboxTodoForwardEnvelope(&snap, curTodo, m.canonicalURL, m.matchKind)
 	prs, _ := inboxItemPRs(&snap)
 	res := s.deliverInboxForwardToTodo(ctx, &snap, curTodo, m.canonicalURL, envelope, pending)
+	if res.stale {
+		_ = s.finishTodoForward(ctx, inboxTodoForwardRecord{InboxItemID: snap.ID, TodoID: curTodo.ID}, false)
+		return
+	}
 	if res.status == TodoForwardFailed && curTodo.Supervision != nil && !s.reporterStopped(ctx, curTodo.Origin) {
 		g := superviseSignal{Todo: curTodo.ID, Kind: sigInbox, Report: inboxForwardFailure, Key: snap.ID + "@" + snap.Last,
 			Detail: "The Inbox event could not reach the task's Agent. Review the linked event and decide the next step.",
@@ -1258,15 +1270,18 @@ func (s *Service) deliverInboxForwardToTodo(ctx context.Context, it *InboxItem, 
 		clientMsgID = pending.ClientMsgID
 	}
 
+	if it.Source == inboxPostSource && it.Kind == inboxcontext.DeploymentSkipKind {
+		if pending == nil && it.NowKey() != NowDoneMuted {
+			if delivery, handled := s.forwardDeploymentSkipToWait(ctx, it, t, canonicalURL); handled {
+				return delivery
+			}
+		}
+		if s.stalePRWake(ctx, it) {
+			return todoForwardDelivery{stale: true}
+		}
+	}
 	if pending != nil && pending.MachineID != "" && pending.SessionID != "" {
 		return s.retryUncertainInboxForward(ctx, it, t, canonicalURL, envelope, *pending, clientMsgID)
-	}
-
-	if it.Source == inboxPostSource && it.Kind == inboxcontext.DeploymentSkipKind && it.NowKey() != NowDoneMuted {
-		delivery, handled := s.forwardDeploymentSkipToWait(ctx, it, t, canonicalURL)
-		if handled {
-			return delivery
-		}
 	}
 
 	// An event is evidence for the supervisor to verify, not authorization to restart a parked worker.
