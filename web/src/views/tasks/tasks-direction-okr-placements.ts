@@ -10,6 +10,8 @@ import type { UIPlacementVisibility } from "../../lib/ui-placements-wire";
 
 export const TASKS_DIRECTION_OKR_REGION = "core/tasks.direction-okr" satisfies WebUIPlacementRegionID;
 export const TASKS_DIRECTION_OKR = "module/task-workspace/direction-okr" satisfies WebUIPlacementEntryID;
+// The manual measurement action is opt-in: the post-upgrade board stays unchanged
+// until the owner enables this entry in Settings › Interface Layout.
 export const TASKS_DIRECTION_OKR_COLLECTION =
   "module/task-workspace/direction-okr-collection" satisfies WebUIPlacementEntryID;
 
@@ -17,8 +19,6 @@ export const tasksDirectionOkrPlacementBinding = {
   region: TASKS_DIRECTION_OKR_REGION,
   entries: {
     [TASKS_DIRECTION_OKR]: { defaultVisibility: "pinned" as UIPlacementVisibility },
-    // The manual measurement action is opt-in: the post-upgrade board stays unchanged
-    // until the owner enables this entry in Settings › Interface Layout.
     [TASKS_DIRECTION_OKR_COLLECTION]: { defaultVisibility: "hidden" as UIPlacementVisibility },
   },
 } as const;

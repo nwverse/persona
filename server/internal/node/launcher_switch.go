@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -104,7 +105,7 @@ func (n *Node) unrecordedSwitch(id string) *proto.PendingSwitch { return n.switc
 
 // putPendingSwitch sets session id's pending switch (nil: none) where it is kept, and tells the hub.
 func (n *Node) putPendingSwitch(id string, ps *proto.PendingSwitch) {
-	if n.state.setPendingSwitch(id, ps) {
+	if n.state.queueSwitch(id, ps) {
 		n.switches().setPending(id, nil)
 	} else {
 		n.switches().setPending(id, ps)
@@ -450,7 +451,7 @@ func (n *Node) checkSwitchConfigDir(id, launcher, dir string, known bool) error 
 var loginShellConfigDir = func(ctx context.Context) (string, bool) {
 	ctx, cancel := context.WithTimeout(ctx, claude.OnboardingShellEnvTimeout)
 	defer cancel()
-	out, err := loginShell(ctx, localEnvironmentRead("CLAUDE_CONFIG_DIR", "__PERSONA_CONFIG_DIR__")).Output()
+	out, err := oneShot(loginShell(ctx, localEnvironmentRead("CLAUDE_CONFIG_DIR", "__PERSONA_CONFIG_DIR__"))).Output()
 	if err != nil {
 		return "", false
 	}
@@ -499,7 +500,7 @@ func (n *Node) launcherClaudeDir(ctx context.Context, launcher string) (string, 
 func (n *Node) switchModel(launcher, cwd, dir string, dirKnown bool) (string, bool) {
 	if l, managed := n.managedLauncher(launcher); managed {
 		env := providerEnv(l, "", "", false)
-		for _, k := range claudeModelVars {
+		for _, k := range nodeassistant.ClaudeModelVars() {
 			if env[k] != "" {
 				return "", true
 			}
@@ -642,10 +643,7 @@ func (n *Node) retargetStopped(ctx context.Context, id, launcher, from, model st
 			return refusal(proto.CodeSwitchPickModel, fmt.Sprintf("what launcher %s runs by default cannot be seen: pick one of its models", launcher), nil)
 		}
 	}
-	n.state.update(id, func(v *sessionState) bool {
-		v.Launcher, v.Model, v.ModelFingerprint, v.PendingSwitch = launcher, model, "", nil
-		return true
-	})
+	n.state.retargetStoppedLauncher(id, launcher, model)
 	n.notifySessions()
 	n.logf("session %s: not running; its Resume now uses launcher %s (model %q), not %s", id, launcher, model, own)
 	return nil
@@ -1015,7 +1013,7 @@ func (n *Node) quitForLauncherRestart(ctx context.Context, id, launcher string, 
 func switchStartCtx(ctx context.Context, a host.Agent, h host.Host, ref host.PaneRef, shells []string, dir, cwd string) (context.Context, context.CancelFunc) {
 	sctx := withAdoptedPane(withStartHost(ctx, h.Kind()), &host.Created{SlotID: a.TabID, SpaceID: a.WorkspaceID, Pane: ref}, shells)
 	if dir == "" || filepath.Clean(dir) != filepath.Clean(cwd) {
-		sctx = withCdFirst(sctx) // the shell is elsewhere: --resume finds the conversation by its folder (Codex runs in Dir)
+		sctx = modelswitch.WithCdFirst(sctx) // the shell is elsewhere: --resume finds the conversation by its folder (Codex runs in Dir)
 	}
 	return context.WithTimeout(sctx, switchStartWait)
 }
@@ -1024,7 +1022,7 @@ func switchStartCtx(ctx context.Context, a host.Agent, h host.Host, ref host.Pan
 // start's new record still has the one it was carried over with), and the model picked on the old launcher, which the
 // list showed until a reply.
 func (n *Node) switched(id string, ps proto.PendingSwitch) {
-	n.state.setPendingSwitch(id, nil)
+	n.state.queueSwitch(id, nil)
 	n.switches().setPending(id, nil)
 	n.noteSwitchedModel(id, ps)
 	n.notifySessions()

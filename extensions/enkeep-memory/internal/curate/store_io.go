@@ -57,12 +57,20 @@ func storeIOOf(ctx context.Context) *storeIO {
 }
 
 // src is the knowledge base for a call made with ctx: when ctx is the lock holder's own (withStoreIO), each call
-// releases the store's lock for its length.
+// releases the store's lock for its length; when ctx carries a Stage-1 read budget, every read is bounded and
+// accounted through the unified Stage-1 gateway.
 func (c *Curator) src(ctx context.Context) kbsrc.Source {
-	if t := storeIOOf(ctx); t != nil && c.Src != nil {
-		return unlockedSource{inner: c.Src, io: t}
+	s := c.Src
+	if s == nil {
+		return nil
 	}
-	return c.Src
+	if t := storeIOOf(ctx); t != nil {
+		s = unlockedSource{inner: s, io: t}
+	}
+	if _, ok := stage1ReadBudgetOf(ctx); ok {
+		s = stage1BoundedSource{c: c, inner: s}
+	}
+	return s
 }
 
 // unlockedSource is a kbsrc.Source whose calls run through storeIO.do.

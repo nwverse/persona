@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
 	"maps"
 	"time"
 
@@ -102,16 +103,13 @@ func (s *Service) leaderProgressReport(ctx context.Context, lead string, p leade
 		if b.told.Progress == nil {
 			b.told.Progress = map[string]leaderProgress{}
 		}
-		s.directionTreeSoon()
 		b.told.Progress[seat.Space+"/"+lead] = p
-		err := s.saveLeaderReportsLocked(ctx)
-		if err != nil {
+		if err := s.saveLeaderReportsLocked(ctx); err != nil {
 			b.loaded = false
-		}
-		b.mu.Unlock()
-		if err != nil {
+			b.mu.Unlock()
 			return false, err
 		}
+		b.mu.Unlock()
 	} else {
 		cfg := s.settings(ctx)
 		leadMachine := s.directionMachine(ctx, cfg, lead)
@@ -142,8 +140,8 @@ func (s *Service) leaderProgressReport(ctx context.Context, lead string, p leade
 			return false, err
 		}
 		b.mu.Unlock()
-		s.directionTreeSoon()
 	}
+	s.refreshDirectionTree(false)
 	if !s.todoEventsOn() {
 		return false, nil
 	}
@@ -165,26 +163,22 @@ func (s *Service) directionNameRoutes() {
 
 // directionOf is a copy of direction id's record, nil when it has none or the records cannot be read.
 func (s *Service) directionOf(id string) *direction {
-	b := &s.directions
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.directionsLocked(context.Background()) || b.m[id] == nil {
-		return nil
+	if d, ok, loaded := s.directionSnapshot(context.Background(), id); loaded && ok {
+		return &d
 	}
-	cp := *b.m[id]
-	return &cp
+	return nil
 }
 
 // directionSessionNames uses the same canonical resolver as the tree without opening
 // the knowledge base while publish holds pubMu. directionsSync publishes refreshed
 // project fallbacks once the knowledge base is available; explicit names are immediate.
-func (s *Service) directionSessionNames(ctx context.Context, cfg Settings, titles map[string]shownTitle) map[string]string {
+func (s *Service) directionSessionNames(ctx context.Context, cfg Settings, titles map[string]titlebook.View) map[string]string {
 	return s.directionNames(ctx, cfg, titles, false)
 }
 
 // todoDirectionLabels includes recorded directions even after they stop receiving new work.
 func (s *Service) todoDirectionLabels(ctx context.Context, cfg Settings) map[string]string {
-	titles, ok := s.conversationTitles()
+	titles, ok := s.titles.Snapshot()
 	if !ok {
 		rejectTodoListCache(ctx)
 	}
@@ -192,7 +186,7 @@ func (s *Service) todoDirectionLabels(ctx context.Context, cfg Settings) map[str
 }
 
 // directionNames can include ended directions for to-do attribution. Only cfg.Leaders are current leaders.
-func (s *Service) directionNames(ctx context.Context, cfg Settings, titles map[string]shownTitle, includeEnded bool) map[string]string {
+func (s *Service) directionNames(ctx context.Context, cfg Settings, titles map[string]titlebook.View, includeEnded bool) map[string]string {
 	leaders := cfg.Leaders
 	if !includeEnded && len(leaders) == 0 {
 		return nil
@@ -239,7 +233,7 @@ func (s *Service) directionNames(ctx context.Context, cfg Settings, titles map[s
 				projects[d.Project] = project.Name
 			}
 		}
-		names[id] = nameOf(&d, titles[id].title, projects, available)
+		names[id] = nameOf(&d, titles[id].Title(), projects, available)
 	}
 	return names
 }
@@ -247,7 +241,7 @@ func (s *Service) directionNames(ctx context.Context, cfg Settings, titles map[s
 // leaderNames are what the directions of leaders ids are called now (directionName), read once for all of them; a
 // leader with no name at all is called by its id.
 func (s *Service) leaderNames(ctx context.Context, ids []string) map[string]string {
-	titles, _ := s.conversationTitles()
+	titles, _ := s.titles.Snapshot()
 	ds := make(map[string]*direction, len(ids))
 	slugs := make([]string, 0, len(ids))
 	for _, id := range ids {
@@ -256,7 +250,7 @@ func (s *Service) leaderNames(ctx context.Context, ids []string) map[string]stri
 			ds[id], project = d, d.Project
 		}
 		if project == "" {
-			project = s.archived.projects.Project(ctx, s.store(), id)
+			project = s.directions.projects.Project(ctx, s.store(), id)
 		}
 		if project != "" {
 			slugs = append(slugs, project)
@@ -269,13 +263,13 @@ func (s *Service) leaderNames(ctx context.Context, ids []string) map[string]stri
 		if d := ds[id]; d != nil {
 			if d.Project == "" {
 				cp := *d
-				cp.Project = s.archived.projects.Project(ctx, s.store(), id)
-				name = nameOf(&cp, titles[id].title, pn, ok)
+				cp.Project = s.directions.projects.Project(ctx, s.store(), id)
+				name = nameOf(&cp, titles[id].Title(), pn, ok)
 			} else {
-				name = nameOf(d, titles[id].title, pn, ok)
+				name = nameOf(d, titles[id].Title(), pn, ok)
 			}
 		} else {
-			name = directionName(nil, titles[id].title, pn[s.archived.projects.Project(ctx, s.store(), id)])
+			name = directionName(nil, titles[id].Title(), pn[s.directions.projects.Project(ctx, s.store(), id)])
 		}
 		if seat, _ := s.activeSupervisor(ctx, id); seat.IsSpace() {
 			name = cmp.Or(name, seat.Name, id) + " [space:" + seat.Space + "]"
@@ -308,10 +302,10 @@ func (s *Service) activeConversationLineIDs(ctx context.Context, cfg Settings, b
 	}
 	s.todos.mu.RUnlock()
 	return convpins.ActiveConversationIDs(cfg.Main, cfg.BackgroundSupervisor, base, cfg.PinnedConversations, taskSups, hidden, func(id string) bool {
-		if s.isArchived(id) {
+		if s.archive().Has(id) {
 			return false
 		}
-		if sp, known := s.conversationSpace(ctx, id); !known || s.privateSupervisor(ctx, sp) || s.trackPolicy(ctx, sp).DenyMainRead {
+		if sp, known := s.conversationSpace(ctx, id); !known || s.privateSupervisor(ctx, sp) || s.trackPolicy(ctx, sp).DeniesMainRead() {
 			return false
 		}
 		return true

@@ -9,9 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/kb/kbdocadapt"
 	"github.com/nwverse/persona/server/internal/meetingsession/meetingsessionapp"
-	"github.com/nwverse/persona/server/internal/modules/recording"
-	"github.com/nwverse/persona/server/internal/modules/recording/writers"
-	"github.com/nwverse/persona/server/internal/recordinghost"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -22,40 +20,43 @@ import (
 var _ recordingkbport.Store = (*kbdocadapt.Adapter)(nil)
 
 // Compile-time binding of the recordingwire-side domain-neutral port to the
-// extension kbport.Store. Both are the same eight-method surface (Commit,
-// UpdateBook, PutAsset, GetAsset, ReadSnapshot, ReadPart, ReadBook, List) and
-// the Core adapter satisfies it too (Wave B2-5, Tracking #34719): the
-// recording module consumes core.KBDoc() directly as recordingkbport.Store.
+// extension kbport.Store.
 var _ recordingkbport.Store = (recordingwire.KBDocStore)(nil)
 var _ recordingwire.KBDocStore = (*kbdocadapt.Adapter)(nil)
 
-// The candidate room tools read the same ranked earlier material, artifact book and recording metadata as the legacy
-// tools without making the legacy Layer the writer. Writers constructed here are request-local and read-only for
-// these three methods.
-var _ recordinghost.RoomMaterialReader = (*writers.Writers)(nil)
-
 // Compile-time binding of the resident meeting-session service's scalar adapter
-// to the recording extension's domain-neutral session port (Wave B3, S2,
-// PR-B3-6). The adapter lives in meetingsessionapp (the adapter layer cannot
-// import application and application already imports the adapt mapping), uses
-// only basic types and never imports the extension; this root is the one place
-// the structural match is asserted.
+// to the recording extension's domain-neutral session port (Wave B3, S2).
 var _ recordingsessionport.Port = (*meetingsessionapp.PortAdapter)(nil)
 
-// The recording module: its layer, which the assistant reaches through internal/recordinghost.
-func init() {
-	modules = append(modules, recording.Module{})
-	recordinghost.Provide(recording.Module{}.Info().ID,
-		func(h recordinghost.Host, knobs *recordinghost.Knobs) recordinghost.Layer {
-			return recording.New(h, knobs)
-		},
-		func(core recordingwire.Core) recordinghost.RoomMaterialReader { return writers.New(core, nil) })
+// recordingMetadata preserves the module.recording feature flag, opt-in default,
+// and catalog metadata after Wave C7 retired the legacy in-process module
+// (server/internal/modules/recording). Native client capture shells across
+// Web/Apple/Android/Harmony continue gating on module.recording seamlessly.
+type recordingMetadata struct{}
 
-	// Standard extension registration for recording (Tracking #34719, #36339 Wave C6).
-	// Wave C5e made the candidate the default writer when assistant.recording_writer is absent, and Wave C6
-	// publishes the standalone official marketplace package under extensions/recording/ and opens controlled
-	// built-in-to-market handoff (DisableBuiltinHandoff: false, AutoHandoff: true). The legacy recordinghost
-	// seam above stays linked until Wave C7 retires internal/modules/recording.
+func (recordingMetadata) Info() modapi.Info {
+	return modapi.Info{
+		ID:         "recording",
+		API:        modapi.API,
+		Origin:     modapi.OriginBuiltin,
+		Default:    modapi.DefaultOff,
+		Title:      "Meeting recording",
+		Categories: []string{"apps", "voice_media"},
+		Tier:       modapi.TierFeatured,
+		HotReload:  false,
+		Feature:    "module.recording",
+		HostTarget: &modapi.HostTarget{Kind: modapi.HostTargetExtension, ID: "recording"},
+	}
+}
+
+func (recordingMetadata) Register(modapi.Host) error { return nil }
+
+func init() {
+	modules = append(modules, recordingMetadata{})
+
+	// Standard extension registration for recording (Tracking #34719, #36339 Wave C6/C7).
+	// The standalone official marketplace package lives under top-level extensions/recording/
+	// and controlled built-in-to-market handoff (AutoHandoff: true) is active.
 	builtinext.RegisterStandard(builtinext.StandardExtension{
 		Module:           "recording",
 		Subcommand:       "recording",

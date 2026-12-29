@@ -34,6 +34,8 @@ import persona.core.domain.sort.NeedsYouRow
 import persona.core.domain.sort.displayTabName
 import persona.core.domain.sort.displayTitle
 import persona.feature.chat.AnswerDeliveryLine
+import persona.feature.chat.CardToReadNote
+import persona.feature.chat.OutboundPreviewBlock
 import persona.feature.chat.SupervisorHeldNote
 import java.time.Instant
 
@@ -96,7 +98,11 @@ internal fun glassRequestAskLine(request: Interaction, res: Resources, permissio
             if (tool == "Bash" && !command.isNullOrBlank()) {
                 "$tool: ${command.replace(GlassAskWhitespace, " ").trim()}"
             } else {
-                permissionText.replace(GlassAskWhitespace, " ").trim().takeIf { it.isNotBlank() }
+                val preview = request.outboundPreviewSummary()
+                val canonical = listOfNotNull(preview.targetText, preview.body?.lineSequence()?.firstOrNull()?.takeIf(String::isNotBlank))
+                    .joinToString(" \u00B7 ")
+                canonical.takeIf(String::isNotBlank)
+                    ?: permissionText.replace(GlassAskWhitespace, " ").trim().takeIf { it.isNotBlank() }
             }
         }
     }
@@ -113,7 +119,7 @@ internal fun glassPlaceLine(sessionTitle: String?, machine: String?): String =
     listOfNotNull(
         sessionTitle?.trim()?.takeIf { it.isNotEmpty() },
         machine?.trim()?.takeIf { it.isNotEmpty() },
-    ).joinToString(" · ")
+    ).joinToString(" \u00B7 ")
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -135,7 +141,8 @@ internal fun GlassNeedsYouCardRow(
     val res = agentResources()
     val expired = request.expired(now)
     val supervisorHeld = request.isSupervisorHeld
-    val effectiveReadOnly = readOnly || supervisorHeld
+    val terminalOnly = request.isTerminalOnly
+    val effectiveReadOnly = readOnly || supervisorHeld || terminalOnly
     val enabled = online && !effectiveReadOnly && approvable && !expired && !request.answerLocked && !RequestDeliveries.locks(delivery)
     val question = request.quickQuestion()
     val place = if (showsPlace) glassPlaceLine(request.sessionTitle, machine) else ""
@@ -209,6 +216,9 @@ internal fun GlassNeedsYouCardRow(
                 overflow = TextOverflow.Ellipsis,
             )
         }
+        if (request.kind == "permission" && request.messagePreview != null) {
+            OutboundPreviewBlock(request)
+        }
 
         blockedNote?.let {
             Text(it, style = type.caption, color = palette.cautionText)
@@ -217,6 +227,8 @@ internal fun GlassNeedsYouCardRow(
 
         if (supervisorHeld && !readOnly) {
             SupervisorHeldNote(compact = true)
+        } else if (terminalOnly && !readOnly) {
+            CardToReadNote(request)
         } else if (!effectiveReadOnly) {
             when (request.kind) {
                 "permission" -> {

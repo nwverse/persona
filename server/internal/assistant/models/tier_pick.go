@@ -116,6 +116,7 @@ type TierPick struct {
 
 // TierCandidateCheck is one candidate as the pick judged it (several candidates only).
 type TierCandidateCheck struct {
+	startFailed      bool
 	Index            int    `json:"index"`
 	Launcher         string `json:"launcher"`
 	Model            string `json:"model,omitempty"`
@@ -464,7 +465,7 @@ func (s *Component) chooseTierCandidate(ctx context.Context, avail *launcherAvai
 			} else {
 				status = avail.CheckQuota(ctx, c.Launcher, c.Model)
 				if status.Available && strings.TrimSpace(c.Model) != "" {
-					resolved, offered := s.ResolveCandidateModel(ctx, machine, c.Launcher, c.Model)
+					resolved, offered := s.resolveTierCandidateModel(ctx, machine, c.Launcher, c.Model)
 					if offered {
 						list[i].Model = resolved
 						if !strings.EqualFold(resolved, strings.TrimSpace(c.Model)) {

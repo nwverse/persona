@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/wireids"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,9 +14,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func enableCoreTaskReads(t *testing.T, s *Service) {
@@ -37,9 +41,7 @@ func TestCoreTaskReadsShareTheTodoLedger(t *testing.T) {
 		setSettings(t, e.s, func(v *Settings) { v.TasksKernel.state = labsOff })
 		clock := newFakeClock()
 		e.s.tpush.SetAfter(clock.After)
-		e.s.tview.mu.Lock()
-		e.s.tview.after = clock.After
-		e.s.tview.mu.Unlock()
+		e.s.viewBook.SetClockForTest(nil, clock.After)
 		old := createLegacyTask(t, e, "Old finished task")
 		oldPath := "/api/v1/todos/" + old.ID
 		e.must(http.MethodPatch, oldPath, `{"done":true}`)
@@ -134,10 +136,10 @@ func TestCoreTaskReadsFilterBeforePagination(t *testing.T) {
 		recent := createLegacyTask(t, e, "Recently finished task")
 		e.must(http.MethodPatch, "/api/v1/todos/"+recent.ID, `{"done":true}`)
 
-		now := e.s.todoViewNow()
-		asks := map[string]*acceptAsk{
-			deferred.ID: {Conclusion: true, Outcome: outcomeDecide, AskedAt: now, Reason: "Choose a color", ForBriefing: true},
-			quiet.ID:    {Conclusion: true, Outcome: outcomeDecide, AskedAt: now, Reason: "Review the draft"},
+		now := e.s.viewBook.Now()
+		asks := map[string]*acceptance.Ask{
+			deferred.ID: {Conclusion: true, Outcome: acceptance.OutcomeDecide, AskedAt: now, Reason: "Choose a color", ForBriefing: true},
+			quiet.ID:    {Conclusion: true, Outcome: acceptance.OutcomeDecide, AskedAt: now, Reason: "Review the draft"},
 		}
 		for id, ask := range asks {
 			if _, _, err := e.s.updateSupervision(t.Context(), id, func(v *Supervision) bool {
@@ -152,10 +154,7 @@ func TestCoreTaskReadsFilterBeforePagination(t *testing.T) {
 				})
 			}
 		}
-		e.s.accept.mu.Lock()
-		e.s.accept.loaded = true
-		e.s.accept.asks = asks
-		e.s.accept.mu.Unlock()
+		acceptancetest.PutAll(e.s.accept, asks)
 
 		legacy := decodeTaskReply[todosList](t, e.must(http.MethodGet, "/api/v1/todos", ""))
 		i := slices.IndexFunc(legacy.Todos, func(todo listedTodo) bool { return todo.ID == deferred.ID })
@@ -256,7 +255,7 @@ func TestCoreTaskReadPhasesAndLegacyRollups(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	now := e.s.todoViewNow()
+	now := e.s.viewBook.Now()
 	canWait := false
 	storeTodoViewState(t, st, decision.ID, db.TodoStateRecord{
 		Lifecycle: "open", ExecutionState: "waiting_owner", AskID: projection.DecisionAskID(now), CanWait: &canWait,
@@ -381,7 +380,7 @@ func TestCoreTaskReadsUseTheStoredDetailAndLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	gate := mustAddTodoBlocker(t, ctx, e.s, task.ID, todoBlockerKindTodoDone, prerequisite.ID, "{}")
-	brief, err := e.s.putTaskBrief(ctx, briefRecord{Goal: task.Title, StartedBy: briefByOwner, DoneWhen: []string{"Record the results"}}, task.ID)
+	brief, err := e.s.tbriefs.Create(ctx, e.s, briefs.BriefRecord{Goal: task.Title, StartedBy: briefs.ByOwner, DoneWhen: []string{"Record the results"}}, task.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -425,28 +424,42 @@ func TestCoreTaskReadsUseTheStoredDetailAndLifecycle(t *testing.T) {
 	}
 }
 
-func TestCoreTaskDetailExposesOptionalStage(t *testing.T) {
+func TestCoreTaskReadsShareObservedStage(t *testing.T) {
 	e := newTodoEnv(t, nil)
 	todoViewClock(e)
-	enableCoreTaskReads(t, e.s)
 	task := createLegacyTask(t, e, "Example task")
 	path := "/api/v1/tasks/" + task.ID
-	readTask := func() map[string]json.RawMessage {
-		t.Helper()
-		return decodeTaskReply[struct {
-			Task map[string]json.RawMessage `json:"task"`
-		}](t, e.must(http.MethodGet, path, "")).Task
+	before := decodeTaskReply[struct{ Task map[string]json.RawMessage }](t, e.must(http.MethodGet, path, "")).Task
+	if before["stage"] != nil || before["stage_kind"] != nil || before["other_prs"] != nil {
+		t.Fatalf("empty stage fields must be omitted: stage=%s stage_kind=%s other_prs=%s", before["stage"], before["stage_kind"], before["other_prs"])
 	}
 
-	withoutStage := readTask()
-	if withoutStage["stage"] != nil || withoutStage["stage_kind"] != nil {
-		t.Fatalf("expected omitted stage fields, got stage=%s, stage_kind=%s", withoutStage["stage"], withoutStage["stage_kind"])
+	const current = "https://github.com/example/demo/pull/12"
+	const earlier = "https://github.com/example/demo/pull/11"
+	e.s.todos.mu.Lock()
+	e.s.todos.todos[task.ID].Origin = "example"
+	e.s.todos.mu.Unlock()
+	e.s.publishRuntimeStage(task.ID, todoStage{
+		Stage: "develop", Kind: "code", PR: current, PRs: []string{earlier},
+		PRStatus:        &TodoPRStatus{URL: current, State: "open", Review: "approved", Checks: "success"},
+		EarlierPRStatus: map[string]TodoPRStatus{earlier: {URL: earlier, State: "merged"}},
+		Delivery:        &TodoDelivery{State: deliveryPR},
+	})
+	detail := decodeTaskReply[taskDetails](t, e.must(http.MethodGet, path, "")).Task
+	legacy := decodeTaskReply[struct{ Todo Todo }](t, e.must(http.MethodGet, "/api/v1/todos/"+task.ID, "")).Todo
+	list := decodeTaskReply[todosList](t, e.must(http.MethodGet, "/api/v1/todos", "")).Todos
+	brief := (briefTodoPort{s: e.s}).OpenProgressTodos(t.Context())
+	if len(list) != 1 || len(brief) != 1 || detail.Stage != "merge" || legacy.Stage != detail.Stage ||
+		list[0].Stage != detail.Stage || brief[0].Stage != detail.Stage {
+		t.Fatalf("observed stage varies across detail, legacy detail, list and briefing: %q, %q, %+v, %+v", detail.Stage, legacy.Stage, list, brief)
 	}
-
-	e.s.publishRuntimeStage(task.ID, todoStage{Stage: "develop", Kind: "code"})
-	withStage := readTask()
-	if string(withStage["stage"]) != `"develop"` || string(withStage["stage_kind"]) != `"code"` {
-		t.Fatalf("expected stage=develop and stage_kind=code, got stage=%s, stage_kind=%s", withStage["stage"], withStage["stage_kind"])
+	if detail.StageKind != "code" || detail.PRURL != current || detail.PRStatus == nil ||
+		detail.PRStatus.State != "open" || detail.PRStatus.Review != "approved" || detail.PRStatus.Checks != "success" ||
+		len(detail.OtherPRs) != 1 || detail.OtherPRs[0].URL != earlier || detail.Delivery == nil || detail.Delivery.State != deliveryPR {
+		t.Fatalf("detail dropped stage metadata: %+v", detail)
+	}
+	if kept, _ := e.s.todoNow(task.ID); kept.Stage != "develop" {
+		t.Fatalf("reading overwrote the recorded stage: %q", kept.Stage)
 	}
 }
 
@@ -513,14 +526,10 @@ func TestCoreTaskReadsTimelineKeepsEventsWithoutUsableCauses(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := manyTodos(1)
-			t.Cleanup(s.todoViewsStop)
+			t.Cleanup(s.viewBook.Stop)
 			enableCoreTaskReads(t, s)
 			const id = "todo_bench000000"
-			s.tbriefs.mu.Lock()
-			link := s.tbriefs.links[id]
-			link.Continues = " \t "
-			s.tbriefs.links[id] = link
-			s.tbriefs.mu.Unlock()
+			briefstest.SetContinues(t, &s.tbriefs, s, id, " \t ")
 			s.todos.mu.Lock()
 			task := s.todos.todos[id]
 			task.ExternalRun = &assistantwire.TodoExternalRun{
@@ -550,7 +559,7 @@ func TestCoreTaskReadsTimelineKeepsEventsWithoutUsableCauses(t *testing.T) {
 
 func TestCoreTaskReadsOpenOlderClosedTasksWithoutAListRead(t *testing.T) {
 	s := manyTodos(60)
-	t.Cleanup(s.todoViewsStop)
+	t.Cleanup(s.viewBook.Stop)
 	enableCoreTaskReads(t, s)
 	const id = "todo_bench000000"
 	resp := serve(s, http.MethodGet, "/api/v1/tasks/"+id, "")
@@ -678,13 +687,12 @@ func TestCoreTaskDetailExposesDecisionReviewDismissal(t *testing.T) {
 	e.s.todos.todos = map[string]*Todo{"task": {ID: "task", Title: "Example task", Supervision: &Supervision{
 		State: reviewNeedsUser, Reviews: []TaskReview{{At: at, Verdict: reviewNeedsUser, Note: "Original explanation"}},
 	}}}
-	e.s.accept.loaded = true
-	e.s.accept.asks = map[string]*acceptAsk{"task": {
-		AskedAt: at.Add(time.Second), Conclusion: true, Outcome: outcomeDecide,
+	acceptancetest.PutAll(e.s.accept, map[string]*acceptance.Ask{"task": {
+		AskedAt: at.Add(time.Second), Conclusion: true, Outcome: acceptance.OutcomeDecide,
 		Reason: "Which option?", Recommend: "Option A",
 		Options:  []DecisionOption{{Label: "Option A"}, {Label: "Option B"}},
 		Deadline: at.Add(-time.Minute), Reversible: true,
-	}}
+	}})
 	enableCoreTaskReads(t, e.s)
 
 	readDetail := func() taskDetails {
@@ -703,7 +711,7 @@ func TestCoreTaskDetailExposesDecisionReviewDismissal(t *testing.T) {
 	}
 
 	dismissed := e.must(http.MethodPost, "/api/v1/tasks/task/decision-dismiss", dismissalBody(at, ""))
-	var receipt decisionReview
+	var receipt projection.DecisionReview
 	if err := json.Unmarshal(dismissed.Body.Bytes(), &receipt); err != nil || receipt.DismissalID == "" || !receipt.ReviewAt.Equal(at) {
 		t.Fatalf("dismiss receipt: %s (%v)", dismissed.Body, err)
 	}

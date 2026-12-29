@@ -100,3 +100,27 @@ func TestMergeBusyItemsDedupesMachineAndConversationRows(t *testing.T) {
 		t.Fatalf("merged = %+v", merged)
 	}
 }
+
+func TestWaitEndedNamesTheComputerUnlessWorkWasInTheWay(t *testing.T) {
+	busy := i18n.Err("hub-selfupdate.err_busy")
+	row := func(reason string) []BusyItem {
+		return ProjectIdleRefusal(IdleRefusal("box", reason), nil, nil, "Studio", i18n.En)
+	}
+	turn := BusyItem{MachineID: "box", Machine: "Studio", SessionID: "c1", Title: "Fix the build", Code: BusyConversationTurn}
+	for _, tc := range []struct {
+		name  string
+		shown []BusyItem
+		want  string
+	}{
+		{"offline", row("device_offline"), "It was still waiting for Studio, so it didn’t update (Offline or reconnecting). Try again later"},
+		{"cannot say", row("native_idle_proof_missing"), "It was still waiting for Studio, so it didn’t update (Idle state could not be confirmed). Try again later"},
+		{"a turn", []BusyItem{turn}, i18n.Localize(busy, i18n.En)},
+		{"a turn and a computer", append(row("device_offline"), turn), i18n.Localize(busy, i18n.En)},
+		{"no computer to name", ProjectIdleRefusal(IdleRefusal("", "device_roster_changed"), nil, nil, "", i18n.En), i18n.Localize(busy, i18n.En)},
+		{"nothing seen", nil, i18n.Localize(busy, i18n.En)},
+	} {
+		if got := i18n.Localize(WaitEnded(tc.shown, busy), i18n.En); got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}

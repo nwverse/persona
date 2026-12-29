@@ -69,7 +69,8 @@ class AgentBotsRepositoryTest {
         following.cancelAndJoin()
         val api = Api { awaitCancellation() }
         val next = AgentBotsRepository(api, Connection(), scope, disk, gapMillis = 0)
-        next.awaitBots(listOf(asking))
+        withTimeout(5_000) { next.restored.first { it } }
+        assertEquals(listOf(asking), next.bots.first())
         assertEquals("nothing is asked before a page follows", 0, api.reads.get())
     }
 

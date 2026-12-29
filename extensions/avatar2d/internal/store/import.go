@@ -363,7 +363,7 @@ func (s *Store) stagePack(tree, prefix, d string, files []string) (*rig.Pack, []
 	var pjDoc any
 	_ = json.Unmarshal(pjBytes, &pjDoc)
 	var refs []jsonRef
-	jsonStrings(pjDoc, "", func(field, value string) {
+	packRefs(pjDoc, "", func(field, value string) {
 		if strings.HasSuffix(strings.ToLower(value), ".png") {
 			refs = append(refs, jsonRef{field: field, value: value})
 		}
@@ -905,17 +905,20 @@ func (s *Store) commit(candidate string, report map[string]any, meta map[string]
 	}, nil
 }
 
+func uniqueIDStem(base string) string {
+	stem := regexp.MustCompile(`-\d+$`).ReplaceAllString(base, "")
+	stem = truncateUTF8Bytes(stem, 120)
+	if stem == "" {
+		return "avatar"
+	}
+	return stem
+}
+
 func (s *Store) uniqueID(base string) string {
 	if s.findID(base) == "" {
 		return base
 	}
-	stem := regexp.MustCompile(`-\d+$`).ReplaceAllString(base, "")
-	if len(stem) > 120 {
-		stem = stem[:120]
-	}
-	if stem == "" {
-		stem = "avatar"
-	}
+	stem := uniqueIDStem(base)
 	for i := 2; i < 10000; i++ {
 		candidate := stem + "-" + strconv.Itoa(i)
 		if s.findID(candidate) == "" {

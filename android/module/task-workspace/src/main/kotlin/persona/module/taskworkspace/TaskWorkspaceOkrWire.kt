@@ -238,8 +238,8 @@ data class OkrCycleSnapshotWire(
 data class OkrSeriesStateWire(
     val series: OkrMetricSeriesWire = OkrMetricSeriesWire(),
     val baseline: Double = 0.0,
-    val current: Double = 0.0,
-    @SerialName("net_change") val netChange: Double = 0.0,
+    val current: Double? = null,
+    @SerialName("net_change") val netChange: Double? = null,
     @SerialName("verified_self") val verifiedSelf: Double = 0.0,
     @SerialName("verified_external") val verifiedExternal: Double = 0.0,
     val unverified: Double = 0.0,

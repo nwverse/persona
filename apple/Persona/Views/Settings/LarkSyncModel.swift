@@ -221,11 +221,7 @@ enum LarkSyncText {
     /// The hub's RFC 3339 times, with or without fractions of a second.
     static func date(_ s: String?) -> Date? {
         guard let s, !s.isEmpty else { return nil }
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = f.date(from: s) { return d }
-        f.formatOptions = [.withInternetDateTime]
-        return f.date(from: s)
+        return JSON.parseDate(s)
     }
 }
 
@@ -267,7 +263,7 @@ extension APIClient {
         try JSON.decoder.decode(ConnectorPrompt.self, from: await request("POST", Self.larkSync + path, body: body, timeout: 40))
     }
 
-    private static func seg(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(.init(charactersIn: "-._~"))) ?? s }
+    private static func seg(_ s: String) -> String { HubPath.segment(s) }
 
     func larkSyncView() async throws -> LarkSyncView { try await larkSyncCall("GET", "") }
     func setLarkSyncSchedule(_ hour: Int) async throws -> LarkSyncView { try await larkSyncCall("PUT", "", body: ["schedule_hour": hour]) }

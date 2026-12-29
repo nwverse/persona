@@ -64,10 +64,7 @@ func TestOmpFallbackToSessionKeepsRestore(t *testing.T) {
 	ompExtension(t, rh, "omp-r", map[string]any{"session_id": id, "status": "idle", "pane_id": "w1:p10", "cwd": cwd})
 	onlyRow(t, listSessions(t, n), id)
 
-	n.mu.Lock()
-	pane := n.panes["w1:p10"]
-	n.mu.Unlock()
-	if pane != id {
+	if pane := boundTo(n, "w1:p10"); pane != id {
 		t.Fatalf("the pane is still %q", pane)
 	}
 	argv, ok := n.agentResumeArgv(agentLaunch{Agent: ompAgent, Launcher: ompAgent, ID: id}, id)
@@ -81,10 +78,8 @@ func TestOmpStartResumeAliasesTheFallback(t *testing.T) {
 	t.Setenv("PI_CODING_AGENT_DIR", "")
 	n, _, _, _ := piHerdrNode(t)
 	id := "01c00000-0000-7000-8000-000000000004"
-	n.mu.Lock()
-	n.agents[id] = host.Agent{Agent: ompAgent, PaneID: "w1:p11", AgentStatus: proto.StatusIdle}
-	n.idAlias = map[string]paneAlias{"omp-w1-p11": {id: id, pane: "w1:p11"}}
-	n.mu.Unlock()
+	seedLiveAgent(n, id, host.Agent{Agent: ompAgent, PaneID: "w1:p11", AgentStatus: proto.StatusIdle})
+	seedAlias(n, "omp-w1-p11", id, "w1:p11")
 	res, err := request(t, n, "session.start", map[string]any{"cwd": n.home, "launcher": "omp", "resume_session_id": "omp-w1-p11"})
 	if err != nil {
 		t.Fatal(err)

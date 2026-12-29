@@ -17,6 +17,17 @@
   "desc_minimax": "minimax.cn, needs a mainland China account",
   "name_minimax_intl": "MiniMax",
   "desc_minimax_intl": "MiniMax's international platform, pay as you go",
+  "name_volcengine": "Volcengine Ark",
+  "desc_volcengine": "Volcengine's Ark platform, pay as you go",
+  "name_volcengine_coding": "Volcengine Ark Coding Plan",
+  "desc_volcengine_coding": "Volcengine Ark Coding Plan subscription with a plan key; quota is spent only at its own endpoint",
+  "name_volcengine_agent": "Volcengine Ark Agent Plan",
+  "desc_volcengine_agent": "Volcengine Ark Agent Plan subscription with a plan key; quota is spent only at its own endpoint",
+  "group_volcengine": "Volcengine Ark",
+  "group_desc_volcengine": "Volcengine's Ark platform; pay as you go and each plan use their own key",
+  "variant_volcengine": "Pay as you go",
+  "variant_volcengine_coding": "Coding Plan",
+  "variant_volcengine_agent": "Agent Plan",
   "name_grok": "Grok",
   "desc_grok": "xAI, pay as you go; can't run the main chat or Agents"
 }

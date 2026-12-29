@@ -19,6 +19,7 @@ spec/
     wire/             协议解码
     wire-envelope/    WebSocket 共享 Envelope 的宽容解码，iOS 源码推导并由 Rust / Kotlin host JNI 回放
     injected/         hub 注入给模型的消息怎么认
+    plan-continuation/ a to-do several plans ran: the cards each plan's line keeps, checked by the web, iOS and Android
     comments/         comment blocks a message leads with (web and iOS)
     sync/             chat sync scenarios: hub state, frames with faults, what each device shows
     sync-driver/      one hub group's reconnect, event cursor and lifecycle decisions
@@ -44,6 +45,7 @@ spec/
     provider-import-link/ provider import links: what the web builds and what the hub reads
     deep-links/       links to Persona's pages: the hub's paths and what each client opens for a link
     agent-bots/       the row of an Orca bot in Agents → Bots: what the server decides and every client decodes
+    bot-sessions/     an Orca bot's session row (`bot` on Session, `state`, `awaits_reply`, `unseen_result`, `asks`) vs the same row without `bot`
     agent-names/      what every client calls each coding agent (names.json)
     model-names/      a model id as people read it, its context window, and whether a reply's model is the one picked (names.json)
     permission-modes/ what every client calls each permission mode, in en, zh-Hans and ja (names.json)
@@ -135,6 +137,8 @@ spec/
 | html-preview-reads | [README](fixtures/html-preview-reads/README.md): which files beside an `.html` page its preview reads when the page's scripts and network are both on: below the page's folder or the conversation's folder (not the home folder or above it), no hidden name, a web file type |
 | session-info | [README](fixtures/session-info/README.md): exact `/info` read-only detail decoding, identity-before-tombstone rejection, conflicting capability rejection, recoverable `session_hidden` vs permanent `conversation_deleted`, and confirmed-miss error gating for short-prefix archive lookup across hub (Go) and web |
 | agent-bots | [README](fixtures/agent-bots/README.md): the `bot` object of an Orca bot's row (#41188), a case for every status and for what is left out, checked by the server (Go) and iOS (Swift) |
+| bot-sessions | [README](fixtures/bot-sessions/README.md): an Orca bot's session row (`bot` on `Session`, `state`, `awaits_reply`, `unseen_result`, `asks`) for Home Chats and other bot chats vs the same row without `bot` (#42034), checked by the server (Go `fleetstate` and `proto`), Android (`WireFixturesTest`) and Web (`agent-bot.test.ts`) |
+| navigation | [README](fixtures/navigation/README.md): `/api/v1/navigation` `navigation_sidebar_visibility_v2` 跨端默认隐藏全部侧边栏页面（含内置页、`settings` 与扩展页）与 `sidebar_enabled` 显式开启/恢复默认契约（#44362、#44501），由服务端（Go `navprefs`）与 Web（`ui-placements-behavior-fixtures.test.ts`）重放验证 |
 | tokens | 见各自 [README](tokens/README.md)；校验夹具如放在 `fixtures/tokens/`，结构由该领域 README 说明 |
 
 ## 夹具约定

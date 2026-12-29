@@ -731,11 +731,13 @@ func TestSummarySaysWhenSeenAndWhoseSubtask(t *testing.T) {
 func TestShownToKeepsAHiddenParentFromExtensions(t *testing.T) {
 	id := func(s string) string { return s }
 	child := assistantwire.TaskSummary{ID: "todo_child", Title: "Book the van", PartOf: "todo_move",
-		SeenAt: time.Date(2026, 12, 23, 9, 30, 0, 0, time.UTC), EffectiveDirectionID: "dir_home", EffectiveDirectionName: "Home"}
+		StoryProgress: &assistantwire.TaskStoryProgress{Criterion: "Private acceptance criterion"},
+		SeenAt:        time.Date(2026, 12, 23, 9, 30, 0, 0, time.UTC), EffectiveDirectionID: "dir_home", EffectiveDirectionName: "Home"}
 	if got := ShownTo(false, []string{"todo_child"}, id)(child); got != child {
 		t.Errorf("the owner's summary changed: %+v", got)
 	}
 	want := WithoutEffectiveDirections(child)
+	want.StoryProgress = nil
 	if got := ShownTo(true, []string{"todo_child", "todo_move"}, id)(child); got != want {
 		t.Errorf("an extension shown the parent got %+v, want %+v", got, want)
 	}
@@ -792,5 +794,63 @@ func TestFingerprintCoversAdditiveFields(t *testing.T) {
 	}
 	if Fingerprint(base) != Fingerprint(base) {
 		t.Error("fingerprint is not deterministic")
+	}
+}
+
+func TestSummaryAtCarriesDecisionFreshness(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	asked := func(age time.Duration) todoview.Facts {
+		return todoview.Facts{ID: "todo_ask_fresh", LifecycleState: assistantwire.OverviewLifecycleNeedsRecheck,
+			Ask: &todoview.Ask{AskedAt: now.Add(-age)}}
+	}
+	view := assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseNeedsYou}
+	for _, tc := range []struct {
+		name       string
+		facts      todoview.Facts
+		wantGroup  string
+		wantReason string
+	}{
+		{"fresh decision is current", todoview.Facts{ID: "todo_ask_fresh", LifecycleState: assistantwire.OverviewLifecycleActive, Ask: &todoview.Ask{AskedAt: now.Add(-2 * time.Hour)}}, "current", ""},
+		{"needs_recheck inside 48h stays current", asked(30 * time.Hour), "current", ""},
+		{"needs_recheck past 48h is recheck", asked(49 * time.Hour), "recheck", "needs_recheck_age"},
+		{"week-old decision is recheck", todoview.Facts{ID: "todo_ask_old", LifecycleState: assistantwire.OverviewLifecycleActive, Ask: &todoview.Ask{AskedAt: now.Add(-8 * 24 * time.Hour)}}, "recheck", "aged"},
+		{"non-decision has no freshness", todoview.Facts{ID: "todo_plain", LifecycleState: assistantwire.OverviewLifecycleActive}, "", ""},
+		{"closed decision has no freshness", todoview.Facts{ID: "todo_ask_done", LifecycleState: assistantwire.OverviewLifecycleNeedsRecheck, DoneAt: &now, Ask: &todoview.Ask{AskedAt: now.Add(-72 * time.Hour)}}, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := SummaryAt("assistant", &tc.facts, view, nil, false, now)
+			if task.Freshness != tc.wantGroup || task.FreshnessReason != tc.wantReason {
+				t.Fatalf("freshness = %q/%q, want %q/%q", task.Freshness, task.FreshnessReason, tc.wantGroup, tc.wantReason)
+			}
+		})
+	}
+}
+
+func TestNextChangeBoundaryUsesFreshness(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	facts := todoview.Facts{ID: "todo_ask_age", LifecycleState: assistantwire.OverviewLifecycleNeedsRecheck,
+		Ask: &todoview.Ask{AskedAt: now.Add(-47 * time.Hour)}}
+	if got, want := todoview.NextChangeBoundary(now.Add(3*time.Hour), &facts, now), now.Add(time.Hour); !got.Equal(want) {
+		t.Fatalf("NextChangeBoundary = %v, want freshness boundary %v", got, want)
+	}
+}
+
+func TestSourceReportExpiresOnTheQuietTaskRevision(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	checked := now.Add(-22 * time.Hour)
+	f := todoview.Facts{ID: "todo_ask_wait", LifecycleState: assistantwire.OverviewLifecycleNeedsRecheck,
+		Ask: &todoview.Ask{AskedAt: now.Add(-72 * time.Hour), SourceCheck: assistantwire.DecisionCheck{At: checked, Outcome: assistantwire.DecisionCheckValid}}}
+	view := assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseNeedsYou}
+	row := SummaryAt("assistant", &f, view, nil, false, now)
+	boundary := todoview.NextChangeBoundary(time.Time{}, &f, now)
+	if row.Freshness != "current" || row.FreshnessReason != "source_valid" || !row.FreshnessCheckedAt.Equal(checked) || !boundary.Equal(now.Add(2*time.Hour)) {
+		t.Fatalf("unexpected checked summary: %+v, boundary %v", row, boundary)
+	}
+	after := SummaryAt("assistant", &f, view, nil, false, boundary)
+	if todoview.ClassOf(view).ForPush(time.Time{}, &row) == todoview.ClassOf(view).ForPush(time.Time{}, &after) {
+		t.Fatal("a quiet expiry will not tell listening clients to re-read the row")
+	}
+	if after.Freshness != "recheck" || after.FreshnessReason != "source_check_due" || !after.FreshnessCheckedAt.Equal(checked) {
+		t.Fatalf("report stayed current: %+v", after)
 	}
 }

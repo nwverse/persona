@@ -111,6 +111,14 @@ type LauncherPreset struct {
 	SignupURL string `json:"signup_url,omitempty"`
 	// DisplayName is the provider's name in the request's language ("Zhipu GLM" in Chinese); Name stays the plain one.
 	DisplayName string `json:"display_name,omitempty"`
+	// Group is the id of the provider family this preset belongs to: the add-provider picker offers presets sharing a
+	// group as one row, then its presets as a second step. Empty: the preset is its own row.
+	Group string `json:"group,omitempty"`
+	// GroupName, GroupDescription and VariantName are the group's title and description and this preset's short name
+	// inside it, in the request's language (built-in presets only).
+	GroupName        string `json:"group_name,omitempty"`
+	GroupDescription string `json:"group_description,omitempty"`
+	VariantName      string `json:"variant_name,omitempty"`
 	// ModelsError says why the plugin's own list could not be had (the declared models are still there).
 	ModelsError string `json:"models_error,omitempty"`
 }

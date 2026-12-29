@@ -35,6 +35,23 @@ type secretsPorts struct {
 // NewSecrets constructs the password and 1Password cards on the root's narrow ports, keeping their approved writes in
 // approvals.
 func NewSecrets(base platform.Base, approvals *secrets.Approvals, p SecretsPorts) *secrets.Component {
+	requirePorts("NewSecrets",
+		portCheck{"Base", base != nil},
+		portCheck{"Approvals", approvals != nil},
+		portCheck{"AskSecretForm", p.AskSecretForm != nil},
+		portCheck{"HandoffApprover", p.HandoffApprover != nil},
+		portCheck{"OwnerCardMaxWait", p.OwnerCardMaxWait != nil},
+		portCheck{"HandoffCardWait", p.HandoffCardWait != nil},
+		portCheck{"RunCardWait", p.RunCardWait != nil},
+		portCheck{"KnowsMachine", p.KnowsMachine != nil},
+		portCheck{"MachineByName", p.MachineByName != nil},
+		portCheck{"MachineIDs", p.MachineIDs != nil},
+		portCheck{"MachineName", p.MachineName != nil},
+		portCheck{"VerifySession", p.VerifySession != nil},
+		portCheck{"AssistantCaller", p.AssistantCaller != nil},
+		portCheck{"IsGuestSession", p.IsGuestSession != nil},
+		portCheck{"Refs", p.Refs != nil},
+	)
 	return secrets.New(secretsHost{Base: base, secretsPorts: p}, approvals)
 }
 

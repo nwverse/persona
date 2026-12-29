@@ -141,8 +141,7 @@ func (h *Hub) deliverNotifyLocalized(in notifyRequest, machine, extID, manager s
 		}
 	}
 	wsr := h.notifyWSFrom(manager, kindAlert, ws, wants, quiet)
-	tracker.setLiveDelivered(wsr.liveDelivered)
-	h.push.settleBurst(burstRes, pushSelected+wsr.selected > 0)
+	h.push.settleDelivery(tracker, burstRes, wsr.liveDelivered, pushSelected+wsr.selected > 0)
 	if reason := (pushOutcome{devices: pushSelected + wsr.selected, reachable: pushReachable + wsr.reachable}).reason(); reason != "" {
 		return wire.NotifyResult{Reason: reason}, nil
 	}

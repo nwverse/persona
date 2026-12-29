@@ -4,17 +4,10 @@ import (
 	"github.com/nwverse/persona/server/internal/osproc"
 )
 
-// ParentOf reports the parent process id of pid; the node supplies procinfo.Parent.
-type ParentOf func(pid int) (int, error)
-
-// StrictDescendant reports whether pid is a descendant of ancestor in the
-// process tree. The node supplies its process-tree walker.
-type StrictDescendant func(pid, ancestor int, parent ParentOf) bool
-
 // WorkerAlive reports whether a retained closed worker is still an alive,
 // correctly-attributed OS process. Captured start identities defeat PID reuse;
 // without them the process tree must still chain to the runtime.
-func WorkerAlive(wpid, runtimePID int, procID, runtimeProcID osproc.ProcIdentity, parent ParentOf, descendant StrictDescendant) bool {
+func WorkerAlive(wpid, runtimePID int, procID, runtimeProcID osproc.ProcIdentity, parent func(int) (int, error), descendant func(pid, ancestor int, parent func(int) (int, error)) bool) bool {
 	if wpid <= 0 || runtimePID <= 0 {
 		return false
 	}

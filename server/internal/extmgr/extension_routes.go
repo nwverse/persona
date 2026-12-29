@@ -12,8 +12,10 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/net/http/httpguts"
+
 	"github.com/nwverse/persona/server/internal/extension"
-	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -28,6 +30,9 @@ type ExtensionDetail struct {
 	Homepage        string `json:"homepage,omitempty"`
 	Origin          string `json:"origin,omitempty"`
 	PreviousVersion string `json:"previous_version,omitempty"`
+	// OfficialPackage reports installed package provenance for claim flows.
+	// False is authoritative. Older managers omit this field.
+	OfficialPackage *bool `json:"official_package,omitempty"`
 	// Rollback is the server-computed Roll back affordance, using the same acceptance as
 	// POST …/rollback (extension.Registry.RollbackTargetFor). It is always present on a detail;
 	// Available false means no rollback is accepted right now. Version names what rollback restores
@@ -43,6 +48,8 @@ type ExtensionDetail struct {
 	PendingPermissions []extension.PermissionLine `json:"pending_permissions,omitempty"`
 	PendingDigest      string                     `json:"pending_permissions_digest,omitempty"`
 	PendingVersion     string                     `json:"pending_version,omitempty"`
+	// MemoryInstallation lets the owner pin a memory provider in manager.json.
+	MemoryInstallation *memoryhost.Installation `json:"memory_installation,omitempty"`
 	// UI are the pages it draws, opened from its settings (plugin_page, and nav_page also on the main navigation;
 	// POST /api/v1/plugins/{id}/-/ui/{ui}).
 	UI []UIPlace `json:"ui,omitempty"`
@@ -159,6 +166,8 @@ func (ps *extensions) detail(ctx context.Context, p *extension.Extension) Extens
 	d := ExtensionDetail{ExtensionView: ps.view(ctx, p), Publisher: m.Publisher, Homepage: m.Homepage, Origin: p.Record.Origin,
 		PreviousVersion: p.Record.PreviousVersion, ReadOnly: p.ReadOnly(), Form: form, Permissions: extension.ExplainWith(l, m, ps.reg.Config(p)),
 		Contributions: ps.contributionViews(p), Depends: ps.reg.DependenciesContext(ctx, m), ExtensionPack: m.ExtensionPack}
+	official := ps.h.installedOfficialPackage(ctx, p.Record)
+	d.OfficialPackage = &official
 	// The Automatic runs rows are server-decided values in the request language; nil when the manifest has no jobs,
 	// so the field is omitted from the answer.
 	d.Schedules = ps.scheduleViews(ctx, p, l)
@@ -201,6 +210,10 @@ func (ps *extensions) detail(ctx context.Context, p *extension.Extension) Extens
 		d.Form = nodeConfirmForm(l, form, m, d.Name)
 	}
 	caller := principalOf(ctx)
+	if (caller.Owner || caller.Admin) && caller.Extension == "" && extension.DeclaresMemorySources(p) &&
+		!p.Record.InstalledAt.IsZero() && p.Record.GrantedDigest != "" {
+		d.MemoryInstallation = &memoryhost.Installation{InstalledAt: p.Record.InstalledAt, PermissionDigest: p.Record.GrantedDigest}
+	}
 	for _, u := range ps.localizeUI(l, ps.uiPlaces("", "", extwire.UIPlatform(caller.Client), caller.UICapabilities)) {
 		if u.Extension == p.Record.ID && extension.FullPage(u.Placement) {
 			d.UI = append(d.UI, u)
@@ -450,11 +463,14 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 			writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", errors.New("invalid drain action or timeout"))
 			return
 		}
-		if req.RecordingWriter != "" {
-			manager := r.URL.Query().Get("manager")
-			if manager == "" || manager != h.opts.ManagerID || len(req.ExtensionIDs) != 1 ||
-				string(req.ExtensionIDs[0]) != recordingExtensionID || req.Action == extension.DrainActionResume {
-				writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", errors.New("invalid recording writer trial request"))
+		if h.opts.Runtime != nil {
+			report, handled, err := h.opts.Runtime.Drain(r.Context(), r.URL.Query().Get("manager"), req)
+			if err != nil {
+				writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", err)
+				return
+			}
+			if handled {
+				writeJSON(w, report)
 				return
 			}
 		}
@@ -564,6 +580,7 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		preserveEntries := r.URL.Query().Get("preserve_entries") == "1"
 		preserveLists := r.URL.Query().Get("entry_lists") != "1" || preserveEntries
 		preserveObjects := r.URL.Query().Get("object_lists") != "1" || preserveEntries
+		before := reg.Snapshot(p.Record.ID)
 		cleared, err := reg.SaveConfigPreserving(r.Context(), p.Record.ID, in.Config, actor(r), preserveLists, preserveObjects, revision)
 		if err != nil {
 			var fe *extension.FieldError
@@ -611,6 +628,9 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		d := ps().detail(r.Context(), p)
 		if len(cleared) > 0 {
 			d.SecretsCleared = cleared
+		}
+		if before != nil && before.Record.Enabled && !p.Record.Enabled { // only another repository address does that
+			d.Warnings = append(slices.Clone(d.Warnings), i18n.T(h.contextLang(r.Context()), "extension-status.repository_address_moved"))
 		}
 		writeExtensionJSON(w, r, detailOut(r, d))
 	}))
@@ -778,6 +798,10 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		}
 		r = h.installConsent(w, r, in.PreviewID, in.Digest, in.DiscardRetained)
 		if r != nil {
+			if err := h.saveConfirmedBuiltin(r.Context(), r.PathValue("id"), in.PreviewID, in.Digest, actorOr(r, "personad extension")); err != nil {
+				writeExtensionChangeError(w, r, http.StatusConflict, "upgrade_failed", err)
+				return
+			}
 			h.installRequest(w, r, r.PathValue("id"), in.PreviewID, in.Digest, in.Bundle, in.Async, "upgrade_failed")
 		}
 	})
@@ -885,35 +909,33 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		}
 		rest := strings.TrimPrefix(r.URL.Path, "/api/v1/extensions/"+id)
 		// /transcription/ and /meeting-audio/ are the manager's only: meeting audio never comes from an app.
-		if hp == nil || hp.proxy == nil || hp.proc == nil || strings.HasPrefix(rest, "/-/") || transcriptionPath(rest) || meetingAudioPath(rest) {
+		_, leaf, voice := extwire.VoiceExtensionPath(r.URL.Path)
+		provider := voice && hp != nil && hp.started != nil && len(hp.started.Full.Items("voice")) > 0
+		if hp == nil || hp.proxy == nil || hp.proc == nil || strings.HasPrefix(rest, "/-/") || transcriptionPath(rest) || meetingAudioPath(rest) ||
+			provider && !ps().servesVoice(hp.id) {
 			writeExtensionResponseError(w, r, http.StatusNotFound, "not_found", errNoExtension)
 			return
 		}
-		if err := h.dispatchHTTP(hp, w, r); err != nil {
+		end, err := hp.proc.BeginHTTP(r.Context())
+		if err != nil {
 			writeExtensionResponseErr(w, r, http.StatusBadGateway, fmt.Errorf("plugin %s is not answering: %w", id, err))
+			return
 		}
+		defer end()
+		h.setCallerHeaders(r)
+		p, _ := r.Context().Value(principalKey{}).(principal)
+		if provider && leaf == "ws" && r.Method == http.MethodGet && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
+			httpguts.HeaderValuesContainsToken(r.Header.Values("Connection"), "upgrade") &&
+			p.Role == roleFull && !p.Paired && p.Extension == "" && h.opts.AnswerableCalls != nil {
+			if calls := h.opts.AnswerableCalls(r.Context(), hp.id, h.usesHubCredential(hp.started)); calls != "" {
+				r.Header.Set("X-Persona-Answerable-Calls", calls)
+			}
+		}
+		hp.serveExtensionHTTP(w, r)
 	})
 }
 
-func (manager *Manager) dispatchHTTP(runtime *hubExtension, out http.ResponseWriter, req *http.Request) error {
-	end, err := runtime.proc.BeginHTTP(req.Context())
-	if err != nil {
-		return err
-	}
-	defer end()
-	if req.Context().Value(installationHTTP{}) != nil {
-		ctx, cancel := context.WithTimeout(req.Context(), host.ReadyWithin)
-		defer cancel()
-		if err := runtime.proc.Wait(ctx); err != nil {
-			return err
-		}
-	}
-	manager.setCallerHeaders(req)
-	runtime.serveExtensionHTTP(out, req)
-	return nil
-}
-
-// listCtx is list with the request's context (for what needs the database).
+// listCtx resolves the views with the request context.
 func (ps *extensions) listCtx(ctx context.Context) []ExtensionView {
 	out := []ExtensionView{}
 	for _, p := range ps.reg.Snapshots() {

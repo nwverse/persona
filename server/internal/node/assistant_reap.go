@@ -47,7 +47,8 @@ func (n *Node) assistantInterrupt(id string) error {
 }
 
 func (n *Node) assistantInterruptAt(id string, hubAt time.Time) error {
-	at := cmp.Or(n.state.stopped(id, proto.StopUser), time.Now().UnixNano())
+	at, _ := n.state.stopped(id, proto.StopUser)
+	at = cmp.Or(at, time.Now().UnixNano())
 	if err := tuisubmit.StopInputsAtHub(n.tuiInputPath(id), time.Unix(0, at), hubAt); err != nil {
 		return err
 	}
@@ -56,13 +57,13 @@ func (n *Node) assistantInterruptAt(id string, hubAt time.Time) error {
 	n.cancelExternalStartups(id)
 	n.cancelAssistantRecovery(id)
 	if n.stopAwaited(id) { // a message waits for the round's turn, holding the lock: it goes in now (assistant_round.go)
-		n.rememberTasks(id, nil)
+		n.clearTasks(id)
 		return nil
 	}
 	defer n.execution().Writes().Take(id)()
 	n.cancelAssistantRecovery(id)
 	if n.runtimeAssistant(id) {
-		return n.assistantInterruptRuntime(context.Background(), id)
+		return n.assistantInterruptRuntime(context.Background(), id, "user_interrupt", "assistant_stop")
 	}
 	n.mu.Lock()
 	p := n.processes.Session(id)
@@ -83,26 +84,7 @@ func (n *Node) assistantInterruptAt(id string, hubAt time.Time) error {
 
 func (c *codexConn) finishInterrupt(err error) {
 	p := c.p
-	c.updateTaskInventory(func(n *Node, current, kept bool) bool {
-		p.taskStopPending.Store(false)
-		if !current && !kept && (n.processes.Session(p.id) != nil || n.assistantState.recoveryClosed) {
-			return false
-		}
-		p.turnInterrupted = true
-		p.forgetTaskInventoryLocked()
-		if err != nil {
-			if kept {
-				keepLaunch(&n.keeper().launches, p) // for its replacement
-				n.keeper().sessions.Delete(p.id)
-			} else if current {
-				n.takeAssistantLocked(p.id)
-			}
-		}
-		if _, known := n.state.get(p.id); n.keeper() != nil && (kept || !known) {
-			n.keeper().rememberTaskStopLocked(p)
-		}
-		return !kept || err != nil
-	})
+	c.n.commitAssistantTasks(p, interruptedTurn{failed: err != nil})
 	if err != nil {
 		p.ownerOr(c.n).retireAuthority(true, p, false) // inventory locks released; identity-gated forget (#33387)
 		p.stop()
@@ -132,7 +114,7 @@ func (n *Node) stopAssistantProcessAndForgetTasks(id string) {
 		p.forgetTaskInventory()
 		p.stop()
 	}
-	n.rememberTasks(id, nil)
+	n.clearTasks(id)
 }
 
 // takeAssistant removes id's process from this Node's and returns it (nil for none).
@@ -168,12 +150,11 @@ func (n *Node) retireAuthority(ok bool, p *assistantProc, keepRecovery bool) { /
 }
 
 // stopAtConnectionEnd ends the conversations ids, the warm spare, and any already-retired assistant process owned by
-// a node without a resident keeper, whose process exits once its connection has (`node --stdio`), and returns when
-// they have exited (stopAndWait). Each process leads its own group, so nothing else takes them down with the node: a
-// node the manager killed left them running beside the processes the next node started for the same conversations, the
-// old ones refused the assistant's tools by that node (mcpSession) and their background tasks reported lost while
-// still running (#4259). What they were running is still remembered (rememberTasks), so the next node tells each
-// conversation.
+// a node without a resident keeper, whose process exits once its connection has (`node --stdio`), and returns when they
+// have exited and their runners are done (stopAndWait). Each process leads its own group, so nothing else takes them down
+// with the node: a node the manager killed left them running beside the processes the next node started for the same
+// conversations, the old ones refused the assistant's tools by that node (mcpSession) and their background tasks reported
+// lost while still running (#4259). What they were running is still remembered (commitAssistantTasks), so the next node tells each.
 func (n *Node) stopAtConnectionEnd(ids []string, spare *assistantProc) {
 	seen := map[*assistantProc]bool{}
 	var procs []*assistantProc
@@ -186,11 +167,14 @@ func (n *Node) stopAtConnectionEnd(ids []string, spare *assistantProc) {
 	}
 	for _, id := range ids {
 		n.cancelAssistantRecovery(id)
-		add(n.takeAssistant(id))
+		if p := n.takeAssistant(id); p != nil {
+			p.stopOwned(true)
+			add(p)
+		}
 	}
 	add(spare)
-	// Retired processes (timed-out startup attempts, interrupted turns, replaced spares) have already been removed
-	// from the process directory / n.spare, but remain in liveAssistants until their process group has exited and been swept.
+	// Retired processes (timed-out startup attempts, interrupted turns, replaced spares) have left the process directory
+	// and n.spare, but stay in liveAssistants until their group is swept and their runner is done with its files.
 	liveAssistants.Range(func(k, _ any) bool {
 		if p := k.(*assistantProc); p.owner.Load() == n {
 			add(p)
@@ -236,54 +220,47 @@ func (p *assistantProc) inShellInit() bool {
 	return p.shellReadyAt.IsZero()
 }
 
-func (p *assistantProc) stop() {
-	if p.stopped.Swap(true) {
+func (p *assistantProc) stop() { p.stopOwned(false) }
+
+// Only a shutdown that wins the stop race for a registered, busy process
+// may leave restart evidence. Ordinary retirement and warm spares never do.
+func (p *assistantProc) stopOwned(restart bool) {
+	var trace *nodeassistant.RunnerTrace
+	var pid int
+	if p.runner != nil {
+		trace, pid = &p.runner.trace, p.runner.childPID
+	}
+	id, _ := nodeassistant.ExitSnapshot(p)
+	if !nodeassistant.BeginStop(&p.stopped, id, p.cmd, restart, trace, pid) {
 		return
 	}
-	if p.runner != nil {
-		// As for a direct child below: an interactive shell still reading its rc files ignores SIGTERM, and its
-		// dying rc-file child would let it go on to launch claude after this stop.
-		if p.inShellInit() {
-			_ = p.runner.signal(true)
+	if n := p.owner.Load(); restart && n != nil && p.attributable() {
+		id, busy := nodeassistant.ExitSnapshot(p)
+		if st, ok := n.state.get(id); busy && ok && id != "" && st.StopCause == proto.StopUnknown {
+			at := max(time.Now().UnixNano(), st.StopCauseAt+1)
+			if err := nodeassistant.QueueRestart(n.dir, id, st.StartedAt, st.StopCauseAt, at); err != nil {
+				n.logf("queue restart: %v", err)
+			}
+			n.state.update(id, func(now *sessionState) bool {
+				if now.StopCause != proto.StopUnknown || now.StopCauseAt != st.StopCauseAt || !now.StartedAt.Equal(st.StartedAt) {
+					return false
+				}
+				now.StopCause, now.StopCauseAt = proto.StopRestart, at
+				return true
+			})
+		}
+	}
+	signal := func(force bool) { _ = p.runner.signal(force) }
+	if p.runner == nil {
+		if p.stdin != nil {
+			_ = p.stdin.Close()
+		}
+		if p.cmd == nil || p.cmd.Process == nil || !p.alive() {
 			return
 		}
-		_ = p.runner.signal(false)
-		go func() {
-			timer := time.NewTimer(5 * time.Second)
-			defer timer.Stop()
-			select {
-			case <-p.exited:
-			case <-timer.C:
-				_ = p.runner.signal(true)
-			}
-		}()
-		return
+		signal = func(force bool) { _ = osproc.StopGroup(p.cmd.Process.Pid, force) }
 	}
-	if p.stdin != nil {
-		_ = p.stdin.Close()
-	}
-	if p.cmd == nil || p.cmd.Process == nil {
-		return
-	}
-	if p.exited != nil && !p.alive() {
-		return
-	}
-	if p.inShellInit() {
-		_ = osproc.StopGroup(p.cmd.Process.Pid, true)
-		return
-	}
-	_ = osproc.StopGroup(p.cmd.Process.Pid, false)
-	if p.exited != nil {
-		go func() {
-			t := time.NewTimer(5 * time.Second)
-			defer t.Stop()
-			select {
-			case <-p.exited:
-			case <-t.C:
-				_ = osproc.StopGroup(p.cmd.Process.Pid, true)
-			}
-		}()
-	}
+	nodeassistant.SignalStop(p.inShellInit(), p.runner != nil, p.exited, signal)
 }
 
 func (p *assistantProc) waitExitDone() {
@@ -316,10 +293,6 @@ func (p *assistantProc) idleCompactable() bool {
 	return nodeassistant.IdleCompactable(p, assistantIdleCompact)
 }
 
-func (n *Node) idleReleaseCompactionSuppressed(id string) bool {
-	return nodeassistant.IdleReleaseCompactionSuppressed(w122Deps{n: n}, id)
-}
-
 // compactIdle sends /compact to an idle process before releasing it and reports it as session maintenance.
 func (n *Node) compactIdle(p *assistantProc) {
 	nodeassistant.CompactIdle(w122Deps{n: n}, p)
@@ -336,16 +309,6 @@ func (n *Node) reapAssistants(ctx context.Context) {
 // (idleCompactable) and lets the other idle ones go (reapable).
 func (n *Node) sweepAssistants() {
 	nodeassistant.SweepAssistants(w122Deps{n: n})
-}
-
-// reapIdleProcess releases one reapable process if no operation holds assistantLife, p is still registered for id,
-// and p has not become active again since sweepAssistants inspected it.
-func (n *Node) reapIdleProcess(id string, p *assistantProc) {
-	nodeassistant.ReapIdleProcess(w122Deps{n: n}, id, p)
-}
-
-func (n *Node) reapIdleHeld(id string, p *assistantProc, skipped bool) {
-	nodeassistant.ReapIdleHeld(w122Deps{n: n}, id, p, skipped)
 }
 
 // ---- W12-2 adapters merged from assistant_w12_2_reap_forward.go ----
@@ -367,7 +330,6 @@ func (p *assistantProc) W122Busy() bool                  { return p.busy }
 func (p *assistantProc) W122TurnError() string           { return p.turnError }
 func (p *assistantProc) W122TurnErrorKind() string       { return p.turnErrorKind }
 func (p *assistantProc) W122LastActive() time.Time       { return p.lastActive }
-func (p *assistantProc) W122Compacting() bool            { return p.compacting }
 func (p *assistantProc) W122Manual() bool                { return p.manual }
 func (p *assistantProc) W122ControlsLen() int            { return len(p.controls) }
 func (p *assistantProc) W122Lifecycle() bool             { return p.lifecycle }
@@ -512,7 +474,7 @@ func (d w122Deps) LifeTryTake(id string) (func(), bool) {
 func (d w122Deps) StateGet(id string) nodeassistant.SessionState {
 	st, ok := d.n.state.get(id)
 	if !ok {
-		return nodeassistant.NewSessionState(false, false, false, false, "", false, false, "", nil)
+		return nodeassistant.NewSessionState(false, false, false, false, "", false, false, nil)
 	}
 	return nodeassistant.NewSessionState(
 		true,
@@ -522,7 +484,6 @@ func (d w122Deps) StateGet(id string) nodeassistant.SessionState {
 		st.TaskID,
 		st.CompactProfile.Known(),
 		st.CompactProfile == compaction.Discussion(),
-		st.CompactInstructions,
 		st,
 	)
 }
@@ -563,9 +524,7 @@ func (d w122Deps) CompactionEnded(id, failure string) {
 func (d w122Deps) StopAssistant(id string) { d.n.stopAssistant(id) }
 
 func (d w122Deps) CancelAssistantRecovery(id string) { d.n.cancelAssistantRecovery(id) }
-func (d w122Deps) RememberTasks(id string, tasks []string) {
-	d.n.rememberTasks(id, tasks)
-}
+func (d w122Deps) ClearTasks(id string)              { d.n.clearTasks(id) }
 
 func (d w122Deps) TakeAssistantLocked(id string) nodeassistant.Proc {
 	p := d.n.takeAssistantLocked(id)
@@ -591,3 +550,5 @@ func (d w122Deps) IdleCompactDefault() int    { return assistantIdleCompact }
 func (d w122Deps) InputKeep() time.Duration   { return nodeassistant.InputKeep }
 func (d w122Deps) IdleTimeout() time.Duration { return assistantIdleTimeout }
 func (d w122Deps) TaskMaxIdle() time.Duration { return assistantTaskMaxIdle }
+
+func (p *assistantProc) W122Compacting() (bool, bool) { return p.compacting, p.tui }

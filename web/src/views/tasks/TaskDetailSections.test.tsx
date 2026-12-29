@@ -30,6 +30,7 @@ function props(over: Partial<ComponentProps<typeof TaskDetailSections>> = {}): C
     decisionFormOpen: false,
     header: null,
     glance: <div data-testid="story-current">Current</div>,
+    storyDiagram: <div data-testid="story-diagram">Flow</div>,
     attention: <div data-testid="story-pending">Pending decision</div>,
     stage: null,
     progress: <div data-testid="raw-progress">Raw conversation rounds</div>,
@@ -55,15 +56,16 @@ function props(over: Partial<ComponentProps<typeof TaskDetailSections>> = {}): C
 }
 
 describe("Core Task Story section composition", () => {
-  it("keeps raw rounds below the Story and prior decisions folded but mounted", () => {
-    act(() => root.render(<TaskDetailSections {...props()} />));
+  it.each([undefined, "overview" as const])("puts decisions before the flow and raw rounds after the Story (tab: %s)", (tab) => {
+    act(() => root.render(<TaskDetailSections {...props({ tab })} />));
     const current = host.querySelector<HTMLElement>("[data-testid=story-current]")!;
     const pending = host.querySelector<HTMLElement>("[data-testid=story-pending]")!;
+    const diagram = host.querySelector<HTMLElement>("[data-testid=story-diagram]")!;
     const criteria = host.querySelector<HTMLElement>("[data-testid=story-criteria]")!;
     const decisionsToggle = host.querySelector<HTMLButtonElement>("[data-testid=task-story-decisions-toggle]")!;
     const history = host.querySelector<HTMLElement>("[data-testid=material-history]")!;
     const raw = host.querySelector<HTMLElement>("[data-testid=raw-progress]")!;
-    for (const [before, after] of [[current, pending], [pending, criteria], [criteria, decisionsToggle], [decisionsToggle, history], [history, raw]]) {
+    for (const [before, after] of [[current, pending], [pending, diagram], [diagram, criteria], [criteria, decisionsToggle], [decisionsToggle, history], [history, raw]]) {
       expect(before.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     }
     expect(decisionsToggle.getAttribute("aria-expanded")).toBe("false");
@@ -75,6 +77,33 @@ describe("Core Task Story section composition", () => {
     expect(decisionsToggle.getAttribute("aria-expanded")).toBe("true");
     expect(prior.closest("[inert]")).toBeNull();
     expect(host.querySelector("[data-task-story-scene]")?.contains(raw)).toBe(false);
+  });
+
+  it("keeps the stage strip above the tabs on Overview and never duplicates it in Progress (#44781)", () => {
+    act(() => root.render(
+      <TaskDetailSections {...props({
+        tab: "overview",
+        stage: <div data-testid="stage-strip">Stage</div>,
+        events: <div data-testid="events">Events</div>,
+      })} />,
+    ));
+    const stage = host.querySelector<HTMLElement>("[data-testid=stage-strip]")!;
+    expect(stage.closest('[role="tabpanel"]')).toBeNull();
+    const tablist = host.querySelector<HTMLElement>('[role="tablist"]')!;
+    expect(stage.compareDocumentPosition(tablist) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(host.querySelectorAll('[data-testid="stage-strip"]')).toHaveLength(1);
+
+    const progressTab = host.querySelector<HTMLButtonElement>('[data-tab="progress"]')!;
+    act(() => progressTab.click());
+    expect(host.querySelectorAll('[data-testid="stage-strip"]')).toHaveLength(1);
+    expect(stage.closest('[role="tabpanel"]')).toBeNull();
+  });
+
+  it("falls back to the empty progress hint when only the strip used to fill the tab", () => {
+    act(() => root.render(
+      <TaskDetailSections {...props({ tab: "progress", stage: null })} />,
+    ));
+    expect(host.querySelector(".task-progress-empty")).not.toBeNull();
   });
 
   it("opens the folded decision section when an existing record-decision form is opened", () => {

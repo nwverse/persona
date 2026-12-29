@@ -397,9 +397,11 @@ struct ChatsView: View {
     @State private var personalEntry = PersonalAgentEntryModel()
     private var showsPersonalEntry: Bool { personalEntry.isAvailable(for: model.api) }
     private var personalCount: Int? { personalEntry.count(for: model.api) }
+    private var listedBotChats: Set<SessionKey> { personalEntry.botChats(for: model.api) }
     #else
     private var showsPersonalEntry: Bool { true }
     private var personalCount: Int? { nil }
+    private var listedBotChats: Set<SessionKey> { [] }
     #endif
     /// The ⋯ menu's actions, kept current by the list (not observed: see `AgentsListMenu`).
     @State private var menuActions = AgentsListMenu.Actions()
@@ -710,7 +712,7 @@ struct ChatsView: View {
         #endif
         spaceAt = spaceAt.filter { $0.key < p.count }
         // Back at the list: next launch starts here. Not the Persona tab's page (#4206): its path is Persona's.
-        if p.isEmpty, !agentsRootInFront, !leaving, takesAgents { AppModel.rememberChat(nil); model.chatSwitched = [:] }
+        if p.isEmpty, !agentsRootInFront, !leaving, takesAgents { model.rememberAgentVisit(nil); model.chatSwitched = [:] }
     }
 
     /// The sidebar picked another root, or none (`listColumnFollowing`).
@@ -724,7 +726,7 @@ struct ChatsView: View {
         }
         #endif
         // Back at the conversation or a place: no Agent's page in front, the next launch starts at the conversation.
-        if path.isEmpty, !agentsRootInFront, !leaving, takesAgents { AppModel.rememberChat(nil); model.chatSwitched = [:] }
+        if path.isEmpty, !agentsRootInFront, !leaving, takesAgents { model.rememberAgentVisit(nil); model.chatSwitched = [:] }
     }
 
     /// An explicit Agents-tab selection asked for the list (`AppModel.agentsListReveal`, `listColumnFollowing`).
@@ -783,13 +785,13 @@ struct ChatsView: View {
         // Not over a personal agent's conversation asked for (#4519): that one is what the app came up for.
         if takesAgents, path.isEmpty, model.openChat == nil, model.openPersonalAgent == nil, model.selectedTab == .chats,
            (!rootsMode || unified?.root == .conversation),
-           let v = AppModel.rememberedChat {
+           let v = model.agentVisit {
             let request = model.agentsNavigationRevision
             DispatchQueue.main.async {
                 if path.isEmpty, model.openChat == nil, model.openPersonalAgent == nil,
                    model.selectedTab == .chats, (!rootsMode || unified?.root == .conversation),
                    model.agentsNavigationRevision == request,
-                   AppModel.rememberedChat == v, !leaving {
+                   model.agentVisit == v, !leaving {
                     model.openChat = SessionKey(path: v)
                 }
             }
@@ -845,9 +847,17 @@ struct ChatsView: View {
     }
 
     private func agentsList(rows: AnyView?) -> AgentsList {
-        AgentsList(path: listPushPath, spaceAt: $spaceAt, query: $query, searching: $searching,
-                   searchedBeforePush: $searchedBeforePush, showNew: newSession, menuActions: menuActions, ownsTop: ownsTop,
-                   showsPersonalEntry: showsPersonalEntry, personalCount: personalCount, beginSearch: beginSearch, sidebarRows: rows)
+        #if os(iOS)
+        let refreshPersonal: (() async -> Void)? = { [personalEntry, model] in
+            if let api = model.api { await personalEntry.refresh(api) }
+        }
+        #else
+        let refreshPersonal: (() async -> Void)? = nil
+        #endif
+        return AgentsList(path: listPushPath, spaceAt: $spaceAt, query: $query, searching: $searching,
+                          searchedBeforePush: $searchedBeforePush, showNew: newSession, menuActions: menuActions, ownsTop: ownsTop,
+                          showsPersonalEntry: showsPersonalEntry, personalCount: personalCount, listedBotChats: listedBotChats,
+                          refreshPersonalEntry: refreshPersonal, beginSearch: beginSearch, sidebarRows: rows)
     }
 
     /// The chat asked for from outside the list (a notification, a launch onto it): open, and the request taken.
@@ -981,7 +991,7 @@ struct ChatsView: View {
     /// and a rebuilt list or the next launch would bring that chat back over this conversation.
     private func pushOpenPersonalAgent() {
         guard let session = model.openPersonalAgent, !leaving else { return }
-        AppModel.rememberChat(nil)
+        model.rememberAgentVisit(nil)
         spaceAt = [:]
         if rootsMode, let unified {
             // The Bots page is the root (#8359), the conversation pushed on it: its ‹ goes back to that list.
@@ -1035,6 +1045,9 @@ private struct AgentsList: View {
     var showsPersonalEntry: Bool
     /// How many personal agent conversations there are, for their group's heading (nil while unknown).
     var personalCount: Int?
+    /// Open Home Chats of bots that currently have a visible row in Bots (#42034).
+    var listedBotChats: Set<SessionKey> = []
+    var refreshPersonalEntry: (() async -> Void)? = nil
     var beginSearch: () -> Void
     /// The Sidebar layout (#6332): the Persona sidebar's rows (the pages, Persona's chats), held above the Agents, which
     /// get a heading of their own with the list's ⋯, Bots and New Session (`UnifiedSidebarColumn`).
@@ -1097,7 +1110,8 @@ private struct AgentsList: View {
     /// What this open list holds on top of what it keeps (`AgentListSettings.Live`).
     private var live: AgentListSettings.Live {
         .init(console: agentConsole, quick: quick, query: query, scope: appliedScope, kept: kept, includeHidden: showHiddenDirectories,
-              revealAgentIntroducedUnread: showHiddenAgentIntroduced)
+              revealAgentIntroducedUnread: showHiddenAgentIntroduced,
+              botsShown: showsPersonalEntry, listedBotChats: listedBotChats)
     }
 
     private var listQuery: SessionListQuery { AgentListSettings.listQuery(model, live: live) }
@@ -1345,7 +1359,8 @@ private struct AgentsList: View {
         let cardSession = model.cardSessionResolver() // the same row for a card here as in the counts
         let waiting = AgentsNeedsYou.rows(
             cards: AgentsNeedsYou.cards(feed.following ? feed.interactions : model.scopedInteractions, session: { cardSession($0) ?? session($0) },
-                                        machine: machineFilter, hub: model.isMultiHub ? hubFilter : nil),
+                                        machine: machineFilter, hub: model.isMultiHub ? hubFilter : nil,
+                                        excluding: projection.omittedBotHomeKeys),
             waiting: AgentsNeedsYou.waiting(base)) // a folded child's card sits under its parent; a subtask the hub did not fold stays its own row
         let _ = (lookup.needsYou = waiting.count)
         let needsYou = quick == .all || quick == .needsYou ? waiting : []
@@ -1752,6 +1767,7 @@ private struct AgentsList: View {
         .refreshable {
             releaseSeenRows()
             if showingHighlights { await highlights.refresh(force: true) }
+            if let refreshPersonalEntry { await refreshPersonalEntry() }
             await model.sessionLists.reload()
             await model.refresh()
         }
@@ -1979,7 +1995,8 @@ private struct AgentsList: View {
     @ViewBuilder private func highlightsContent(base: [Session]) -> some View {
         let hubGroup = model.hub?.group ?? ""
         let live: (SessionKey) -> Session? = { resolveHighlightLive($0) }
-        let groups = AgentsHighlights.filterGroups(highlights.displayedGroups, query: query, hubGroup: hubGroup, live: live)
+        let groups = AgentsHighlights.filterGroups(highlights.displayedGroups, query: query, hubGroup: hubGroup,
+                                                   excluding: lookup.projection?.omittedBotHomeKeys ?? [], live: live)
         let now = highlights.renderedAt ?? highlights.data?.generatedAt ?? Date()
         let showOffline = (model.connection.shown != .online || highlights.error != nil) && highlights.data != nil
 
@@ -2003,7 +2020,7 @@ private struct AgentsList: View {
             }
             .listRowBackground(Color.clear)
             .listRowSeparator(floating ? .hidden : .automatic)
-        } else if let data = highlights.data, data.groups.isEmpty {
+        } else if highlights.data != nil, query.isEmpty, groups.isEmpty {
             if base.isEmpty && query.isEmpty {
                 if machineFilter.isEmpty, machines.isEmpty, model.canAddComputer {
                     Section {
@@ -2186,17 +2203,21 @@ private struct AgentsList: View {
             // A card of its own on the page, as the agents' cards. The capsules: several groups of hubs,
             // the card says whose (one group: as it always was, no machine); State Cards: as the
             // grouped list's card says, the machine and the agent.
+            let cardSession = session(ix.sessionKey)
             InteractionPreviewCard(interaction: ix, machine: capsules && !model.isMultiHub ? nil : machine(ix.machineRef)?.title,
-                                   agentLabel: capsules ? "Claude" : session(ix.sessionKey)?.agentLabel ?? "Claude",
-                                   inCell: false, sessionTitleOverride: titleOverride) { openCard(ix) }
+                                   agentLabel: capsules ? "Claude" : cardSession?.agentLabel ?? "Claude",
+                                   inCell: false, sessionTitleOverride: titleOverride,
+                                   blocked: ix.answerBlock(session: cardSession)) { openCard(ix) }
                 .listRowInsets(Self.capsuleInsets)
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
                 .accessibilityIdentifier("agents.interaction")
         } else {
+            let cardSession = session(ix.sessionKey)
             InteractionPreviewCard(interaction: ix, machine: machine(ix.machineRef)?.title,
-                                   agentLabel: session(ix.sessionKey)?.agentLabel ?? "Claude", inCell: true,
-                                   sessionTitleOverride: titleOverride) { openCard(ix) }
+                                   agentLabel: cardSession?.agentLabel ?? "Claude", inCell: true,
+                                   sessionTitleOverride: titleOverride,
+                                   blocked: ix.answerBlock(session: cardSession)) { openCard(ix) }
                 .alignmentGuide(.listRowSeparatorLeading) { _ in 0 } // rows of different shapes: one line
                 .accessibilityIdentifier("agents.interaction")
         }
@@ -2207,10 +2228,12 @@ private struct AgentsList: View {
     @ViewBuilder private func stackedCards(_ cards: [Interaction], dividers: Bool) -> some View {
         ForEach(Array(cards.enumerated()), id: \.element.uid) { i, ix in
             if i > 0 && dividers { Divider().padding(.vertical, Theme.Space.s) }
+            let cardSession = session(ix.sessionKey)
             InteractionPreviewCard(interaction: ix, machine: capsules && !model.isMultiHub ? nil : machine(ix.machineRef)?.title,
-                                   agentLabel: capsules ? "Claude" : session(ix.sessionKey)?.agentLabel ?? "Claude",
+                                   agentLabel: capsules ? "Claude" : cardSession?.agentLabel ?? "Claude",
                                    inCell: true, showsPlace: i == 0,
-                                   sessionTitleOverride: interactionSessionTitleOverride(for: ix)) { openCard(ix) }
+                                   sessionTitleOverride: interactionSessionTitleOverride(for: ix),
+                                   blocked: ix.answerBlock(session: cardSession)) { openCard(ix) }
                 .padding(.top, i > 0 && !dividers ? Theme.Space.m : 0)
                 .accessibilityIdentifier("agents.interaction")
         }
@@ -2274,7 +2297,7 @@ private struct AgentsList: View {
         path = NavigationPath()
         #endif
         openedWorkspace = workspace.key
-        AppModel.rememberChat(nil)
+        model.rememberAgentVisit(nil)
     }
 
     private func openWorktree(_ worktree: RepoTree.Worktree) {
@@ -4176,7 +4199,7 @@ private struct FeedRow<Content: View>: View {
     var body: some View {
         let id = row.session.id
         content(row.session, row.time)
-            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { reader.row(id, top: $0) }
+            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY.rounded() } action: { reader.row(id, top: $0) } // perf-ok: quantized single-axis Y into unobserved ReaderAnchor; invariant to horizontal slides
             .onDisappear { reader.gone(id) }
     }
 }
@@ -4190,7 +4213,7 @@ private struct FoldAnchor: ViewModifier {
     func body(content: Content) -> some View {
         content
             .id(id)
-            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { reader.row(id, top: $0) }
+            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY.rounded() } action: { reader.row(id, top: $0) } // perf-ok: quantized single-axis Y into unobserved ReaderAnchor; invariant to horizontal slides
             .onDisappear { reader.gone(id) }
     }
 }
@@ -4677,11 +4700,11 @@ struct QuickFilterBar: View, Equatable {
         ViewThatFits(in: .horizontal) {
             if AppStyle.current.usesBeautifulUI {
                 MeasuredOnce { HStack(spacing: Theme.Space.xs) { chips } }
-                MeasuredOnce { LarkFlowLayout(spacing: Theme.Space.xs, lineSpacing: Theme.Space.sm) { chips } }
+                MeasuredOnce { FlowLayoutRow(spacing: Theme.Space.xs, lineSpacing: Theme.Space.sm) { chips } }
             } else {
                 MeasuredOnce { HStack(spacing: Theme.Space.s) { plainChips(padding: Theme.Space.m) } }
                 MeasuredOnce { HStack(spacing: Theme.Space.sm) { plainChips(padding: Theme.Space.s) } }
-                MeasuredOnce { LarkFlowLayout(spacing: Theme.Space.sm, lineSpacing: Theme.Space.s) { plainChips(padding: Theme.Space.s) } }
+                MeasuredOnce { FlowLayoutRow(spacing: Theme.Space.sm, lineSpacing: Theme.Space.s) { plainChips(padding: Theme.Space.s) } }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -5094,6 +5117,17 @@ struct SourceLabel: View {
     }
 }
 
+/// Small "Bot" mark on a bot's session row whenever it stays in the Agents list (Bots hidden, not yet loaded, no Bots
+/// row, non-Home bot chat, or search results; #42034). Uses the Bots icon and wording, spoken by VoiceOver.
+struct SessionBotMark: View {
+    var body: some View {
+        Chip(text: String(localized: "Bot"), symbol: Theme.Icon.personalAgents, look: .neutral, compact: true)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(String(localized: "Bot"))
+            .accessibilityIdentifier("agents.row.bot")
+    }
+}
+
 /// One agent: its state dot, the title and when, the latest line, then where it runs. Only Needs You is spelled out (in
 /// its red, on the last line); the dot says every other state. The tab, the agent kind and the machine are plain
 /// words there: a tinted tab chip, a colored state word and an outlined kind tag on one line said the state three times.
@@ -5185,6 +5219,7 @@ nonisolated struct SlotRow: View, Equatable {
                     HStack(alignment: .top, spacing: Theme.Space.s) {
                         VStack(alignment: .trailing, spacing: Theme.Space.xs) {
                             AgentTimeText(time: time, fallback: session.updatedAt, font: Theme.Font.label)
+                            if session.isBot { SessionBotMark() }
                             sourceLabel
                             if session.agentView.phase == .needsYou && !muted && !hideState && !pendingCount { BUIPill(AgentViewWords.needsYou, tone: .custom(ink: StatusPalette.needsYou.text, fill: StatusPalette.needsYou.tint)) }
                             if showsReviewWord {
@@ -5253,6 +5288,7 @@ nonisolated struct SlotRow: View, Equatable {
                             RunningChildrenCaption(session: session)
                             backgroundStallHint
                             HStack(spacing: Theme.Space.xs) {
+                                if session.isBot { SessionBotMark() }
                                 if highlightPinned {
                                     ThemedIcon(Theme.Icon.pinned)
                                         .font(Theme.Font.label)
@@ -5369,8 +5405,8 @@ nonisolated struct SlotRow: View, Equatable {
 
     /// Something for the place line to say (style A leaves the line out without it).
     @MainActor var hasPlaceLine: Bool {
-        rowSource != nil || highlightPinned || highlightReason != nil || !placeParts.isEmpty ||
-            !stateParts(states: true).isEmpty || (!hideTodoTag && session.todo != nil) || muted
+        return session.isBot || rowSource != nil || highlightPinned || highlightReason != nil || !placeParts.isEmpty
+            || !stateParts(states: true).isEmpty || (!hideTodoTag && session.todo != nil) || muted
     }
 
     /// The row styles' place line (#2530): Awaiting Reply, Waiting in the Background (`states`: unless the row says its
@@ -5548,6 +5584,7 @@ nonisolated struct CompactSlotRow: View, Equatable {
                     .font(session.agentView.isUnseen ? CompactList.titleUnread : CompactList.title)
                     .lineLimit(1)
                     .layoutPriority(1)
+                if session.isBot { SessionBotMark() }
                 // Claude Code's ultracode on (#1307): its mark right after the title, never cut.
                 if Ultracode.rowMark(session) { UltracodeMark(font: CompactList.meta).fixedSize().transition(.opacity) }
                 // The starter mark stays whole: the line's other words give way to the title.
@@ -5976,25 +6013,11 @@ private struct AgentsDestinations: ViewModifier {
     }
 
     private func agents(_ content: Content) -> some View {
-        content
-            .navigationDestination(for: SessionKey.self) { key in
-                ChatView(key: key).id(key).splitDetailPage(ownsBack: true)
-            }
-            .navigationDestination(for: SpaceRoute.self) { r in SpaceView(spaceKey: r.id).splitDetailPage() }
-            .navigationDestination(for: MachineRoute.self) { r in MachineSpacesView(ref: r.ref).splitDetailPage() }
-            .navigationDestination(for: MachineListRoute.self) { r in MachinesView(initialSection: r.section).splitDetailPage() }
-            .navigationDestination(for: TerminalsRoute.self) { r in TerminalsView(only: r.machine).splitDetailPage() }
-            .navigationDestination(for: HomeTerminalRoute.self) { r in HomeTerminalView(initialMachine: r.machine, initialTerminal: r.terminal).splitDetailPage() }
-            .navigationDestination(for: ArchivedAgentsRoute.self) { _ in
-                ArchivedAgentsView(deps: .shared) { path.append($0) }.splitDetailPage()
-            }
-            .navigationDestination(for: MachineDetailRoute.self) { r in MachineDetailView(ref: r.ref).splitDetailPage() }
-            .navigationDestination(for: MachineUsageMapRoute.self) { r in UsageMapView(route: r).splitDetailPage() }
-            .navigationDestination(for: PersonalAgentsRoute.self) { _ in PersonalAgentListView().splitDetailPage() }
-            .navigationDestination(for: PersonalAgentSession.self) { s in PersonalAgentSessionView(session: s).id(s.id).splitDetailPage() }
-            .navigationDestination(for: TodoDetailRoute.self) { r in
-                TodoDetailView(todoID: r.id, openDetail: { (route: TodoDetailRoute) in path.append(route) }).splitDetailPage()
-            }
+        content.modifier(AgentRouteDestinations(
+            path: $path,
+            style: .splitDetail,
+            includesAgentsCatalog: true
+        ))
     }
 }
 
@@ -6026,8 +6049,11 @@ private struct AgentsTop: ViewModifier {
                     let under = y > (header.compact ? 0 : AgentsHeader.band) + 0.5
                     if header.rowsUnder != under { header.rowsUnder = under }
                 }
-                // Where UIKit draws the list (its top inset, the navigation bar's), whenever its frame changes.
-                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { [header] _ in
+                // Where UIKit draws the list (its top inset, the navigation bar's), whenever its vertical band changes.
+                // Quantized vertical top + height only so horizontal shell/drawer slides never trigger `measureListTop()`.
+                .onGeometryChange(for: CGPoint.self) {
+                    CGPoint(x: $0.size.height.rounded(), y: $0.frame(in: .global).minY.rounded()) // perf-ok: quantized vertical top/height only; invariant to horizontal slides
+                } action: { [header] _ in
                     DispatchQueue.main.async { header.measureListTop() }
                 }
         } else {
@@ -6502,11 +6528,13 @@ struct AgentsTopBar: View, Equatable {
 /// Agents' Needs your input: every card but the assistant's, on the machine and hub picked. A card on no session (`personad
 /// ask` outside herdr) or on one not listed yet is here too, as the tab's badge counts it (#4059).
 enum AgentsNeedsYou {
-    static func cards(_ all: [Interaction], session: (SessionKey) -> Session?, machine: String = "", hub: String? = nil) -> [Interaction] {
-        all.filter { ix in
+    static func cards(_ all: [Interaction], session: (SessionKey) -> Session?, machine: String = "", hub: String? = nil,
+                      excluding: Set<SessionKey> = []) -> [Interaction] {
+        let matched = all.filter { ix in
             session(ix.sessionKey)?.assistant != true && session(ix.sessionKey)?.hiddenByDirectory != true && (machine.isEmpty || ix.machineRef.path == machine)
                 && (hub.map { HubFilter.matches($0, ix.group) } ?? true)
         }
+        return BotHomeChats.visibleCards(matched, excluding: excluding)
     }
 }
 

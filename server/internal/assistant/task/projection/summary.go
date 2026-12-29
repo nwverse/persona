@@ -17,15 +17,36 @@ import (
 func Summary(manager assistantwire.TaskManagerID, facts *todoview.Facts, view assistantwire.TodoSummary,
 	wait *assistantwire.TodoWait, gate bool,
 ) assistantwire.TaskSummary {
+	return summary(manager, facts, view, wait, gate, time.Time{})
+}
+
+// SummaryAt is Summary with the decision freshness group worked out at now on the summary wire.
+func SummaryAt(manager assistantwire.TaskManagerID, facts *todoview.Facts, view assistantwire.TodoSummary,
+	wait *assistantwire.TodoWait, gate bool, now time.Time,
+) assistantwire.TaskSummary {
+	return summary(manager, facts, view, wait, gate, now)
+}
+
+func summary(manager assistantwire.TaskManagerID, facts *todoview.Facts, view assistantwire.TodoSummary,
+	wait *assistantwire.TodoWait, gate bool, now time.Time,
+) assistantwire.TaskSummary {
 	phase := phaseOf(facts, view)
 	task := assistantwire.TaskSummary{
 		ID: assistantwire.TaskID(facts.ID), Manager: manager, Title: assistantwire.TaskTitle(facts.Title),
 		UpdatedAt: facts.UpdatedAt.UTC(), Phase: phase,
 		CreatedAt: utcTime(facts.CreatedAt), DoneAt: utcPtr(doneAtOf(facts, phase)), CancelledAt: utcPtr(cancelledAtOf(facts, phase)),
+		DoneBy: facts.DoneBy, CancelledReason: facts.CancelledReason, ReopenedAt: utcPtr(facts.ReopenedAt),
 		DueAt: utcPtr(facts.DueAt), Project: facts.Project,
 		SeenAt: utcPtr(facts.SeenAt), PartOf: assistantwire.TaskID(facts.PartOf),
 		EffectiveDirectionID:   wireids.ConversationID(facts.EffectiveDirectionID),
 		EffectiveDirectionName: facts.EffectiveDirectionName,
+		DirectionID:            wireids.ConversationID(facts.DirectionID),
+		StateRevision:          facts.StateRevision,
+		OwnerRequested:         facts.OwnerRequested,
+		Kind:                   assistantwire.CoreTaskKind(facts.Kind),
+		InboxItem:              wireids.InboxItemID(facts.InboxItem),
+		SplitFrom:              assistantwire.TaskID(facts.SplitFrom),
+		MergedInto:             assistantwire.TaskID(facts.MergedInto),
 		Origin:                 wireids.ConversationID(facts.Origin),
 		Supervisor:             supervisorOf(facts),
 		AskPending:             facts.Ask != nil,
@@ -48,6 +69,12 @@ func Summary(manager assistantwire.TaskManagerID, facts *todoview.Facts, view as
 		task.Working = workingOf(facts, view)
 	case assistantwire.CoreTaskPhaseNeedsYou:
 		task.Needs = needsOf(view)
+	}
+	if !now.IsZero() {
+		if group, reason, ok := todoview.DecisionFreshnessAt(facts, now); ok {
+			task.Freshness, task.FreshnessReason = string(group), reason
+			task.FreshnessCheckedAt = facts.SourceCheck().CheckedAt(reason)
+		}
 	}
 	return task
 }
@@ -82,6 +109,7 @@ func ShownTo[R any](extension bool, rows []R, idOf func(R) string) func(assistan
 		shown[assistantwire.TaskID(idOf(row))] = true
 	}
 	return func(summary assistantwire.TaskSummary) assistantwire.TaskSummary {
+		summary.StoryProgress = nil
 		if !shown[summary.PartOf] {
 			summary.PartOf = ""
 		}

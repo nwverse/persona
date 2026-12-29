@@ -12,6 +12,15 @@ func BoolPolicy(value *bool) func(context.Context) bool {
 // BoolOn reports a nil-safe boolean setting.
 func BoolOn(value *bool) bool { return value != nil && *value }
 
+// SettingsPolicy reads the owner's switch only when a turn asks, under that turn's context, so the policy follows a
+// change at once and a slow settings read holds up only that turn. A switch that cannot be read counts as off.
+func SettingsPolicy[S any](read func(context.Context) (S, bool), pick func(S) *bool) func(context.Context) bool {
+	return func(ctx context.Context) bool {
+		settings, ok := read(ctx)
+		return ok && BoolOn(pick(settings))
+	}
+}
+
 // FullStartVisitor returns the visitor origin fields for a full DM start.
 func FullStartVisitor(enabled bool, id string) (bool, string) {
 	if enabled {

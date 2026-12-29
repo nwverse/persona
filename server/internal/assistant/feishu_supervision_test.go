@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -69,10 +71,8 @@ func TestLarkSupervisedTerminalDialog(t *testing.T) {
 	first := e.lastShown(id).CreatedAt
 	e.s.NodeDetached("mac")
 	waitFor(t, "terminal route restored", func() bool {
-		e.s.fleet.mu.Lock()
-		defer e.s.fleet.mu.Unlock()
-		p := e.s.fleet.interactions[id]
-		return p != nil && p.ix.CreatedAt.After(first) && p.route.at() == "lead1"
+		v, ok := e.s.fleet.cards.View(id)
+		return ok && v.Ix().CreatedAt.After(first) && cardbooktest.RungOf(&e.s.fleet.cards, id) == "lead1"
 	})
 	e.f.withQueue(e.lastShown(id))
 	// The supervisor could pick Pocket itself (ask_route_screen_test.go); here it hands the choice to the owner.
@@ -178,8 +178,8 @@ func TestLarkSupervisionCardTitles(t *testing.T) {
 	stuck, _ := e.s.goalCard(ctx, []*reportItem{it})
 	cards := map[string]*botcard.Card{
 		"progress": reports[0], "stuck": stuck,
-		"conclusion": e.s.conclusionCard(ctx, e.todo, acceptAsk{Conclusion: true, Outcome: outcomeDone}),
-		"verify":     e.s.acceptCard(ctx, e.todo, acceptAsk{}, false),
+		"conclusion": e.s.conclusionCard(ctx, e.todo, acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDone}),
+		"verify":     e.s.acceptCard(ctx, e.todo, acceptance.Ask{}, false),
 		"waiting":    e.s.interactionCard(ctx, askQuestion("q1", "worker-1")),
 	}
 	for label, c := range cards {

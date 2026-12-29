@@ -31,6 +31,7 @@ import { lazyPage } from "../../lib/lazy-page";
 import { OverlayBoundary } from "../LazyOverlay";
 import { CollaborationHeader, ROLE_ACTIVITY_SURFACE, roleActivityBinding } from "./CollaborationHeader";
 import { summarizeBackgroundRound } from "./background-round-summary";
+import { rowLoading } from "../../ui/row-loading";
 
 export const APIErrorDetails = lazyPage(() => import("./APIErrorDetails").then((m) => m.APIErrorDetails));
 export const RefusalNotice = lazyPage(() => import("./RefusalNotice").then((m) => m.RefusalNotice));
@@ -201,7 +202,7 @@ function LineNotice({ item, onDivider }: { item: Item; onDivider?: boolean }) {
   if (item.model_refusal) {
     // a refusal whose switch the exchange's model divider already says, with its reason (#23233, #24276)
     if (onDivider) return null;
-    return <Suspense fallback={null}><RefusalNotice item={item} /></Suspense>;
+    return <Suspense fallback={rowLoading}><RefusalNotice item={item} /></Suspense>;
   }
   if (item.wake) {
     const w = wakeSummary(item);

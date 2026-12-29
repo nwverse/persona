@@ -5,12 +5,31 @@ import (
 	"errors"
 )
 
-// OpenSessionLink validates a claude:// desktop link and hands it to the shell
+var openLinkOverride func(context.Context, string) error
+
+// OpenLink opens a Claude Desktop session link using the platform handler, or
+// the active test override when installed.
+func OpenLink(ctx context.Context, link string) error {
+	if openLinkOverride != nil {
+		return openLinkOverride(ctx, link)
+	}
+	return openPlatformSessionLink(ctx, link)
+}
+
+// OverrideOpenLinkForTest replaces the desktop link opener for tests and
+// returns a restore function.
+func OverrideOpenLinkForTest(fn func(context.Context, string) error) func() {
+	old := openLinkOverride
+	openLinkOverride = fn
+	return func() { openLinkOverride = old }
+}
+
+// openSessionLink validates a claude:// desktop link and hands it to the shell
 // opener only when the platform reports the protocol registered. The
-// registration probe and opener are injected so the rule stays platform-free;
-// the node supplies the Windows registry probe and shell open. The context is
-// checked first so a cancelled send never touches the registry or shell.
-func OpenSessionLink(ctx context.Context, link string, registered func() bool, open func(string) error) error {
+// registration probe and opener are injected so the rule stays platform-free.
+// The context is checked first so a cancelled send never touches the registry
+// or shell.
+func openSessionLink(ctx context.Context, link string, registered func() bool, open func(string) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

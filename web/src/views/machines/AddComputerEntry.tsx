@@ -9,7 +9,7 @@ import { useStore } from "../../lib/store";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { Button, IconButton, Menu, useMenu } from "../../ui/atoms";
 import { NARROW, useMedia } from "../../ui/media-query";
-import { Empty } from "../assistant/parts";
+import { Empty } from "../assistant/empty";
 import { HelpDialog } from "../assistant/Readiness";
 import { lazyDialog } from "../LazyOverlay";
 import { DEVICES_ADD_COMPUTER, projectDevicesActions } from "./devices-actions-placements";

@@ -12,6 +12,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
 )
@@ -121,7 +124,7 @@ func TestAgyRemoteCLIListedBesideAgy(t *testing.T) {
 		t.Fatalf("local pane line changed: %q", got)
 	}
 	// The usage poller never asks the remote row through `acp`.
-	if isAgyWrapperLauncher(remote) {
+	if usagequota.IsAgyWrapperLauncher(remote) {
 		t.Fatal("the remote row is no usage wrapper")
 	}
 	if n.agyUsageLaunchers(t.Context()) != nil {
@@ -235,10 +238,10 @@ func TestAgyRemoteLauncherRefusesModelRun(t *testing.T) {
 	n, _ := testNode(t)
 	setLauncherList(t, []proto.Launcher{builtinAgyRemoteRow(), {Name: "agy-research", Agent: agyAgent, Source: "path", RemoteAgent: true}})
 	for _, name := range []string{agyRemoteCLILauncher, "agy-research"} {
-		if got := n.launcherAgent(t.Context(), name); got != agyAgent {
-			t.Fatalf("launcherAgent(%s) = %q, want agy", name, got)
+		if plan, err := n.resolveLauncherPlan(t.Context(), proto.Launcher{Name: name}, agentexec.HealthProbe); err != nil || string(plan.Adapter.Family) != agyAgent {
+			t.Fatalf("resolveLauncherPlan(%s) = %+v, %v, want agy", name, plan.Adapter, err)
 		}
-		_, err := n.RunAgyModel(t.Context(), proto.ModelRunParams{Launcher: name}, false, nil)
+		_, err := invokeModel(t.Context(), n, agyAgent, proto.ModelRunParams{Launcher: name})
 		if err == nil || !strings.Contains(err.Error(), "remote agents") {
 			t.Fatalf("%s: model run = %v, want a pane-only refusal", name, err)
 		}
@@ -274,7 +277,7 @@ func TestFixedAgyArgsRemoteProject(t *testing.T) {
 		{[]string{"--remote-agent", "--new-project"}, false},
 		{[]string{"--remote-control"}, false},
 	} {
-		if got := fixedAgyArgs(tc.args, true); got != tc.ok {
+		if got := agy.FixedArgs(tc.args, true); got != tc.ok {
 			t.Errorf("fixedAgyArgs(%q) = %v, want %v", tc.args, got, tc.ok)
 		}
 	}
@@ -299,7 +302,7 @@ exec agy --remote-agent "$@"
 		t.Fatalf("PATH launchers = %v", got)
 	}
 	for _, l := range scan.list {
-		if l.Agent != agyAgent || l.RuntimeFallback || !l.RemoteAgent || isAgyRemoteCLIRow(l) || isAgyWrapperLauncher(l) {
+		if l.Agent != agyAgent || l.RuntimeFallback || !l.RemoteAgent || isAgyRemoteCLIRow(l) || usagequota.IsAgyWrapperLauncher(l) {
 			t.Fatalf("remote wrapper = %+v", l)
 		}
 	}

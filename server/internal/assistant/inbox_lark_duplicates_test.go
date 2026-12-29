@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/connector"
 )
 
@@ -18,8 +19,8 @@ func pairedLarkMentions() (*InboxItem, *InboxItem) {
 	cli := &InboxItem{
 		ID: "larkcli:1", Source: "larkcli", Kind: "mention", Title: "Project group", Sender: "Jamie",
 		Last: "om_test", Preview: first + "[害羞]", UpdatedAt: at, Tier: TierAction, Count: 4,
-		Context: "Preamble" + larkCurrentMessages + "[" + at.Format(time.RFC3339) + "] Jamie（@了我）: " +
-			first + "[害羞]\n" + second + larkBackground + "Earlier activity from only this source.",
+		Context: "Preamble" + inboxread.LarkCurrentMessages + "[" + at.Format(time.RFC3339) + "] Jamie（@了我）: " +
+			first + "[害羞]\n" + second + inboxread.LarkBackground + "Earlier activity from only this source.",
 		Connector: &InboxConnector{Thread: "cli-topic", CanReply: true, Tags: []connector.Tag{
 			{Key: connector.TagChat, Value: "oc_test", Name: "Project group"},
 			{Key: connector.TagSender, Value: "ou_test", Name: "Jamie"},
@@ -52,18 +53,18 @@ func TestInboxLarkDuplicateListDetailAndReply(t *testing.T) {
 			first, second = second, first
 		}
 		h := memoInbox(t, nil)
-		h.Service.inbox.mu.Lock()
-		h.Service.inbox.items[first.ID] = first
-		h.Service.inbox.mu.Unlock()
+		h.Service.inbox.Hold()
+		h.Service.inbox.look().Items()[first.ID] = first
+		h.Service.inbox.Release()
 		cliReply := &larkDuplicateReplyRecorder{id: cli.Source}
 		otherReply := &larkDuplicateReplyRecorder{id: other.Source}
 		h.addConnector(cliReply, false)
 		h.addConnector(otherReply, true)
 
 		before := getSince(t, h, "0", true)
-		h.Service.inbox.mu.Lock()
-		h.Service.inbox.items[second.ID] = second
-		h.Service.inbox.mu.Unlock()
+		h.Service.inbox.Hold()
+		h.Service.inbox.look().Items()[second.ID] = second
+		h.Service.inbox.Release()
 		after := getSince(t, h, before.Cursor, true)
 		if rows := byID(t, after.Items); len(rows) != 1 || !strings.Contains(rows[other.ID], cli.ID) {
 			t.Fatalf("second arrival did not produce a single survivor with a link: %v", rows)
@@ -121,7 +122,7 @@ func TestInboxLarkDuplicateLeavesUncertainPairsVisible(t *testing.T) {
 		}},
 		{"missing current body", func(cli, _ *InboxItem) []*InboxItem { cli.Context = ""; return nil }},
 		{"distinct activity in CLI batch", func(cli, _ *InboxItem) []*InboxItem {
-			cli.Context = strings.Replace(cli.Context, larkBackground, "\n["+cli.UpdatedAt.Format(time.RFC3339)+"] Someone: Another request."+larkBackground, 1)
+			cli.Context = strings.Replace(cli.Context, inboxread.LarkBackground, "\n["+cli.UpdatedAt.Format(time.RFC3339)+"] Someone: Another request."+inboxread.LarkBackground, 1)
 			return nil
 		}},
 		{"CLI is the only reply route", func(_, other *InboxItem) []*InboxItem { other.Connector.CanReply = false; return nil }},
@@ -136,11 +137,11 @@ func TestInboxLarkDuplicateLeavesUncertainPairsVisible(t *testing.T) {
 			cli, other := pairedLarkMentions()
 			items := append([]*InboxItem{cli, other}, test.change(cli, other)...)
 			h := memoInbox(t, nil)
-			h.Service.inbox.mu.Lock()
+			h.Service.inbox.Hold()
 			for _, it := range items {
-				h.Service.inbox.items[it.ID] = it
+				h.Service.inbox.look().Items()[it.ID] = it
 			}
-			h.Service.inbox.mu.Unlock()
+			h.Service.inbox.Release()
 			if rows := getSince(t, h, "0", true).Items; len(rows) != len(items) {
 				t.Fatalf("uncertain pair hidden: got %d rows, want %d", len(rows), len(items))
 			}

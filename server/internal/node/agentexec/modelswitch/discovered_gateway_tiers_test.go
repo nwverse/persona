@@ -100,7 +100,7 @@ func TestFilterDiscoveredGatewayTiers(t *testing.T) {
 			"ANTHROPIC_DEFAULT_HAIKU_MODEL":  "custom-model-a",
 		}
 		in := singleModelCatalog()
-		got := FilterDiscoveredGatewayTiers(env, in)
+		got := filterDiscoveredGatewayTiers(env, in)
 		want := []string{"default", "opus", "sonnet", "haiku"}
 		if !slices.Equal(tierRowIDs(got), want) {
 			t.Fatalf("got %v, want %v", tierRowIDs(got), want)
@@ -127,7 +127,7 @@ func TestFilterDiscoveredGatewayTiers(t *testing.T) {
 			// Hypothetical future 5th built-in Claude Code tier alias.
 			{ID: "nova", Name: "Nova", Resolved: "claude-nova-6-0"},
 		}
-		got := FilterDiscoveredGatewayTiers(env, in)
+		got := filterDiscoveredGatewayTiers(env, in)
 		want := []string{"default", "opus"}
 		if !slices.Equal(tierRowIDs(got), want) {
 			t.Fatalf("got %v, want %v", tierRowIDs(got), want)
@@ -152,7 +152,7 @@ func TestFilterDiscoveredGatewayTiers(t *testing.T) {
 			{ID: "fable", Name: "Fable", Resolved: "claude-fable-5-2"},
 			{ID: "nova", Name: "Nova", Resolved: "claude-nova-6-0"},
 		}
-		got := FilterDiscoveredGatewayTiers(env, in)
+		got := filterDiscoveredGatewayTiers(env, in)
 		want := []string{"default", "opus", "sonnet", "haiku", "fable", "nova"}
 		if !slices.Equal(tierRowIDs(got), want) {
 			t.Fatalf("got %v, want %v", tierRowIDs(got), want)
@@ -173,7 +173,7 @@ func TestFilterDiscoveredGatewayTiers(t *testing.T) {
 			{ID: "haiku", Name: "vendor/light", Resolved: "vendor/light"},
 			{ID: "fable", Name: "Fable", Resolved: "claude-fable-5-2"},
 		}
-		got := FilterDiscoveredGatewayTiers(env, in)
+		got := filterDiscoveredGatewayTiers(env, in)
 		want := []string{"default", "opus", "sonnet", "haiku"}
 		if !slices.Equal(tierRowIDs(got), want) {
 			t.Fatalf("got %v, want %v", tierRowIDs(got), want)
@@ -195,7 +195,7 @@ func TestFilterDiscoveredGatewayTiers(t *testing.T) {
 				{ID: "haiku", Name: "Haiku", Resolved: "claude-haiku-5-5"},
 				{ID: "fable", Name: "Fable", Resolved: "claude-fable-5-2"},
 			}
-			got := FilterDiscoveredGatewayTiers(env, in)
+			got := filterDiscoveredGatewayTiers(env, in)
 			if len(got) != len(in) {
 				t.Fatalf("base=%q: got %v, want all %d rows", base, tierRowIDs(got), len(in))
 			}
@@ -214,7 +214,7 @@ func TestFilterDiscoveredGatewayTiers(t *testing.T) {
 			{ID: "haiku", Name: "Haiku", Resolved: "claude-haiku-5-5"},
 			{ID: "fable", Name: "Fable", Resolved: "claude-fable-5-2"},
 		}
-		got := FilterDiscoveredGatewayTiers(env, in)
+		got := filterDiscoveredGatewayTiers(env, in)
 		if len(got) != len(in) {
 			t.Fatalf("passthrough relay dropped tiers: got %v, want %v", tierRowIDs(got), tierRowIDs(in))
 		}
@@ -236,7 +236,7 @@ func TestFilterDiscoveredGatewayTiers(t *testing.T) {
 			{ID: "fable", Name: "Fable", Resolved: "claude-fable-5-2"},
 			{ID: "claude-fable-5-2", Name: "Fable 5.2", Description: "From gateway"},
 		}
-		got := FilterDiscoveredGatewayTiers(env, in)
+		got := filterDiscoveredGatewayTiers(env, in)
 		want := []string{"default", "opus", "sonnet", "haiku", "fable", "claude-fable-5-2"}
 		if !slices.Equal(tierRowIDs(got), want) {
 			t.Fatalf("got %v, want %v", tierRowIDs(got), want)
@@ -254,7 +254,7 @@ func TestFilterDiscoveredGatewayTiers(t *testing.T) {
 			{ID: "claude-sonnet-5-5", Name: "Sonnet 5.5", Description: "From gateway"},
 			{ID: "vendor/claude-opus-5-5", Name: "Opus 5.5", Description: "From gateway"},
 		}
-		got := FilterDiscoveredGatewayTiers(env, in)
+		got := filterDiscoveredGatewayTiers(env, in)
 		want := []string{"default", "claude-sonnet-5-5", "vendor/claude-opus-5-5"}
 		if !slices.Equal(tierRowIDs(got), want) {
 			t.Fatalf("got %v, want %v", tierRowIDs(got), want)
@@ -272,7 +272,7 @@ func TestFilterDiscoveredGatewayTiers(t *testing.T) {
 			{ID: "haiku", Name: "Haiku", Resolved: "claude-haiku-5-5"},
 			{ID: "fable", Name: "Fable", Resolved: "claude-fable-5-2"},
 		}
-		got := FilterDiscoveredGatewayTiers(env, in)
+		got := filterDiscoveredGatewayTiers(env, in)
 		want := []string{"default", "haiku"}
 		if !slices.Equal(tierRowIDs(got), want) {
 			t.Fatalf("got %v, want %v", tierRowIDs(got), want)
@@ -289,7 +289,7 @@ func TestFilterDiscoveredGatewayTiers(t *testing.T) {
 			{ID: "fable", Name: "Fable", Resolved: "claude-fable-5-2"},
 			{ID: "haiku", Name: "Haiku", Resolved: "claude-haiku-5-5"},
 		}
-		got := FilterDiscoveredGatewayTiers(env, in)
+		got := filterDiscoveredGatewayTiers(env, in)
 		want := []string{"default", "fable"}
 		if !slices.Equal(tierRowIDs(got), want) {
 			t.Fatalf("got %v, want %v", tierRowIDs(got), want)
@@ -305,7 +305,7 @@ func TestFilterDiscoveredGatewayTiers(t *testing.T) {
 			{ID: "default", Name: "Default", Resolved: "claude-fable-5-2", Default: true},
 			{ID: "fable", Name: "Fable", Resolved: "claude-fable-5-2", Custom: true},
 		}
-		got := FilterDiscoveredGatewayTiers(env, in)
+		got := filterDiscoveredGatewayTiers(env, in)
 		want := []string{"default", "fable"}
 		if !slices.Equal(tierRowIDs(got), want) {
 			t.Fatalf("got %v, want %v", tierRowIDs(got), want)
@@ -321,7 +321,7 @@ func TestFilterDiscoveredGatewayTiers(t *testing.T) {
 			{ID: "default", Name: "Default", Resolved: "custom-model-a", Default: true},
 			{ID: "fable", Name: "Custom", Resolved: "claude-compat-router"},
 		}
-		got := FilterDiscoveredGatewayTiers(env, in)
+		got := filterDiscoveredGatewayTiers(env, in)
 		want := []string{"default", "fable"}
 		if !slices.Equal(tierRowIDs(got), want) {
 			t.Fatalf("got %v, want %v", tierRowIDs(got), want)

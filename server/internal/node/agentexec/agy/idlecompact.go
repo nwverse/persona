@@ -19,7 +19,6 @@ const (
 	defaultIdleMaxConcurrent = 2
 
 	agyIdleAgentName = "agy"
-	agyIdleRuntimeID = "agy"
 )
 
 // IdleHost is the narrow view of one connected Antigravity runtime the idle
@@ -949,7 +948,9 @@ func (c *IdleCompactor) RunCompaction(ctx context.Context, host IdleCompactHost,
 		c.completeAttempt(host, h, id, rowUpdatedAt, attempt, err, "idle")
 		return
 	}
-	host.Logf("agy %s: idle %s with %d tokens (>= %d), auto-compacting", id, match.idleFor.Round(time.Second), row.ContextTokens, match.threshold)
+	host.Logf("agy %s: idle %s with %d tokens (>= %d), auto-compacting warm=%t warm_window_expired=%t",
+		id, match.idleFor.Round(time.Second), row.ContextTokens, match.threshold, match.warm,
+		!match.warm && now.Sub(row.UpdatedAt) > WarmCompactMaxAge)
 	handOffSlot = true
 	go func() {
 		defer c.ReleaseSlot()
@@ -1042,7 +1043,7 @@ func (c *IdleCompactor) CompactBeforeInput(ctx context.Context, host IdleCompact
 func (c *IdleCompactor) EligibleExplicitCompact(host IdleCompactHost, h IdleHost, row proto.Session) bool {
 	id := row.SessionID
 	return h != nil && row.Capabilities != nil && row.Capabilities.IdleCompactIfFull && row.Capabilities.Send &&
-		h.LocalCompaction() && h.ID() == agyIdleRuntimeID && row.PaneID == "" &&
+		h.LocalCompaction() && row.PaneID == "" &&
 		!row.Assistant && !host.IsAssistant(id) && !row.Compaction.Running() && c.SessionSafe(host, h, row, true)
 }
 

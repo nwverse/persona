@@ -1,4 +1,5 @@
 import { findContextBlocks, findLeadingContextBlocks } from "./compatibility";
+import { unescapeContextBody } from "./context-body";
 import { injectedOf } from "./injected";
 import { tagAttrs } from "./turns";
 import type { ContextMCPServer, ContextRuleSource, Item } from "./types";
@@ -11,7 +12,7 @@ export const PREVIEW_LIMIT = 6000;
 export const SEGMENT_LIMIT = 80;
 const CONTEXT_SCAN_LIMIT = 64_000;
 const SEGMENT_PREFIX_RE = /^segment:([^:]+):/;
-const HANDOFF_TITLE_RE = /\b(conversation continuity|handoff|engine handoff|segment handoff)\b|接上旧主对话|对话延续|交接/i;
+const HANDOFF_TITLE_RE = /\b(conversation continuity|handoff|engine handoff|segment handoff)\b|接上旧主对话|对话延续|交接|接续对话|会話の続き/i; // i18n-ignore: persisted handoff titles
 
 export type InjectionSemanticKind =
   | "handoff"
@@ -53,6 +54,7 @@ export interface ContextDetail {
 
 export interface ContextSegment {
   document?: ContextDocument;
+  primaryRule?: boolean;
   server?: ContextServer;
   bucket?: InspectorBucketKey;
   id: string;
@@ -166,6 +168,71 @@ export function parseContextBlock(raw: string): ParsedContextBlock | null {
     attrs,
     body: blocks[0].body.trim(),
   };
+}
+
+/** Use send order across split output buckets. Overflow has no known parent. */
+export function inspectorTurns(order: readonly ContextSegment[]) {
+  type Turn = { question?: ContextSegment; replies: ContextSegment[]; tokens: number };
+  const turns: Turn[] = [];
+  for (const s of order) {
+    if (s.bucket !== "conversation" && s.bucket !== "turns_and_outputs" && s.bucket !== "tool_outputs") continue;
+    const question = s.kind === "user" ? s : undefined;
+    if (question || !turns.length || s.kind === "other") turns.push({ question, replies: [], tokens: 0 });
+    const turn = turns.at(-1)!;
+    if (!question) turn.replies.push(s);
+    turn.tokens += s.tokens;
+  }
+  return turns;
+}
+
+// Recognize the wire markers in segment_handoff.md. Extract embedded quotes
+// before looking for role boundaries so quoted speakers never become turns.
+export function handoffPreview(body: string) {
+  const lines = unescapeContextBody(body);
+  const blocks = findContextBlocks(lines);
+  const turns: { role: "user" | "assistant"; text: string; quotes: string[] }[] = [];
+  let history = "";
+  let end = 0;
+  function append(text: string) {
+    for (const line of text.split(/\r?\n/)) {
+      const match = /^(user|assistant|你|助手)[:：][ \t]*(.*)$/i.exec(line); // i18n-ignore: transcript markers
+      if (match) {
+        const user = /^(user|你)$/i.test(match[1]); // i18n-ignore: transcript marker
+        turns.push({ role: user ? "user" : "assistant", text: match[2], quotes: [] });
+      } else {
+        const turn = turns.at(-1);
+        if (!turn) history += line + "\n";
+        else if (/^(?:>|- [^·]+ · |(?:session(?: id)?|transcript|path)[:：])/i.test(line)) turn.quotes.push(line);
+        else turn.text += "\n" + line;
+      }
+    }
+  }
+  for (const block of blocks) {
+    append(lines.slice(end, block.start));
+    const quote = lines.slice(block.start, block.end);
+    const turn = turns.at(-1);
+    if (turn) turn.quotes.push(quote);
+    else history += quote + "\n";
+    end = block.end;
+  }
+  append(lines.slice(end));
+  return { history: history.trim(), turns };
+}
+
+/** Only explicit record headers in compact_recovery.md identify decisions.
+ * Source handles, preamble and unrecognized records stay in the original. */
+export function recoveryPreview(body: string) {
+  const groups = { pending: [] as string[], rules: [] as string[], decisions: [] as string[] };
+  const records = body.split(/^\[(?=[^\]\n]+\]\s*$)/m);
+  for (const record of records.slice(1)) {
+    const match = /^(wait|active|rule|user decision)\s*\|[^\]\n]+\][ \t]*\r?\n([\s\S]*)$/.exec(record);
+    if (!match) continue;
+    const text = match[2].split(/^(?:Active tasks|活跃事项|進行中のタスク)\r?$/m)[0].trim(); // i18n-ignore: recovery headers
+    if (!text) continue;
+    const key = match[1] === "rule" ? "rules" : match[1] === "user decision" ? "decisions" : "pending";
+    groups[key].push(text);
+  }
+  return groups;
 }
 
 /** Format a tool payload safely, pretty-printing valid JSON while gracefully preserving truncated or plain text. */
@@ -451,6 +518,13 @@ export function buildContextInspector(items: readonly Item[], reported?: Session
       weight: server.estimated_tokens, tokens: server.estimated_tokens, parts: [],
     })),
   };
+  // Some runtimes also list a second rule file beside AGENTS.md.
+  const ruleFiles = inventory.system_and_rules ?? [];
+  for (const scope of ["global", "assistant"]) {
+    const files = ruleFiles.filter(s => s.document?.scope === scope);
+    const primary = files.find(s => s.label === "AGENTS.md") ?? files.find(s => /^(CLAUDE|GEMINI)\.md$/i.test(s.label ?? ""));
+    if (primary) primary.primaryRule = true;
+  }
   // Missing protocol fields are unknown. Keep that distinct from a measured zero,
   // including when recorded event labels happen to be visible in the transcript.
   const raw = (key: string) => reported?.segments.find(s => s.key === key)?.tokens;

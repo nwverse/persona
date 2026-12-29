@@ -4,7 +4,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -231,11 +231,6 @@ func setContext(s *proto.Session, m quickMeta) {
 	s.SetContextBreakdown(transcript.BuildContextBreakdown(m.contextStats, int(s.ContextTokens), int(s.ContextWindow), 0, m.contextFullWindow))
 }
 
-// Claude Desktop's meter uses the effective budget when its process sets an earlier compaction threshold.
-func setClaudeProcessWindow(s *proto.Session, env map[string]string) {
-	claude.SetClaudeProcessWindow(s, env)
-}
-
 // setRuntimeContext is setContext for a runtime's session whose conversation is a transcript here (Paseo). The model
 // the runtime runs it as decides the window when it names the 1M variant: the transcript records the id without the
 // suffix, and behind a gateway another id altogether, so such a session read as 200k, or as no window at all, until
@@ -245,7 +240,7 @@ func setClaudeProcessWindow(s *proto.Session, env map[string]string) {
 // Paseo makes of that prompt (runtimetitle.go, #8133).
 func setRuntimeContext(s *proto.Session, m quickMeta) {
 	setContext(s, m)
-	runtimeTitleSource(s, m)
+	runtimereg.TitleSource(s, m.first)
 	if s.ContextTokens == 0 || m.contextWindow > 0 || m.modelFallback != nil {
 		return
 	}

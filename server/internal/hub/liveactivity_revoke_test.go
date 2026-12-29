@@ -20,10 +20,9 @@ func TestRevokedCredentialEndsOnlyItsLiveActivities(t *testing.T) {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				h := newTestHub(t)
-				la := h.live
+				la, t0 := h.live, time.Now()
 				state := FleetState{Phase: "needsYou", NeedsYou: 1, Items: []FleetItem{{ID: "computer/session", Title: "Review changes"}}}
-				la.last, la.emptyAt, la.doneSince, la.answeredAt = state, time.Now(), time.Now(), time.Now()
-				la.episode = 3
+				la.SeedSharedStateForTest(state, 3, t0, t0.Add(time.Second), t0.Add(2*time.Second))
 				for _, id := range []string{"phone", "tablet", "idle", "unreachable", "other"} {
 					credential := "dev_revoked"
 					if id == "other" {
@@ -38,18 +37,18 @@ func TestRevokedCredentialEndsOnlyItsLiveActivities(t *testing.T) {
 						t.Fatal(err)
 					}
 					la.update(id, func(v *db.LiveActivity) {
-						v.PushToStartToken, v.StartedAt = id+"-start", time.Now()
+						v.PushToStartToken, v.StartedAt = id+"-start", t0
 						if id != "idle" {
 							v.ActivityID, v.PushToken = id+"-activity", id+"-update"
 						}
 					})
-					la.sent[id], la.sentAt[id], la.started[id] = []byte("previous state"), time.Now(), 3
+					la.SeedDeviceDeliveryForTest(id, []byte("previous state"), t0, 3)
 				}
 				// Revocation must dismiss a running activity even if its preference has since been disabled.
 				if err := h.push.setPrefs("tablet", NotifyPrefs{LiveActivity: false}); err != nil {
 					t.Fatal(err)
 				}
-				other := la.rows["other"]
+				other, _ := la.Row("other")
 				var mu sync.Mutex
 				var requests []relayproto.PushRequest
 				release := make(chan struct{})
@@ -99,7 +98,7 @@ func TestRevokedCredentialEndsOnlyItsLiveActivities(t *testing.T) {
 					if _, ok := h.push.device(id); !ok {
 						t.Fatalf("%s forgotten before end attempts completed", id)
 					}
-					if _, ok := la.rows[id]; ok {
+					if _, ok := la.Row(id); ok {
 						t.Fatalf("%s can still receive fleet updates during revocation", id)
 					}
 				}
@@ -109,14 +108,20 @@ func TestRevokedCredentialEndsOnlyItsLiveActivities(t *testing.T) {
 				if got := h.push.list(); len(got) != 1 || got[0].DeviceID != "other" {
 					t.Fatalf("revocation did not forget exactly its devices: %+v", got)
 				}
-				if !reflect.DeepEqual(la.last, state) || la.episode != 3 || la.emptyAt.IsZero() || la.doneSince.IsZero() || la.answeredAt.IsZero() ||
-					la.rows["other"] != other || len(la.sent) != 1 || len(la.sentAt) != 1 || len(la.started) != 1 {
+				gotLast, gotEpisode, gotEmptyAt, gotDoneSince, gotAnsweredAt := la.SharedState()
+				gotSent, gotSentAt, okSent := la.SentState("other")
+				gotStarted, okStarted := la.StartedEpisode("other")
+				if gotOther, okRow := la.Row("other"); !reflect.DeepEqual(gotLast, state) || gotEpisode != 3 ||
+					gotEmptyAt.IsZero() || !gotEmptyAt.Equal(t0) || gotDoneSince.IsZero() || !gotDoneSince.Equal(t0.Add(time.Second)) ||
+					gotAnsweredAt.IsZero() || !gotAnsweredAt.Equal(t0.Add(2*time.Second)) || !okRow || gotOther != other ||
+					!okSent || string(gotSent) != "previous state" || !gotSentAt.Equal(t0) || !okStarted || gotStarted != 3 ||
+					la.RowCount() != 1 || la.SentCount() != 1 || la.SentAtCount() != 1 || la.StartedCount() != 1 {
 					t.Fatal("revocation changed shared fleet state or retained revoked device state")
 				}
 				h.revoked("dev_revoked")
 				h.revoked("")
 				synctest.Wait()
-				if len(requests) != 2 || la.rows["other"] != other {
+				if gotOther, _ := la.Row("other"); len(requests) != 2 || gotOther != other {
 					t.Fatal("repeated or empty revocation sent more pushes or changed another activity")
 				}
 			})

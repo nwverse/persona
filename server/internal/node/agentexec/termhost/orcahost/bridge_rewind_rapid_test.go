@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"pgregory.net/rapid"
@@ -83,6 +84,7 @@ const partlyBack = -1
 
 // rewindMachine is one chat of a fake Orca, its folder, and the app that shows it.
 type rewindMachine struct {
+	mu    sync.Mutex
 	fake  *orcarttest.Fake
 	j     *orcarttest.Journal
 	b     *Bridge
@@ -125,6 +127,8 @@ func newRewindMachine(rt *rapid.T, t *testing.T, fake *orcarttest.Fake) *rewindM
 		return map[string]any{"current": map[string]any{}, "rewind": map[string]any{"supported": true}}
 	})
 	fake.Handle("agentSession.history", func(p map[string]any) any {
+		m.mu.Lock()
+		defer m.mu.Unlock()
 		if m.reads++; m.reads == 2 {
 			m.happens("the second page")
 		}
@@ -205,6 +209,8 @@ func (m *rewindMachine) back(i int) {
 // checkpoint is agentSession.rewindCheckpoint, goBack agentSession.rewind, as Orca 1.4.292 to 1.4.322 answer them (seen on
 // an isolated runtime with a stand-in agent, #41193): an operation sent again gets the answer it had.
 func (m *rewindMachine) checkpoint(p map[string]any) any {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.happens("the checkpoint")
 	why := "no-checkpoint"
 	if i := m.at(m.said, p["itemId"].(string)); i >= 0 {
@@ -219,6 +225,8 @@ func (m *rewindMachine) checkpoint(p map[string]any) any {
 }
 
 func (m *rewindMachine) goBack(p map[string]any) any {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.happens("the rewind")
 	op := p["envelope"].(map[string]any)["clientOperationId"].(string)
 	if m.answers[op] == nil {
@@ -326,7 +334,9 @@ func (m *rewindMachine) rewind(t *rapid.T) {
 
 	raw, _ := json.Marshal(ask)
 	out, err := m.b.request(t.Context(), "session.rewind", raw)
+	m.mu.Lock()
 	m.between, m.loses = nil, 0
+	m.mu.Unlock()
 
 	there = m.at(m.was, target)
 	sameRow := func(a, b saidOnce) bool { return a.id == b.id }

@@ -2,6 +2,7 @@
 import { parseSettingsPath } from "../deep-links";
 import type { AgentTab, CoreTab } from "../settings-href";
 import { decodeURIComponentSafe } from "../uri";
+import { compactionSingleEditorLab } from "./compaction-single-editor-lab";
 
 export const SETTINGS_CATEGORY_GROUPS = {
   preferences: ["general", "appearance", "interface-layout", "notifications", "shortcuts"],
@@ -51,20 +52,21 @@ const LEGACY_TABS = new Map<string, SettingsV2Route>(Object.entries({
 // Fragments that identify a page on their own, including sections moved out of General, Advanced or Persona.
 // Other fragments keep their original spelling and use the destination of their tab.
 const ANCHORED_CATEGORIES = {
-  general: ["settings-translation", "translate-auto", "translate-model", "translate-reply-display", "templates", "template-default", "template-import", "about-persona"],
+  general: ["settings-translation", "translate-allow", "translate-auto", "translate-model", "translate-reply-display", "templates", "template-default", "template-import", "about-persona"],
   appearance: [
     "appearance", "theme", "text-size", "chat-width", "chat-composer-width", "surface-style", "glass-translucency", "theme-color", "extension-theme",
-    "typography", "font", "icons-nav", "agent-icon-backdrop", "agent-engine-badge", "sidebar-icons", "sidebar-pages",
+    "typography", "font", "icons-nav", "agent-icon-backdrop", "agent-engine-badge", "sidebar-icons", "sidebar-pages", "sidebar-visibility",
     "phone-nav", "turn-loading", "turn-loading-icon", "turn-loading-surface", "assistant-token-speed", "conversation-topics-bar", "nav-rail-side",
     "recent-chats", "directions-max-visible", "directions-order", "sidebar-time-sort", "sidebar-usage", "sidebar-usage-alert", "usage",
     "sidebar-keep-place",
   ],
   "interface-layout": ["interface-layout"],
-  notifications: ["messages-entry", "messages-sources", "messages-collab", "messages-collab-lark", "messages-collab-lark-template", "messages-agents", "system", "notify-system", "notify-quiet", "done", "attention-decay", "extension-alerts"],
+  notifications: ["messages-entry", "messages-sources", "messages-collab", "messages-collab-lark", "messages-collab-lark-template", "messages-agents", "system", "notify-system", "notify-quiet", "done", "attention-decay", "extension-alerts", "read-group"],
   shortcuts: ["shortcuts-all", "shortcuts-terminal"],
   assistant: ["avatar", "managers"],
   memory: [
-    "knows", "memory-files", "memory-dreaming", "memory-dreaming-switch", "standing-memory", "direction-notes", "task-lessons",
+    "knows", "memory-files", "memory-turn-display", "memory-turn-display-switch",
+    "memory-dreaming", "memory-dreaming-switch", "standing-memory", "direction-notes", "task-lessons",
     "memory-quality", "memory-quality-repeat-memory-cooldown", "memory-quality-preference-source-evidence",
     "memory-quality-task-outcome-evidence", "memory-quality-style-regression-gate", "memory-quality-weighted-lexical-ranking",
     "memory-quality-unique-project-alias", "memory-quality-budget-fairness", "memory-quality-quality-report",
@@ -73,7 +75,7 @@ const ANCHORED_CATEGORIES = {
   automation: [
     "proactive", "routines", "watches", "park-watch-auto-approve", "watch-stall-guard", "inbox-twin", "quiet-tasks", "background-folded", "follow-up-behavior",
     "relay-replies", "recent-task-chats", "next-suggestions", "dashboards", "main-auto-rotate", "auto-fresh-segment",
-    "dispatch-tasks", "admission", "admission-gate", "start-requested", "workspace-preference", "workspace-cleanup-retention", "workspace-naming", "task-trust", "task-attention", "task-workspace-moved", "task-workspace-enable", "agents", "wait-until", "inbox-todo-forward",
+    "dispatch-tasks", "admission", "admission-gate", "start-requested", "workspace-preference", "workspace-cleanup-retention", "workspace-naming", "task-trust", "task-attention", "reply-wake-default", "task-workspace-moved", "task-workspace-enable", "agents", "wait-until", "inbox-todo-forward",
     "advanced-automation", "main-supervises", "auto-supervision-mode", "supervision-triage",
     "supervision-digest", "supervision-batch-minutes", "supervision-todo-interval-minutes", "supervision-dedup-window-minutes",
     "delivery-gate",
@@ -85,7 +87,7 @@ const ANCHORED_CATEGORIES = {
     "triage-wake", "triage-tool-loop", "triage-closeout", "triage-closeout-ask", "triage-reply-reminder",
   ],
   safety: [
-    "default-permissions", "outward-confirmation", "readonly-mode", "approval-mirror-main", "owner-reply-approval",
+    "default-permissions", "outward-confirmation", "readonly-mode", "approval-mirror-main", "rule-suggestions", "owner-reply-approval",
     "standing-authorizations", "assistant-write-boundary", "coding-agent-permission", "coding-agent-role-permissions", "agent-approval-routing",
   ],
   "background-ai": [],
@@ -94,7 +96,7 @@ const ANCHORED_CATEGORIES = {
     "settings-model-groups", "model-profiles", "discovered-tools", "settings-discovered-tools", "execution-channels",
     "main-compact-window", "idle-auto-compact", "agy-idle-auto-compact", "idle-release",
   ],
-  agents: ["settings-claude", "settings-codex", "settings-agy", "settings-omp", "settings-grok", "agent-preferences", "agent-open", "agent-default-view", "agent-details", "highlights"],
+  agents: ["settings-claude", "settings-codex", "settings-agy", "settings-omp", "settings-grok", "agent-preferences", "agent-open", "agent-default-view", "agent-details", "workflow-board", "highlights"],
   repositories: ["repositories", "repository-mirror-defaults", "repository-mirror-default-mode", "repository-mirror-default-interval"],
   skills: ["skills", "cli-skills", "saved-prompts", "context-budget", "tools-mcp", "main-tool-surface"],
   integrations: ["integrations"],
@@ -107,6 +109,8 @@ const ANCHORS = new Map<string, SettingsV2Route>([
   ...CATEGORIES.flatMap((category) => ANCHORED_CATEGORIES[category].map(
     (anchor): [string, SettingsV2Route] => [anchor, { category }],
   )),
+  // The old Hub "Agents" card wrapped the workflow board; its group anchor now lands on the row itself.
+  ["agent-group", { category: "agents", anchor: "workflow-board" }],
   ["meetings", RECORDING],
   ["meeting-reminders", RECORDING],
   ["voice-dictation", VOICE],
@@ -114,6 +118,13 @@ const ANCHORS = new Map<string, SettingsV2Route>([
   ["task-workspace-settings", TASK_WORKSPACE],
 ]);
 const LEGACY_SECTION_TABS = new Set(["general", "advanced", "persona", "assistant"]);
+const COMPACTION_ANCHORS = new Set([
+  "auto-compaction",
+  "main-compact-window",
+  "idle-auto-compact",
+  "agy-idle-auto-compact",
+  "idle-release",
+]);
 
 function tabRoute(tab: string | null): SettingsV2Route | undefined {
   const category = CATEGORIES.find((id) => id === tab);
@@ -124,7 +135,11 @@ function tabRoute(tab: string | null): SettingsV2Route | undefined {
 /** Read a Settings address after removing the app's base path. The page still owns its detail query parameters. */
 export function resolveSettingsV2Route(
   { pathname, search, hash }: Pick<URL, "pathname" | "search" | "hash">,
-  { taskWorkspace = false, fallbackToGeneral = true } = {},
+  {
+    taskWorkspace = false,
+    fallbackToGeneral = true,
+    compactionSingleEditor = compactionSingleEditorLab(),
+  } = {},
 ): SettingsV2Route | null {
   if (pathname !== "/settings" && !pathname.startsWith("/settings/")) return null;
   const query = new URLSearchParams(search);
@@ -141,7 +156,8 @@ export function resolveSettingsV2Route(
   }
 
   const route = tabRoute(tab);
-  if (!fallbackToGeneral && !route && (tab || !anchor || !ANCHORS.has(anchor))) return null;
+  const compactionAnchor = Boolean(compactionSingleEditor && anchor && COMPACTION_ANCHORS.has(anchor));
+  if (!fallbackToGeneral && !route && (tab || !anchor || (!ANCHORS.has(anchor) && !compactionAnchor))) return null;
   const selected = route ?? { category: "general" };
   if (!anchor) return selected;
   if (tab === "task-workspace") {
@@ -150,8 +166,26 @@ export function resolveSettingsV2Route(
   }
   if (selected.category === "integrations" && anchor === "lark") return { ...selected, anchor: "lark-display" };
   // An explicit detail page owns its fragments, including when it reuses a Settings section's name.
-  const anchored = anchor === "direction-notes" && taskWorkspace ? TASK_WORKSPACE : ANCHORS.get(anchor);
-  const canMove = !route || LEGACY_SECTION_TABS.has(tab ?? "") ||
-    (selected.category === "hub" && anchor === "about-persona");
-  return { ...((canMove && anchored) || selected), anchor };
+  const legacyAnchored = anchor === "direction-notes" && taskWorkspace
+    ? TASK_WORKSPACE
+    : ANCHORS.get(anchor);
+  // about-persona moved out of Hub to General, read-group (Manual mark as read) to Notifications and
+  // workflow-board to Agents (#44167): old /settings/hub#… links still land on the anchor's new owner.
+  const movedFromHub = selected.category === "hub" &&
+    (anchor === "about-persona" || anchor === "read-group" || anchor === "workflow-board" || anchor === "agent-group");
+  const legacyCanMove = !route || LEGACY_SECTION_TABS.has(tab ?? "") || movedFromHub;
+  const legacyDestination: SettingsV2Route = { ...((legacyCanMove && legacyAnchored) || selected), anchor };
+
+  if (compactionAnchor) {
+    // Under the single-editor trial, legacy compaction bookmarks move to Automation unless the
+    // legacy destination is Models and the address names an explicit model detail (purpose/launcher/add).
+    const explicitModelDetail = Boolean(
+      query.get("purpose") || query.get("launcher") || query.get("add") === "1",
+    );
+    const eligibleSource = !route || LEGACY_SECTION_TABS.has(tab ?? "") || legacyDestination.category === "models";
+    if (eligibleSource && !(legacyDestination.category === "models" && explicitModelDetail)) {
+      return { category: "automation", anchor };
+    }
+  }
+  return legacyDestination;
 }

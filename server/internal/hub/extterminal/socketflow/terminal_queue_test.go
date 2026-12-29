@@ -177,6 +177,84 @@ func TestTerminalQueueConcurrentOverflowAccounting(t *testing.T) {
 	}
 }
 
+func TestTerminalQueueEndViewDrainsTail(t *testing.T) {
+	q := NewTerminalQueue(8, 1024, nil)
+	q.Open("a")
+	q.Open("b")
+	q.Push("a", []byte("a1"))
+	q.Push("b", []byte("b1"))
+	q.Push("a", []byte("a2"))
+	if !q.EndView("a", []byte("end-a")) || q.EndView("a", []byte("duplicate")) {
+		t.Fatal("end was accepted more than once")
+	}
+	if got := q.Push("a", []byte("late")); got != FrameRejected {
+		t.Fatalf("late frame = %v", got)
+	}
+	for i, want := range []string{"a1", "b1", "a2", "end-a"} {
+		got, ok := q.Pop()
+		if !ok || string(got) != want {
+			t.Fatalf("frame %d = %q, %v; want %q", i, got, ok, want)
+		}
+	}
+	if q.ViewCount() != 1 {
+		t.Fatalf("draining end retained %d views", q.ViewCount())
+	}
+	q.CloseView("b")
+	if frames, bytes := q.Depth(); frames != 0 || bytes != 0 || q.ViewCount() != 0 {
+		t.Fatalf("queue retained %d frames, %d bytes, %d views", frames, bytes, q.ViewCount())
+	}
+}
+
+func TestTerminalQueueCloseViewDiscardsPendingEnd(t *testing.T) {
+	q := NewTerminalQueue(2, 64, nil)
+	q.Open("view")
+	q.Push("view", []byte("tail"))
+	q.EndView("view", []byte("end"))
+	q.CloseView("view")
+	if frames, _ := q.Depth(); frames != 0 || q.ViewCount() != 0 {
+		t.Fatalf("active close retained %d frames and %d views", frames, q.ViewCount())
+	}
+	if _, ok := q.Pop(); ok {
+		t.Fatal("active close delivered a discarded frame")
+	}
+}
+
+func TestTerminalQueueConcurrentEndAndClose(t *testing.T) {
+	q := NewTerminalQueue(4, 128, nil)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range 8 {
+		view := string(rune('a' + i))
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for j := range 500 {
+				q.Open(view)
+				q.Push(view, []byte{byte(j)})
+				q.EndView(view, []byte("end"))
+				if j%2 == 0 {
+					q.CloseView(view)
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		for range 2000 {
+			q.Pop()
+		}
+	}()
+	close(start)
+	wg.Wait()
+	q.Close()
+	if frames, _ := q.Depth(); frames != 0 || q.ViewCount() != 0 {
+		t.Fatalf("closed queue retained %d frames and %d views", frames, q.ViewCount())
+	}
+}
+
 func encodedFrame(seq int, size int) []byte {
 	b := make([]byte, size)
 	binary.BigEndian.PutUint32(b, uint32(seq))

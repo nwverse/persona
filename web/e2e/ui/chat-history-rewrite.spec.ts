@@ -171,3 +171,27 @@ for (const turns of [14, 40]) { // drawn whole, and as a window of rows
     expect(await toEnd(page)).toBeLessThanOrEqual(2);
   });
 }
+
+test("a short chat that moved on since its saved copy fills the view when it is opened again", async ({ openApp }) => {
+  const hub = { turns: 6, history: "first", floor: 0 };
+  const page = await openApp({
+    path: `/persona/${MAIN_ID}`, viewport: { width: 1000, height: 760 },
+    api: ({ path, search }) => {
+      if (path !== `/sessions/${MACHINE.id}/${MAIN_ID}/items`) return undefined;
+      const query = new URLSearchParams(search), after = Number(query.get("after_seq") ?? 0), before = Number(query.get("before_seq") ?? Infinity);
+      if (query.get("user_inputs") === "1") return undefined;
+      const all = Array.from({ length: hub.turns * 2 }, (_, index): Row => {
+        const turn = (index >> 1) + 1, mine = index % 2 === 0;
+        return { id: `${mine ? "u" : "a"}${turn}#0`, seq: index + 1, role: mine ? "user" : "assistant", kind: "text", text: `${mine ? "Question" : "Answer"} ${turn}.`, ts: new Date(Date.parse(AT) + index * 30_000).toISOString() };
+      }).filter((item) => item.seq > Math.max(after, hub.floor) && item.seq < before);
+      const shown = after ? all : all.slice(-4); // two turns a page
+      return { body: { items: shown, history: hub.history, from_seq: (shown[0]?.seq ?? after + 1) - 1, to_seq: shown.at(-1)?.seq ?? after, has_more: shown.length < all.length, clear_floor_seq: hub.floor || undefined } };
+    },
+  });
+  await expect(page.locator("[data-user-bubble]")).toHaveCount(6); // paged up to the start
+  await page.waitForTimeout(3000); // the chat is saved
+  Object.assign(hub, { turns: 9, history: "second", floor: 2 }); // cleared and gone on, elsewhere
+  await page.reload();
+  await expect(page.locator("[data-chat-scroll]")).toContainText("Answer 9.");
+  await expect(page.locator("[data-user-bubble]")).toHaveCount(8);
+});

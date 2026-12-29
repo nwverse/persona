@@ -136,6 +136,12 @@ func (a *Attempt) failureDecision(err error) decision {
 	}
 }
 
+// DropCategories removes the conversation categories a caller put in a message's params: only the manager attests them.
+func DropCategories(params map[string]any) {
+	delete(params, "categories")
+	delete(params, "categories_unknown")
+}
+
 // Dispatch owns the one compatibility correction for a default profile.
 // Keep the original context, operation id and every other launch constraint.
 // Transient failures belong to the existing caller budget, never a loop here.

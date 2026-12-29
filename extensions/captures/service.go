@@ -2,8 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
 	"strings"
-	"sync/atomic"
 	"time"
 )
 
@@ -12,8 +12,8 @@ const (
 	sortBatchMost   = 8
 )
 
-// Classifier is the asynchronous classification seam. Implementations arrive with the later model/archive migration;
-// no model call is made during Create and no conversation is started.
+// Classifier is the asynchronous classification seam (modelClassifier in production). No model call is made during
+// Create and no conversation is started. An error wrapping errClassifierUnavailable is not a failed try.
 type Classifier interface {
 	Classify(ctx context.Context, capture Capture) (Classification, error)
 }
@@ -30,14 +30,13 @@ type Service struct {
 	scope      Scope
 	store      RecordStore
 	classifier Classifier
+	filer      Filer
+	notifier   SortedNotifier
 	targets    CaptureTargets
 	now        func() time.Time
 	newID      func() (CaptureID, error)
 	poll       time.Duration
 	wake       chan struct{}
-
-	quickKnown     atomic.Bool
-	quickSupported atomic.Bool
 }
 
 // Option customizes the clock, IDs or classifier in tests and the future manager adapter.
@@ -64,6 +63,16 @@ func WithCaptureIDs(newID func() (CaptureID, error)) Option {
 // WithClassifier installs the asynchronous classifier used by Run or ClassifyPending.
 func WithClassifier(classifier Classifier) Option {
 	return func(s *Service) { s.classifier = classifier }
+}
+
+// WithFiler files each sorted capture, those that were sorted before it was available included.
+func WithFiler(filer Filer) Option {
+	return func(s *Service) { s.filer = filer }
+}
+
+// WithNotifier tells the owner about each capture sorted from now on.
+func WithNotifier(notifier SortedNotifier) Option {
+	return func(s *Service) { s.notifier = notifier }
 }
 
 // WithCaptureTargets installs the optional trusted track-directory check for space hints.
@@ -110,6 +119,9 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (Receipt, error) {
 	if !s.Available() {
 		return Receipt{}, ErrStoreUnavailable
 	}
+	if err := ctx.Err(); err != nil {
+		return Receipt{}, err
+	}
 	normalized, err := normalizeCreate(in)
 	if err != nil {
 		return Receipt{}, err
@@ -155,6 +167,9 @@ func (s *Service) Operation(ctx context.Context, operation OperationID) (Capture
 	if !s.Available() {
 		return Capture{}, false, ErrStoreUnavailable
 	}
+	if err := ctx.Err(); err != nil {
+		return Capture{}, false, err
+	}
 	if !clientOperationIDPattern.MatchString(string(operation)) {
 		return Capture{}, false, invalidCapture("client_operation_id")
 	}
@@ -173,10 +188,11 @@ func (s *Service) Kick() {
 	}
 }
 
-// Run classifies pending rows until ctx ends. Create never calls Classify directly, so a slow model or unavailable
-// classifier cannot delay the durable receipt.
+// Run classifies pending rows, files them and sends their notices until ctx ends. Filing comes before the notices, so a
+// capture's one notice can say where it went. Create never calls Classify directly, so a slow
+// model or unavailable classifier cannot delay the durable receipt.
 func (s *Service) Run(ctx context.Context) {
-	if !s.Available() || s.classifier == nil {
+	if !s.Available() || s.classifier == nil && s.filer == nil && s.notifier == nil {
 		return
 	}
 	ticker := time.NewTicker(s.poll)
@@ -197,6 +213,24 @@ func (s *Service) Run(ctx context.Context) {
 				break
 			}
 		}
+		if ctx.Err() != nil {
+			return
+		}
+		for {
+			filed, err := s.FilePending(ctx, sortBatchMost)
+			if err != nil || filed < sortBatchMost || ctx.Err() != nil {
+				break // a capture that was not filed waits for the next poll
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		for {
+			sent, err := s.DeliverNotices(ctx, sortBatchMost)
+			if err != nil || sent < sortBatchMost || ctx.Err() != nil {
+				break // a notice that failed waits for the next poll
+			}
+		}
 	}
 }
 
@@ -213,6 +247,9 @@ type ClassificationBatch struct {
 func (s *Service) ClassifyPending(ctx context.Context, limit int) (ClassificationBatch, error) {
 	if !s.Available() || s.classifier == nil || limit <= 0 {
 		return ClassificationBatch{}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return ClassificationBatch{}, err
 	}
 	if limit > sortBatchMost {
 		limit = sortBatchMost
@@ -231,6 +268,9 @@ func (s *Service) ClassifyPending(ctx context.Context, limit int) (Classificatio
 			if ctx.Err() != nil {
 				return batch, ctx.Err()
 			}
+			if errors.Is(classifyErr, errClassifierUnavailable) {
+				return batch, nil // the rest would meet the same model
+			}
 			if err := s.store.FailClassification(ctx, s.scope, row.ID, s.now().UTC()); err != nil {
 				return batch, err
 			}
@@ -240,7 +280,7 @@ func (s *Service) ClassifyPending(ctx context.Context, limit int) (Classificatio
 		result.Tagged = true
 		result.Categories = normalizeCategories(result.Categories)
 		result.Title = clipRunes(oneLine(result.Title), 200)
-		changed, err := s.store.SaveClassification(ctx, s.scope, row.ID, result, s.now().UTC())
+		changed, err := s.store.SaveClassification(ctx, s.scope, row.ID, result, s.notifier != nil, s.now().UTC())
 		if err != nil {
 			return batch, err
 		}
@@ -251,6 +291,81 @@ func (s *Service) ClassifyPending(ctx context.Context, limit int) (Classificatio
 	return batch, nil
 }
 
+// FilePending files at most limit sorted captures and answers how many were filed. The document is written before the
+// capture's status changes, so a filed capture always has one. A failed try is counted and repeated on a later round, up to
+// maxFileAttempts; the capture then stays in the list.
+func (s *Service) FilePending(ctx context.Context, limit int) (int, error) {
+	if !s.Available() || s.filer == nil || limit <= 0 {
+		return 0, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	rows, err := s.store.PendingFilings(ctx, s.scope, limit)
+	if err != nil {
+		return 0, err
+	}
+	filed := 0
+	for _, row := range rows {
+		if ctx.Err() != nil {
+			return filed, ctx.Err()
+		}
+		ref, fileErr := s.filer.File(ctx, row)
+		if ctx.Err() != nil {
+			return filed, ctx.Err()
+		}
+		if errors.Is(fileErr, errFilerUnavailable) {
+			return filed, nil // the rest would meet the same knowledge base
+		}
+		var to *FiledTo
+		if fileErr == nil {
+			to = &FiledTo{Ref: ref}
+		}
+		if err := s.store.SettleFiling(ctx, s.scope, row.ID, to, s.now().UTC()); err != nil {
+			return filed, err
+		}
+		if to != nil {
+			filed++
+		}
+	}
+	return filed, nil
+}
+
+// DeliverNotices sends at most limit waiting notices and answers how many were accepted. A failed one is kept and tried
+// again on a later round, up to maxNoticeAttempts.
+func (s *Service) DeliverNotices(ctx context.Context, limit int) (int, error) {
+	if !s.Available() || s.notifier == nil || limit <= 0 {
+		return 0, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	rows, err := s.store.PendingNotices(ctx, s.scope, limit)
+	if err != nil {
+		return 0, err
+	}
+	sent := 0
+	for _, row := range rows {
+		if ctx.Err() != nil {
+			return sent, ctx.Err()
+		}
+		notifyErr := s.notifier.NotifySorted(ctx, row)
+		if ctx.Err() != nil {
+			return sent, ctx.Err()
+		}
+		if errors.Is(notifyErr, errNoticeUnavailable) {
+			return sent, nil
+		}
+		if err := s.store.SettleNotice(ctx, s.scope, row.ID, notifyErr == nil); err != nil {
+			return sent, err
+		}
+		if notifyErr == nil {
+			sent++
+		}
+	}
+	return sent, nil
+}
+
 func normalizeCategories(input []Category) []Category {
 	seen := make(map[string]struct{}, len(input))
 	out := make([]Category, 0, len(input))
@@ -259,10 +374,11 @@ func normalizeCategories(input []Category) []Category {
 		if name == "" || len(out) >= 32 || len([]rune(name)) > 64 {
 			continue
 		}
-		if _, exists := seen[name]; exists {
+		key := strings.ToLower(name)
+		if _, exists := seen[key]; exists {
 			continue
 		}
-		seen[name] = struct{}{}
+		seen[key] = struct{}{}
 		out = append(out, Category{Name: name})
 	}
 	return out
@@ -297,6 +413,9 @@ func (s *Service) Active(ctx context.Context) (ActiveList, error) {
 	if !s.Available() {
 		return ActiveList{}, ErrStoreUnavailable
 	}
+	if err := ctx.Err(); err != nil {
+		return ActiveList{}, err
+	}
 	rows, err := s.store.List(ctx, s.scope, Filter{Statuses: ActiveStatuses(), Limit: activeListMost + 1})
 	if err != nil {
 		return ActiveList{}, err
@@ -323,11 +442,14 @@ func (s *Service) Active(ctx context.Context) (ActiveList, error) {
 			out.Categorized++
 			out.Sensitive++
 		default:
-			out.Safe++
-		}
-		if title, ok := row.SafeTitle(); ok {
-			track, _ := row.SafeTrack()
-			out.Entries = append(out.Entries, ActiveEntry{ID: row.ID, Title: title, Track: track, Status: row.Status})
+			if title, ok := row.SafeTitle(); ok {
+				out.Safe++
+				track, _ := row.SafeTrack()
+				out.Entries = append(out.Entries, ActiveEntry{ID: row.ID, Title: title, Track: track, Status: row.Status})
+			} else {
+				// Keep Active consistent with Brief: a tagged row with no nameable text/title is counted as sensitive.
+				out.Sensitive++
+			}
 		}
 	}
 	out.Waiting = out.New + out.Sorted + out.Failed
@@ -354,6 +476,9 @@ type Brief struct {
 func (s *Service) Brief(ctx context.Context, since time.Time) (Brief, error) {
 	if !s.Available() {
 		return Brief{}, ErrStoreUnavailable
+	}
+	if err := ctx.Err(); err != nil {
+		return Brief{}, err
 	}
 	waiting, err := s.store.List(ctx, s.scope, Filter{Statuses: []Status{StatusNew, StatusSorted, StatusFailed}, Limit: activeListMost + 1})
 	if err != nil {

@@ -24,9 +24,6 @@ export const PACKAGES = addPackageAliases({
   'persona-paseo-runtime': ['paseo/package.json', 'paseo/bridge.mjs', 'paseo/lib/*.js', 'runtime-sdk/package.json', 'runtime-sdk/index.js', 'runtime-sdk/lib/*.js'],
 })
 
-/** A package name, as personad takes it. */
-export const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/
-
 /** Bounds a package (all its files), as personad does. */
 export const MAX_SIZE = 8 << 20
 
@@ -233,7 +230,15 @@ function activeVersions(store) {
   for (const hash of hashes) {
     if (!HASH_DIR.test(hash)) continue
     const dir = join(root, hash)
-    for (const marker of readdirSync(dir)) {
+    let markers
+    try {
+      markers = readdirSync(dir)
+    } catch (err) {
+      if (err.code === 'ENOENT') continue
+      active.add(hash) // Fail closed on an unreadable or unexpected lease entry without aborting sibling hashes or startup.
+      continue
+    }
+    for (const marker of markers) {
       const match = ACTIVE_MARKER.exec(marker)
       if (!match || processMatchesLease(Number(match[1]), join(dir, marker))) {
         active.add(hash) // An unknown newer marker format is safer to retain than to remove.
@@ -472,6 +477,11 @@ export function selfPackage(url, name, depth = 1) {
 /** Write a small JSON file atomically. */
 export function writeJSON(path, value) {
   const tmp = `${path}.${randomBytes(4).toString('hex')}.tmp`
-  writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 })
-  renameSync(tmp, path)
+  try {
+    writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 })
+    renameSync(tmp, path)
+  } catch (err) {
+    try { rmSync(tmp, { force: true }) } catch {}
+    throw err
+  }
 }

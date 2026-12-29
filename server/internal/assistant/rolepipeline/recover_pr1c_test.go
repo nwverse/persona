@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func TestRecoverActionsIdempotencyAndErrors(t *testing.T) {
@@ -160,6 +161,7 @@ func TestRecoverRouteRegisteredForTodoAndTask(t *testing.T) {
 		mux.HandleFunc(task, fn)
 	}
 	h.HandleFn = func(pattern string, fn http.HandlerFunc) { mux.HandleFunc(pattern, fn) }
+	h.HandleTaskFn = func(pattern string, fn http.HandlerFunc) { mux.HandleFunc(pattern, fn) }
 	h.FullRoleFn = func(*http.Request) bool { return true }
 	h.EnabledFn = func(context.Context) bool { return true }
 	h.LoadFn = func(context.Context, string) (*assistantwire.RolePipeline, error) { return fixture.load() }
@@ -169,9 +171,10 @@ func TestRecoverRouteRegisteredForTodoAndTask(t *testing.T) {
 	}
 	h.LangFn = func(context.Context) string { return "en" }
 	h.TaskFactsFn = func(context.Context, string) TaskFacts { return TaskFacts{Lang: "en"} }
+	var refusal error
 	h.RedispatchKeyedFn = func(context.Context, string, *assistantwire.RolePipeline, string, time.Time) error {
 		redispatched++
-		return nil
+		return refusal
 	}
 	h.ReleaseSeatsFn = func(context.Context, string, []assistantwire.RolePipelineVerifySeat) error { return nil }
 	h.ProjectFn = func(_ context.Context, _ string, doc *assistantwire.RolePipeline, _ time.Time) *assistantwire.RolePipelineSummary {
@@ -201,6 +204,14 @@ func TestRecoverRouteRegisteredForTodoAndTask(t *testing.T) {
 	}
 	if redispatched != 2 {
 		t.Fatalf("redispatched = %d, want one per route", redispatched)
+	}
+	// Refused again for the same reason: the owner who pressed Retry reads it.
+	doc, _ := fixture.load()
+	refusal = refuseStart(doc, &rpc.Error{Code: "readonly_unsupported", Message: "for planning Agents"}, "en")
+	w := post("/api/v1/tasks/t1/pipeline/recover", `{"action":"retry_stage","idempotency_key":"refused"}`)
+	if body := w.Body.String(); w.Code != http.StatusConflict || !strings.Contains(body, `"code":"pipeline_stage_not_started"`) ||
+		!strings.Contains(body, "cannot be held to read-only on this computer") || strings.Contains(body, "for planning Agents") {
+		t.Fatalf("a refused retry: %d %s", w.Code, body)
 	}
 }
 

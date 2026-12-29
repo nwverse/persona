@@ -3,6 +3,8 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -138,7 +140,7 @@ func TestReadToolsDoNotWrite(t *testing.T) {
 			writes = append(writes, tool.Name)
 		}
 	}
-	if strings.Join(reads, ",") != "usage_summary,usage_top,budget_status" {
+	if strings.Join(reads, ",") != "usage_summary,usage_top,usage_changes,budget_status" {
 		t.Fatalf("read tools %v", reads)
 	}
 	if strings.Join(writes, ",") != "budget_set,budget_delete" {
@@ -152,5 +154,111 @@ func TestUnknownToolIsAnError(t *testing.T) {
 	result := res["result"].(map[string]any)
 	if result["isError"] != true {
 		t.Fatalf("an unknown tool was not an error: %+v", result)
+	}
+}
+
+func TestInvalidBudgetScopeLeavesEveryLimitIntact(t *testing.T) {
+	st, bf := fixture(t)
+	want := []budget.Budget{
+		{Span: budget.Daily, Limit: 1000},
+		{Span: budget.Daily, Model: "alpha", Limit: 300},
+	}
+	for _, b := range want {
+		if err := bf.Set(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tool := range []string{"budget_set", "budget_delete"} {
+		for _, scope := range []string{`"model_name":"alpha"`, `"Model":"alpha"`, `"model":null`} {
+			args := `"span":"day",` + scope
+			if tool == "budget_set" {
+				args += `,"limit":10`
+			}
+			res := call(t, st, bf, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"`+tool+`","arguments":{`+args+`}}}`+"\n")
+			if res["result"].(map[string]any)["isError"] != true {
+				t.Errorf("%s accepted %s: %v", tool, args, res)
+			}
+			if got, err := bf.List(); err != nil || !slices.Equal(got, want) {
+				t.Fatalf("%s with %s left budgets %v, want %v (err %v)", tool, args, got, want, err)
+			}
+		}
+	}
+}
+
+func TestReadToolsRejectUnsupportedFilters(t *testing.T) {
+	st, bf := fixture(t)
+	for _, params := range []string{
+		`{"name":"usage_summary","arguments":{"range":"today","model":"alpha"}}`,
+		`{"name":"usage_top","arguments":{"range":"today","dim":"model","machine":"m-a"}}`,
+		`{"name":"budget_status","arguments":{"model":"alpha"}}`,
+		`{"name":"budget_status","arguments":null}`,
+	} {
+		res := call(t, st, bf, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":`+params+"}\n")
+		if res["result"].(map[string]any)["isError"] != true {
+			t.Errorf("accepted %s: %v", params, res)
+		}
+	}
+	res := call(t, st, bf, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"budget_status"}}`+"\n")
+	if !strings.Contains(toolText(t, res), `"budgets":[]`) {
+		t.Fatalf("budget_status without arguments: %v", res)
+	}
+}
+
+func TestUsageOptionsOnlyDefaultWhenOmitted(t *testing.T) {
+	st, bf := fixture(t)
+	for _, tc := range []struct {
+		tool, args string
+		fail       bool
+	}{
+		{"usage_summary", `"group_by":""`, true},
+		{"usage_summary", `"group_by":null`, true},
+		{"usage_summary", `"group_by":"day"`, false},
+		{"usage_top", `"dim":"model","n":0`, true},
+		{"usage_top", `"dim":"day"`, false},
+		{"usage_top", `"dim":"hour"`, true},
+		{"usage_top", `"dim":""`, true},
+		{"usage_top", `"dim":"model","n":-1`, true},
+		{"usage_top", `"dim":"model","n":51`, true},
+		{"usage_top", `"dim":"model","n":null`, true},
+		{"usage_top", `"dim":"model","n":50`, false},
+		{"usage_top", `"dim":"model"`, false},
+	} {
+		res := call(t, st, bf, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"`+tc.tool+`","arguments":{"range":"today",`+tc.args+`}}}`+"\n")
+		if failed := res["result"].(map[string]any)["isError"] == true; failed != tc.fail {
+			t.Errorf("%s with %s: %v", tc.tool, tc.args, res)
+		}
+	}
+}
+
+func TestBudgetStatusBalances(t *testing.T) {
+	st, bf := fixture(t)
+	for _, b := range []budget.Budget{
+		{Span: budget.Daily, Limit: 1200},
+		{Span: budget.Weekly, Model: "alpha", Limit: 1500},
+		{Span: budget.Daily, Model: "beta", Limit: 300},
+	} {
+		if err := bf.Set(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res := call(t, st, bf, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"budget_status","arguments":{}}}`+"\n")
+	report := res["result"].(map[string]any)["structuredContent"].(map[string]any)
+	var decoded map[string]any
+	if json.Unmarshal([]byte(toolText(t, res)), &decoded) != nil || !reflect.DeepEqual(decoded, report) {
+		t.Fatalf("budget representations disagree: %v", res)
+	}
+	rows := report["budgets"].([]any)
+	if report["time_zone"] != loc.String() || len(rows) != 3 {
+		t.Fatalf("missing reporting zone or budgets: %v", report)
+	}
+	for i, want := range []struct {
+		used, remaining, over float64
+		reset                 string
+	}{{1300, 0, 100, "2026-11-14"}, {1000, 500, 0, "2026-11-16"}, {300, 0, 0, "2026-11-14"}} {
+		r := rows[i].(map[string]any)
+		if r["used"] != want.used || r["remaining"] != want.remaining || r["over_by"] != want.over ||
+			r["resets_on"] != want.reset || r["ratio"] == nil || r["budget"] == nil {
+			t.Errorf("row %d: %v, want %+v", i, r, want)
+		}
 	}
 }

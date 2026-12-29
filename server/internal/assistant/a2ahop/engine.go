@@ -1,16 +1,23 @@
 package a2ahop
 
 import (
+	"sync"
+
 	"github.com/nwverse/persona/server/internal/assistant/inturn"
 	"github.com/nwverse/persona/server/internal/devicewire"
 )
 
 // Engine is the stateful A2A delivery, confirmation-window, retry and in-session
-// routing component. It owns the wake signal channel and shares the canonical
-// wake and in-turn books with the root Service through pointers, so there is a
-// single writer for each book. All external capability reaches it through Deps.
+// routing component. It owns the wake signal channel and the launch/dispatch
+// admission lock, and shares the canonical wake and in-turn books with the root
+// Service through pointers so there is a single writer for each book. All
+// external capability reaches it through Deps.
 type Engine struct {
 	d Deps
+
+	// admit serializes capacity, stop-loss, budget, and atomic creation across
+	// A2A subagent launches (A2AStart) and dispatch_start (AdmitDispatch).
+	admit sync.Mutex
 
 	// a2aWake is the non-blocking kick channel for the delivery loop.
 	a2aWake chan struct{}
@@ -50,6 +57,8 @@ type (
 	ClaimedWakeCard = claimedWakeCard
 	SendMeta        = a2aSendMeta
 	SendOpts        = a2aSendOpts
+	ContinueOpts    = a2aContinueOpts
+	DispatchStart   = dispatchStart
 )
 
 // mcpWaitNotifier is the device notifier the in-turn signal path probes. It is

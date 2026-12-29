@@ -285,7 +285,7 @@ struct ContextMeterButton {
           .height(13)
           .style({ strokeWidth: 2, enableSmoothEffect: !this.reduceMotion })
           .color(tierColor(this.usage.tier))
-          .backgroundColor(Colors.control)
+          .backgroundColor(Colors.divider)
           .accessibilityLevel('no')
         Text(contextMeter(this.usage.tokens, this.usage.window, tr))
           .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))

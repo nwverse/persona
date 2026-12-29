@@ -1,12 +1,14 @@
 import { t } from "../i18n";
-import { isInternalPrerequisiteHandoff, isNotStartedTask, taskAwaitsDecision, unmetPrerequisiteIds, type RunningItem, type RunningTask } from "./assistant-entries";
-import { backgroundWorkLine } from "./background-work";
+import { isInternalPrerequisiteHandoff, taskAwaitsDecision, unmetPrerequisiteIds, type RunningItem, type RunningTask } from "./assistant-entries";
+import { isNotStartedTask } from "./assistant-entries-tray";
+import { backgroundWorkLine } from "./background-work-line";
 import { startInFlight, type TaskPlan } from "./feed";
 import { activityOf } from "./format";
 import { trayTaskRoots } from "./parked-task-roots";
 import { triage } from "./todo-triage";
 import { waitReason } from "./todo-wait-reason";
-import { failedToStart, isCancelled, makeSessionLookup, mostUrgentAgent, queuedStart, todoStatus, type SessionLookup, type Todo } from "./todos";
+import { failedToStart, isCancelled, makeSessionLookup, mostUrgentAgent, todoStatus, type SessionLookup, type Todo } from "./todos";
+import { queuedStart } from "./todo-lines";
 import type { TodoWaitKind, TodoWaitPRBlocker } from "./todo-wait-wire";
 import type { PlanInfo, PlanStep, PlanStepStatus, Session } from "./types";
 
@@ -62,6 +64,7 @@ export interface RunningTrayInput {
   roots?: ReadonlyMap<string, string>;
   todos: readonly Todo[];
   sessions: readonly Session[];
+  lookup?: SessionLookup;
   plans?: Record<string, TaskPlan>;
   now?: number;
 }
@@ -387,7 +390,7 @@ function stepOrder(state: OverviewStep["state"]): number {
 /**
  * Partitions the top-level In progress rows, preserving order within each group and attaching prerequisite hints.
  */
-export function partitionRunningDetails({ running, shelved = [], todos, sessions, plans, now,
+export function partitionRunningDetails({ running, shelved = [], todos, sessions, lookup: inputLookup, plans, now,
   roots = trayTaskRoots([...running, ...shelved], todos),
 }: RunningTrayInput): RunningDetailsPartition {
   const byId = new Map<string, Todo>();
@@ -399,7 +402,7 @@ export function partitionRunningDetails({ running, shelved = [], todos, sessions
   for (const item of shelved) {
     if (item.kind === "task") shelvedIds.add(item.todo.id);
   }
-  const lookup = makeSessionLookup([...sessions]);
+  const lookup = inputLookup ?? makeSessionLookup([...sessions]);
   const working: RunningItem[] = [];
   const queued: QueuedRunningTask[] = [];
   const notStarted: RunningTask[] = [];
@@ -488,7 +491,7 @@ function subtaskStep(child: Todo, { byId, runningByTodoId, lookup, plans, shelve
  * The steps each root opens onto, including descendants through off-tray tasks. Other trays keep their own rows.
  * A task without subtasks shows its live Agent's checklist.
  */
-export function buildRowSteps({ running, shelved = [], todos, sessions, plans, now,
+export function buildRowSteps({ running, shelved = [], todos, sessions, lookup: inputLookup, plans, now,
   roots = trayTaskRoots([...running, ...shelved], todos),
 }: RunningTrayInput): ReadonlyMap<string, RowSteps> {
   const byId = new Map<string, Todo>();
@@ -505,7 +508,7 @@ export function buildRowSteps({ running, shelved = [], todos, sessions, plans, n
     shelvedIds.add(item.todo.id);
     if (!byId.has(item.todo.id)) byId.set(item.todo.id, item.todo);
   }
-  const lookup = makeSessionLookup([...sessions]);
+  const lookup = inputLookup ?? makeSessionLookup([...sessions]);
   const context: StepContext = { byId, runningByTodoId, lookup, plans, shelvedIds, now };
 
   const childrenOf = new Map<string, Todo[]>();

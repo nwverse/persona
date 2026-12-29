@@ -155,6 +155,7 @@ func RegisterSessionRoutes(api *http.ServeMux, d SessionRoutesDeps) {
 		sessionClear(w, r, m, d)
 	})))
 	api.HandleFunc("POST /api/v1/sessions/{mid}/{sid}/queue", d.ExtensionControllable(d.WithoutTerminalControls(d.ProxyBody("session.queue.edit"))))
+	api.HandleFunc("POST /api/v1/sessions/{mid}/{sid}/queue/withdraw", d.ProxyBody(proto.MethodSessionQueueWithdraw))
 	api.HandleFunc("POST /api/v1/sessions/{mid}/{sid}/queue/send-now", d.ExtensionControllable(d.WithoutTerminalControls(d.WithClientOp("send_now", d.ProxyBody("session.queue.send_now"))))) // #6088, #12532
 	api.HandleFunc("POST /api/v1/sessions/{mid}/{sid}/rename", d.ExtensionControllable(d.WithoutTerminalControls(d.WithClientOp("rename", d.RenameSession))))
 	api.HandleFunc("DELETE /api/v1/sessions/{mid}/{sid}", d.DeleteSession)
@@ -280,4 +281,23 @@ func asciiSessionKey(k string) bool {
 		}
 	}
 	return true
+}
+
+// ReactionHandler trusts only the authenticated principal. A full-role master
+// credential can read but cannot speak for the owner.
+func ReactionHandler(principal func(*http.Request) (string, bool), public func(string, string) bool, owner func(string, string) string, forward func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		role, registered := principal(r)
+		m, s := r.PathValue("mid"), r.PathValue("sid")
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			if role != tokenRoleFull && (role != tokenRoleReadOnly || !public(m, s)) {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+		} else if !registered {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		forward(w, r, owner(m, s))
+	}
 }

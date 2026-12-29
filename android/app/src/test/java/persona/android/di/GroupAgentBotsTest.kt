@@ -23,6 +23,7 @@ class GroupAgentBotsTest {
     private class Hub(vararg names: String) : AgentBots {
         val following = AtomicInteger()
         override val bots = MutableStateFlow(names.map { AgentBot(id = "bot_$it:endpoint", name = it, machineId = "desktop", sessionId = "chat") })
+        override val restored = MutableStateFlow(true)
         override suspend fun follow() {
             following.incrementAndGet()
             try { awaitCancellation() } finally { following.decrementAndGet() }
@@ -61,5 +62,14 @@ class GroupAgentBotsTest {
         assertSame(mine, merged(mine, null))
         assertNull(merged(null, null))
         assertEquals("desktop~g0a1b2c3d", requireNotNull(merged(null, mine)).bots.first().single().machineId)
+    }
+
+    @Test fun mergedRestoredWaitsUntilEveryHubHasRestored() = runBlocking {
+        val mine = Hub("mybot").apply { restored.value = false }
+        val theirs = Hub("Release bot").apply { restored.value = true }
+        val bots = requireNotNull(merged(mine, theirs))
+        assertEquals(false, bots.restored.first())
+        mine.restored.value = true
+        assertEquals(true, bots.restored.first())
     }
 }

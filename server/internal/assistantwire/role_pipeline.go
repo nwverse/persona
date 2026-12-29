@@ -1,6 +1,7 @@
 package assistantwire
 
 import (
+	"encoding/json"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -13,7 +14,6 @@ import (
 const (
 	RouteTodoRolePipeline            = "GET /api/v1/todos/{id}/pipeline"
 	RouteTodoRolePipelineStart       = "POST /api/v1/todos/{id}/pipeline"
-	RouteTodoRolePipelineReceipt     = "POST /api/v1/todos/{id}/pipeline/receipt"
 	RouteTodoRolePipelineHotSwap     = "POST /api/v1/todos/{id}/pipeline/hot-swap"
 	RouteTodoRolePipelineDispatch    = "POST /api/v1/todos/{id}/pipeline/dispatch"
 	RouteTodoRolePipelineResume      = "POST /api/v1/todos/{id}/pipeline/resume"
@@ -30,7 +30,6 @@ func init() {
 var todoRolePipelineRoutes = []string{
 	RouteTodoRolePipeline,
 	RouteTodoRolePipelineStart,
-	RouteTodoRolePipelineReceipt,
 	RouteTodoRolePipelineHotSwap,
 	RouteTodoRolePipelineDispatch,
 	RouteTodoRolePipelineResume,
@@ -219,7 +218,82 @@ type RolePipelineReceipt struct {
 	ReworkToStage *int `json:"rework_to_stage,omitempty"`
 	// SeatRole: the parallel verification seat this receipt belongs to, when it is not sent from the seat's session.
 	SeatRole CollaborationRoleSlug `json:"seat_role,omitempty"`
+	// NotStarted: why the manager could not start the stage at all. Never read from a request.
+	NotStarted string `json:"-"`
+	// StartRefusal goes with NotStarted (RolePipelineAttempt.StartRefusal). Never read from a request.
+	StartRefusal RolePipelineStartRefusal `json:"-"`
+	// Supervisor: the task's supervising conversation, when it hands in the result instead of the stage's Agent. Never
+	// read from a request.
+	Supervisor RolePipelineSessionID `json:"-"`
 }
+
+// RolePipelineStageResult is what a task's supervisor hands in for a stage that did not start, or that was handed to it.
+type RolePipelineStageResult struct {
+	StageIndex int `json:"stage_index"`
+	// Round is the stage's round, 1 at first and one more after each rework: a result of an earlier round is refused.
+	Round   int    `json:"round"`
+	Verdict string `json:"verdict"`
+	// Reviewed says what the supervisor looked at. It is kept as the result's summary.
+	Reviewed    string   `json:"reviewed"`
+	Head        string   `json:"head,omitempty"`
+	ArtifactRef string   `json:"artifact_ref,omitempty"`
+	Findings    []string `json:"findings,omitempty"`
+}
+
+// Why a stage could not be started at all (RolePipelineAttempt.NotStarted).
+const (
+	// RolePipelineNoReadonlyAgent: no Agent on the computer that enforces read-only could start the stage.
+	RolePipelineNoReadonlyAgent = "no_readonly_agent"
+	// RolePipelineStartRefused: any other refusal before an Agent had the stage.
+	RolePipelineStartRefused = "start_refused"
+	// RolePipelineAgentNotTaken: an Agent is there, but failed its check after it started or did not get the message.
+	RolePipelineAgentNotTaken = "agent_not_taken"
+)
+
+// RolePipelineStartRefusal says more about a RolePipelineStartRefused. It has a field of its own because an older manager
+// would not know another value of NotStarted, and refuse the supervisor's result; this it leaves out.
+type RolePipelineStartRefusal string
+
+const (
+	// RolePipelineStartRefusalUnset: nobody said more.
+	RolePipelineStartRefusalUnset RolePipelineStartRefusal = ""
+	// RolePipelineStartRefusalAgentNotReadonly: the Agent chosen for a read-only stage cannot be held to it on that computer.
+	RolePipelineStartRefusalAgentNotReadonly RolePipelineStartRefusal = "agent_not_readonly"
+	// RolePipelineStartRefusalUnknown: a value of a newer manager.
+	RolePipelineStartRefusalUnknown RolePipelineStartRefusal = "unknown"
+)
+
+// UnmarshalJSON reads whatever this version does not know as RolePipelineStartRefusalUnknown, and never fails: the detail
+// must not make its pipeline unreadable.
+func (r *RolePipelineStartRefusal) UnmarshalJSON(data []byte) error {
+	*r = RolePipelineStartRefusalUnknown
+	var value string
+	if json.Unmarshal(data, &value) != nil {
+		return nil
+	}
+	switch known := RolePipelineStartRefusal(value); known {
+	case RolePipelineStartRefusalUnset, RolePipelineStartRefusalAgentNotReadonly:
+		*r = known
+	}
+	return nil
+}
+
+// NoReadonlyAgentError is the refusal of read-only work that was tried on every Agent of its computer.
+type NoReadonlyAgentError struct {
+	Refusal error `json:"-"`
+}
+
+func (e *NoReadonlyAgentError) Error() string { return e.Refusal.Error() }
+func (e *NoReadonlyAgentError) Unwrap() error { return e.Refusal }
+
+// ReadonlySearchCutError is the refusal of read-only work when the search for another Agent on its computer was cut short:
+// a read failed, the time was up, or it is not sure that one may be looked for. Trying again may find one.
+type ReadonlySearchCutError struct {
+	Refusal error `json:"-"`
+}
+
+func (e *ReadonlySearchCutError) Error() string { return e.Refusal.Error() }
+func (e *ReadonlySearchCutError) Unwrap() error { return e.Refusal }
 
 // RolePipelineAttempt is one receipt and what the manager decided about it.
 type RolePipelineAttempt struct {
@@ -235,7 +309,14 @@ type RolePipelineAttempt struct {
 	Findings        []string              `json:"findings,omitempty"`
 	Accepted        bool                  `json:"accepted"`
 	Reason          string                `json:"reason,omitempty"`
-	At              time.Time             `json:"at"`
+	// NotStarted: why the manager could not start the stage at all (RolePipelineNoReadonlyAgent and the ones after it), on
+	// a blocked one.
+	NotStarted string `json:"not_started,omitempty"`
+	// StartRefusal: what refused a RolePipelineStartRefused, when that is known.
+	StartRefusal RolePipelineStartRefusal `json:"start_refusal,omitempty"`
+	// Supervisor: the supervising conversation that handed in this result; empty when the stage's own Agent did.
+	Supervisor RolePipelineSessionID `json:"supervisor,omitempty"`
+	At         time.Time             `json:"at"`
 }
 
 // RolePipelineRework is one bounded round back to a prior stage, carrying the review's findings and the evidence
@@ -395,8 +476,11 @@ type RolePipelineRecoveryReceipt struct {
 
 type RolePipeline struct {
 	// BlockedAt identifies the current blocked occurrence independently of later writes.
-	BlockedAt       time.Time             `json:"blocked_at,omitzero"`
-	Delivery        *RoleStageDelivery    `json:"delivery,omitempty"`
+	BlockedAt time.Time          `json:"blocked_at,omitzero"`
+	Delivery  *RoleStageDelivery `json:"delivery,omitempty"`
+	// HandoffPending records that the current stage entered running or rework (from a receipt advance, rework,
+	// or current-stage role swap) and still owes its handoff claim before an Agent is bound for this round.
+	HandoffPending  bool                  `json:"handoff_pending,omitempty"`
 	PersonalTurn    *RolePersonalTurn     `json:"personal_turn,omitempty"`
 	TodoID          RolePipelineTodoID    `json:"todo_id"`
 	Title           string                `json:"title,omitempty"`
@@ -466,6 +550,10 @@ type RolePipelineStageSession struct {
 	ReadOnly bool      `json:"readonly,omitempty"`
 	Worktree bool      `json:"worktree,omitempty"`
 	At       time.Time `json:"at"`
+	// InsteadOf names the role's Agent that cannot enforce read-only on this computer, and Used the one that ran the
+	// stage in its place; both are empty when the role's own choice ran.
+	InsteadOf string `json:"instead_of,omitempty"`
+	Used      string `json:"used,omitempty"`
 }
 
 // RolePipelinePlanSpec is a planned task's request for a pipeline, from task_plan or the plan card's edit. Stages
@@ -483,7 +571,7 @@ type RolePipelineStartRequest struct {
 	MaxReworkRounds *int                `json:"max_rework_rounds,omitempty"`
 }
 
-// RolePipelineReceiptRequest is POST /api/v1/todos/{id}/pipeline/receipt.
+// RolePipelineReceiptRequest is POST /api/v1/tasks/{id}/pipeline/receipt.
 type RolePipelineReceiptRequest struct {
 	Receipt RolePipelineReceipt `json:"receipt"`
 	// A parallel receipt needs either the exact revision or the seat's unique

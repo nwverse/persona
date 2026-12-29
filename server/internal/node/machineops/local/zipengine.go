@@ -18,8 +18,8 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// ZipTempMaxAge is how long a download zip in the temp dir is retained.
-const ZipTempMaxAge = time.Hour
+// zipTempMaxAge is how long a download zip in the temp dir is retained.
+const zipTempMaxAge = time.Hour
 
 // zipPaths zips paths (files and folders, each under its own name) into dir as name (a taken name gets " 2"…, as
 // Finder names a copy), or with no dir into a temporary file for a download (removed after an hour). Links are stored
@@ -379,14 +379,14 @@ func NewZipEngine(host CopyHost) *ZipEngine { return &ZipEngine{host: host} }
 
 func localLongPath(p string) string { return p }
 
-// CleanOldZips removes download zips older than ZipTempMaxAge.
+// CleanOldZips removes download zips older than zipTempMaxAge.
 func CleanOldZips(base string) {
 	ents, err := os.ReadDir(base)
 	if err != nil {
 		return
 	}
 	for _, ent := range ents {
-		if info, err := ent.Info(); err == nil && time.Since(info.ModTime()) > ZipTempMaxAge {
+		if info, err := ent.Info(); err == nil && time.Since(info.ModTime()) > zipTempMaxAge {
 			_ = os.RemoveAll(filepath.Join(base, ent.Name()))
 		}
 	}

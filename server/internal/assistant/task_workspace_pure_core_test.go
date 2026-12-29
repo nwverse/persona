@@ -13,6 +13,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
@@ -244,7 +246,7 @@ func testPureCoreWorkspace(t *testing.T) {
 	}
 	e.f.setSessions("box")
 	e = pureCoreEnv(t, st, e.f)
-	base := "/api/v1/todos/" + task.ReservedTodoID + "/backend-workspace"
+	base := "/api/v1/tasks/" + task.ReservedTodoID + "/backend-workspace"
 	payload := fmt.Sprintf(`{"operation_id":%q}`, head.OperationID)
 	w = e.must(http.MethodPost, base+"/cancel", payload)
 	cancelled := pureCoreJSON[taskworkspace.Record](t, w.Body.Bytes())
@@ -304,7 +306,7 @@ func testPureCoreLarkInbox(t *testing.T) {
 	}
 	waitFor(t, "the Inbox supervisor relay to drain", func() bool { return len(queuedRelays(e.s, "conv1")) == 0 })
 	e = pureCoreEnv(t, st, e.f)
-	lark := larkHost{s: e.s}
+	lark := larkHost{channelData: channelData{s: e.s}}
 	mustDo(t, lark.EnsureTodosLoaded(t.Context()))
 	if got, ok := lark.TodoOfThread(chat, thread); !ok || got.ID != string(target.ID) {
 		t.Fatalf("Lark route after Manager restart = %+v, %t", got, ok)
@@ -373,8 +375,8 @@ func testPureCoreParentAsk(t *testing.T) {
 	}})
 	mustDo(t, err)
 	mustDo(t, st.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: child, Supervisor: "conv1", State: reviewNeedsUser, Reviews: reviews, UpdatedAt: now}))
-	mustDo(t, st.PutSetting(ctx, acceptanceKey, map[string]*acceptAsk{
-		child: {AskedAt: now, Conclusion: true, Outcome: outcomeDecide, NoCard: true, Reason: "Which rollout?",
+	mustDo(t, st.PutSetting(ctx, acceptancetest.Key, map[string]*acceptance.Ask{
+		child: {AskedAt: now, Conclusion: true, Outcome: acceptance.OutcomeDecide, NoCard: true, Reason: "Which rollout?",
 			Recommend: "Staged", Options: options, MachineID: "box", SessionID: "rollout_agent"},
 	}))
 	e := pureCoreEnv(t, st, nil)

@@ -36,6 +36,7 @@ func (f *c5c2ReviewFake) Setting(context.Context, string, any) (bool, error) {
 	return false, nil
 }
 
+func (f *c5c2ReviewFake) WebBase(context.Context) string               { return "" }
 func (f *c5c2ReviewFake) MainSession(context.Context) (string, string) { return f.machine, f.main }
 func (f *c5c2ReviewFake) SameMachine(a, b string) bool                 { return a == b }
 
@@ -284,8 +285,10 @@ type ownerCoreFake struct {
 	zone    *time.Location
 	evening bool
 	at      recordingwire.Clock
+	days    int
 }
 
+func (c ownerCoreFake) RecordingDays() int                                         { return c.days }
 func (c ownerCoreFake) Zone() *time.Location                                       { return c.zone }
 func (c ownerCoreFake) OutputLang(*recordingwire.Recording) recordingwire.Language { return "en" }
 func (c ownerCoreFake) WritingOwner(lang recordingwire.Language) recordingwire.Owner {
@@ -299,8 +302,8 @@ func (c ownerCoreFake) DayRecapClock() (recordingwire.Clock, bool) {
 func TestPolicySnapshotTellsTheOwner(t *testing.T) {
 	zone := time.FixedZone("Test/Zone", 3600)
 	for want, core := range map[OwnerSnapshot]ownerCoreFake{
-		{Zone: "Test/Zone", Name: "Ada (en)", Language: "en", Evening: "09:05"}: {zone: zone, evening: true, at: recordingwire.Clock{Hour: 9, Minute: 5}},
-		{Zone: "Local", Name: "Ada (en)", Language: "en"}:                       {zone: time.Local, evening: true, at: recordingwire.Clock{Hour: -1, Minute: -1}}, // it could not be read
+		{Zone: "Test/Zone", Name: "Ada (en)", Language: "en", Evening: "09:05", TextDays: 30}: {zone: zone, evening: true, at: recordingwire.Clock{Hour: 9, Minute: 5}, days: 30},
+		{Zone: time.Local.String(), Name: "Ada (en)", Language: "en"}:                         {zone: time.Local, evening: true, at: recordingwire.Clock{Hour: -1, Minute: -1}}, // it could not be read
 	} {
 		if got := ownerSnapshotOf(core); got != want {
 			t.Errorf("got %+v, want %+v", got, want)

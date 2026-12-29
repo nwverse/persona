@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -34,12 +35,14 @@ var readTools = []tool{
 		InputSchema: map[string]any{"type": "object", "required": []string{"id"}, "properties": map[string]any{"id": map[string]any{"type": "string", "minLength": 1, "maxLength": 128}}}},
 	{Name: "todoist_projects", Description: "List Todoist projects and sections with opaque IDs. Use this to resolve a project name before creating or moving a task.",
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}}},
+	outlineDefinition(),
+	labelsTool,
 }
 
 var actionTools = []tool{
-	{Name: "todoist_create", Description: "Create a task after explicit confirmation. Content is required. Dates are supplied separately from the title; use ISO YYYY-MM-DD for due_date or RFC3339 for due_datetime.",
+	{Name: "todoist_create", Description: "Create a task in the user's remote Todoist account. Content is required. Dates are supplied separately from the title; use ISO YYYY-MM-DD for due_date or RFC3339 for due_datetime. The manifest lists this tool under confirm_always; the runtime orchestration tier and the hub gate decide when to show an approval prompt.",
 		InputSchema: map[string]any{"type": "object", "required": []string{"content"}, "properties": taskFields(true)}},
-	{Name: "todoist_update", Description: "Change only explicitly supplied fields on a task after confirmation. Omitted fields stay unchanged; due_date and due_datetime are mutually exclusive; use clear_due to remove a due date. Never infer unrelated changes from bookmark or task content.",
+	{Name: "todoist_update", Description: "Change only explicitly supplied fields on a task in the user's remote Todoist account. Omitted fields stay unchanged; due_date and due_datetime are mutually exclusive; use clear_due to remove a due date. Never infer unrelated changes from bookmark or task content. The manifest lists this tool under confirm_always; the runtime orchestration tier and the hub gate decide when to show an approval prompt.",
 		InputSchema: map[string]any{"type": "object", "required": []string{"id"}, "properties": withID(map[string]any{
 			"content":      map[string]any{"type": "string", "maxLength": 500},
 			"description":  map[string]any{"type": "string", "maxLength": 16384},
@@ -52,7 +55,7 @@ var actionTools = []tool{
 			"project_id":   map[string]any{"type": "string", "maxLength": 128},
 			"section_id":   map[string]any{"type": "string", "maxLength": 128},
 		})}},
-	{Name: "todoist_complete", Description: "Close a task after confirmation. Recurring tasks advance to their next occurrence rather than disappearing. Requires the task's current details to show the user what is being completed.",
+	{Name: "todoist_complete", Description: "Close a task in the user's remote Todoist account. Recurring tasks advance to their next occurrence rather than disappearing. Requires the task's current details to show the user what is being completed. The manifest lists this tool under confirm_always; the runtime orchestration tier and the hub gate decide when to show an approval prompt.",
 		InputSchema: map[string]any{"type": "object", "required": []string{"id"}, "properties": withID(nil)}},
 }
 
@@ -81,26 +84,42 @@ func taskFields(create bool) map[string]any {
 }
 
 func decode(raw json.RawMessage, out any) error {
-	if len(raw) == 0 || string(raw) == "null" {
-		raw = json.RawMessage(`{}`)
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		trimmed = []byte(`{}`)
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := checkStrictJSONObject(trimmed, maxToolArgBytes, true, true); err != nil {
+		return errors.New("invalid arguments: expected a single JSON object without duplicate keys")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(out); err != nil {
 		return fmt.Errorf("invalid arguments: %w", err)
 	}
-	if dec.More() {
+	if _, err := dec.Token(); err != io.EOF {
 		return errors.New("invalid arguments: trailing JSON value")
 	}
 	return nil
 }
 
 func (a *app) callTool(ctx context.Context, r *ext.UIRequest, name string, raw json.RawMessage) (string, error) {
+	tz := ""
+	if r != nil {
+		tz = r.TZ
+	}
+	c := a.api()
 	switch name {
+	case "todoist_outline":
+		return a.projectOutline(ctx, c, tz, raw)
+	case "todoist_labels":
+		return a.callLabelsTool(ctx, r, c, raw)
 	case "todoist_tasks":
 		var in struct {
-			View, Query, ProjectID string
-			Pages, Limit           int
+			View      string `json:"view"`
+			Query     string `json:"query"`
+			ProjectID string `json:"project_id"`
+			Pages     *int   `json:"pages"`
+			Limit     *int   `json:"limit"`
 		}
 		if err := decode(raw, &in); err != nil {
 			return "", err
@@ -108,34 +127,52 @@ func (a *app) callTool(ctx context.Context, r *ext.UIRequest, name string, raw j
 		if in.View == "" {
 			in.View = "today"
 		}
-		if !map[string]bool{"today": true, "overdue": true, "upcoming": true, "all": true, "search": true}[in.View] {
+		switch in.View {
+		case "today", "overdue", "upcoming", "all", "search":
+		default:
 			return "", errors.New("view must be today, overdue, upcoming, all or search")
 		}
-		if in.Pages < 0 || in.Pages > maxTaskPages || in.Limit < 0 || in.Limit > 50 || len([]rune(in.Query)) > 200 {
+		if err := validText(in.Query, 200, false); err != nil {
 			return "", errors.New("invalid search, pagination or limit")
+		}
+		if in.ProjectID != "" {
+			if err := validID(in.ProjectID); err != nil {
+				return "", err
+			}
+		}
+		pages := maxTaskPages
+		if in.View == "all" {
+			pages = 1
+		}
+		if in.Pages != nil {
+			if *in.Pages < 1 || *in.Pages > maxTaskPages {
+				return "", errors.New("invalid search, pagination or limit")
+			}
+			pages = *in.Pages
+		}
+		limit := 30
+		if in.Limit != nil {
+			if *in.Limit < 1 || *in.Limit > 50 {
+				return "", errors.New("invalid search, pagination or limit")
+			}
+			limit = *in.Limit
 		}
 		if in.View == "search" && strings.TrimSpace(in.Query) == "" {
 			return "", errors.New("query is required for search")
 		}
-		if in.Pages == 0 && in.View != "all" {
-			in.Pages = maxTaskPages
-		}
-		items, more, err := a.client.tasks(ctx, in.ProjectID, in.Pages)
-		a.record(err)
+		now, err := timeInZone(tz)
 		if err != nil {
 			return "", err
 		}
-		now, err := timeInZone(r.TZ)
+		items, more, err := c.tasks(ctx, in.ProjectID, pages)
+		a.recordFor(c, err)
 		if err != nil {
 			return "", err
 		}
 		filtered := filterTasks(items, in.View, in.Query, now)
-		if in.Limit == 0 {
-			in.Limit = 30
-		}
 		matches := len(filtered)
-		if matches > in.Limit {
-			filtered = filtered[:in.Limit]
+		if matches > limit {
+			filtered = filtered[:limit]
 		}
 		data, err := a.contextRead(ctx)
 		if err != nil {
@@ -147,27 +184,29 @@ func (a *app) callTool(ctx context.Context, r *ext.UIRequest, name string, raw j
 		} else {
 			fmt.Fprintf(&b, "Todoist %s: %d of %d matches shown.\n", in.View, len(filtered), matches)
 			if more {
-				fmt.Fprintf(&b, "Incomplete results: reached the page limit (%d). More tasks may match.\n", in.Pages)
+				fmt.Fprintf(&b, "Incomplete results: reached the page limit (%d). More tasks may match.\n", pages)
 			}
 		}
 		for _, item := range filtered {
-			b.WriteString(formatTask(item, data, now.Location(), false))
+			b.WriteString(formatTaskWithToken(item, data, now.Location(), false, c.token))
 		}
 		return b.String(), nil
 	case "todoist_task":
-		var in struct{ ID string }
+		var in struct {
+			ID string `json:"id"`
+		}
 		if err := decode(raw, &in); err != nil {
 			return "", err
 		}
 		if err := validID(in.ID); err != nil {
 			return "", err
 		}
-		now, err := timeInZone(r.TZ)
+		now, err := timeInZone(tz)
 		if err != nil {
 			return "", err
 		}
-		item, err := a.client.task(ctx, in.ID)
-		a.record(err)
+		item, err := c.task(ctx, in.ID)
+		a.recordFor(c, err)
 		if err != nil {
 			return "", err
 		}
@@ -175,8 +214,12 @@ func (a *app) callTool(ctx context.Context, r *ext.UIRequest, name string, raw j
 		if err != nil {
 			return "", err
 		}
-		return formatTask(item, data, now.Location(), true), nil
+		return formatTaskWithToken(item, data, now.Location(), true, c.token), nil
 	case "todoist_projects":
+		var empty struct{}
+		if err := decode(raw, &empty); err != nil {
+			return "", err
+		}
 		data, err := a.contextRead(ctx)
 		if err != nil {
 			return "", err
@@ -184,10 +227,10 @@ func (a *app) callTool(ctx context.Context, r *ext.UIRequest, name string, raw j
 		var b strings.Builder
 		b.WriteString("Todoist projects (IDs are opaque strings):\n")
 		for _, p := range data.Projects {
-			fmt.Fprintf(&b, "- %s (id %s)\n", p.Name, p.ID)
+			fmt.Fprintf(&b, "- %s (id %s)\n", safeInline(p.Name, c.token, 2000), safeInline(p.ID, c.token, 2000))
 			for _, s := range data.Sections {
 				if s.ProjectID == p.ID {
-					fmt.Fprintf(&b, "  section: %s (id %s)\n", s.Name, s.ID)
+					fmt.Fprintf(&b, "  section: %s (id %s)\n", safeInline(s.Name, c.token, 2000), safeInline(s.ID, c.token, 2000))
 				}
 			}
 		}
@@ -227,29 +270,49 @@ func filterTasks(items []task, view, query string, now time.Time) []task {
 }
 
 func formatTask(item task, data contextData, loc *time.Location, full bool) string {
+	return formatTaskWithToken(item, data, loc, full, "")
+}
+
+func formatTaskWithToken(item task, data contextData, loc *time.Location, full bool, token string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "\n- %s\n  ID: %s", item.Content, item.ID)
+	title := safeInline(item.Content, token, 2000)
+	if title == "" {
+		title = safeInline(item.ID, token, 2000)
+	}
+	fmt.Fprintf(&b, "\n- %s\n  ID: %s", title, safeInline(item.ID, token, 2000))
 	if p, ok := data.Projects[item.ProjectID]; ok {
-		b.WriteString(" | project: " + p.Name)
+		if name := safeInline(p.Name, token, 2000); name != "" {
+			b.WriteString(" | project: " + name)
+		}
 	}
 	if s, ok := data.Sections[item.SectionID]; ok {
-		b.WriteString(" | section: " + s.Name)
+		if name := safeInline(s.Name, token, 2000); name != "" {
+			b.WriteString(" | section: " + name)
+		}
 	}
 	if len(item.Labels) > 0 {
-		b.WriteString(" | labels: " + strings.Join(item.Labels, ", "))
+		labels := make([]string, 0, len(item.Labels))
+		for _, raw := range item.Labels {
+			if name := safeInline(raw, token, maxLabelDisplayRunes); name != "" {
+				labels = append(labels, name)
+			}
+		}
+		if len(labels) > 0 {
+			b.WriteString(" | labels: " + strings.Join(labels, ", "))
+		}
 	}
 	if item.Priority >= 1 && item.Priority <= 4 {
 		fmt.Fprintf(&b, " | priority: P%d", flipPriority(item.Priority))
 	}
 	if item.Due != nil {
-		fmt.Fprintf(&b, " | due: %s", item.Due.label(loc))
+		fmt.Fprintf(&b, " | due: %s", safeInline(item.Due.label(loc), token, 200))
 		if item.Due.IsRecurring {
 			b.WriteString(" (recurring)")
 		}
 	}
 	b.WriteString("\n")
 	if full && item.Description != "" {
-		b.WriteString("Description:\n" + clipText(item.Description, 16000) + "\n")
+		b.WriteString("Description:\n" + clipText(strings.TrimSpace(redactSecrets(cleanMultilineText(item.Description), token)), 16000) + "\n")
 	}
 	return b.String()
 }

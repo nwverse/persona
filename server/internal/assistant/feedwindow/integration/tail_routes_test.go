@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
@@ -72,6 +73,18 @@ func must(t *testing.T, err error) {
 func seedItem(t *testing.T, database *db.DB, id, kind, ref string, at time.Time) {
 	t.Helper()
 	must(t, database.AppendFeed(t.Context(), db.FeedRow{ID: id, Conversation: chat, Kind: kind, Ref: ref, At: at}))
+}
+
+func stripFeedCausal(t *testing.T) {
+	t.Helper()
+	ctx := t.Context()
+	conn, err := pgx.Connect(ctx, os.Getenv(dbtest.Env))
+	must(t, err)
+	defer func() { must(t, conn.Close(ctx)) }()
+	_, err = conn.Exec(ctx, `UPDATE assistant_feed SET turn_id = NULL, after_item_id = NULL, causal_seq = NULL, causal_epoch = 0`)
+	must(t, err)
+	_, err = conn.Exec(ctx, `DELETE FROM assistant_feed_causal_state`)
+	must(t, err)
 }
 
 func seedPlan(t *testing.T, database *db.DB, id, conversation, state string, at time.Time, tasks json.RawMessage) {
@@ -391,6 +404,7 @@ func TestFeedTailLegacyResponseBytes(t *testing.T) {
 	seedPlan(t, database, "plan", chat, "dismissed", at, json.RawMessage(`[]`))
 	must(t, database.AppendFeed(t.Context(), db.FeedRow{ID: "plan-card", Conversation: chat, Kind: "plan", Ref: "plan", At: at,
 		Body: json.RawMessage(`{"plan":{"state":"open"}}`)}))
+	stripFeedCausal(t)
 	const plan = `{"id":"plan","conversation":"tail-chat","tasks":[],"state":"dismissed","created_at":"2026-01-02T12:00:00Z","updated_at":"2026-01-02T12:00:00Z"}`
 	const items = `{"items":[{"id":"answer","conversation":"tail-chat","at":"2026-01-02T12:00:00Z","kind":"answered","body":{}},` +
 		`{"id":"plan-card","conversation":"tail-chat","at":"2026-01-02T12:00:00Z","kind":"plan","ref":"plan","body":{"plan":` + plan + `}}]`

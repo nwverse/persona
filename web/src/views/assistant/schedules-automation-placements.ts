@@ -2,7 +2,12 @@
 // Reconciles the eight server-recommended routines, watches, and subscriptions controls against
 // `usePublicUIPlacements` under Option A per-client scopes (`web:regular` / `web:compact`) with zero-surprise fallback.
 import type { PublicPlacements } from "../../lib/ui-placements-client";
-import { projectUIPlacements, webUIPlacementScope, type UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import type { UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import {
+  releasedSpecFromDefaults,
+  resolveRegionPlacements,
+  type ReleasedRegionSpec,
+} from "../../lib/ui-placements-resolve";
 import type { WebUIPlacementEntryID, WebUIPlacementRegionID } from "../../lib/ui-placements-registry";
 import type { UIPlacementVisibility } from "../../lib/ui-placements-wire";
 
@@ -94,7 +99,9 @@ const BUNDLED_VISIBILITY: Readonly<Record<SchedulesAutomationToolbarEntryID, UIP
   [SCHEDULES_USAGE_TASK_OUTCOMES]: "hidden",
 };
 
-const EMPTY_HIDDEN: ReadonlySet<SchedulesAutomationToolbarEntryID> = new Set<SchedulesAutomationToolbarEntryID>();
+const BUNDLED_HIDDEN: ReadonlySet<SchedulesAutomationToolbarEntryID> = new Set<SchedulesAutomationToolbarEntryID>([
+  SCHEDULES_USAGE_TASK_OUTCOMES,
+]);
 
 export interface ProjectedSchedulesAutomationToolbar {
   pinned: readonly SchedulesAutomationToolbarEntryID[];
@@ -109,34 +116,39 @@ export interface ProjectedSchedulesAutomationToolbar {
 const BUNDLED_RESULT: ProjectedSchedulesAutomationToolbar = {
   pinned: BUNDLED_PINNED,
   more: BUNDLED_MORE,
-  hidden: EMPTY_HIDDEN,
+  hidden: BUNDLED_HIDDEN,
   visibility: BUNDLED_VISIBILITY,
   routineRowPinned: BUNDLED_ROUTINE_ROW_PINNED,
   routineRowMore: BUNDLED_ROUTINE_ROW_MORE,
 };
+
+export function releasedSchedulesAutomationToolbarSpec(): ReleasedRegionSpec<SchedulesAutomationToolbarEntryID> {
+  return releasedSpecFromDefaults(
+    SCHEDULES_AUTOMATION_TOOLBAR_REGION,
+    "overflow",
+    ALL_ENTRIES,
+    BUNDLED_VISIBILITY,
+  );
+}
 
 export function projectSchedulesAutomationToolbar(
   placements: PublicPlacements | undefined,
   formFactor: UIPlacementFormFactor,
 ): ProjectedSchedulesAutomationToolbar {
   if (!placements) return BUNDLED_RESULT;
-  const bucket = projectUIPlacements(
-    placements.layout,
-    placements.recommendation,
-    webUIPlacementScope(formFactor),
-  ).find((item) => item.region_id === SCHEDULES_AUTOMATION_TOOLBAR_REGION);
-  if (!bucket) return BUNDLED_RESULT;
+  const resolved = resolveRegionPlacements(placements, formFactor, releasedSchedulesAutomationToolbarSpec());
+  if (!resolved.live) return BUNDLED_RESULT;
 
   const rawPinned: SchedulesAutomationToolbarEntryID[] = [];
   const rawMore: SchedulesAutomationToolbarEntryID[] = [];
-  for (const entry of bucket.entries ?? []) {
-    if (!entry.binding?.hosts.includes("web") || !KNOWN_ENTRIES.has(entry.id)) continue;
+  for (const entry of resolved.entries) {
+    if (!KNOWN_ENTRIES.has(entry.id)) continue;
     const id = entry.id as SchedulesAutomationToolbarEntryID;
     if (entry.visibility === "pinned") rawPinned.push(id);
     else if (entry.visibility === "more") rawMore.push(id);
   }
 
-  const cap = bucket.limit !== undefined && bucket.limit >= 0 ? bucket.limit : undefined;
+  const cap = resolved.limit !== undefined && resolved.limit >= 0 ? resolved.limit : undefined;
   const pinned = cap !== undefined ? rawPinned.slice(0, cap) : rawPinned;
   const spilled = cap !== undefined ? rawPinned.slice(cap) : [];
   const more = [...spilled, ...rawMore];
@@ -163,7 +175,7 @@ export function projectSchedulesAutomationToolbar(
     visibility,
     routineRowPinned: pinned.filter((id): id is RoutineRowActionID => ROUTINE_ROW_SET.has(id)),
     routineRowMore: more.filter((id): id is RoutineRowActionID => ROUTINE_ROW_SET.has(id)),
-    limit: bucket.limit,
+    limit: resolved.limit,
   };
 }
 
@@ -180,15 +192,11 @@ export function projectUsageTaskOutcomesRow(
   formFactor: UIPlacementFormFactor,
 ): ProjectedUsageTaskOutcomesRow {
   if (!placements) return { usageTaskOutcomesRowVisible: false };
-  const bucket = projectUIPlacements(
-    placements.layout,
-    placements.recommendation,
-    webUIPlacementScope(formFactor),
-  ).find((item) => item.region_id === SCHEDULES_AUTOMATION_TOOLBAR_REGION);
-  if (!bucket) return { usageTaskOutcomesRowVisible: false };
+  const resolved = resolveRegionPlacements(placements, formFactor, releasedSchedulesAutomationToolbarSpec());
+  if (!resolved.live) return { usageTaskOutcomesRowVisible: false };
   const visById = new Map<string, UIPlacementVisibility>();
-  for (const entry of bucket.entries ?? []) {
-    if (entry.binding?.hosts.includes("web") && entry.visibility) visById.set(entry.id, entry.visibility);
+  for (const entry of resolved.entries) {
+    visById.set(entry.id, entry.visibility);
   }
   return { usageTaskOutcomesRowVisible: visById.get(SCHEDULES_USAGE_TASK_OUTCOMES) === "pinned" };
 }

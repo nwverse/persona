@@ -3,10 +3,10 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n, t } from "../../i18n";
-import { registerModule, resetModulesForTest } from "../../core/module-host";
+import { moduleOn, resetModulesForTest } from "../../core/module-host";
 import { setToken } from "../../lib/api";
 import { reset as resetStore } from "../../lib/store";
-import { externalReview } from "../../modules/external-review/module";
+import { MODULES, registerModules } from "../../modules";
 import { resetReviewsUnreadForTest } from "../../sharing/review-unread";
 import { optInModules } from "../../test/opt-in-modules";
 import type { FileContent } from "../../lib/files";
@@ -59,14 +59,43 @@ function jsonResp(data: unknown, status = 200): Response {
 
 let host: HTMLDivElement;
 let root: Root;
+const coreOnly = process.env.PERSONA_WEB_MODULES === "none";
+
+function expectNoReviews() {
+  expect(publishButton(host)).toBeUndefined();
+  expect(host.querySelector(
+    '[data-ui-placement="core/files.review-comments"], [data-ui-placement="core/files.publish-review"]',
+  )).toBeNull();
+  expect(host.querySelector("[data-file-external-reviews], [data-file-external-unread], [data-file-external-comment]")).toBeNull();
+  expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+  // Check every attempt, including requests that fail silently or only mark a comment seen.
+  const paths = vi.mocked(fetch).mock.calls.map(([input]) => {
+    const url = typeof input === "object" && "url" in input ? input.url : String(input);
+    return new URL(url, location.origin).pathname;
+  });
+  expect(paths).toContain("/api/v1/machines/m1/file");
+  expect(paths.filter(path => path.includes("/review-shares"))).toEqual([]);
+}
+
+async function expectPlainMarkdown(text: string) {
+  const heading = text.split("\n")[0]!.slice(2);
+  const preview = () => host.querySelector('[data-testid="file-markdown"]')?.textContent;
+  await waitFor(() => Boolean(preview()?.includes(heading)));
+  expect(preview()).toContain(heading);
+  expectNoReviews();
+}
 
 beforeEach(async () => {
   await initI18n("en");
   setToken("synthetic-token");
   // External reviews are a default-off module since #39824: these tests are about its surfaces, so the hub serves it.
   resetModulesForTest();
-  registerModule(externalReview);
+  const reviews = MODULES.filter(m => m.id === "external-review");
+  if (coreOnly) expect(MODULES).toEqual([]);
+  else expect(reviews).toMatchObject([{ defaultOff: true, feature: "module.external-review" }]);
+  registerModules(reviews);
   optInModules("external-review");
+  expect(moduleOn("external-review")).toBe(!coreOnly);
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   host = document.createElement("div");
   document.body.append(host);
@@ -170,6 +199,11 @@ describe("FileView external review snapshot button", () => {
     );
     await flush();
 
+    if (coreOnly) {
+      await expectPlainMarkdown(mdText);
+      expect(postedBodies).toEqual([]);
+      return;
+    }
     await waitFor(() => Boolean(publishButton(host)));
 
     const btn = publishButton(host);
@@ -302,6 +336,7 @@ describe("FileView external review snapshot button", () => {
       );
       await flush();
       expect(publishButton(host), c.path).toBeUndefined();
+      if (coreOnly) expectNoReviews();
     }
   });
 
@@ -401,6 +436,11 @@ describe("FileView external review snapshot button", () => {
         <FileView mid="m1" sid="s1" path={mdPath} cwd="/work" onClose={() => {}} onOpenPath={() => {}} />,
       ),
     );
+    if (coreOnly) {
+      await expectPlainMarkdown(mdText);
+      expect(seenCalls).toBe(0);
+      return;
+    }
     await waitFor(() => Boolean(host.querySelector("[data-file-external-reviews]")));
 
     expect(host.querySelector("[data-file-external-unread]")?.textContent).toContain("1 unread");
@@ -479,8 +519,13 @@ describe("FileView external review snapshot button", () => {
         <FileView mid="m1" sid="s1" path={mdPath} cwd="/work" line={3} onClose={() => {}} onOpenPath={() => {}} />,
       ),
     );
-    await waitFor(() => Boolean(host.querySelector("[data-file-external-reviews]")));
+    await waitFor(() => Boolean(host.querySelector(coreOnly ? '[data-testid="file-code"]' : "[data-file-external-reviews]")));
     expect(host.querySelector('[data-testid="file-code"]')).toBeTruthy();
-    expect(host.querySelector("[data-file-external-reviews]")?.textContent).toContain("2 external comment");
+    if (coreOnly) {
+      expect(host.querySelector('[data-testid="file-code"]')?.textContent).toContain("Line 3 content");
+      expectNoReviews();
+    } else {
+      expect(host.querySelector("[data-file-external-reviews]")?.textContent).toContain("2 external comment");
+    }
   });
 });

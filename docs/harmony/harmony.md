@@ -1,8 +1,8 @@
 # HarmonyOS client
 
-The [historical preview notice](prototype.html) explains that the earlier four-tab layout is retired. The current native implementation is in [harmony/](../../harmony/README.md), and this guide describes its behavior.
+The [historical preview notice](../archive/harmony/prototype.html) explains that the earlier four-tab layout is retired. The current native implementation is in [harmony/](../../harmony/README.md), and this guide describes its behavior.
 
-Persona's HarmonyOS client uses ArkTS and native ArkUI on HarmonyOS 7 / API 26. It runs on straight phones, conventional foldables and wide foldables; watches are outside this client. The Hub remains the only application backend. Agents run on the user's computers, with their existing runtime and host capabilities. For HarmonyOS 7 XiaoYi integration (On-Device A2A, Intents Kit, API 26 Skills, ShareKit, and the OpenClaw WebSocket bridge), see [docs/harmony/xiaoyi.md](xiaoyi.md).
+Persona's HarmonyOS client uses ArkTS and native ArkUI on HarmonyOS 7 / API 26. It runs on straight phones, conventional foldables and wide foldables; watches are outside this client. Across mobile clients (iOS, Android and HarmonyOS), interactions, layouts, opt-in experiments (such as Chats first) and visual feel unify on iOS as the reference implementation (`docs/design/DESIGN_SYSTEM.md` §1); HarmonyOS retains only documented platform-mandated differences (ArkUI native Navigation and sheets, fold postures and crease avoidance, 48 vp touch targets, HarmonyOS Sans typography, and the 3.2× system font scale). The Hub remains the only application backend. Agents run on the user's computers, with their existing runtime and host capabilities. For HarmonyOS 7 XiaoYi integration (On-Device A2A, Intents Kit, API 26 Skills, ShareKit, and the OpenClaw WebSocket bridge), see [docs/harmony/xiaoyi.md](xiaoyi.md).
 
 ## Product and information architecture
 
@@ -366,17 +366,25 @@ External sends keep the account, recipient and content in their native confirmat
 
 Inbox item writes share synchronous admission across replies, attachments, handoff and Process/Reopen. Preparation before account lookup or journal admission is known unsent; the repository's final admission callback rechecks the captured owner immediately before transport. A disconnect makes known-unsent work retryable and dispatched work uncertain. Attachment reply targets are frozen before asynchronous lookup. Pending/unknown receipts, malformed attachment acknowledgements and replies naming another item retain no-resend protection; Reply, Process/Reopen and handoff receipts require a matching nonempty entry ID before the journal records success; handoffs require the item envelope. A confirmed handoff without a session can read back its navigation target without redispatching the write. Confirmed success does not become a retryable failure when later local cleanup fails. Reply capability controls visibility separately from submission occupancy, so the draft and its status remain readable.
 
-Shared native Select controls retain a 48vp minimum target and leave their height to ArkUI content sizing; a fixed 48vp height would clip 3.2× text. See the [native Select sizing rules](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/ts-basic-components-select).
-
-The Agent quick filter uses the existing native Select when the actual pane cannot fit every shown full localized segment label, counts included. Native text measurement and the explicit segment padding determine fit; a font scale of 1.5× or above also uses Select. Search and filter keep their compact row at ordinary text sizes. This content-filter fallback is independent of the two-icon Persona/Agents peer control. At accessibility sizes a narrow native selector may ellipsize its displayed value; its complete localized value and menu options remain available.
+Use the [shared native Select sizing rules](../design/DESIGN_SYSTEM.md#harmonyos-native-structure)
+for menus such as the machine picker. The [Agent directory](../../harmony/entry/src/main/ets/components/AgentListPage.ets)
+renders `shownQuickFilters` as a horizontal list of buttons when the filters are visible. The list keeps
+All and the selected filter available. Other than All, each button shows its count when known.
+Tapping a partially visible button scrolls it into view.
 
 ## Native data updates
 
-**Conversation pins (#31269).** `ClientModel` refreshes the active manager's `pinned_conversations` on
-`assistant_settings`. Offline snapshots keep the list for display but strip `conversation_pins_supported`.
-Only a live `true` enables Pin, Unpin and conversion. `AllChatActions` keeps making and ending directions
-separate and never retries a failed conversion as an ordinary end. `SidebarNavigation` excludes both profile
-fields from navigation writes.
+**Conversation pins and sidebar tag groups (#31269, unified in #44826 and #45539, #45603, #45617).** `ClientModel`
+refreshes the active manager's `pinned_conversations` and `conversation_groups` on `assistant_settings`. Offline
+snapshots keep the lists for display but strip `conversation_pins_supported` and `conversation_groups_conditional`.
+Only a live `true` enables instant **Pin** / **Unpin** (`POST`/`DELETE /api/v1/assistant/conversations/{id}/pin`, with
+no confirmation dialog) and direct **Pinned ↔ custom group** moves (**New group…** / **Move to group** with no
+unpin-first hold, keeping optimistic pin and group-tag state single-slot); `DirectionMembershipSheet`, legacy
+direction-role dialogs, manual filing menus, inline direction badges, and the All Chats `Directions` filter chip
+were retired in #44850. Pinned conversations and legacy leaders share one top `Pinned` quick group above custom sidebar
+tag groups; active (unarchived) pinned and grouped chats are protected from deletion while archived chats remain exempt
+(#45617), sidebar branch chevrons appear only when tasks exist, and taskless pinned conversations are omitted from
+task-board direction groupings. `SidebarNavigation` excludes profile pin/group fields from navigation writes.
 
 When a different worktree has an unresolved rename, the phone can check its original request and the current host inventory. If the original workspace has been removed and the current workspace is uniquely identified, the rename form offers to close the old local record. Confirming rechecks both identities and preserves the old request. The current name is submitted only when the user confirms the new form.
 

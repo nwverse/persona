@@ -15,6 +15,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 
@@ -148,28 +149,26 @@ type ptEnv struct {
 	reader db.ProjectTodoPrincipal
 }
 
-func ptSetup(t *testing.T) ptEnv {
+// openCopy opens a migrated, empty database of t's own. A test that changes the schema takes a fresh one.
+func openCopy(t *testing.T, fresh bool) *db.DB {
 	t.Helper()
-	ctx := context.Background()
-	url := os.Getenv("PERSONA_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("PERSONA_TEST_DATABASE_URL not set")
-	}
-	// A fresh database of the test's own.
-	own, drop, err := dbtest.Own(ctx, url)
-	if err != nil || own == url {
-		t.Skipf("requires a role that can create disposable databases: %v", err)
-	}
-	t.Cleanup(drop)
-	d, err := db.Open(ctx, own, db.ManagerSet)
+	d, err := db.Open(context.Background(), pooltest.Migrated(t, db.ManagerSet, fresh), db.ManagerSet)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(d.Close)
 	d.UseTodoState(statestore.Machine{})
-	if err := d.TruncateForTest(ctx); err != nil {
-		t.Fatal(err)
-	}
+	return d
+}
+
+func ptSetup(t *testing.T) ptEnv {
+	t.Helper()
+	return ptSetupOn(t, openCopy(t, false))
+}
+
+func ptSetupOn(t *testing.T, d *db.DB) ptEnv {
+	t.Helper()
+	ctx := context.Background()
 	d.SetProjectTodoNotesKey([]byte("fictitious-isolated-test-key-not-a-secret"))
 	h := &fakeHost{d: d, rows: map[string]db.TodoRow{}}
 	mux := http.NewServeMux()

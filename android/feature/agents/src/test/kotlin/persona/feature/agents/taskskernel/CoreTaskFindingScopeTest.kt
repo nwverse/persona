@@ -9,6 +9,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -17,6 +18,7 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -24,6 +26,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import persona.core.contracts.Machine
 import persona.core.contracts.TodoAsk
 import persona.core.contracts.generated.TodoAskAnswer
 import persona.core.contracts.generated.TodoDecisionOption
@@ -79,5 +82,47 @@ class CoreTaskFindingScopeTest {
         assertTrue(answers.isEmpty())
         rule.onNodeWithTag("core-detail-ask-option-1").performScrollTo().assertIsDisplayed().performClick()
         assertEquals(TodoAskAnswer(option = label, executionMode = "auto", executionRevision = "r1"), answers.single())
+    }
+
+    @Test fun executionPermissionMachineUsesDisplayNameAndFallsBackToRawId() {
+        val machines = listOf(Machine(id = "m-1", name = "Mac Studio"), Machine(id = "m-2", name = "Build Mini"))
+        assertEquals("Mac Studio", coreTaskMachineDisplayName(machines, "m-1"))
+        assertEquals("Mac Studio", coreTaskMachineDisplayName(machines, "m-1~g12345678"))
+        assertEquals("Build Mini", coreTaskMachineDisplayName(machines, "m-2"))
+        assertEquals("unknown", coreTaskMachineDisplayName(machines, "unknown"))
+        assertNull(coreTaskMachineDisplayName(machines, "  "))
+        val blankGrouped = listOf(Machine(id = "m-1~g12345678", name = "   "))
+        assertEquals("m-1", coreTaskMachineDisplayName(blankGrouped, "m-1"))
+        assertEquals("m-1", coreTaskMachineDisplayName(listOf(Machine(id = "m-1", name = " ")), "m-1"))
+
+        val permissionAsk = TodoAsk(
+            outcome = "decide", askedAt = "2026-12-20T09:00:00Z", headline = "Run the task",
+            options = listOf(
+                TodoDecisionOption(
+                    label = "Start",
+                    executionPermission = TodoExecutionPermission(
+                        mode = "auto", source = "agent", revision = "r2", machine = "m-1",
+                        host = "herdr", agent = "Claude Code", workspace = "/project",
+                    ),
+                ),
+            ),
+        )
+        rule.setContent {
+            PersonaTheme(reduceMotion = true) {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    CoreTaskAskCard(
+                        ask = permissionAsk, canWrite = true, canDismiss = false, busy = false,
+                        onAccept = {}, onAnswerAsk = { _, _ -> }, onAnswerAskText = { _, _ -> false },
+                        onDismissDecision = {}, machines = machines,
+                    )
+                }
+            }
+        }
+        rule.waitForIdle()
+        rule.onNodeWithText("Mac Studio", substring = true, useUnmergedTree = true).assertExists()
+        assertTrue(
+            "raw machine id is hidden when a display name exists",
+            rule.onAllNodesWithText("m-1", substring = true, useUnmergedTree = true).fetchSemanticsNodes().isEmpty(),
+        )
     }
 }

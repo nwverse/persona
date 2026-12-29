@@ -44,6 +44,10 @@ func (h *History) JobSnapshots(context.Context) []bgjobwire.JobSnapshot {
 	return append([]bgjobwire.JobSnapshot(nil), h.snaps...)
 }
 func (h *History) JobWakes() <-chan string { return h.wakes }
+func (h *History) JobIdentity() (string, string) {
+	return "builtin", "kb_history"
+}
+func (h *History) JobTitle(key string) string { return "History source " + key }
 
 func WriterLease(t *testing.T, database *db.DB) {
 	ctx := t.Context()
@@ -65,7 +69,6 @@ func Probe(t *testing.T, database *db.DB, todo string, reg *seam.Registry, hist 
 	beforeWakes := len(sends())
 	loopCtx, cancelLoop := context.WithCancel(ctx)
 	defer cancelLoop()
-	reg.StartLoops(loopCtx)
 
 	register := func(source string) string {
 		t.Helper()
@@ -89,7 +92,11 @@ func Probe(t *testing.T, database *db.DB, todo string, reg *seam.Registry, hist 
 		}
 		return string(job.ID)
 	}
+	// The registration comes before the loops start: their history reconcile registers the same configured source
+	// (#34858) and, when it wins the race, the manual registration hits the unique index (job_already_registered).
+	// Started after it, the reconcile adopts this registration, as it adopts any existing one.
 	jobID := register("logs")
+	reg.StartLoops(loopCtx)
 	waitArgs := json.RawMessage(`{"reason":"probe completion","background_task":"` + jobID + `","until":"1h"}`)
 	if res := submit(waitArgs); !res.IsError {
 		t.Fatal("dispatch off must reject a new background wait")
@@ -169,7 +176,7 @@ FROM supervised_jobs WHERE id=$1`, jobID, waitKey).Scan(&notified, &pending, &de
 		return notified && pending == 0 && delivered == 1
 	})
 
-	due, err := database.DueSupervisedJobs(ctx, time.Now().Add(time.Hour), "")
+	due, err := database.DueSupervisedJobs(ctx, time.Now().Add(time.Hour), "", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}

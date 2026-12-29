@@ -3,13 +3,11 @@ package orca
 import (
 	"sync"
 
-	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// MaxWorkerHeads bounds WorkerHeads.
-const MaxWorkerHeads = 4096
+// maxWorkerHeads bounds WorkerHeads.
+const maxWorkerHeads = 4096
 
 // workerHead is what a worker's transcript says: the coordinator's Orca session id ("" when the preamble names none),
 // and whether it is a copy of a worker's history (a fork the user branched off a worker, which is the user's own
@@ -20,7 +18,7 @@ type workerHead struct {
 }
 
 // WorkerHeads remembers the sessions whose transcript opens with Orca's dispatch preamble, by session id. A first
-// prompt never changes, so an entry stays; the map is cleared past MaxWorkerHeads.
+// prompt never changes, so an entry stays; the map is cleared past maxWorkerHeads.
 type WorkerHeads struct {
 	mu  sync.Mutex
 	ids map[string]workerHead
@@ -52,7 +50,7 @@ func (h *WorkerHeads) Note(id, first, path string, fork ForkInfo) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.ids == nil || len(h.ids) >= MaxWorkerHeads {
+	if h.ids == nil || len(h.ids) >= maxWorkerHeads {
 		h.ids = map[string]workerHead{}
 	}
 	h.ids[id] = head
@@ -64,27 +62,4 @@ func (h *WorkerHeads) Of(id string) (coordinator string, ok bool) {
 	defer h.mu.Unlock()
 	head, ok := h.ids[id]
 	return head.coordinator, ok && !head.fork
-}
-
-// WorkerSigns is what tells LinkWorkers which rows are Orca's workers, and whose. Its fields stay unexported; build
-// it with NewWorkerSigns.
-type WorkerSigns struct {
-	// agents are the hosts' panes: an Orca worker's names its coordinator's pane (host.Agent.ParentPaneID).
-	agents map[string]host.Agent
-	// chats maps an Orca chat's session id to its Persona session id (the bridge's).
-	chats map[string]string
-	// dispatched reports a row whose first prompt is Orca's dispatch preamble, and the coordinator's Orca session id
-	// it names; nil: none is.
-	dispatched func(s *proto.Session) (coordinator string, ok bool)
-}
-
-// NewWorkerSigns builds the worker-linking signs.
-func NewWorkerSigns(agents map[string]host.Agent, chats map[string]string,
-	dispatched func(s *proto.Session) (string, bool)) WorkerSigns {
-	return WorkerSigns{agents: agents, chats: chats, dispatched: dispatched}
-}
-
-// LinkWorkers folds worker rows under their coordinator chat.
-func LinkWorkers(list []proto.Session, signs WorkerSigns) {
-	orcahost.LinkWorkers(list, signs.agents, signs.chats, signs.dispatched)
 }

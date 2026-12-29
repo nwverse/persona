@@ -82,8 +82,14 @@ var staticLifecycleSeq atomic.Int64
 // eligible through a conversation-only direction note, the same gate a real noted side uses (#41245).
 func staticLifecycleService(t *testing.T) *assistant.Service {
 	t.Helper()
+	return staticLifecycleServiceWithStore(t, &platformtest.MemStore{})
+}
+
+// staticLifecycleServiceWithStore builds the same manager over a caller-supplied store (for example a store whose
+// ledger reads fail, #41737).
+func staticLifecycleServiceWithStore(t *testing.T, store assistant.Store) *assistant.Service {
+	t.Helper()
 	ctx := t.Context()
-	store := &platformtest.MemStore{}
 	must(t, store.PutSetting(ctx, "assistant", map[string]any{"machine_id": "server", "main": "conv1"}))
 	must(t, store.PutSetting(ctx, "assistant.supervision_roles", map[string]string{
 		"6:serverconv1": "main",
@@ -312,6 +318,28 @@ func TestStaticToolsAndPolicyAcrossSupervisionLifecycle(t *testing.T) {
 			}
 		}
 	}
+	// assertDeniedVariants proves the gate normalizes every target spelling the execution tools accept: the
+	// deprecated agent_read id alias and case-insensitive machine/session_id keys must not bypass revocation (#41737).
+	assertDeniedVariants := func(stage, session, sid string) {
+		t.Helper()
+		for _, tc := range []struct {
+			name string
+			args map[string]any
+		}{
+			{"agent_read", map[string]any{"machine": "box", "id": sid}},
+			{"agent_read", map[string]any{"MACHINE": "box", "Session_ID": sid}},
+			{"agent_send", map[string]any{"Machine": "box", "SESSION_ID": sid, "text": "continue"}},
+		} {
+			for _, via := range []assistantwire.MCPCallVia{"", assistantwire.MCPCallViaFold} {
+				res := staticCall(t, s, session, tc.name, tc.args, via)
+				text := staticResultText(res)
+				if !res.IsError ||
+					(!strings.Contains(text, "another conversation now supervises") && !strings.Contains(text, "task this agent ran for has ended")) {
+					t.Fatalf("%s: %s target variant %v via %q was not revoked-denied: %s", stage, tc.name, tc.args, via, text)
+				}
+			}
+		}
+	}
 
 	// 1. The first task: main adopts the agent (the bootstrap path), then hands it to the noted side.
 	task1 := staticSupervise(t, s, "conv1", "sidew001", "criteria one", "criteria one")
@@ -332,6 +360,7 @@ func TestStaticToolsAndPolicyAcrossSupervisionLifecycle(t *testing.T) {
 	assertStable("close one task")
 	assertDenied("closed task1", "side", "sidew001", "agent_read")
 	assertDenied("closed task1", "side", "sidew001", "agent_send")
+	assertDeniedVariants("closed task1", "side", "sidew001")
 	assertAllowed("remaining task", "side", "sidew002")
 
 	// 4. Transfer the remaining task to main: the former supervisor loses live authority at once.
@@ -339,6 +368,7 @@ func TestStaticToolsAndPolicyAcrossSupervisionLifecycle(t *testing.T) {
 	assertStable("transfer")
 	assertDenied("transferred task", "side", "sidew002", "agent_read")
 	assertDenied("transferred task", "side", "sidew002", "agent_send")
+	assertDeniedVariants("transferred task", "side", "sidew002")
 	assertAllowed("new supervisor", "conv1", "sidew002")
 
 	// 5. Re-supervise: main moves it back to the side; it is authorized again.

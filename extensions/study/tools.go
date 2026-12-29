@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/ext"
@@ -68,9 +70,18 @@ var readTools = []tool{
 			"exercise": map[string]any{"type": "string", "minLength": 1, "maxLength": 64},
 			"level":    map[string]any{"type": "integer", "minimum": 1, "maximum": maxHints},
 		})},
+	forecastDefinition(),
+	examPlanDefinition(),
+	examAnswerDefinition(),
+	sheetPreviewDefinition(),
+	deckReviewDefinition(),
+	historyDefinition(),
+	exportDefinition(),
 }
 
 var actionTools = []tool{
+	sheetSaveDefinition(),
+	deckChangeDefinition(),
 	{Name: "study_grade", Description: "Record how well the user recalled a card after you quizzed them, which schedules its next review (FSRS). rating: again (forgot), hard (recalled with effort), good (recalled), easy (instant). Judge from the user's own answer against the card's answer; if unsure, ask them how it felt. Only changes this extension's own review records.",
 		InputSchema: obj([]string{"id", "rating"}, map[string]any{
 			"id":     map[string]any{"type": "string", "minLength": 1, "maxLength": 64},
@@ -102,15 +113,19 @@ var actionTools = []tool{
 }
 
 func decode(raw json.RawMessage, out any) error {
-	if len(raw) == 0 || string(raw) == "null" {
-		raw = json.RawMessage(`{}`)
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		trimmed = []byte(`{}`)
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
+	if trimmed[0] != '{' {
+		return errors.New("invalid arguments: expected JSON object")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(out); err != nil {
 		return fmt.Errorf("invalid arguments: %w", err)
 	}
-	if dec.More() {
+	if _, err := dec.Token(); err != io.EOF {
 		return errors.New("invalid arguments: trailing JSON value")
 	}
 	return nil
@@ -137,10 +152,24 @@ func (a *app) connector(ctx context.Context, method string, raw json.RawMessage)
 		return map[string]any{"state": "ok", "account": fmt.Sprintf("%d 张卡片", s.Total)}, nil
 	case "tools.list":
 		return map[string]any{"tools": readTools}, nil
-	case "tools.call":
+	case "tools.call", "actions.do":
+		if method == "actions.do" && (strings.TrimSpace(in.RequestID) == "" || len(in.RequestID) > 128) {
+			return nil, errors.New("actions.do needs a nonempty request_id of at most 128 characters")
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		defer cancel()
-		text, err := a.callTool(ctx, in.Name, in.Args)
+		var (
+			text string
+			err  error
+		)
+		if method == "tools.call" {
+			text, err = a.callTool(ctx, in.Name, in.Args)
+		} else {
+			text, err = a.doAction(ctx, in.RequestID, in.Name, in.Args)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -149,13 +178,6 @@ func (a *app) connector(ctx context.Context, method string, raw json.RawMessage)
 		return map[string]any{"tools": actionTools}, nil
 	case "actions.describe":
 		return a.describeAction(in.Name, in.Args)
-	case "actions.do":
-		if strings.TrimSpace(in.RequestID) == "" || len(in.RequestID) > 128 {
-			return nil, errors.New("actions.do needs a nonempty request_id of at most 128 characters")
-		}
-		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		defer cancel()
-		return a.doAction(ctx, in.RequestID, in.Name, in.Args)
 	}
 	return nil, ext.UnknownMethod("connector." + method)
 }
@@ -173,7 +195,24 @@ func sourceLine(s Source) string {
 }
 
 func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	switch name {
+	case exportTool:
+		return a.export(ctx, raw)
+	case historyTool:
+		return a.reviewHistory(ctx, raw)
+	case deckReviewTool:
+		return a.deckReview(ctx, raw)
+	case sheetPreviewTool:
+		return a.previewSheet(ctx, raw)
+	case examAnswerTool:
+		return a.examAnswer(ctx, raw)
+	case examPlanTool:
+		return a.examPlan(ctx, raw)
+	case forecastTool:
+		return a.forecast(ctx, raw)
 	case "study_practice":
 		var in struct {
 			Card  string `json:"card"`
@@ -263,7 +302,7 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 			return "", errors.New("no card with that id")
 		}
 		return fmt.Sprintf("Card %s (%s), next review %s.\nQuestion:\n%s\nAnswer:\n%s", c.ID, sourceLine(c.Source),
-			c.FSRS.Due.In(a.loc).Format("2006-01-02 15:04"), c.Front, c.Back), nil
+			c.FSRS.Due.In(safeLoc(a.loc)).Format("2006-01-02 15:04"), c.Front, c.Back), nil
 	case "study_search":
 		var in struct {
 			Query string `json:"query"`
@@ -271,7 +310,13 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 		if err := decode(raw, &in); err != nil {
 			return "", err
 		}
+		if utf8.RuneCountInString(in.Query) > 200 {
+			return "", errors.New("query has at most 200 characters")
+		}
 		q := normalize(in.Query)
+		if q == "" {
+			return "", errors.New("query is required")
+		}
 		var b strings.Builder
 		n := 0
 		for _, c := range a.st.sortedCards() {
@@ -443,6 +488,18 @@ func (r reinforceArgs) check() error {
 func (a *app) describeAction(name string, raw json.RawMessage) (map[string]any, error) {
 	var summary string
 	switch name {
+	case deckChangeAction:
+		message, err := a.describeDeckChange(raw)
+		if err != nil {
+			return nil, err
+		}
+		summary = message
+	case sheetSaveAction:
+		message, err := a.describeSheet(raw)
+		if err != nil {
+			return nil, err
+		}
+		summary = message
 	case "study_grade":
 		var in gradeArgs
 		if err := decode(raw, &in); err != nil {
@@ -515,86 +572,259 @@ func (m makeArgs) check() error {
 	if (strings.TrimSpace(m.Text) == "") == (len(m.Cards) == 0) {
 		return errors.New("give either text or cards")
 	}
+	if utf8.RuneCountInString(m.Text) > maxMaterial {
+		return fmt.Errorf("text is at most %d characters", maxMaterial)
+	}
+	if len(m.Cards) > 20 {
+		return errors.New("cards has at most 20 items")
+	}
+	for _, c := range m.Cards {
+		if strings.TrimSpace(c.Front) == "" || strings.TrimSpace(c.Back) == "" {
+			return errors.New("every card needs front and back")
+		}
+	}
 	return nil
+}
+
+const maxActionReceipts = 256
+
+type actionFlight struct {
+	done chan struct{}
+	text string
+	ok   bool
 }
 
 // doAction runs an action once per request: a repeat gets the first result, and a repeat that arrives while the
 // first is still running waits for it. A request is its action, its id and its arguments in canonical JSON, so an
 // equivalent retry (keys reordered, other spacing) replays, while one id can answer neither for another action nor
 // for other arguments.
-func (a *app) doAction(ctx context.Context, requestID, name string, raw json.RawMessage) (map[string]any, error) {
+func (a *app) doAction(ctx context.Context, requestID, name string, raw json.RawMessage) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if name == deckChangeAction {
+		if _, err := readDeckSelection(raw); err != nil {
+			return "", err
+		}
+	}
+	if name == sheetSaveAction {
+		// Validate the original key sequence before a canonical receipt
+		// lookup can erase a repeated field or coerce a number.
+		if _, err := readSheetSelection(raw); err != nil {
+			return "", err
+		}
+	}
 	key := name + "\x00" + requestID + "\x00" + canonicalJSON(raw)
+	var flight *actionFlight
 	for {
 		a.mu.Lock()
-		if out, ok := a.done[key]; ok {
-			a.mu.Unlock()
-			return out, nil
+		if a.done == nil {
+			a.done = map[string]string{}
 		}
-		wait, running := a.busy[key]
-		if !running {
-			a.busy[key] = make(chan struct{})
-			a.mu.Unlock()
-			break
+		if a.busy == nil {
+			a.busy = map[string]*actionFlight{}
 		}
+		if text, ok := a.done[key]; ok {
+			a.mu.Unlock()
+			return text, nil
+		}
+		if wait, running := a.busy[key]; running {
+			a.mu.Unlock()
+			select {
+			case <-wait.done:
+				if wait.ok {
+					return wait.text, nil
+				}
+				if err := ctx.Err(); err != nil {
+					return "", err
+				}
+				continue
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		flight = &actionFlight{done: make(chan struct{})}
+		a.busy[key] = flight
 		a.mu.Unlock()
-		select {
-		case <-wait:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+		break
 	}
-	out, err := a.runAction(ctx, name, raw)
-	a.mu.Lock()
+	var (
+		text string
+		err  error
+	)
+	defer func() {
+		a.mu.Lock()
+		if err == nil && flight.ok {
+			a.rememberAction(key, text)
+		}
+		delete(a.busy, key)
+		close(flight.done)
+		a.mu.Unlock()
+	}()
+	text, err = a.runAction(ctx, name, raw)
 	if err == nil {
-		if len(a.done) >= 256 {
-			a.done = map[string]map[string]any{}
-		}
-		a.done[key] = out
+		flight.text = text
+		flight.ok = true
 	}
-	close(a.busy[key])
-	delete(a.busy, key)
-	a.mu.Unlock()
-	return out, err
+	return text, err
 }
 
-// canonicalJSON re-encodes JSON with sorted keys and no spacing; what does not parse is kept as it is (decode will
-// refuse it anyway).
+func (a *app) rememberAction(key, text string) {
+	if _, exists := a.done[key]; exists {
+		a.done[key] = text
+		return
+	}
+	for len(a.done) >= maxActionReceipts && len(a.doneOrder) > 0 {
+		oldest := a.doneOrder[0]
+		a.doneOrder[0] = ""
+		a.doneOrder = a.doneOrder[1:]
+		delete(a.done, oldest)
+	}
+	if cap(a.doneOrder) > 2*maxActionReceipts {
+		a.doneOrder = append(make([]string, 0, maxActionReceipts), a.doneOrder...)
+	}
+	a.done[key] = text
+	a.doneOrder = append(a.doneOrder, key)
+}
+
+// canonicalJSON re-encodes JSON with sorted, encoding/json-folded keys and no spacing; what does not parse is kept as
+// it is (decode will refuse it anyway). Folding keys keeps an equivalent retry replaying when the retry spells a
+// struct field with another ASCII or Unicode simple case fold.
 func canonicalJSON(raw json.RawMessage) string {
-	var v any
-	if len(raw) == 0 || json.Unmarshal(raw, &v) != nil {
-		return string(raw)
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "{}"
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	v, err := canonicalValue(dec, 0)
+	if err != nil {
+		return string(trimmed)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return string(trimmed)
 	}
 	out, err := json.Marshal(v)
 	if err != nil {
-		return string(raw)
+		return string(trimmed)
 	}
 	return string(out)
 }
 
-func (a *app) runAction(ctx context.Context, name string, raw json.RawMessage) (map[string]any, error) {
+func canonicalValue(dec *json.Decoder, depth int) (any, error) {
+	if depth > 64 {
+		return nil, errors.New("JSON nesting too deep")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return tok, nil
+	}
+	switch delim {
+	case '{':
+		obj := map[string]any{}
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return nil, errors.New("invalid JSON object key")
+			}
+			folded := foldJSONKey(key)
+			if _, exists := obj[folded]; exists {
+				return nil, errors.New("duplicate JSON key after folding")
+			}
+			value, err := canonicalValue(dec, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			obj[folded] = value
+		}
+		end, err := dec.Token()
+		if err != nil || end != json.Delim('}') {
+			return nil, errors.New("invalid JSON object")
+		}
+		return obj, nil
+	case '[':
+		arr := []any{}
+		for dec.More() {
+			value, err := canonicalValue(dec, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			arr = append(arr, value)
+		}
+		end, err := dec.Token()
+		if err != nil || end != json.Delim(']') {
+			return nil, errors.New("invalid JSON array")
+		}
+		return arr, nil
+	}
+	return nil, errors.New("invalid JSON delimiter")
+}
+
+// foldJSONKey maps a key to one spelling shared by every key encoding/json would match to the same struct field:
+// ASCII upper case and the smallest rune of each Unicode simple case fold cycle.
+func foldJSONKey(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < utf8.RuneSelf {
+			if 'a' <= r && r <= 'z' {
+				r -= 'a' - 'A'
+			}
+			b.WriteByte(byte(r))
+			continue
+		}
+		for {
+			next := unicode.SimpleFold(r)
+			if next <= r {
+				r = next
+				break
+			}
+			r = next
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func (a *app) runAction(ctx context.Context, name string, raw json.RawMessage) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	var text string
 	switch name {
+	case deckChangeAction:
+		return a.applyDeckChange(ctx, raw)
+	case sheetSaveAction:
+		return a.saveSheet(ctx, raw)
 	case "study_grade":
 		var in gradeArgs
 		if err := decode(raw, &in); err != nil {
-			return nil, err
+			return "", err
 		}
 		r, err := parseRating(in.Rating)
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 		c, err := a.grade(in.ID, r)
 		if err != nil {
-			return nil, err
+			return "", err
 		}
-		text = fmt.Sprintf("Recorded %s. Next review %s.", ratingKey(r), c.FSRS.Due.In(a.loc).Format("2006-01-02 15:04"))
+		text = fmt.Sprintf("Recorded %s. Next review %s.", ratingKey(r), c.FSRS.Due.In(safeLoc(a.loc)).Format("2006-01-02 15:04"))
 	case "study_make_cards":
 		var in makeArgs
 		if err := decode(raw, &in); err != nil {
-			return nil, err
+			return "", err
 		}
 		if err := in.check(); err != nil {
-			return nil, err
+			return "", err
 		}
 		src := Source{Kind: srcManual, Ref: "chat", Title: clip(oneLine(in.Title), 200)}
 		topic := cleanTopic(in.Topic)
@@ -612,39 +842,39 @@ func (a *app) runAction(ctx context.Context, name string, raw json.RawMessage) (
 			n, err = a.generate(ctx, src, in.Text, topic)
 		}
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 		text = fmt.Sprintf("%d draft cards are waiting on the study page for the user to keep.", n)
 	case "study_check_answer":
 		var in checkArgs
 		if err := decode(raw, &in); err != nil {
-			return nil, err
+			return "", err
 		}
 		if err := in.check(); err != nil {
-			return nil, err
+			return "", err
 		}
 		e, err := a.checkAnswer(ctx, in.Exercise, in.Answer, in.Hints)
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 		text = judgementText(e)
 	case "study_reinforce":
 		var in reinforceArgs
 		if err := decode(raw, &in); err != nil {
-			return nil, err
+			return "", err
 		}
 		if err := in.check(); err != nil {
-			return nil, err
+			return "", err
 		}
 		n, topic, err := a.reinforce(ctx, in.Exercise, cleanTopic(in.Topic), cmp.Or(in.Count, 3))
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 		text = fmt.Sprintf("%d reinforcement draft cards for %q are waiting on the study page for the user to keep; kept cards join the review schedule.", n, topic)
 	default:
-		return nil, fmt.Errorf("unknown action %q", name)
+		return "", fmt.Errorf("unknown action %q", name)
 	}
-	return map[string]any{"text": text}, nil
+	return text, nil
 }
 
 func judgementText(e Exercise) string {

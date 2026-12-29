@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 )
 
 // AgentCall is the neutral shape of an agent_read/agent_send mcp.call the hub judges live (#41245). The via fold
@@ -56,9 +58,11 @@ func NewAgentCallTarget(machineID, sessionID string, task AgentTask, main, backg
 // over its to-do book and the existing supervision predicates; the component keeps the decision order and messages.
 type AgentCallHost interface {
 	// AgentCallTarget resolves the call's target aliases (applying the same custody filter the tool handler uses),
-	// finds its open or latest closed task, and snapshots the authority chain. found is false when the target cannot
-	// be resolved or the agent never carried an assistant task, in which case the tool's own validation answers.
-	AgentCallTarget(ctx context.Context, callerMachine, callerSession, machine, session string) (AgentCallTarget, bool)
+	// loads the task ledger, and finds its open or latest closed task, snapshotting the authority chain. found is
+	// false with a nil error when the target cannot be resolved or the agent never carried an assistant task, in
+	// which case the tool's own validation answers. A non-nil error means the ledger could not be read: the caller
+	// must fail closed instead of treating the unknown binding as absent (#41737).
+	AgentCallTarget(ctx context.Context, callerMachine, callerSession, machine, session string) (AgentCallTarget, bool, error)
 }
 
 // CallParams is the subset of a decoded mcp.call request the live gate reads.
@@ -97,6 +101,36 @@ var agentCallNames = map[string]struct{}{
 	"agent_send": {},
 }
 
+// ledgerUnavailableRefusal fails closed when the task ledger cannot be read: an unknown binding must never look like
+// "no task", otherwise a former supervisor could read or message a closed agent during a cold start or store outage.
+const ledgerUnavailableRefusal = "The task ledger is temporarily unavailable, so this agent call could not be authorized; try again shortly."
+
+// agentCallTargetArgs returns exactly the machine/session the tool handler resolves for a gated call. agent_read
+// shares the execution layer's deprecated id alias and key normalization; agent_send has no id alias and standard
+// JSON matching already accepts case variants. An unparseable or targetless payload is left for the tool's own
+// validation to reject, since no target can be authorized (#41737).
+func agentCallTargetArgs(call AgentCall) (machine, sessionID string, known bool) {
+	switch call.name {
+	case "agent_read":
+		machine, sessionID, err := reqbody.DecodeAgentReadTarget(call.args)
+		if err != nil {
+			return "", "", false
+		}
+		return machine, sessionID, strings.TrimSpace(sessionID) != ""
+	case "agent_send":
+		var args struct {
+			Machine   string `json:"machine"`
+			SessionID string `json:"session_id"`
+		}
+		if err := json.Unmarshal(call.args, &args); err != nil {
+			return "", "", false
+		}
+		return args.Machine, args.SessionID, strings.TrimSpace(args.SessionID) != ""
+	default:
+		return "", "", false
+	}
+}
+
 // AgentCallRefusal rechecks the caller's authority over the agent an agent_read/agent_send call targets using the
 // current task ledger. It is the single seam for both direct tool names and calls unpacked from persona_tool_call:
 // the fold route has already rewritten the call's name and args by the time mcp.call runs, and the via marker never
@@ -109,14 +143,14 @@ func AgentCallRefusal(ctx context.Context, host AgentCallHost, call AgentCall) s
 	if _, ok := agentCallNames[call.name]; !ok {
 		return ""
 	}
-	var args struct {
-		Machine   string `json:"machine"`
-		SessionID string `json:"session_id"`
-	}
-	if err := json.Unmarshal(call.args, &args); err != nil || strings.TrimSpace(args.SessionID) == "" {
+	machine, sessionID, known := agentCallTargetArgs(call)
+	if !known {
 		return ""
 	}
-	target, found := host.AgentCallTarget(ctx, call.machine, call.session, args.Machine, args.SessionID)
+	target, found, err := host.AgentCallTarget(ctx, call.machine, call.session, machine, sessionID)
+	if err != nil {
+		return ledgerUnavailableRefusal
+	}
 	if !found {
 		return ""
 	}

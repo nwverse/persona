@@ -70,7 +70,7 @@ func (g *OwnerQuestionGate) Take(ix proto.Interaction) bool {
 			relation = ownerAskRelationOf(ring, ix, now)
 		}
 		if relation == ownerAskCheckLive() {
-			// Never hold the gate across the fleet lock. A concurrent
+			// Never hold the gate across the cards' lock. A concurrent
 			// replacement or cleanup invalidates this lookup.
 			remembered := ring.id
 			g.mu.Unlock()
@@ -119,7 +119,8 @@ func ownerAskRelationOf(ring ownerQuestionRing, ix proto.Interaction, now time.T
 	if !sameTool && !questionTextsOverlap(ring.texts, questionTexts(ix)) {
 		return ownerAskPush()
 	}
-	if sameTool || now.Sub(ring.at) <= ownerQuestionRingFor {
+	age := now.Sub(ring.at)
+	if sameTool || (age >= 0 && age <= ownerQuestionRingFor) {
 		return ownerAskHold()
 	}
 	return ownerAskCheckLive()

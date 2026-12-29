@@ -88,6 +88,12 @@ class TaskWorkspaceModelsTest {
                 todoIds = listOf(TodoID("t_parent"), TodoID("t_child"), TodoID("t_done")),
             ),
             TodoBoardDirectionGroup(
+                directionId = ConversationID("dir_empty_pinned"),
+                label = "Pinned chat without tasks",
+                counts = TodoBoardDirectionCounts(total = 0),
+                todoIds = emptyList(),
+            ),
+            TodoBoardDirectionGroup(
                 directionId = ConversationID(""),
                 label = "",
                 counts = TodoBoardDirectionCounts(inProgress = 1, total = 1),
@@ -514,6 +520,54 @@ class TaskWorkspaceModelsTest {
         assertTrue(TaskWorkspaceOkrProjection.hasCurrentMeasurement(untrustedAfterValid))
         assertEquals("510 ms", TaskWorkspaceOkrProjection.formatCurrentValue(untrustedAfterValid, "ms", java.util.Locale.US))
 
+        // Server-omitted current and net_change decode to null and show no-data placeholders while keeping baseline.
+        val omittedWire = TaskWorkspaceJson.decodeFromString(
+            OkrSeriesStateWire.serializer(),
+            """
+            {
+              "series": { "id": "s_omitted", "role": "primary" },
+              "baseline": 640.0,
+              "measurement_trust": "missing",
+              "target_status": "no_measurement",
+              "freshness_state": "missing"
+            }
+            """.trimIndent(),
+        )
+        assertNull(omittedWire.current)
+        assertNull(omittedWire.netChange)
+        assertFalse(TaskWorkspaceOkrProjection.hasCurrentMeasurement(omittedWire))
+        assertEquals("—", TaskWorkspaceOkrProjection.formatCurrentValue(omittedWire, "ms", java.util.Locale.US))
+        assertEquals("640 ms", TaskWorkspaceOkrProjection.formatBaselineValue(configuredMetric, omittedWire, "ms", java.util.Locale.US))
+        assertEquals("—", TaskWorkspaceOkrProjection.formatNetChange(configuredMetric, omittedWire, "ms", java.util.Locale.US))
+
+        // Definition-migration fallback without a backing observation hides baseline/zero fallback even without a target.
+        val migrationNoObs = OkrSeriesStateWire(
+            series = OkrMetricSeriesWire(id = "s_mig_none", rawRole = "primary"),
+            baseline = 640.0,
+            current = 640.0,
+            netChange = 0.0,
+            rawMeasurementTrust = "definition_changed",
+            rawTargetStatus = "not_configured",
+            rawFreshnessState = "missing",
+        )
+        assertFalse(TaskWorkspaceOkrProjection.hasCurrentMeasurement(migrationNoObs))
+        assertEquals("—", TaskWorkspaceOkrProjection.formatCurrentValue(migrationNoObs, "ms", java.util.Locale.US))
+        assertEquals("—", TaskWorkspaceOkrProjection.formatNetChange(configuredMetric, migrationNoObs, "ms", java.util.Locale.US))
+
+        // Definition-changed series with an earlier comparable current observation keeps that valid reading.
+        val migrationWithObs = OkrSeriesStateWire(
+            series = OkrMetricSeriesWire(id = "s_mig_prev", rawRole = "primary"),
+            baseline = 640.0,
+            current = 520.0,
+            netChange = -120.0,
+            rawMeasurementTrust = "definition_changed",
+            rawTargetStatus = "incomparable",
+            currentObservationId = "obs_prev_v1",
+            rawFreshnessState = "fresh",
+        )
+        assertTrue(TaskWorkspaceOkrProjection.hasCurrentMeasurement(migrationWithObs))
+        assertEquals("520 ms", TaskWorkspaceOkrProjection.formatCurrentValue(migrationWithObs, "ms", java.util.Locale.US))
+
         // Order-only ledger (trusted measurement without timestamps) still displays current value.
         val orderOnlyTrusted = OkrSeriesStateWire(
             series = OkrMetricSeriesWire(id = "s_5", rawRole = "primary"),
@@ -669,6 +723,51 @@ class TaskWorkspaceModelsTest {
         firstJob.await()
         assertEquals("dir_b", model.state.value.okr.directionId)
         assertEquals("m_b", model.state.value.okr.activeMetricBoard?.metric?.id)
+    }
+
+    @Test
+    fun okrBoardDecodesUnknownKeyResultsAndEmptyMetrics() {
+        // PR 甲 adds optional key_results and allows cycles without metrics. kotlinx is configured
+        // with ignoreUnknownKeys/coerceInputValues, so older clients ignore the new field and an
+        // empty metrics array decodes to an empty list.
+        val body = """
+            {
+              "direction_id": "dir-1",
+              "tenure_id": "ten-1",
+              "controls": { "ui_visible": true },
+              "controls_revision": 1,
+              "metrics": [],
+              "cycle": {
+                "cycle": {
+                  "id": "cycle-1",
+                  "direction_id": "dir-1",
+                  "tenure_id": "ten-1",
+                  "title": "Objective",
+                  "phase": "tracking",
+                  "period_start": "2026-12-20T00:00:00Z",
+                  "period_end": "2027-01-05T00:00:00Z",
+                  "status": "active",
+                  "revision": 1
+                },
+                "key_results": [
+                  {
+                    "id": "kr-1",
+                    "title": "Result",
+                    "status": "partial",
+                    "acceptance": "Accepted by a second agent",
+                    "reason": "Measured on the isolated hub"
+                  }
+                ],
+                "metrics": [],
+                "revision": 1,
+                "updated_at": "2026-12-28T10:00:00Z"
+              }
+            }
+        """.trimIndent()
+
+        val board = decodeOkrBoard(body)
+        assertEquals("cycle-1", board.cycle?.cycle?.id)
+        assertTrue(board.metrics.isEmpty())
     }
 }
 

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/update"
 )
@@ -17,11 +18,11 @@ func TestSettingsTextsInEachLanguage(t *testing.T) {
 		i18n.En:     "1 needs you · 2 working · 3 done",
 		i18n.Ja:     "1件が要対応 · 2件が作業中 · 3件が完了",
 	} {
-		if got := fleetSentence(l, st); got != want {
+		if got := pushapp.FleetSentence(l, st); got != want {
 			t.Errorf("%s fleet: %q", l, got)
 		}
 	}
-	if got := fleetSentence(i18n.En, FleetState{NeedsYou: 2}); got != "2 need you" {
+	if got := pushapp.FleetSentence(i18n.En, FleetState{NeedsYou: 2}); got != "2 need you" {
 		t.Errorf("en plural: %q", got)
 	}
 	// The live activity's start alert, built without a language, is the Chinese it was.
@@ -39,14 +40,14 @@ func TestSettingsTextsInEachLanguage(t *testing.T) {
 
 func TestSelfUpdateWhyNotInEachLanguage(t *testing.T) {
 	h := newTestHub(t)
-	u := &updater{h: h}
-	if err := u.whyNot(); err.Error() != "这台 Persona 服务器不能自己更新：开发版（"+h.version+"）" {
+	u := newUpdater(h)
+	if err := u.WhyNot(); err.Error() != "这台 Persona 服务器不能自己更新：开发版（"+h.version+"）" {
 		t.Errorf("zh: %q", err)
 	}
-	if got := u.whyNotReason(i18n.En); got != "Development build ("+h.version+")" {
+	if got := u.WhyNotReason(i18n.En); got != "Development build ("+h.version+")" {
 		t.Errorf("en: %q", got)
 	}
-	if got := i18n.Localize(u.whyNot(), i18n.Ja); got != "この Persona サーバーは自動で更新できません：開発版（"+h.version+"）" {
+	if got := i18n.Localize(u.WhyNot(), i18n.Ja); got != "この Persona サーバーは自動で更新できません：開発版（"+h.version+"）" {
 		t.Errorf("ja: %q", got)
 	}
 }
@@ -79,12 +80,12 @@ func TestSelfUpdateMissingSourceGuidanceInEachLanguage(t *testing.T) {
 			h.version = tc.version
 			h.build = update.Make(h.version, update.Release, "202611171200", "")
 			h.cfg.Security.PrivateNetworkOnly = tc.privateOnly
-			if key, _ := h.upd.whyNotKey(); key != tc.key {
+			if key, _ := h.upd.WhyNotKey(); key != tc.key {
 				t.Errorf("reason key = %q, want %q", key, tc.key)
 			}
-			err := h.upd.begin(context.Background(), false)
+			err := h.upd.Begin(context.Background(), false)
 			for l, want := range tc.want {
-				if v := h.upd.viewIn(l); v.CanUpdate || v.Auto || v.UpdateURL != "" || v.Why != want {
+				if v := h.upd.ViewIn(l); v.CanUpdate || v.Auto || v.UpdateURL != "" || v.Why != want {
 					t.Errorf("%s update status: %+v, want no source with reason %q", l, v, want)
 				}
 				if got := i18n.Localize(err, l); !strings.HasSuffix(got, want) {

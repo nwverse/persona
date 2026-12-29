@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
+	"github.com/nwverse/persona/server/internal/assistant/convproject"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistant/swarmboard"
@@ -176,6 +177,9 @@ type directionBook struct {
 	ownerSeen map[string][]string
 	namedOn   uint64
 	handoffs  convpins.DirectionHandoff
+	// projects: the knowledge-base project of each conversation (#31854), which a direction record's own one goes before.
+	// It has its own lock.
+	projects convproject.Book
 }
 
 // clock is now on b's clock; b.mu is held.
@@ -321,7 +325,7 @@ func (s *Service) activeLeaderMachines(ctx context.Context, cfg Settings) []stri
 func (s *Service) assistantMachines(ctx context.Context, cfg Settings) []string {
 	raw := append([]string{cfg.MachineID, cfg.MainMachineID}, s.activeLeaderMachines(ctx, cfg)...)
 	if s.devs != nil {
-		for _, m := range s.strictFleetMachines() {
+		for _, m := range s.listFleetMachines(false) {
 			raw = append(raw, m.ID)
 		}
 	} else {
@@ -352,7 +356,7 @@ func (s *Service) directionsSync(ctx context.Context) {
 		return
 	}
 	cfg := s.settings(ctx)
-	titles, ok := s.conversationTitles()
+	titles, ok := s.titles.Snapshot()
 	if !ok {
 		return
 	}
@@ -430,11 +434,11 @@ func (s *Service) directionsSync(ctx context.Context) {
 		if !leaders[id] && d.EndedAt == nil {
 			d.EndedAt, changed = &now, true
 		}
-		curName := nameOf(d, titles[id].title, pnames, pok)
+		curName := nameOf(d, titles[id].Title(), pnames, pok)
 		if id != "" && id != cfg.Main {
 			labels[id] = curName
 		}
-		curTitle := titles[id].title
+		curTitle := titles[id].Title()
 		if d.Outside != nil {
 			curTitle = curName // no conversation title exists; event consumers still get a useful non-empty title
 		}
@@ -553,7 +557,7 @@ func (s *Service) directionRoutes() {
 }
 
 func (s *Service) directionList(ctx context.Context) ([]leaderView, error) {
-	titles, ok := s.conversationTitles()
+	titles, ok := s.titles.Snapshot()
 	pnames, pok := s.projectNames(ctx, s.directionProjects(ctx)...)
 	cfg := s.settings(ctx)
 	terms, rank, err := s.supervisors(ctx).Directions(ctx, cfg.Leaders)
@@ -572,7 +576,7 @@ func (s *Service) directionList(ctx context.Context) ([]leaderView, error) {
 			if d.ConversationOnly {
 				continue
 			}
-			list = append(list, directionLeaderView(id, d, titles[id].title, pnames, pok, "", ""))
+			list = append(list, directionLeaderView(id, d, titles[id].Title(), pnames, pok, "", ""))
 		}
 	} else {
 		for id, term := range terms {
@@ -582,7 +586,7 @@ func (s *Service) directionList(ctx context.Context) ([]leaderView, error) {
 			}
 			d.Name, d.Notes, d.MachineID, d.At, d.EndedAt = term.Name, term.Notes, term.MachineID, term.CreatedAt, term.EndedAt
 			d.Outside = (*directionOutside)(term.Binding)
-			list = append(list, directionLeaderView(id, &d, titles[id].title, pnames, pok, term.SeatID, s.managerIdentity()))
+			list = append(list, directionLeaderView(id, &d, titles[id].Title(), pnames, pok, term.SeatID, s.managerIdentity()))
 		}
 	}
 	b.mu.Unlock()
@@ -636,12 +640,12 @@ func (s *Service) conversationMachineWithSettings(ctx context.Context, cfg Setti
 func (s *Service) lookupConversationMachine(ctx context.Context, cfg Settings, sid string, mode int) (string, bool, error) {
 	find := func(strict bool) ([]proto.Session, bool) {
 		if s.devs != nil {
-			return swarmboard.CollectSessions(s.strictFleetMachines(), func(m fleetMachine) (string, proto.Session, bool, bool) {
+			return swarmboard.CollectSessions(s.listFleetMachines(false), func(m fleetMachine) (string, proto.Session, bool, bool) {
 				sess, ok := s.devs.Session(m.ID, sid)
 				if ok {
 					m.ID = s.rootMachine(m.ID, sid) // every id of its computer finds a root
 				}
-				return m.ID, sess, m.isAssistant(sess) || sess.LogicalPlaceholder && sess.Assistant, ok
+				return m.ID, sess, fleetIsAssistant(m, sess) || sess.LogicalPlaceholder && sess.Assistant, ok
 			}, s.isAssistantRow, strict)
 		}
 		return swarmboard.CollectSessions(append([]Device{{ID: cfg.MachineID}}, s.devices(ctx)...), func(d Device) (string, proto.Session, bool, bool) {

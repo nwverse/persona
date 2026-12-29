@@ -8,8 +8,8 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/localpath"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/repositorywire"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // Deps is the narrow set of node capabilities the Git orchestration needs. The node root implements it against the
@@ -63,8 +63,11 @@ func realPath(p string) string {
 	return localpath.ResolveExisting(p, filepath.EvalSymlinks)
 }
 
-// firstLine keeps the first line of a Git/gh message, cut to a whole character.
-func firstLine(s string) string { return nodekit.FirstLine(s) }
+// firstLine keeps the first line of a Git/gh message, cut to 200 bytes on a whole character.
+func firstLine(s string) string {
+	s, _, _ = strings.Cut(strings.TrimSpace(s), "\n")
+	return textfmt.Cut(s, 200)
+}
 
 // splitNul splits a NUL-terminated Git output into its records.
 func splitNul(s string) []string {
@@ -93,17 +96,12 @@ type conflictData struct {
 	Files []string `json:"files"`
 }
 
-// The panes.git / git.pull refusal codes (#1888). They are the wire strings the hub's clients localize; the node
-// root aliases its older constants to these so one literal source remains.
+// The git.pull refusal codes (#1888): wire strings the hub's clients localize.
 const (
-	OpNoDirectory    = "no_directory"
-	OpNotRepo        = "not_a_repository"
-	OpDetached       = "detached_head"
-	OpNoUpstream     = "no_upstream"
-	OpUncommitted    = "uncommitted_changes"
-	OpNotFastForward = "not_fast_forward"
-	OpPushRejected   = "push_rejected"
-	OpPullFailed     = "pull_failed"
-	OpPushFailed     = "push_failed"
-	OpFetchFailed    = "fetch_failed"
+	opNotRepo        = "not_a_repository"
+	opDetached       = "detached_head"
+	opNoUpstream     = "no_upstream"
+	opUncommitted    = "uncommitted_changes"
+	opNotFastForward = "not_fast_forward"
+	opPullFailed     = "pull_failed"
 )

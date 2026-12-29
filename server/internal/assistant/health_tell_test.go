@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -62,6 +63,9 @@ func TestHealthTellRoles(t *testing.T) {
 		t.Fatalf("write failure: %d", w.Code)
 	}
 	s2 := newServiceOn(t, healthHub(), &memStore{})
+	ext2 := newClaimedHealthExt(s2)
+	ext2.TellMux = http.NewServeMux()
+	s2.healthTell().RoutesOn(platformtest.RoutesMux(ext2.TellMux))
 	if w := intakeHTTP(s2, "POST", "/api/v1/assistant/health/tell", `{"client_id":"no-store","text":"note"}`, "answer"); w.Code != 503 {
 		t.Fatalf("no store: %d", w.Code)
 	}

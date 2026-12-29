@@ -20,9 +20,7 @@ type threadPoster struct {
 }
 
 func (s *Service) threadOf(id string) *TodoThread {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	if t, ok := s.todos.todos[id]; ok && t.Thread != nil {
+	if t, ok := s.todos.resident(id); ok && t.Thread != nil {
 		th := *t.Thread
 		return &th
 	}
@@ -39,6 +37,7 @@ func (s *Service) insertDecision(ctx context.Context, st todoStore, row db.TodoD
 }
 
 func (s *Service) decisionInserted(ctx context.Context, row db.TodoDecisionRow) {
+	s.bridgeTodoDecision(ctx, bridgeEventTodoDecisionCreated, row)
 	s.todoDecisionEvent(row)
 	if row.Source == db.DecisionManual {
 		s.askTodoDecided(context.WithoutCancel(ctx), row)
@@ -54,7 +53,6 @@ type threadPolicy struct {
 	ctx context.Context
 }
 
-func (p TrackPolicy) blocksThread() bool                     { return p.Redact || p.ConfirmOutbound }
 func (p threadPolicy) JustMe(m, sid string) bool             { return p.s.meetingHooks().JustMeNow(m, sid) }
 func (p threadPolicy) IxSensitive(ix proto.Interaction) bool { return p.s.ixSensitive(p.ctx, ix) }
 func (p threadPolicy) SessionSpaceBlocked(m, sid string) bool {
@@ -66,12 +64,12 @@ func (p threadPolicy) SessionMachine(sid string) string {
 func (p threadPolicy) NotedSpaces(ids []string) (map[string]string, error) {
 	return p.s.readNotedSpaces(p.ctx, ids)
 }
-func (p threadPolicy) SpaceBlocked(sp string) bool { return p.s.trackPolicy(p.ctx, sp).blocksThread() }
+func (p threadPolicy) SpaceBlocked(sp string) bool { return p.s.trackPolicy(p.ctx, sp).BlocksThread() }
 func (p threadPolicy) IxPolicyBlocked(ix proto.Interaction) bool {
-	return p.s.ixPolicy(p.ctx, ix).blocksThread()
+	return p.s.ixPolicy(p.ctx, ix).BlocksThread()
 }
 func (p threadPolicy) TextBlocked(tx, sid string) bool {
-	return p.s.exitPolicy(p.ctx, tx, sid, "").blocksThread()
+	return p.s.exitPolicy(p.ctx, tx, sid, "").BlocksThread()
 }
 
 func (s *Service) cardThreadCtx(ctx context.Context, todoID string, ix proto.Interaction) context.Context {
@@ -143,9 +141,8 @@ func (s *Service) threadAgentAsks(ix proto.Interaction) {
 func threadName(s string) string { return threadguard.AgentName(s) }
 
 func (s *Service) activeTodoOf(machine, session string) string {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	return s.todos.activeBySession[[2]string{machine, session}]
+	id, _ := s.todos.activeTodoForSession(machine, session)
+	return id
 }
 
 func (p *threadPoster) clock() time.Time {

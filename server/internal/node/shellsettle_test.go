@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -47,7 +48,7 @@ func TestShellSettlesOnWindowsGitBash(t *testing.T) {
 // shell still holds the wait to its end.
 func TestShellSettlesOnWindowsPowerShellAndCmd(t *testing.T) {
 	old := paneShellProgram
-	paneShellProgram = windowsShellProgram
+	paneShellProgram = termhost.IsWindowsShellProgram
 	t.Cleanup(func() { paneShellProgram = old })
 	for _, tc := range []struct {
 		name, argv0, screen string
@@ -242,7 +243,7 @@ func TestKeptStartTabWithAnAgentStays(t *testing.T) {
 	}
 	n.mu.Lock()
 	until := n.keptStarts["w1:p2"].until
-	n.agents["later"] = host.Agent{Agent: "claude", PaneID: "w1:p2"}
+	seedLiveAgent(n, "later", host.Agent{Agent: "claude", PaneID: "w1:p2"})
 	n.mu.Unlock()
 	n.expireKeptStart("w1:p2", until)
 	if got := f.trace("tab.close"); len(got) != 0 {

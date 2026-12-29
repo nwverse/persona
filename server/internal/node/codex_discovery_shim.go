@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 )
 
 // The Codex process argv/environment classification core lives in
@@ -65,10 +66,6 @@ func codexProcessArgs(pid int, args []string, env string) (codexProcess, bool) {
 	return mapCodexDiscoveryProcess(p), ok
 }
 
-func codexDesktopAppGUI(exe string) bool { return codexdiscovery.DesktopAppGUI(exe) }
-
-func isRegularFile(path string) bool { return codexdiscovery.IsRegularFile(path) }
-
 func scanCodexProcesses() []codexProcess {
 	out, _ := scanCodexProcessesChecked()
 	return out
@@ -94,7 +91,7 @@ func scanCodexProcessesChecked() ([]codexProcess, bool) {
 	ok := true
 	// The shared walk of this user's processes (userProcesses: /proc, or macOS's process table), which the Claude scan
 	// took moments ago in steady state (runCodex).
-	if procs, complete, listed := userProcessArgv(false); listed {
+	if procs, complete, listed := hostproc.UserProcessArgv(false); listed {
 		ok = complete
 		for _, pid := range slices.Sorted(maps.Keys(procs)) {
 			args := procs[pid]
@@ -102,7 +99,7 @@ func scanCodexProcessesChecked() ([]codexProcess, bool) {
 			if _, ok := codexProcessArgs(pid, args, ""); !ok {
 				continue
 			}
-			env, err := readProcEnviron(pid)
+			env, err := hostproc.ReadProcEnviron(pid)
 			if err != nil {
 				if !os.IsNotExist(err) { // exited since the walk is fine; unreadable is not
 					ok = false

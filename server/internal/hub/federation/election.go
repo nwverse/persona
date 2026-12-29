@@ -21,7 +21,6 @@ func meshGroupNewer(g, old meshGroup) bool {
 
 // loadGroup reads the group's center from the database (a hub that never had one is its own, term 0).
 func (h *peer) loadGroup(ctx context.Context) {
-	ms := h.Mesh
 	h.groupMu.Lock()
 	defer h.groupMu.Unlock()
 	self := h.hubID()
@@ -29,9 +28,9 @@ func (h *peer) loadGroup(ctx context.Context) {
 	if cs := h.centerStore(); cs != nil {
 		center, term, ok, err := cs.MeshGroup(ctx, self)
 		if err != nil {
-			ms.Mu.Lock()
+			h.mu.Lock()
 			h.groupUnread = true
-			ms.Mu.Unlock()
+			h.mu.Unlock()
 			h.logf("mesh: load the group's center: %v", err)
 			return
 		}
@@ -39,13 +38,11 @@ func (h *peer) loadGroup(ctx context.Context) {
 			g = meshGroup{Center: center, Term: term}
 		}
 	}
-	ms.Mu.Lock()
+	h.mu.Lock()
 	recovered := h.groupUnread
-	if ms.Group != nil {
-		*ms.Group = g
-	}
+	h.group = g
 	h.groupUnread = false
-	ms.Mu.Unlock()
+	h.mu.Unlock()
 	if recovered {
 		h.Host.GroupChanged("", g.Center)
 	} else if g.Center != self {
@@ -53,27 +50,20 @@ func (h *peer) loadGroup(ctx context.Context) {
 	}
 }
 
-func (h *peer) group() meshGroup {
-	ms := h.Mesh
-	ms.Mu.Lock()
-	defer ms.Mu.Unlock()
-	running := ms.Running != nil && *ms.Running
-	if running && h.groupUnread {
+func (h *peer) groupState() meshGroup {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.running && h.groupUnread {
 		return meshGroup{}
 	}
-	var g meshGroup
-	if ms.Group != nil {
-		g = *ms.Group
-	}
-	if !running || g.Center == "" {
+	g := h.group
+	if !h.running || g.Center == "" {
 		g.Center = h.hubID()
 	}
 	return g
 }
 
-func (h *peer) groupUnreadLocked() bool { return h.groupUnread }
-
-func (h *peer) centerID() string { return h.group().Center }
+func (h *peer) centerID() string { return h.groupState().Center }
 
 func (h *peer) isCenter() bool { return h.centerID() == h.hubID() }
 
@@ -89,11 +79,14 @@ func (h *peer) adoptPeerGroup(from *peerLink, proposal meshGroup, why string) bo
 }
 
 func (h *peer) adoptPeerGroupInstance(from *peerLink, proposal meshGroup, proposalInstance, why string) bool {
+	if from != nil && !h.activePeer(from) {
+		return false
+	}
 	peerID := ""
 	if from != nil {
 		peerID = from.HubID
 	}
-	if fence := EvaluateDRFence(h.hubID(), h.Host.DRInstance(), h.group(), h.Host.DRSelfFenced(), peerID, proposal.Center, proposal.Term, proposalInstance); fence.Action() == DRFenceSelfFence {
+	if fence := EvaluateDRFence(h.hubID(), h.Host.DRInstance(), h.groupState(), h.Host.DRSelfFenced(), peerID, proposal.Center, proposal.Term, proposalInstance); fence.Action() == DRFenceSelfFence {
 		h.Host.EnterDRSelfFence(context.Background(), fence.LocalTerm(), fence.ObservedTerm(), fence.ObservedFrom(), fence.Reason())
 		return false
 	}
@@ -107,6 +100,7 @@ func (h *peer) adoptPeerGroupInstance(from *peerLink, proposal meshGroup, propos
 	}
 	_, changed, err := h.changeGroupLocked(proposal.Center, proposal.Term, false, why)
 	if err != nil {
+		h.prunePendingGroupLocked()
 		if meshGroupNewer(proposal, h.pendingGroup) {
 			h.pendingGroup = proposal
 			h.pendingPeer, h.pendingCredential = "", ""
@@ -119,6 +113,19 @@ func (h *peer) adoptPeerGroupInstance(from *peerLink, proposal meshGroup, propos
 	return changed
 }
 
+// prunePendingGroupLocked drops a queued remote election whose sender was unpaired or re-paired.
+// Caller holds h.groupMu.
+func (h *peer) prunePendingGroupLocked() {
+	if h.pendingGroup.Center == "" || h.pendingPeer == "" {
+		return
+	}
+	p, ok := h.pairedWith(h.pendingPeer)
+	if !ok || p.CredentialID != h.pendingCredential {
+		h.pendingGroup = meshGroup{}
+		h.pendingPeer, h.pendingCredential = "", ""
+	}
+}
+
 // setGroup selects a term greater than every term this hub has seen.
 func (h *peer) setGroup(center string, atLeast int64, why string) (meshGroup, error) {
 	h.groupMu.Lock()
@@ -128,7 +135,7 @@ func (h *peer) setGroup(center string, atLeast int64, why string) (meshGroup, er
 }
 
 func (h *peer) selectPairedGroupLocked(center string, term int64, why string) (meshGroup, error) {
-	cur := h.group()
+	cur := h.groupState()
 	g, _, err := h.changeGroupLocked(center, term, true, why)
 	if err != nil {
 		h.pendingLocal = meshGroup{Center: center, Term: term}
@@ -146,7 +153,6 @@ func (h *peer) proposeGroupLocked(cur, g meshGroup, promote bool) (meshGroup, er
 	if h.Host.DRSelfFenced() {
 		return cur, ErrDRSelfFenced
 	}
-	ms := h.Mesh
 	if cur.Center == "" {
 		return cur, errors.New("mesh: group has not been loaded")
 	}
@@ -154,14 +160,13 @@ func (h *peer) proposeGroupLocked(cur, g meshGroup, promote bool) (meshGroup, er
 		return cur, nil
 	}
 	if promote {
-		ms.Mu.Lock()
+		h.prunePendingGroupLocked()
+		h.mu.Lock()
 		g.Term = max(g.Term, cur.Term, h.pendingGroup.Term)
-		if ms.Records != nil {
-			for _, r := range *ms.Records {
-				g.Term = max(g.Term, r.Term)
-			}
+		for _, r := range h.records {
+			g.Term = max(g.Term, r.Term)
 		}
-		ms.Mu.Unlock()
+		h.mu.Unlock()
 		if g.Term == math.MaxInt64 {
 			return cur, errors.New("mesh: group term exhausted")
 		}
@@ -171,7 +176,7 @@ func (h *peer) proposeGroupLocked(cur, g meshGroup, promote bool) (meshGroup, er
 }
 
 func (h *peer) changeGroupLocked(center string, term int64, promote bool, why string) (meshGroup, bool, error) {
-	cur := h.group()
+	cur := h.groupState()
 	g, err := h.proposeGroupLocked(cur, meshGroup{Center: center, Term: term}, promote)
 	if err != nil || g == cur {
 		return cur, false, err
@@ -181,6 +186,10 @@ func (h *peer) changeGroupLocked(center string, term int64, promote bool, why st
 		return g, false, err
 	}
 	h.pendingLocal = meshGroup{}
+	if h.pendingGroup.Center != "" && !meshGroupNewer(h.pendingGroup, durable) {
+		h.pendingGroup = meshGroup{}
+		h.pendingPeer, h.pendingCredential = "", ""
+	}
 	h.installGroup(cur, durable, why)
 	return durable, true, nil
 }
@@ -199,12 +208,9 @@ func (h *peer) persistElection(g meshGroup, promote bool) (meshGroup, error) {
 }
 
 func (h *peer) installGroup(cur, next meshGroup, why string) {
-	ms := h.Mesh
-	ms.Mu.Lock()
-	if ms.Group != nil {
-		*ms.Group = next
-	}
-	ms.Mu.Unlock()
+	h.mu.Lock()
+	h.group = next
+	h.mu.Unlock()
 	if cur != next {
 		h.logf("mesh: the center is now %s, term %d (%s)", h.hubLabel(next.Center), next.Term, why)
 		h.Host.GroupChanged(cur.Center, next.Center)
@@ -239,10 +245,15 @@ func (h *peer) viewReachable(id string) bool {
 
 // Promoting a new center while the current center is unreachable requires confirmation.
 func (h *peer) setCenter(ctx context.Context, target string, confirm bool) (meshGroup, error) {
+	h.groupMu.Lock()
+	defer h.groupMu.Unlock()
 	if h.Host.DRSelfFenced() {
-		return h.group(), ErrDRSelfFenced
+		return h.groupState(), ErrDRSelfFenced
 	}
-	g := h.group()
+	g := h.groupState()
+	if g.Center == "" {
+		return g, fmt.Errorf("%w: mesh: group has not been loaded", errMeshElection)
+	}
 	if target == "" {
 		target = h.hubID()
 	}
@@ -255,9 +266,9 @@ func (h *peer) setCenter(ctx context.Context, target string, confirm bool) (mesh
 	if g.Center != h.hubID() && !h.viewReachable(g.Center) && !confirm {
 		return g, errCenterOffline
 	}
-	next, err := h.setGroup(target, g.Term, "set as center in the admin page")
+	next, _, err := h.changeGroupLocked(target, g.Term, true, "set as center in the admin page")
 	if err != nil {
-		return h.group(), fmt.Errorf("%w: %w", errMeshElection, err)
+		return h.groupState(), fmt.Errorf("%w: %w", errMeshElection, err)
 	}
 	return next, nil
 }
@@ -266,18 +277,21 @@ func (h *peer) leftGroup() {
 	if h.Host.DRSelfFenced() {
 		return
 	}
-	ms := h.Mesh
 	h.groupMu.Lock()
 	defer h.groupMu.Unlock()
-	ms.Mu.Lock()
-	alone := ms.Peers == nil || len(*ms.Peers) == 0
-	ms.Mu.Unlock()
+	h.mu.Lock()
+	alone := len(h.peers) == 0
+	h.mu.Unlock()
 	if !alone {
 		return
 	}
-	cur, remote := h.group(), h.pendingGroup
+	// The sender may have been unpaired or rotated its credential while other
+	// peers remained; drop its queued election before it seeds the self-promotion.
+	h.prunePendingGroupLocked()
+	cur, remote := h.groupState(), h.pendingGroup
 	term := max(remote.Term, h.pendingLocal.Term)
 	h.pendingGroup = meshGroup{}
+	h.pendingPeer, h.pendingCredential = "", ""
 	if cur.Center != h.hubID() || meshGroupNewer(remote, cur) {
 		_, _ = h.selectPairedGroupLocked(h.hubID(), term, "no other hub is paired")
 	} else if h.pendingLocal.Center != h.hubID() {
@@ -292,7 +306,7 @@ func (h *peer) retryGroup() {
 		return
 	}
 	if local := h.pendingLocal; local.Center != "" {
-		cur := h.group()
+		cur := h.groupState()
 		if cur.Center == "" {
 			return
 		}
@@ -307,18 +321,13 @@ func (h *peer) retryGroup() {
 		h.pendingLocal = meshGroup{}
 		h.installGroup(cur, durable, "retrying pairing election")
 	}
+	h.prunePendingGroupLocked()
 	g := h.pendingGroup
 	if g.Center == "" {
 		return
 	}
-	if h.pendingPeer != "" {
-		p, ok := h.pairedWith(h.pendingPeer)
-		if !ok || p.CredentialID != h.pendingCredential {
-			h.pendingGroup = meshGroup{}
-			return
-		}
-	}
 	if _, _, err := h.changeGroupLocked(g.Center, g.Term, false, "retrying a remote election"); err == nil {
 		h.pendingGroup = meshGroup{}
+		h.pendingPeer, h.pendingCredential = "", ""
 	}
 }

@@ -17,6 +17,7 @@ func managerFields() []managerField {
 		{name: "task_detail_tabs", feature: featurechannel.FeatureTaskDetailTabs()},
 		{name: "rpg_role_icons", feature: featurechannel.FeatureRPGRoleIcons()},
 		{name: "main_context_menu", feature: featurechannel.FeatureMainContextMenu()},
+		{name: "main_tray_exclude_directions", feature: featurechannel.FeatureMainTrayExcludeDirections()},
 		{name: "health_main_chat", feature: featurechannel.FeatureHealthMainChat()},
 		{name: "timeline_highlights", feature: featurechannel.FeatureTimelineHighlights()},
 		{name: "agents_highlights", feature: featurechannel.FeatureAgentsHighlights()},
@@ -25,7 +26,6 @@ func managerFields() []managerField {
 		{name: "worktree_build_cache", feature: featurechannel.FeatureWorktreeBuildCache()},
 		{name: "readable_work_rows", feature: featurechannel.FeatureReadableWorkRows()},
 		{name: "covered_by_task", feature: featurechannel.FeatureCoveredByTask()},
-		{name: "health_strength_atlas", feature: featurechannel.FeatureHealthStrengthAtlas()},
 		{name: "intelligent_ui_v1", feature: featurechannel.FeatureIntelligentUIV1()},
 		{name: "visual_answers_lane2b", feature: featurechannel.FeatureVisualAnswersLane2B()},
 		{name: "kb_topic_tree", feature: featurechannel.FeatureKBTopicTree()},
@@ -51,8 +51,6 @@ func deviceFeatures() []featurechannel.Feature {
 	return []featurechannel.Feature{
 		featurechannel.FeatureTerminalLocalOutput(),
 		featurechannel.FeatureGraphNarrow(),
-		featurechannel.FeatureHealthWorkspace(),
-		featurechannel.FeatureHealthDashboard(),
 		featurechannel.FeatureTerminalNativeVT(),
 		featurechannel.FeatureMeetingEchoWithSpeaker(),
 	}
@@ -63,8 +61,6 @@ func deviceFeatures() []featurechannel.Feature {
 func moduleNeeds() []moduleNeed {
 	return []moduleNeed{
 		{feature: featurechannel.FeatureHealthMainChat(), module: featurechannel.ModuleHealth()},
-		{feature: featurechannel.FeatureHealthStrengthAtlas(), module: featurechannel.ModuleHealth()},
-		{feature: featurechannel.FeatureHealthDashboard(), module: featurechannel.ModuleHealth()},
 	}
 }
 

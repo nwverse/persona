@@ -45,14 +45,14 @@ func (s *Service) supervisionInstructions(ctx context.Context, machine, id strin
 
 func (s *Service) putSupervisionInstructions(ctx context.Context, machine, id string, p map[string]any) error {
 	cfg := s.settings(ctx)
-	if err := s.supervisionPolicyOf().PutInstructions(ctx, machine, id, p, cfg.CodeMode, string(cfg.CodeModeLevel)); err != nil {
+	if err := s.supervisionPolicyOf().PutInstructions(ctx, machine, id, p, nil, string(cfg.Tools.CodeMode())); err != nil {
 		return err
 	}
 	return s.startingAssistants.Profiles().ApplySendParams(ctx, s.store(), s.canonical(machine), id, p,
 		s.nodeAnnounced(machine, nodeproto.AssistantSystemPrompt), s.sameMachine, s.queryStartOpStatus)
 }
 
-func (s *Service) toneSessionBlock(ctx context.Context, machine, id string, p map[string]any, placed bool) (block, owner string, carries bool) {
+func (s *Service) toneSessionBlock(ctx context.Context, machine, id string, p map[string]any, placed bool) (block, owner string, carries, ownerCleared bool) {
 	return s.supervisionPolicyOf().ToneSessionBlock(ctx, machine, id, p, placed)
 }
 
@@ -69,11 +69,9 @@ type supervisionPolicyHost struct{ s *Service }
 func (h *supervisionPolicyHost) Session(ctx context.Context, machine, id string) (proto.Session, bool) {
 	return h.s.session(ctx, machine, id)
 }
-
 func (h *supervisionPolicyHost) Settings(ctx context.Context) supervisionpolicy.Settings {
 	return h.s.settings(ctx)
 }
-
 func (h *supervisionPolicyHost) SupervisionRoleOf(ctx context.Context, id string) supervisionrole.Role {
 	return h.s.supervisionRoleOf(ctx, id)
 }
@@ -112,22 +110,24 @@ func (h *supervisionPolicyHost) GuestOf(ctx context.Context, machine, session st
 	return guest, err
 }
 
-func (h *supervisionPolicyHost) AgentCallTarget(ctx context.Context, cm, cs, m, sid string) (supervisionpolicy.AgentCallTarget, bool) {
+func (h *supervisionPolicyHost) AgentCallTarget(ctx context.Context, cm, cs, m, sid string) (supervisionpolicy.AgentCallTarget, bool, error) {
+	if err := h.s.ensureTodosLoaded(ctx); err != nil {
+		return supervisionpolicy.AgentCallTarget{}, false, err
+	}
 	am, c, err := h.s.findAgentFor(ctx, cm, cs, m, sid, custody.ActionRead())
 	if err != nil {
-		return supervisionpolicy.AgentCallTarget{}, false
+		return supervisionpolicy.AgentCallTarget{}, false, nil
 	}
 	t, open := h.s.openTodoOfAgent(am.ID, c.SessionID)
 	if !open {
 		t, open = h.s.closedTodoOfAgent(am.ID, c.SessionID) // its bool means "found"; Open below reads the ledger
 	}
 	if !open {
-		return supervisionpolicy.AgentCallTarget{}, false
+		return supervisionpolicy.AgentCallTarget{}, false, nil
 	}
 	up, _ := h.s.supervisorAboveTask(ctx, t)
-	return supervisionpolicy.NewAgentCallTarget(am.ID, c.SessionID, supervisionpolicy.NewAgentTask(t.ID, t.DoneAt == nil, t.Supervision != nil, supervisorOf(t)), h.s.isMainOn(ctx, cm, cs), h.s.backgroundSupervises(ctx, cs, t), h.s.governsSpaceTask(ctx, cs, t), up), true
+	return supervisionpolicy.NewAgentCallTarget(am.ID, c.SessionID, supervisionpolicy.NewAgentTask(t.ID, t.DoneAt == nil, t.Supervision != nil, supervisorOf(t)), h.s.isMainOn(ctx, cm, cs), h.s.backgroundSupervises(ctx, cs, t), h.s.governsSpaceTask(ctx, cs, t), up), true, nil
 }
-
 func (h *supervisionPolicyHost) LeadIdle(c proto.Session, known bool) bool { return leadIdle(c, known) }
 
 func (h *supervisionPolicyHost) RecordSupervisionRole(ctx context.Context, machine, id string, role supervisionrole.Role) error {
@@ -170,6 +170,6 @@ func (h *supervisionPolicyHost) ToneRevision(ctx context.Context) assistantwire.
 	return h.s.tonecards().Revision(ctx)
 }
 
-func (h *supervisionPolicyHost) ToneBlock(ctx context.Context, v tonecards.Session) (block, owner string, carries bool) {
-	return h.s.tonecards().SessionBlock(ctx, v)
+func (h *supervisionPolicyHost) ToneBlock(ctx context.Context, v tonecards.Session) (block, owner string, carries, ownerCleared bool) {
+	return h.s.tonecards().SessionBlockCleared(ctx, v)
 }

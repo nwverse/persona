@@ -73,6 +73,28 @@ func (c *Component) CategoryState(ctx context.Context, sid string) (cats []strin
 	return c.CategoryStateIn(ctx, sid, space, known)
 }
 
+// PendingClear limits reuse to turns still awaiting classification.
+func (c *Component) PendingClear(ctx context.Context, sid string) bool {
+	return c.host.Waiting().Has(sid) && c.ConfirmedClear(ctx, sid)
+}
+
+// ConfirmedClear requires an explicit completed classification in the main
+// space. An empty normalized list alone can also mean no history, a removed
+// category or an unknown category. Recheck after recall in case tagging settled.
+func (c *Component) ConfirmedClear(ctx context.Context, sid string) bool {
+	if _, ok := c.host.Store().(CategoryStore); !ok || sid == "" {
+		return false
+	}
+	if space, known := c.host.ConversationSpace(ctx, sid); !known || space != "" {
+		return false
+	}
+	if floor, ok := c.host.TrackFloor(ctx, ""); !ok || len(floor) > 0 {
+		return false
+	}
+	rows, err := c.rows(ctx, sid)
+	return err == nil && len(rows) == 1 && rows[0].Category == NoneTagged && rows[0].By == ByModel && !rows[0].RemovedByUser
+}
+
 // CategoryStateIn is CategoryState of conversation sid of track space, known telling whether its track is.
 func (c *Component) CategoryStateIn(ctx context.Context, sid, space string, known bool) (cats []string, tagged, ok bool) {
 	floor, registered := c.host.TrackFloor(ctx, space)
@@ -415,4 +437,31 @@ func (c *Component) KBWriteTag(ctx context.Context, text, sid, space string, bud
 	}
 	out, _ := c.normalize(append(stateCats, cats...))
 	return out, true, nil
+}
+
+// MainQueryScreen checks only the text that would leave for the memory
+// provider. A long-lived main conversation accumulates categories across
+// unrelated turns. Never clear those tags or use them to classify this text.
+// The caller has already verified a known topic and the main space.
+func (c *Component) MainQueryScreen(history []string, enabled bool) func(context.Context, string) bool {
+	if len(history) == 0 {
+		return nil
+	}
+	return func(ctx context.Context, query string) bool {
+		if !enabled || ctx.Err() != nil {
+			return false
+		}
+		ctx, cancel := context.WithTimeout(ctx, 1100*time.Millisecond)
+		defer cancel()
+		m := c.host.Models()
+		b, err := m.ResolveModel(ctx, models.PurposeInfoTag)
+		if err != nil {
+			return false
+		}
+		cfg, err := m.ApiConfig(ctx, b)
+		if err != nil || !cfg.Configured() || cfg.RunLauncher != "" {
+			return false
+		}
+		return infotagcap.ExplicitlyUncategorized(ctx, m.PurposeModel(models.PurposeInfoTag), query)
+	}
 }

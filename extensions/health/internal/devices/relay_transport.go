@@ -389,32 +389,40 @@ func (t *RelayTransport) read(ctx context.Context, op string, q Query, target an
 }
 
 func setPageCommon(target any, deviceID string, start, end time.Time, head relayPageHead) {
+	// A forward page requires a non-empty continuation cursor. A phone that
+	// reports has_more without one is inconsistent; normalize to the final
+	// page so the UI never renders a Next action that silently restarts.
+	hasMore := head.HasMore && head.NextCursor != ""
+	nextCursor := head.NextCursor
+	if !hasMore {
+		nextCursor = ""
+	}
 	switch page := target.(type) {
 	case *Page[Summary]:
 		page.Version, page.DeviceID, page.Availability = ProtocolVersion, deviceID, AvailabilityReady
-		page.Start, page.End, page.NextCursor = start, end, head.NextCursor
-		page.HasMore, page.Source, page.SnapshotAt = head.HasMore, head.Source, head.SnapshotAt
+		page.Start, page.End, page.NextCursor = start, end, nextCursor
+		page.HasMore, page.Source, page.SnapshotAt = hasMore, head.Source, head.SnapshotAt
 		if page.Items == nil {
 			page.Items = []Summary{}
 		}
 	case *Page[Record]:
 		page.Version, page.DeviceID, page.Availability = ProtocolVersion, deviceID, AvailabilityReady
-		page.Start, page.End, page.NextCursor = start, end, head.NextCursor
-		page.HasMore, page.Source, page.SnapshotAt = head.HasMore, head.Source, head.SnapshotAt
+		page.Start, page.End, page.NextCursor = start, end, nextCursor
+		page.HasMore, page.Source, page.SnapshotAt = hasMore, head.Source, head.SnapshotAt
 		if page.Items == nil {
 			page.Items = []Record{}
 		}
 	case *Page[Change]:
 		page.Version, page.DeviceID, page.Availability = ProtocolVersion, deviceID, AvailabilityReady
-		page.Start, page.End, page.NextCursor = start, end, head.NextCursor
-		page.HasMore, page.Source, page.SnapshotAt = head.HasMore, head.Source, head.SnapshotAt
+		page.Start, page.End, page.NextCursor = start, end, nextCursor
+		page.HasMore, page.Source, page.SnapshotAt = hasMore, head.Source, head.SnapshotAt
 		if page.Items == nil {
 			page.Items = []Change{}
 		}
 	case *Page[WorkoutReport]:
 		page.Version, page.DeviceID, page.Availability = ProtocolVersion, deviceID, AvailabilityReady
-		page.Start, page.End, page.NextCursor = start, end, head.NextCursor
-		page.HasMore, page.Source, page.SnapshotAt = head.HasMore, head.Source, head.SnapshotAt
+		page.Start, page.End, page.NextCursor = start, end, nextCursor
+		page.HasMore, page.Source, page.SnapshotAt = hasMore, head.Source, head.SnapshotAt
 		if page.Items == nil {
 			page.Items = []WorkoutReport{}
 		}
@@ -532,6 +540,9 @@ func (t *RelayTransport) invoke(ctx context.Context, deviceID string, request re
 	if !validRoutingValue(deviceID, 128) {
 		return nil, ErrNoDevice
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	payload, err := json.Marshal(request)
 	if err != nil {
 		return nil, err
@@ -550,13 +561,7 @@ func (t *RelayTransport) invoke(ctx context.Context, deviceID string, request re
 			timeoutMS = max(1, int(remaining/time.Millisecond))
 		}
 	}
-	callCtx := ctx
-	cancelTimeout := func() {}
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		callCtx, cancel = context.WithTimeout(ctx, timeout)
-		cancelTimeout = cancel
-	}
+	callCtx, cancelTimeout := context.WithTimeout(ctx, timeout)
 	defer cancelTimeout()
 
 	params := wire.DeviceRelayCallParams{

@@ -14,6 +14,16 @@ import (
 )
 
 const referenceOnly = "reference-only"
+const summaryOff = "off"
+
+func validateSummaryPolicy(policy string) error {
+	switch policy {
+	case "", "auto", summaryOff:
+		return nil
+	default:
+		return fmt.Errorf("%w: summary_policy must be auto or off", ErrInvalidProjectSource)
+	}
+}
 
 // ErrReferenceOnly reports that a project only accepts pointers and routing metadata.
 var ErrReferenceOnly = errors.New("project is reference-only")
@@ -22,6 +32,7 @@ var ErrReferenceOnly = errors.New("project is reference-only")
 var ErrInvalidProjectSource = errors.New("invalid project source setting")
 
 func (p *Project) referenceOnly() bool { return p.Mode == referenceOnly }
+func (p *Project) summaryOff() bool    { return p.SummaryPolicy == summaryOff }
 
 // checkProjectDetailWrite runs under metaMu, so the write and a policy change cannot pass each other.
 func (s *Store) checkProjectDetailWrite(slug, field string) error {
@@ -63,9 +74,9 @@ func canonicalSourceURL(raw string) (id, link string) {
 // projectSourceUpdate validates a policy change before any link, file or lock can be written.
 // The caller holds applyMu, as do other user and extension updates.
 func (e *Engine) projectSourceUpdate(id string, u *UserUpdate) error {
-	if u.ProjectMode != nil || u.SourceURLs != nil {
+	if u.ProjectMode != nil || u.SummaryPolicy != nil || u.SourceURLs != nil {
 		if u.MergeInto != "" {
-			return fmt.Errorf("%w: set project_mode or source_urls separately from merge_into", ErrInvalidProjectSource)
+			return fmt.Errorf("%w: set project_mode, summary_policy or source_urls separately from merge_into", ErrInvalidProjectSource)
 		}
 	}
 	if u.ProjectMode != nil && *u.ProjectMode != referenceOnly && *u.ProjectMode != "full" {
@@ -139,8 +150,12 @@ func (e *Engine) freshSourceCatalog() map[string]kbwire.ProjectSource {
 }
 
 func (e *Engine) buildSourceCatalog() map[string]kbwire.ProjectSource {
+	return sourceCatalogFrom(e.Store.allChatSourceFacts())
+}
+
+func sourceCatalogFrom(chats []chatFacts) map[string]kbwire.ProjectSource {
 	out := map[string]kbwire.ProjectSource{}
-	for _, c := range e.Store.allChatSourceFacts() {
+	for _, c := range chats {
 		id, link := canonicalSourceURL(c.sourceURL)
 		if id == "" {
 			continue
@@ -179,6 +194,13 @@ func chatFactsProjectSource(c chatFacts, id, link string) kbwire.ProjectSource {
 }
 
 func (e *Engine) projectSources(p *Project, catalog func() map[string]kbwire.ProjectSource) []kbwire.ProjectSource {
+	return resolveProjectSources(p, catalog, e.Store.chatFacts, func(kind, id string) (*Item, bool) {
+		item, ok, _ := e.Store.itemMetadata(context.Background(), kind, id)
+		return item, ok
+	})
+}
+
+func resolveProjectSources(p *Project, catalog func() map[string]kbwire.ProjectSource, chat func(string) (chatFacts, bool), itemByID func(string, string) (*Item, bool)) []kbwire.ProjectSource {
 	var out []kbwire.ProjectSource
 	at := map[string]int{}
 	add := func(source kbwire.ProjectSource, ref string) {
@@ -209,7 +231,7 @@ func (e *Engine) projectSources(p *Project, catalog func() map[string]kbwire.Pro
 		}
 	}
 	for _, cid := range p.Chats {
-		if c, ok := e.Store.chatFacts(cid); ok {
+		if c, ok := chat(cid); ok {
 			ref := KindChat + "/" + c.id
 			id, link := canonicalSourceURL(c.sourceURL)
 			if id == "" {
@@ -220,7 +242,7 @@ func (e *Engine) projectSources(p *Project, catalog func() map[string]kbwire.Pro
 	}
 	for _, ref := range p.Items {
 		if kind, id, ok := strings.Cut(ref, "/"); ok && slices.Contains([]string{KindDoc, KindMeeting, KindEvent}, kind) {
-			if item, ok, _ := e.Store.itemMetadata(context.Background(), kind, id); ok {
+			if item, ok := itemByID(kind, id); ok {
 				if item.MetadataOnly() {
 					continue
 				}

@@ -36,6 +36,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 
 	"github.com/nwverse/persona/server/internal/transcript"
+	"github.com/nwverse/persona/server/internal/transcript/diskindex"
 )
 
 const (
@@ -119,6 +120,7 @@ type cursorTitleEntry struct {
 }
 
 type cursorSnapshot struct {
+	info    os.FileInfo
 	path    string
 	mtime   time.Time
 	size    int64
@@ -453,9 +455,15 @@ func cursorSlugVariants(name string) []string {
 	return []string{base}
 }
 
+const maxCursorSlugSearchSteps = 256
+
 // resolveCursorProjectCwd maps a Cursor/Grok projects/<slug> folder name back to an existing absolute
 // directory on disk, or "" when no directory matches the full slug.
 func resolveCursorProjectCwd(slug string) string {
+	return resolveCursorProjectCwdFrom(string(filepath.Separator), slug)
+}
+
+func resolveCursorProjectCwdFrom(root, slug string) string {
 	rest := strings.TrimLeft(slug, "-")
 	if rest == "" {
 		return ""
@@ -470,35 +478,73 @@ func resolveCursorProjectCwd(slug string) string {
 	if allDigits {
 		return ""
 	}
-	cur := string(filepath.Separator)
-	for rest != "" {
-		matched := ""
-		matchedLen := 0
-		for _, name := range cursorDirs(cur) {
+	steps := 0
+	var walk func(cur, rem string) string
+	walk = func(cur, rem string) string {
+		if rem == "" {
+			if cur == root {
+				return ""
+			}
+			return cur
+		}
+		if steps >= maxCursorSlugSearchSteps {
+			return ""
+		}
+		steps++
+		entries, err := os.ReadDir(cur)
+		if err != nil {
+			return ""
+		}
+		type match struct {
+			name    string
+			nextRem string
+			encLen  int
+		}
+		var matches []match
+		for _, e := range entries {
+			isDir := e.IsDir()
+			isSymlink := !isDir && e.Type()&os.ModeSymlink != 0
+			if !isDir && !isSymlink {
+				continue
+			}
+			name := e.Name()
+			var entryMatches []match
 			for _, encoded := range cursorSlugVariants(name) {
 				if encoded == "" {
 					continue
 				}
-				if (rest == encoded || strings.HasPrefix(rest, encoded+"-")) && len(encoded) > matchedLen {
-					matched = name
-					matchedLen = len(encoded)
+				switch {
+				case rem == encoded:
+					entryMatches = append(entryMatches, match{name: name, nextRem: "", encLen: len(encoded)})
+				case strings.HasPrefix(rem, encoded+"-"):
+					entryMatches = append(entryMatches, match{name: name, nextRem: rem[len(encoded)+1:], encLen: len(encoded)})
 				}
 			}
+			if len(entryMatches) == 0 {
+				continue
+			}
+			if isSymlink {
+				info, serr := os.Stat(filepath.Join(cur, name))
+				if serr != nil || !info.IsDir() {
+					continue
+				}
+			}
+			matches = append(matches, entryMatches...)
 		}
-		if matched == "" {
-			return ""
+		sort.Slice(matches, func(i, j int) bool {
+			if matches[i].encLen != matches[j].encLen {
+				return matches[i].encLen > matches[j].encLen
+			}
+			return matches[i].name < matches[j].name
+		})
+		for _, m := range matches {
+			if got := walk(filepath.Join(cur, m.name), m.nextRem); got != "" {
+				return got
+			}
 		}
-		cur = filepath.Join(cur, matched)
-		if len(rest) == matchedLen {
-			rest = ""
-		} else {
-			rest = rest[matchedLen+1:]
-		}
-	}
-	if cur == string(filepath.Separator) {
 		return ""
 	}
-	return cur
+	return walk(root, rest)
 }
 
 // cursorTranscriptTitle is the first user prompt in the transcript's head, without Cursor's envelope.
@@ -702,7 +748,9 @@ func readCursorSnapshot(id, path string, prev *cursorSnapshot) (*cursorSnapshot,
 	if st.Size() > cursorTranscriptMax {
 		return nil, &rpc.Error{Code: "transcript_too_large", Message: "Cursor CLI transcript exceeds the supported read size"}
 	}
-	if prev != nil && prev.path == path && prev.size == st.Size() && prev.mtime.Equal(st.ModTime()) {
+	sameFile := prev != nil && prev.path == path && prev.info != nil && os.SameFile(prev.info, st)
+	if sameFile && prev.size == st.Size() && prev.mtime.Equal(st.ModTime()) &&
+		diskindex.FileChangeTime(prev.info).Equal(diskindex.FileChangeTime(st)) {
 		return prev, nil
 	}
 	data, err := io.ReadAll(io.LimitReader(f, cursorTranscriptMax+1))
@@ -710,8 +758,8 @@ func readCursorSnapshot(id, path string, prev *cursorSnapshot) (*cursorSnapshot,
 		return nil, err
 	}
 	data = data[:bytes.LastIndexByte(data, '\n')+1]
-	same := prev != nil && prev.path == path && len(data) >= prev.length && cursorDigest(data[:prev.length]) == prev.digest
-	s := &cursorSnapshot{path: path, mtime: st.ModTime(), size: st.Size(), length: len(data), digest: cursorDigest(data)}
+	same := sameFile && st.Size() > prev.size && len(data) >= prev.length && cursorDigest(data[:prev.length]) == prev.digest
+	s := &cursorSnapshot{info: st, path: path, mtime: st.ModTime(), size: st.Size(), length: len(data), digest: cursorDigest(data)}
 	content := data
 	if same {
 		content = data[prev.length:]
@@ -727,6 +775,7 @@ func readCursorSnapshot(id, path string, prev *cursorSnapshot) (*cursorSnapshot,
 			s.history += "-" + hex.EncodeToString(s.digest[:])[:12]
 		}
 	}
+	generation := proto.InputGeneration(diskindex.InputGeneration(st, s.digest[:]))
 	fallback := st.ModTime().UTC()
 	lines := bytes.Split(content, []byte{'\n'})
 	lines = lines[:len(lines)-1] // the empty piece after the last newline
@@ -751,6 +800,9 @@ func readCursorSnapshot(id, path string, prev *cursorSnapshot) (*cursorSnapshot,
 				}
 			}
 			it := proto.Item{ID: fmt.Sprintf("%d#%d", s.toSeq, i), Seq: s.toSeq, TS: ts, Role: rec.Role, Kind: "text", Text: text}
+			if it.Role == "user" {
+				it.InputGeneration = generation
+			}
 			if part.Type == "tool_use" {
 				it.Kind, it.Text, it.ToolName, it.ToolInput = "tool_use", "", cursorToolName(part.Name), cursorToolInput(part.Input)
 			}

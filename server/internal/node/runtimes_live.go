@@ -9,14 +9,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-const (
-	maxRuntimeLiveVerbRunes       = runtimereg.MaxLiveVerbRunes
-	maxRuntimeLiveRetryErrorRunes = runtimereg.MaxLiveRetryErrorRunes
-	// liveAtMillis formats timestamps with millisecond precision so Web token-rate
-	// measuring uses the runtime's generation clock even when nanoseconds happen to be 0.
-	liveAtMillis = runtimereg.LiveAtMillis
-)
-
 // runtimeLiveEntry tracks the last live status pushed to the hub for a watched runtime session.
 type runtimeLiveEntry struct {
 	host *runtimeConn
@@ -36,14 +28,10 @@ func (n *Node) runtimeLiveEvent(h *runtimeConn, params json.RawMessage) {
 	if !n.runtimes.owns(h, p.SessionID) || n.livePane(p.SessionID) != "" {
 		return
 	}
-	sanitized := sanitizeRuntimeLive(p.Live, time.Now())
+	sanitized := runtimereg.SanitizeLive(p.Live, time.Now())
 	if out, send := n.runtimes.setLive(h, p.SessionID, sanitized); send {
 		n.pushLive(p.SessionID, out)
 	}
-}
-
-func sanitizeRuntimeLive(in *proto.SessionLive, now time.Time) *proto.SessionLive {
-	return runtimereg.SanitizeLive(in, now)
 }
 
 // setLive records a runtime's live status for a watched working session and reports whether the hub should be notified.

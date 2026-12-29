@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
 
@@ -23,8 +23,87 @@ function atRule(css, prelude) {
 }
 
 function declarations(css, selector) {
-  return css.split("}").map((rule) => rule.split("{")).filter((parts) => parts.length > 1 && parts.at(-2).trim() === selector)
+  return css.split("}").map((rule) => rule.split("{")).filter((parts) => parts.length > 1 && (
+    parts.at(-2).trim() === selector || parts.at(-2).split(",").some((s) => s.trim() === selector)))
     .map((parts) => parts.at(-1)).join(";");
+}
+
+test("the site ships only the smaller WOFF2 version of Persona Serif", async () => {
+  const site = new URL("./", import.meta.url);
+  const fontPath = "public/fonts/persona-serif.woff2";
+  const font = await readFile(new URL(fontPath, site));
+  assert.equal(font.toString("ascii", 0, 4), "wOF2");
+  assert.equal(font.readUInt32BE(8), font.length, "declared WOFF2 length");
+  assert.ok(font.length < 40_188);
+  await assert.rejects(readFile(new URL(fontPath.replace(".woff2", ".woff"), site)), { code: "ENOENT" });
+  for (const path of await readdir(site, { recursive: true })) {
+    if (/\.(?:html|css|js|mjs|jsonc|md)$/.test(path) || path.endsWith("_headers")) {
+      assert.doesNotMatch(await readFile(new URL(path, site), "utf8"), /persona-serif\.woff\b/, path);
+    }
+  }
+});
+
+function checkTypography(css, counters = []) {
+  function check(selectors, property, value) {
+    for (const selector of selectors) {
+      const values = declarations(css, selector).split(";").map((d) => d.split(":").map((part) => part.trim()));
+      assert.equal(values.findLast(([key]) => key === property)?.[1], value, selector + " " + property);
+    }
+  }
+  check(["h1", "h2", "h3"], "text-wrap", "balance");
+  check(["p", ".lede", ".sec-lede", ".cta-note"], "text-wrap", "pretty");
+  check(["code"], "font-size", "0.875em");
+  check(["pre code"], "font-size", "inherit");
+  for (const [, list, body] of css.matchAll(/([^{}]+)\{([^{}]+)\}/g)) {
+    if (list.trim() !== "pre code" && /\bcode\b/.test(list) && body.includes("font-size")) {
+      assert.match(body, /font-size:\s*0\.875em\b/, list.trim());
+    }
+  }
+  check(counters, "font-variant-numeric", "tabular-nums");
+}
+
+test("legal and error pages share heading, prose and code styles", async () => {
+  checkTypography(await readFile(new URL("./public/style.css", import.meta.url), "utf8"));
+});
+
+const counters = {
+  "index.html": [".top nav a.ver", ".status", "#badge", ".timeline time", ".steps li::before", ".dl-btn small"],
+  "releases/index.html": [".tk-ver", ".tk-stats dd", ".rel-ver", ".rel-meta", ".dl .r", ".file small"],
+  "extensions/index.html": [".stats b", ".chip small", ".result", ".rank", ".dl", ".facts b"],
+};
+
+for (const [path, readouts] of Object.entries(counters)) {
+  for (const page of [path, "en/" + path]) {
+    test(`${page}: font preload, fallback metrics and typography`, async () => {
+      const html = await readFile(new URL(`./public/${page}`, import.meta.url), "utf8");
+      const css = stylesheet(html);
+      const preload = /<link rel="preload" href="\/fonts\/persona-serif\.woff2" as="font" type="font\/woff2" crossorigin>/;
+      if (page.startsWith("en/")) assert.doesNotMatch(html, preload);
+      else assert.match(html, preload);
+      const faces = [...css.matchAll(/@font-face\s*\{([^}]+)\}/g)].map((match) => match[1]);
+      const serif = faces.find((face) => face.includes('font-family:"Persona Serif"'));
+      assert.match(serif, /src:url\(\/fonts\/persona-serif\.woff2\) format\("woff2"\)/);
+      // The adjusted ascent and descent should reproduce the web font's hhea metrics.
+      for (const [variable, family, ascent, descent] of [
+        ["serif", "Persona Serif", 1151, 286],
+        ["mono", "JetBrains Mono", 1020, 300],
+        ["mark", "Unbounded", 995, 245],
+      ]) {
+        const fallback = family + " Fallback";
+        assert.ok(css.includes(`--${variable}:"${family}","${fallback}",`));
+        const face = faces.find((rule) => rule.includes(`font-family:"${fallback}"`));
+        assert.match(face, /src:local\("[^"]+"\)/);
+        const percent = (key) => Number(face.match(new RegExp(key + ":([0-9.]+)%"))?.[1]) / 100;
+        const scale = percent("size-adjust");
+        assert.equal(Math.round(scale * 1000), variable === "mark" ? 1346 : 1000);
+        assert.equal(Math.round(1000 * scale * percent("ascent-override")), ascent);
+        assert.equal(Math.round(1000 * scale * percent("descent-override")), descent);
+        assert.equal(percent("line-gap-override"), 0);
+      }
+      if (path === "index.html") assert.match(html, /<h1><span class="clause">.*<br><span class="clause">/);
+      checkTypography(css, readouts);
+    });
+  }
 }
 
 for (const page of ["index.html", "en/index.html"]) {

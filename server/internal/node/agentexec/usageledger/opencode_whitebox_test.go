@@ -22,8 +22,6 @@ type ledgerOpencodeEnv struct {
 	db     string
 }
 
-func (e ledgerOpencodeEnv) DBPath() string { return e.db }
-
 func (e ledgerOpencodeEnv) SQL(ctx context.Context, query string, into any) error {
 	return sqlitecli.ReadJSON(ctx, e.sqlite, e.db, nil, into, query)
 }
@@ -72,7 +70,7 @@ func TestUsageOpencode(t *testing.T) {
 		step("msg_2", now, false, 7, 0, 0), // under way
 		`INSERT INTO session_message VALUES ('msg_u', 'ses_1', 'user', 1, `+fmt.Sprint(ms(now))+`, 0, '{}')`)
 	ctx, cutoff := context.Background(), now.Add(-Window)
-	q := NewOpencodeQuery()
+	q := NewOpencodeQuery(db)
 	recs := q.Poll(ctx, env, cutoff)
 	if len(recs) != 1 || recs[0].Key != "opencode:msg_1" || recs[0].Output != 25 || recs[0].CacheRead != 100 || recs[0].Session != "ses_1" {
 		t.Fatalf("first poll = %+v", recs)
@@ -93,7 +91,7 @@ func TestUsageOpencode(t *testing.T) {
 	// Through the meter: the session's launcher, the agent.
 	m := NewLiveMeter()
 	m.LauncherOf = func(s string) string { return "launcher-of-" + s }
-	for _, r := range NewOpencodeQuery().Poll(ctx, env, cutoff) {
+	for _, r := range NewOpencodeQuery(db).Poll(ctx, env, cutoff) {
 		m.Add(&File{}, r, cutoff)
 	}
 	var total int64
@@ -112,7 +110,7 @@ func TestUsageOpencode(t *testing.T) {
 		t.Fatalf("dir without a session table = %q", q.Dir("ses_1"))
 	}
 	sql(`CREATE TABLE session (id text PRIMARY KEY, directory text NOT NULL)`, `INSERT INTO session VALUES ('ses_1', '/work/shop')`)
-	withDirs := NewOpencodeQuery()
+	withDirs := NewOpencodeQuery(db)
 	if recs := withDirs.Poll(ctx, env, cutoff); len(recs) != 3 || withDirs.Dir("ses_1") != "/work/shop" {
 		t.Fatalf("poll = %d records, dir %q", len(recs), withDirs.Dir("ses_1"))
 	}
@@ -126,7 +124,7 @@ func TestUsageOpencode(t *testing.T) {
 	}
 	// No database: nothing, quietly.
 	missing := ledgerOpencodeEnv{sqlite: sqlite, db: filepath.Join(t.TempDir(), "none.db")}
-	if recs := NewOpencodeQuery().Poll(ctx, missing, cutoff); recs != nil || !NewOpencodeQuery().First(ctx, missing).IsZero() {
+	if recs := NewOpencodeQuery(missing.db).Poll(ctx, missing, cutoff); recs != nil || !NewOpencodeQuery(missing.db).First(ctx, missing).IsZero() {
 		t.Fatalf("without a database = %+v", recs)
 	}
 }
@@ -137,7 +135,6 @@ type fakeOpencodeEnv struct {
 	sqlFn func(ctx context.Context, query string, into any) error
 }
 
-func (e *fakeOpencodeEnv) DBPath() string { return e.db }
 func (e *fakeOpencodeEnv) SQL(ctx context.Context, query string, into any) error {
 	return e.sqlFn(ctx, query, into)
 }
@@ -235,7 +232,7 @@ func TestUsageOpencodeStateMachine(t *testing.T) {
 	}
 
 	ctx, cutoff := context.Background(), now.Add(-Window)
-	q := NewOpencodeQuery()
+	q := NewOpencodeQuery(db)
 	recs := q.Poll(ctx, env, cutoff)
 	if len(recs) != 1 || recs[0].Key != "opencode:msg_1" || recs[0].Output != 25 || recs[0].CacheRead != 100 || q.Dir("ses_1") != "/work/shop" {
 		t.Fatalf("first poll = %+v dir=%q", recs, q.Dir("ses_1"))
@@ -270,5 +267,101 @@ func TestUsageOpencodeStateMachine(t *testing.T) {
 	env.stamp = "v4"
 	if recs := q.Poll(ctx, env, cutoff); recs != nil || sqlCalls != callsAfterFail {
 		t.Fatalf("backoff did not suppress immediate retry: calls %d -> %d", callsAfterFail, sqlCalls)
+	}
+}
+
+func TestUsageOpencodeReadDirsRetriesAfterTransientSQLErrorAndNilGuards(t *testing.T) {
+	var nilQ *opencodeQuery
+	if nilQ.Dir("ses_1") != "" {
+		t.Fatal("nil Dir must return empty")
+	}
+	if nilQ.Poll(context.Background(), nil, time.Now()) != nil {
+		t.Fatal("nil Poll must return nil")
+	}
+	if recs, err := nilQ.Between(context.Background(), nil, time.Now().Add(-time.Hour), time.Now()); recs != nil || err != nil {
+		t.Fatalf("nil Between = (%v, %v)", recs, err)
+	}
+	if !nilQ.First(context.Background(), nil).IsZero() {
+		t.Fatal("nil First must return zero time")
+	}
+	qNilEnv := NewOpencodeQuery("")
+	if qNilEnv.Poll(context.Background(), nil, time.Now()) != nil {
+		t.Fatal("Poll(nil env) must return nil")
+	}
+	if recs, err := qNilEnv.Between(context.Background(), nil, time.Now().Add(-time.Hour), time.Now()); recs != nil || err != nil {
+		t.Fatalf("Between(nil env) = (%v, %v)", recs, err)
+	}
+	if !qNilEnv.First(context.Background(), nil).IsZero() {
+		t.Fatal("First(nil env) must return zero time")
+	}
+
+	db := filepath.Join(t.TempDir(), "opencode.db")
+	if err := os.WriteFile(db, []byte("stub"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Truncate(time.Second)
+	ms := now.UnixMilli()
+	completed := ms + 500
+	dirFail := true
+	env := &fakeOpencodeEnv{
+		db:    db,
+		stamp: "v1",
+		sqlFn: func(_ context.Context, query string, into any) error {
+			switch {
+			case strings.Contains(query, "FROM session WHERE"), strings.Contains(query, "FROM session_v2 WHERE"):
+				if dirFail {
+					return os.ErrDeadlineExceeded
+				}
+				rows := into.(*[]struct {
+					ID        string `json:"id"`
+					Directory string `json:"directory"`
+				})
+				*rows = append(*rows, struct {
+					ID        string `json:"id"`
+					Directory string `json:"directory"`
+				}{ID: "ses_retry", Directory: "/work/recovered"})
+				return nil
+			default:
+				rows := into.(*[]opencodeRow)
+				var r opencodeRow
+				r.RowID = 10
+				r.ID = "msg_retry"
+				r.Session = "ses_retry"
+				r.Type = "assistant"
+				r.Created = ms
+				r.Completed = &completed
+				r.Model = "model-o"
+				r.Output = 12
+				*rows = append(*rows, r)
+				return nil
+			}
+		},
+	}
+
+	q := &opencodeQuery{dbPath: db}
+	recs := q.Poll(context.Background(), env, now.Add(-Window))
+	if len(recs) != 1 {
+		t.Fatalf("first poll recs = %+v, want 1", recs)
+	}
+	if got := q.Dir("ses_retry"); got != "" {
+		t.Fatalf("dir after transient SQL failure = %q, want empty", got)
+	}
+
+	// Next lookup after transient SQL error clears must retry and recover the directory.
+	dirFail = false
+	env.stamp = "v2"
+	if _, err := q.Between(context.Background(), env, now.Add(-time.Hour), now.Add(time.Hour)); err != nil {
+		t.Fatalf("Between failed: %v", err)
+	}
+	if got := q.Dir("ses_retry"); got != "/work/recovered" {
+		t.Fatalf("dir after retry = %q, want /work/recovered", got)
+	}
+
+	// Wall-clock backward step leaving RetryAfter beyond max backoff must not stall Poll.
+	q.FailCount = 1
+	q.RetryAfter = time.Now().Add(2 * time.Hour)
+	env.stamp = "v3"
+	if got := q.Poll(context.Background(), env, now.Add(-Window)); len(got) != 1 {
+		t.Fatalf("Poll after backward-clock RetryAfter returned %d recs, want 1", len(got))
 	}
 }

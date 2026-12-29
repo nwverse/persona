@@ -23,14 +23,6 @@ const CodeModeLevelWireKey = "code_mode_level"
 const CodeModeWriteToolsWireKey = "code_mode_write_tools"
 const CodeModePlanToolsWireKey = "code_mode_plan_tools"
 
-// CodeModeEnabled resolves the saved switch: nil (unset) is off, so the feature is
-// upstream-default-off; an explicit true is on.
-func CodeModeEnabled(saved *bool) bool { return saved != nil && *saved }
-
-func CodeModeLevel(level string, legacy *bool) codemode.Level {
-	return codemode.Resolve(level, legacy)
-}
-
 // CodeModeAllowed narrows the projection to an owner assistant on the full tool set:
 // a guest, a restricted tool_set (supervision/desktop/readonly reports) never gets
 // the aggregation surface.
@@ -110,7 +102,7 @@ var builtinReadOnly = map[string]bool{
 	"direction_get": true, "list_agents": true, "search_knowledge": true,
 	// Inbox, mail and meeting reads. meeting_upcoming can start a calendar grant.
 	"inbox_list": true, "inbox_get": true, "inbox_folders": true,
-	"mail_search": true, "mail_read": true, "mail_accounts": true,
+	"mail_search": true, "mail_read": true, "mail_mailboxes": true, "mail_accounts": true,
 	"list_followups": true, "meeting_bookings": true,
 	"meeting_lines": true, "meeting_artifacts": true, "meeting_read_doc": true,
 	"imessage_chats": true, "imessage_read": true, "imessage_search": true,

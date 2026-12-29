@@ -63,7 +63,7 @@ type usageService struct {
 	once sync.Once
 	m    *workspace.Map
 
-	ledger TrashLedger
+	ledger trashLedger
 }
 
 // UsageService is the construction alias for usageService.
@@ -74,9 +74,9 @@ func NewUsageService(host UsageHost) *UsageService {
 	return &usageService{host: host}
 }
 
-// DiskMap builds the usage map on first use with the node's home/data/cache
+// diskMap builds the usage map on first use with the node's home/data/cache
 // configuration.
-func (s *UsageService) DiskMap() *workspace.Map {
+func (s *UsageService) diskMap() *workspace.Map {
 	s.once.Do(func() {
 		var agents []string
 		for _, v := range []string{"CLAUDE_CONFIG_DIR", "CODEX_HOME"} {
@@ -103,7 +103,7 @@ func (s *UsageService) Usage(ctx context.Context, p proto.StorageUsageParams) (p
 	if s.host.Home() == "" {
 		return proto.StorageUsageReport{}, errors.New("no home folder")
 	}
-	r, err := s.DiskMap().Usage(ctx, p)
+	r, err := s.diskMap().Usage(ctx, p)
 	if errors.Is(err, workspace.ErrBadPath) {
 		return r, storageBadRequest("not a folder the map opens")
 	}
@@ -118,7 +118,7 @@ func (s *UsageService) Check(_ context.Context, p proto.StorageCheckParams) (pro
 	if p.Purpose != proto.StoragePurposeTrash && p.Purpose != proto.StoragePurposeOffload {
 		return proto.StorageCheckResult{}, storageBadRequest("purpose is trash or offload")
 	}
-	items := s.DiskMap().Check(p.Paths, p.Purpose)
+	items := s.diskMap().Check(p.Paths, p.Purpose)
 	for i := range items {
 		if items[i].OK && s.host.OffLimitsResolved(items[i].Path) != nil {
 			items[i].OK, items[i].Refusal = false, proto.RefusalPersonaData
@@ -138,7 +138,7 @@ func (s *UsageService) Trash(_ context.Context, p proto.StorageTrashParams) (pro
 	if s.host.Home() == "" {
 		return proto.StorageTrashResult{}, errors.New("no home folder")
 	}
-	m := s.DiskMap()
+	m := s.diskMap()
 	out := proto.StorageTrashResult{DryRun: p.DryRun, Items: []proto.StorageTrashItem{}}
 	out.AvailableBefore = m.Free()
 	var seen []string
@@ -202,7 +202,7 @@ func (s *UsageService) trashOne(m *workspace.Map, path string, dryRun bool, seen
 	}
 	it.Status, it.TrashID = proto.StorageTrashTrashed, proto.StorageTrashID(id)
 	m.Removed(real, it.Bytes)
-	s.ledger.Remember(id, real, it.Bytes)
+	s.ledger.remember(id, real, it.Bytes)
 	return it
 }
 
@@ -224,9 +224,9 @@ func (s *UsageService) Untrash(_ context.Context, p proto.StorageUntrashParams) 
 		if err := s.host.RestoreOne(files, info, t); err != nil {
 			return out, err
 		}
-		if real, bytes, ok := s.ledger.Take(string(raw)); ok {
+		if real, bytes, ok := s.ledger.take(string(raw)); ok {
 			_ = real
-			s.DiskMap().Restored(t.Real, bytes)
+			s.diskMap().Restored(t.Real, bytes)
 		}
 		out.Restored = append(out.Restored, proto.StorageRestoredItem{Path: t.Shown})
 	}
@@ -242,7 +242,7 @@ func (s *UsageService) Purge(_ context.Context, p proto.StoragePurgeParams) (pro
 	if !p.Confirm {
 		return proto.StoragePurgeResult{}, &rpc.Error{Code: proto.CodeConfirmationRequired, Message: "a purge needs confirm"}
 	}
-	m := s.DiskMap()
+	m := s.diskMap()
 	out := proto.StoragePurgeResult{Items: []proto.StoragePurgeItem{}}
 	out.AvailableBefore = m.Free()
 	purged := 0
@@ -267,7 +267,7 @@ func (s *UsageService) PurgeOne(id proto.StorageTrashID) proto.StoragePurgeItem 
 
 // LedgerRemember records an id the usage flow put in the trash.
 func (s *UsageService) LedgerRemember(id, real string, bytes int64) {
-	s.ledger.Remember(id, real, bytes)
+	s.ledger.remember(id, real, bytes)
 }
 
 // purgeOne deletes one trashed item for good: only one this flow put there, under a plain name in the node's own
@@ -291,7 +291,7 @@ func (s *UsageService) purgeOne(id proto.StorageTrashID) proto.StoragePurgeItem 
 		it.Status, it.Error = proto.StoragePurgeFailed, err.Error()
 		return it
 	}
-	if _, _, ok := s.ledger.Take(string(id)); !ok {
+	if _, _, ok := s.ledger.take(string(id)); !ok {
 		return it // not put there by this flow (or before the node restarted): the user empties the trash
 	}
 	at := filepath.Join(files, t.Name)

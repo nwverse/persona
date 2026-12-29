@@ -13,6 +13,7 @@ import (
 const (
 	// AutonomousMaxReworkRounds is assistant.max_rework_rounds when unset (guided: the caller's default, 2).
 	AutonomousMaxReworkRounds = 5
+	DefaultRelayMaxHops       = 3
 	// AutonomousRelayMaxHops is how far a cross-conversation relay may go from the owner's message (guided: 3). The
 	// back-and-forth cap and per-pair, per-sender and once-per-message limits stay as they are.
 	AutonomousRelayMaxHops = 5
@@ -161,6 +162,13 @@ func RelayMaxHops(policy string, base int) int {
 		return max(base, AutonomousRelayMaxHops)
 	}
 	return base
+}
+
+func EffectiveRelayMaxHops(policy string, saved int) int {
+	if settings.ValidRelayMaxHops(saved) {
+		return saved
+	}
+	return RelayMaxHops(policy, DefaultRelayMaxHops)
 }
 
 // SnapshotBudget is the context snapshot budget: AutonomousSnapshotBudget under autonomous, else base.

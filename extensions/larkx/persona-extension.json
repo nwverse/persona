@@ -2,7 +2,7 @@
   "manifest_version": 1,
   "id": "larkx",
   "name": "飞书（LarkAgentX）",
-  "version": "0.11.0",
+  "version": "0.14.2",
   "description": "用 LarkAgentX 以你本人的身份接飞书：扫码登录即可同步现有会话和未读消息，全部历史聊天、实时消息与云文档/Wiki 可进知识库并抓事件进收件箱（支持隐私排除会话、自动表情确认、飞书已读自动结单与实时快照），支持在 Persona 内原生打开飞书文档（docx/wiki/docs）与助手读取文档正文，经手机确认后以你的身份发送、编辑或撤回；支持消息/文档搜索、上下文与完整话题回溯、已读状态查询、在任意会话里以触发前缀（默认 /agent）或 @自己交给助手、按规则授权受信任发送人触发完整助手，以及按人和群设置白名单访客的提问范围、话题和回复模式。走逆向的网页版协议，不是官方接口。",
   "publisher": "nwverse",
   "homepage": "https://github.com/cv-cat/LarkAgentX",
@@ -12,7 +12,7 @@
     "消息"
   ],
   "engines": {
-    "persona": ">=202611250000",
+    "persona": ">=202612281734",
     "plugin_protocol": 1
   },
   "runtime": {
@@ -72,6 +72,10 @@
         ],
         "confirm_always": [
           "larkx_*"
+        ],
+        "local_file_args": [
+          "image",
+          "file"
         ],
         "poll_seconds": 60,
         "kinds": [
@@ -216,7 +220,7 @@
         "type": "array",
         "title": "受信任发送人规则",
         "section": "channel",
-        "description": "按条配置可触发完整 /agent 助手的受信任发送人规则（最多 64 条，默认空列表）：可指定生效范围（指定会话、所有私聊、所有群聊或所有地方）、允许的触发前缀（留空默认仅 /agent；支持填写一个或多个前缀，用逗号、分号、空格或换行分隔）、是否允许仅结构化 @我 触发（默认关闭），以及是否要求触发前缀必须同时结构化 @我 才生效（例如「@我 /agent 任务」）。同一发送人命中当前会话的多条规则取并集生效。注意：这会授予与本人 /agent 相同的完整助手能力（含完整会话上下文、知识库、文档与工具权限），不是 guest_dm_* 隔离访客沙箱，请只授权完全信任的人；未命中受信任规则（或仅 @我 但未开启允许 @我 触发）的非本人私聊消息仍按原有 guest_dm_* 访客流程处理，不受影响。",
+        "description": "按条配置可触发完整 /agent 助手的受信任发送人规则（最多 64 条，默认空列表）：可填写精确发送者 ID 或单字符 *（表示任意非本人人类发送人），并指定生效范围（指定会话、所有私聊、所有群聊或所有地方）、允许的触发前缀（留空默认仅 /agent；支持填写一个或多个前缀，用逗号、分号、空格或换行分隔）、是否允许仅结构化 @我 触发（默认关闭；sender_id 为 * 时禁止开启）、是否要求触发前缀必须同时结构化 @我 才生效（例如「@我 /agent 任务」；sender_id 为 * 时必须开启），以及是否允许机器人发送人触发（默认关闭，仅精确发送者 ID 规则可开启，sender_id 为 * 时不可开启）。同一发送人命中当前会话的多条精确与通配规则取并集生效（同长度前缀竞争时精确发送者优先）。注意：这会授予与本人 /agent 相同的完整助手能力（含完整会话上下文、知识库、文档与工具权限），不是 guest_dm_* 隔离访客沙箱，请谨慎授权；未命中受信任规则（或仅 @我 但未开启允许 @我 触发）的非本人私聊消息仍按原有 guest_dm_* 访客流程处理，不受影响。",
         "default": [],
         "maxItems": 64,
         "items": {
@@ -231,8 +235,8 @@
               "title": "发送者 ID",
               "minLength": 1,
               "maxLength": 200,
-              "pattern": "^[A-Za-z0-9_.:-]+$",
-              "description": "larkx 消息、larkx_members 或 larkx_search 返回的精确稳定发送者 ID（与 guest_dm_allowed_senders 同一 ID 体系，区分大小写，不使用显示名，不含空白或通配符）。"
+              "pattern": "^(\\*|[A-Za-z0-9_.:-]+)$",
+              "description": "larkx 消息、larkx_members 或 larkx_search 返回的精确稳定发送者 ID（与 guest_dm_allowed_senders 同一 ID 体系，区分大小写，不使用显示名），或填写单字符 * 表示任意非本人人类发送人（禁止空白及 ou_* 等其它通配模式；填 * 时必须开启「要求同时 @我」，且不可开启「允许 @我 触发」或「允许机器人触发」）。"
             },
             "scope": {
               "type": "string",
@@ -273,12 +277,17 @@
             "allow_mention": {
               "type": "boolean",
               "title": "允许 @我 触发",
-              "description": "默认关闭：仅允许上面的触发前缀，避免在群聊或全局范围里日常 @我 误触发完整 Agent。显式开启后，对方仅用真实飞书 @ 标签提及登录账号本人时也会触发（@所有人 和纯文本 @名字 不算，且受全局「@自己唤起助手」开关控制）。与「要求同时 @我」互斥，不可同时开启。"
+              "description": "默认关闭：仅允许上面的触发前缀，避免在群聊或全局范围里日常 @我 误触发完整 Agent。显式开启后，对方仅用真实飞书 @ 标签提及登录账号本人时也会触发（@所有人 和纯文本 @名字 不算，且受全局「@自己唤起助手」开关控制）。与「要求同时 @我」互斥，不可同时开启；且 sender_id 为 * 时不可开启。"
             },
             "require_mention": {
               "type": "boolean",
               "title": "要求同时 @我",
-              "description": "默认关闭：开启后，对方使用允许的触发前缀时还必须同时用真实飞书 @ 标签提及登录账号本人（@所有人 和纯文本 @名字 不算）才触发完整 Agent，例如「@我 /agent 任务」；仅发 /agent 或仅 @我 均不触发。适合在群聊或全局范围内避免与他人的 /agent 冲突。与「允许 @我 触发」互斥，不可同时开启。"
+              "description": "默认关闭（sender_id 为 * 时必须开启）：开启后，对方使用允许的触发前缀时还必须同时用真实飞书 @ 标签提及登录账号本人（@所有人 和纯文本 @名字 不算）才触发完整 Agent，例如「@我 /agent 任务」；仅发 /agent 或仅 @我 均不触发。适合在群聊或全局范围内避免与他人的 /agent 冲突。与「允许 @我 触发」互斥，不可同时开启。"
+            },
+            "allow_bot": {
+              "type": "boolean",
+              "title": "允许机器人触发",
+              "description": "默认关闭（sender_id 为 * 时不可开启）：拦截机器人或应用发送人（sender_type 为 bot/agent 或群成员标记为 bot）以及机器人 1:1 会话，避免自动化循环。显式开启后，允许此精确发送者规则中指定的机器人发送人在满足 scope、chat_id、触发前缀与 @我 要求时触发完整 Agent；AI 回复末尾、撤回/删除、系统消息等防循环护栏仍严格生效。"
             }
           }
         }
@@ -778,6 +787,53 @@
         "default": 30,
         "minimum": 1,
         "maximum": 365
+      },
+      "perspective_enabled": {
+        "type": "boolean",
+        "title": "启用本人视角（Perspective）指引",
+        "section": "advanced",
+        "description": "默认关闭（升级零变化）。开启后，在 /agent 与受委托回复的提示词中注入可选的「本人视角」指引，按「先判断动作、再调整语气」的四层结构（Persona 身份角色、Perspective 决策启发式、Relationship 关系上下文、Style 措辞节奏）辅助代答。所有安全规则、访客隔离、反提示注入、审核确认闸门与 AI 代答末尾始终优先于本人视角指引。",
+        "default": false
+      },
+      "perspective_mode": {
+        "type": "string",
+        "title": "本人视角生效模式",
+        "section": "advanced",
+        "default": "draft_confirm",
+        "oneOf": [
+          {
+            "const": "draft_confirm",
+            "title": "草稿优先 / 保留确认（推荐）"
+          },
+          {
+            "const": "direct",
+            "title": "直接应用视角（仍遵守全部安全闸门）"
+          }
+        ],
+        "description": "仅在开启「启用本人视角（Perspective）指引」后生效。默认 draft_confirm：遇到不确定、需要反驳、涉及外部承诺或敏感判断时保守起草并留待本人确认，绝不弱化 guest_dm_mode、guest_dm_review 或手机确认闸门；direct 直接按本人视角组织回复，仍严格受限于全部安全边界与审核规则。"
+      },
+      "perspective_profile_file": {
+        "type": "string",
+        "title": "本人视角档案文件（相对路径）",
+        "section": "advanced",
+        "maxLength": 200,
+        "default": "",
+        "description": "可选，最多 200 字符。填写位于本插件私有数据目录内的相对 Markdown 文件路径（例如 perspective.md 或 profiles/owner.md）。禁止绝对路径、.. 越界、符号链接及凭据/数据库文件，读取上限 8000 字符（超长自动截断）；文件缺失或不可读时安全忽略，不影响正常回复。"
+      },
+      "perspective_inline_notes": {
+        "type": "string",
+        "title": "本人视角内联要点",
+        "section": "advanced",
+        "maxLength": 4000,
+        "default": "",
+        "description": "可选，最多 4000 字。不想单独维护档案文件时，可直接在此填写四层本人视角要点（身份角色、判断决策启发式、关系边界、表达风格）。仅在开启本人视角总开关时注入，优先级始终低于安全协议、访客审阅与确认闸门。"
+      },
+      "perspective_use_memory_hints": {
+        "type": "boolean",
+        "title": "结合记忆与外发风格提示",
+        "section": "advanced",
+        "description": "开启本人视角后默认启用（总开关关闭时不生效）。提示助手在已授权会话范围内参考可用的记忆/关系线索（如已安装时的 enkeep-memory 与同会话历史），并在存在 outbound-style 时将最终措辞与排版微调交由其协同处理；不引入跨插件强依赖。",
+        "default": true
       }
     }
   },

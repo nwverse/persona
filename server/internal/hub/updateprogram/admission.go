@@ -32,32 +32,23 @@ func MatchesAttempt(status installupgrade.InstallStatus, p update.Pending) bool 
 	return p.ControlledAttempt != "" && p.ControlledAttempt == status.AttemptID().String()
 }
 
-// LoadAdoption reads the development adoption receipt when it owns a completed controlled install.
+// LoadAdoption reads the adoption record of an installation it can name: a development attempt, or any update whose
+// confirmation claimed the completed pending record. FinishingUpdate tells which of them only need finishing.
 func LoadAdoption(dir string) (update.Pending, bool) {
 	var p update.Pending
 	ok, err := update.Load(update.DevelopmentAdoptionPath(dir), &p)
-	return p, err == nil && ok && (p.Development != nil || p.ControlledAttempt != "" && p.InstallComplete)
+	return p, err == nil && ok && (p.Development != nil || p.InstallComplete)
 }
 
 // CommittedHubCandidate returns the pending receipt for a committed cutover status.
 func CommittedHubCandidate(dir string, status installupgrade.InstallStatus) (update.Pending, bool) {
-	var p update.Pending
-	if ok, err := update.Load(update.PendingPath(dir), &p); err == nil && ok && MatchesCutoverCandidate(status, p) {
-		return p, true
-	}
-	p, ok := LoadAdoption(dir)
-	return p, ok && p.InstallComplete && MatchesCutoverCandidate(status, p)
+	f, _ := readRecoveryFacts(dir, status)
+	return committedCandidate(f)
 }
 
 // MatchesCutoverCandidate reports whether the pending receipt matches the attempt and its cutover build intent.
 func MatchesCutoverCandidate(status installupgrade.InstallStatus, p update.Pending) bool {
 	return MatchesAttempt(status, p) && status.Intent().IsCutoverBuild(p.ToBuild)
-}
-
-// AdoptionUnresolved reports whether a development adoption receipt still exists.
-func AdoptionUnresolved(dir string) bool {
-	_, err := os.Lstat(update.DevelopmentAdoptionPath(dir))
-	return !errors.Is(err, os.ErrNotExist)
 }
 
 // UnfinishedInstall reads the same admission fence for direct switch and deploy. A retained adoption receipt owns
@@ -67,15 +58,10 @@ func UnfinishedInstall(dir string) string {
 	if status, err := store.Inspect(); err != nil || status.Phase() != installupgrade.NoAttempt() {
 		return store.DiagnosticPath()
 	}
-	if AdoptionUnresolved(dir) {
+	if update.AdoptionUnresolved(dir) {
 		return update.DevelopmentAdoptionPath(dir)
 	}
 	return ""
-}
-
-// EdgeStartAdmission is the result of admitting an Edge start of binary at build.
-type edgeStartAdmission struct {
-	Controlled bool
 }
 
 // AdmitEdgeStart decides whether the Edge may start binary against the install journal. The only program allowed to
@@ -86,9 +72,15 @@ func AdmitEdgeStart(dir, binary string, build int64) (controlled bool, err error
 	if err != nil {
 		return false, err
 	}
-	switch status.Phase() {
-	case installupgrade.NoAttempt():
+	if status.Phase() == installupgrade.NoAttempt() {
 		return false, nil
+	}
+	// An Edge that died going back left the record claimed. Put it back as Boot.Recover does: no Hub runs yet that
+	// could, and only the program named in the record may start to finish the rollback.
+	if err := update.Unclaim(update.PendingPath(dir)); err != nil {
+		return false, errors.Join(installupgrade.ErrInstallState, err)
+	}
+	switch status.Phase() {
 	case installupgrade.Committed():
 		if p, ok := CommittedHubCandidate(dir, status); ok && p.RunPath() == binary && (build == 0 || build == p.ToBuild) {
 			return false, nil
@@ -128,14 +120,12 @@ func AdmitEdgeSwitch(ctx context.Context, dir string, m hubedge.Msg) error {
 func ClaimEdgeRollback(dir string, build int64, controlled bool) error {
 	store := InstallState(dir)
 	status, err := store.Inspect()
-	if err != nil || status.BlocksRollback() {
+	d := decideRecovery(recoveryFacts{role: edgeRole, event: activationFailed, status: status, build: build, controlled: controlled})
+	if d.step != stepRollBack {
 		return errors.Join(installupgrade.ErrInstallState, err)
 	}
-	if status.Phase() == installupgrade.NoAttempt() && !controlled {
-		return nil
-	}
-	if !status.Intent().IsCutoverBuild(build) {
-		return installupgrade.ErrInstallState
+	if status.Phase() == installupgrade.NoAttempt() {
+		return nil // an ordinary update: RestoreEdgeUpdate claims its pending marker
 	}
 	verdict, err := store.ClaimRollback(status.AttemptID())
 	if err != nil || verdict != installupgrade.PreviousProgramRollback() {
@@ -202,16 +192,9 @@ func AdmitDirectSwitchAt(ctx context.Context, home, binary string, allowClientIn
 	}
 }
 
-// ClientIncompatibility maps a client build/protocol pair to the HTTP code and localized error.
-func ClientIncompatibility(minAppBuild, minClientProtocol int, client BuildInfo) (string, error) {
-	policy := installupgrade.HubPolicy{}.WithClientFloors(minAppBuild, minClientProtocol)
-	return ClientIncompatibilityForPolicy(policy, client)
-}
-
-// ClientIncompatibilityForPolicy evaluates one client identity against an
-// explicit policy, including per-(platform,channel) int64 build floors. It is
-// the admission entry shared by HTTP and WebSocket checks.
-func ClientIncompatibilityForPolicy(policy installupgrade.HubPolicy, client BuildInfo) (string, error) {
+// ClientIncompatibility maps a client's verdict under policy to the HTTP code and localized error. It is the
+// admission entry shared by HTTP, the WebSocket handshake, client_hello, signed URLs and the voice fallback.
+func ClientIncompatibility(policy installupgrade.HubPolicy, client BuildInfo) (string, error) {
 	result := policy.CheckClientIdentity(proto.Protocol, installupgrade.NewClientIdentity(
 		client.Platform, client.Channel, client.Build, client.ClientProtocol, client.MinHubProtocol,
 	))
@@ -237,8 +220,5 @@ type buildInfo struct {
 	MinHubProtocol int
 }
 
-// Exported aliases to the unexported admission/build shapes.
-type (
-	EdgeStartAdmission = edgeStartAdmission
-	BuildInfo          = buildInfo
-)
+// BuildInfo is the exported alias of the unexported build shape.
+type BuildInfo = buildInfo

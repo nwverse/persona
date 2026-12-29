@@ -29,6 +29,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
@@ -461,13 +465,11 @@ func decisionAgentReplyService(t *testing.T) (*Service, *fakeHub, Todo) {
 // pastDeadline moves task id's decision deadline into the past, as if it had passed.
 func pastDeadline(t *testing.T, s *Service, id string) {
 	t.Helper()
-	s.accept.mu.Lock()
-	defer s.accept.mu.Unlock()
-	a := s.accept.asks[id]
+	a := askOf(s, id)
 	if a == nil || a.Deadline.IsZero() {
 		t.Fatalf("task %s has no decision with a deadline: %+v", id, a)
 	}
-	a.Deadline = time.Now().Add(-time.Minute)
+	acceptancetest.Edit(s.accept, id, func(a *acceptance.Ask) { a.Deadline = time.Now().Add(-time.Minute) })
 }
 
 const askDeadlineArgsJSON = `{"why_owner":"priority","prior_decision":"none","new_context":"new fixture context","deadline":"%s","reversible":%s,"questions":[{"question":"Merge the release PR now?","header":"Merge",` +
@@ -786,13 +788,7 @@ func directionEnv(t *testing.T, st *memStore) *todoEventEnv {
 }
 
 func (e *todoEventEnv) title(id, title string) {
-	b := &e.s.titles
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !e.s.titlesLocked(context.Background()) {
-		e.t.Fatal("titles not readable")
-	}
-	b.m[id] = &convTitle{MachineID: "m", Title: title, By: titleByUser, Started: time.Now()}
+	e.s.titleSet("m", id, title, titleByUser)
 }
 
 func (e *todoEventEnv) leaders(ids ...string) {
@@ -1083,9 +1079,9 @@ func startOutboxManager(t *testing.T, h *outboxHub, out OutboxStore, ext ...Exte
 	if len(ext) > 0 {
 		o.Extensions = ext[0]
 	}
-	b := NewBusHub(o)
+	b, store := NewBusHub(o), &memStore{}
 	b.client.MaxBackoff = 100 * time.Millisecond
-	svc := New(Options{Hub: b, Store: func() Store { return &memStore{} }, Logf: testLogf(t)})
+	svc := New(Options{Hub: b, Store: func() Store { return store }, Logf: testLogf(t)})
 	ctx, cancel := context.WithCancel(context.Background())
 	served := make(chan error, 1)
 	go func() { served <- b.Serve(ctx, svc) }()
@@ -1190,8 +1186,8 @@ type placementTaskStore struct {
 }
 
 func (st *placementTaskStore) TaskPlansQueued(_ context.Context, _ time.Time) ([]db.TaskPlanRow, error) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
+	st.planMu.Lock()
+	defer st.planMu.Unlock()
 	out := make([]db.TaskPlanRow, 0, len(st.plans))
 	for _, row := range st.plans {
 		out = append(out, row)
@@ -1519,8 +1515,8 @@ func createRequestAndPiece(t *testing.T, s *Service, origin, title, notes, partO
 	} else {
 		todo, err = s.createPlainTodo(ctx, title, notes, plan)
 	}
-	if err != nil {
-		t.Fatalf("create todo %q: %v", title, err)
+	if err != nil || (todo.ItemType == db.ItemTypeTask) != (origin != "") {
+		t.Fatalf("create todo %q as %q: %v", title, todo.ItemType, err)
 	}
 	return todo
 }
@@ -1699,7 +1695,7 @@ func (c *countingBatchPlanStore) reset() {
 // RequireAcceptedAfter root and naming a distinct started plan, batchPlansPlain plain rows (the first batchPlansClosed
 // closed), and one open decision ask. Every time is fixed, so the same build gives the same bytes on every read. With
 // a nil store the plans live in the service's memory; otherwise they live in st.
-func batchPlansService(tb testing.TB, st *countingBatchPlanStore) *Service {
+func batchPlansService(tb testing.TB, st *countingBatchPlanStore, omit ...string) *Service {
 	tb.Helper()
 	f := newFakeHub().withMachine()
 	var s *Service
@@ -1737,20 +1733,9 @@ func batchPlansService(tb testing.TB, st *countingBatchPlanStore) *Service {
 		s.todos.todos[pieceID] = &Todo{ID: pieceID, Title: "Gated piece " + pieceID, Origin: "conv1",
 			CreatedAt: pieceCreated, UpdatedAt: pieceCreated, Spaces: []TodoSpace{}, PartOf: rootID, PlanID: planID}
 		task := PlanTask{TodoID: pieceID, RequestGate: rootID, OwnerStarted: true}
-		if st == nil {
-			s.tasks.mu.Lock()
-			if s.tasks.plans == nil {
-				s.tasks.plans = map[string]*TaskPlan{}
-			}
-			s.tasks.plans[planID] = &TaskPlan{ID: planID, Conversation: "conv1", State: planStarted,
-				Tasks: []PlanTask{task}, CreatedAt: pieceCreated, UpdatedAt: pieceCreated}
-			s.tasks.mu.Unlock()
-		} else {
-			row := db.TaskPlanRow{ID: planID, Conversation: "conv1", State: planStarted,
-				Tasks: marshalPlanTasks([]PlanTask{task}), CreatedAt: pieceCreated, UpdatedAt: pieceCreated}
-			if err := st.planMemStore.CreateTaskPlan(context.Background(), row); err != nil {
-				tb.Fatal(err)
-			}
+		if len(omit) == 0 || omit[0] != planID {
+			mustSaveTestPlan(tb, s, &TaskPlan{ID: planID, Conversation: "conv1", State: planStarted,
+				Tasks: []PlanTask{task}, CreatedAt: pieceCreated, UpdatedAt: pieceCreated})
 		}
 	}
 	for j := range batchPlansPlain {
@@ -1769,12 +1754,9 @@ func batchPlansService(tb testing.TB, st *countingBatchPlanStore) *Service {
 	askAt := at(2*batchPlansPieces + batchPlansPlain).Add(time.Minute)
 	s.todos.todos[askTodoID].Supervision = &Supervision{State: reviewNeedsUser, UpdatedAt: askAt}
 	s.todos.mu.Unlock()
-	s.accept.mu.Lock()
-	s.accept.loaded = true
-	s.accept.asks = map[string]*acceptAsk{askTodoID: {
-		Conclusion: true, Outcome: outcomeDecide, AskedAt: askAt, Reason: "Choose the rollout order", Recommend: "Use the first option",
-	}}
-	s.accept.mu.Unlock()
+	acceptancetest.PutAll(s.accept, map[string]*acceptance.Ask{askTodoID: {
+		Conclusion: true, Outcome: acceptance.OutcomeDecide, AskedAt: askAt, Reason: "Choose the rollout order", Recommend: "Use the first option",
+	}})
 	return s
 }
 
@@ -1830,7 +1812,7 @@ func todoHandoffHTTPReq(t *testing.T, s *Service, method, path, body, role strin
 	return w
 }
 
-func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPerm string, srcSess proto.Session) (*threadEnv, Todo, TaskBrief) {
+func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPerm string, srcSess proto.Session) (*threadEnv, Todo, briefs.TaskBrief) {
 	t.Helper()
 	e := newThreadEnv(t, store)
 	ctx := context.Background()
@@ -1845,9 +1827,9 @@ func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPe
 
 	todo, err := e.s.createTaskTodo(ctx, "Fix auth token refresh race", "Investigate and fix the refresh race.", "m1", "", "")
 	mustDo(t, err)
-	brief, err := e.s.putTaskBrief(ctx, briefRecord{
-		StartedBy: briefByOwner, Conversation: "m1", Goal: "Eliminate duplicate refresh calls under concurrent 401s",
-		Request:  &BriefRequest{Text: "Fix the refresh race and add regression tests", At: time.Now().UTC()},
+	brief, err := e.s.tbriefs.Create(ctx, e.s, briefs.BriefRecord{
+		StartedBy: briefs.ByOwner, Conversation: "m1", Goal: "Eliminate duplicate refresh calls under concurrent 401s",
+		Request:  &briefs.BriefRequest{Text: "Fix the refresh race and add regression tests", At: time.Now().UTC()},
 		DoneWhen: []string{"go test -race passes", "no duplicate refresh requests"}, OutOfBounds: []string{"Do not change wire schema"},
 	}, todo.ID)
 	mustDo(t, err)
@@ -2244,7 +2226,7 @@ func handoffTestTodos(t *testing.T, store Store) (*Service, *fakeHub, Todo, Todo
 				return nil, err
 			}
 			f.agentSent = append(f.agentSent, params)
-			return map[string]bool{"ok": true, "queued": true}, nil
+			return map[string]bool{"ok": true}, nil
 		},
 	}
 	f.mu.Unlock()
@@ -2822,7 +2804,7 @@ func lookupOf(list []proto.Session) triageLookup {
 // todoViewClock puts the views' clock, the pushes' settle and the direction tree on one fake clock, now.
 func todoViewClock(e *todoEnv) *fakeClock {
 	c := &fakeClock{now: time.Now()}
-	e.s.tview.now, e.s.tview.after = c.Now, c.After
+	e.s.viewBook.SetClockForTest(c.Now, c.After)
 	e.s.tpush.SetAfter(c.After)
 	e.s.dtree.after = c.After
 	return c
@@ -2843,10 +2825,6 @@ func manyTodosOn(n int, o Options) *Service {
 	b.todos = make(map[string]*Todo, n)
 	b.activeBySession, b.spacesByKey = map[[2]string]string{}, map[string]string{}
 	b.loaded = true
-	tb := &s.tbriefs
-	tb.mu.Lock()
-	tb.init()
-	brief := ""
 	for i := range n {
 		id := fmt.Sprintf("todo_bench%06d", i)
 		at := base.Add(time.Duration(i) * time.Minute)
@@ -2861,21 +2839,9 @@ func manyTodosOn(n int, o Options) *Service {
 				ExpectMinutes: 30, State: reviewAccepted, UpdatedAt: done, Reviews: []TaskReview{{At: done, Verdict: reviewAccepted,
 					Note: "merged and covered by a UI test", Checks: []ReviewCheck{{Criterion: "PR merged to main", Met: true,
 						Evidence: "merged at 3f2c1ab"}, {Criterion: "a test covers landscape", Met: true, Evidence: "LoginLandscapeUITests"}}}}}}
-		link := taskBriefLink{At: at}
-		if i%4 == 3 {
-			link.Brief, link.Continues, link.Reason = brief, fmt.Sprintf("todo_bench%06d", i-1), "the first agent stopped"
-		} else {
-			brief = fmt.Sprintf("brief_bench%06d", i)
-			link.Brief = brief
-			req := &BriefRequest{Text: "the login page crashes in landscape on the iPad, please fix it and add a test", At: at}
-			tb.briefs[brief] = &taskBrief{rec: briefRecord{ID: brief, CreatedAt: at, StartedBy: briefByOwner, Conversation: "conv1",
-				Request: req, Goal: "the login page no longer crashes in landscape",
-				DoneWhen: []string{"PR merged to main", "a test covers landscape"}, ExpectMinutes: 30}}
-		}
-		tb.links[id] = link
 	}
-	tb.mu.Unlock()
 	b.mu.Unlock()
+	briefstest.SeedMany(&s.tbriefs, s, n, base)
 	return s
 }
 
@@ -3318,7 +3284,7 @@ func waitForTodoRelayDrain(t testing.TB, s *Service) {
 		r := &s.relays
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		for to := range r.draining {
+		for to := range r.sending.All() {
 			if q := r.st.Queue[to]; len(q) > 0 && q[0].TodoDeliveryID != "" {
 				return false
 			}
@@ -3924,7 +3890,7 @@ func waitingDecision() map[string]any {
 func acceptPutFails() *memOver {
 	m := &memOver{memStore: &memStore{}}
 	m.putSetting = func(ctx context.Context, key string, v any) error {
-		if key == acceptanceKey {
+		if key == acceptancetest.Key {
 			return errors.New("the store is away")
 		}
 		return m.memStore.PutSetting(ctx, key, v)
@@ -4130,5 +4096,12 @@ func assertOneStopFor(t *testing.T, e *todoEnv, wantID string) {
 	ids := stopCallIDs(e)
 	if len(ids) != 1 || ids[0] != wantID {
 		t.Fatalf("session.stop targets = %v, want exactly [%s]", ids, wantID)
+	}
+}
+
+func mustSaveTestPlan(tb testing.TB, s *Service, p *TaskPlan) {
+	tb.Helper()
+	if err := s.savePlan(tb.Context(), p); err != nil {
+		tb.Fatal(err)
 	}
 }

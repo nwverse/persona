@@ -97,7 +97,6 @@ func TestRuntimeBotmuxSentinelPreviews(t *testing.T) {
 		t.Errorf("empty update: got %q / %q", s.LastText, s.Subagents[1].LastText)
 	}
 }
-
 func TestRuntimeBotmuxSentinelNewOwner(t *testing.T) {
 	rh, h, _ := runtimePush(t, 0)
 	rh.event(h, "runtime.sessions", json.RawMessage(`{"sessions":[{"session_id":"sample","last_text":"first owner's words","subagents":[{"id":"child","last_text":"earlier child"}]}]}`))
@@ -109,7 +108,6 @@ func TestRuntimeBotmuxSentinelNewOwner(t *testing.T) {
 		t.Errorf("new owner's preview: got owner %q, text %q, children %+v", s.SourceInstanceID, s.LastText, s.Subagents)
 	}
 }
-
 func TestRuntimeBotmuxSentinelPaneMerges(t *testing.T) {
 	for name, merge := range map[string]func(*Node, *proto.Session){"opencode": (*Node).mergeOpencodeRow, "pi": (*Node).mergePiRow} {
 		t.Run(name, func(t *testing.T) {
@@ -132,7 +130,6 @@ func TestRuntimeBotmuxSentinelPaneMerges(t *testing.T) {
 		})
 	}
 }
-
 func TestRuntimeSessionsAreListedAndPushed(t *testing.T) {
 	n, hub := runtimeNode(t)
 	host := dialRuntime(t, n, dshHello())
@@ -322,28 +319,9 @@ func TestRuntimeRowCanNarrowSendCapability(t *testing.T) {
 	}
 }
 
-// A row's modes capability (#1843): what the runtime declared, for a row whose agent takes Claude Code's modes or is the
-// runtime's own, never a subagent's. Rows of a runtime that did not declare it say false, not nothing.
+// A row's modes capability (#1843): rows of a runtime that did not declare modes say false, not nothing.
+// Pure runtimereg.Modes rule matrix lives in node/agentexec/runtimereg/routing_rules_bot_test.go.
 func TestRuntimeModesCapability(t *testing.T) {
-	for _, c := range []struct {
-		declared        bool
-		rt, rtAgent, id string
-		agent           string
-		want            bool
-	}{
-		{true, "orca", "", "session-1", "claude", true},
-		{true, "agy", "agy", "session-1", "agy", true},
-		{true, "opencode-4242", "opencode", "session-1", "opencode", true},
-		{true, "paseo", "", "session-1", "codex", false},
-		{true, "paseo", "", "session-1", "claude", true},
-		{true, "paseo", "paseo", "session-1", "paseo", false}, // Paseo's catch-all (opencode, grok, ...): its modes refuses them
-		{true, "orca", "", "session-1" + subagentSep + "a1", "claude", false},
-		{false, "dsh", "dsh", "session-1", "dsh", false},
-	} {
-		if got := runtimeModes(c.declared, c.rt, c.rtAgent, proto.Session{SessionID: c.id, Agent: c.agent}); got != c.want {
-			t.Errorf("%+v: modes %v", c, got)
-		}
-	}
 	n, _ := runtimeNode(t)
 	host := dialRuntime(t, n, map[string]any{"runtime": "dsh"})
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": "session-4"}}})
@@ -766,7 +744,6 @@ func TestPollAgentsPublishesWithoutHerdr(t *testing.T) {
 	n.panePIDs = map[string]panePID{}
 	n.modes = map[string]sessionModes{}
 	n.driving = map[string]bool{}
-	n.panes = map[string]string{}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go n.pollAgents(ctx)

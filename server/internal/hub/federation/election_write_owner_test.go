@@ -138,7 +138,6 @@ type electionWriteHost struct {
 	peerStore      PeerStore
 	onForgetToken  func(id string)
 	onGroupChanged func(oldCenter, newCenter string)
-	onMeshTouch    func()
 }
 
 func (h *electionWriteHost) HubID() string                                                  { return h.id }
@@ -149,6 +148,7 @@ func (h *electionWriteHost) Store() TokenStore                                  
 func (h *electionWriteHost) StoreDB() *db.DB                                                { return nil }
 func (h *electionWriteHost) PeerStore() PeerStore                                           { return h.peerStore }
 func (h *electionWriteHost) CenterStore() CenterStore                                       { return h.store }
+func (h *electionWriteHost) RecordStore() RecordStore                                       { return nil }
 func (h *electionWriteHost) DRSelfFenced() bool                                             { return false }
 func (h *electionWriteHost) DRInstance() string                                             { return "" }
 func (h *electionWriteHost) DRCenterInstance() string                                       { return "" }
@@ -163,12 +163,8 @@ func (h *electionWriteHost) GroupChanged(oldCenter, newCenter string) {
 		h.onGroupChanged(oldCenter, newCenter)
 	}
 }
-func (h *electionWriteHost) MeshTouch() {
-	if h.onMeshTouch != nil {
-		h.onMeshTouch()
-	}
-}
-func (h *electionWriteHost) MeshRebuild() {}
+func (h *electionWriteHost) BuildRecord() *Record { return &Record{HubID: h.id} }
+func (h *electionWriteHost) MeshRebuild()         {}
 
 type electionMemPeerStore struct {
 	*testPeerMemStore
@@ -189,11 +185,6 @@ func TestSavePeerNonTxRollbackRestoresElectionWithCancelledContext(t *testing.T)
 	existing := db.Peer{HubID: "hub-b", Name: "OldB", CredentialID: "cred-old", Token: "tok-old"}
 	st.peers["hub-b"] = existing
 
-	ms := newTestMeshHandle()
-	*ms.Running = true
-	*ms.Group = Group{Center: "hub-a", Term: 2}
-	(*ms.Peers)["hub-b"] = existing
-
 	groupChangedCalls := 0
 	host := &electionWriteHost{
 		id:        "hub-a",
@@ -203,7 +194,9 @@ func TestSavePeerNonTxRollbackRestoresElectionWithCancelledContext(t *testing.T)
 			groupChangedCalls++
 		},
 	}
-	p := NewPeer(host, ms, &TunnelState{}, nil)
+	p := newTestPeer(host)
+	p.SetRunningGroup(true, Group{Center: "hub-a", Term: 2})
+	p.SetPeer(existing)
 	p.pendingLocal = Group{Center: "hub-a", Term: 2}
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -256,23 +249,16 @@ func TestSavePeerRotatesCredentialClearsPendingLocalAndUnlocksBeforeDialer(t *te
 	existing := db.Peer{HubID: "hub-b", Name: "OldB", CredentialID: "cred-old", Token: "tok-old"}
 	st.peers["hub-b"] = existing
 
-	ms := newTestMeshHandle()
-	*ms.Running = true
 	dialCtx, dialCancel := context.WithCancel(t.Context())
 	dialCancel() // avoid spinning background dial loops after confirmPeer verifies unlock order
-	*ms.Ctx = dialCtx
-	*ms.SeenWake = nil // make startDialer invoke confirmPeer synchronously after groupMu unlock
-	*ms.Group = Group{Center: "hub-a", Term: 1}
-	(*ms.Peers)["hub-b"] = existing
-	(*ms.DialErr)["hub-b"] = DialState{Error: "previous failure"}
 
 	linkCtx, linkCancel := context.WithCancelCause(t.Context())
 	oldLink := &Link{HubID: "hub-b", Credential: "cred-old", Ctx: linkCtx, Cancel: linkCancel}
-	(*ms.Links)["hub-b"] = oldLink
 
 	var p *peer
 	var pendingLocalAtGroupChanged Group
 	var groupUnlockedInDialer bool
+	var publishScheduledBeforeDialer bool
 
 	st.onPeers = func(context.Context) ([]db.Peer, error) {
 		record("dialer_confirm")
@@ -280,6 +266,9 @@ func TestSavePeerRotatesCredentialClearsPendingLocalAndUnlocksBeforeDialer(t *te
 			groupUnlockedInDialer = true
 			p.groupMu.Unlock()
 		}
+		p.mu.Lock()
+		publishScheduledBeforeDialer = p.publish
+		p.mu.Unlock()
 		st.mu.Lock()
 		defer st.mu.Unlock()
 		out := make([]db.Peer, 0, len(st.peers))
@@ -300,11 +289,14 @@ func TestSavePeerRotatesCredentialClearsPendingLocalAndUnlocksBeforeDialer(t *te
 			record("group_changed:" + oldCenter + "->" + newCenter)
 			pendingLocalAtGroupChanged = p.pendingLocal
 		},
-		onMeshTouch: func() {
-			record("mesh_touch")
-		},
 	}
-	p = NewPeer(host, ms, &TunnelState{}, nil)
+	p = newTestPeer(host)
+	p.SetRunningGroup(true, Group{Center: "hub-a", Term: 1})
+	p.SetContext(dialCtx)
+	p.seenWake = nil // make startDialer invoke confirmPeer synchronously after groupMu unlock
+	p.SetPeer(existing)
+	p.dialErr["hub-b"] = DialState{Error: "previous failure"}
+	p.SetLink("hub-b", oldLink)
 	p.pendingLocal = Group{Center: "hub-a", Term: 1}
 
 	next := db.Peer{HubID: "hub-b", Name: "NewB", CredentialID: "cred-new", Token: "tok-new"}
@@ -314,6 +306,9 @@ func TestSavePeerRotatesCredentialClearsPendingLocalAndUnlocksBeforeDialer(t *te
 
 	if !groupUnlockedInDialer {
 		t.Fatal("groupMu was still held when startDialer ran")
+	}
+	if !publishScheduledBeforeDialer {
+		t.Fatal("publishPeer did not schedule meshTouch before startDialer ran")
 	}
 	if pendingLocalAtGroupChanged != (Group{}) {
 		t.Fatalf("pendingLocal was not cleared before installGroup: %+v", pendingLocalAtGroupChanged)
@@ -327,7 +322,7 @@ func TestSavePeerRotatesCredentialClearsPendingLocalAndUnlocksBeforeDialer(t *te
 	if cur, ok := p.PairedWith("hub-b"); !ok || cur.CredentialID != "cred-new" {
 		t.Fatalf("published peer = (%+v, %t), want cred-new", cur, ok)
 	}
-	if _, hasErr := (*ms.DialErr)["hub-b"]; hasErr {
+	if p.DialErrCount() != 0 {
 		t.Fatal("stale DialErr was not cleared by publishPeer")
 	}
 
@@ -337,7 +332,6 @@ func TestSavePeerRotatesCredentialClearsPendingLocalAndUnlocksBeforeDialer(t *te
 		"revoke:cred-old",
 		"forget:cred-old",
 		"group_changed:hub-a->hub-b",
-		"mesh_touch",
 		"dialer_confirm",
 	}
 	if !slices.Equal(events, wantOrder) {
@@ -350,16 +344,13 @@ func TestElectionWriteOwnerConcurrentTransitionsAndLastUnpairRecovery(t *testing
 	st.group = Group{Center: "hub-b", Term: 2}
 	st.saveGroupErr = errors.New("db outage")
 
-	ms := newTestMeshHandle()
-	*ms.Running = true
-	*ms.Group = Group{Center: "hub-b", Term: 2}
-
 	host := &electionWriteHost{
 		id:        "hub-a",
 		store:     st,
 		peerStore: &electionMemPeerStore{testPeerMemStore: newTestPeerMemStore(), rec: st},
 	}
-	p := NewPeer(host, ms, &TunnelState{}, nil)
+	p := newTestPeer(host)
+	p.SetRunningGroup(true, Group{Center: "hub-b", Term: 2})
 
 	// No peers remain while store is down: leftGroup promotes self locally and records pendingLocal.
 	p.LeftGroup()

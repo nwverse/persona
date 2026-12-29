@@ -28,22 +28,17 @@ var volcVoices = []VoiceChoice{
 	{ID: "zh_male_xiaotian_jupiter_bigtts", Name: "Xiaotian"},
 }
 
-// VolcProvider is the upstream the built-in Volcengine Speech extension's key gives the voice extension (the manager
-// hands it over as PERSONA_VOICE_VOLC_CONFIG, as it does a quota gateway's): false without a key.
-// ExternalTTS is false because Seeduplex speaks with its own voice end to end: a globally configured streaming TTS
-// endpoint (tts_url) must not turn Volcengine calls text-only or replace its audio. This is the one provider whose
-// default differs from a global tts_url (docs/assistant/voice.md "Volcengine upstream").
-func VolcProvider(name, key string) (Provider, bool) {
-	key = strings.TrimSpace(key)
-	if key == "" {
-		return Provider{}, false
-	}
+// VolcProvider builds the Seeduplex upstream for a `services` entry of kind "volc", with the entry's own
+// new-console key. ExternalTTS is false because Seeduplex speaks with its own voice end to end: a globally
+// configured streaming TTS endpoint (tts_url) must not turn Volcengine calls text-only or replace its audio. This
+// is the one provider whose default differs from a global tts_url (docs/assistant/voice.md "Volcengine upstream").
+func VolcProvider(name, key string) Provider {
 	if name = strings.TrimSpace(name); name == "" {
 		name = "Volcengine"
 	}
 	externalTTS := false
 	return Provider{ID: VolcProviderID, Name: name, URL: volcURL, Dialect: DialectVolc, Key: key,
-		Models: []string{volcModel}, DefaultModel: volcModel, InputRate: 16000, ExternalTTS: &externalTTS}, true
+		Models: []string{volcModel}, DefaultModel: volcModel, InputRate: 16000, ExternalTTS: &externalTTS}
 }
 
 // volcWire speaks Seeduplex. The key goes as X-Api-Key, never as a Bearer (dialUpstream). The service answers by
@@ -211,13 +206,13 @@ func (w *volcWire) decode(raw []byte) []event {
 	case "response.function_call_arguments.done":
 		var out []event
 		if f.CallID != "" && f.Name != "" {
-			out = append(out, event{kind: evDelegation, id: f.CallID}, event{kind: evToolCall, id: f.CallID, callID: f.CallID, name: f.Name, args: f.Arguments})
+			out = append(out, callEvents(f.CallID, f.Name, f.Arguments)...)
 		}
 		for _, it := range f.Items {
 			if it.CallID == "" || it.Name == "" || it.Type != "" && it.Type != "function_call" {
 				continue
 			}
-			out = append(out, event{kind: evDelegation, id: it.CallID}, event{kind: evToolCall, id: it.CallID, callID: it.CallID, name: it.Name, args: it.Arguments})
+			out = append(out, callEvents(it.CallID, it.Name, it.Arguments)...)
 		}
 		return out
 	case "error":

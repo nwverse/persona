@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -555,7 +554,7 @@ func TestMessagingOutboundWhitelistDispatchIdempotencyAndZeroFallback(t *testing
 					return connector.OutboundPrepareResult{Supported: true}, nil
 				}
 				return connector.OutboundPrepareResult{
-					Supported: true,
+					InlineTags: true, Supported: true,
 					Options: []connector.OutboundOption{
 						{OptionKey: "bot", Label: "Bot", Identity: connector.OutboundIdentityBot, ChatScope: connector.OutboundChatScopeGroup, ResolvedTarget: req.Target},
 						{OptionKey: "user", Label: "Me", Identity: connector.OutboundIdentityUser, ChatScope: connector.OutboundChatScopeGroup, ResolvedTarget: req.Target},
@@ -739,7 +738,7 @@ func TestMessagingOutboundWhitelistDispatchIdempotencyAndZeroFallback(t *testing
 
 func TestMessagingOutboundMentionSmugglingProseOnlyAndCrossChannelThreadGuard(t *testing.T) {
 	// Deliberately build a buggy plugin that fails to disable itself on cross-channel thread replies,
-	// proving enforceMessagingCrossChannelThreadGuard disables it fail-closed before SentAsUser insert.
+	// proving the thread guard disables it fail-closed before SentAsUser insert.
 	larkPlug := &recallableOutboundConnector{
 		testOutboundConnector: &testOutboundConnector{
 			id: "lark", name: "Lark Plugin",
@@ -776,7 +775,7 @@ func TestMessagingOutboundMentionSmugglingProseOnlyAndCrossChannelThreadGuard(t 
 					return connector.OutboundPrepareResult{Supported: true}, nil
 				}
 				return connector.OutboundPrepareResult{
-					Supported: true,
+					InlineTags: true, Supported: true,
 					Options: []connector.OutboundOption{{
 						OptionKey:      "user",
 						Label:          "Me (lark-cli)",
@@ -1199,43 +1198,5 @@ func TestMessagingOutboundIsolatesBotScopeAndBotOptionKeyFromPipelineVersion(t *
 				t.Fatalf("row leaked pipeline_version: %+v ok=%v", row, ok)
 			}
 		})
-	}
-}
-
-func TestChooseMessagingDefaultSenderSkipsBotInvite(t *testing.T) {
-	inviteOnly := []assistantwire.InboxOutboundOption{{
-		Key:       proto.SenderKey("larkcli:bot_invite"),
-		Connector: "larkcli",
-		OptionKey: "bot_invite",
-		Identity:  connectorwire.OutboundIdentityBot,
-		ChatScope: connectorwire.OutboundChatScopeGroup,
-	}}
-	if got := chooseMessagingDefaultSender(inviteOnly, "larkcli", "", "bot"); got != "" {
-		t.Fatalf("chooseMessagingDefaultSender(larkcli) auto-selected bot_invite: %q", got)
-	}
-	if got := chooseMessagingDefaultSender(inviteOnly, "larkcli", "", "bot_invite"); got != "" {
-		t.Fatalf("chooseMessagingDefaultSender(larkcli, owner=bot_invite) auto-selected bot_invite: %q", got)
-	}
-	disabledBotPlusInvite := []assistantwire.InboxOutboundOption{
-		{
-			Key:       proto.SenderKey("larkcli:bot"),
-			Connector: "larkcli",
-			OptionKey: "bot",
-			Identity:  connectorwire.OutboundIdentityBot,
-			Disabled:  true,
-		},
-		inviteOnly[0],
-	}
-	if got := chooseMessagingDefaultSender(disabledBotPlusInvite, "larkcli", "", "bot"); got != proto.SenderKey("larkcli:bot") {
-		t.Fatalf("chooseMessagingDefaultSender(disabled bot + bot_invite) = %q, want disabled larkcli:bot", got)
-	}
-	otherInviteOnly := []assistantwire.InboxOutboundOption{{
-		Key:       proto.SenderKey("extim:bot_invite"),
-		Connector: "extim",
-		OptionKey: "bot_invite",
-		Identity:  connectorwire.OutboundIdentityBot,
-	}}
-	if got := chooseMessagingDefaultSender(otherInviteOnly, "extim", "", "bot"); got != "" {
-		t.Fatalf("chooseMessagingDefaultSender(extim) auto-selected bot_invite: %q", got)
 	}
 }

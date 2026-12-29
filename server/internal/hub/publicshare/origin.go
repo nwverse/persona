@@ -6,6 +6,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"golang.org/x/net/idna"
 )
 
 // CanonicalOrigin validates and canonicalizes an HTTP(S) origin: lowercase host,
@@ -56,20 +58,26 @@ func MatchesOriginHost(r *http.Request, origin string) bool {
 }
 
 // PublicIP classifies a literal IP address as reachable on the public internet:
-// it rejects loopback, RFC1918/ULA private, CGNAT (RFC 6598), link-local and
-// unspecified addresses. The returned address is unmapped.
+// it rejects invalid, non-global-unicast (loopback, link-local, multicast,
+// limited broadcast, unspecified), RFC1918/ULA private, CGNAT (RFC 6598), and
+// this-network (RFC 1122/6890) addresses. Interface zones are stripped before
+// classification so zoned global unicast IPv6 endpoints still classify as
+// public; the returned address is unmapped and zoneless.
 func PublicIP(ip netip.Addr) (netip.Addr, bool) {
-	ip = ip.Unmap()
-	addr := ip.WithZone("")
-	if !addr.IsValid() || addr.IsPrivate() || sharedCarrier.Contains(addr) || addr.IsLoopback() ||
-		addr.IsLinkLocalUnicast() || addr.IsUnspecified() {
+	ip = ip.Unmap().WithZone("")
+	if !ip.IsValid() || !ip.IsGlobalUnicast() ||
+		ip.IsPrivate() || sharedCarrier.Contains(ip) || thisNetwork.Contains(ip) {
 		return netip.Addr{}, false
 	}
 	return ip, true
 }
 
-// sharedCarrier is 100.64.0.0/10 (RFC 6598), the CGNAT range many VPNs hand out.
-var sharedCarrier = netip.MustParsePrefix("100.64.0.0/10")
+var (
+	// sharedCarrier is the RFC 6598 CGNAT range many VPNs hand out.
+	sharedCarrier = netip.MustParsePrefix("100.64.0.0/10")
+	// thisNetwork is the RFC 1122/6890 "this network" source-only IPv4 range.
+	thisNetwork = netip.MustParsePrefix("0.0.0.0/8")
+)
 
 // IsPublicOrigin reports whether raw is a canonical HTTP(S) origin reachable from
 // the internet (not a loopback, RFC1918/ULA private, CGNAT/VPN, link-local, or
@@ -83,23 +91,95 @@ func IsPublicOrigin(raw string) bool {
 	if err != nil {
 		return false
 	}
-	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	host := u.Hostname()
+	if host == "" {
+		return false
+	}
+	// Apply UTS #46 validation/folding for non-ASCII hosts and for punycode
+	// A-labels (xn--). Invalid IDNA fails closed. Decoding A-labels back to
+	// Unicode ensures encoded numeric/local labels are classified by their
+	// decoded form rather than the "xn--" spelling. Ordinary ASCII hosts
+	// without A-labels keep the existing fast path.
+	if !isASCIIHost(host) || strings.Contains(host, "xn--") {
+		ascii, err := idna.Lookup.ToASCII(host)
+		if err != nil {
+			return false
+		}
+		host = ascii
+		if decoded, err := idna.Lookup.ToUnicode(ascii); err == nil {
+			host = decoded
+		}
+	}
+	host = strings.ToLower(strings.TrimRight(host, "."))
 	if host == "" {
 		return false
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
-		ip = ip.Unmap()
 		if ip.Zone() != "" {
 			return false
 		}
 		_, ok := PublicIP(ip)
-		return ok && ip.IsGlobalUnicast()
+		return ok
+	}
+	if isAmbiguousIPv4Literal(host) {
+		return false
 	}
 	if host == "localhost" || !strings.Contains(host, ".") || strings.HasPrefix(host, ".") || strings.Contains(host, "..") {
 		return false
 	}
 	for _, suffix := range []string{".localhost", ".local", ".home.arpa", ".internal", ".lan", ".localdomain", ".invalid"} {
 		if strings.HasSuffix(host, suffix) {
+			return false
+		}
+	}
+	return true
+}
+
+// isASCIIHost reports whether host contains only ASCII bytes.
+func isASCIIHost(host string) bool {
+	for i := 0; i < len(host); i++ {
+		if host[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// isAmbiguousIPv4Literal reports whether host is a dotted, all-numeric literal
+// that netip.ParseAddr rejects but URL parsers still interpret as an IPv4
+// address using shorthand, octal or hexadecimal notation (e.g. "127.1",
+// "192.168.1", "0177.0.0.1", "0x7f.0.0.1"). Such hosts are never public DNS
+// names and must fail closed instead of being accepted as hostnames.
+func isAmbiguousIPv4Literal(host string) bool {
+	labels := strings.Split(host, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, label := range labels {
+		if !isNumericIPv4Label(label) {
+			return false
+		}
+	}
+	return true
+}
+
+func isNumericIPv4Label(label string) bool {
+	if label == "" {
+		return false
+	}
+	if hex, ok := strings.CutPrefix(strings.ToLower(label), "0x"); ok {
+		if hex == "" {
+			return false
+		}
+		for _, c := range hex {
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, c := range label {
+		if c < '0' || c > '9' {
 			return false
 		}
 	}

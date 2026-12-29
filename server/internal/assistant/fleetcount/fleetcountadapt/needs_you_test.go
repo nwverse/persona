@@ -103,6 +103,7 @@ func (r *badgeRows) VisitCardUnder(card slot.Slot) {
 }
 
 func (r *badgeRows) VisitTotal(total fleetcount.RowCount) { r.total = total.Wire() }
+func (r *badgeRows) VisitBotHomes(fleetcount.RowCount)    {}
 
 // The Agents list's rows, the badge's rows and the badge are fleetcount's, from the fixture's sessions and cards as
 // the hub sends them, read through this adapter: the server's replay of the definition the clients replay.

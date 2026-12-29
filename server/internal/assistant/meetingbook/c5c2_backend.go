@@ -3,6 +3,7 @@ package meetingbook
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -13,10 +14,13 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/recordinghost"
+	"github.com/nwverse/persona/server/internal/pushrefuse"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/screen"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // C5c2Base is the existing recording host surface the backend reuses. *assistant.recordingHost satisfies it without
@@ -35,9 +39,10 @@ type C5c2Base interface {
 	LastSeq(ctx context.Context, machine, session string) int
 	CanonicalMachine(machine string) string
 	MainSession(ctx context.Context) (machine, session string)
+	WebBase(ctx context.Context) string
 	SameMachine(a, b string) bool
 	InSpaceRecording(ctx context.Context, rawID string) bool
-	ConversationOrigins() (map[string]recordinghost.Origin, bool)
+	ConversationOrigins() (map[string]recordingwire.ConversationOrigin, bool)
 	Notify(ctx context.Context, n assistantwire.Notification) (assistantwire.NotifyResult, error)
 	NoteCard(ctx context.Context, source string, n assistantwire.Notification, res assistantwire.NotifyResult)
 	FeishuPushKeyed(ctx context.Context, machine, session, title, body, key string) error
@@ -60,12 +65,9 @@ type c5c2Deps struct {
 	EnsureTodo  func(ctx context.Context, sourceKey, title, notes, dueDate, priorID string) (db.TodoRow, bool, bool, error)
 	PublishTodo func(ctx context.Context, row db.TodoRow) error
 	ReadTurn    func(ctx context.Context, run *channel.Run) (channel.Reading, error)
-	// EnsureRoom creates the one restricted meeting room for a recording when no origin binding exists. The root
-	// fixes machine, session identity, guest kind/tools, profile and title; the candidate supplies only the recording.
-	EnsureRoom func(ctx context.Context, recording string) (SessionRef, error)
-	RoomHost   MeetingRoomHost
-	RoomOf     func(ctx context.Context, machine, session string) (recording string, ok bool, err error)
-	GuestOf    func(ctx context.Context, machine, session string) (tools []string, ok bool, err error)
+	RoomHost    MeetingRoomHost
+	RoomOf      func(ctx context.Context, machine, session string) (recording string, ok bool, err error)
+	GuestOf     func(ctx context.Context, machine, session string) (tools []string, ok bool, err error)
 }
 
 // C5c2Deps is the exported alias of the root dependency functions.
@@ -216,6 +218,7 @@ type recordingOwnerCore interface {
 	OutputLang(r *recordingwire.Recording) recordingwire.Language
 	WritingOwner(lang recordingwire.Language) recordingwire.Owner
 	DayRecapClock() (recordingwire.Clock, bool)
+	RecordingDays() int
 }
 
 // ownerSnapshot is empty while the knowledge base is not open: the caller keeps what it was told last.
@@ -233,7 +236,7 @@ func (b *c5c2Backend) ownerSnapshot(ctx context.Context) OwnerSnapshot {
 
 func ownerSnapshotOf(core recordingOwnerCore) OwnerSnapshot {
 	lang := core.OutputLang(&recordingwire.Recording{})
-	out := OwnerSnapshot{Name: core.WritingOwner(lang).Name, Language: string(lang)}
+	out := OwnerSnapshot{Name: core.WritingOwner(lang).Name, Language: string(lang), TextDays: core.RecordingDays()}
 	if zone := core.Zone(); zone != nil {
 		out.Zone = zone.String()
 	}
@@ -297,34 +300,6 @@ func (b *c5c2Backend) StartBound(ctx context.Context, req StartBoundRequest) (Se
 			return SessionRef{}, err
 		}
 		return SessionRef{MachineID: sess.MachineID, SessionID: sess.SessionID}, nil
-	case BoundModeRoom:
-		ref, found, readOK := originFor(a, c5c2OriginMeeting, req.DomainRef.RecordingID)
-		if !readOK {
-			return SessionRef{}, ErrHostPortUnavailable
-		}
-		if !found {
-			assistant, ok := a.(*c5c2Assistant)
-			if !ok {
-				return SessionRef{}, ErrBoundTargetForbidden
-			}
-			switch {
-			case assistant.deps.EnsureRoom != nil:
-				ref, err = assistant.deps.EnsureRoom(ctx, req.DomainRef.RecordingID)
-			default:
-				host := assistant.deps.RoomHost
-				if host == nil {
-					return SessionRef{}, ErrBoundTargetForbidden
-				}
-				ref, err = ensureMeetingRoom(ctx, host, req.DomainRef.RecordingID)
-			}
-			if err != nil {
-				return SessionRef{}, err
-			}
-		}
-		if ref.MachineID == "" || ref.SessionID == "" {
-			return SessionRef{}, ErrBoundTargetForbidden
-		}
-		return b.sendToBound(ctx, a, req, ref, false)
 	default:
 		return SessionRef{}, ErrBoundTargetForbidden
 	}
@@ -417,11 +392,26 @@ func (b *c5c2Backend) SendBound(ctx context.Context, req SendBoundRequest) (Boun
 	} else if !b.boundTargetAllowed(ctx, a, req.DomainRef.RecordingID, req.Mode, req.Target) {
 		return BoundSendResult{}, ErrBoundTargetForbidden
 	}
-	params, err := a.SendParams(ctx, assistantwire.SendParams{MachineID: req.Target.MachineID,
-		SessionID: req.Target.SessionID,
-		Params:    c5c2NodeSendParams(req.Target.SessionID, req.Text, req.ClientMessageID, req.Images)})
-	if err != nil {
-		return BoundSendResult{State: BoundDeliveryNotSent}, nil
+	params := c5c2NodeSendParams(req.Target.SessionID, req.Text, req.ClientMessageID, req.Images)
+	fromMeeting := req.Mode == BoundModeRoom && req.Source == BoundSourceMeeting
+	if req.Mode == BoundModeRoom {
+		rec, err := b.roomTaking(ctx, req.DomainRef.RecordingID, req.Target)
+		if err != nil {
+			return BoundSendResult{}, err
+		}
+		if fromMeeting {
+			host, err := b.roomHost()
+			if err != nil {
+				return BoundSendResult{}, err
+			}
+			params["message_source"] = &proto.MessageSource{Kind: proto.SourceMeeting, Title: roomMeetingName(rec, host.Location(ctx))}
+		}
+	}
+	if !fromMeeting { // what SendParams adds and notes is for the owner's own words
+		if params, err = a.SendParams(ctx, assistantwire.SendParams{MachineID: req.Target.MachineID,
+			SessionID: req.Target.SessionID, Params: params}); err != nil {
+			return BoundSendResult{State: BoundDeliveryNotSent}, nil
+		}
 	}
 	undo := func() {}
 	if req.Mode == BoundModeMain {
@@ -432,7 +422,9 @@ func (b *c5c2Backend) SendBound(ctx context.Context, req SendBoundRequest) (Boun
 		undo = rollback
 	}
 	err = b.sendBoundOnce(ctx, a, req.DomainRef.RecordingID, req.Mode, req.Target, req.ClientMessageID, params, func() {
-		a.UserSpoke(ctx, assistantwire.SessionRef{MachineID: req.Target.MachineID, SessionID: req.Target.SessionID})
+		if !fromMeeting {
+			a.UserSpoke(ctx, assistantwire.SessionRef{MachineID: req.Target.MachineID, SessionID: req.Target.SessionID})
+		}
 	})
 	if errors.Is(err, ErrRoomTurnSendUnknown) {
 		return BoundSendResult{State: BoundDeliveryUnknown}, nil
@@ -531,6 +523,9 @@ func (b *c5c2Backend) ResolveBound(ctx context.Context, req ResolveBoundRequest)
 	}
 }
 
+// sourceTodoNotesMost is the longest notes lifecycle.ValidateSourceTodo takes, in bytes.
+const sourceTodoNotesMost = 32 << 10
+
 func (b *c5c2Backend) EnsureSourceTodo(ctx context.Context, req EnsureSourceTodoRequest) (EnsureSourceTodoResult, error) {
 	a, err := b.assistant()
 	if err != nil {
@@ -539,8 +534,15 @@ func (b *c5c2Backend) EnsureSourceTodo(ctx context.Context, req EnsureSourceTodo
 	if req.PriorTodoID != "" && !c5c2PriorTodoMatches(req) {
 		return EnsureSourceTodoResult{}, ErrSourceTodoBindingInvalid
 	}
-	key := fmt.Sprintf("%s:%d:%s", req.SourceRef, req.Revision, req.ItemKey)
-	row, created, deleted, err := a.EnsureRecordingSourceTodo(ctx, key, req.Title, req.Notes, req.DueDate, req.PriorTodoID)
+	key, notes := fmt.Sprintf("%s:%d:%s", req.SourceRef, req.Revision, req.ItemKey), req.Notes
+	if link := deeplink.Web(a.WebBase(ctx), deeplink.Recording(req.SourceRef)); link != "" {
+		// The link stays whole: notes at the limit give way to it.
+		notes = textfmt.CutBytes(notes, sourceTodoNotesMost-len(link)-1) + "\n" + link
+	}
+	row, created, deleted, err := a.EnsureRecordingSourceTodo(ctx, key, req.Title, notes, req.DueDate, req.PriorTodoID)
+	if errors.Is(err, db.ErrSourceTodoPriorForeign) {
+		return EnsureSourceTodoResult{}, ErrSourceTodoBindingInvalid
+	}
 	if err != nil {
 		return EnsureSourceTodoResult{}, err
 	}
@@ -561,16 +563,21 @@ func (b *c5c2Backend) EnsureSourceTodo(ctx context.Context, req EnsureSourceTodo
 	if created {
 		state = SourceTodoCreated
 	}
-	return EnsureSourceTodoResult{ID: row.ID, State: state, Item: &SourceTodoItem{
+	item := &SourceTodoItem{
 		ID: row.ID, Title: row.Title, Notes: row.Notes, Done: row.DoneAt != nil, DoneAt: row.DoneAt,
 		CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
-	}}, nil
+	}
+	if row.DueDate != nil {
+		item.DueDate = row.DueDate.Format(time.DateOnly)
+	}
+	return EnsureSourceTodoResult{ID: row.ID, State: state, Item: item}, nil
 }
 
 // c5c2PriorTodoMatches permits claiming only the deterministic id derived from this exact recording, document
-// version and action; an arbitrary existing todo can never be attached to a recording source.
+// version and action, or a to-do the hub made: the store takes that one only when an action of this recording claimed it.
+// An arbitrary existing todo can never be attached to a recording source.
 func c5c2PriorTodoMatches(req EnsureSourceTodoRequest) bool {
-	return req.PriorTodoID == recordingwire.MinutesTodoID(req.SourceRef, req.Revision, req.ItemKey) ||
+	return HubTodoID(req.PriorTodoID) || req.PriorTodoID == recordingwire.MinutesTodoID(req.SourceRef, req.Revision, req.ItemKey) ||
 		req.PriorTodoID == recordingwire.DayRecapTodoID(req.SourceRef, req.Revision, req.ItemKey)
 }
 
@@ -602,29 +609,47 @@ func (b *c5c2Backend) Deliver(ctx context.Context, req DeliverRequest) (DeliverR
 		copiesReleased = res.ReleasedForCopy()
 	}
 	if copiesReleased {
+		body := c5c2DeliveryBody(req, a.WebBase(ctx))
 		for _, destination := range req.Destinations {
 			switch destination {
 			case DestinationFeishu:
-				if err := a.FeishuPushKeyed(ctx, "", "", req.Title, c5c2DeliveryBody(req), req.OccurrenceKey+"_"); err != nil {
+				if req.Kind == DeliverMinutes {
+					taken, err := b.returnMinutes(ctx, req.DomainRef.RecordingID)
+					if err != nil {
+						out.Results = append(out.Results, DestinationResult{Destination: destination, State: "unknown", Detail: err.Error()})
+						out.Unknown = true
+						continue
+					}
+					if taken {
+						out.Results = append(out.Results, DestinationResult{Destination: destination, State: "sent"})
+						continue
+					}
+				}
+				if err := a.FeishuPushKeyed(ctx, "", "", req.Title, body, req.OccurrenceKey+"_"); err != nil {
 					out.Results = append(out.Results, DestinationResult{Destination: destination, State: "unknown", Detail: err.Error()})
 					out.Unknown = true
 				} else {
 					out.Results = append(out.Results, DestinationResult{Destination: destination, State: "sent"})
 				}
 			case DestinationChannels:
-				per, err := a.ChannelPushTo(ctx, "", "", req.Title, c5c2DeliveryBody(req), req.RelatedKey, func(string) bool { return false })
+				ref := req.RelatedKey
+				if req.Kind == DeliverDayRecap {
+					ref = n.ID // told again until every channel took it: a channel takes one ref once
+				}
+				per, err := a.ChannelPushTo(ctx, "", "", req.Title, body, ref, func(string) bool { return false })
 				if err != nil {
 					out.Results = append(out.Results, DestinationResult{Destination: destination, State: "unknown", Detail: err.Error()})
 					out.Unknown = true
 					continue
 				}
+				state := "sent"
 				for ch, chErr := range per {
-					if chErr != nil {
+					if chErr != nil && !pushrefuse.PushRefused(chErr) { // a channel's refusal would come again
 						out.Results = append(out.Results, DestinationResult{Destination: destination + ":" + ch, State: "unknown"})
-						out.Unknown = true
+						out.Unknown, state = true, "unknown"
 					}
 				}
-				out.Results = append(out.Results, DestinationResult{Destination: destination, State: "sent"})
+				out.Results = append(out.Results, DestinationResult{Destination: destination, State: state})
 			}
 		}
 	}
@@ -636,6 +661,8 @@ func (b *c5c2Backend) deliverPhone(ctx context.Context, a C5c2Assistant, req Del
 	n assistantwire.Notification) (assistantwire.NotifyResult, DestinationResult) {
 	res, err := a.Notify(ctx, n)
 	switch {
+	case err != nil && pushrefuse.Refused(err):
+		return res, DestinationResult{Destination: DestinationPhone, State: "refused", Detail: err.Error()}
 	case err != nil:
 		return res, DestinationResult{Destination: DestinationPhone, State: "unknown", Detail: err.Error()}
 	case res.Unknown:
@@ -646,18 +673,24 @@ func (b *c5c2Backend) deliverPhone(ctx context.Context, a C5c2Assistant, req Del
 	case res.OK && res.ReleasedForCopy():
 		a.NoteCard(ctx, c5c2CardSource(req.Kind), n, res)
 		return res, DestinationResult{Destination: DestinationPhone, State: "sent"}
-	case res.OK:
-		return res, DestinationResult{Destination: DestinationPhone, State: "sent"}
+	case res.OK: // the hub's word of an earlier try, without its release: a hold told again answers so
+		return res, DestinationResult{Destination: DestinationPhone, State: "held"}
 	default:
 		return res, DestinationResult{Destination: DestinationPhone, State: "refused", Detail: res.Reason}
 	}
 }
 
-func c5c2DeliveryBody(req DeliverRequest) string {
-	if req.Link == "" {
+// c5c2DeliveryBody is the text of a copy outside the apps, where a page of theirs opens only at the hub's web address:
+// without one it is not named.
+func c5c2DeliveryBody(req DeliverRequest, web string) string {
+	link := req.Link
+	if strings.HasPrefix(link, "/") {
+		link = deeplink.Web(web, link)
+	}
+	if link == "" {
 		return req.Body
 	}
-	return req.Body + "\n" + req.Link
+	return req.Body + "\n" + link
 }
 
 func c5c2CardSource(kind string) string {
@@ -677,6 +710,20 @@ func c5c2NotDelivered(err error) bool {
 		return true
 	}
 	var re *rpc.Error
-	return errors.As(err, &re) && (re.Code == assistantwire.CodeBadRequest ||
-		re.Code == assistantwire.CodeMachineOffline)
+	if !errors.As(err, &re) {
+		return false
+	}
+	switch re.Code {
+	case assistantwire.CodeBadRequest, assistantwire.CodeMachineOffline,
+		screen.DialogOpen, screen.InputDraft, assistantwire.CodeConversationCompacting: // the computer typed nothing
+		return true
+	}
+	return false
+}
+
+// HubTodoID reports the shape of an id the hub gives a to-do it makes of an action (lifecycle.EnsureRecordingSourceTodo).
+func HubTodoID(id string) bool {
+	hexed, ok := strings.CutPrefix(id, "todo_")
+	raw, err := hex.DecodeString(hexed)
+	return ok && err == nil && len(raw) == 16
 }

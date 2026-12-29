@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -53,7 +52,7 @@ func writeSendTargetConflict(w http.ResponseWriter) {
 // The early read keeps retries out of manager preparation. A concurrent winner
 // of ClaimSend must pass the same target check.
 func (h *Hub) replaySend(w http.ResponseWriter, r *http.Request, m *Machine, sid, id string, claim bool) bool {
-	state, err := clientop.SendReceipt(r.Context(), h.store, id, m.cfg.ID, sid, claim)
+	state, err := clientop.SendReceipt(db.Send(r.Context()), h.store, id, m.cfg.ID, sid, claim)
 	switch {
 	case errors.Is(err, clientop.ErrSendTarget):
 		writeSendTargetConflict(w)
@@ -269,12 +268,12 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 	if clientMsgID != "" && h.store != nil && h.replaySend(w, r, m, sid, clientMsgID, false) {
 		return
 	}
-	if !terminal && !strict && channel.FromClientMsgID(clientMsgID, []string{"voice"}) == "voice" {
+	if !terminal && !strict && channel.FromClientMsgID(clientMsgID, []string{string(channel.KindVoice)}) == string(channel.KindVoice) {
 		r = h.withVerifiedVoiceOrigin(r)
 	}
 	indirect := viaMarked(p["via"]) // Siri or the share sheet: delivered, but not the owner's own input (project review, user_spoke)
 	if !terminal && !indirect && (isText && strings.TrimSpace(text) != "" || p["images"] != nil) {
-		r = h.captureHumanSubmission(r, text)
+		r = h.captureHumanSubmission(r.WithContext(db.Send(r.Context())), text)
 	}
 	stripReservedSendFields(p)
 	var start freshStart
@@ -369,34 +368,19 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		}
 		asSent = clientop.KeepableMessage(r.Context(), p, personSent(r.Context()))
 		sendCtx := r.Context()
-		if !h.isMember() && !strict && !answerOnly(r) && !indirect && personSent(sendCtx) && !legacyAppOwner(sendCtx) && clientMsgID != "" {
+		if !h.peerComponent().IsMember() && !strict && !answerOnly(r) && !indirect && personSent(sendCtx) && !legacyAppOwner(sendCtx) && clientMsgID != "" {
 			if caller := devicewire.CallerOf(sendCtx); caller.Kind == devicewire.CallerKindDevice &&
 				caller.OwnerSubject != "" && caller.CredentialID != "" && caller.BindingRevision >= 1 && caller.AdmissionID != "" {
-				if delStore := h.shareDelegationStore(); delStore != nil {
-					shareTurnTok := rand.Text() + rand.Text()
-					if putErr := delStore.PutShareDelegationTurn(sendCtx, shareTurnTok, db.ShareDelegationTurn{
-						ManagerID:           expectedOwner,
-						ConversationMachine: m.cfg.ID,
-						ConversationSession: sid,
-						ClientMsgID:         clientMsgID,
-						Issuer:              caller.Issuer,
-						CredentialID:        string(caller.CredentialID),
-						OwnerSubject:        caller.OwnerSubject,
-						BindingRevision:     caller.BindingRevision,
-						AdmissionID:         string(caller.AdmissionID),
-						MaxClaims:           shareDelegationMaxClaims,
-						ExpiresAt:           time.Now().UTC().Add(shareDelegationTurnTTL),
-					}); putErr == nil {
-						tokToRevoke := shareTurnTok
-						defer func() {
-							if !shareTurnDelivered {
-								revCtx, revCancel := context.WithTimeout(context.Background(), 5*time.Second)
-								defer revCancel()
-								_ = delStore.RevokeShareDelegationTurn(revCtx, tokToRevoke)
-							}
-						}()
-						sendCtx = withShareTurnToken(sendCtx, shareTurnTok)
-					}
+				if shareTurnTok := h.sharing().MintDelegationTurn(db.Send(sendCtx), expectedOwner, m.cfg.ID, sid, clientMsgID, caller); shareTurnTok != "" {
+					tokToRevoke := shareTurnTok
+					defer func() {
+						if !shareTurnDelivered {
+							revCtx, revCancel := context.WithTimeout(context.Background(), 5*time.Second)
+							defer revCancel()
+							h.sharing().RevokeDelegationTurn(db.Send(revCtx), tokToRevoke)
+						}
+					}()
+					sendCtx = withShareTurnToken(sendCtx, shareTurnTok)
 				}
 			}
 		}
@@ -410,7 +394,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 			// Older owner messages to it are kept undelivered: this one is kept behind them, never sent first.
 			if id, _ := asSent["client_msg_id"].(string); !strict && id != "" && rpcCodeOf(err) == assistantwire.CodeUndeliveredAhead {
 				if status, body, ok := h.keepUndeliveredWithBody(r.Context(), expectedOwner, m, sid, asSent, assistantwire.CodeUndeliveredAhead, "", nil); ok {
-					h.recordAcceptedProjectReviewInput(r.Context(), r, m.cfg.ID, sid, id, nil, indirect)
+					h.recordAcceptedProjectReviewInput(db.Send(r.Context()), r, m.cfg.ID, sid, id, nil, indirect)
 					writeRaw(w, status, body)
 					return
 				}
@@ -461,7 +445,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		ctx = context.WithValue(ctx, contentTaintAttestedKey{}, true)
 	}
 	id, _ := p["client_msg_id"].(string)
-	if ch := channel.FromClientMsgID(id, []string{"voice"}); ch != "" {
+	if ch := channel.FromClientMsgID(id, []string{string(channel.KindVoice)}); ch != "" {
 		h.channelNoted(ch, m.cfg.ID, sid) // a voice conversation's errand (docs/extensions/channels.md "Source markers")
 	}
 	l := h.requestLang(r)
@@ -582,7 +566,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		shareTurnDelivered = true
 	}
 	if h.store != nil {
-		commit := context.WithoutCancel(ctx)
+		commit := db.Send(context.WithoutCancel(ctx))
 		recorded, err := h.settleProjectReviewOwner(commit, r, m.cfg.ID, sid, id, outcome, indirect)
 		if recorded && err != nil {
 			// The receipt outranks the review notice: left in "sending", a retry of this id would be answered
@@ -907,19 +891,7 @@ func writeSendAssistantErr(w http.ResponseWriter, r *http.Request, err error) {
 	writeAssistantErr(w, r, err)
 }
 
-func rpcCodeOf(err error) string {
-	var re *rpc.Error
-	if errors.As(err, &re) {
-		return re.Code
-	}
-	return ""
-}
+func rpcCodeOf(err error) string { return clientop.RPCCodeOf(err) }
 
 // errorCodeOf is an error answer's code ("" for none).
-func errorCodeOf(body []byte) string {
-	var e struct {
-		Code string `json:"code"`
-	}
-	_ = json.Unmarshal(body, &e)
-	return e.Code
-}
+func errorCodeOf(body []byte) string { return clientop.ErrorCodeOf(body) }

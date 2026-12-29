@@ -18,8 +18,12 @@ Use Feishu as yourself through [LarkAgentX](https://github.com/cv-cat/LarkAgentX
 - **In-app Feishu document reader & `larkx_read_doc` (0.7.0).**
   - Declares `contributes.api` (`prefix: "lark"`, `features: ["lark_docs"]`) and `contributes.messaging` (`documents` capability + `links` for `/docx/`, `/docs/`, `/doc/`, `/wiki/`), serving `GET /api/v1/lark/raw/documents/read` (`format=json` ProseMirror tree and `format=markdown`), `GET /api/v1/lark/raw/documents/media/<token>`, `GET /api/v1/messaging/larkx/documents`, and `GET /api/v1/messaging/larkx/media/doc/<token>` over the existing Feishu web session cookies so Persona apps open Feishu documents natively with inline images and copy/export permission flags.
   - Adds the read-only `larkx_read_doc` assistant tool to read Feishu `docx`, `wiki` (pointing to docx or legacy doc), and legacy `docs` bodies as clean Markdown with outline and permission flags.
-- **Scoped trusted sender rules (`agent_trusted_rules`, 0.8.0; `require_mention`, 0.9.0).**
-  - Adds structured `agent_trusted_rules` (up to 64 rules, default empty) so authorized non-owner senders can trigger the full `/agent` assistant by exact `chat`, all `dm`, all `group`, or `all` chats with per-rule `prefixes` (default `/agent`), opt-in `allow_mention` (default `false`), and opt-in `require_mention` (default `false`, requiring both a structured `@me` mention and an allowed prefix such as `@owner /agent task`), while keeping `guest_dm_*` fallback intact for non-matching DMs. See [Trusted sender rules](#trusted-sender-rules-080).
+- **Scoped trusted sender rules (`agent_trusted_rules`, 0.8.0; `require_mention`, 0.9.0; `allow_bot`, 0.12.0; wildcard `sender_id: "*"`, 0.13.0).**
+  - Adds structured `agent_trusted_rules` (up to 64 rules, default empty) so authorized non-owner senders—either exact sender IDs or the single-character wildcard `"*"` for any non-owner human sender—can trigger the full `/agent` assistant by exact `chat`, all `dm`, all `group`, or `all` chats with per-rule `prefixes` (default `/agent`), opt-in `allow_mention` (default `false`; forbidden for `"*"`), opt-in `require_mention` (default `false`, required for `"*"`, requiring both a structured `@me` mention and an allowed prefix such as `@owner /agent task`), and opt-in `allow_bot` (default `false`; exact sender IDs only, forbidden for `"*"`, allowing a specific bot/agent sender on that rule while keeping anti-loop guards enforced), while keeping `guest_dm_*` fallback intact for non-matching DMs. See [Trusted sender rules](#trusted-sender-rules-080).
+- **Opt-in Owner Perspective guidance (`perspective_*`, 0.14.0).**
+  - Adds five default-off advanced settings (`perspective_enabled`, `perspective_mode`, `perspective_profile_file`, `perspective_inline_notes`, `perspective_use_memory_hints`) to inject a Decision-before-Style Owner Perspective advisory layer (Persona, Perspective heuristics, Relationship scope, Style) while keeping security, guest airlock, anti-prompt-injection, `guest_dm_review`, and confirmation gates strictly authoritative. See [Owner Perspective](#owner-perspective-0140).
+- **Mention marks in group inbox context (0.14.1).**
+  - Each message in a group or topic item's context says after its sender whom it really mentions: the signed-in user, everyone, or other people by name. People are told apart by account id, and an `@name` typed as plain text gets no mark. Triage reads these marks to tell a request to you from one to somebody else. Names in these lines are written without colons, line breaks or full-width brackets, so a name cannot pose as a mark.
 
 ## Persona Messages
 
@@ -148,7 +152,7 @@ With user consent, a host can call the `larkx_mark_read` action with `chat` and 
 
 ## Send pictures and files
 
-`larkx_send` and `larkx_send_dm` also take `image` and `file`: the absolute path of a local picture (PNG, JPEG, GIF, WebP or BMP, up to 10 MB) or file (up to 30 MB) on the hub's machine. `text` is then optional; the text, the picture and the file each go as a message of their own, in that order, and `reply_to` puts all of them in the topic. The phone confirmation lists each file's name, type, size, path and SHA-256 prefix before the text. Nothing is uploaded until the user approves, and a file that changed after the card is not sent. Symbolic links, directories, devices, empty or oversized files, credential locations (`.ssh`, `.env`, private keys, the hub's `.persona` directory, this extension's data and the like) are refused. Details are in the [extension guide](../../docs/extensions/larkx.md#pictures-and-files).
+`larkx_send` and `larkx_send_dm` also take `image` and `file`: the absolute path of a local picture (PNG, JPEG, GIF, WebP or BMP, up to 10 MB) or file (up to 30 MB) on the hub's machine. `text` is then optional; the text, the picture and the file each go as a message of their own, in that order, and `reply_to` puts all of them in the topic. The phone confirmation lists each file's name, type, size, path and SHA-256 prefix before the text. Nothing is uploaded until the user approves, and a file that changed after the card is not sent. Symbolic links, directories, devices, empty or oversized files, credential locations (`.ssh`, `.env`, private keys, the hub's `.persona` directory, this extension's data and the like) are refused. When the extension runs in the Linux sandbox (its own `/tmp` and no mount of the home directory), the hub validates the path on the host and copies only that one approved file into this extension's private data directory for the send; the confirmation card still shows the host path. No home directory or `/tmp` is mounted into the sandbox. Details are in the [extension guide](../../docs/extensions/larkx.md#pictures-and-files).
 
 ## Invoke the assistant by mentioning yourself
 
@@ -164,18 +168,25 @@ Each rule is a flat object in the Persona configuration form (all subfields are 
 
 | Field | Required | Meaning |
 | --- | --- | --- |
-| `sender_id` | Yes | Exact, case-sensitive stable sender ID from `larkx` messages, `larkx_members`, or `larkx_search` (same ID scheme as `guest_dm_allowed_senders`; no display names, whitespace, or wildcards). |
+| `sender_id` | Yes | Exact, case-sensitive stable sender ID from `larkx` messages, `larkx_members`, or `larkx_search` (same ID scheme as `guest_dm_allowed_senders`; no display names), or the single character `"*"` (since 0.13.0) to match any non-owner human sender. Whitespace and other wildcard patterns (such as `ou_*` or `*123`) remain rejected. A `"*"` rule must set `require_mention: true` and cannot enable `allow_mention: true` or `allow_bot: true`. |
 | `scope` | Yes | `chat` (single conversation matching `chat_id`), `dm` (all 1:1 direct chats with this sender), `group` (all group and topic chats with this sender), or `all` (all direct and group chats). |
 | `chat_id` | Only when `scope` is `chat` | Exact chat ID from `larkx_chats` (same ID scheme as `guest_dm_allowed_chats`). Must stay empty for `dm`, `group`, or `all`. |
 | `prefixes` | No | Optional delimited string of one or more allowed trigger prefixes separated by `,`, `;`, spaces, or newlines (empty defaults to `/agent`). Each prefix must be 2–100 characters without whitespace, control characters, colons, leading `@`, reserved commands (`/stop`, `/停止`, `/停`, `/help`, `/new`, `/main`, `/status`), or AI reply-suffix conflicts. Prefixes ending in a letter or digit require whitespace, a colon, or end-of-message after them; symbol-ending prefixes such as `>>` may precede the text directly. |
-| `allow_mention` | No | Boolean, defaults to `false` so routine `@me` mentions in group or global scopes do not accidentally trigger the full assistant. Set to `true` to also allow real structured `@me` mentions alone (`@all` and plain text never count; still gated by `agent_mention`). Mutually exclusive with `require_mention`. Even with `allow_mention: false`, a message combining a structured `@me` with an allowed prefix (such as `@owner /agent task`) still triggers by prefix. |
-| `require_mention` | No | Boolean, defaults to `false` (since 0.9.0). Set to `true` to require that prefix triggers on this rule also carry a real structured `@me` mention (`@all` and plain text never count), such as `@owner /agent task`. Plain `/agent task` without `@me` and plain `@owner question` without an allowed prefix both fail to trigger the full assistant (plain `@owner question` in DMs continues to fall back to `guest_dm_*` when enabled). Mutually exclusive with `allow_mention`; remains active even if `agent_mention` is off. |
+| `allow_mention` | No | Boolean, defaults to `false` so routine `@me` mentions in group or global scopes do not accidentally trigger the full assistant. Set to `true` to also allow real structured `@me` mentions alone (`@all` and plain text never count; still gated by `agent_mention`). Mutually exclusive with `require_mention`, and forbidden when `sender_id` is `"*"`. Even with `allow_mention: false`, a message combining a structured `@me` with an allowed prefix (such as `@owner /agent task`) still triggers by prefix. |
+| `require_mention` | No | Boolean, defaults to `false` (since 0.9.0; required to be `true` when `sender_id` is `"*"`). Set to `true` to require that prefix triggers on this rule also carry a real structured `@me` mention (`@all` and plain text never count), such as `@owner /agent task`. Plain `/agent task` without `@me` and plain `@owner question` without an allowed prefix both fail to trigger the full assistant (plain `@owner question` in DMs continues to fall back to `guest_dm_*` when enabled). Mutually exclusive with `allow_mention`; remains active even if `agent_mention` is off. |
+| `allow_bot` | No | Boolean, defaults to `false` (since 0.12.0; forbidden when `sender_id` is `"*"`). By default, bot/agent senders (`sender_type` of `"bot"` or `"agent"`, or group members cached with `kind: "bot"`) and 1:1 bot chats are rejected to prevent automated loops. Set to `true` on an exact-sender rule to allow that specific bot sender to trigger the full assistant subject to `scope`, `chat_id`, `prefixes`, `allow_mention`, `require_mention`, and all anti-loop guards. When the same `sender_id` has both `allow_bot: false` and `allow_bot: true` rules, bot senders match only the exact `allow_bot: true` rules. |
 
 Example (synthetic placeholders only):
 
 ```json
 {
   "agent_trusted_rules": [
+    {
+      "sender_id": "*",
+      "scope": "all",
+      "prefixes": "/agent",
+      "require_mention": true
+    },
     {
       "sender_id": "u_trusted_1",
       "scope": "chat",
@@ -187,14 +198,21 @@ Example (synthetic placeholders only):
       "sender_id": "u_trusted_1",
       "scope": "dm",
       "allow_mention": true
+    },
+    {
+      "sender_id": "b_trusted_bot",
+      "scope": "group",
+      "prefixes": "/agent",
+      "require_mention": true,
+      "allow_bot": true
     }
   ]
 }
 ```
 
-- **Union evaluation:** When multiple rules match the same `(sender_id, chat_id)`, their union applies (any matching rule's prefix or `allow_mention: true` triggers; longest prefix wins, then configured route match, then most specific scope).
+- **Union evaluation & precedence:** When multiple exact and/or wildcard (`"*"`) rules match the same `(sender_id, chat_id)`, their union applies (any matching rule's prefix or exact-rule `allow_mention: true` triggers; longest prefix wins, then exact `sender_id` over `"*"`, then configured route match, then most specific scope). For bot/agent senders or 1:1 bot chats, only exact-sender rules with `allow_bot: true` participate; `"*"` rules never admit bots.
 - **Precedence with `guest_dm_*`:** With the default guest settings, a message matching `agent_trusted_rules` runs as a full `/agent` turn and is not reported as a guest DM. A message that does not match (including a plain `@me` when `allow_mention` is `false` or an unallowed prefix) falls back cleanly to `guest_dm_*` when enabled, or is ignored.
-- **Safety boundaries:** System messages, bots (`sender_type != "user"` or bot/official/system chats), recalled/deleted messages, messages older than 10 minutes, history backfill, reply-suffix messages (matching either `agent_reply_suffix` or `guest_dm_reply_suffix`), and owner `command_hooks` are never triggered. For `dm` and `group` scopes, unknown or conflicting conversation types fail closed. Every trusted request injects an actual-requester notice into the assistant's context naming the sender, `sender_id`, matched trust scope (`chat`/`dm`/`group`/`all`), original text, and structured mentions.
+- **Safety boundaries:** System messages, non-opt-in bots (`sender_type` other than `"user"` unless `"bot"`/`"agent"` with `allow_bot: true`, or official/system chats; 1:1 bot chats require `allow_bot: true`), recalled/deleted messages, messages older than 10 minutes, history backfill, reply-suffix messages (matching either `agent_reply_suffix` or `guest_dm_reply_suffix`), and owner `command_hooks` are never triggered. For `dm` and `group` scopes, unknown or conflicting conversation types fail closed. Every trusted request injects an actual-requester notice into the assistant's context naming the sender, `sender_id`, matched trust scope (`chat`/`dm`/`group`/`all`), original text, and structured mentions.
 
 ## Optional visitor triggers and topic rules
 
@@ -264,6 +282,8 @@ The `outbound_send` connector capability integrates with the hub's owner-approve
 
 `connector.outbound.prepare` is read-only: it verifies an **existing conversation id**, offers the signed-in user identity, and classifies the verified destination as `owner_dm` or `group`. It never searches for a substitute or guesses from cached messages. Unknown conversation ids and signed-out accounts return a disabled option. As of 0.4.21, a numeric **user id** from a scoped communication grant may instead be resolved through `chats.CheckP2PChatsExistByUser` (`chatterChatMap`), a read-only lookup that does not create a chat. The returned conversation is then independently verified as `owner_dm`; a missing mapping, group destination or changed mapping at send time is refused. Conversation ids from `larkx_chats` remain valid. Person ids from ordinary `larkx_send` flows are not automatically accepted outside this owner-authorized transport.
 
+For a regular Lark CLI Inbox reply, the picker can offer the signed-in account even when the source includes a message reference. Choosing this option posts **a new message in the same chat**, without a quote. The extension checks up to 100 recent local conversations against live Feishu metadata and requires one exact open chat ID match. It verifies the numeric chat ID and open chat ID again before delivery. Older, excluded or unverified chats may have no owner option. The hub must remove the foreign reference at dispatch. Thread replies stay blocked.
+
 `connector.outbound.send` rechecks the selected account, destination and chat scope, then sends once per `request_key`. Claims and confirmed delivery references survive restarts in the existing extension database. A missing response or message id is `unknown`; that request is never resent automatically. Reusing a confirmed key for different content is refused. Explicit numeric person mentions are supported; everyone mentions, quoted replies and thread replies are refused by this transport. Existing phone-confirmed tools and `/agent` replies retain their behavior.
 
 For a user-id resolution, the connector additionally reads the conversation's chatter list and requires the exact expected member set: the signed-in account and that recipient, or only the signed-in account for a self-chat. Missing members, bots or third parties, an incomplete/paginated response, and metadata failures refuse the send. Numeric ids must be ASCII decimal; Unicode digits and superscripts never reach the user-id lookup. If either a former conversation id or a user-id lookup cannot be verified, the error mentions both possibilities.
@@ -271,3 +291,26 @@ For a user-id resolution, the connector additionally reads the conversation's ch
 The hub checks the exact Agent session, recipient allowlist, expiry, revocation, task lifetime and group permission before calling this transport and records its audit. The connector does not create or enlarge grants. `thread.page` already reads the conversation's locally received messages, including new long-connection events; it does not mark messages read. It is not a promise of an immediate remote-history refresh during connection loss.
 
 Tests use synthetic backends only. Installing, activating the hub setting, creating a grant and sending to a real recipient are separate owner-approved steps; source/mock test success is not live end-to-end acceptance.
+
+## Owner Perspective (0.14.0)
+
+Owner Perspective is strictly **opt-in** (`perspective_enabled: false` by default, zero behavior change on upgrade). All five settings live under the **Advanced** section:
+
+| Setting | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `perspective_enabled` | `boolean` | `false` | Master toggle enabling the Owner Perspective advisory section in `/agent` and delegate reply guidance. |
+| `perspective_mode` | `string` (`draft_confirm` \| `direct`) | `"draft_confirm"` | `draft_confirm` holds uncertain, sensitive, or commitment-bearing replies for owner confirmation and never weakens `guest_dm_mode`, `guest_dm_review`, or phone confirmation gates; `direct` applies Perspective framing directly while still obeying every security and confirmation gate. |
+| `perspective_profile_file` | `string` (max 200 chars) | `""` | Relative path inside the `larkx` private data directory (for example `perspective.md` or `profiles/owner.md`). Absolute paths, `..` traversal, symlinks, group/world-writable files, non-regular files, and secret/database files (`larkx.db`, `routes.json`, `.env*`, keys) are rejected; loaded content is bounded to 8,000 characters (32 KiB read cap) and skipped safely with metadata-only logging if missing or unreadable. |
+| `perspective_inline_notes` | `string` (max 4,000 chars) | `""` | Optional inline four-layer Owner Perspective heuristics for owners who prefer not to manage a separate file. |
+| `perspective_use_memory_hints` | `boolean` | `true` | Effective only while `perspective_enabled` is `true`. Instructs the assistant to consult available authorized Persona memory/relationship hints (such as `enkeep-memory` when installed and same-chat history) strictly within authorized scope and defer final wording calibration to `outbound-style` when present, without cross-extension code dependencies. |
+
+### Four-layer Decision-before-Style model
+
+When enabled, `larkx` injects an advisory `## Owner Perspective (Opt-In Advisory Layer)` section **after** immutable security, context, trusted-requester, guest-airlock, disclosure-footer, and anti-prompt-injection rules (explicitly declaring that those safety and review rules always override Perspective notes):
+
+1. **Perspective (Decision first):** Decide the owner's likely *action* before phrasing—answer directly, ask one targeted clarifying question, push back or flag risk, escalate to the owner / hold for confirmation, decline an out-of-scope commitment, or stay silent where appropriate.
+2. **Relationship:** Apply per-peer context strictly within the authorized chat scope; never leak cross-chat facts or fabricate commitments.
+3. **Persona & Style:** Match role framing, tone, and rhythm without copying literal facts from exemplars, while preserving configured AI disclosure suffixes (`agent_reply_suffix` / `guest_dm_reply_suffix`).
+4. **Memory & Outbound-Style Coordination:** Optionally reference authorized `enkeep-memory` / same-chat signals and defer final phrasing polish to `outbound-style`.
+
+Guest DM wire payloads retain their exact strict hub contract (`id`, `text`, `chat_id`, `chat_kind`, `owner`, `guest`, plus `topic_root` for groups) so guest airlock validation and `guest_dm_review` are never weakened. See [`assistant/perspective-guide.md`](assistant/perspective-guide.md) for the full 4-layer Markdown template, history distillation steps, blind testing, and draft-edit calibration workflow.

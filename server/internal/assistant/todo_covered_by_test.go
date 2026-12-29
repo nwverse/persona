@@ -6,8 +6,6 @@ import (
 	"context"
 	"strings"
 	"testing"
-
-	"github.com/nwverse/persona/server/internal/prompts"
 )
 
 func enableCoveredByTask(t *testing.T, s *Service) {
@@ -165,18 +163,6 @@ func TestCoveredByTerminalTargetEmitsOneLookback(t *testing.T) {
 	for _, want := range []string{source.Title, target.Title, target.ID} {
 		if !strings.Contains(e.CoveredByDone, want) {
 			t.Fatalf("look-back text missing %q:\n%s", want, e.CoveredByDone)
-		}
-	}
-}
-
-func TestCoveredByDoneWakeLanguages(t *testing.T) {
-	for locale, language := range map[string]string{"zh-Hans": "Simplified Chinese", "en": "English", "ja": answerLanguage("ja")} {
-		text := prompts.RenderCoveredByDoneWake(prompts.CoveredByDoneWake{
-			Language: answerLanguage(locale), SourceID: "todo_src", SourceTitle: "Investigation",
-			TargetID: "todo_tgt", TargetTitle: "Landing", Outcome: "done",
-		})
-		if !strings.Contains(text, "todo_src") || !strings.Contains(text, "todo_tgt") || !strings.Contains(text, "Use "+language+" for owner-facing text") {
-			t.Fatalf("%s missing task reference or owner language: %q", locale, text)
 		}
 	}
 }

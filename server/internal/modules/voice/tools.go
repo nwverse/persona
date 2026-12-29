@@ -71,9 +71,9 @@ func toolDecls(names []string, meeting bool, language ...string) []toolDecl {
 	return out
 }
 
-// runTool runs one of the hub tools (ask_persona is the conversation's: it answers later) and returns what the model
-// is told, in language l.
-func runTool(ctx context.Context, hub *hubClient, l i18n.Lang, name, args string) string {
+// hubTool runs one of the hub tools (ask_persona is the conversation's: it answers later) and returns what the model
+// is told, in language l; doubt: it sent something that may or may not have got there (sendFailure's unknown).
+func hubTool(ctx context.Context, hub *hubClient, l i18n.Lang, name, args string) (out string, doubt bool) {
 	res := prompts.VoiceToolResult{Lang: string(l), Tool: name}
 	var in struct {
 		Query     string `json:"query"`
@@ -85,14 +85,14 @@ func runTool(ctx context.Context, hub *hubClient, l i18n.Lang, name, args string
 	}
 	if strings.TrimSpace(args) != "" && json.Unmarshal([]byte(args), &in) != nil {
 		if slices.Contains([]string{"kb_get", "todo_list", "schedule_list"}, name) {
-			return prompts.RenderVoiceReadResult(prompts.VoiceReadResult{Tool: name, Code: "bad_args"})
+			return prompts.RenderVoiceReadResult(prompts.VoiceReadResult{Tool: name, Code: "bad_args"}), false
 		}
 		res.Code = "bad_args"
-		return prompts.RenderVoiceToolResult(res)
+		return prompts.RenderVoiceToolResult(res), false
 	}
 	switch name {
 	case "kb_get", "todo_list", "schedule_list":
-		return readTool(ctx, hub, name, strings.TrimSpace(in.Kind), strings.TrimSpace(in.ID), strings.TrimSpace(in.Query))
+		return readTool(ctx, hub, name, strings.TrimSpace(in.Kind), strings.TrimSpace(in.ID), strings.TrimSpace(in.Query)), false
 	case "search_knowledge":
 		if strings.TrimSpace(in.Query) == "" {
 			res.Code = "bad_args"
@@ -134,7 +134,7 @@ func runTool(ctx context.Context, hub *hubClient, l i18n.Lang, name, args string
 					slices.Contains(approvalCards, ix.Kind) && requiresScreenConfirm(ix)
 			}) {
 				return prompts.RenderVoiceRefused(prompts.VoiceRefused{Lang: string(l), Code: "failed", Task: task,
-					Reason: i18n.T(l, "voice-session.outbound_approval_on_screen"), Agent: true})
+					Reason: i18n.T(l, "voice-session.outbound_approval_on_screen"), Agent: true}), false
 			}
 		}
 		// As long as a send to the main conversation may take (sendTimeout): an agent that is offline is resumed first.
@@ -145,12 +145,12 @@ func runTool(ctx context.Context, hub *hubClient, l i18n.Lang, name, args string
 		if err != nil {
 			code, reason := sendFailure(maybeSent(err))
 			reason, _ = localizeVoiceHubError(l, reason)
-			return prompts.RenderVoiceRefused(prompts.VoiceRefused{Lang: string(l), Code: code, Task: task, Reason: reason, Agent: true})
+			return prompts.RenderVoiceRefused(prompts.VoiceRefused{Lang: string(l), Code: code, Task: task, Reason: reason, Agent: true}), code == "unknown"
 		}
 	default:
 		res.Code = "unknown_tool"
 	}
-	return prompts.RenderVoiceToolResult(res)
+	return prompts.RenderVoiceToolResult(res), false
 }
 
 // oneLine is s with its runs of white space (newlines too) as one space.

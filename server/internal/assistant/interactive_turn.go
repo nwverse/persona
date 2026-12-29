@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/mainchat"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/startops"
 	"github.com/nwverse/persona/server/internal/db"
@@ -15,8 +17,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
-
-type queuedMainVersion struct{}
 
 type interactiveTurnInput struct {
 	MainVersion string                 `json:"main_version,omitempty"`
@@ -54,7 +54,7 @@ func (s *Service) admitInteractiveTurn(w http.ResponseWriter, r *http.Request, i
 			apierr.Call(w, errAssistantSettingsUnread)
 			return true
 		}
-		input.MainVersion = v.mainStamp(v.MainSelection)
+		input.MainVersion = v.mainSelection().Version()
 	}
 	input.Lang = i18n.From(r.Context()).Or(i18n.FromRequest(r))
 	turn, err := startops.NewTurn(id, input, digestInput, input.Handoff, startMain)
@@ -120,7 +120,7 @@ func (s *Service) executeInteractiveTurn(ctx context.Context, row db.AssistantTu
 		if err == nil {
 			return "done", result, 0
 		}
-		if errors.Is(err, errStaleInboxTurn) || errors.Is(err, errSuggestionStale) {
+		if errors.Is(err, errStaleInboxTurn) || errors.Is(err, record.ErrSuggestionStale) {
 			return "failed", s.interactiveTurnError(ctx, in, err), 0
 		}
 		return "recording", result, 5 * time.Second // delivery is already confirmed, only retry the record
@@ -138,7 +138,7 @@ func (s *Service) executeInteractiveTurn(ctx context.Context, row db.AssistantTu
 			// This ID belongs only to the queue and the first transcript line.
 			in.Start.Start.ClientMsgID = row.ID
 			if in.Start.Start.Main { // an older row without a selection cannot replace the current main
-				ctx = context.WithValue(ctx, queuedMainVersion{}, in.MainVersion)
+				ctx = mainchat.WithVersion(ctx, in.MainVersion)
 			}
 		}
 		call, attempt := startops.Track(ctx, nil)
@@ -195,7 +195,7 @@ func (s *Service) interactiveTurnError(ctx context.Context, in interactiveTurnIn
 	explicitStatus := 0
 	if refused, ok := errors.AsType[*models.PickError](err); ok {
 		explicitStatus, err = refused.Status, refused.Err
-	} else if errors.Is(err, errStaleInboxTurn) || errors.Is(err, errSuggestionStale) {
+	} else if errors.Is(err, errStaleInboxTurn) || errors.Is(err, record.ErrSuggestionStale) {
 		explicitStatus = http.StatusConflict
 	}
 	return interactiveTurnResult{Error: startops.TurnErrorBody(lang, name, explicitStatus, err)}

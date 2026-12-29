@@ -12,13 +12,19 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
+
+	"github.com/nwverse/persona/sdk/go/ext"
 )
+
+const maxResponseBody = 4 << 20
 
 var (
 	errToken       = errors.New("FreshRSS rejected the API username or password; check the dedicated API credentials")
 	errUnavailable = errors.New("FreshRSS could not be reached; try again later")
 	errNotFound    = errors.New("FreshRSS could not find that article or feed")
 	errRateLimited = errors.New("FreshRSS rate limit reached; try again later")
+	errRedirect    = errors.New("FreshRSS redirected the request; redirects are not allowed")
 )
 
 type client struct {
@@ -29,9 +35,7 @@ type client struct {
 }
 
 func newClient(base, username, password string) *client {
-	return &client{base: strings.TrimRight(base, "/"), username: strings.TrimSpace(username), password: strings.TrimSpace(password), http: &http.Client{
-		Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}
+	return &client{base: strings.TrimRight(base, "/"), username: strings.TrimSpace(username), password: strings.TrimSpace(password), http: ext.NewSafeHTTPClient(20 * time.Second)}
 }
 
 func (c *client) invalidateAuth(stale string) {
@@ -60,15 +64,24 @@ func (c *client) login(ctx context.Context) (string, bool, error) {
 	req.Header.Set("Accept", "text/plain")
 	res, err := c.http.Do(req)
 	if err != nil {
-		return "", false, fmt.Errorf("%w: %v", errUnavailable, err)
+		if res != nil && res.Body != nil {
+			_ = res.Body.Close()
+		}
+		return "", false, c.transportErr(ctx, err, "")
 	}
 	defer res.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(res.Body, 8192))
 	if err != nil {
-		return "", false, errUnavailable
+		return "", false, c.transportErr(ctx, err, "")
 	}
 	if res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden {
 		return "", false, errToken
+	}
+	if res.StatusCode == http.StatusTooManyRequests {
+		return "", false, errRateLimited
+	}
+	if res.StatusCode >= 300 && res.StatusCode < 400 {
+		return "", false, errRedirect
 	}
 	if res.StatusCode != http.StatusOK {
 		return "", false, fmt.Errorf("FreshRSS login returned HTTP %d", res.StatusCode)
@@ -92,10 +105,15 @@ func (c *client) do(ctx context.Context, method, path string, query, form url.Va
 		return err
 	}
 	if out != nil {
+		if len(data) == 0 {
+			return errors.New("FreshRSS returned an empty response")
+		}
 		if err := json.Unmarshal(data, out); err != nil {
 			return errors.New("FreshRSS returned invalid JSON")
 		}
-	} else if strings.TrimSpace(string(data)) != "OK" && !json.Valid(data) {
+	} else if strings.TrimSpace(string(data)) != "OK" {
+		// The edit-tag write answers plain "OK"; a JSON error body or any other
+		// payload on a 200 is an unexpected outcome, not a confirmed write.
 		return errors.New("FreshRSS returned an unsuccessful operation")
 	}
 	return nil
@@ -137,6 +155,9 @@ func (c *client) doBytes(ctx context.Context, method, path string, query, form u
 	case http.StatusTooManyRequests:
 		return nil, errRateLimited
 	default:
+		if status >= 300 && status < 400 {
+			return nil, errRedirect
+		}
 		return nil, fmt.Errorf("FreshRSS returned HTTP %d", status)
 	}
 }
@@ -160,15 +181,18 @@ func (c *client) doBytesWithAuth(ctx context.Context, auth, method, path string,
 	}
 	res, err := c.http.Do(req)
 	if err != nil {
-		return nil, 0, fmt.Errorf("%w: %v", errUnavailable, err)
+		if res != nil && res.Body != nil {
+			_ = res.Body.Close()
+		}
+		return nil, 0, c.transportErr(ctx, err, auth)
 	}
 	defer res.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(res.Body, 4<<20+1))
-	if err != nil {
-		return nil, 0, errUnavailable
-	}
-	if len(data) > 4<<20 {
+	data, err := ext.ReadBounded(res.Body, maxResponseBody)
+	if errors.Is(err, ext.ErrResponseTooLarge) {
 		return nil, 0, errors.New("FreshRSS returned an oversized response")
+	}
+	if err != nil {
+		return nil, 0, c.transportErr(ctx, err, auth)
 	}
 	return data, res.StatusCode, nil
 }
@@ -205,6 +229,34 @@ func (c *client) subscriptions(ctx context.Context) ([]subscription, error) {
 	return out.Subscriptions, err
 }
 
+// article reads one exact reader item through the documented item contents
+// endpoint. The endpoint accepts only POST form parameters; a rejected cached
+// session is refreshed once because this call is a pure read.
+func (c *client) article(ctx context.Context, id string) (article, error) {
+	if !validItemID(id) {
+		return article{}, errors.New("invalid FreshRSS article ID")
+	}
+	var out struct {
+		Items []article `json:"items"`
+	}
+	form := url.Values{"i": {id}, "output": {"json"}}
+	err := c.do(ctx, http.MethodPost, "/reader/api/0/stream/items/contents", nil, form, &out)
+	if errors.Is(err, errToken) {
+		// doBytes already invalidated the stale cached session; one retry
+		// logs in again and repeats this idempotent read.
+		err = c.do(ctx, http.MethodPost, "/reader/api/0/stream/items/contents", nil, form, &out)
+	}
+	if err != nil {
+		return article{}, err
+	}
+	for _, item := range out.Items {
+		if item.ID == id || strings.EqualFold(item.ID, id) {
+			return item, nil
+		}
+	}
+	return article{}, errNotFound
+}
+
 func (c *client) actionToken(ctx context.Context) (string, error) {
 	data, err := c.doBytes(ctx, http.MethodGet, "/reader/api/0/token", nil, nil)
 	if err != nil {
@@ -236,4 +288,144 @@ func clipText(text string, limit int) string {
 		return string(r[:max(0, limit-1)]) + "…"
 	}
 	return text
+}
+
+// redact removes proxy or URL userinfo and the configured password from an
+// error string. It takes the auth token under the client lock; callers already
+// holding c.mu (login) must use redactWithAuth with an explicit value to avoid
+// re-entering the lock.
+func (c *client) redact(text string) string {
+	c.mu.Lock()
+	auth := c.auth
+	c.mu.Unlock()
+	return c.redactWithAuth(text, auth)
+}
+
+func (c *client) transportErr(ctx context.Context, err error, auth string) error {
+	if errors.Is(err, context.Canceled) || (ctx != nil && errors.Is(ctx.Err(), context.Canceled)) {
+		return fmt.Errorf("%w: %w", errUnavailable, context.Canceled)
+	}
+	if errors.Is(err, context.DeadlineExceeded) || (ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+		return fmt.Errorf("%w: %w", errUnavailable, context.DeadlineExceeded)
+	}
+	// Never echo the raw transport error: Go's *url.Error carries the configured
+	// instance URL, host or IP and request path.
+	return errUnavailable
+}
+
+// redactDisplay redacts the configured password, session token and username
+// from server-provided display text such as feed titles, categories and
+// article metadata. Structural values such as item IDs and validated URLs keep
+// their exact form so identifiers are never corrupted.
+func (c *client) redactDisplay(text string) string {
+	text = c.redact(text)
+	if c != nil && utf8.RuneCountInString(c.username) >= 4 {
+		text = strings.ReplaceAll(text, c.username, "[redacted]")
+	}
+	return text
+}
+
+// clearCredentialURL returns raw unless it embeds configured credentials
+// (password, session token, username or URL userinfo), in which case it is
+// cleared instead of exported in redacted or plaintext form.
+func (c *client) clearCredentialURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if c.redactDisplay(raw) != raw {
+		return ""
+	}
+	return raw
+}
+
+// sanitizeSubscriptions returns a copy of items whose display text is
+// redacted and whose URLs embedding configured credentials are cleared.
+func (c *client) sanitizeSubscriptions(items []subscription) []subscription {
+	out := make([]subscription, len(items))
+	for i, item := range items {
+		clean := item
+		clean.Title = c.redactDisplay(item.Title)
+		if len(item.Categories) > 0 {
+			cats := make([]subscriptionCategory, len(item.Categories))
+			for j, cat := range item.Categories {
+				cats[j] = cat
+				cats[j].Label = c.redactDisplay(cat.Label)
+				if strings.HasPrefix(cat.ID, "user/-/label/") {
+					cats[j].ID = "user/-/label/" + c.redactDisplay(strings.TrimPrefix(cat.ID, "user/-/label/"))
+				}
+			}
+			clean.Categories = cats
+		}
+		clean.URL = c.clearCredentialURL(item.URL)
+		clean.HTMLURL = c.clearCredentialURL(item.HTMLURL)
+		out[i] = clean
+	}
+	return out
+}
+
+// sanitizeArticle returns a copy of item whose display text is redacted and
+// whose alternate links embedding configured credentials are cleared.
+func (c *client) sanitizeArticle(item article) article {
+	out := item
+	out.Title = c.redactDisplay(item.Title)
+	out.Author = c.redactDisplay(item.Author)
+	out.Origin.Title = c.redactDisplay(item.Origin.Title)
+	out.Summary.Content = c.redactDisplay(item.Summary.Content)
+	out.Content.Content = c.redactDisplay(item.Content.Content)
+	alts := make([]struct {
+		Href string `json:"href"`
+	}, len(item.Alternate))
+	copy(alts, item.Alternate)
+	for i := range alts {
+		alts[i].Href = c.clearCredentialURL(alts[i].Href)
+	}
+	out.Alternate = alts
+	return out
+}
+
+func (c *client) redactWithAuth(text, auth string) string {
+	text = redactURLUserinfo(text)
+	if auth != "" {
+		text = strings.ReplaceAll(text, auth, "[redacted]")
+		// The ClientLogin credential is "username/token"; redact the bare token
+		// half as well because it is high-entropy session material.
+		if _, token, ok := strings.Cut(auth, "/"); ok && len(token) >= 20 {
+			text = strings.ReplaceAll(text, token, "[redacted]")
+		}
+	}
+	if c != nil && c.password != "" {
+		text = strings.ReplaceAll(text, c.password, "[redacted]")
+	}
+	return text
+}
+
+func redactURLUserinfo(text string) string {
+	if !strings.Contains(text, "://") || !strings.Contains(text, "@") {
+		return text
+	}
+	var out strings.Builder
+	out.Grow(len(text))
+	for i := 0; i < len(text); {
+		idx := strings.Index(text[i:], "://")
+		if idx < 0 {
+			out.WriteString(text[i:])
+			break
+		}
+		authStart := i + idx + 3
+		out.WriteString(text[i:authStart])
+		rest := text[authStart:]
+		end := strings.IndexAny(rest, "/?# \t\r\n\"'<>()")
+		if end < 0 {
+			end = len(rest)
+		}
+		authority := rest[:end]
+		if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+			out.WriteString("[redacted]@")
+			out.WriteString(authority[at+1:])
+		} else {
+			out.WriteString(authority)
+		}
+		i = authStart + end
+	}
+	return out.String()
 }

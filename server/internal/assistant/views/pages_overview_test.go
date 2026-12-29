@@ -33,9 +33,14 @@ func (h *overviewHost) SameMachine(a, b string) bool           { return a == b }
 func (h *overviewHost) ShowInSidebar(context.Context, []string) error {
 	return nil
 }
-func (h *overviewHost) PageRoutineRemoved(context.Context, string, string)  {}
-func (h *overviewHost) PageRoutineRestored(context.Context, string, string) {}
-func (h *overviewHost) PageRoutineDeleted(context.Context, string, string)  {}
+
+type overviewPageRoutines struct{ PageRoutines }
+
+func (overviewPageRoutines) Removed(context.Context, string, string)  {}
+func (overviewPageRoutines) Restored(context.Context, string, string) {}
+func (overviewPageRoutines) Deleted(context.Context, string, string)  {}
+
+func (h *overviewHost) PageRoutines() PageRoutines { return overviewPageRoutines{} }
 
 type overviewStore struct {
 	*overviewHost

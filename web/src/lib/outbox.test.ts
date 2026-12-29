@@ -38,9 +38,16 @@ vi.mock("./router", () => ({ navigate: vi.fn() }));
 vi.mock("./edge-auth", async (actual) => ({ ...(await actual<typeof import("./edge-auth")>()), reloadForSignIn: vi.fn(() => true) }));
 vi.mock("../ui/atoms", async (actual) => ({ ...(await actual<typeof import("../ui/atoms")>()), toast: vi.fn() }));
 
-import { acceptOutgoing, arrived, canRecoverEdgeAuthToDraft, checkOutbox, conversationSwitching, degradePendingToUnconfirmed, entryReason, FAILED_RETENTION_MS, failureText, forgetOutgoing, askPersona, discardOutbox, inSendOrder, isFastSettleCommand, keepFailed, keepOutgoing, notePendingHandoff, noteSent, noteWritten, outboxMessage, outboxWhileLoading, placeFailed, pruneOutboxBefore, queueToSession, registerOutboxRecheck, resetOutboxClaimsForTests, resetRestoredForTests, restoreOutbox, retryCompactionWaiters, retryOutbox, retryOutboxEntry, sendToSession, waitsForCompaction, settle, settleOutbox, SENT_GRACE_MS, startOutboxRechecks, type OutboxEntry } from "./outbox";
+import { acceptOutgoing, arrived, canRecoverEdgeAuthToDraft, checkOutbox, conversationSwitching, degradePendingToUnconfirmed, entryReason, FAILED_RETENTION_MS, failureText, forgetOutgoing, discardOutbox, inSendOrder, isFastSettleCommand, keepFailed, keepOutgoing, noteWritten, outboxMessage, outboxWhileLoading, placeFailed, pruneOutboxBefore, registerOutboxRecheck, resetOutboxClaimsForTests, resetRestoredForTests, restoreOutbox, retryCompactionWaiters, retryOutbox, retryOutboxEntry, waitsForCompaction, settle, settleOutbox, SENT_GRACE_MS, startOutboxRechecks, type OutboxEntry } from "./outbox";
+import { askPersona, notePendingHandoff, noteSent, queueToSession, sendToSession } from "./outbox-ask";
 import { normalizeWords } from "./echo";
-import { resendOutbox } from "./outbox-receipts";
+import {
+  IN_DOUBT_AUTO_CHECK_MAX_AGE_MS,
+  IN_DOUBT_BACKOFF_BASE_MS,
+  IN_DOUBT_MAX_AUTO_CHECKS,
+  inDoubtBackoffMs,
+  resendOutbox,
+} from "./outbox-receipts";
 import { askPersona as askPersonaLoaded, askPersonaOfWithContext } from "./ask-persona";
 import { beginMessageSend, messageFeedback, resetMessageFeedback } from "./message-send";
 import type { ChatLine } from "./turns";
@@ -119,9 +126,25 @@ describe("which bubbles stay", () => {
       newId: false,
     });
     const copies = ["u1", "u2", "u3"].map((id) => ({ id, text: "你好", images: [] }));
-    expect(settle(list, copies, 1000).map((e) => e.id)).toEqual(["b", "d"]);
+    const left = settle(list, copies, 1000);
+    expect(left.map((e) => e.id)).toEqual(["b", "c", "d"]);
+    expect(left.map((e) => e.inChat)).toEqual([undefined, "u2", undefined]); // still on its way: its words stand in for it
     // Once the transcript finally echoes the degraded message, it settles cleanly.
     expect(settle(kept, [{ id: "u4", text: "ordinary message", images: [] }], 1000).map((e) => e.id)).toEqual(["a", "b", "c"]);
+  });
+
+  it("gives a line back to the message the hub ties it to, and the one that stood behind it waits for its own (#41269)", () => {
+    const claimed = new Set<string>();
+    const [a, b] = ["a", "b"].map((id, i) => entry({ id, text: "Continue", state: "sending", at: 1000 + i }));
+    const line = { id: "u1", text: "Continue", images: [], ts: "" };
+    const stood = settle([a, b], [line], 2000, claimed);
+    expect(stood.map((e) => [e.id, e.inChat])).toEqual([["a", "u1"], ["b", undefined]]);
+    const freed = settle(stood, [{ ...line, client_msg_id: "b" }], 2000, claimed);
+    expect(freed.map((e) => [e.id, e.inChat])).toEqual([["a", undefined]]);
+    // the hub took it: it stays until its own line, and another one with the words can be that
+    const taken = freed.map((e) => ({ ...e, state: "sent" as const, acceptedAt: 2000 }));
+    expect(settle(taken, [{ ...line, client_msg_id: "b" }], 3000, claimed).map((e) => e.id)).toEqual(["a"]);
+    expect(settle(taken, [{ ...line, client_msg_id: "b" }, { ...line, id: "u2" }], 3000, claimed)).toEqual([]);
   });
 
   it("does not fast-settle a lost-image command before image hydration can finish", () => {
@@ -138,11 +161,14 @@ describe("which bubbles stay", () => {
     expect(settle(list, [{ id: "u1", text: "你好", images: [] }], 1000).map((e) => e.id)).toEqual(["a", "b", "w"]); // words alone: not it
   });
 
-  it("a send that ended in doubt goes once its words reach the transcript; a refusal does not", () => {
-    const doubt = entry({ id: "d", state: "failed", inDoubt: true, at: 1_000_000 });
+  it("one the hub took goes once its words reach the transcript; one in doubt, or refused, does not", () => {
+    const doubt = entry({ id: "d", state: "failed", inDoubt: true, delivered: true, at: 1_000_000 });
+    const unsure = entry({ id: "n", state: "failed", inDoubt: true, at: 1_000_000 });
     const refused = entry({ id: "r", state: "failed", at: 1_000_000 });
     const copy = { id: "u1", text: "你好", images: [], ts: new Date(1_030_000).toISOString() };
     expect(settle([doubt], [copy], 1_040_000).map((e) => e.id)).toEqual([]);
+    expect(settle([unsure], [copy], 1_040_000).map((e) => e.id)).toEqual(["n"]); // the same words can be another message's
+    expect(settle([unsure], [{ ...copy, client_msg_id: "n" }], 1_040_000).map((e) => e.id)).toEqual([]);
     expect(settle([refused], [copy], 1_040_000).map((e) => e.id)).toEqual(["r"]);
     // an older message with the same words is not its copy, also within the clocks' usual slack
     const older = { id: "u0", text: "你好", images: [], ts: new Date(1_000_000 - 600_000).toISOString() };
@@ -769,8 +795,8 @@ describe("automatic delivery checks", () => {
   const page = Object.assign(new EventTarget(), { visibilityState: "hidden" });
   const browser = new EventTarget();
   const hubHello = () => storeEvents.hub.get("hello")?.forEach((listener) => listener());
-  const sendInDoubt = (sid: string, id: string) =>
-    keepFailed("m", sid, { id, text: "An uncertain message", images: [], at: 1000 }, new ApiError(502, "Delivery unknown", { delivered: "unknown" }));
+  const sendInDoubt = (sid: string, id: string, at = Date.now()) =>
+    keepFailed("m", sid, { id, text: "An uncertain message", images: [], at }, new ApiError(502, "Delivery unknown", { delivered: "unknown" }));
   const receipt = (sid: string, id: string, state: string) =>
     response({ id, kind: "message", target: { path: `/api/v1/sessions/m/${sid}/messages` }, state });
   let stop: () => void;
@@ -1123,19 +1149,194 @@ describe("automatic delivery checks", () => {
     expect(outbox()["m/a"].map((e) => e.id)).toEqual([second]);
   });
 
-  it("tries an inconclusive receipt again on a later recovery", async () => {
+  it("tries an inconclusive receipt again on a later recovery after backoff", async () => {
     sendInDoubt("a", "first");
     const fetcher = vi.fn((_input: string, _init: RequestInit) => Promise.resolve(receipt("a", "first", "done")))
       .mockResolvedValueOnce(receipt("a", "first", "pending"));
     vi.stubGlobal("fetch", fetcher);
     hubHello();
     await vi.advanceTimersByTimeAsync(250);
-    expect(outbox()["m/a"][0]).toMatchObject({ inDoubt: true, checkFailed: true });
+    expect(outbox()["m/a"][0]).toMatchObject({ inDoubt: true, checkFailed: true, autoCheckCount: 1 });
 
+    // Inside the backoff window, another recovery signal does not re-poll.
+    hubHello();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(IN_DOUBT_BACKOFF_BASE_MS);
     hubHello();
     await vi.advanceTimersByTimeAsync(250);
     expect(outbox()["m/a"][0]).toMatchObject({ state: "failed", inDoubt: true, delivered: true, checkFailed: true });
+    expect(outbox()["m/a"][0].autoCheckCount).toBeUndefined();
+    expect(outbox()["m/a"][0].autoCheckStopped).toBeUndefined();
     expect(fetcher.mock.calls.map(([, init]) => init.method ?? "GET")).toEqual(["GET", "GET"]);
+  });
+
+  it("stops automatic polling immediately when the hub reports a terminal unknown or op_timed_out receipt, while keeping manual Check and Resend", async () => {
+    const stored = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      get length() { return stored.size; },
+      key: (i: number) => [...stored.keys()][i] ?? null,
+      getItem: (key: string) => key.startsWith("outbox-msg:") ? stored.get(key) ?? null : "test",
+      setItem: (key: string, value: string) => stored.set(key, value),
+      removeItem: (key: string) => stored.delete(key),
+    });
+    const at = Date.now();
+    doubt(first, "Preserved user draft", at);
+    const timeoutBody = btoa(JSON.stringify({ code: "op_timed_out", delivered: "unknown", error: "operation timed out" }));
+    const terminalReceipt = stamped(first, "unknown", "2026-12-25T10:00:00Z", {
+      terminal: true,
+      result: { status: 504, body: timeoutBody, content_type: "application/json" },
+    });
+    const posts: string[] = [];
+    const fetcher = vi.fn((path: string, init: RequestInit = {}) => {
+      if (init.method === "POST") {
+        posts.push(JSON.parse(String(init.body)).client_msg_id);
+        return Promise.resolve(response({ ok: true }));
+      }
+      if (path.endsWith(`/ops/${first}`)) return Promise.resolve(terminalReceipt);
+      return Promise.resolve(response(null, 404));
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    hubHello();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(outbox()["m/a"][0]).toMatchObject({
+      id: first,
+      text: "Preserved user draft",
+      state: "failed",
+      inDoubt: true,
+      checkFailed: true,
+      autoCheckStopped: true,
+    });
+
+    // Repeated recovery signals across hours do not poll again.
+    for (let i = 0; i < 10; i++) {
+      await vi.advanceTimersByTimeAsync(60_000);
+      hubHello();
+      browser.dispatchEvent(new Event("online"));
+      page.visibilityState = "visible";
+      browser.dispatchEvent(new Event("focus"));
+      await vi.advanceTimersByTimeAsync(250);
+    }
+    expect(fetcher).toHaveBeenCalledTimes(1);
+
+    // Reloading into a new page instance preserves autoCheckStopped and does not restart polling.
+    const saved = JSON.parse(stored.get(`outbox-msg:m/a/${first}`) ?? "null") as { autoCheckStopped?: boolean };
+    expect(saved?.autoCheckStopped).toBe(true);
+    getState().outbox = {};
+    resetRestoredForTests();
+    restoreOutbox("m", "a");
+    hubHello();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(outbox()["m/a"][0]).toMatchObject({
+      id: first,
+      text: "Preserved user draft",
+      inDoubt: true,
+      checkFailed: true,
+      autoCheckStopped: true,
+    });
+
+    // Manual Check still works on demand.
+    expect(await checkOutbox("m", "a", first)).toBe("unknown");
+    expect(fetcher).toHaveBeenCalledTimes(2);
+
+    // When the hub is temporarily unavailable on recheck, explicit Resend does not duplicate-send blindly.
+    fetcher.mockResolvedValueOnce(response({ error: "unavailable" }, 503));
+    const onUnavailable = vi.fn();
+    expect(await resendOutbox("m", "a", first, onUnavailable)).toBe(false);
+    expect(onUnavailable).toHaveBeenCalledWith("unavailable");
+    expect(posts).toHaveLength(0);
+
+    // Explicit manual Resend checks once, sees terminal unknown, and then sends with a fresh op ID while preserving text.
+    const resent = resendOutbox("m", "a", first);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await resent).toBe(true);
+    expect(posts).toHaveLength(1);
+    expect(posts[0]).not.toBe(first);
+    expect(outbox()["m/a"][0]).toMatchObject({
+      id: posts[0],
+      text: "Preserved user draft",
+      state: "sent",
+    });
+  });
+
+  it("applies exponential backoff and stops after IN_DOUBT_MAX_AUTO_CHECKS against an older hub that keeps returning pending", async () => {
+    const at = Date.now();
+    doubt(first, "Draft waiting on legacy hub", at);
+    const fetcher = receipts({ [first]: stamped(first, "pending", "2026-12-25T10:00:00Z") });
+
+    // Attempt 1 fires immediately after debounce.
+    hubHello();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(outbox()["m/a"][0]).toMatchObject({ autoCheckCount: 1 });
+
+    // Walk through attempts 2..IN_DOUBT_MAX_AUTO_CHECKS, verifying early signals are throttled.
+    for (let attempt = 2; attempt <= IN_DOUBT_MAX_AUTO_CHECKS; attempt++) {
+      const wait = inDoubtBackoffMs(attempt - 1);
+      await vi.advanceTimersByTimeAsync(wait - 500);
+      hubHello();
+      await vi.advanceTimersByTimeAsync(250);
+      expect(fetcher).toHaveBeenCalledTimes(attempt - 1);
+
+      await vi.advanceTimersByTimeAsync(250);
+      hubHello();
+      await vi.advanceTimersByTimeAsync(250);
+      expect(fetcher).toHaveBeenCalledTimes(attempt);
+    }
+
+    expect(outbox()["m/a"][0]).toMatchObject({
+      id: first,
+      text: "Draft waiting on legacy hub",
+      inDoubt: true,
+      checkFailed: true,
+      autoCheckCount: IN_DOUBT_MAX_AUTO_CHECKS,
+      autoCheckStopped: true,
+    });
+
+    // Simulate 12 hours of per-minute reconnect/focus signals: zero further polls.
+    for (let minute = 0; minute < 720; minute += 60) {
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      hubHello();
+      await vi.advanceTimersByTimeAsync(250);
+    }
+    expect(fetcher).toHaveBeenCalledTimes(IN_DOUBT_MAX_AUTO_CHECKS);
+  });
+
+  it("gives an aged unchecked inDoubt entry one final check and stops without the 20-step pending loop when still inconclusive", async () => {
+    const oldAt = Date.now() - IN_DOUBT_AUTO_CHECK_MAX_AGE_MS - 60_000;
+    const stored = new Map([
+      [`outbox-msg:m/a/${first}`, JSON.stringify({ id: first, text: "Old restored draft", at: oldAt, state: "failed", inDoubt: true, unconfirmedEcho: true, images: 0 })],
+    ]);
+    vi.stubGlobal("localStorage", {
+      get length() { return stored.size; },
+      key: (i: number) => [...stored.keys()][i] ?? null,
+      getItem: (key: string) => key.startsWith("outbox-msg:") ? stored.get(key) ?? null : "test",
+      setItem: (key: string, value: string) => stored.set(key, value),
+      removeItem: (key: string) => stored.delete(key),
+    });
+    const fetcher = receipts({ [first]: stamped(first, "pending", "2026-12-25T09:00:00Z") });
+    page.visibilityState = "visible";
+    resetRestoredForTests();
+    restoreOutbox("m", "a");
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    // Exactly one GET (no 20x PENDING_ASKS burst) and immediately converged to autoCheckStopped.
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(outbox()["m/a"][0]).toMatchObject({
+      id: first,
+      text: "Old restored draft",
+      inDoubt: true,
+      checkFailed: true,
+      autoCheckStopped: true,
+    });
+
+    hubHello();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -1948,8 +2149,11 @@ describe("messages kept across a reload", () => {
     // The hub answered 502 delivered "unknown" after its 90 s (the node wrote the message after it stopped waiting).
     keepFailed("m", "s", { id: "a7", text: "前端页面上也有多次显示发送失败", images: [], at: Date.now() }, new ApiError(502, "x", { delivered: "unknown" }));
     expect(outbox()["m/s"]).toMatchObject([{ id: "a7", state: "failed", inDoubt: true }]);
-    // Its line reaches the transcript a little later, with no tie from the hub.
-    settleOutbox("m", "s", [{ id: "line-9", text: "前端页面上也有多次显示发送失败", images: [], ts: new Date(Date.now() + 30_000).toISOString() }]);
+    // Its line reaches the transcript a little later. Words alone could be typed at the computer: the hub's tie says whose.
+    const line = { id: "line-9", text: "前端页面上也有多次显示发送失败", images: [], ts: new Date(Date.now() + 30_000).toISOString() };
+    settleOutbox("m", "s", [line]);
+    expect(outbox()["m/s"]).toMatchObject([{ id: "a7", state: "failed", inDoubt: true }]);
+    settleOutbox("m", "s", [{ ...line, client_msg_id: "a7" }]);
     expect(outbox()["m/s"]).toBeUndefined();
   });
 
@@ -2187,6 +2391,24 @@ describe("messages kept across a reload", () => {
     expect(canRecoverEdgeAuthToDraft({ text: "edited prompt", images: [], reuseImagesFromItemId: "item-1" })).toBe(false);
     expect(canRecoverEdgeAuthToDraft({ text: "edited prompt", images: [], editGroupId: "grp-1" })).toBe(false);
     expect(canRecoverEdgeAuthToDraft({ text: "rewound prompt", images: [], afterRewind: true })).toBe(false);
+  });
+
+  it("skips corrupt or null localStorage entries instead of aborting restoreOutbox and pruneOutboxBefore", () => {
+    const now = Date.now();
+    store.set("outbox-msg:m/s/corrupt-json", "{broken");
+    store.set("outbox-msg:m/s/null-entry", "null");
+    store.set("outbox-msg:m/s/valid-sent", JSON.stringify({ id: "valid-sent", text: "still recoverable", at: now, state: "sent", acceptedAt: now }));
+    store.set("outbox-msg:m/s/old-failed", JSON.stringify({ id: "old-failed", text: "expired before clear", at: now - 10_000, state: "failed" }));
+
+    restoreOutbox("m", "s");
+    expect(outbox()["m/s"]?.map((e) => e.id)).toEqual(["old-failed", "valid-sent"]);
+
+    reload();
+    store.set("outbox-msg:m/s/corrupt-json", "{broken");
+    store.set("outbox-msg:m/s/null-entry", "null");
+    store.set("outbox-msg:m/s/old-failed", JSON.stringify({ id: "old-failed", text: "expired before clear", at: now - 10_000, state: "failed" }));
+    expect(pruneOutboxBefore("m", "s", now)).toBe(1);
+    expect(store.has("outbox-msg:m/s/old-failed")).toBe(false);
   });
 });
 

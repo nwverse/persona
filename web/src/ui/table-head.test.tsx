@@ -183,6 +183,22 @@ describe("a tall table's header row", () => {
   });
 });
 
+describe("table-tools.css", () => {
+  const css = readFileSync(join(__dirname, "table-tools.css"), "utf8").replace(/\/\*[^]*?\*\//g, "");
+
+  it("animates only where the scroll can drive it, and nothing in an exported image", () => {
+    const rules = css.split(/^(?=@|\S)/m);
+    const plain = rules.filter((rule) => !rule.startsWith("@supports") && !rule.startsWith("@keyframes"));
+    expect(plain.join("")).not.toContain("animation");
+    const driven = rules.filter((rule) => rule.startsWith("@supports"));
+    expect(driven).toHaveLength(2);
+    for (const rule of driven) {
+      expect(rule).toMatch(/^@supports [^{]*animation-timeline/);
+      for (const line of rule.match(/^.*\.md-table[^{]*\{/gm) ?? []) expect(line).toContain(":not([data-export-sheet] *)");
+    }
+  });
+});
+
 describe("table-head.css", () => {
   const css = readFileSync(join(__dirname, "table-head.css"), "utf8").replace(/\/\*[^]*?\*\//g, "");
 

@@ -1,6 +1,7 @@
 package curate
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"sync"
@@ -102,7 +103,7 @@ func TestStreamingRecallRoundsMatchFullCorpusAndCutScans(t *testing.T) {
 	for start := 0; start < len(actions); start += consolidateRecallRoundActions {
 		roundStarts++
 		end := min(start+consolidateRecallRoundActions, len(actions))
-		p := buildStreamingRecallPlan(reS.S, actions[start:end], recallTop)
+		p, _ := buildStreamingRecallPlan(context.Background(), reS.S, actions[start:end], recallTop)
 		for _, acc := range p.accs {
 			if len(acc.globalTop) > recallAll {
 				t.Fatalf("global top kept %d candidates, want <= %d", len(acc.globalTop), recallAll)
@@ -139,7 +140,9 @@ func TestStreamingRecallRoundsMatchFullCorpusAndCutScans(t *testing.T) {
 	scans.Store(0)
 	for b := 0; b < len(actions); b += consolidateBatchItems {
 		be := min(b+consolidateBatchItems, len(actions))
-		_ = recallStreamingBatch(reS.S, actions[b:be], recallTop)
+		if _, err := recallStreamingBatchCtx(context.Background(), nil, false, reS.S, actions[b:be], recallTop); err != nil {
+			t.Fatalf("recallStreamingBatchCtx: %v", err)
+		}
 	}
 	oldScans := scans.Load()
 	if want := int64(actionCount / consolidateBatchItems); oldScans != want {
@@ -194,7 +197,7 @@ func TestStreamingRecallPlansConcurrentAndRaceFree(t *testing.T) {
 			defer wg.Done()
 			start := (i * len(actions)) / 4
 			end := ((i + 1) * len(actions)) / 4
-			p := buildStreamingRecallPlan(reS.S, actions[start:end], recallTop)
+			p, _ := buildStreamingRecallPlan(context.Background(), reS.S, actions[start:end], recallTop)
 			defer p.Close()
 			got := p.recalledFor(actions[start:end])
 			if len(got) != end-start {

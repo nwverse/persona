@@ -11,26 +11,17 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/db/dbtest"
 )
 
 func openEvidenceDB(t *testing.T) *db.DB {
 	t.Helper()
-	base := os.Getenv(dbtest.Env)
-	if base == "" {
-		t.Skip(dbtest.Env + " not set")
-	}
-	dsn, drop, err := dbtest.Own(t.Context(), base)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(drop)
-	database, err := db.Open(context.Background(), dsn, db.ManagerSet)
+	database, err := db.Open(context.Background(), pooltest.Migrated(t, db.ManagerSet, false), db.ManagerSet)
 	if err != nil {
 		t.Fatal(err)
 	}

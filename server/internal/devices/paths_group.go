@@ -266,6 +266,9 @@ func (d *Devices) fleetRegroup() {
 		wake = slices.AppendSeq(slices.Clone(cfgs), maps.Keys(newPaths))
 	}
 	f.mu.Unlock()
+	if changed {
+		d.bumpSessionsSeq()
+	}
 	d.netCutBeforeStop(gone, nil)
 	for m, cancel := range cancels {
 		if cancel != nil {

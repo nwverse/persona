@@ -33,6 +33,8 @@ export interface FeedCache {
   timelineKey?: string;
   /** When this cached page was last written, in milliseconds. */
   updatedAt?: number;
+  /** No turn is missing between the items. A page from before #42166 does not say: a main chat's may miss some. */
+  whole?: boolean;
 }
 
 // This 64-bit FNV-1a fingerprint avoids copying the token into another storage key; it is not a security
@@ -117,7 +119,7 @@ export function validItem(value: unknown): value is Item {
   if (!object(value) || typeof value.id !== "string" || !value.id || !Number.isSafeInteger(value.seq)) return false;
   if (!["user", "assistant", "system"].includes(String(value.role))) return false;
   if (typeof value.kind !== "string" || !value.kind) return false;
-  if (!strings(value, ["text", "ts", "tool_use_id", "tool_name", "from", "client_msg_id", "source_fingerprint"]) || !numbers(value, ["full_size"])) return false;
+  if (!strings(value, ["text", "ts", "tool_use_id", "tool_name", "from", "client_msg_id", "source_fingerprint", "turn_id", "after_item_id"]) || !numbers(value, ["full_size", "causal_seq", "causal_epoch"])) return false;
   if (["is_error", "queued", "wake"].some((field) => value[field] !== undefined && typeof value[field] !== "boolean")) return false;
   if (value.tool_input !== undefined && !object(value.tool_input)) return false;
   const sub = (key: string, check: (v: Record<string, unknown>) => boolean) =>
@@ -189,15 +191,29 @@ export function feedCacheAfterClear(page: FeedCache, floor?: number): FeedCache 
   return { ...page, items, clearFloorSeq: clear };
 }
 
+const isImageData = (rec: Record<string, unknown>) =>
+  rec.type === "base64" || String(rec.mime ?? rec.media_type ?? "").startsWith("image/");
+
 // Keep lazy image metadata, including dimensions, so the normal image component can load bytes from the hub.
 export function withoutImageBodies(this: Record<string, unknown>, name: string, value: unknown): unknown {
   if (name === "image" && object(value)) {
     const { data: _data, ...metadata } = value;
     return { ...metadata, lazy: true };
   }
-  if (name === "data" && (this.type === "base64" || String(this.mime ?? this.media_type ?? "").startsWith("image/"))) return undefined;
+  if (name === "data" && isImageData(this)) return undefined;
   if (typeof value === "string") return value.length >= 19 && DATA_IMAGE_TEST.test(value) ? value.replace(DATA_IMAGE_URI, "[image omitted]") : value;
   return value;
+}
+
+/** True iff `withoutImageBodies` would alter any value in a JSON-parsed tree (no getter, Symbol, or cycle). */
+export function hasImageBody(value: unknown, name = ""): boolean {
+  if (typeof value === "string") return value.length >= 19 && DATA_IMAGE_TEST.test(value);
+  if (!object(value)) return Array.isArray(value) && value.some((v) => hasImageBody(v));
+  if (name === "image" && (Object.hasOwn(value, "data") || value.lazy !== true)) return true;
+  for (const k in value) {
+    if ((k === "data" && isImageData(value)) || hasImageBody(value[k], k)) return true;
+  }
+  return false;
 }
 
 function serializePage(page: FeedCache): string | null {
@@ -240,7 +256,7 @@ export function readFeedCache(scope: string | null = feedCacheScope()): FeedCach
     }
     // A record with embedded image bytes was not written by this version. Never hydrate an unsanitized record.
     // Nor one an older version wrote with a refusal record's whole line in it (#2528): it is never shown again.
-    if (JSON.stringify(parsed, withoutImageBodies) !== JSON.stringify(parsed) || containsCredential(raw) || parsed.items.some(hasPrivateRefusal)) {
+    if (hasImageBody(parsed) || containsCredential(raw) || parsed.items.some(hasPrivateRefusal)) {
       discardFeedCache(scope);
       return null;
     }
@@ -356,7 +372,7 @@ function buildCachePage(value: FeedCache, start: number, clean: FeedItemCleaner,
     machineID: value.machineID, sessionID: value.sessionID, manager: value.manager,
     items: cleaned, hasMore: value.hasMore || start > 0, history: value.history,
     clearFloorSeq: value.clearFloorSeq, coveredSeq: value.coveredSeq, rev: value.rev, updatedAt: value.updatedAt,
-    timelineKey: value.timelineKey,
+    timelineKey: value.timelineKey, whole: value.whole,
   };
   return fits(page) ? page : null;
 }

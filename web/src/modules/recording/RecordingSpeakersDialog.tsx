@@ -67,6 +67,20 @@ export interface SpeakersController {
   clear: () => Promise<boolean>;
 }
 
+function projectPendingSpeakers(
+  base: DetailSpeakers | null,
+  queue: ReadonlyArray<{ ops: SpeakerEditOp[] }>,
+): DetailSpeakers | null {
+  let current = base;
+  for (const entry of queue) {
+    if (!current) break;
+    const existingMe = current.people.find((p) => p.me && !p.merged_into)?.name ?? "";
+    const projected = applyOptimisticSpeakerEdit(current, entry.ops, existingMe);
+    if (projected) current = projected.speakers;
+  }
+  return current;
+}
+
 /** Local-first state and hub sync for a recording's `detail.speakers` block. */
 export function useRecordingSpeakers(
   detail: KBDetail | null | undefined,
@@ -76,31 +90,38 @@ export function useRecordingSpeakers(
   reload: () => Promise<boolean>,
 ): SpeakersController {
   const id = detail?.id ?? "";
+  const scopeKey = id ? `${auth.tokenOwner}\0${manager}\0${id}` : "";
   const fromDetail = useMemo(() => decodeSpeakers(detail?.speakers), [detail?.speakers]);
-  // Optimistic / hub-reconciled override keyed by recording id, kept when its `rev` is at least `fromDetail.rev` so a
-  // stale background reload never reverts a newer edit.
-  const [override, setOverride] = useState<{ id: string; speakers: DetailSpeakers } | null>(null);
+  // Optimistic / hub-reconciled override keyed by recording scope + visit epoch, kept when its `rev` is at least
+  // `fromDetail.rev` so a stale background reload never reverts a newer edit while failed/skipped edits from an older
+  // visit or another manager can never resurrect.
+  const [override, setOverride] = useState<{ scope: string; visit: number; speakers: DetailSpeakers } | null>(null);
   const [busy, setBusy] = useState(false);
-  const [lastUndo, setLastUndo] = useState<{ id: string; item: SpeakerUndoState } | null>(null);
-  const [errorState, setErrorState] = useState<{ id: string; text: string } | null>(null);
+  const [lastUndo, setLastUndo] = useState<{ scope: string; visit: number; item: SpeakerUndoState } | null>(null);
+  const [errorState, setErrorState] = useState<{ scope: string; visit: number; text: string } | null>(null);
+  const [activeVisit, setActiveVisit] = useState(1);
+
+  const visitRef = useRef(1);
+  const shownScope = useRef(scopeKey);
+  const shownId = useRef(id);
+  shownScope.current = scopeKey;
+  shownId.current = id;
 
   const speakers: DetailSpeakers | null = useMemo(() => {
-    if (override && override.id === id) {
+    if (override && override.scope === scopeKey && override.visit === activeVisit) {
       if (!fromDetail || override.speakers.rev >= fromDetail.rev) return override.speakers;
     }
     return fromDetail;
-  }, [override, id, fromDetail]);
+  }, [override, scopeKey, activeVisit, fromDetail]);
 
   // Keep refs to the latest acknowledged hub state and pending queue so rapid sequential edits never race `rev`.
-  const ackRef = useRef<{ id: string; speakers: DetailSpeakers | null }>({ id, speakers: fromDetail });
-  if (ackRef.current.id !== id) {
-    ackRef.current = { id, speakers: fromDetail };
+  const ackRef = useRef<{ scope: string; speakers: DetailSpeakers | null }>({ scope: scopeKey, speakers: fromDetail });
+  if (ackRef.current.scope !== scopeKey) {
+    ackRef.current = { scope: scopeKey, speakers: fromDetail };
   } else if (fromDetail && (!ackRef.current.speakers || fromDetail.rev >= ackRef.current.speakers.rev)) {
-    ackRef.current = { id, speakers: fromDetail };
+    ackRef.current = { scope: scopeKey, speakers: fromDetail };
   }
 
-  const shownId = useRef(id);
-  shownId.current = id;
   const authRef = useRef(auth);
   authRef.current = auth;
   const currentRef = useRef(current);
@@ -110,127 +131,185 @@ export function useRecordingSpeakers(
   const alive = useRef(true);
   useEffect(() => {
     alive.current = true;
-    return () => { alive.current = false; };
+    return () => {
+      alive.current = false;
+    };
   }, []);
 
   const valid = useCallback(
-    (forId: string) => alive.current && currentRef.current() && shownId.current === forId,
+    (forScope: string, forVisit: number) =>
+      alive.current && currentRef.current() && shownScope.current === forScope && visitRef.current === forVisit,
     [],
   );
 
-  // Serialize writes per recording in order so each mutation uses the previous hub response's updated `rev`.
+  // Serialize writes per recording scope in order so each mutation uses the previous hub response's updated `rev`.
   const chainsRef = useRef<Map<string, Promise<void>>>(new Map());
-  const pendingById = useRef<Map<string, number>>(new Map());
-  const optimisticRef = useRef<{ id: string; speakers: DetailSpeakers | null }>({ id, speakers });
-  optimisticRef.current = { id, speakers };
+  const pendingByVisit = useRef<Map<number, number>>(new Map());
+  const pendingOpsRef = useRef<Map<number, Array<{ seq: number; ops: SpeakerEditOp[] }>>>(new Map());
+  const opSeqRef = useRef(0);
+  const lastUndoRef = useRef<{ scope: string; visit: number; item: SpeakerUndoState } | null>(null);
+  const optimisticRef = useRef<{ scope: string; visit: number; speakers: DetailSpeakers | null }>({
+    scope: scopeKey,
+    visit: activeVisit,
+    speakers,
+  });
+  optimisticRef.current = { scope: scopeKey, visit: activeVisit, speakers };
 
+  const updateLastUndo = useCallback((next: { scope: string; visit: number; item: SpeakerUndoState } | null) => {
+    lastUndoRef.current = next;
+    setLastUndo(next);
+  }, []);
+
+  const dropPendingOp = useCallback((targetVisit: number, seq: number) => {
+    const queue = pendingOpsRef.current.get(targetVisit);
+    if (!queue) return [];
+    const next = queue.filter((entry) => entry.seq !== seq);
+    if (next.length === 0) pendingOpsRef.current.delete(targetVisit);
+    else pendingOpsRef.current.set(targetVisit, next);
+    return next;
+  }, []);
+
+  const syncProjected = useCallback((targetScope: string, targetVisit: number, ackBase: DetailSpeakers | null) => {
+    const remainingOps = pendingOpsRef.current.get(targetVisit) ?? [];
+    const projected = projectPendingSpeakers(ackBase, remainingOps);
+    if (projected) {
+      setOverride({ scope: targetScope, visit: targetVisit, speakers: projected });
+      optimisticRef.current = { scope: targetScope, visit: targetVisit, speakers: projected };
+    } else {
+      setOverride(null);
+      optimisticRef.current = { scope: targetScope, visit: targetVisit, speakers: null };
+    }
+  }, []);
+
+  const prevScopeRef = useRef(scopeKey);
   useEffect(() => {
-    setBusy((pendingById.current.get(id) ?? 0) > 0);
-  }, [id]);
+    if (prevScopeRef.current !== scopeKey) {
+      prevScopeRef.current = scopeKey;
+      const nextVisit = ++visitRef.current;
+      setActiveVisit(nextVisit);
+      setOverride(null);
+      updateLastUndo(null);
+      setErrorState(null);
+      setBusy(false);
+    }
+  }, [scopeKey, updateLastUndo]);
 
   // Poll while `waiting` (fallback) and reload immediately on `meeting_live` (`changed` includes `"speakers"`).
   const waiting = speakers?.state === "waiting";
   useEffect(() => {
-    if (!id || !waiting) return;
+    if (!id || !scopeKey || !waiting) return;
     let skip = documentPage.visible();
     return visiblePoll(() => {
       if (skip) {
         skip = false;
         return;
       }
-      if ((pendingById.current.get(id) ?? 0) === 0 && valid(id)) void reloadRef.current().catch(() => {});
+      const visit = visitRef.current;
+      if ((pendingByVisit.current.get(visit) ?? 0) === 0 && valid(scopeKey, visit)) void reloadRef.current().catch(() => {});
     }, WAITING_POLL_MS, documentPage);
-  }, [id, waiting, valid]);
+  }, [id, scopeKey, waiting, valid]);
 
   useEffect(() => {
-    if (!id) return;
+    if (!id || !scopeKey) return;
     return onHubEvent("meeting_live", (msg) => {
       if (String(msg.recording_id ?? "").toLowerCase() !== id.toLowerCase() || messageManager(msg) !== manager) return;
       const changed = Array.isArray(msg.changed) ? msg.changed : [];
       if (!changed.includes("speakers")) return;
       const revs = msg.revs && typeof msg.revs === "object" ? (msg.revs as Record<string, unknown>) : undefined;
       const nextRev = typeof revs?.speakers === "number" ? revs.speakers : undefined;
-      const knownRev = ackRef.current.id === id ? ackRef.current.speakers?.rev : undefined;
+      const knownRev = ackRef.current.scope === scopeKey ? ackRef.current.speakers?.rev : undefined;
       if (nextRev !== undefined && knownRev !== undefined && nextRev <= knownRev) return;
-      if ((pendingById.current.get(id) ?? 0) === 0 && valid(id)) void reloadRef.current().catch(() => {});
+      const visit = visitRef.current;
+      if ((pendingByVisit.current.get(visit) ?? 0) === 0 && valid(scopeKey, visit)) void reloadRef.current().catch(() => {});
     });
-  }, [id, manager, valid]);
+  }, [id, scopeKey, manager, valid]);
 
   const sendEdit = useCallback(
     (ops: SpeakerEditOp[], summaryLabel: string, isUndo: boolean): Promise<boolean> => {
       const targetId = shownId.current;
-      const baseOptimistic = optimisticRef.current.id === targetId ? optimisticRef.current.speakers : null;
-      if (!targetId || !baseOptimistic || !ops.length) return Promise.resolve(false);
+      const targetScope = shownScope.current;
+      const targetVisit = visitRef.current;
+      const targetAuth = authRef.current;
+      const baseOptimistic =
+        optimisticRef.current.scope === targetScope && optimisticRef.current.visit === targetVisit
+          ? optimisticRef.current.speakers
+          : null;
+      if (!targetId || !targetScope || !baseOptimistic || !ops.length) return Promise.resolve(false);
 
-      // Apply local-first optimistic update immediately before any network work.
-      const existingMe = baseOptimistic.people.find((p) => p.me && !p.merged_into)?.name ?? "";
-      const optimistic = applyOptimisticSpeakerEdit(baseOptimistic, ops, existingMe);
-      if (optimistic) {
-        setOverride({ id: targetId, speakers: optimistic.speakers });
-        optimisticRef.current = { id: targetId, speakers: optimistic.speakers };
-      }
+      // Enqueue the optimistic op and re-project all queued ops onto the latest hub-acknowledged state.
+      const seq = ++opSeqRef.current;
+      const queue = [...(pendingOpsRef.current.get(targetVisit) ?? []), { seq, ops }];
+      pendingOpsRef.current.set(targetVisit, queue);
+      const ackBase =
+        ackRef.current.scope === targetScope && ackRef.current.speakers ? ackRef.current.speakers : baseOptimistic;
+      syncProjected(targetScope, targetVisit, ackBase);
       setErrorState(null);
-      if (isUndo) setLastUndo(null);
-      else if (ops.some((o) => o.op === "clear")) setLastUndo(null);
+      if (isUndo || ops.some((o) => o.op === "clear")) updateLastUndo(null);
 
-      pendingById.current.set(targetId, (pendingById.current.get(targetId) ?? 0) + 1);
+      pendingByVisit.current.set(targetVisit, (pendingByVisit.current.get(targetVisit) ?? 0) + 1);
       setBusy(true);
 
       let resolveOuter!: (ok: boolean) => void;
       const outer = new Promise<boolean>((r) => { resolveOuter = r; });
 
-      const prevChain = chainsRef.current.get(targetId) ?? Promise.resolve();
+      const prevChain = chainsRef.current.get(targetScope) ?? Promise.resolve();
       const nextChain = prevChain.then(async () => {
         try {
-          if (!valid(targetId)) {
+          if (!valid(targetScope, targetVisit)) {
             resolveOuter(false);
             return;
           }
-          const authoritative = ackRef.current.id === targetId ? ackRef.current.speakers : baseOptimistic;
+          const authoritative = ackRef.current.scope === targetScope ? ackRef.current.speakers : baseOptimistic;
           const rev = authoritative?.rev ?? baseOptimistic.rev;
           const resp = await api<{ speakers?: unknown; undo?: unknown }>(`/recordings/${enc(targetId)}/speakers`, {
             method: "POST",
             json: { rev, ops },
-            ...authRef.current,
+            ...targetAuth,
           });
-          if (!valid(targetId)) {
+          const decoded = decodeSpeakers(resp.speakers);
+          if (decoded && ackRef.current.scope === targetScope && (!ackRef.current.speakers || decoded.rev >= ackRef.current.speakers.rev)) {
+            ackRef.current = { scope: targetScope, speakers: decoded };
+          }
+          if (!valid(targetScope, targetVisit)) {
             resolveOuter(false);
             return;
           }
-          const decoded = decodeSpeakers(resp.speakers);
+          setErrorState(null);
           if (decoded) {
-            ackRef.current = { id: targetId, speakers: decoded };
-            setOverride({ id: targetId, speakers: decoded });
-            optimisticRef.current = { id: targetId, speakers: decoded };
+            ackRef.current = { scope: targetScope, speakers: decoded };
+            dropPendingOp(targetVisit, seq);
+            syncProjected(targetScope, targetVisit, decoded);
+          } else {
+            const currentAck = ackRef.current.scope === targetScope ? ackRef.current.speakers : null;
+            const applied = currentAck ? projectPendingSpeakers(currentAck, [{ ops }]) : null;
+            if (applied) ackRef.current = { scope: targetScope, speakers: applied };
+            dropPendingOp(targetVisit, seq);
+            if (applied) syncProjected(targetScope, targetVisit, applied);
           }
           const serverUndo = Array.isArray(resp.undo) ? (resp.undo as SpeakerEditOp[]) : [];
           if (ops.some((o) => o.op === "clear")) {
-            setLastUndo(null);
+            updateLastUndo(null);
             toast(t("recording.speakers_deleted"), "ok");
           } else if (isUndo) {
-            setLastUndo(null);
+            updateLastUndo(null);
             toast(t("recording.speakers_undone"), "ok");
           } else if (serverUndo.length > 0) {
-            setLastUndo({ id: targetId, item: { label: summaryLabel, ops: serverUndo } });
+            updateLastUndo({ scope: targetScope, visit: targetVisit, item: { label: summaryLabel, ops: serverUndo } });
           } else {
-            setLastUndo(null);
+            updateLastUndo(null);
           }
           // Refresh the full detail in the background so minutes Markdown & server-aligned segments stay current.
           void reloadRef.current().catch(() => {});
           resolveOuter(true);
         } catch (err) {
-          if (!valid(targetId)) {
+          if (!valid(targetScope, targetVisit)) {
             resolveOuter(false);
             return;
           }
-          // Revert optimistic state back to the last hub-acknowledged state and explain why.
-          const reverted = ackRef.current.id === targetId ? ackRef.current.speakers : null;
-          if (reverted) {
-            setOverride({ id: targetId, speakers: reverted });
-            optimisticRef.current = { id: targetId, speakers: reverted };
-          } else {
-            setOverride(null);
-          }
+          // Drop only the failed op and re-project any subsequent queued optimistic edits onto the acknowledged state.
+          dropPendingOp(targetVisit, seq);
+          const reverted = ackRef.current.scope === targetScope ? ackRef.current.speakers : null;
+          syncProjected(targetScope, targetVisit, reverted);
           let message: string;
           if (err instanceof ApiError && err.status === 409 && err.code === "speakers_stale") {
             message = t("recording.speakers_stale");
@@ -241,22 +320,25 @@ export function useRecordingSpeakers(
           } else {
             message = t("recording.speakers_edit_failed", { error: errorText(err) });
           }
-          setErrorState({ id: targetId, text: message });
+          setErrorState({ scope: targetScope, visit: targetVisit, text: message });
           toast(message, "error");
           resolveOuter(false);
         } finally {
-          const remaining = Math.max(0, (pendingById.current.get(targetId) ?? 0) - 1);
-          if (remaining === 0) pendingById.current.delete(targetId);
-          else pendingById.current.set(targetId, remaining);
-          if (chainsRef.current.get(targetId) === nextChain) chainsRef.current.delete(targetId);
-          if (alive.current && shownId.current === targetId) setBusy(remaining > 0);
+          dropPendingOp(targetVisit, seq);
+          const remaining = Math.max(0, (pendingByVisit.current.get(targetVisit) ?? 0) - 1);
+          if (remaining === 0) pendingByVisit.current.delete(targetVisit);
+          else pendingByVisit.current.set(targetVisit, remaining);
+          if (chainsRef.current.get(targetScope) === nextChain) chainsRef.current.delete(targetScope);
+          if (alive.current && shownScope.current === targetScope && visitRef.current === targetVisit) {
+            setBusy(remaining > 0);
+          }
         }
       });
-      chainsRef.current.set(targetId, nextChain);
+      chainsRef.current.set(targetScope, nextChain);
 
       return outer;
     },
-    [valid],
+    [valid, dropPendingOp, syncProjected, updateLastUndo],
   );
 
   const edit = useCallback(
@@ -265,9 +347,18 @@ export function useRecordingSpeakers(
   );
 
   const undo = useCallback(() => {
-    if (!lastUndo || lastUndo.id !== id || !lastUndo.item.ops.length) return Promise.resolve(false);
-    return sendEdit(lastUndo.item.ops, t("recording.speakers_undone"), true);
-  }, [id, lastUndo, sendEdit]);
+    const currentUndo = lastUndoRef.current;
+    if (
+      !currentUndo ||
+      currentUndo.scope !== scopeKey ||
+      currentUndo.visit !== visitRef.current ||
+      !currentUndo.item.ops.length
+    ) {
+      return Promise.resolve(false);
+    }
+    updateLastUndo(null);
+    return sendEdit(currentUndo.item.ops, t("recording.speakers_undone"), true);
+  }, [scopeKey, sendEdit, updateLastUndo]);
 
   const clear = useCallback(
     () => sendEdit([{ op: "clear" }], t("recording.speakers_deleted"), false),
@@ -279,8 +370,8 @@ export function useRecordingSpeakers(
   return {
     speakers,
     busy,
-    lastUndo: lastUndo && lastUndo.id === id ? lastUndo.item : null,
-    error: errorState && errorState.id === id ? errorState.text : "",
+    lastUndo: lastUndo && lastUndo.scope === scopeKey && lastUndo.visit === activeVisit ? lastUndo.item : null,
+    error: errorState && errorState.scope === scopeKey && errorState.visit === activeVisit ? errorState.text : "",
     clearError,
     edit,
     undo,

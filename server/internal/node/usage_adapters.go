@@ -1,8 +1,11 @@
 package node
 
 import (
+	"os"
 	"path/filepath"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/usageledger"
+	"github.com/nwverse/persona/server/internal/node/usagezst"
 	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
 )
 
@@ -62,4 +65,12 @@ func (n *Node) agyUsageRoots() []string {
 	extra := append([]string(nil), n.agyRoots.extra...)
 	n.agyRoots.mu.Unlock()
 	return usagemeterlocal.AgyRoots(n.agyDataRoot(), t3codeHome(), extra, n.dirProbes.ListBudget(), n.dirReadable)
+}
+
+func init() {
+	usageledger.Host.Zst = usagezst.LedgerEngine{}
+	usageledger.Host.Open = os.Open
+	usageledger.Host.RealPath = realPath
+	usageledger.Host.GitTimed = gitTimed
+	usageledger.Host.CodexSource = codexUsageSource
 }

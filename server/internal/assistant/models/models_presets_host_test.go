@@ -149,7 +149,7 @@ func TestPresetsMergeBuiltinAndPluginsInTheRequestLanguage(t *testing.T) {
 		t.Fatalf("English lists Anthropic first: %v", presetIDs(en))
 	}
 	ia := slices.Index(presetIDs(zh), "builtin/anthropic")
-	for _, id := range []string{"builtin/deepseek", "builtin/kimi", "builtin/glm", "builtin/bailian", "builtin/minimax"} {
+	for _, id := range []string{"builtin/deepseek", "builtin/kimi", "builtin/glm", "builtin/bailian", "builtin/minimax", "builtin/volcengine", "builtin/volcengine-coding", "builtin/volcengine-agent"} {
 		if i := slices.Index(presetIDs(zh), id); i < 0 || i > ia {
 			t.Fatalf("Chinese lists %s before Anthropic: %v", id, presetIDs(zh))
 		}

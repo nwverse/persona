@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/machineremove"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -91,12 +92,12 @@ func (p revokePort) Audit(ctx context.Context, id wireids.MachineID, action, act
 	p.machineAudit(ctx, string(id), action, actor, d)
 }
 func (p revokePort) Logf(f string, a ...any) { p.logf(f, a...) }
-func (p revokePort) IsCenter() bool          { return p.isCenter() }
+func (p revokePort) IsCenter() bool          { return p.peerComponent().IsCenter() }
 func (p revokePort) Primary(id wireids.HubID) bool {
-	return !p.isCenter() && string(id) == p.centerID()
+	return !p.peerComponent().IsCenter() && string(id) == p.peerComponent().CenterID()
 }
 func (p revokePort) CallMesh(ctx context.Context, hubID wireids.HubID, method string, params, out any) error {
-	return p.meshCall(ctx, string(hubID), method, params, out)
+	return p.peerComponent().MeshCall(ctx, string(hubID), method, params, out)
 }
 func (p revokePort) PersistRevoke(ctx context.Context, id wireids.MachineID, u devicewire.NodeUID, reason, actor string) (machineremove.RevocationRecord, []wireids.DeviceID, bool, bool, error) {
 	if rs := p.revokeStore(); rs != nil {
@@ -137,40 +138,26 @@ func (p revokePort) PersistUnrevoke(ctx context.Context, id wireids.MachineID) (
 	return p.trust.revocations.IsRevoked(id, ""), nil
 }
 func (p revokePort) MemberTargets(id wireids.MachineID) []machineremove.MemberRevokeTarget {
-	if !p.isCenter() {
+	if !p.peerComponent().IsCenter() {
 		return nil
 	}
 	byHub := map[wireids.HubID]machineremove.MemberRevokeTarget{}
 	self := p.hubID()
-	v := p.meshView()
+	v := p.topologyView()
 	if m := p.localMachine(string(id)); m != nil {
 		for _, pi := range p.pathInfos(m) {
 			if pi.Via == "hub" && pi.HubID != "" && pi.HubID != self {
 				hid := wireids.HubID(pi.HubID)
-				byHub[hid] = machineremove.MemberRevokeTarget{HubID: hid, MachineID: wireids.MachineID(pi.ID), Online: v != nil && v.reachable(pi.HubID)}
+				byHub[hid] = machineremove.MemberRevokeTarget{HubID: hid, MachineID: wireids.MachineID(pi.ID), Online: v.Reachable(pi.HubID)}
 			}
 		}
 	}
-	p.mesh.mu.Lock()
-	for hid, rec := range p.mesh.records {
-		if hid == self || rec == nil || rec.Center != self {
-			continue
-		}
+	for _, hid := range p.peerComponent().MemberAndPeerHubIDs(self) {
 		whid := wireids.HubID(hid)
 		if _, ok := byHub[whid]; !ok {
-			byHub[whid] = machineremove.MemberRevokeTarget{HubID: whid, Online: v != nil && v.reachable(hid)}
+			byHub[whid] = machineremove.MemberRevokeTarget{HubID: whid, Online: v.Reachable(hid)}
 		}
 	}
-	for hid := range p.mesh.peers {
-		if hid == self {
-			continue
-		}
-		whid := wireids.HubID(hid)
-		if _, ok := byHub[whid]; !ok {
-			byHub[whid] = machineremove.MemberRevokeTarget{HubID: whid, Online: v != nil && v.reachable(hid)}
-		}
-	}
-	p.mesh.mu.Unlock()
 	out := make([]machineremove.MemberRevokeTarget, 0, len(byHub))
 	for _, t := range byHub {
 		out = append(out, t)
@@ -209,18 +196,20 @@ func (p removePort) Refuse(status int, code string, err error) error {
 	return refuseAdd(status, code, err)
 }
 func (p removePort) MemberPaths(id string) (string, []pathInfo) {
-	if m := p.localMachine(id); p.isCenter() && m != nil && m.cfg.ID == id {
+	if m := p.localMachine(id); p.peerComponent().IsCenter() && m != nil && m.cfg.ID == id {
 		return p.hubID(), p.pathInfos(m)
 	}
 	return "", nil
 }
 func (p removePort) Call(ctx context.Context, hubID, method string, params, out any) error {
-	return p.meshCall(ctx, hubID, method, params, out)
+	return p.peerComponent().MeshCall(ctx, hubID, method, params, out)
 }
-func (p removePort) Unreachable() error          { return errHubUnreachable }
+func (p removePort) Unreachable() error          { return federation.ErrHubUnreachable }
 func (p removePort) HubName(hubID string) string { return cmp.Or(p.hubNameOf(hubID), shortID(hubID)) }
 func (p removePort) Lists(hubID, machineID string) bool {
-	rec := p.recordOf(hubID)
-	return rec != nil && slices.ContainsFunc(rec.Machines, func(rm recMachine) bool { return rm.ID == machineID })
+	rec := p.peerComponent().RecordOf(hubID)
+	return rec != nil && slices.ContainsFunc(rec.Machines, func(rm federation.RecMachine) bool { return rm.ID == machineID })
 }
-func (p removePort) Primary(hubID string) bool { return !p.isCenter() && hubID == p.centerID() }
+func (p removePort) Primary(hubID string) bool {
+	return !p.peerComponent().IsCenter() && hubID == p.peerComponent().CenterID()
+}

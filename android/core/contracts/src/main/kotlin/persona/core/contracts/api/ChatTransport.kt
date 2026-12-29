@@ -75,6 +75,18 @@ data class ItemsQuery(
      */
     val foldBackground: Boolean = false,
     /**
+     * Request source-authoritative timeline display metadata (`timeline_meta=1`, #37328) on the latest / `before_seq`
+     * list read. Never sent on `after_seq` incremental reads or `from_seq..through_seq` range reads.
+     */
+    val timelineMeta: Boolean = false,
+    /**
+     * Negotiated timeline fold classes (`fold_classes=<csv>`, #37328) on the latest / `before_seq` list read.
+     * `null` keeps the legacy [foldBackground] path; an empty set means an adopted timeline with every class outside
+     * (neither `fold_classes` nor `fold_background=1` is sent); a non-empty set is serialized as a sorted CSV only in
+     * the transport layer.
+     */
+    val foldClasses: Set<persona.core.contracts.generated.TimelineEntryClass>? = null,
+    /**
      * Ask a range read to fold the work inside it (`fold_work=1`) so a lazily expanded server background fold shows
      * inner work folds instead of every raw item. Only meaningful with [fromSeq]/[throughSeq]; ordinary range reads
      * leave it false and fetch unfolded work.
@@ -88,6 +100,9 @@ data class ItemsQuery(
         require(history == null || fromSeq != null)
         require(listOf(beforeSeq != null, afterSeq != null, fromSeq != null).count { it } <= 1)
         require(!foldBackground || (afterSeq == null && fromSeq == null))
+        require(!timelineMeta || (afterSeq == null && fromSeq == null))
+        require(foldClasses == null || (afterSeq == null && fromSeq == null))
+        require(foldClasses == null || !foldBackground)
         require(!foldWork || fromSeq != null)
     }
 }

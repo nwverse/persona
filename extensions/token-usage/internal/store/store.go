@@ -13,12 +13,14 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
+
+	"github.com/nwverse/persona-extensions/pluginkit"
 )
 
 const (
@@ -33,7 +35,127 @@ const (
 	// MinuteDays keeps minute resolution for the hub's rolling week of history. Seven 24-hour periods can
 	// touch nine calendar dates when the hub's clock moves forward for daylight saving time.
 	MinuteDays = 9
+
+	maxUsageBytes int64 = 64 << 20
+	maxMetaBytes  int64 = 64 << 10
 )
+
+// ErrFileTooLarge is returned by ReadFileBounded when a file exceeds its size limit, and by saves that would write
+// more than their read limit.
+var ErrFileTooLarge = errors.New("file exceeds size limit")
+
+// ErrNotRegularFile is returned when a path is a symlink, directory, FIFO or other non-regular file.
+var ErrNotRegularFile = errors.New("not a regular file")
+
+// WithoutPath strips the host filesystem path from an OS path, link or syscall error while keeping its cause so
+// errors.Is and errors.As keep working.
+func WithoutPath(err error) error {
+	if err == nil {
+		return nil
+	}
+	var pe *os.PathError
+	if errors.As(err, &pe) && pe.Err != nil {
+		return pe.Err
+	}
+	var le *os.LinkError
+	if errors.As(err, &le) && le.Err != nil {
+		return le.Err
+	}
+	var se *os.SyscallError
+	if errors.As(err, &se) && se.Err != nil {
+		return se.Err
+	}
+	return err
+}
+
+// openRegularFile opens path read-only only when it is a regular file that is not a symlink, directory, FIFO or
+// device, and the opened descriptor still names the same file Lstat saw. On Unix the open is non-blocking and
+// refuses a trailing symlink, so a file swapped for a FIFO cannot hang the caller. An atomic replacement between
+// Lstat and open is retried so concurrent state writes do not look like a non-regular file.
+func openRegularFile(path string) (*os.File, error) {
+	var lastErr error
+	for range 8 {
+		info, err := os.Lstat(path)
+		if err != nil {
+			return nil, WithoutPath(err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return nil, ErrNotRegularFile
+		}
+		f, err := os.OpenFile(path, os.O_RDONLY|openNoFollowFlag|openNonBlockFlag, 0)
+		if err != nil {
+			return nil, WithoutPath(err)
+		}
+		opened, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			return nil, WithoutPath(err)
+		}
+		if opened.Mode().IsRegular() && os.SameFile(info, opened) {
+			return f, nil
+		}
+		_ = f.Close()
+		if !opened.Mode().IsRegular() {
+			return nil, ErrNotRegularFile
+		}
+		lastErr = ErrNotRegularFile
+	}
+	return nil, lastErr
+}
+
+// ReadFileBounded reads at most maxBytes from a regular file, rejecting symlinks, FIFOs, directories and larger
+// files without blocking or unbounded allocation. Errors never carry the host path.
+func ReadFileBounded(path string, maxBytes int64) ([]byte, error) {
+	if maxBytes < 0 {
+		return nil, ErrFileTooLarge
+	}
+	f, err := openRegularFile(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, WithoutPath(err)
+	}
+	if info.Size() > maxBytes {
+		return nil, ErrFileTooLarge
+	}
+	var reader io.Reader = f
+	if maxBytes < math.MaxInt64 {
+		reader = io.LimitReader(f, maxBytes+1)
+	}
+	raw, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, WithoutPath(err)
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, ErrFileTooLarge
+	}
+	return raw, nil
+}
+
+// satAddInt64 adds two signed 64-bit counts, clamping at the range instead of wrapping.
+func satAddInt64(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
+}
+
+// satAddInt adds two signed counts, clamping at the int range instead of wrapping.
+func satAddInt(a, b int) int {
+	if b > 0 && a > math.MaxInt-b {
+		return math.MaxInt
+	}
+	if b < 0 && a < math.MinInt-b {
+		return math.MinInt
+	}
+	return a + b
+}
 
 // Bucket counts the four kinds of tokens and the replies for one model and launcher on one machine.
 // Minute is the bucket's start in Unix seconds. On an hourly day it is the start of the clock-hour bucket.
@@ -49,8 +171,10 @@ type Bucket struct {
 	Requests   int    `json:"req,omitempty"`
 }
 
-// Total is every token, cache reads included.
-func (b Bucket) Total() int64 { return b.Input + b.CacheWrite + b.CacheRead + b.Output }
+// Total is every token, cache reads included, clamped at the int64 range instead of wrapping.
+func (b Bucket) Total() int64 {
+	return satAddInt64(satAddInt64(satAddInt64(b.Input, b.CacheWrite), b.CacheRead), b.Output)
+}
 
 // key identifies a bucket by its start time, model and launcher within a machine and day.
 type key struct {
@@ -126,18 +250,53 @@ func (s *Store) Merge(machine string, buckets []Bucket, loc *time.Location) (int
 	}
 	changed := 0
 	err := s.Update(loc, func(st *State) (bool, error) {
+		if len(buckets) == 0 {
+			return false, nil
+		}
 		oldest := windowStart(newestDay(st), KeepDays)
 		byDay := map[string]int{}
+		indexes := map[string]map[key]int{}
+		keyDates := map[key][]string{}
 		for i, d := range st.Days {
-			if d.Machine == machine {
-				byDay[d.Date] = i
+			if d.Machine != machine {
+				continue
 			}
+			byDay[d.Date] = i
+			if d.Hourly {
+				continue
+			}
+			idx := make(map[key]int, len(d.Buckets))
+			for j, stored := range d.Buckets {
+				sk := keyOf(stored)
+				idx[sk] = j
+				keyDates[sk] = append(keyDates[sk], d.Date)
+			}
+			indexes[d.Date] = idx
+		}
+		removeFromDay := func(dayDate string, k key) bool {
+			dayIdx, ok := byDay[dayDate]
+			if !ok || st.Days[dayIdx].Hourly {
+				return false
+			}
+			idx := indexes[dayDate]
+			pos, exists := idx[k]
+			if !exists {
+				return false
+			}
+			day := &st.Days[dayIdx]
+			day.Buckets = append(day.Buckets[:pos], day.Buckets[pos+1:]...)
+			delete(idx, k)
+			for storedKey, j := range idx {
+				if j > pos {
+					idx[storedKey] = j - 1
+				}
+			}
+			return true
 		}
 		last := make(map[key]int, len(buckets))
 		for i, b := range buckets {
 			last[keyOf(b)] = i
 		}
-		indexes := map[string]map[key]int{}
 		for i, b := range buckets {
 			k := keyOf(b)
 			if b.Minute <= 0 || last[k] != i {
@@ -147,47 +306,54 @@ func (s *Store) Merge(machine string, buckets []Bucket, loc *time.Location) (int
 			if date < oldest {
 				continue
 			}
-			zero := b.Total() == 0 && b.Requests == 0
+			if dayIdx, ok := byDay[date]; ok && st.Days[dayIdx].Hourly {
+				continue
+			}
+			bucketChanged := false
+			if prevDates := keyDates[k]; len(prevDates) > 0 {
+				for _, otherDate := range prevDates {
+					if otherDate == date {
+						continue
+					}
+					if removeFromDay(otherDate, k) {
+						bucketChanged = true
+					}
+				}
+				delete(keyDates, k)
+			}
+			zero := b.Input == 0 && b.CacheWrite == 0 && b.CacheRead == 0 && b.Output == 0 && b.Requests == 0
 			dayIndex, ok := byDay[date]
 			if !ok {
 				if zero {
+					if bucketChanged {
+						changed++
+					}
 					continue
 				}
 				st.Days = append(st.Days, Day{Date: date, Machine: machine})
 				dayIndex = len(st.Days) - 1
 				byDay[date] = dayIndex
+				indexes[date] = map[key]int{}
 			}
 			d := &st.Days[dayIndex]
-			if d.Hourly {
-				continue
-			}
 			index := indexes[date]
-			if index == nil {
-				index = make(map[key]int, len(d.Buckets))
-				for j, stored := range d.Buckets {
-					index[keyOf(stored)] = j
-				}
-				indexes[date] = index
-			}
 			pos, exists := index[k]
 			switch {
 			case zero && exists:
-				d.Buckets = append(d.Buckets[:pos], d.Buckets[pos+1:]...)
-				delete(index, k)
-				for storedKey, j := range index {
-					if j > pos {
-						index[storedKey] = j - 1
-					}
+				if removeFromDay(date, k) {
+					bucketChanged = true
 				}
-				changed++
 			case zero:
 				// An empty correction for an unknown minute has nothing to delete.
 			case !exists:
 				index[k] = len(d.Buckets)
 				d.Buckets = append(d.Buckets, b)
-				changed++
+				bucketChanged = true
 			case d.Buckets[pos] != b:
 				d.Buckets[pos] = b
+				bucketChanged = true
+			}
+			if bucketChanged {
 				changed++
 			}
 		}
@@ -250,11 +416,11 @@ func rollUp(buckets []Bucket, loc *time.Location) []Bucket {
 		k := keyOf(b)
 		if i, ok := index[k]; ok {
 			sum := &out[i]
-			sum.Input += b.Input
-			sum.CacheWrite += b.CacheWrite
-			sum.CacheRead += b.CacheRead
-			sum.Output += b.Output
-			sum.Requests += b.Requests
+			sum.Input = satAddInt64(sum.Input, b.Input)
+			sum.CacheWrite = satAddInt64(sum.CacheWrite, b.CacheWrite)
+			sum.CacheRead = satAddInt64(sum.CacheRead, b.CacheRead)
+			sum.Output = satAddInt64(sum.Output, b.Output)
+			sum.Requests = satAddInt(sum.Requests, b.Requests)
 			continue
 		}
 		index[k] = len(out)
@@ -286,6 +452,9 @@ func (s *Store) save(st *State) error {
 	if s.dir == "" {
 		s.mem = out
 		return nil
+	}
+	if int64(len(out)) > maxUsageBytes {
+		return fmt.Errorf("用量文件 %s 超过大小限制，未写入：%w", fileName, ErrFileTooLarge)
 	}
 	return writeAtomic(s.path(), out)
 }
@@ -333,45 +502,80 @@ func (s *Store) read() (raw []byte, ok bool, err error) {
 	if s.dir == "" {
 		return s.mem, s.mem != nil, nil
 	}
-	raw, err = os.ReadFile(s.path())
+	raw, err = ReadFileBounded(s.path(), maxUsageBytes)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return nil, false, nil
+	case errors.Is(err, ErrFileTooLarge):
+		return nil, false, refuse(s.name(), "超过大小限制", nil)
+	case errors.Is(err, ErrNotRegularFile):
+		return nil, false, refuse(s.name(), "不是普通文件", nil)
 	case err != nil:
-		return nil, false, fmt.Errorf("无法读取用量文件 %s：%w", s.path(), err)
+		return nil, false, fmt.Errorf("无法读取用量文件 %s：%w", s.name(), err)
 	}
 	return raw, true, nil
 }
 
 // writeAtomic writes data to a temporary file beside path, syncs it and renames it over path. The file is created
 // with mode 0600.
-func writeAtomic(path string, data []byte) (err error) {
-	if err = os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
+func writeAtomic(path string, data []byte) error {
+	if info, err := os.Lstat(path); err == nil && info.IsDir() {
+		return fmt.Errorf("无法写入用量文件 %s：路径是一个目录", fileName)
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return err
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("无法创建用量目录：%w", WithoutPath(err))
 	}
-	defer func() {
-		if err != nil {
-			_ = tmp.Close()
-			_ = os.Remove(tmp.Name())
-		}
-	}()
-	if _, err = tmp.Write(data); err != nil {
-		return err
-	}
-	if err = tmp.Sync(); err != nil {
-		return err
-	}
-	if err = tmp.Close(); err != nil {
-		return err
-	}
-	if err = os.Rename(tmp.Name(), path); err != nil {
-		return err
+	if err := pluginkit.WriteFileAtomic(path, data, 0o600); err != nil {
+		return fmt.Errorf("无法写入用量文件 %s：%w", fileName, WithoutPath(err))
 	}
 	return nil
+}
+
+// openLockFile opens the lock file read-write, creating it with mode 0600, only when it is a regular file and not
+// a symlink or FIFO.
+func openLockFile(path string) (*os.File, error) {
+	var lastErr error
+	for range 8 {
+		info, err := os.Lstat(path)
+		existed := err == nil
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, WithoutPath(err)
+		}
+		if existed && (info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular()) {
+			return nil, ErrNotRegularFile
+		}
+		f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|openNoFollowFlag|openNonBlockFlag, 0o600)
+		if err != nil {
+			return nil, WithoutPath(err)
+		}
+		opened, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			return nil, WithoutPath(err)
+		}
+		if !opened.Mode().IsRegular() {
+			_ = f.Close()
+			return nil, ErrNotRegularFile
+		}
+		if !existed {
+			info, err = os.Lstat(path)
+			if err != nil {
+				_ = f.Close()
+				return nil, WithoutPath(err)
+			}
+			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || !os.SameFile(info, opened) {
+				_ = f.Close()
+				return nil, ErrNotRegularFile
+			}
+			return f, nil
+		}
+		if os.SameFile(info, opened) {
+			return f, nil
+		}
+		_ = f.Close()
+		lastErr = ErrNotRegularFile
+	}
+	return nil, lastErr
 }
 
 // LockDir serializes usage and budget writers across processes. The lock file stays in place
@@ -381,40 +585,30 @@ func LockDir(dir string) (func(), error) {
 		return func() {}, nil
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("无法创建数据目录：%w", WithoutPath(err))
 	}
-	f, err := os.OpenFile(filepath.Join(dir, lockName), os.O_RDWR|os.O_CREATE, 0o600)
+	f, err := openLockFile(filepath.Join(dir, lockName))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("无法打开数据锁：%w", err)
 	}
-	if err := flock(f, syscall.LOCK_EX); err != nil {
+	if err := lockFile(f); err != nil {
 		_ = f.Close()
-		return nil, err
+		return nil, fmt.Errorf("无法锁定数据目录：%w", err)
 	}
 	return func() {
-		_ = flock(f, syscall.LOCK_UN)
+		_ = unlockFile(f)
 		_ = f.Close()
 	}, nil
 }
 
-// flock applies a flock operation and retries when a signal interrupts it.
-func flock(f *os.File, how int) error {
-	for {
-		err := syscall.Flock(int(f.Fd()), how)
-		if !errors.Is(err, syscall.EINTR) {
-			return err
-		}
-	}
-}
-
 func (s *Store) path() string { return filepath.Join(s.dir, fileName) }
 
-// name identifies the state in error messages.
+// name identifies the state in error messages without exposing the host directory.
 func (s *Store) name() string {
 	if s.dir == "" {
 		return "（内存中的用量）"
 	}
-	return s.path()
+	return fileName
 }
 
 // --- the data directory the assistant's server finds ---
@@ -451,49 +645,66 @@ func Resolve(flag string) (string, error) {
 	if loc == "" {
 		return "", errors.New(noConfig)
 	}
-	if raw, err := os.ReadFile(loc); err == nil {
+	raw, err := ReadFileBounded(loc, maxMetaBytes)
+	if err == nil {
 		if dir := strings.TrimSpace(string(raw)); dir != "" {
 			if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
 				return dir, nil
 			}
 		}
+	} else if errors.Is(err, ErrNotRegularFile) {
+		return "", fmt.Errorf("数据目录记录 %s 不是普通文件，已拒绝读取", locName)
 	}
 	return filepath.Join(filepath.Dir(loc), dataSub), nil
 }
 
-// Remember writes the data directory to the locator file. It is best effort: failures are ignored.
+// Remember writes the data directory to the locator file atomically. It is best effort: failures are ignored.
 func Remember(dir string) {
 	loc := Locator()
-	if dir == "" || loc == "" {
+	if dir == "" || loc == "" || int64(len(dir))+1 > maxMetaBytes {
 		return
 	}
 	if err := os.MkdirAll(filepath.Dir(loc), 0o700); err != nil {
 		return
 	}
-	_ = os.WriteFile(loc, []byte(dir+"\n"), 0o600)
+	_ = pluginkit.WriteFileAtomic(loc, []byte(dir+"\n"), 0o600)
 }
 
-// RememberZone writes the IANA name of the hub's time zone to the zone file in dir, so that `token-usage mcp` counts
-// days the same way as the hub-run extension. It is best effort: failures are ignored.
+// RememberZone writes the IANA name of the hub's time zone to the zone file in dir atomically, so that
+// `token-usage mcp` counts days the same way as the hub-run extension. It is best effort: failures are ignored.
 func RememberZone(dir, name string) {
-	if dir == "" || name == "" {
+	if dir == "" || name == "" || int64(len(name))+1 > maxMetaBytes {
 		return
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return
 	}
-	_ = os.WriteFile(filepath.Join(dir, zoneFile), []byte(name+"\n"), 0o600)
+	_ = pluginkit.WriteFileAtomic(filepath.Join(dir, zoneFile), []byte(name+"\n"), 0o600)
 }
 
 // Zone reads the hub's time zone from the zone file in dir. Without a readable record it is the local zone.
 func Zone(dir string) *time.Location {
-	raw, err := os.ReadFile(filepath.Join(dir, zoneFile))
-	if err != nil {
-		return time.Local
-	}
-	loc, err := time.LoadLocation(strings.TrimSpace(string(raw)))
-	if err != nil {
-		return time.Local
-	}
+	loc, _ := ZoneChecked(dir)
 	return loc
+}
+
+// ZoneChecked is like Zone but reports a zone record that exists as a non-regular file instead of silently
+// falling back to the local zone.
+func ZoneChecked(dir string) (*time.Location, error) {
+	raw, err := ReadFileBounded(filepath.Join(dir, zoneFile), maxMetaBytes)
+	if errors.Is(err, ErrNotRegularFile) {
+		return time.Local, fmt.Errorf("时区记录 %s 不是普通文件，已拒绝读取", zoneFile)
+	}
+	if err != nil {
+		return time.Local, nil
+	}
+	name := strings.TrimSpace(string(raw))
+	if name == "" {
+		return time.Local, nil
+	}
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		return time.Local, nil
+	}
+	return loc, nil
 }

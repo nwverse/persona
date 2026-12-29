@@ -3,13 +3,30 @@ package proto
 import (
 	"cmp"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
+	"sync"
 )
 
 type AgyProfileID string
 
 const AgyProfileSource = "agy-profile"
+
+// AgyProfileIDPattern is the registry's syntax before excluding reserved accounts.
+const AgyProfileIDPattern = `^[a-z0-9][a-z0-9_-]{0,31}$`
+
+var agyProfileID = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(AgyProfileIDPattern) })
+
+func ValidAgyProfileID(id string) bool {
+	return id != "default" && id != "native" && agyProfileID().MatchString(id)
+}
+
+// ValidAgyProfileLauncher checks syntax only. IsAgyProfile verifies the node's account metadata.
+func ValidAgyProfileLauncher(name string) bool {
+	id, ok := strings.CutPrefix(name, "agy@")
+	return ok && ValidAgyProfileID(id)
+}
 
 func IsAgyAccountLauncher(name string) bool {
 	return name == "agy" || strings.HasPrefix(name, "agy@")
@@ -27,7 +44,7 @@ func AgyAccountScope(launcher, fallback string) string {
 }
 
 func (l Launcher) IsAgyProfile() bool {
-	return l.Source == AgyProfileSource && l.Agent == "agy" && l.BaseURL == "" && l.ProfileID != "" &&
+	return l.Source == AgyProfileSource && l.Agent == "agy" && l.BaseURL == "" && ValidAgyProfileID(string(l.ProfileID)) &&
 		l.Name == "agy@"+string(l.ProfileID) && l.QuotaScope == AgyProfileUsageSource(l.ProfileID)
 }
 
@@ -68,7 +85,7 @@ type Launcher struct {
 	PromptOptional bool `json:"prompt_optional,omitempty"`
 	// ReadonlyUnsupported reports a Codex launcher whose arguments conflict with a read-only start.
 	ReadonlyUnsupported bool `json:"readonly_unsupported,omitempty"`
-	// EnforceReadonly reports that starting this Antigravity launcher with readonly runs inside an enforced sandbox + runtime gate.
+	// EnforceReadonly reports that starting this local runtime launcher with readonly runs inside an enforced sandbox + runtime gate.
 	EnforceReadonly bool `json:"enforce_readonly,omitempty"`
 	// RunHere: a Codex launcher this node starts in a shell pane the user picked (Run Agent Here) and never closes or
 	// queues that pane for cleanup when the start fails (#5504; docs/integrations/terminal.md, section 21). Older
@@ -545,6 +562,10 @@ type ProviderModel struct {
 	// lists the id (#22753); persisting the marker with the model list makes that protection survive save and
 	// reopen. It is metadata only and never changes how the model is resolved or launched.
 	Manual bool `json:"manual,omitempty"`
+	// ReportedModel is the upstream model ID the gateway is known to echo back for this model when requests use a
+	// route alias (for example requesting "gateway/team-alpha-cc" while replies echo "model-alpha-20261118").
+	// Empty means no alias expectation is declared; reply-model comparison then checks only the requested ID itself.
+	ReportedModel string `json:"reported_model,omitempty"`
 }
 
 // BearerAuth: the launcher's key goes as Authorization: Bearer (ANTHROPIC_AUTH_TOKEN) rather than x-api-key.

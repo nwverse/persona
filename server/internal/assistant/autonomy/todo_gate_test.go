@@ -96,6 +96,16 @@ func TestEvaluateTodoManageMatrix(t *testing.T) {
 			ix.DecisionClass = proto.DecisionInPerson
 			return ix
 		}(), "", noBoundary, plain, "physical_secret_or_form"},
+		{"complete_irreversible_question", func() proto.Interaction {
+			ix := todoCard("todo_complete", `{"id":"t1"}`)
+			ix.DecisionClass = proto.DecisionIrreversible
+			return ix
+		}(), "t1", noBoundary, plain, "hard_protected_question"},
+		{"complete_money_question", func() proto.Interaction {
+			ix := todoCard("todo_complete", `{"id":"t1"}`)
+			ix.DecisionClass = proto.DecisionMoney
+			return ix
+		}(), "t1", noBoundary, plain, "hard_protected_question"},
 		{"auth_link", func() proto.Interaction {
 			ix := todoCard("todo_complete", `{"id":"t1","auth_challenge":true}`)
 			return ix
@@ -252,6 +262,28 @@ func TestTodoCompleteActiveWorkAutonomousAllowedAndRedlinesPreserved(t *testing.
 	} {
 		if g := EvaluateTodoManage(tc.caller, tc.ix, tc.id, tc.priv, plain); g.Allowed() || g.Reason() != tc.reason {
 			t.Fatalf("%s: allowed=%v reason=%q, want %q", tc.name, g.Allowed(), g.Reason(), tc.reason)
+		}
+	}
+}
+
+func TestTodoReopenTaintedMain(t *testing.T) {
+	main := NewCallerContext(settings.OrchestrationAutonomous, "srv", "main").WithRoles(true, false, false, false)
+	guard := guardOf(map[string]todoState{"t1": {}})
+	for _, tc := range []struct {
+		input string
+		allow bool
+	}{
+		{`{"id":"t1"}`, true},
+		{`{"id":"t1","resume":false}`, true},
+		{`{"id":"t1","resume":true}`, false},
+		{`{"id":"t1","resume_session":"worker"}`, false},
+		{`{"id":"t1","resume":false,"text":"continue"}`, false},
+		{`{"id":"t1","resume":true,"resume":false}`, false},
+	} {
+		ix := todoCard("todo_reopen", tc.input)
+		got := EvaluateTodoManage(EvaluateCaller(main.WithExternalDataTurn(true)), ix, "t1", privacy(false), guard)
+		if got.Allowed() != tc.allow {
+			t.Errorf("tainted reopen %s: allowed=%v, reason=%s", tc.input, got.Allowed(), got.Reason())
 		}
 	}
 }

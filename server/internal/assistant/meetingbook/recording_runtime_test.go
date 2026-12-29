@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/kb"
-	"github.com/nwverse/persona/server/internal/recordinghost"
 )
 
 type runtimeFakeControl struct {
@@ -56,14 +55,14 @@ func (s *runtimeSettingStore) CompareSettingRevision(_ context.Context, _ string
 func TestRecordingC5dFreezeAdmissionRace(t *testing.T) {
 	rt := NewRecordingRuntime(true, WriterLegacy, nil)
 	rt.ready = true
-	release, err := rt.Enter(context.Background())
+	_, _, release, err := rt.Enter(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := rt.Freeze(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt.Enter(context.Background()); !errors.Is(err, ErrRecordingWriterFrozen) {
+	if _, _, _, err := rt.Enter(context.Background()); !errors.Is(err, ErrRecordingWriterFrozen) {
 		t.Fatalf("enter after freeze = %v", err)
 	}
 	release()
@@ -207,14 +206,8 @@ type directoryKnowledgeStub struct{ dir string }
 func (s directoryKnowledgeStub) Get(context.Context) (*kb.Engine, error) { return nil, nil }
 func (s directoryKnowledgeStub) Dir() string                             { return s.dir }
 
-type legacyLayerProbe struct{ recordinghost.Layer }
-
 func TestRecordingC5dNoLegacyConstruction(t *testing.T) {
 	runtime := NewRecordingRuntime(true, WriterCandidate, nil)
-	runtime.BindLegacy(&legacyLayerProbe{})
-	if runtime.LegacyLayer() != nil {
-		t.Fatal("candidate selection retained a legacy Layer")
-	}
 	if _, ok := runtime.Capture().(*candidateCaptureFacade); !ok {
 		t.Fatalf("candidate Capture = %T, want the stable candidate facade", runtime.Capture())
 	}

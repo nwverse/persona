@@ -570,7 +570,7 @@
     },
     {
       "name": "schedules",
-      "value": "计划任务"
+      "value": "定时任务"
     },
     {
       "name": "extensions",
@@ -991,6 +991,14 @@
     {
       "name": "extension_market",
       "value": "扩展市场"
+    },
+    {
+      "name": "connector_not_installed_hint",
+      "value": "此服务器尚未安装该扩展。"
+    },
+    {
+      "name": "install_from_extension_market",
+      "value": "前往扩展市场安装"
     },
     {
       "name": "operation",
@@ -6762,7 +6770,7 @@
     },
     {
       "name": "phone_inbox_search",
-      "value": "搜索标题、发件人、内容"
+      "value": "搜索收件箱"
     },
     {
       "name": "phone_inbox_waiting_agents",
@@ -9097,6 +9105,10 @@
       "value": "请先在 Persona 的健康空间中添加饮水记录项。"
     },
     {
+      "name": "personal_todos_module_off",
+      "value": "此服务器上的个人待办已关闭。"
+    },
+    {
       "name": "xiaoyi_recording_module_off",
       "value": "这台 hub 关闭了会议录音。"
     },
@@ -9266,7 +9278,7 @@
     },
     {
       "name": "composer_queue_arrives_next",
-      "value": "随下一条消息送达"
+      "value": "未自动唤醒，你下次发消息时带上"
     },
     {
       "name": "starred_messages",
@@ -14629,6 +14641,14 @@
       "value": "等电脑重新连接后再开始任务，或轻点“{edit}”选择另一台电脑。"
     },
     {
+      "name": "perm_launch_failed",
+      "value": "无法在 {name} 上完成这项任务的启动前检查。"
+    },
+    {
+      "name": "perm_launch_failed_next",
+      "value": "轻点“{edit}”调整电脑、模型或启动设置，或告诉 Persona 要怎么修改。"
+    },
+    {
       "name": "perm_target_unresolved",
       "value": "Persona 无法确定这项任务需要哪台电脑、哪个文件夹或哪个应用。"
     },
@@ -14807,6 +14827,182 @@
     {
       "name": "conversation_layout_compact_restore",
       "value": "一起恢复上次更改的所有设置，包括其他设备上受影响的后台活动偏好。"
+    },
+    {
+      "name": "timeline_class_today_briefing",
+      "value": "今日简报"
+    },
+    {
+      "name": "timeline_class_active_task_card",
+      "value": "进行中任务卡"
+    },
+    {
+      "name": "timeline_class_answered_receipt",
+      "value": "已回复回执"
+    },
+    {
+      "name": "timeline_class_draft_suggestion",
+      "value": "草稿建议"
+    },
+    {
+      "name": "timeline_class_dynamic_view_report",
+      "value": "动态视图报告"
+    },
+    {
+      "name": "timeline_class_compaction_recap",
+      "value": "上下文压缩摘要"
+    },
+    {
+      "name": "timeline_class_mode_change",
+      "value": "模式切换"
+    },
+    {
+      "name": "timeline_class_device_handoff",
+      "value": "设备接力"
+    },
+    {
+      "name": "timeline_editor_position_inside",
+      "value": "折叠到时间线"
+    },
+    {
+      "name": "timeline_editor_position_outside",
+      "value": "单独显示"
+    },
+    {
+      "name": "timeline_editor_disclosure",
+      "value": "默认展开方式"
+    },
+    {
+      "name": "timeline_editor_disclosure_collapsed",
+      "value": "默认收起"
+    },
+    {
+      "name": "timeline_editor_disclosure_expanded",
+      "value": "默认展开"
+    },
+    {
+      "name": "timeline_editor_grouping",
+      "value": "合并方式"
+    },
+    {
+      "name": "timeline_editor_grouping_adjacent",
+      "value": "相邻合并"
+    },
+    {
+      "name": "timeline_editor_grouping_same_class",
+      "value": "同类合并"
+    },
+    {
+      "name": "timeline_editor_grouping_single",
+      "value": "逐条展示"
+    },
+    {
+      "name": "timeline_editor_style",
+      "value": "展示样式"
+    },
+    {
+      "name": "timeline_editor_style_compact",
+      "value": "紧凑"
+    },
+    {
+      "name": "timeline_editor_style_card",
+      "value": "卡片"
+    },
+    {
+      "name": "timeline_takeover_title",
+      "value": "启用统一时间线折叠"
+    },
+    {
+      "name": "timeline_takeover_all_assistants_notice",
+      "value": "将应用到所有助手。首次编辑时间线后，所有助手将按同一套公共时间线规则折叠后台活动。"
+    },
+    {
+      "name": "timeline_takeover_inactive_heading",
+      "value": "此前保存的未生效选择"
+    },
+    {
+      "name": "timeline_takeover_keep_inactive",
+      "value": "保留此前保存的未生效选择"
+    },
+    {
+      "name": "timeline_takeover_confirm",
+      "value": "应用到所有助手"
+    },
+    {
+      "name": "timeline_scope_global",
+      "value": "全局"
+    },
+    {
+      "name": "timeline_scope_compact",
+      "value": "所有小屏"
+    },
+    {
+      "name": "timeline_scope_regular",
+      "value": "所有大屏"
+    },
+    {
+      "name": "timeline_scope_harmony_compact",
+      "value": "HarmonyOS 手机"
+    },
+    {
+      "name": "timeline_scope_harmony_regular",
+      "value": "HarmonyOS 平板"
+    },
+    {
+      "name": "timeline_scope_android_compact",
+      "value": "Android 手机"
+    },
+    {
+      "name": "timeline_scope_android_regular",
+      "value": "Android 平板"
+    },
+    {
+      "name": "timeline_scope_ios_compact",
+      "value": "iPhone"
+    },
+    {
+      "name": "timeline_scope_ios_regular",
+      "value": "iPad"
+    },
+    {
+      "name": "timeline_scope_macos",
+      "value": "Mac"
+    },
+    {
+      "name": "timeline_scope_web_compact",
+      "value": "Web 手机端"
+    },
+    {
+      "name": "timeline_scope_web_regular",
+      "value": "Web 桌面端"
+    },
+    {
+      "name": "assistant_offline",
+      "value": "助手不在线，请稍后再试。"
+    },
+    {
+      "name": "shell_empty_assistant_hint",
+      "value": "从侧栏打开一个对话即可开始。"
+    },
+    {
+      "name": "shell_empty_agents_hint",
+      "value": "从侧栏选择一个 Agent 会话或项目。"
+    },
+    {
+      "name": "shell_empty_offline_hint",
+      "value": "正在等待重新连接到你的 Hub。"
+    },
+    {
+      "name": "chat_wide_width",
+      "value": "宽屏宽度"
+    },
+    {
+      "name": "chat_standard_width",
+      "value": "标准宽度"
+    },
+    {
+      "name": "mail_detail_unavailable",
+      "value": "无法加载邮件详情。"
     }
   ]
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -86,7 +87,7 @@ func (s *Service) recordTaskRuntimeReport(ctx context.Context, t Todo, machine, 
 	}
 	var initial assistantwire.TaskPhase
 	if phase == "" {
-		brief, _ := s.committedBriefOfTodo(t.ID)
+		brief, _ := s.tbriefs.CommittedOfTodo(s, t.ID)
 		if deliveryPR != "" || brief.WorkModeNow.Valid() {
 			switch kind {
 			case upReportProgress, upReportQuestion, upReportBlocked:
@@ -164,49 +165,15 @@ func (s *Service) recordTaskRuntimeReport(ctx context.Context, t Todo, machine, 
 	return err
 }
 
-// An explicit PR can name a stored delivery link or a PR whose ownership is
-// independently established by the existing report importer.
 func (s *Service) reportedRuntimeDeliveryPR(ctx context.Context, t Todo, machine, session, raw string) (string, error) {
-	_, link, err := repository.ParseTaskLink(raw)
-	custom := err != nil || link.Kind != "pull_request"
-	pr := raw
-	if !custom {
-		pr = link.CanonicalURL
-	} else if repository.CheckLinkInput(repository.LinkInput{URL: raw}) != nil {
-		return "", fmt.Errorf("%w: delivery_pr must be a full pull request URL", errRuntimeDeliveryAssociation)
-	}
 	rows, ok := s.replyRepositoryBindings(ctx, t.ID)
-	if !ok {
-		return "", errors.New("task repository links could not be read")
-	}
-	for _, row := range rows {
-		for _, saved := range row.Links {
-			if saved.Kind != "pull_request" || saved.CanonicalURL != pr && (custom || !sameReplyPR(saved.CanonicalURL, pr)) {
-				continue
-			}
-			role, _ := repository.NormalizeLinkRole(saved.Role)
-			switch role {
-			case repository.LinkRoleDelivery:
-				return saved.CanonicalURL, nil
-			case repository.LinkRoleReference:
-				return "", fmt.Errorf("%w: delivery_pr is recorded as a reference", errRuntimeDeliveryAssociation)
-			}
+	return s.settings(ctx).PRValidation.ResolveDeliveryPR(raw, t.PRURL, rows, ok, sameReplyPR, func(pr string) (string, error) {
+		links, err := s.importOwnedTaskRepositoryLinks(ctx, t, machine, session, []string{pr}, pr, "", time.Time{}, nil)
+		if err != nil {
+			return "", err
 		}
-	}
-	if custom {
-		return "", fmt.Errorf("%w: delivery_pr must be a full pull request URL", errRuntimeDeliveryAssociation)
-	}
-	if sameReplyPR(t.PRURL, pr) {
-		return t.PRURL, nil
-	}
-	links, err := s.importOwnedTaskRepositoryLinks(ctx, t, machine, session, []string{pr}, pr, "", time.Time{}, nil)
-	if err != nil {
-		return "", err
-	}
-	if accepted := taskReplyAcceptedPR(pr, links); accepted.canonical != "" {
-		return accepted.canonical, nil
-	}
-	return "", fmt.Errorf("%w: delivery_pr needs a bound delivery link or proof from the Agent's checkout: %w", errRuntimeDeliveryAssociation, taskapp.ErrDeliveryUnbound)
+		return taskReplyAcceptedPR(pr, links).canonical, nil
+	})
 }
 
 func (st *todoStage) advanceRuntimeStage() {
@@ -228,7 +195,7 @@ func (s *Service) runtimeInputs(ctx context.Context, id string) (runtimeInputs, 
 	}
 	in := runtimeInputs{checksReason: i18n.T(s.lang(ctx), "assistant-reports.pr_checks_pending")}
 	in.gate = func() string {
-		brief, _ := s.committedBriefOfTodo(id)
+		brief, _ := s.tbriefs.CommittedOfTodo(s, id)
 		settings, _ := s.cachedSettingsRead()
 		return taskapp.EffectiveDeliveryGate(deliveryGateOf(settings), brief.CompletionModeNow)
 	}
@@ -396,7 +363,7 @@ func (s *Service) keepTodoStageWithClaimLocked(ctx context.Context, id string, s
 	if store := s.store(); store != nil {
 		err := s.tasks.turns.judging.Write(ctx, func(ctx context.Context) error { // the gate of task supervision's writes (putStages)
 			if claim == nil {
-				return store.PutSetting(ctx, reportStagesKey, next)
+				return records.SaveStage(ctx, store, id, next, nil)
 			}
 			return putPRStatusClaim(ctx, store, *claim, next)
 		})

@@ -5,8 +5,8 @@ package all
 import (
 	"context"
 	"net/http"
-	"time"
 
+	larkext "github.com/nwverse/persona/server/extensions/lark"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/botport"
 	"github.com/nwverse/persona/server/internal/cliport"
@@ -59,12 +59,14 @@ func init() {
 			NewUserAuth: func(accounts, open string, h *http.Client) larksyncwire.UserAuth {
 				return larkauth.NewUserAuth(accounts, open, h)
 			},
-			NewSyncer: func(h *http.Client, now func() time.Time) larksyncwire.Syncer {
-				return larksync.NewSyncer(h, now)
-			},
 		},
 		NewSyncService: func(h botport.SyncHost) botport.SyncService {
 			return larksync.NewService(h)
+		},
+		SyncSuccessor: larksyncwire.SyncSuccessorDecl{
+			Capability:  larksyncwire.CapabilitySync,
+			ExtensionID: larksyncwire.SuccessorExtensionID(larkext.Program().ID),
+			ConnectorID: larksyncwire.SuccessorConnectorID(larksyncwire.ConnectorID),
 		},
 		NewMeetingService: func(h botport.MeetingHost) botport.MeetingService {
 			if h == nil {
@@ -73,7 +75,9 @@ func init() {
 			return meetingbot.NewService(h)
 		},
 	})
-	larkhost.Provide(lark.Module{}.Info().ID, func(h larkhost.Host) larkhost.Layer { return lark.New(h) })
+	larkhost.Provide(lark.Module{}.Info().ID, func(h larkhost.Host, given larkhost.Start) larkhost.Layer {
+		return lark.New(h, lark.Start(given))
+	})
 	cliport.Provide(lark.Module{}.Info().ID, cliport.Provider{
 		NewRunner:    func(cfg cliwire.Config) cliport.Runner { return larkcli.New(cfg) },
 		NewConnector: func(cfg cliwire.Config) cliport.Connector { return larkconnector.New(cfg) },

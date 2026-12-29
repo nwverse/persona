@@ -5,10 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/extwire"
-	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -34,8 +35,8 @@ var (
 	ErrRecordingSelectionInvalid  = errors.New("recording writer selection is invalid")
 )
 
-// WriterControl supplies process-specific health and drain facts. extmgr owns the candidate process; the Assistant
-// supplies the legacy layer adapter. Neither state machine is duplicated here.
+// WriterControl supplies process-specific health and drain facts. recordinghost supplies the candidate's, for one
+// run at a time; the Assistant supplies the legacy layer adapter. Neither state machine is duplicated here.
 type WriterControl interface {
 	DrainWriter(context.Context) (DrainReceipt, error)
 	StopWriter(context.Context, DrainReceipt) error
@@ -83,13 +84,17 @@ func LoadWriterSetting(ctx context.Context, store WriterSettingReader) (WriterSe
 }
 
 // NewConfiguredRecordingRuntime reads the Manager selection and verifies any persisted directory identity before the
-// caller constructs a legacy Layer or starts a candidate. A disabled build never reads the selection.
-func NewConfiguredRecordingRuntime(ctx context.Context, enabled bool, store WriterSettingReader, ports *Ports) (*RecordingRuntime, error) {
-	if !enabled {
-		return NewRecordingRuntime(false, WriterLegacy, ports), nil
+// caller constructs a legacy Layer or starts a candidate. With the module off it never reads the selection. compiled is
+// RecordingCompiled in production.
+func NewConfiguredRecordingRuntime(ctx context.Context, on, compiled bool, store WriterSettingReader, ports *Ports) (*RecordingRuntime, error) {
+	if !on {
+		runtime := NewRecordingRuntime(false, WriterLegacy, ports)
+		runtime.compiled = compiled
+		return runtime, nil
 	}
 	setting, err := LoadWriterSetting(ctx, store)
 	runtime := NewRecordingRuntime(true, setting.Mode, ports)
+	runtime.compiled = compiled
 	if err != nil {
 		runtime.FailSelection(err)
 		return runtime, err
@@ -108,13 +113,14 @@ type RecordingRuntime struct {
 	mu      sync.Mutex
 	trialMu sync.Mutex
 
-	enabled           bool
+	on                bool        // the module was on when the manager started
+	compiled          bool        // this build has the built-in program
+	packaged          atomic.Bool // the official package is installed and on (SetPackaged)
 	selected          WriterMode
 	selectErr         error
 	ports             *Ports
 	expectedDirectory string
 	directoryID       string
-	legacy            recordinghost.Layer
 	capture           recordingwire.Capture
 	captureFacade     *candidateCaptureFacade
 	control           WriterControl
@@ -125,12 +131,14 @@ type RecordingRuntime struct {
 	ready             bool
 	verified          bool
 	frozen            bool
+	stopped           bool // the writer was told to stop for a switch: only a new manager opens recording again
 	inFlight          int
 	idle              chan struct{}
 }
 
+// NewRecordingRuntime is the runtime of a build with the built-in program.
 func NewRecordingRuntime(enabled bool, selected WriterMode, ports *Ports) *RecordingRuntime {
-	r := &RecordingRuntime{enabled: enabled, selected: selected, ports: ports}
+	r := &RecordingRuntime{on: enabled, compiled: true, selected: selected, ports: ports}
 	if !enabled {
 		r.selected = WriterLegacy
 		return r
@@ -145,7 +153,35 @@ func NewRecordingRuntime(enabled bool, selected WriterMode, ports *Ports) *Recor
 	return r
 }
 
-func (r *RecordingRuntime) Enabled() bool { return r != nil && r.enabled }
+// RecordingCompiled reports whether this build has the built-in recording program.
+func RecordingCompiled() bool {
+	_, compiled := builtinext.LookupProgram("recording")
+	return compiled
+}
+
+// recordingSupplied is the one rule for whether recording is present: the module is on, and the built-in program or the
+// official package supplies it.
+func recordingSupplied(on, compiled, packaged bool) bool { return on && (compiled || packaged) }
+
+// Enabled reports whether recording is present now. A build without the built-in program learns it from SetPackaged,
+// after the assistant started: ask when it is needed and never keep the answer.
+func (r *RecordingRuntime) Enabled() bool {
+	return r != nil && recordingSupplied(r.on, r.compiled, r.packaged.Load())
+}
+
+// ModuleOn reports whether the module was on when the manager started, whoever supplies it.
+func (r *RecordingRuntime) ModuleOn() bool { return r != nil && r.on }
+
+// Compiled reports whether the built-in program could supply recording.
+func (r *RecordingRuntime) Compiled() bool { return r != nil && r.compiled }
+
+// SetPackaged tells whether the recording slot holds the complete official package, switched on. Only the extension
+// manager, which owns the slot, calls it.
+func (r *RecordingRuntime) SetPackaged(packaged bool) {
+	if r != nil {
+		r.packaged.Store(packaged)
+	}
+}
 
 func (r *RecordingRuntime) Selected() WriterMode {
 	if r == nil {
@@ -163,10 +199,20 @@ func (r *RecordingRuntime) SelectionError() error {
 	return r.selectErr
 }
 
+// CandidateMayRun reports whether the candidate program may run in this process.
+func (r *RecordingRuntime) CandidateMayRun() bool {
+	if !r.Enabled() || r.selected != WriterCandidate {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.selectErr == nil && !r.stopped
+}
+
 // RoutesControlled reports that native legacy handlers must not serve recording business routes: either the
 // candidate owns them, or startup selection/directory verification failed and every writer stays closed.
 func (r *RecordingRuntime) RoutesControlled() bool {
-	if r == nil || !r.enabled {
+	if !r.Enabled() {
 		return false
 	}
 	r.mu.Lock()
@@ -201,22 +247,6 @@ func (r *RecordingRuntime) SetControl(control WriterControl) {
 	r.mu.Unlock()
 }
 
-func (r *RecordingRuntime) BindLegacy(layer recordinghost.Layer) {
-	if r == nil {
-		return
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !r.enabled || r.selectErr != nil || r.selected != WriterLegacy {
-		return
-	}
-	r.legacy = layer
-	r.control = &legacyWriterControl{layer: layer}
-	r.capture = recordinghost.CaptureOf(layer)
-	r.verified = layer != nil
-	r.ready = layer != nil && !r.frozen
-}
-
 // SetCandidateReady is called only by the generation-bound Manager coordinator after verification. Changing run id
 // always revokes readiness first; a stale callback cannot mark the replacement ready.
 func (r *RecordingRuntime) SetCandidateReady(runID string, generation uint64, ready bool) {
@@ -233,10 +263,8 @@ func (r *RecordingRuntime) SetCandidateReady(runID string, generation uint64, re
 		// separately through BindCandidateRun after observing the new process generation.
 		return
 	}
-	if ready {
-		r.verified = true
-	}
-	r.ready = ready && r.verified && !r.frozen
+	r.verified = ready // a run that ended does not come back with Resume
+	r.ready = ready && !r.frozen
 }
 
 // BindCandidateRun installs the current verified run identity without opening admission.
@@ -321,7 +349,7 @@ func (r *RecordingRuntime) RecordingConnectionIDs(ctx context.Context) (map[stri
 }
 
 func (r *RecordingRuntime) Ready() bool {
-	if r == nil || !r.enabled {
+	if !r.Enabled() {
 		return false
 	}
 	r.mu.Lock()
@@ -329,47 +357,43 @@ func (r *RecordingRuntime) Ready() bool {
 	return r.selectErr == nil && !r.frozen && r.ready
 }
 
-// Enter admits one production write/stream. The returned release is idempotent. Freeze and the admission increment
-// are serialized by r.mu, closing the check-then-freeze race.
-func (r *RecordingRuntime) Enter(ctx context.Context) (func(), error) {
-	if r == nil || !r.enabled || r.selectErr != nil {
-		return nil, ErrRecordingWriterUnavailable
+// Enter admits one production write/stream and names the run it is admitted to ("" and 0 for the legacy writer). Every
+// check, the count and the run are one critical section with Freeze and BindCandidateRun: nothing is admitted after a
+// freeze, and a caller that uses the returned run cannot reach the one after it. release is idempotent.
+func (r *RecordingRuntime) Enter(ctx context.Context) (runID string, generation uint64, release func(), err error) {
+	if !r.Enabled() {
+		return "", 0, nil, ErrRecordingWriterUnavailable
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return "", 0, nil, err
 	}
 	r.mu.Lock()
-	if r.frozen {
-		r.mu.Unlock()
-		return nil, ErrRecordingWriterFrozen
-	}
-	if !r.ready {
-		r.mu.Unlock()
-		return nil, ErrRecordingWriterUnavailable
+	defer r.mu.Unlock()
+	switch {
+	case r.selectErr != nil:
+		return "", 0, nil, ErrRecordingWriterUnavailable
+	case r.frozen:
+		return "", 0, nil, ErrRecordingWriterFrozen
+	case !r.ready:
+		return "", 0, nil, ErrRecordingWriterUnavailable
 	}
 	r.inFlight++
 	if r.inFlight == 1 {
 		r.idle = make(chan struct{})
 	}
-	idle := r.idle
-	r.mu.Unlock()
-	_ = idle
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			r.mu.Lock()
-			r.inFlight--
-			if r.inFlight == 0 && r.idle != nil {
-				close(r.idle)
-				r.idle = nil
-			}
-			r.mu.Unlock()
-		})
-	}, nil
+	return r.runID, r.generation, sync.OnceFunc(func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.inFlight--
+		if r.inFlight == 0 {
+			close(r.idle)
+			r.idle = nil
+		}
+	}), nil
 }
 
 func (r *RecordingRuntime) Freeze(ctx context.Context) error {
-	if r == nil || !r.enabled {
+	if !r.Enabled() {
 		return ErrRecordingWriterUnavailable
 	}
 	if err := ctx.Err(); err != nil {
@@ -381,15 +405,19 @@ func (r *RecordingRuntime) Freeze(ctx context.Context) error {
 	return nil
 }
 
-// Resume reopens the same verified writer after a canceled drain. It never constructs a replacement writer.
+// Resume reopens the same verified writer after a canceled drain. It never constructs a replacement writer, and does
+// nothing once the writer was told to stop.
 func (r *RecordingRuntime) Resume() {
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped {
+		return
+	}
 	r.frozen = false
 	r.ready = r.verified && (r.selected == WriterLegacy || r.selected == WriterCandidate && r.runID != "")
-	r.mu.Unlock()
 }
 
 func (r *RecordingRuntime) waitHost(ctx context.Context) error {
@@ -445,9 +473,11 @@ func (r *RecordingRuntime) Drain(ctx context.Context) (DrainReceipt, error) {
 	return receipt, nil
 }
 
+// Stop stops the drained writer. There is no way back in this process, whether or not it succeeds.
 func (r *RecordingRuntime) Stop(ctx context.Context, receipt DrainReceipt) error {
 	r.mu.Lock()
 	control := r.control
+	r.stopped, r.frozen, r.ready = true, true, false
 	r.mu.Unlock()
 	if control == nil {
 		return fmt.Errorf("%w: no stop control", ErrRecordingWriterUnavailable)
@@ -466,7 +496,7 @@ func (r *RecordingRuntime) Revoke(ctx context.Context) error {
 }
 
 func (r *RecordingRuntime) Capture() recordingwire.Capture {
-	if r == nil {
+	if !r.Enabled() {
 		return nil
 	}
 	r.mu.Lock()
@@ -481,13 +511,4 @@ func (r *RecordingRuntime) SetCapture(capture recordingwire.Capture) {
 	r.mu.Lock()
 	r.capture = capture
 	r.mu.Unlock()
-}
-
-func (r *RecordingRuntime) LegacyLayer() recordinghost.Layer {
-	if r == nil {
-		return nil
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.legacy
 }

@@ -66,7 +66,7 @@ func (h *Hub) artifactErr(w http.ResponseWriter, r *http.Request, status int, co
 // for every owner artifact endpoint (no master token, no node/link, no manager/assistant,
 // no extension, no watch/scoped/readonly/pair tokens, on both single-user and registered hubs).
 func (h *Hub) admitArtifactHumanOwner(r *http.Request) (db.ArtifactHumanCaller, *db.DB, error) {
-	if h.isMember() || forwardedLocal(r) {
+	if h.peerComponent().IsMember() || forwardedLocal(r) {
 		return db.ArtifactHumanCaller{}, nil, db.ErrOwnerAdmission
 	}
 	p, ok := r.Context().Value(principalKey{}).(principal)
@@ -214,7 +214,7 @@ func (h *Hub) notifyArtifactDraftSettled(draft db.PublishedArtifactDraft, status
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			_ = h.meshCall(ctx, memberHubID, meshMethodArtifactsDraftSettled, meshArtifactDraftSettled{
+			_ = h.peerComponent().MeshCall(ctx, memberHubID, meshMethodArtifactsDraftSettled, meshArtifactDraftSettled{
 				ManagerID: memberMgrID,
 				Event:     ev,
 			}, nil)

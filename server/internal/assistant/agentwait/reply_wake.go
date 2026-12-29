@@ -21,9 +21,14 @@ func ShouldTrackReplyWake(exit bool, attachments int, obs *Result) bool {
 // ReplySendIsOlder reports whether a late send must not replace a newer tracked send.
 func ReplySendIsOlder(sentAt, trackedSentAt time.Time) bool { return sentAt.Before(trackedSentAt) }
 
+const replyMarker = "|agent_send_replies@"
+
+// ReplyWakeID identifies a recipient across immediate and deferred policies.
+func ReplyWakeID(todo, to string) string { return todo + replyMarker + to }
+
 // LegacyReplyWakeID removes the retired policy suffix from an agent_send_replies storage ID.
 func LegacyReplyWakeID(id string) (string, bool) {
-	if !strings.Contains(id, "|agent_send_replies@") {
+	if !strings.Contains(id, replyMarker) {
 		return id, false
 	}
 	for _, suffix := range []string{":deferred", ":none"} {
@@ -90,6 +95,17 @@ func (m ReplyWakeMode) String() string {
 		return "immediate"
 	}
 	return m.name
+}
+
+// DefaultPolicy resolves the assistant setting used when a send omits reply_wake.
+// Empty or unknown values fall back to immediate so a corrupt setting never changes
+// the upstream default.
+func DefaultPolicy(raw string) ReplyWakePolicy {
+	mode, known := ParseReplyWakeMode(raw)
+	if !known {
+		mode = ReplyWakeImmediate
+	}
+	return NewReplyWakePolicy(mode)
 }
 
 // IsZero lets encoding/json omit the immediate value on older wire shapes.

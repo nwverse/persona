@@ -22,11 +22,11 @@ func KeepNameParts(name string, isDir bool) (stem, ext string) {
 	return copySplitName(name)
 }
 
-// NextKeepCandidate walks the candidate sequence for an existing name and
+// nextKeepCandidate walks the candidate sequence for an existing name and
 // returns the first candidate the occupied predicate rejects. It encodes the
 // node moveOne/toTrash bounded loop (indices 2..999 for moves, 1..999 for
 // trash) without touching the filesystem itself.
-func NextKeepCandidate(name string, isDir bool, occupied func(string) bool, start, limit int) (string, bool) {
+func nextKeepCandidate(name string, isDir bool, occupied func(string) bool, start, limit int) (string, bool) {
 	stem, ext := KeepNameParts(name, isDir)
 	for i := start; i < limit; i++ {
 		candidate := KeepMoveCandidate(stem, ext, i)
@@ -36,7 +36,3 @@ func NextKeepCandidate(name string, isDir bool, occupied func(string) bool, star
 	}
 	return "", false
 }
-
-// SplitKeepName is the exported split used by node shells that already hold a
-// name and need the same compound-extension-aware split.
-func SplitKeepName(name string) (stem, ext string) { return copySplitName(name) }

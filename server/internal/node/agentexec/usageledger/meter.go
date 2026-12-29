@@ -35,11 +35,13 @@ type fileState struct {
 	Dir     string // where that session started, as a bucket names it; "" when not kept
 	Off     int64
 	Parser  tokenuse.Parser
-	// Skip marks the latest non-More request as not counted; At/AtSession name
-	// its bucket so its More records add to the same request. AtNanos is the
+	// Skip marks the latest non-More request as not counted; hasAt records that
+	// At/AtSession hold a counted request so an orphan leading More chunk on a
+	// fresh or reset File never creates a phantom zero-Key bucket. AtNanos is the
 	// counted request's Unix nanos, used when a later More chunk omits its own
 	// timestamp (tokenuse.Record.TimeNanos is 0 then).
 	Skip      bool
+	hasAt     bool
 	At        Key
 	AtSession string
 	AtNanos   int64
@@ -143,11 +145,11 @@ func (m *Meter) liveFrame(now time.Time) *proto.LiveRateFrame {
 // ring file-metered records use. Each accepted report is one counted request;
 // request-id deduplication already happened before the observation was buffered.
 // A nil meter or ring (historical/backfill meters) drops the event.
-func (m *Meter) ObserveRuntime(whenNanos int64, model, launcher, session string, out int64) {
+func (m *Meter) ObserveRuntime(whenNanos int64, model, launcher, session string, input, cacheWrite, cacheRead, output int64) {
 	if m == nil || m.Live == nil {
 		return
 	}
-	m.Live.observe(whenNanos, model, launcher, session, out, true)
+	m.Live.observe(whenNanos, model, launcher, session, input, cacheWrite, cacheRead, output, true)
 }
 
 // RuntimeLiveSource is the node's buffer of accepted, deduplicated runtime
@@ -155,7 +157,7 @@ func (m *Meter) ObserveRuntime(whenNanos int64, model, launcher, session string,
 // never imports internal/node. DrainLive hands over every buffered observation
 // once and clears the buffer.
 type RuntimeLiveSource interface {
-	DrainLive(emit func(atNanos int64, model, launcher, session string, output int64))
+	DrainLive(emit func(atNanos int64, model, launcher, session string, input, cacheWrite, cacheRead, output int64))
 }
 
 // LiveFrameFromRuntime drains the node's buffered runtime observations into the
@@ -259,7 +261,7 @@ func (m *Meter) scanZst(f Path, cutoff time.Time) {
 // Add counts a record of uf's session with the historical dedupe rules.
 func (m *Meter) Add(uf *File, r tokenuse.Record, cutoff time.Time) {
 	if r.More {
-		if !uf.Skip {
+		if uf.hasAt && !uf.Skip {
 			whenNanos := r.TimeNanos
 			if whenNanos <= 0 {
 				whenNanos = uf.AtNanos // a timestamp-less More chunk belongs to its request's bucket
@@ -302,7 +304,7 @@ func (m *Meter) Add(uf *File, r tokenuse.Record, cutoff time.Time) {
 	if m.LauncherOf != nil && session != "" {
 		launcher = m.LauncherOf(session)
 	}
-	uf.Skip, uf.At = false, Key{Minute: minute, Model: model, Launcher: launcher, Agent: r.Agent, Dir: uf.Dir}
+	uf.Skip, uf.hasAt, uf.At = false, true, Key{Minute: minute, Model: model, Launcher: launcher, Agent: r.Agent, Dir: uf.Dir}
 	uf.AtSession = session
 	uf.AtNanos = r.TimeNanos
 	m.addTo(uf.At, session, r.Tokens, true, r.TimeNanos)
@@ -323,7 +325,7 @@ func (m *Meter) addTo(k Key, session string, t tokenuse.Tokens, request bool, wh
 	b.Add(session, m.Sessions, delta)
 	m.Dirty[k] = true
 	if m.Live != nil {
-		m.Live.observe(whenNanos, k.Model, k.Launcher, session, t.Output, request)
+		m.Live.observe(whenNanos, k.Model, k.Launcher, session, t.Input, t.CacheWrite, t.CacheRead, t.Output, request)
 	}
 }
 
@@ -352,8 +354,10 @@ func (m *Meter) Prune(cutoff time.Time) {
 // within the per-minute quiet window.
 func (m *Meter) Report(now time.Time) (*Report, bool) {
 	full := !m.Sent
-	if !full && len(m.Dirty) == 0 && now.Sub(m.SentAt) < time.Minute {
-		return nil, false
+	if !full && len(m.Dirty) == 0 {
+		if elapsed := now.Sub(m.SentAt); elapsed >= 0 && elapsed < time.Minute {
+			return nil, false
+		}
 	}
 	list := []proto.UsageReportBucket{}
 	for k, b := range m.Buckets {

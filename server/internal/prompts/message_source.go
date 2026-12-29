@@ -205,13 +205,18 @@ func ItemSource(it proto.Item) *proto.MessageSource {
 		relayID := RelayMessageID(it.Text)
 		if relayID == "" || it.ClientMsgID == proto.SegmentOnceIDPrefix+relayID {
 			if source, _ := sourceMetadata(it.Text); source != nil && (source.Kind == proto.SourceSupervision ||
-				relayID != "" && source.Kind == proto.SourceNotice && source.OwnerSubscribed) {
+				relayID != "" && (source.Kind == proto.SourceNotice && source.OwnerSubscribed || source.Kind == proto.SourceReaction && string(source.ReactionID) == relayID)) {
 				return source
 			}
 		}
 	}
 	if inferText {
 		if source, found := sourceMetadata(it.Text); found {
+			if source != nil && source.Kind == proto.SourceReaction {
+				if id := RelayMessageID(it.Text); id != "" && id != string(source.ReactionID) {
+					return nil
+				}
+			}
 			return source
 		}
 	}
@@ -231,6 +236,69 @@ func ItemSource(it proto.Item) *proto.MessageSource {
 		return &proto.MessageSource{Kind: proto.SourceExtension, Title: extName}
 	}
 	return proto.SourceFromInjected(ParseInjected(it.Text))
+}
+
+// StructuredItemSource returns only structured provenance carried on it.Source or in a verified leading
+// <persona-context kind="message-source"> JSON envelope, honoring the owner-authored sentinel and delivery-ID bindings.
+// Unlike ItemSource, it never falls back to matching prose templates or body text heuristics.
+func StructuredItemSource(it proto.Item) *proto.MessageSource {
+	if it.Source != nil && it.Source.Kind != "" {
+		return it.Source
+	}
+	if it.Role != "user" || it.Kind != proto.KindText || it.From != "" {
+		return nil
+	}
+	if strings.HasPrefix(it.ClientMsgID, proto.A2ADeliveryPrefix) && RelayMessageID(it.Text) == it.ClientMsgID {
+		if source, found := sourceMetadata(it.Text); found && source != nil && source.Kind == proto.SourceConversation {
+			return source
+		}
+		return nil
+	}
+	if strings.HasPrefix(it.ClientMsgID, proto.SegmentOnceIDPrefix+"relay-") {
+		relayID := RelayMessageID(it.Text)
+		if source, _ := sourceMetadata(it.Text); source != nil {
+			if relayID == "" {
+				if source.Kind == proto.SourceSupervision {
+					return source
+				}
+				return nil
+			}
+			if it.ClientMsgID == proto.SegmentOnceIDPrefix+relayID {
+				switch source.Kind {
+				case proto.SourceSupervision, proto.SourceConversation, proto.SourceExtension, proto.SourceNotice:
+					return source
+				case proto.SourceReaction:
+					if string(source.ReactionID) == relayID {
+						return source
+					}
+				}
+			}
+		}
+		return nil
+	}
+	if strings.HasPrefix(it.ClientMsgID, proto.SegmentOnceIDPrefix+"sched-") {
+		relayID := RelayMessageID(it.Text)
+		if relayID == "" || it.ClientMsgID == proto.SegmentOnceIDPrefix+relayID {
+			if source, _ := sourceMetadata(it.Text); source != nil {
+				switch source.Kind {
+				case proto.SourcePatrol, proto.SourceFollowup, proto.SourceScheduledTask:
+					return source
+				}
+			}
+		}
+		return nil
+	}
+	if it.ClientMsgID == "" {
+		if source, found := sourceMetadata(it.Text); found {
+			if source != nil && source.Kind == proto.SourceReaction {
+				if id := RelayMessageID(it.Text); id != "" && id != string(source.ReactionID) {
+					return nil
+				}
+			}
+			return source
+		}
+	}
+	return nil
 }
 
 // DeliveredSource is the provenance a message's text carries in front of it when Persona delivered it for someone
@@ -297,6 +365,10 @@ func AutomatedDeliverySource(text string) *proto.MessageSource {
 		return &proto.MessageSource{Kind: proto.SourceNotice, Title: "Wait until"}
 	case strings.HasPrefix(head, "[Persona PR Event — automated hub notification, not a user instruction]"):
 		return &proto.MessageSource{Kind: proto.SourceNotice, Title: "PR event"}
+	case strings.HasPrefix(head, "[Node recovery]"):
+		// The manager's node-recovery sweep wakes a task's Agent after a long outage; it is a system delivery,
+		// not the owner answering a pending decision (taskapp.FormatRecoveryWakeMessage).
+		return &proto.MessageSource{Kind: proto.SourceNotice, Title: "Node recovery"}
 	// Older deploy_skipped wakes were localized without the English header; match the three
 	// shipped locales by their fixed first sentence. i18n-ignore: these are hub-rendered data.
 	case strings.HasPrefix(head, "Local deployment skipped the commit you were waiting for."):

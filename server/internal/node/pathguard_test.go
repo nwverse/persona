@@ -158,19 +158,15 @@ func TestRealPathLoop(t *testing.T) {
 func TestStatPathsTimeout(t *testing.T) {
 	dir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(dir, "a.go"), nil, 0o600)
-	oldTimeout, oldStat := statTimeout, statOne
-	defer func() { statTimeout, statOne = oldTimeout, oldStat }()
 	hang := make(chan struct{})
 	defer close(hang)
-	statTimeout = 100 * time.Millisecond
-	statOne = func(n *Node, asked, cwd string) PathStat {
+	start := time.Now()
+	got := (&Node{home: dir}).statPathsWith([]string{"~/stuck", "~/a.go"}, "", 100*time.Millisecond, func(n *Node, asked, cwd string) PathStat {
 		if asked == "~/stuck" {
 			<-hang
 		}
-		return oldStat(n, asked, cwd)
-	}
-	start := time.Now()
-	got := (&Node{home: dir}).statPaths([]string{"~/stuck", "~/a.go"}, "")
+		return n.statPath(asked, cwd)
+	})
 	if took := time.Since(start); took > time.Second {
 		t.Fatalf("took %s", took)
 	}

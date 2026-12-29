@@ -50,19 +50,20 @@ type journalModel struct {
 
 // modelRow is a row as its writer knows it.
 type modelRow struct {
-	id     string // the row's
-	place  int    // the event that first wrote it
-	asked  int    // the questions there were then
-	kind   string // question, reply, quiet end, thought, call, note, pages (a reply with pages); "" shows nothing
-	name   string // the words; of a call its id; of a note its title
-	pages  []string
-	tool   int    // of a call, in modelTools
-	shown  string // a call's tool as the apps know it
-	state  string // running, ok, failed; of a note running, ok
-	output string
-	change string
-	owners bool // of a question: the owner's own
-	late   bool // it ended, or a reply went on, after a second further question: an app opened before may still show it as it was
+	id      string // the row's
+	place   int    // the event that first wrote it
+	asked   int    // the questions there were then
+	kind    string // question, picture, reply, quiet end, thought, call, note, pages (a reply with pages); "" shows nothing
+	name    string // the words; of a call its id; of a note its title; of a picture "" or caption
+	picture string // picture file name when a user row has an image-ref
+	pages   []string
+	tool    int    // of a call, in modelTools
+	shown   string // a call's tool as the apps know it
+	state   string // running, ok, failed; of a note running, ok
+	output  string
+	change  string
+	owners  bool // of a question/picture: the owner's own
+	late    bool // it ended, or a reply went on, after a second further question: an app opened before may still show it as it was
 }
 
 // lines are what a person should see of the row now.
@@ -76,6 +77,20 @@ func (r *modelRow) lines() []string {
 		return []string{call, strings.Join(slices.DeleteFunc([]string{"result", r.name, r.state, r.output, r.change}, func(s string) bool { return s == "" }), " ")}
 	case r.kind == "" || r.kind == "note" && r.state == "running":
 		return nil
+	case r.kind == "picture":
+		var out []string
+		if r.owners {
+			out = append(out, "picture image/png")
+			if r.name != "" {
+				out = append(out, "question "+r.name)
+			}
+		} else {
+			out = append(out, "someone else's picture image/png")
+			if r.name != "" {
+				out = append(out, "someone else's question "+r.name)
+			}
+		}
+		return out
 	case r.kind == "question" && !r.owners:
 		return []string{"someone else's question " + r.name}
 	case r.kind == "pages":
@@ -99,6 +114,10 @@ var modelMark = regexp.MustCompile(`\b(?:out|new)\d+\b`)
 // lineOf is what a person sees of an item.
 func lineOf(it proto.Item) string {
 	switch {
+	case it.Kind == proto.KindImage && it.Role == "user" && it.ToolUseID == "" && it.Image != nil && it.Image.Lazy && (it.From != "" || it.Source != nil):
+		return "someone else's picture " + it.Image.Mime
+	case it.Kind == proto.KindImage && it.Role == "user" && it.ToolUseID == "" && it.Image != nil && it.Image.Lazy:
+		return "picture " + it.Image.Mime
 	case it.Kind == proto.KindText && it.Role == "user" && (it.From != "" || it.Source != nil):
 		return "someone else's question " + it.Text
 	case it.Kind == proto.KindText && it.Role == "user":
@@ -210,13 +229,30 @@ func modelCall(r *modelRow, state string, more ...body) body {
 // chat's own came after it, a call ends whenever it likes, and the change it made is written in the same moment.
 func (m *journalModel) goOn(t *rapid.T) {
 	open := slices.DeleteFunc(slices.Clone(m.rows), func(r *modelRow) bool { return r.state != "running" })
-	switch what := rapid.SampledFrom([]string{"question", "reply", "thought", "call", "call", "end", "end", "end", "change", "note", "quiet", "quiet end", "subagent", "events", "turn's end"}).Draw(t, "what"); what {
+	switch what := rapid.SampledFrom([]string{"question", "picture", "reply", "thought", "call", "call", "end", "end", "end", "change", "note", "quiet", "quiet end", "subagent", "events", "turn's end"}).Draw(t, "what"); what {
 	case "question":
 		name, how := m.next("q"), rapid.SampledFrom(modelAsked).Draw(t, "who")
 		b := said("user", fmt.Sprintf(how.around, name))
 		maps.Copy(b, how.marks)
 		m.questions++
 		m.add(&modelRow{id: name, kind: "question", name: name, owners: how.owners}, b)
+	case "picture":
+		id := m.next("p")
+		pic := id + ".png"
+		how := rapid.SampledFrom(modelAsked).Draw(t, "who")
+		blocks := []any{body{"type": "image-ref", "path": "/home/example/" + pic}}
+		caption := ""
+		if rapid.Bool().Draw(t, "with caption") {
+			caption = m.next("q")
+			blocks = append(blocks, body{"type": "text", "text": fmt.Sprintf(how.around, caption)})
+		} else if how.around != "%s" {
+			// Picture alone with an envelope/context whose message body is empty.
+			blocks = append(blocks, body{"type": "text", "text": fmt.Sprintf(how.around, "")})
+		}
+		b := body{"kind": "message", "role": "user", "blocks": blocks}
+		maps.Copy(b, how.marks)
+		m.questions++
+		m.add(&modelRow{id: id, kind: "picture", name: caption, picture: pic, owners: how.owners}, b)
 	case "quiet end":
 		m.add(&modelRow{id: m.next("none"), kind: what}, said("assistant", rapid.SampledFrom([]string{"NO_REPLY", "**NO_REPLY**\nNO_REPLY."}).Draw(t, "marker")))
 	case "reply", "thought":
@@ -592,6 +628,8 @@ func TestRapidBotHistoryIsWordsAndSteps(t *testing.T) {
 				switch b.Type {
 				case "text":
 					got = append(got, map[string]string{"user": "question ", "assistant": "reply "}[message.Role]+b.Text)
+				case "attachment":
+					got = append(got, "picture "+b.Name)
 				case "tool-call":
 					got = append(got, fmt.Sprintf("%d steps", stepsTold(t, b.Name)))
 				default:
@@ -613,6 +651,12 @@ func TestRapidBotHistoryIsWordsAndSteps(t *testing.T) {
 			case r.kind == "reply" || r.kind == "question" && r.owners:
 				tell()
 				want = append(want, r.lines()...)
+			case r.kind == "picture" && r.owners:
+				tell()
+				want = append(want, "picture "+r.picture)
+				if r.name != "" {
+					want = append(want, "question "+r.name)
+				}
 			}
 		}
 		tell()

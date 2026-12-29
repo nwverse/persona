@@ -188,7 +188,10 @@ import PersonaWire
         }
         #expect(mine.plainText == "Is the **build** green?", "the user's own words as typed")
         #expect(steps.map(\.kind) == [.thinking, .call("Read"), .output])
-        #expect(steps.map(\.text) == ["Look at the last run.", "build.log", "ok"])
+        #expect(steps.map(\.preview) == ["Look at the last run.", "build.log", "ok"])
+        #expect(steps[0].text == "Look at the last run." && steps[0].fields.isEmpty)
+        #expect(steps[1].fields == [.init(name: "file_path", value: "/home/example/build.log")])
+        #expect(steps[2].text == "ok" && steps[2].fields.isEmpty)
         #expect(reply.plainText == "Yes.", "Copy and Forward take the words, not a tool's output")
         #expect(PersonalAgentStep.summary(steps) == "2 个步骤", "a tool's answer belongs to its call")
         #expect(PersonalAgentStep.summary([steps[0]]) == "思考过程")
@@ -212,10 +215,18 @@ import PersonaWire
         #expect(lines.count == 1)
         guard case .steps(id: _, let steps) = try #require(lines.first) else { Issue.record("steps"); return }
         #expect(steps.count == 5)
-        for step in steps { #expect(!(step.title + step.text).contains("{"), "\(step.kind)") }
+        for step in steps {
+            #expect(!(step.title + step.preview + step.text).contains("{"), "\(step.kind)")
+            for field in step.fields {
+                #expect(!(field.name + field.value).contains("{"), "\(step.kind) \(field.name)")
+            }
+        }
         #expect(steps[0].title == "GitHub · Create issue · 失败")
-        #expect(steps[1].text == "npm run dev" && steps[2].text == "Explore")
-        #expect(steps[3].title == "Brand new block" && steps[3].text.isEmpty)
+        #expect(steps[0].fields == [.init(name: "labels.a", value: "1")])
+        #expect(steps[1].preview == "npm run dev" && steps[1].running && steps[1].fields == [.init(name: "meta.a", value: "1")])
+        #expect(steps[2].preview == "Explore" && steps[2].fields == [.init(name: "tokens.in", value: "1")])
+        #expect(steps[3].title == "Brand new block" && steps[3].text.isEmpty && steps[3].fields == [.init(name: "payload.deep", value: "1, 2")])
+        #expect(steps[4].title == "Reaction" && !steps[4].hasDetails)
     }
 
     @Test func wordsOfOtherKindsStay() throws {
@@ -228,5 +239,350 @@ import PersonaWire
         #expect(lines.map(\.id) == ["1", "3"], "a text with nothing in it draws nothing")
         guard case .words(let reply) = try #require(lines.last) else { Issue.record("words"); return }
         #expect(reply.blocks.map(\.type) == ["reaction", "attachment"])
+    }
+
+    // MARK: Full step details (#41747)
+
+    private func onlyStep(_ blockJSON: String, role: String = "assistant") throws -> PersonalAgentStep {
+        let list = try messages("[{\"externalId\":\"1\",\"role\":\"\(role)\",\"blocks\":[\(blockJSON)]}]")
+        let lines = PersonalAgentLine.lines(of: list)
+        guard case .steps(id: _, let steps) = try #require(lines.first), let step = steps.first else {
+            throw NSError(domain: "PersonalAgentBotTests", code: 1)
+        }
+        return step
+    }
+
+    @Test func aCallWithSeveralInputFieldsKeepsEveryFieldByName() throws {
+        let shell = try onlyStep("""
+        {"type":"tool-call","callId":"call_1","name":"Bash","status":"completed","exitCode":0,
+         "input":{"command":"go test ./...","cwd":"/home/example/repo","timeoutMs":60000,"dryRun":false,
+                  "env":{"CI":"1","LANG":"en_US.UTF-8"}},
+         "output":{"head":"ok  example/pkg","byteLength":48,"truncated":false}}
+        """)
+        #expect(shell.kind == .call("Bash") && !shell.failed && !shell.running)
+        #expect(shell.preview == "go test ./...", "folded line shows only the short subject")
+        #expect(!shell.preview.contains("/home/example/repo") && !shell.preview.contains("LANG"))
+        let byName = Dictionary(uniqueKeysWithValues: shell.fields.map { ($0.name, $0.value) })
+        #expect(byName["command"] == "go test ./...")
+        #expect(byName["cwd"] == "/home/example/repo")
+        #expect(byName["timeoutMs"] == "60000")
+        #expect(byName["dryRun"] == "false")
+        #expect(byName["env.CI"] == "1")
+        #expect(byName["env.LANG"] == "en_US.UTF-8")
+        #expect(byName["exitCode"] == "0")
+        #expect(byName["output.head"] == "ok  example/pkg")
+        #expect(byName["output.byteLength"] == "48")
+        #expect(byName["output.truncated"] == "false")
+        #expect(byName["callId"] == nil, "top-level envelope ids are omitted")
+
+        // A bridge that encodes `input` as a JSON string still exposes every field by name.
+        let spelled = try onlyStep("""
+        {"type":"tool-use","name":"shell","state":"running","summary":"Run tests",
+         "input":"{\\"command\\":\\"swift test\\",\\"cwd\\":\\"/home/example/app\\"}"}
+        """)
+        #expect(spelled.running && spelled.preview == "Run tests" && spelled.text == "Run tests")
+        #expect(spelled.fields == [
+            .init(name: "command", value: "swift test"),
+            .init(name: "cwd", value: "/home/example/app"),
+        ])
+    }
+
+    @Test func nestedAndVeryLongInputStayCompleteWhenOpened() throws {
+        let nested = try onlyStep("""
+        {"type":"tool-call","name":"Edit","input":{
+          "file_path":"/home/example/App.swift",
+          "edits":[{"old_string":"let x = 1","new_string":"let x = 2","meta":{"lines":[10,11]}}],
+          "options":{"retries":3,"tags":["fix","ios"]}
+        }}
+        """)
+        #expect(nested.preview == "App.swift")
+        let nestedByName = Dictionary(uniqueKeysWithValues: nested.fields.map { ($0.name, $0.value) })
+        #expect(nestedByName["file_path"] == "/home/example/App.swift")
+        #expect(nestedByName["edits.0.old_string"] == "let x = 1")
+        #expect(nestedByName["edits.0.new_string"] == "let x = 2")
+        #expect(nestedByName["edits.0.meta.lines"] == "10, 11")
+        #expect(nestedByName["options.retries"] == "3")
+        #expect(nestedByName["options.tags"] == "fix, ios")
+        for f in nested.fields { #expect(!f.value.contains("{")) }
+
+        // Very long input and output are cut only in the folded preview, never when opened.
+        let longLines = (0 ..< 400).map { "line-\($0): abcdefghijklmnopqrstuvwxyz" }
+        let longBody = longLines.joined(separator: "\n")
+        let encodedLong = "\"" + longLines.joined(separator: "\\n") + "\""
+        let longCall = try onlyStep("{\"type\":\"tool-call\",\"name\":\"Prompt\",\"input\":{\"prompt\":\(encodedLong)}}")
+        #expect(longCall.preview.count <= PersonalAgentStep.previewLimit + 1 && longCall.preview.hasPrefix("line-0"))
+        #expect(!longCall.preview.contains("\n"))
+        #expect(longCall.fields == [.init(name: "prompt", value: longBody)])
+
+        let longResult = try onlyStep("{\"type\":\"tool-result\",\"text\":\(encodedLong)}")
+        #expect(longResult.preview.count <= PersonalAgentStep.previewLimit + 1 && longResult.preview.hasSuffix("…"))
+        #expect(longResult.text == longBody, "tool output is not truncated when opened")
+
+        // Pathological nesting and field counts stay bounded instead of stalling.
+        let deep = String(repeating: "{\"a\":", count: 45) + "1" + String(repeating: "}", count: 45)
+        let deepStep = try onlyStep("{\"type\":\"tool-call\",\"name\":\"Deep\",\"input\":\(deep)}")
+        #expect(deepStep.fields.count == 1 && deepStep.fields[0].value == "…")
+
+        let widePairs = (0 ..< 550).map { "\"k\($0)\":\($0)" }.joined(separator: ",")
+        let wideStep = try onlyStep("{\"type\":\"tool-call\",\"name\":\"Wide\",\"input\":{\(widePairs)}}")
+        #expect(wideStep.fields.count == PersonalAgentStep.maxFields + 1)
+        #expect(wideStep.fields.last == .init(name: "", value: "…", code: false))
+    }
+
+    @Test func aResultWithSeveralPartsKeepsEveryPart() throws {
+        // Pure text parts join cleanly into full text.
+        let textParts = try onlyStep("""
+        {"type":"tool_result","tool_use_id":"t1",
+         "content":[{"type":"text","text":"Part one"},{"type":"text","text":"Part two"}]}
+        """)
+        #expect(textParts.kind == .output && textParts.text == "Part one\nPart two" && textParts.fields.isEmpty)
+
+        // Mixed parts (text + image + resource) preserve every part and field by name.
+        let mixed = try onlyStep("""
+        {"type":"tool-result","exitCode":0,"is_error":false,
+         "content":[{"type":"text","text":"Rendered chart"},
+                    {"type":"image","name":"chart.png","mimeType":"image/png"},
+                    {"type":"resource","uri":"file:///home/example/out.log"}]}
+        """)
+        #expect(mixed.kind == .output && !mixed.failed && mixed.preview == "Rendered chart")
+        let mixedByName = Dictionary(uniqueKeysWithValues: mixed.fields.map { ($0.name, $0.value) })
+        #expect(mixedByName["content.0.text"] == "Rendered chart")
+        #expect(mixedByName["content.1.name"] == "chart.png")
+        #expect(mixedByName["content.1.mimeType"] == "image/png")
+        #expect(mixedByName["content.2.uri"] == "file:///home/example/out.log")
+        #expect(mixedByName["exitCode"] == "0")
+        #expect(mixedByName["is_error"] == nil)
+
+        // A JSON-spelled tool message expands into named fields instead of raw JSON.
+        let jsonTool = try onlyStep(#"{"type":"text","text":"{\"passed\":3,\"failed\":0}"}"#, role: "tool")
+        #expect(jsonTool.kind == .output && jsonTool.text.isEmpty)
+        #expect(jsonTool.fields == [.init(name: "failed", value: "0"), .init(name: "passed", value: "3")])
+
+        // Thinking keeps only its words, never model signatures; empty redacted thinking is omitted.
+        let thought = try onlyStep(#"{"type":"thinking","thinking":"Check the diff.","signature":"c2lnbmF0dXJl"}"#)
+        #expect(thought.kind == .thinking && thought.text == "Check the diff." && thought.fields.isEmpty)
+        let redacted = try messages(#"[{"externalId":"1","role":"assistant","blocks":[{"type":"redacted_thinking","data":"c2VjcmV0"}]}]"#)
+        #expect(PersonalAgentLine.lines(of: redacted).isEmpty)
+    }
+
+    // MARK: Incremental off-main-actor projection (#41747)
+
+    private struct SeededRNG {
+        var state: UInt64
+        mutating func next() -> UInt64 {
+            state &+= 0x9e37_79b9_7f4a_7c15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xbf58_476d_1ce4_e5b9
+            z = (z ^ (z >> 27)) &* 0x94d0_49bb_1331_11eb
+            return z ^ (z >> 31)
+        }
+        mutating func int(in range: ClosedRange<Int>) -> Int {
+            let span = UInt64(range.upperBound - range.lowerBound + 1)
+            return range.lowerBound + Int(next() % span)
+        }
+    }
+
+    private func makeMessage(id: String, pos: Int, kind: Int, variant: Int = 0) throws -> PersonalAgentMessage {
+        let json: String
+        switch kind {
+        case 0:
+            json = #"{"externalId":"\#(id)","role":"user","position":\#(pos),"blocks":[{"type":"text","text":"Question \#(pos) v\#(variant)"}]}"#
+        case 1:
+            json = #"{"externalId":"\#(id)","role":"reasoning","position":\#(pos),"blocks":[{"type":"text","text":"Thought \#(pos) v\#(variant)"}]}"#
+        case 2:
+            let status = variant == 0 ? "running" : "completed"
+            json = #"{"externalId":"\#(id)","role":"assistant","position":\#(pos),"blocks":[{"type":"tool-call","name":"Bash","status":"\#(status)","input":{"command":"echo \#(pos)","cwd":"/home/example/r\#(variant)"}}]}"#
+        case 3:
+            json = #"{"externalId":"\#(id)","role":"assistant","position":\#(pos),"blocks":[{"type":"tool-result","content":[{"type":"text","text":"out \#(pos)"},{"type":"text","text":"v\#(variant)"}]}]}"#
+        case 4:
+            json = #"{"externalId":"\#(id)","role":"assistant","position":\#(pos),"blocks":[{"type":"tool-call","name":"Read","input":{"file_path":"/a/f\#(pos).swift"}},{"type":"tool-result","text":"ok \#(variant)"},{"type":"text","text":"Answer \#(pos) v\#(variant)"}]}"#
+        case 5:
+            json = #"{"externalId":"\#(id)","role":"assistant","position":\#(pos),"blocks":[{"type":"text","text":"Reply \#(pos) v\#(variant)"}]}"#
+        case 6:
+            json = #"{"externalId":"\#(id)","role":"assistant","position":\#(pos),"blocks":[{"type":"text","text":"  \n "}]}"#
+        case 7:
+            json = #"{"externalId":"\#(id)","role":"system","position":\#(pos),"blocks":[{"type":"background-task","label":"build-\#(pos)","state":"running"}]}"#
+        default:
+            json = #"{"externalId":"\#(id)","role":"assistant","position":\#(pos),"blocks":[{"type":"reaction","emoji":"👍"},{"type":"attachment","kind":"file","name":"f\#(pos).pdf"}]}"#
+        }
+        return try JSON.decoder.decode(PersonalAgentMessage.self, from: Data(json.utf8))
+    }
+
+    private func referenceApplyLatest(_ existing: [PersonalAgentMessage], _ page: [PersonalAgentMessage]) -> [PersonalAgentMessage] {
+        let newest = Set(page.map(\.id))
+        let firstPos = page.first?.position ?? .max
+        let kept = existing.filter { !newest.contains($0.id) && ($0.position ?? .max) < firstPos }
+        return kept + page
+    }
+
+    private func referencePrependOlder(_ existing: [PersonalAgentMessage], _ page: [PersonalAgentMessage]) -> [PersonalAgentMessage] {
+        let have = Set(existing.map(\.id))
+        return page.filter { !have.contains($0.id) } + existing
+    }
+
+    /// Randomized equivalence property test: across 100 random histories split at random older-page and tail-event
+    /// boundaries (including overlapping reloads, in-place tail edits, no-op reloads, and interleaved older loads),
+    /// incremental projection always matches `PersonalAgentLine.lines(of:)` built from the whole history at once.
+    @Test func incrementalProjectionMatchesWholeHistoryAcrossRandomSplits() throws {
+        var rng = SeededRNG(state: 0x4174_7001_CAFE_BABE)
+        for trial in 0 ..< 100 {
+            let total = rng.int(in: 2 ... 60)
+            var full: [PersonalAgentMessage] = []
+            for i in 0 ..< total {
+                full.append(try makeMessage(id: "m\(i)", pos: i + 1, kind: rng.int(in: 0 ... 8)))
+            }
+
+            // Pick a random initial window in the middle of the history, leaving older prefix and future tail events.
+            let start = rng.int(in: 0 ... (total - 1))
+            let initialEnd = rng.int(in: start ... (total - 1))
+            var olderCursor = start
+            var tailEnd = initialEnd
+
+            var projection = PersonalAgentProjection()
+            var expected: [PersonalAgentMessage] = []
+            var expectedRev = 0
+
+            func assertEquivalent(_ stepLabel: String) {
+                #expect(projection.messages == expected, "trial \(trial) \(stepLabel): messages")
+                #expect(projection.lines == PersonalAgentLine.lines(of: expected), "trial \(trial) \(stepLabel): lines")
+                #expect(projection.revision == expectedRev, "trial \(trial) \(stepLabel): revision")
+            }
+
+            let firstPage = Array(full[start ... initialEnd])
+            expected = referenceApplyLatest(expected, firstPage)
+            let initUpdate = projection.applyLatest(firstPage)
+            if initUpdate.changed { expectedRev += 1 }
+            assertEquivalent("init")
+
+            // Repeat unchanged reload: revision must not advance.
+            let noop = projection.applyLatest(firstPage)
+            #expect(!noop.changed)
+            assertEquivalent("noop")
+
+            // Randomly interleave tail events (appends + in-place edits of last messages) and older-page prepends.
+            var step = 0
+            while olderCursor > 0 || tailEnd < total - 1 {
+                step += 1
+                let canPrepend = olderCursor > 0
+                let canAppend = tailEnd < total - 1
+                let doPrepend = canPrepend && (!canAppend || rng.int(in: 0 ... 1) == 0)
+
+                if doPrepend {
+                    let take = rng.int(in: 1 ... min(8, olderCursor))
+                    let overlap = rng.int(in: 0 ... min(2, expected.count))
+                    let newStart = olderCursor - take
+                    let pageEnd = min(total, olderCursor + overlap)
+                    let olderPage = Array(full[newStart ..< pageEnd])
+                    let nextExpected = referencePrependOlder(expected, olderPage)
+                    let changed = nextExpected != expected
+                    expected = nextExpected
+                    let update = projection.prependOlder(olderPage)
+                    #expect(update.changed == changed)
+                    if changed { expectedRev += 1 }
+                    olderCursor = newStart
+                    assertEquivalent("prepend#\(step)")
+                } else {
+                    // Optionally mutate the current last message in place (e.g. tool call finishing).
+                    let mutateLast = rng.int(in: 0 ... 2) == 0
+                    if mutateLast {
+                        full[tailEnd] = try makeMessage(id: full[tailEnd].id, pos: tailEnd + 1, kind: rng.int(in: 0 ... 8), variant: step)
+                    }
+                    let advance = rng.int(in: 1 ... min(5, total - 1 - tailEnd))
+                    tailEnd += advance
+                    // The newest page reaches back to what is loaded: a page that did not would leave a gap, here as in the app.
+                    let pageSize = rng.int(in: advance ... max(advance, min(12, tailEnd - olderCursor + 1)))
+                    let pageStart = max(olderCursor, tailEnd - pageSize + 1)
+                    let latestPage = Array(full[pageStart ... tailEnd])
+                    let nextExpected = referenceApplyLatest(expected, latestPage)
+                    let changed = nextExpected != expected
+                    expected = nextExpected
+                    let update = projection.applyLatest(latestPage)
+                    #expect(update.changed == changed)
+                    if changed { expectedRev += 1 }
+                    assertEquivalent("latest#\(step)")
+                }
+            }
+            #expect(projection.messages.count == total, "trial \(trial) reached full history")
+        }
+    }
+
+    @Test func openedRunsAndStepsStayOpenAcrossTailEventsAndOlderPages() async throws {
+        let transcript = PersonalAgentTranscript()
+        let openTools = OpenTools()
+
+        let m1 = try makeMessage(id: "m1", pos: 1, kind: 0) // user words
+        let m2 = try makeMessage(id: "m2", pos: 2, kind: 1) // reasoning step
+        let m3 = try makeMessage(id: "m3", pos: 3, kind: 2, variant: 0) // running Bash step
+        let m4 = try makeMessage(id: "m4", pos: 4, kind: 3, variant: 0) // tool output step
+        let m5 = try makeMessage(id: "m5", pos: 5, kind: 5, variant: 0) // assistant reply
+
+        _ = await transcript.applyLatest([m3, m4], warmReplies: false)
+        #expect(transcript.revision == 1 && transcript.tailRevision == 1)
+        guard case .steps(id: "m3", let initialSteps) = transcript.lines.first else {
+            Issue.record("expected initial steps run"); return
+        }
+        // User opens the run and opens the Bash call step inside it.
+        PersonalAgentOpenState.setRunOpen(initialSteps, true, in: openTools)
+        PersonalAgentOpenState.setStepOpen(initialSteps[0], true, in: openTools)
+
+        // Unchanged reload: revision stays 1.
+        _ = await transcript.applyLatest([m3, m4], warmReplies: false)
+        #expect(transcript.revision == 1 && transcript.tailRevision == 1)
+
+        // Tail event finishes m3 and appends m5: revision advances, opened run and step stay open.
+        let m3Done = try makeMessage(id: "m3", pos: 3, kind: 2, variant: 1)
+        _ = await transcript.applyLatest([m3Done, m4, m5], warmReplies: false)
+        #expect(transcript.revision == 2 && transcript.tailRevision == 2)
+        guard case .steps(id: "m3", let afterTailSteps) = transcript.lines.first else {
+            Issue.record("expected steps after tail"); return
+        }
+        #expect(PersonalAgentOpenState.isRunOpen(afterTailSteps, in: openTools))
+        #expect(PersonalAgentOpenState.isStepOpen(afterTailSteps[0], in: openTools))
+
+        // Older page prepends m1 (user) and m2 (reasoning) which merges into the front of the steps run, changing its
+        // line id from "steps:m3" to "steps:m2". The run and opened step stay open, and tailRevision does not advance.
+        await transcript.prependOlder([m1, m2], warmReplies: false)
+        #expect(transcript.revision == 3 && transcript.tailRevision == 2)
+        #expect(transcript.lines.map(\.id) == ["m1", "steps:m2", "m5"])
+        guard case .steps(id: "m2", let mergedSteps) = transcript.lines[1] else {
+            Issue.record("expected merged steps"); return
+        }
+        #expect(mergedSteps.count == 3)
+        #expect(PersonalAgentOpenState.isRunOpen(mergedSteps, in: openTools), "run stays open after front merge")
+        #expect(PersonalAgentOpenState.isStepOpen(mergedSteps[1], in: openTools), "opened step stays open after front merge")
+
+        // Stale snapshot with an older revision is ignored.
+        let stale = PersonalAgentTranscriptSnapshot(
+            revision: 1, lines: [], messageCount: 0, keptEarlier: false, tailGrew: true, changed: true
+        )
+        transcript.publish(stale)
+        #expect(transcript.revision == 3 && transcript.lines.count == 3)
+    }
+
+    @Test func fiveThousandMessageConversationUpdatesIncrementally() async throws {
+        var history: [PersonalAgentMessage] = []
+        history.reserveCapacity(5001)
+        for i in 0 ..< 5000 {
+            history.append(try makeMessage(id: "m\(i)", pos: i + 1, kind: i % 6))
+        }
+        let nextMessage = try makeMessage(id: "m5000", pos: 5001, kind: 2, variant: 1)
+
+        let transcript = PersonalAgentTranscript()
+        _ = await transcript.applyLatest(history, warmReplies: false)
+        #expect(transcript.revision == 1 && transcript.messageCount == 5000)
+
+        let tailPage = Array(history.suffix(29)) + [nextMessage]
+        let start = ContinuousClock.now
+        _ = await transcript.applyLatest(tailPage, warmReplies: false)
+        let elapsed = start.duration(to: .now)
+        let ms = Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15
+        print("PERF-41747 simulator 5000+1 applyLatest total=\(String(format: "%.3f", ms))ms lines=\(transcript.lines.count)")
+
+        #expect(transcript.revision == 2 && transcript.messageCount == 5001)
+        #expect(transcript.lines == PersonalAgentLine.lines(of: history + [nextMessage]))
+
+        // Duplicate reload of the same tail does not advance revision.
+        _ = await transcript.applyLatest(tailPage, warmReplies: false)
+        #expect(transcript.revision == 2)
     }
 }

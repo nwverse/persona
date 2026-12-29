@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "source": "server/internal/node/gitreview_fixture_test.go: TestGitReviewWireFixture",
+  "source": "server/internal/node/workspace/gitops/gitreview_fixture_test.go: TestGitReviewWireFixture",
   "cases": [
     {
       "name": "branch_hunks_without_header",

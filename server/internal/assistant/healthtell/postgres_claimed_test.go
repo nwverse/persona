@@ -34,10 +34,10 @@ func openTellDB(t *testing.T) *db.DB {
 // twice.
 func TestDeliverClaimedPostgresLedger(t *testing.T) {
 	database := openTellDB(t)
-	c, h, _ := newFake(t)
+	_, h, _ := newFake(t)
 	h.SetStore(database)
 	host := &claimedHost{fakeHost: h}
-	c.host = host
+	c := New(host, WithHealthDisabled(host.HealthDisabled))
 	ctx := context.Background()
 
 	d, err := c.DeliverClaimed(ctx, "tell-pg-1", "postgres sentence", "health-tell:tell-pg-1")
@@ -75,10 +75,11 @@ func TestDeliverClaimedPostgresLedger(t *testing.T) {
 // that a disabled gate writes nothing; failed rows never return to the pending queue.
 func TestDeliverClaimedPostgresDisabledAndOrder(t *testing.T) {
 	database := openTellDB(t)
-	c, h, _ := newFake(t)
+	_, h, _ := newFake(t)
 	h.SetStore(database)
-	host := &claimedHost{fakeHost: h, disabled: true}
-	c.host = host
+	host := &claimedHost{fakeHost: h}
+	host.disabled.Store(true)
+	c := New(host, WithHealthDisabled(host.HealthDisabled))
 	ctx := context.Background()
 
 	if _, err := c.DeliverClaimed(ctx, "tell-disabled", "x", "health-tell:tell-disabled"); !errors.Is(err, ErrHealthDisabled) {
@@ -88,7 +89,7 @@ func TestDeliverClaimedPostgresDisabledAndOrder(t *testing.T) {
 		t.Fatalf("disabled wrote rows: %+v err=%v", rows, err)
 	}
 
-	host.disabled = false
+	host.disabled.Store(false)
 	for i, id := range []string{"tell-a", "tell-b", "tell-failed"} {
 		_, _, err := database.InsertHealthTell(ctx, db.HealthTell{
 			ID: id, ClientID: "health-tell:" + id, Text: id,

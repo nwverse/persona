@@ -3,6 +3,8 @@ package healthtell
 import (
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -10,19 +12,20 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-// claimedHost wraps the existing fake with the Host-side Health disabled gate used by the claimed plugin path.
+// claimedHost wraps the existing fake with an atomic Health-disabled switch wired through WithHealthDisabled.
 type claimedHost struct {
 	*fakeHost
-	disabled bool
+	disabled atomic.Bool
 }
 
-func (h *claimedHost) HealthDisabled() bool { return h.disabled }
+func (h *claimedHost) HealthDisabled() bool { return h.disabled.Load() }
 
 func newClaimed(t *testing.T, disabled bool) (*Component, *claimedHost, *tellStore) {
 	t.Helper()
-	c, h, st := newFake(t)
-	ch := &claimedHost{fakeHost: h, disabled: disabled}
-	c.host = ch
+	_, h, st := newFake(t)
+	ch := &claimedHost{fakeHost: h}
+	ch.disabled.Store(disabled)
+	c := New(ch, WithHealthDisabled(ch.HealthDisabled))
 	return c, ch, st
 }
 
@@ -207,7 +210,7 @@ func TestClaimedRoundDisabledThenEnabledPreservesOrder(t *testing.T) {
 		t.Fatalf("disabled round sent: starts=%v sent=%v", ch.starts, ch.sent)
 	}
 
-	ch.disabled = false
+	ch.disabled.Store(false)
 	c.healthTellRound(ctx, st)
 	if len(ch.starts) != 2 {
 		t.Fatalf("enabled round starts = %d (%v), want 2 in order", len(ch.starts), ch.starts)
@@ -221,4 +224,48 @@ func TestClaimedRoundDisabledThenEnabledPreservesOrder(t *testing.T) {
 			t.Fatalf("%s row = %+v ok=%v err=%v", id, row, ok, err)
 		}
 	}
+}
+
+// TestWithHealthDisabledExplicitContract verifies that HealthDisabled is honored only through the explicit
+// WithHealthDisabled option (never through an implicit host type assertion) and is race-safe under concurrent checks.
+func TestWithHealthDisabledExplicitContract(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("implicit host method without option does not block", func(t *testing.T) {
+		_, h, _ := newFake(t)
+		ch := &claimedHost{fakeHost: h}
+		ch.disabled.Store(true)
+		c := New(ch) // intentionally omit WithHealthDisabled
+		d, err := c.DeliverClaimed(ctx, "tell-no-opt", "hello", "health-tell:no-opt")
+		if err != nil || !d.accepted {
+			t.Fatalf("without explicit option, delivery = %+v err=%v; want accepted", d, err)
+		}
+	})
+
+	t.Run("explicit option blocks concurrently under race", func(t *testing.T) {
+		c, ch, st := newClaimed(t, true)
+		var wg sync.WaitGroup
+		errs := make(chan error, 8)
+		for range 4 {
+			wg.Go(func() {
+				_, err := c.DeliverClaimed(ctx, "tell-blocked", "hello", "health-tell:blocked")
+				if !errors.Is(err, ErrHealthDisabled) {
+					errs <- err
+				}
+			})
+			wg.Go(func() {
+				if c.healthTellRound(ctx, st) {
+					errs <- errors.New("disabled round returned true")
+				}
+			})
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("concurrent disabled gate violation: %v", err)
+		}
+		if len(st.rows) != 0 || len(ch.starts)+len(ch.sent) != 0 {
+			t.Fatalf("disabled gate leaked side effects: rows=%d starts=%d sent=%d", len(st.rows), len(ch.starts), len(ch.sent))
+		}
+	})
 }

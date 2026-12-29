@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -46,6 +47,9 @@ type fakeClaimMigrationService struct {
 	lastAbortID  string
 	confirmation db.HealthMigrationConfirmation
 	migrationID  string
+	policy       *testClaimedPolicy
+	enabled      []string
+	told         int
 }
 
 func (s *fakeClaimMigrationService) Preflight(_ context.Context, in db.HealthMigrationPreflightInput) (db.HealthMigrationPreflightReport, error) {
@@ -77,6 +81,9 @@ func (s *fakeClaimMigrationService) Verify(context.Context, string) (*db.HealthM
 
 func (s *fakeClaimMigrationService) Claim(context.Context, string, [32]byte) (db.HealthAuthority, error) {
 	s.claims++
+	if s.claimErr == nil {
+		s.policy.ownership.State = modapi.ModuleOwnershipClaimed
+	}
 	if s.currentRun != nil {
 		s.currentRun.Phase = db.HealthMigrationClaimed
 	}
@@ -193,10 +200,15 @@ func newHealthClaimRouteTest(t *testing.T, state string, recordMutations ...func
 			MigrationID: "hm4_test_run", Phase: "ABORTED", AllowedDirections: []string{"legacy_authority_restored"},
 		},
 	}
-	svc.currentRun = svc.beginRun
+	svc.currentRun, svc.policy = svc.beginRun, policy
+	h.opts.EnableModule = func(_ context.Context, id string) error { svc.enabled = append(svc.enabled, id); return nil }
+	h.opts.ModuleAliasesChanged = func() { svc.told++ }
 	h.opts.ClaimMigration = svc
 	return h, policy, svc, h.cfg.Token
 }
+
+const healthClaimBody = `{"preflight_digest":"sha256:preflight-valid","confirmation_token":"owner-confirmation-token-0123456789abcdef",
+	"owner_assurance":"I confirm this explicit takeover"}`
 
 func healthClaimPath(id, suffix string) string {
 	return "/api/v1/extensions/" + id + "/-/health-claim" + suffix
@@ -306,6 +318,68 @@ func TestHealthClaimRouteRejectsUnofficialInstallationAvailability(t *testing.T)
 	}
 }
 
+func TestHealthClaimOfficialPackageProvenance(t *testing.T) {
+	retired, other := newMarketKey(t).text, newMarketKey(t).text
+	for _, tc := range []struct {
+		name          string
+		installedKey  string
+		catalogState  string
+		wantOfficial  bool
+		wantSignature string
+	}{
+		{"current_key", "", extension.SigSigned, true, extSigOfficial},
+		{"retired_key", retired, extension.SigSigned, true, extSigMarketInvalid},
+		{"retired_key_unverified_catalog", retired, "", true, extSigMarketInvalid},
+		{"retired_key_failed_catalog", retired, extension.SigInvalid, true, extSigMarketInvalid},
+		{"unrecognized_key", other, extension.SigSigned, false, extSigMarketInvalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, policy, _, token := newHealthClaimRouteTest(t, modapi.ModuleOwnershipLegacy, func(row *extension.Record) {
+				if tc.installedKey != "" {
+					row.MarketKey = tc.installedKey
+				}
+			})
+			h.extensions.h = h
+			extension.Official.PreviousSigningKeys = []string{retired}
+			if tc.catalogState != extension.SigSigned {
+				h.extensions.markets.byID["official"].rec.Signature = extension.MarketSignature{State: tc.catalogState}
+			}
+			handler := h.routes()
+
+			path := healthClaimPath(healthhost.ProviderID, "")
+			code, claim := call(t, handler, http.MethodGet, path+"/preflight", token, "")
+			installation, _ := claim["installation"].(map[string]any)
+			if code != http.StatusOK || installation["official"] != tc.wantOfficial ||
+				installation["signed"] != tc.wantOfficial || claim["claim_available"] != tc.wantOfficial {
+				t.Errorf("claim preflight code=%d body=%v, want official=%v", code, claim, tc.wantOfficial)
+			}
+
+			code, detail := call(t, handler, http.MethodGet, "/api/v1/extensions/"+healthhost.ProviderID+"/-/", token, "")
+			signature, _ := detail["market_signature"].(map[string]any)
+			if code != http.StatusOK || detail["official_package"] != tc.wantOfficial || signature["state"] != tc.wantSignature {
+				t.Errorf("extension detail code=%d official_package=%v market_signature.state=%v, want %v and %q",
+					code, detail["official_package"], signature["state"], tc.wantOfficial, tc.wantSignature)
+			}
+
+			// A successful takeover pins the existing package and uses it as the claimed provider.
+			p := h.extensions.reg.SnapshotExact(healthhost.ProviderID)
+			policy.ownership.State = modapi.ModuleOwnershipClaimed
+			policy.ownership.Evidence = modapi.PackageEvidence{PackageVersion: p.Record.Version, PackageDigest: p.Record.PackageDigest}
+			status, err := h.moduleProviderStatus(t.Context(), policy)
+			if err != nil || status.Matched != tc.wantOfficial {
+				t.Errorf("claimed provider status=%+v err=%v, want matched=%v", status, err, tc.wantOfficial)
+			}
+
+			policy.ownership.Evidence.PackageDigest = ""
+			status, err = h.moduleProviderStatus(t.Context(), policy)
+			wantLegacyMatch := tc.wantOfficial && tc.catalogState == extension.SigSigned
+			if err != nil || status.Matched != wantLegacyMatch {
+				t.Errorf("provider without pinned digest status=%+v err=%v, want matched=%v", status, err, wantLegacyMatch)
+			}
+		})
+	}
+}
+
 func TestHealthClaimRouteRejectsUninstalledInstallation(t *testing.T) {
 	h, _, svc, token := newHealthClaimRouteTest(t, modapi.ModuleOwnershipLegacy)
 	emptyReg := extension.NewRegistry(t.TempDir(), newExtensionStore(), nil, 0)
@@ -321,9 +395,7 @@ func TestHealthClaimRouteRejectsUninstalledInstallation(t *testing.T) {
 		t.Fatalf("uninstalled status code=%d body=%v", code, out)
 	}
 
-	body := `{"preflight_digest":"sha256:preflight-valid","confirmation_token":"owner-confirmation-token-0123456789abcdef",
-		"owner_assurance":"I confirm this explicit takeover"}`
-	code, out = call(t, handler, http.MethodPost, path, token, body)
+	code, out = call(t, handler, http.MethodPost, path, token, healthClaimBody)
 	if code != http.StatusNotFound || out["code"] != "not_found" {
 		t.Fatalf("uninstalled claim code=%d body=%v", code, out)
 	}
@@ -342,9 +414,7 @@ func TestHealthClaimDefaultDoesNotMigrateWithoutExplicitService(t *testing.T) {
 	if code != http.StatusOK || out["claim_available"] != false {
 		t.Fatalf("default status code=%d body=%v", code, out)
 	}
-	body := `{"preflight_digest":"sha256:preflight-valid","confirmation_token":"owner-confirmation-token-0123456789abcdef",
-		"owner_assurance":"I confirm this explicit takeover"}`
-	code, out = call(t, handler, http.MethodPost, path, token, body)
+	code, out = call(t, handler, http.MethodPost, path, token, healthClaimBody)
 	if code != http.StatusServiceUnavailable || out["code"] != "migration_unavailable" {
 		t.Fatalf("implicit migration code=%d body=%v", code, out)
 	}
@@ -369,8 +439,8 @@ func TestHealthClaimPreflightAndExplicitConfirmation(t *testing.T) {
 	if code != http.StatusOK || out["ok"] != true {
 		t.Fatalf("claim code=%d body=%v", code, out)
 	}
-	if svc.begins != 1 || svc.imports != 1 || svc.verifies != 1 || svc.claims != 1 {
-		t.Fatalf("M4 calls begin=%d import=%d verify=%d claim=%d", svc.begins, svc.imports, svc.verifies, svc.claims)
+	if svc.begins != 1 || svc.imports != 1 || svc.verifies != 1 || svc.claims != 1 || !slices.Equal(svc.enabled, []string{healthhost.ModuleID}) || svc.told != 1 {
+		t.Fatalf("M4 calls begin=%d import=%d verify=%d claim=%d enabled=%v told=%d", svc.begins, svc.imports, svc.verifies, svc.claims, svc.enabled, svc.told)
 	}
 	if svc.confirmation.PreflightDigest != "sha256:preflight-valid" ||
 		svc.confirmation.Epoch != 3 || svc.confirmation.ManagerID != "manager-health-test" ||
@@ -406,21 +476,15 @@ func TestHealthClaimRejectsMissingOrTamperedConfirmation(t *testing.T) {
 		}
 	}
 
-	tampered := `{"preflight_digest":"sha256:tampered","confirmation_token":"owner-confirmation-token-0123456789abcdef",
-		"owner_assurance":"I confirm this explicit takeover"}`
+	tampered := strings.Replace(healthClaimBody, "preflight-valid", "tampered", 1)
 	code, out := call(t, handler, http.MethodPost, path, token, tampered)
-	if code != http.StatusConflict || out["code"] != "preflight_digest_mismatch" {
-		t.Fatalf("tampered digest code=%d body=%v", code, out)
-	}
-	if svc.begins != 0 {
-		t.Fatal("a tampered digest started migration")
+	if code != http.StatusConflict || out["code"] != "preflight_digest_mismatch" || svc.begins != 0 {
+		t.Fatalf("tampered digest code=%d body=%v, migrations started=%d", code, out, svc.begins)
 	}
 
 	svc.report.OK = false
 	svc.report.FailedChecks = []string{"capacity"}
-	failedDigest := `{"preflight_digest":"sha256:preflight-valid","confirmation_token":"owner-confirmation-token-0123456789abcdef",
-		"owner_assurance":"I confirm this explicit takeover"}`
-	code, out = call(t, handler, http.MethodPost, path, token, failedDigest)
+	code, out = call(t, handler, http.MethodPost, path, token, healthClaimBody)
 	if code != http.StatusConflict || out["code"] != "preflight_failed" {
 		t.Fatalf("failed preflight code=%d body=%v", code, out)
 	}
@@ -439,9 +503,7 @@ func TestHealthClaimAuthorityChangeAfterPreflight(t *testing.T) {
 		t.Fatalf("preflight code=%d", code)
 	}
 	policy.ownership.State = modapi.ModuleOwnershipFrozen
-	body := `{"preflight_digest":"sha256:preflight-valid","confirmation_token":"owner-confirmation-token-0123456789abcdef",
-		"owner_assurance":"I confirm this explicit takeover"}`
-	code, out := call(t, handler, http.MethodPost, path, token, body)
+	code, out := call(t, handler, http.MethodPost, path, token, healthClaimBody)
 	if code != http.StatusConflict || out["code"] != "authority_changed" {
 		t.Fatalf("code=%d body=%v", code, out)
 	}
@@ -484,7 +546,7 @@ func TestHealthClaimResumeRouteContinuesDurableRun(t *testing.T) {
 	if code != http.StatusOK || out["ok"] != true {
 		t.Fatalf("resume code=%d body=%v", code, out)
 	}
-	if svc.lastMigrationID != "hm4_test_run" || svc.imports != 1 || svc.verifies != 1 || svc.claims != 1 {
+	if svc.lastMigrationID != "hm4_test_run" || svc.imports != 1 || svc.verifies != 1 || svc.claims != 1 || len(svc.enabled) != 1 || svc.told != 1 {
 		t.Fatalf("resume did not continue Import->Verify->Claim: id=%q counts=%+v",
 			svc.lastMigrationID, svc)
 	}
@@ -532,7 +594,7 @@ func TestHealthClaimRecoveryAndAbort(t *testing.T) {
 	if code != http.StatusOK || out["ok"] != true {
 		t.Fatalf("abort code=%d body=%v", code, out)
 	}
-	if svc.aborts != 1 {
+	if svc.aborts != 1 || len(svc.enabled) != 0 {
 		t.Fatalf("abort calls=%d", svc.aborts)
 	}
 

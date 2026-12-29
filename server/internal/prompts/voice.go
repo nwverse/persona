@@ -430,10 +430,11 @@ func RenderVoiceToolResult(d VoiceToolResult) string { return render("voice/tool
 
 // VoiceMissed is what the voice model does next (voice/missed, #38335) when its search found nothing (Last: it had its
 // one more look already; Skipped: it searched past that, so this one was not made), or when it called a tool there is
-// not (Unsupported: its name). Hand is the tool that hands work over in its session.
+// not (Unsupported: its name). Result is what the search itself answered, said first. Hand is the tool that hands work
+// over in its session.
 type VoiceMissed struct {
-	Unsupported, Hand string
-	Last, Skipped     bool
+	Result, Unsupported, Hand string
+	Last, Skipped             bool
 }
 
 func RenderVoiceMissed(d VoiceMissed) string { return render("voice/missed", d) }

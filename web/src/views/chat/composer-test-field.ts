@@ -27,4 +27,35 @@ export function changeComposerField(field: HTMLElement, text: string, options: {
   const event = new Event("paste", { bubbles: true, cancelable: true });
   Object.defineProperty(event, "clipboardData", { value: { files: [], getData: (format: string) => format === "text/plain" ? text : "" } });
   field.dispatchEvent(event);
+  if (options.caret !== undefined) {
+    const caretRange = field.ownerDocument.createRange();
+    let pos = options.caret;
+    let placed = false;
+    let index = 0;
+    for (const node of field.childNodes) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        const len = node.textContent?.length ?? 0;
+        if (pos <= len) {
+          caretRange.setStart(node, pos);
+          caretRange.setEnd(node, pos);
+          placed = true;
+          break;
+        }
+        pos -= len;
+      } else if (pos-- <= 0) {
+        caretRange.setStart(field, index);
+        caretRange.setEnd(field, index);
+        placed = true;
+        break;
+      }
+      index++;
+    }
+    if (!placed) {
+      caretRange.setStart(field, index);
+      caretRange.setEnd(field, index);
+    }
+    selection.removeAllRanges();
+    selection.addRange(caretRange);
+    field.ownerDocument.dispatchEvent(new Event("selectionchange"));
+  }
 }

@@ -229,3 +229,35 @@ func TestTierDescriptionsSayWhatTheAliasRuns(t *testing.T) {
 		}
 	}
 }
+
+func TestGatewayTierDescriptionsUseGatewayLabel(t *testing.T) {
+	list := []proto.AgentModel{
+		{ID: "default", Name: "Default (recommended)", Description: "Use the default model", Resolved: "claude-opus-5-5", Default: true},
+		{ID: "opus", Name: "Opus 5.5", Description: "Custom Opus model (claude-opus-5-5)", Resolved: "claude-opus-5-5"},
+		{ID: "fable", Name: "Fable 5.2", Description: "Custom Fable model (claude-fable-5-2)", Resolved: "claude-fable-5-2"},
+		{ID: "haiku", Name: "DeepSeek V4.1 Flash", Description: "Custom model", Resolved: "deepseek-v4-flash"},
+		{ID: "sonnet", Name: "Seed Ultrafast", Description: "Custom Sonnet model (1M context)", Resolved: "seed-ultrafast[1m]"},
+		{ID: "kiro/claude-opus-5-5", Name: "Opus 5.5", Description: "From gateway"},
+		{ID: "declared-blank", Name: "Declared Blank", Description: ""},
+		{ID: "specific-desc", Name: "Specific", Description: "Team custom note"},
+		{ID: "typed/model", Name: "typed/model", Description: "Custom model", Custom: true},
+	}
+	declared := []proto.ProviderModel{{ID: "declared-blank", Name: "Declared Blank"}}
+	gatewayTierDescriptions(list, "RelayGate", declared)
+	want := []string{
+		"Use the default model",
+		"RelayGate",
+		"RelayGate",
+		"RelayGate",
+		"RelayGate",
+		"RelayGate",
+		"RelayGate",
+		"Team custom note",
+		"Custom model",
+	}
+	for i, w := range want {
+		if list[i].Description != w {
+			t.Errorf("%s: description = %q, want %q", list[i].ID, list[i].Description, w)
+		}
+	}
+}
