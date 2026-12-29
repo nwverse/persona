@@ -12,6 +12,7 @@ import { t } from "../../i18n";
 import { credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
 import { useGroupPreview } from "../../lib/conversation-groups";
 import { sameManager } from "../../lib/manager-choice";
+import { taskPageSettled } from "../../lib/todo-read-changes";
 import { useStore } from "../../lib/store";
 import { useUILab } from "../../lib/ui-lab-preferences";
 import { navigate } from "../../lib/router";
@@ -417,6 +418,9 @@ export function TaskWorkspaceBoard({
         if (ac.signal.aborted || credentialOwner() !== owner) return;
         setBoardError(err);
         setLoading(false);
+      })
+      .finally(() => {
+        if (!ac.signal.aborted && credentialOwner() === owner) taskPageSettled("task-workspace");
       });
 
     return () => ac.abort();

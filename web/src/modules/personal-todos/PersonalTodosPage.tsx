@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ModuleUnavailable } from "../../core/ModuleUnavailable";
 import type { ModulePageProps } from "../../core/module-host";
 import { formatDate, t } from "../../i18n";
+import { taskPageSettled } from "../../lib/todo-read-changes";
 import { ApiError, errorText } from "../../lib/api";
 import { stripBase } from "../../lib/base";
 import { useShownManager } from "../../lib/manager-choice";
@@ -216,7 +217,10 @@ export function PersonalTodosPage({ path, manager: routeManager, onToggleSidebar
       if (e instanceof ApiError && e.status === 404 && !e.isJson) setUnavailable(true);
       else setError(errorText(e));
     } finally {
-      if (seq === loadSeq.current && scopeGen.current === gen && !controller.signal.aborted) setLoading(false);
+      if (seq === loadSeq.current && scopeGen.current === gen && !controller.signal.aborted) {
+        setLoading(false);
+        taskPageSettled("personal-todos");
+      }
     }
   }, [manager]);
 

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { appSocketReady, syncConversationFeatures, applyMachine, checkSocket, connect, disconnect, evaluateHubCompat, getState, onAppSocket, onHello, onPrivateUIStream, onHubEvent, onUIPlacementMessage, reconnectNow, refresh, refreshAssistant, refreshTodos, reset, send } from "./store";
 import { clientCompatRefusal, isWriteBlockedByCompat } from "./api";
 import { offlineNow } from "./feedback";
+import { taskPageSettled } from "./todo-read-changes";
 import { resetRoster, setRoster } from "./managers";
 import { liveEntry, resetLive } from "./live";
 import { messageFeedback } from "./message-send";
@@ -516,6 +517,34 @@ describe("a slow refresh() does not put back an older snapshot", () => {
       expect(held["/todos"]).toHaveLength(0);
     },
   );
+
+  it.each(["task-workspace", "personal-todos"] as const)(
+    "lets the first %s read finish before expanding the sidebar request",
+    async (page) => {
+      vi.stubGlobal("location", { protocol: "http:", host: "hub", pathname: page === "task-workspace" ? "/tasks" : "/personal-todos" });
+      const held = holdFetch(["/todos", "/tasks"]);
+      online(["tasks_contracts_v1", `module.${page}`]);
+      void refreshTodos({ coalesce: true });
+      await settle();
+      expect(held["/todos"]).toHaveLength(0);
+      expect(held["/tasks"]).toHaveLength(0);
+      taskPageSettled(page);
+      await settle();
+      expect(held["/tasks"]).toHaveLength(1);
+    },
+  );
+
+  it("bounds a missing page signal and ignores completion from a different task page", async () => {
+    vi.stubGlobal("location", { protocol: "http:", host: "hub", pathname: "/tasks" });
+    const held = holdFetch(["/todos", "/tasks"]);
+    online(["tasks_contracts_v1", "module.task-workspace"]);
+    taskPageSettled("personal-todos");
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(held["/tasks"]).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(held["/tasks"]).toHaveLength(1);
+    expect(held["/todos"]).toHaveLength(0);
+  });
 
   it("bounds the wait on a cold task link and reconciles a late task-capable hello", async () => {
     vi.stubGlobal("location", { protocol: "http:", host: "hub", pathname: "/tasks" });
