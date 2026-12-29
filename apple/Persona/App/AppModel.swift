@@ -711,6 +711,7 @@ final class AppModel {
             if visualAnswersDensity != nextDensity { visualAnswersDensity = nextDensity }
             let nextIntelligentUI = assistantConfig?.intelligentUIV1 == true
             if intelligentUIV1Enabled != nextIntelligentUI { intelligentUIV1Enabled = nextIntelligentUI }
+            syncNarrowAssistantConfigProperties()
             DeviceFeatureChannel.record(assistantConfig?.featureDecisions)
             saveSnapshot()
             #if os(iOS)
@@ -728,6 +729,16 @@ final class AppModel {
     var visualAnswersDensity: VisualAnswersDensity = .auto
     /// Narrow Phase 1 seamless HTML container Lab flag (`intelligent_ui_v1`, P5).
     var intelligentUIV1Enabled = false
+    /// Narrow effective leader conversation IDs (excluding main) synced from `assistantConfig` and `conversationPinsPending` (P5).
+    var assistantLeaderIDs: Set<String> = []
+    /// Narrow flag synced from `assistantConfig?.foldRoutineRelayReplies` so chat/speech views avoid coarse observation (P5).
+    var foldRoutineRelayReplies = false
+    /// Narrow flag synced from `assistantConfig?.mainBackgroundToNotifications` so chat/speech views avoid coarse observation (P5).
+    var mainBackgroundToNotifications = false
+    /// Narrow hub-acknowledged leader list (excluding main) backing `savedAssistantLeaders` / `assistantLeaders` without observing `assistantConfig` (P5).
+    var savedAssistantLeadersCache: [String] = []
+    /// Narrow main conversation session ID synced from `assistantConfig?.main` (P5).
+    var assistantMainID: String?
     /// Confirmed by the current assistant; a cached snapshot does not start role requests.
     var collaborationRolesManager: String?
     var collaborationRolesEnabled: Bool { collaborationRolesManager != nil }
@@ -741,7 +752,9 @@ final class AppModel {
     @ObservationIgnored var assistantRoleSnapshotApplied = 0
     /// Per-manager pending optimistic state for ordinary conversation pins, direction-to-pin conversions (#31269),
     /// and unified pin ↔ sidebar tag group transitions (#45539).
-    var conversationPinsPending = ConversationPinsPending()
+    var conversationPinsPending = ConversationPinsPending() {
+        didSet { syncAssistantLeaderIDs() }
+    }
     /// Per-manager pending optimistic state for sidebar conversation groups and per-chat tag overrides (#45539).
     var conversationGroupsPending = ConversationGroupsPending()
     @ObservationIgnored lazy var modelRoles = ModelRolesModel { [weak self] in
@@ -1067,8 +1080,8 @@ final class AppModel {
         #endif
         personas = store ?? PersonaStore()
         appearance = AppearanceStore(
-            style: AppStyle.current,
-            onStyleChange: { AppStyle.current = $0 }
+            style: StyleDispatch.currentStyle,
+            onStyleChange: { StyleDispatch.currentStyle = $0 }
         )
         RetiredPreferences.clear(from: .standard)
         Task.detached(priority: .utility) { LarkAttachment.staging.sweep() }
@@ -1477,11 +1490,6 @@ final class AppModel {
     /// The agents waiting for the user at each assistant of each hub group, by group then manager id
     /// (`AssistantBadges.waiting`): counted with the tab badges, set only when a number changes.
     var assistantWaitingByGroup: [String: [String: Int]] = [:]
-    /// The agents waiting for the user at each assistant of the hub-level group's hub, by manager id.
-    var assistantWaiting: [String: Int] {
-        guard let group = hub?.group else { return [:] }
-        return assistantWaitingByGroup[group] ?? [:]
-    }
     /// The hub-level hub's sessions in Needs You, every assistant's, as last read from a hub with bounded lists
     /// (`readNeedsYou`); nil until read, or where the app's own lists are whole.
     @ObservationIgnored var needsYou: (group: String, rows: [Session])?
@@ -1829,6 +1837,7 @@ final class AppModel {
 
     func landDeletedConversation(_ key: SessionKey, fallback: SessionKey? = nil) {
         guard deletedConversations.insert(key).inserted else { return }
+        itemsETagCache.invalidate(key)
         let ref = key.machineRef
         if let pending = pendingSessions[ref] {
             pendingSessions[ref] = pending.filter { $0.key != key }
@@ -3173,6 +3182,8 @@ final class AppModel {
     @ObservationIgnored var itemsLoadGenerations: [SessionKey: Int] = [:]
     @ObservationIgnored var itemsAutoRetryTasks: [SessionKey: (id: UUID, task: Task<Void, Never>)] = [:]
     @ObservationIgnored var itemsRetryAttempts: [SessionKey: Int] = [:]
+    /// Bounded per-session ETag cache for conditional `GET /items` (`If-None-Match` / `304 Not Modified`).
+    @ObservationIgnored var itemsETagCache = ItemsETagCache()
     /// Test override for retry backoff durations (`ItemsAutoRetryPolicy.delaysSeconds` in production).
     @ObservationIgnored var itemsRetryDelaysForTests: [TimeInterval]? = nil
     @ObservationIgnored var unfolding: [String: Task<[Item], Error>] = [:]

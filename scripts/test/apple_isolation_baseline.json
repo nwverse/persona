@@ -49,9 +49,6 @@
     },
     "file-read": {
       "main": 2
-    },
-    "image-decode": {
-      "main": 1
     }
   },
   "apple/Persona/PhoneTools/WorkoutReports.swift": {
@@ -65,11 +62,6 @@
     },
     "file-read": {
       "unknown": 6
-    }
-  },
-  "apple/Persona/Recording/RecordingSync.swift": {
-    "file-read": {
-      "main": 1
     }
   },
   "apple/Persona/Views/Chat/VideoAttach.swift": {
@@ -116,9 +108,6 @@
     },
     "file-read": {
       "main": 2
-    },
-    "image-decode": {
-      "main": 1
     }
   },
   "apple/PersonaWatchWidgets/PetComplicationView.swift": {
@@ -158,10 +147,7 @@
   },
   "apple/Shared/Recording/RecordingLibrary.swift": {
     "directory-listing": {
-      "main": 2
-    },
-    "file-read": {
-      "main": 2
+      "main": 1
     }
   },
   "apple/Shared/Recording/RecordingSegmentWriter.swift": {

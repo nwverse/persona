@@ -336,6 +336,7 @@ var (
 		"todo.decision":             true,
 		"leader.changed":            true,
 		"leader.report":             true,
+		"phone.tools.ready":         true,
 		"placement.pending":         true,
 		"lark.messages":             true,
 	}
@@ -354,6 +355,7 @@ var (
 		"todo.decision":             {ScopeTodosRead},
 		"leader.changed":            {ScopeLeadersRead},
 		"leader.report":             {ScopeLeadersRead},
+		"phone.tools.ready":         {ScopeDeviceRelayPrefix + "phone_tools_ready"},
 		"placement.pending":         {ScopeTasksSchedule},
 		"lark.messages":             {ScopeLarkMessagesRead},
 	}
