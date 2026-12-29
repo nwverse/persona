@@ -40,7 +40,7 @@ func TestWhoToolExecutorsReachWireHubPage(t *testing.T) {
 			t.Fatalf("wire Who=%+v, want limited main/leader", ent.Who)
 		}
 		slices.Sort(ent.Who.Executors)
-		if !reflect.DeepEqual(ent.Who.Executors, []string{"main", "leader"}) {
+		if !reflect.DeepEqual(ent.Who.Executors, []string{"leader", "main"}) {
 			t.Fatalf("wire Who=%+v, want limited main/leader", ent.Who)
 		}
 		return
