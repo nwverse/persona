@@ -153,6 +153,16 @@ private fun CoreTaskRowWire.waitingStateAdvanced(previous: Todo): Boolean {
     // A decision freshness group can move between current and recheck while updated_at, phase and needs.since stay
     // frozen (a clock boundary, not a task edit), so confirm the change with a bounded detail read.
     if (freshness != null && freshness != previous.freshness) return true
+    // Go omits ask_pending=false, needs=nil and freshness="" from a Core summary. When the cached Core row carried
+    // any of them, their absence is the server withdrawing them (for example an aged decision becoming a no-ask
+    // needs_you interruption), so read one bounded detail to clear the stale rich ask state. Rows that never
+    // carried them keep the dedup.
+    if (previous.freshness != null && freshness == null) return true
+    if (previous.needs != null && needs == null) return true
+    if (previous.askPending == true && askPending != true) return true
+    if (previous.ask != null && askPending != true &&
+        (previous.askPending != null || previous.freshness != null || previous.needs != null)
+    ) return true
     // The first pending ask with no known ask is handled before the timestamp check; here a cleared pending flag
     // means the ask was answered while updated_at stayed frozen.
     if (askPending == false && previous.ask != null) return true
@@ -173,15 +183,29 @@ private fun CoreTaskRowWire.waitingStateAdvanced(previous: Todo): Boolean {
     return false
 }
 
+/**
+ * Whether a cached row already carries fields only the Core task projection sets. On these rows Go's `omitempty`
+ * on `ask_pending`, `needs` and `freshness` means absence is authoritative withdrawal rather than an older hub.
+ */
+private fun Todo.isCoreProjectionRow(): Boolean =
+    phase != null || needs != null || freshness != null || askPending != null || itemType == "task"
+
 /** Folds a narrow summary into the richest row already known, retaining every field the summary does not return. */
 internal fun CoreTaskRowWire.mergeInto(previous: Todo?, owner: String?): Todo {
     val phase = phaseValue()
     val direction = effectiveDirectionId?.trim()?.takeIf { it.isNotEmpty() }
     val summaryOrigin = origin?.trim()?.takeIf { it.isNotEmpty() }
     val summarySupervisor = supervisor?.trim()?.takeIf { it.isNotEmpty() }
+    val base = previous ?: Todo(id = id)
+    val coreProjection = previous != null && base.isCoreProjectionRow()
+    val asksClosed = askPending == false || (askPending == null && coreProjection)
     val section = sectionValue(previous)
     val oldView = previous?.view
     val canWait = section == TodoListSection.CanWait
+    val viewAsksWithdrawn = coreProjection && (
+        (previous.freshness != null && freshness == null) ||
+            (previous.needs != null && needs?.kind != previous.needs?.kind?.raw)
+        )
     val view = if (oldView == null) {
         TodoSummary(phase = phase, section = section, canWait = if (canWait) true else null)
     } else {
@@ -189,17 +213,31 @@ internal fun CoreTaskRowWire.mergeInto(previous: Todo?, owner: String?): Todo {
             phase = phase,
             section = section,
             canWait = if (canWait) true else null,
-            asks = if (askPending == false) null else oldView.asks,
+            asks = if (askPending == false || (askPending == null && previous.askPending == true) || viewAsksWithdrawn) {
+                null
+            } else {
+                oldView.asks
+            },
         )
     }
-    val base = previous ?: Todo(id = id)
     val closed = phase == TodoPhase.Done
     val cancelled = this.phase == CoreTaskPhase.Cancelled || cancelledAt != null
     val staleCancellation = !cancelled && base.doneBy == "cancelled"
     val summaryNeeds = needs?.kind?.let { kind -> CoreTaskNeeds(CoreTaskNeedsKind.of(kind), needs.since) }
     val activeNeedsYou = this.phase == CoreTaskPhase.NeedsYou && askPending != false
-    val nextNeeds = if (activeNeedsYou) summaryNeeds ?: base.needs else null
-    val nextFreshness = freshness ?: base.freshness.takeIf { activeNeedsYou }
+    val nextNeeds = when {
+        !activeNeedsYou -> null
+        summaryNeeds != null -> summaryNeeds
+        coreProjection -> null
+        else -> base.needs
+    }
+    val nextFreshness = when {
+        freshness != null -> freshness
+        coreProjection -> null
+        else -> base.freshness.takeIf { activeNeedsYou }
+    }
+    val nextAskPending = askPending ?: if (coreProjection) false else base.askPending
+    val nextAsk = if (asksClosed) null else base.ask
     return base.copy(
         id = id,
         title = title,
@@ -222,8 +260,8 @@ internal fun CoreTaskRowWire.mergeInto(previous: Todo?, owner: String?): Todo {
         rolePipeline = rolePipeline ?: base.rolePipeline,
         manager = owner ?: base.manager,
         itemType = "task",
-        ask = if (askPending == false) null else base.ask,
-        askPending = askPending ?: base.askPending,
+        ask = nextAsk,
+        askPending = nextAskPending,
         phase = this.phase,
         freshness = nextFreshness,
         needs = nextNeeds,
@@ -303,13 +341,17 @@ internal fun personalTodoFromJson(element: JsonElement, manager: String?): Todo?
  * the list/write layer already knows, so that field is explicitly retained.
  */
 internal fun mergeCoreTaskDetail(previous: Todo?, raw: JsonObject, owner: String?): Todo? {
+    val previousCoreProjection = previous != null && previous.isCoreProjectionRow()
     val fields = if (previous == null) {
         raw.toMutableMap()
     } else {
         JsonCodec.encodeToJsonElement(Todo.serializer(), previous).jsonObject.toMutableMap().apply {
-            // Core detail uses a different wait projection, and its omitted lifecycle/v2 scalars are authoritative.
+            // Core detail uses a different wait projection, and its omitted lifecycle/v2/ask scalars are authoritative.
             remove("wait")
-            for (key in listOf("done_at", "seen_at", "cancelled_at", "due_at", "project", "priority")) remove(key)
+            for (key in listOf(
+                "done_at", "seen_at", "cancelled_at", "due_at", "project", "priority",
+                "ask", "ask_pending", "needs", "freshness",
+            )) remove(key)
         }
     }
     fields.remove("idle")
@@ -321,6 +363,13 @@ internal fun mergeCoreTaskDetail(previous: Todo?, raw: JsonObject, owner: String
         JsonCodec.decodeFromJsonElement(Todo.serializer(), JsonObject(fields))
     } catch (_: Exception) {
         return null
+    }.let { todo ->
+        // A Core detail row does not carry the legacy view; for a cached Core row its previous asks are stale.
+        if (previousCoreProjection && !raw.containsKey("view")) {
+            todo.copy(view = todo.view?.copy(asks = null))
+        } else {
+            todo
+        }
     }
     val summary = try {
         JsonCodec.decodeFromJsonElement(CoreTaskRowWire.serializer(), raw)
