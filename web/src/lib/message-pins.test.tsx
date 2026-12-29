@@ -50,6 +50,9 @@ describe("message-pins store", () => {
     window.dispatchEvent(new StorageEvent("storage", { key: MESSAGE_PINS_STORAGE_KEY }));
     updatePinnedMessageText(pin.mid, pin.sid, pin.id, "Bus", replacement);
     toggleMessagePin(replacement, "Train");
+    const lines = chatLines([{ id: pin.id, seq: 8, role: "user", kind: "text", text: "Train", input_generation: replacement.generation }]);
+    const ticks: NavRailTick[] = [{ id: "seg:8#0", lineId: lines[0].id, seq: 8, ordinal: 1, preview: "Train" }];
+    expect(overlayPinnedTicks(ticks, getMessagePins(pin.mid, pin.sid), lines)).toBe(ticks);
     expect(getMessagePins(pin.mid, pin.sid)).toMatchObject([{ generation: pin.generation, text: "Train" }]);
     expect(toggleMessagePin(pin, "Train").action).toBe("unpinned");
   });

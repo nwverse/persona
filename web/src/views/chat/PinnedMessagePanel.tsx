@@ -14,6 +14,7 @@ import {
   jumpToConversationMessage,
   makePinExcerpt,
   toggleMessagePin,
+  unpinMessage,
   useHasPinJumper,
   useMessagePins,
   type MessagePin,
@@ -421,7 +422,11 @@ export default function PinnedMessagePanel({ panel, onClose }: PinnedMessagePane
 
   const handleTogglePin = useCallback(() => {
     if (!text.trim()) return;
-    const result = toggleMessagePin({ mid, sid, id, lineId, role, ts, generation: livePin ? livePin.generation : panel.generation }, text);
+    if (livePin) {
+      unpinMessage(mid, sid, id);
+      return;
+    }
+    const result = toggleMessagePin({ mid, sid, id, lineId, role, ts, generation: panel.generation }, text);
     if (result.action === "limit") {
       toast(t("chat-messagepins.limit_reached", { max: result.max }), "info");
     }

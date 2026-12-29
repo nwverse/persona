@@ -11,6 +11,7 @@ import {
   ensureCache,
   getMessagePins,
   makePinExcerpt,
+  matchesPin,
   MAX_PINS_PER_CHAT,
   MESSAGE_PINS_STORAGE_KEY,
   notify,
@@ -120,16 +121,11 @@ function persist(map: PinMap, keepKey?: string): void {
 
 // Pin storage has one slot per address. A replacement must not unpin or
 // overwrite the snapshot that the reading panel still owns.
-function differentInput(pin: MessagePin, source: MessagePinSource) {
-  if (pin.role !== "user" || !/^\d+#\d+$/.test(pin.id)) return false;
-  if (pin.generation || source.generation) return pin.generation !== source.generation;
-  return pin.ts !== source.ts && Date.parse(pin.ts ?? "") !== Date.parse(source.ts ?? "");
-}
-
 export function usePinState(source?: MessagePinSource) {
   return useSyncExternalStore(subscribe, () => {
     const pin = source && getMessagePins(source.mid, source.sid).find((p) => p.id === source.id);
-    return pin && source ? differentInput(pin, source) ? "other" : "pinned" : "absent";
+    if (!pin || !source) return "absent";
+    return matchesPin(pin, source.generation, source.ts) ? "pinned" : "other";
   }, () => "absent");
 }
 
@@ -211,7 +207,7 @@ export function updatePinnedMessageText(mid: string, sid: string, id: string, fu
   const excerpt = makePinExcerpt(bounded);
   if (!excerpt) return;
   const prev = current[index]!;
-  if (source && differentInput(prev, source)) return;
+  if (source && !matchesPin(prev, source.generation, source.ts)) return;
   if (prev.text === bounded && prev.excerpt === excerpt) return;
   const updated: MessagePin = Object.freeze({ ...prev, text: bounded, excerpt });
   map.set(key, Object.freeze(current.map((pin, i) => (i === index ? updated : pin))));
@@ -237,7 +233,7 @@ export function unpinMessage(mid: string, sid: string, id: string): MessagePin |
 
 export function toggleMessagePin(source: MessagePinSource, text: string, now = Date.now()): TogglePinResult {
   const saved = getMessagePins(source.mid, source.sid).find((p) => p.id === source.id);
-  if (saved && differentInput(saved, source)) return { action: "empty" };
+  if (saved && !matchesPin(saved, source.generation, source.ts)) return { action: "empty" };
   const existing = unpinMessage(source.mid, source.sid, source.id);
   if (existing) return { action: "unpinned", pin: existing };
   const result = pinMessage(source, text, now);

@@ -40,7 +40,7 @@ export function MergedBubble({ msg, mid, sid, lineId }: { msg: UserMessage; mid:
     }))
   ).filter(Boolean).join("\n\n") : undefined;
   return (
-    <div className="flex flex-col items-end gap-1.5 pl-[12%]" data-items={msg.id} data-input-generation={msg.rawInput?.[0]?.input_generation} data-source-fingerprint={msg.rawInput?.[0]?.source_fingerprint}>
+    <div className="flex flex-col items-end gap-1.5 pl-[12%]" data-items={msg.id} data-input-generation={msg.rawInput?.[0]?.input_generation} data-input-time={msg.ts} data-source-fingerprint={msg.rawInput?.[0]?.source_fingerprint}>
       <MessagePictures items={msg.images} raw={msg.rawInput} mid={mid} sid={sid} />
       {msg.photos && <AttachedPhotos paths={msg.photos} raw={msg.rawInput} mid={mid} sid={sid} />}
       {msg.files && <LazyFileCards files={msg.files} mid={mid} />}

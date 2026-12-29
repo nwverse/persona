@@ -30,6 +30,13 @@ export interface MessagePin {
   pinnedAt: number;
 }
 
+/** Numeric addresses can be reused even when the replacement has identical words. */
+export function matchesPin(pin: MessagePin, generation?: string, ts?: string) {
+  if (pin.role !== "user" || !/^\d+#\d+$/.test(pin.id)) return true;
+  if (pin.generation) return pin.generation === generation;
+  return !!pin.ts && !!ts && Date.parse(pin.ts) === Date.parse(ts);
+}
+
 export interface PinJumpTarget {
   id: string;
   lineId?: string;
