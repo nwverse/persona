@@ -53,7 +53,7 @@ func (s *Service) blockerWaitQueue(ctx context.Context, refs []string) *TaskQueu
 }
 
 // TaskQueue keeps the specialized wait payloads in their owning packages.
-type TaskQueue = taskapp.TaskQueue[taskGatewayWait, taskWorkspaceWait, taskPlacementWait]
+type TaskQueue = admissionline.TaskQueue[taskGatewayWait, taskWorkspaceWait, taskPlacementWait]
 
 // queueAdmissionRefusal parks a task the admission gate refused instead of failing it. The claim held by the start
 // is released in runPlanTaskStart's defer, so a queued task holds no machine or direction slot while it waits.
@@ -659,7 +659,8 @@ func (t PlanTask) guardAdmission(ctx context.Context, linking bool) context.Cont
 	if !t.ordinaryAdmissionClaim() {
 		return ctx
 	}
-	return t.Queue.Guard(ctx, t.sentAdmission(), t.Machine, time.Now(), func(raw json.RawMessage) bool {
+	machine, since := t.Queue.ClaimTarget(t.sentAdmission(), t.Machine, time.Now())
+	return db.WithPlanClaimCheck(ctx, machine, since, func(raw json.RawMessage) bool {
 		var stored storedPlanTask
 		if json.Unmarshal(raw, &stored) != nil {
 			return false
