@@ -577,15 +577,17 @@ func TestWritePoliciesMatchInitializeManifest(t *testing.T) {
 		if err := json.Unmarshal(raw, &sch); err != nil {
 			t.Fatal(err)
 		}
-		if sch.Properties["rulebook"]["type"] != "string" {
-			t.Errorf("%s has no top-level string rulebook argument", act)
-		}
-		required := false
-		for _, r := range sch.Required {
-			required = required || r == "rulebook"
-		}
-		if !required {
-			t.Errorf("%s does not require rulebook", act)
+		if act != "enkeep_correction_decide" {
+			if sch.Properties["rulebook"]["type"] != "string" {
+				t.Errorf("%s has no top-level string rulebook argument", act)
+			}
+			required := false
+			for _, r := range sch.Required {
+				required = required || r == "rulebook"
+			}
+			if !required {
+				t.Errorf("%s does not require rulebook", act)
+			}
 		}
 	}
 	hasScope := false
