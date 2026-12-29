@@ -9261,7 +9261,6 @@ struct Composer: View, Equatable {
     @State private var activePromptDraft: SessionKey?
     @Environment(\.phoneChatComposer) private var phoneComposer
     #endif
-    @Environment(\.scenePhase) private var phase
     /// What the page hands in; the rest it reads from the model itself. The page re-evaluates on every hub push for its
     /// conversation, and the composer (a text field, its buttons, the mode chips) used to go with it.
     nonisolated static func == (a: Self, b: Self) -> Bool {
@@ -9981,12 +9980,6 @@ struct Composer: View, Equatable {
             #endif
             .readinessSheets($failureRoute)
             .modifier(MainReadinessRefresh(enabled: isMain))
-            // The Claude quota beside ultracode's switch (#1307): kept no older than two minutes while the chat offers the
-            // switch and is in front, so a menu opened after a long stay in the chat says where the quota is now.
-            .tabActiveTask(id: ultracodeOffered && phase == .active) {
-                guard ultracodeOffered, phase == .active else { return }
-                await UsageWindowsStore.shared.keepFresh(model)
-            }
     }
 
     /// This chat offers Claude Code's ultracode switch (#1307).
@@ -10451,13 +10444,17 @@ struct Composer: View, Equatable {
         // In parts: as one expression Swift 6.2 could not type-check it in time on the Mac (#2539).
         let top = AnyView(composerStack)
         .disabled(!allowsSend)
-        .tabActiveTask(id: ExtensionTextSource(group: key.group, features: model.features(key.group),
-                                               hub: model.api(key.group)?.config.url.absoluteString, active: phase == .active)) {
-            guard phase == .active else { return }
-            await declarations.refreshWhileActive(api: model.api(key.group))
+        // Scene-phase-gated polling and voice support live in an isolated background child so pulling down
+        // Notification Center / Control Center or backgrounding never redraws the entire `Composer` (#48751).
+        .background {
+            ComposerScenePhaseDriver(
+                key: key,
+                declarations: declarations,
+                ultracodeOffered: ultracodeOffered,
+                voiceOffered: { voiceEntry != nil },
+                startVoice: { startVoice(inApp: true) }
+            )
         }
-        // Voice (docs/assistant/voice.md 6.1): asks the hub about it, says why there is none, and the DEBUG switches (6.8).
-        .background { model.voice?.composerSupport(key: key, active: phase == .active, offered: { voiceEntry != nil }, start: { startVoice(inApp: true) }) }
         #if DEBUG
         .task { // `-showSampleQuotes YES`: a page's text and another session quoted over the box (#986, screenshots)
             guard UserDefaults.standard.bool(forKey: "showSampleQuotes") else { return }
@@ -13547,6 +13544,50 @@ private struct DismissReader: UIViewRepresentable {
 
     func updateUIView(_ view: UIView, context: Context) { holder.action = dismiss }
     static func dismantleUIView(_ view: UIView, coordinator: () -> Void) { coordinator() }
+}
+
+/// Isolates `@Environment(\.scenePhase)` observation from `Composer.body` so scene-phase transitions (Notification
+/// Center, Control Center, backgrounding) never redraw the entire composer tree (P5, #48751).
+private struct ComposerScenePhaseDriver: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.scenePhase) private var phase
+    let key: SessionKey
+    let declarations: ExtensionTextContributions
+    let ultracodeOffered: Bool
+    let voiceOffered: () -> Bool
+    let startVoice: () -> Void
+
+    var body: some View {
+        let isActive = phase == .active
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            // The Claude quota beside ultracode's switch (#1307): kept no older than two minutes while the chat offers the
+            // switch and is in front, so a menu opened after a long stay in the chat says where the quota is now.
+            .tabActiveTask(id: ultracodeOffered && isActive) {
+                guard ultracodeOffered, isActive else { return }
+                await UsageWindowsStore.shared.keepFresh(model)
+            }
+            .tabActiveTask(id: ExtensionTextSource(
+                group: key.group,
+                features: model.features(key.group),
+                hub: model.api(key.group)?.config.url.absoluteString,
+                active: isActive
+            )) {
+                guard isActive else { return }
+                await declarations.refreshWhileActive(api: model.api(key.group))
+            }
+            // Voice (docs/assistant/voice.md 6.1): asks the hub about it, says why there is none, and the DEBUG switches (6.8).
+            .background {
+                model.voice?.composerSupport(
+                    key: key,
+                    active: isActive,
+                    offered: voiceOffered,
+                    start: startVoice
+                )
+            }
+    }
 }
 
 /// Isolated background driver that syncs `session?.checklist` into `ChatStore.latestPlan` only for older-node
