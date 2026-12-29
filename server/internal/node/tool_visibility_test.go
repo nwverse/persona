@@ -92,7 +92,7 @@ func TestToolVisibilityRuntimeDiscoveryAndHooks(t *testing.T) {
 		t.Helper()
 		var result proto.ToolResult
 		if err := host.peer.Call(ctx, "mcp.call", map[string]any{
-			"name": compat.MCPAllowedToolNames([]string{"example_api"}, true)[1], "args": map[string]any{"args": []string{"GET", "/me"}},
+			"name": compat.MCPToolNames([]string{"example_api"})[1], "args": map[string]any{"args": []string{"GET", "/me"}},
 			"session_id": sid, "assistant": true,
 		}, &result); err != nil {
 			t.Fatal(err)
@@ -139,7 +139,7 @@ func TestToolVisibilityRuntimeDiscoveryAndHooks(t *testing.T) {
 	if result := call(); !result.IsError {
 		t.Fatalf("denied runtime gate ran: %+v", result)
 	}
-	input, _ := json.Marshal(map[string]string{"session_id": sid, "hook_event_name": "PreToolUse", "tool_name": compat.MCPAllowedToolNames([]string{"example_api"}, true)[1]})
+	input, _ := json.Marshal(map[string]string{"session_id": sid, "hook_event_name": "PreToolUse", "tool_name": compat.MCPToolNames([]string{"example_api"})[1]})
 	out, err := n.handleHook(ctx, sockRequest{Kind: "hook", Input: input})
 	raw, _ := json.Marshal(out)
 	if err != nil || !strings.Contains(string(raw), `"permissionDecision":"deny"`) {
@@ -178,6 +178,36 @@ func TestToolVisibilityRuntimeDiscoveryAndHooks(t *testing.T) {
 		if got.ModelSourceKnown != tc.known || got.ModelSourceRoutine != tc.want {
 			t.Fatalf("node-owned attestation for %+v = %+v", tc, got)
 		}
+	}
+}
+
+// Conversations start and exit while tool queries look up which routine runs them.
+func TestMCPQueryAttestationReadsTheProcessIndexLocked(t *testing.T) {
+	n, _ := testNode(t)
+	p := &assistantProc{id: "live"}
+	p.model.Source = modelhttp.Source{Role: "routine", Routine: "rt_live"}
+	attested := func(id wireids.SessionID) string {
+		return n.normalizeMCPQuery(assistantwire.MCPToolsQuery{SessionID: id}).ModelSourceRoutine
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 500 {
+			n.mu.Lock()
+			n.processes.Register("live", "proc-key", p)
+			n.mu.Unlock()
+			n.mu.Lock()
+			n.processes.Forget("live", "proc-key", p)
+			n.mu.Unlock()
+		}
+	})
+	for range 500 {
+		attested("live")
+		attested("proc-key")
+	}
+	wg.Wait()
+	n.processes.Register("live", "proc-key", p)
+	if live, starting := attested("live"), attested("proc-key"); live != "rt_live" || starting != "rt_live" {
+		t.Fatalf("attested %q by session and %q by provisional key, want rt_live", live, starting)
 	}
 }
 

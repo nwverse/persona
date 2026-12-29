@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const apiBase = "https://readwise.io/api/v3"
@@ -22,9 +24,46 @@ var (
 	errRateLimited = errors.New("Readwise rate limit reached; try again later")
 )
 
+// redactedError keeps the unavailable sentinel and the underlying transport
+// cause in the error chain while exposing only a redacted message.
+type redactedError struct {
+	kind  error
+	cause error
+	msg   string
+}
+
+func (e *redactedError) Error() string {
+	return e.kind.Error() + ": " + e.msg
+}
+
+func (e *redactedError) Unwrap() []error {
+	if e.cause != nil {
+		return []error{e.kind, e.cause}
+	}
+	return []error{e.kind}
+}
+
+func wrapRedacted(cause error, token string) error {
+	msg := ""
+	if cause != nil {
+		msg = redactSecrets(cause.Error(), token)
+	}
+	return &redactedError{kind: errUnavailable, cause: cause, msg: msg}
+}
+
 type client struct {
 	base, token string
 	http        *http.Client
+}
+
+func validToken(token string) error {
+	if token == "" || len(token) > 256 || !utf8.ValidString(token) ||
+		strings.ContainsFunc(token, func(r rune) bool {
+			return unicode.IsSpace(r) || unicode.IsControl(r) || isBiDiControl(r)
+		}) {
+		return errors.New("Readwise access token is invalid; enter it again in extension settings")
+	}
+	return nil
 }
 
 func newClient(base, token string) *client {
@@ -47,7 +86,7 @@ func (c *client) do(ctx context.Context, method, path string, query url.Values, 
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.base+path, body)
 	if err != nil {
-		return err
+		return wrapRedacted(err, c.token)
 	}
 	req.Header.Set("Authorization", "Token "+c.token)
 	req.Header.Set("Accept", "application/json")
@@ -59,26 +98,48 @@ func (c *client) do(ctx context.Context, method, path string, query url.Values, 
 	}
 	res, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("%w: %v", errUnavailable, err)
+		if res != nil && res.Body != nil {
+			_ = res.Body.Close()
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return context.Canceled
+		}
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("%w: %w", errUnavailable, context.DeadlineExceeded)
+		}
+		return wrapRedacted(err, c.token)
 	}
 	defer res.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(res.Body, 8<<20+1))
 	if err != nil {
-		return errUnavailable
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return context.Canceled
+		}
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("%w: %w", errUnavailable, context.DeadlineExceeded)
+		}
+		return wrapRedacted(err, c.token)
 	}
 	if len(data) > 8<<20 {
 		return errors.New("Readwise returned an oversized response")
 	}
 	switch res.StatusCode {
 	case http.StatusOK, http.StatusCreated:
-		if out == nil || len(data) == 0 {
+		if out == nil {
 			return nil
+		}
+		trimmed := bytes.TrimSpace(data)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			return errors.New("Readwise returned an empty JSON response")
 		}
 		if err := json.Unmarshal(data, out); err != nil {
 			return errors.New("Readwise returned invalid JSON")
 		}
 		return nil
 	case http.StatusNoContent:
+		if out != nil {
+			return errors.New("Readwise returned no content for a JSON request")
+		}
 		return nil
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return errToken
@@ -93,7 +154,7 @@ func (c *client) do(ctx context.Context, method, path string, query url.Values, 
 	}
 }
 
-func (c *client) list(ctx context.Context, params listParams) (listPage, error) {
+func listQuery(params listParams) url.Values {
 	q := url.Values{}
 	if params.ID != "" {
 		q.Set("id", params.ID)
@@ -110,8 +171,12 @@ func (c *client) list(ctx context.Context, params listParams) (listPage, error) 
 	if params.Cursor != "" {
 		q.Set("pageCursor", params.Cursor)
 	}
+	return q
+}
+
+func (c *client) list(ctx context.Context, params listParams) (listPage, error) {
 	var page listPage
-	err := c.do(ctx, http.MethodGet, "/list/", q, nil, &page)
+	err := c.do(ctx, http.MethodGet, "/list/", listQuery(params), nil, &page)
 	return page, err
 }
 

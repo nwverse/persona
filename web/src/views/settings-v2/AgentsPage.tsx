@@ -10,16 +10,14 @@ import { t } from "../../i18n";
 import { AGENT_TEXT } from "../../lib/agent-settings";
 import { agentDefaultView } from "../../lib/agent-default-view";
 import { agentOpenMode } from "../../lib/agent-open";
-import { ApiError, errorText } from "../../lib/api";
 import { setAgentDetails, useAgentDetails } from "../../lib/context-usage";
-import { showTurnedOnPage } from "../../lib/sidebar-page-more";
 import { setSidebarTerminals, useSidebarTerminals } from "../../lib/sidebar-terminals";
+import { setAlwaysShowSidebarAgents, useAlwaysShowSidebarAgents } from "../../lib/sidebar-agents-visibility";
 import { setShellEntry, useHomeShells, useShellEntrySetting } from "../../lib/shell-entry";
 import { setPutInTerminal, usePutInTerminalSetting } from "../../lib/put-in-terminal-pref";
 import { useStore } from "../../lib/store";
 import { parsePreference, PREFERENCE_KEY as TERMINAL_MODE_KEY } from "../../lib/terminal-mode";
-import { setWorkspaceBoardEnabled, useWorkspaceBoardSetting } from "../../lib/workspace-board-setting";
-import { Spinner, toast } from "../../ui/atoms";
+import { useWorkspaceBoardSetting } from "../../lib/workspace-board-setting";
 import { Tabs } from "../../ui/Tabs";
 import { AgentDefaultViewRow } from "../settings/AgentDefaultViewSetting";
 import { AgentOpenRow } from "../settings/AgentOpenSetting";
@@ -30,9 +28,10 @@ import { DefaultLauncherHealthBanner } from "../DefaultLauncherHealthBanner";
 import { HerdrSessions } from "../settings/HerdrSessions";
 import { HiddenAgentDirs } from "../settings/HiddenAgentDirs";
 import { AGENT_KINDS, type AgentTab, type SettingsSection } from "../settings/nav";
-import { CompactRowHints, Group, Row, RowFailed, Switch } from "../settings/SettingsParts";
+import { CompactRowHints, Group, Row, Switch } from "../settings/SettingsParts";
 import { SettledFeatureSetting } from "../settings/SettledFeatureSetting";
 import { TerminalModeRow } from "../settings/TerminalModeSetting";
+import { WorkflowBoardRow } from "../settings/WorkflowBoardRow";
 
 export interface AgentsPageProps {
   section: SettingsSection | null;
@@ -66,6 +65,7 @@ export function AgentsPage({ section, manager }: AgentsPageProps) {
 
 function AgentPreferencesCard() {
   const workBrowserReady = useStore((s) => s.features.includes("sessions_dimensions"));
+  const alwaysShowSidebarAgents = useAlwaysShowSidebarAgents();
   const sidebarTerminals = useSidebarTerminals();
   const homeShells = useHomeShells();
   const shellEntry = useShellEntrySetting();
@@ -88,8 +88,9 @@ function AgentPreferencesCard() {
     opensAsPage ||
     defaultViewNonDefault ||
     terminalModeNonDefault ||
+    alwaysShowSidebarAgents ||
     (!workBrowserReady && sidebarTerminals) ||
-    (homeShells && shellEntry === false) ||
+    (homeShells && shellEntry === true) ||
     (homeShells && putInTerminal === false) ||
     agentDetails === true ||
     board.enabled === true ||
@@ -106,6 +107,9 @@ function AgentPreferencesCard() {
       <AgentDefaultViewRow />
       <TerminalModeRow />
       <CompactRowHints.Provider value={false}>
+        <Row label={t("settings-agents.sidebar_agents_always_show")} hint={t("settings-agents.sidebar_agents_always_show_hint")} wrapHint wrapLabel anchor="sidebar-agents-always-show">
+          <Switch on={alwaysShowSidebarAgents} onChange={setAlwaysShowSidebarAgents} label={t("settings-agents.sidebar_agents_always_show")} />
+        </Row>
         {!workBrowserReady && (
           <Row label={t("settings-agents.sidebar_terminals")} hint={<>{t("settings.sidebar_terminals_hint")}{" "}{t("settings-agents.sidebar_terminals_off")}</>} wrapHint wrapLabel>
             <Switch on={sidebarTerminals} onChange={setSidebarTerminals} label={t("settings-agents.sidebar_terminals")} />
@@ -130,55 +134,11 @@ function AgentPreferencesCard() {
           <AgentDetailsPreview shown={agentDetails} />
         </div>
       </CompactRowHints.Provider>
-      <WorkflowBoardRow board={board} />
+      <WorkflowBoardRow />
     </Group>
   );
 }
 
-function WorkflowBoardRow({ board }: { board: ReturnType<typeof useWorkspaceBoardSetting> }) {
-  const toggle = (on: boolean) => {
-    if (on) showTurnedOnPage("workspace-board");
-    void setWorkspaceBoardEnabled(on).catch((e) => toast(errorText(e), "error"));
-  };
-  const missing = board.error instanceof ApiError && board.error.status === 404;
-  const readonly = board.enabled !== null && !board.canWrite && !board.error;
-
-  if (board.enabled === null && board.error) {
-    return (
-      <RowFailed
-        text={t("workspaceboard.setting_failed", { error: errorText(board.error) })}
-        retry={t("workspaceboard.retry")}
-        onRetry={() => void board.retry()}
-      />
-    );
-  }
-
-  return (
-    <Row
-      anchor="workflow-board"
-      label={t("workspace-board.setting_label")}
-      hint={
-        missing
-          ? t("workspaceboard.setting_unsupported")
-          : readonly
-            ? t("workspace-board.setting_readonly")
-            : t("workspace-board.setting_hint")
-      }
-      wrapHint={missing}
-    >
-      {board.enabled === null ? (
-        <Spinner />
-      ) : missing ? undefined : (
-        <Switch
-          on={board.enabled}
-          onChange={toggle}
-          disabled={readonly}
-          label={t("workspace-board.setting_label")}
-        />
-      )}
-    </Row>
-  );
-}
 
 // The engines' tabs and panels keep the ids Settings search and links go to (#settings-claude).
 const ENGINE_IDS = { tab: (id: AgentTab) => `settings-${id}`, panel: (id: AgentTab) => `settings-${id}-panel` };

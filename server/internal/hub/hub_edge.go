@@ -107,7 +107,7 @@ func Serve(ctx context.Context, b update.Build) error {
 		Listeners: lns, Binary: binary, Args: []string{"hub", "slot"},
 		RunDir: edgeRunDir(), Control: ControlPath(), Version: b.Version, Logf: logger.Printf,
 		RestoreUpdate: func(build int64, cause error) (string, bool, error) {
-			return restoreUpdateIn(update.Dir(), build, cause)
+			return updateprogram.RestoreEdgeUpdate(update.Dir(), build, cause, log.Printf)
 		},
 		AdmitStart:  func(binary string) (bool, error) { return updateprogram.AdmitEdgeStart(update.Dir(), binary, 0) },
 		AdmitSwitch: func(m hubedge.Msg) error { return updateprogram.AdmitEdgeSwitch(ctx, update.Dir(), m) },
@@ -149,10 +149,6 @@ func ServeExternalEdge(ctx context.Context, b update.Build) error {
 		ExternalSlots: true,
 		Logf:          logger.Printf,
 	})
-}
-
-func restoreUpdateIn(dir string, build int64, cause error) (string, bool, error) {
-	return updateprogram.RestoreEdgeUpdate(dir, build, cause, log.Printf)
 }
 
 // RunSlot verifies a standby before activation and serves until its edge releases it.
@@ -214,23 +210,15 @@ func runSlot(ctx context.Context, b update.Build, slot *hubedge.Slot) error {
 				return fail(fmt.Errorf("database: %w", err))
 			}
 		}
-		if err := slot.StandbyReady(ctx); err != nil {
+		if err := slot.CheckedStandby(ctx, identity.HomeDir()); err != nil {
 			if errors.Is(err, hubedge.ErrReleased) {
 				return nil // not wanted after all
 			}
 			return err
 		}
 	}
-	// The edge's release is the planned stop, like SIGTERM (restart.go beginStop).
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := slot.ServingContext(ctx, identity.HomeDir(), ControlPath())
 	defer cancel()
-	go func() {
-		select {
-		case <-slot.Released():
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
 	if err := runConfigured(ctx, b, cfg, updating, slot, controlled); err != nil {
 		return fail(err)
 	}

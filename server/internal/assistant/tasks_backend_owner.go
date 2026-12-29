@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/planproposal"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -225,8 +226,8 @@ func (s *Service) buildProposedPlanTask(ctx, checkCtx context.Context, convMachi
 		return bad(err)
 	}
 	task.RequestGate = s.planRequestGate(task)
-	contract := taskContract{WorkMode: req.WorkMode, CompletionMode: req.CompletionMode}
-	origin := briefRecord{StartedBy: cmp.Or(req.Origin, briefByOwner), Conversation: conv}
+	contract := briefs.TaskContract{WorkMode: req.WorkMode, CompletionMode: req.CompletionMode}
+	origin := briefs.BriefRecord{StartedBy: cmp.Or(req.Origin, briefs.ByOwner), Conversation: conv}
 	if req.FromExtension {
 		origin.Trigger = "extension"
 	}
@@ -276,12 +277,12 @@ func (s *Service) resolveProposedTaskMachine(ctx context.Context, conv string, t
 	if resolved.SwappedLauncher() {
 		task.Launcher, task.Model, task.Effort = cmp.Or(resolved.LegacyLauncher, resolved.Runtime), resolved.EffectiveModel(), resolved.Effort
 	}
-	if fitOK && !models.StartTakesModes(fit.Agent) {
+	if fitOK && !fit.TakesModes() {
 		if err := models.StartModesRefused(cmp.Or(task.Launcher, resolved.LegacyLauncher, resolved.Runtime), fit.Agent, "", task.Effort); err != nil {
 			return err
 		}
 	}
-	if task.Permission == "" && (!fitOK || models.StartTakesModes(fit.Agent)) {
+	if task.Permission == "" && (!fitOK || fit.TakesModes()) {
 		task.Permission = s.taskPermission(ctx, task.Machine, map[string]string{})
 	}
 	if err := s.resolveTaskWorkspace(ctx, task); err != nil {

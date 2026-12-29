@@ -7,6 +7,8 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 // Signing a build before it runs (Options.Signer; docs/operations/mac-node-signing.md). macOS privacy permissions
@@ -98,14 +100,25 @@ func (m *Manager) signInstalledLocked(ctx context.Context) (string, error) {
 		return "", err
 	}
 	newSum, err := fileHash(signed)
+	// Capture the signed staging file's identity before rename so a concurrent external
+	// replacement arriving after renameStill (e.g., during syncDir) can never be absorbed
+	// into m.identity.
+	var signedID os.FileInfo
+	var signedIDErr error
+	if err == nil {
+		signedID, signedIDErr = executableInfo(signed)
+	}
+	var refreshIdentity bool
 	if err == nil {
 		err = locked(m.exe, func() error {
 			if updatePending(m.exe) {
 				return errors.New("a node update began meanwhile")
 			}
+			before, beforeErr := executableInfo(m.exe)
 			if err := renameStill(signed, m.exe, sum); err != nil {
 				return err
 			}
+			refreshIdentity = shouldRefreshSignedIdentity(m.identity, before, beforeErr, want.Version, m.version, signedID, signedIDErr)
 			return syncDir(filepath.Dir(m.exe))
 		})
 	}
@@ -113,17 +126,77 @@ func (m *Manager) signInstalledLocked(ctx context.Context) (string, error) {
 		_ = os.Remove(signed)
 		return "", err
 	}
-	// Keep the installed identity after signing so a later Commit can detect external replacements.
-	if st, err := executableInfo(m.exe); err == nil {
-		m.identity = st
+	// Refresh the installed identity only when signing replaced the running version's
+	// own undrifted file; preserve drift detection for externally deployed builds.
+	if refreshIdentity {
+		m.identity = signedID
 	}
 	return "sha256 " + newSum, nil
+}
+
+func shouldRefreshSignedIdentity(runningID, beforeID os.FileInfo, beforeErr error, signedVersion, runningVersion string, signedID os.FileInfo, signedIDErr error) bool {
+	return beforeErr == nil &&
+		signedIDErr == nil &&
+		runningID != nil &&
+		beforeID != nil &&
+		signedID != nil &&
+		signedVersion != "" &&
+		signedVersion == runningVersion &&
+		os.SameFile(runningID, beforeID)
+}
+
+// prepareReplacement keeps the upload retryable. HiShell requires a signature
+// even for node-update-check. Verify the download before signing a private
+// copy and use that copy's digest for confirmation and rollback.
+func (m *Manager) prepareReplacement(ctx context.Context, u *upload, path string) (Check, string, string, error) {
+	if !osproc.IsHarmonyOS() {
+		check, err := validateReplacement(ctx, path, u.Spec, m.requireResidentHandover, m.requireRuntimePackages)
+		if err != nil {
+			return Check{}, "", "", err
+		}
+		stage, sum := m.signedStage(ctx, u, path)
+		return check, stage, sum, nil
+	}
+	return m.prepareHarmonyReplacement(ctx, u, path, osproc.SignHarmonyBinary)
+}
+
+func (m *Manager) prepareHarmonyReplacement(ctx context.Context, u *upload, path string, sign func(context.Context, string) error) (Check, string, string, error) {
+	var check Check
+	var sum string
+	stage, err := m.stageCopy(path, func(stage string) error {
+		if err := verifyUpload(ctx, stage, u.Spec); err != nil {
+			return err
+		}
+		if err := sign(ctx, stage); err != nil {
+			return err
+		}
+		var err error
+		check, err = selfCheck(ctx, stage, u.Spec, m.requireResidentHandover, m.requireRuntimePackages)
+		if err == nil {
+			sum, err = fileHash(stage)
+		}
+		return err
+	})
+	return check, stage, sum, err
 }
 
 // signedCopy copies src to a new staged file beside the program, signs it (ad hoc under the identifier with adhoc) and
 // has check run it. A copy: what codesign rewrites is a file nothing has run yet, and the file src stays as it was;
 // named like an upload, so one a crash leaves is swept with stale uploads. Removed when a step fails.
 func (m *Manager) signedCopy(ctx context.Context, src string, adhoc bool, check func(string) error) (string, error) {
+	return m.stageCopy(src, func(path string) error {
+		sign := m.signer.Sign
+		if adhoc {
+			sign = m.signer.AdHoc
+		}
+		if err := sign(ctx, path); err != nil {
+			return err
+		}
+		return check(path)
+	})
+}
+
+func (m *Manager) stageCopy(src string, prepare func(string) error) (string, error) {
 	f, err := os.CreateTemp(filepath.Dir(m.exe), ".node-update-stage-*")
 	if err != nil {
 		return "", err
@@ -134,14 +207,7 @@ func (m *Manager) signedCopy(ctx context.Context, src string, adhoc bool, check 
 		err = os.Chmod(path, 0o755)
 	}
 	if err == nil {
-		if adhoc {
-			err = m.signer.AdHoc(ctx, path)
-		} else {
-			err = m.signer.Sign(ctx, path)
-		}
-	}
-	if err == nil {
-		err = check(path)
+		err = prepare(path)
 	}
 	if err != nil {
 		_ = os.Remove(path)

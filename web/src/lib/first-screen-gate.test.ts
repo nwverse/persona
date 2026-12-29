@@ -206,3 +206,77 @@ it.each([false, true])("releases the sidebar at its absolute cap and the rest ca
   expect(catalogReady).toHaveBeenCalledOnce();
   expect(vi.getTimerCount()).toBe(0);
 });
+
+it("uses one post-hello sidebar read when hello beats the first messages", async () => {
+  const gate = await import("./first-screen-gate");
+  const read = vi.fn(async () => {});
+  const hello = gate.startupSidebarRead(() => true, read);
+  const done = hello();
+  expect(read).not.toHaveBeenCalled();
+  gate.openFirstScreenGate();
+  await done;
+  expect(read).toHaveBeenCalledTimes(1);
+});
+
+it("reconciles a late hello and ignores a replaced credential", async () => {
+  const gate = await import("./first-screen-gate");
+  const read = vi.fn(async () => {});
+  const hello = gate.startupSidebarRead(() => true, read);
+  const stale = gate.startupSidebarRead(() => false, read);
+  gate.openFirstScreenGate();
+  await gate.afterFirstMessages();
+  expect(read).toHaveBeenCalledTimes(1);
+  await hello();
+  await stale();
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
+it("keeps automatic discovery behind the first sidebar read, including an early hello", async () => {
+  const gate = await import("./first-screen-gate");
+  const launch = vi.fn();
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  const ready = gate.afterStartupSidebar().then(launch);
+  const hello = gate.startupSidebarRead(() => true, () => pending);
+  const done = hello();
+  gate.openFirstScreenGate();
+  await vi.advanceTimersByTimeAsync(100);
+  expect(launch).not.toHaveBeenCalled();
+  finish();
+  await Promise.all([done, ready]);
+  expect(launch).toHaveBeenCalledOnce();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("releases discovery on failure and caps a slow speculative sidebar read", async () => {
+  for (const stuck of [false, true]) {
+    vi.resetModules();
+    const gate = await import("./first-screen-gate");
+    const launch = vi.fn();
+    gate.startupSidebarRead(() => true, () => stuck ? new Promise(() => {}) : Promise.reject(new Error("offline")));
+    void gate.afterStartupSidebar().then(launch);
+    gate.openFirstScreenGate();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(launch).toHaveBeenCalledTimes(stuck ? 0 : 1);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(launch).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  }
+});
+
+it("cancels deferred work on unmount and never waits for a stale owner", async () => {
+  const gate = await import("./first-screen-gate");
+  const launch = vi.fn();
+  const read = vi.fn(async () => {});
+  gate.openFirstScreenGateForRoute({ name: "persona" } as Route);
+  gate.startupSidebarRead(() => false, read);
+  const cancel = gate.whenStartupSidebar(launch);
+  gate.openFirstScreenGate();
+  cancel();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(read).not.toHaveBeenCalled();
+  expect(launch).not.toHaveBeenCalled();
+  expect(vi.getTimerCount()).toBe(0);
+  gate.whenStartupSidebar(launch);
+  expect(launch).toHaveBeenCalledOnce();
+});

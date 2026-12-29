@@ -10,6 +10,9 @@ import { closePanel } from "../../lib/panel";
 import { refresh } from "../../lib/store";
 import { loadMarkdown } from "../../ui/MarkdownOnDemand";
 import { SentLine, sentPreview } from "./Sent";
+import en from "../../i18n/locales/en/assistant-tasks.json";
+import ja from "../../i18n/locales/ja/assistant-tasks.json";
+import zh from "../../i18n/locales/zh-Hans/assistant-tasks.json";
 import { FeedLineView } from "./Tasks";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -58,6 +61,17 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+// The line is one row, cut off at its end. A long title used to take the words after it along, and "Stopped “…" read as if
+// the work had been stopped.
+it.each([["en", en], ["zh-Hans", zh], ["ja", ja]])("says what was done before the task's name (%s)", (_lang, words) => {
+  for (const key of ["sent_interrupting", "said_to_interrupting"] as const) expect(words[key]).toMatch(/^[^{]+\{title\}["”」]$/);
+});
+
+it("marks a message that cut in as one that was sent, not as a stop", () => {
+  const icon = (item: FeedItem) => renderToStaticMarkup(<SentLine item={item} title={TODO.title} />).match(/<svg.*?<\/svg>/)![0];
+  expect(icon(FEED[2]!)).toBe(icon(FEED[1]!));
+});
+
 describe("Persona's messages to agents (#1542)", () => {
   it("are a folded line, not the user's bubble; the user's own word stays one", () => {
     const say = (body: Record<string, unknown>) =>
@@ -72,7 +86,7 @@ describe("Persona's messages to agents (#1542)", () => {
     expect(user).not.toContain("sent-line");
     expect(user).toContain("items-end");
     expect(user).toContain("对「");
-    expect(say({ text: "先停", from: "assistant", interrupted: true })).toContain("已中断「");
+    expect(say({ text: "先停", from: "assistant", interrupted: true })).toContain("已打断并发给「");
   });
 
   it("opens to the whole text with Copy", async () => {

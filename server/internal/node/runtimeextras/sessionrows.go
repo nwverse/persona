@@ -373,6 +373,7 @@ func ApplyRuntimeRowCapabilities(s *proto.Session, rt, agent, cursorAgent, paseo
 		return &sharedFalseBool
 	}
 	agy := agent == agyAgentID && s.Agent == agyAgentID && !daemon
+	localAgy := agy && !remoteAgent && rt != AgyDesktopRuntimeID && rt != "desktop-agy" && rt != "agy-remote"
 	rowCaps := proto.SessionCapabilities{
 		Read:              true,
 		Send:              canSend,
@@ -392,11 +393,14 @@ func ApplyRuntimeRowCapabilities(s *proto.Session, rt, agent, cursorAgent, paseo
 		QueueSendNow:      capBool(queueSendNow && !sub && keeps(own.QueueSendNow)),
 		Model:             capBool(model),
 		ModelQueue:        model && own.ModelQueue,
-		IdleCompactIfFull: own.IdleCompactIfFull && agy && rt == agyAgentID && !remoteAgent && canSend &&
+		IdleCompactIfFull: own.IdleCompactIfFull && localAgy && canSend &&
 			!sub && s.PaneID == "" && !s.Archived && !s.Starting &&
 			(s.Status == proto.StatusIdle || s.Status == proto.StatusDone),
 		PermissionModes: permissionModes,
 		StopCause:       own.StopCause,
+	}
+	if localAgy && canSend && !sub && !s.Archived && !s.Starting && len(own.RestartInputHash) == 64 {
+		rowCaps.RestartInputHash = own.RestartInputHash
 	}
 	if own.StopCause != "" {
 		setStopCause(s.SessionID, own.StopCause)
@@ -456,6 +460,7 @@ func NormalizeRuntimeRows(list []proto.Session, panes map[string]string, prevUpd
 			continue
 		}
 		seen[s.SessionID] = true
+		s.SetRestartGone(false) // only node restart classification may attest RestartGone
 		if (s.Status == proto.StatusWorking || s.Status == proto.StatusIdle || s.Status == proto.StatusDone) &&
 			(s.State == proto.StateNeedsYou || s.PendingInteractions > 0) {
 			s.Status = proto.StatusBlocked
@@ -654,7 +659,7 @@ func ResolveAskCardIdentity(ix *proto.Interaction, helloAgent, helloName, runtim
 func SanitizeAskInteraction(ix proto.Interaction, isAssistantSession bool, sessionCwd, execCwd string) proto.Interaction {
 	ix.MachineID, ix.Screen, ix.Dialog, ix.Secret, ix.OutwardWrite, ix.DecisionClass, ix.EditableText, ix.SenderOptions, ix.DefaultSender = "", "", nil, false, false, "", "", nil, ""
 	ix.LintReport, ix.DraftSHA256 = nil, ""
-	ix.GatedCommand, ix.ReadOnlyCommand, ix.ReadPathsUnconfirmed, ix.MessagePreview = nil, false, false, nil
+	ix.GatedCommand, ix.ReadOnlyCommand, ix.ReadPathsUnconfirmed, ix.MessagePreview, ix.RequiresReview = nil, false, false, nil, false
 	ix.LoopPathsVerified, ix.WorkspaceWriteVerified, ix.ReadPathsVerified, ix.ExternalReadVerified = false, false, false, false
 	ix.PlanSelfEntered = false
 	ix.ContextView = nil
@@ -671,15 +676,73 @@ func SanitizeAskInteraction(ix proto.Interaction, isAssistantSession bool, sessi
 	return ix
 }
 
+// defaultTabPlaceholder matches unnamed placeholder tab labels (such as "persona", "persona-2", "agent-1", or pure
+// numbers) that older managers may still send in both tab_name and title on session.start.
+var defaultTabPlaceholder = lazyre.New(`^(persona(-\d+)?|\d+|agent-\d+)?$`)
+
+// legacyLocalTabSlug matches the lowercase ASCII kebab slug shape emitted by titlelang.LocalTabName / TabSlug
+// (1-24 ASCII lowercase letters/digits with single inner hyphens, containing at least one 3+ ASCII-letter word).
+// Older managers send that slug in both tab_name and title without title_placeholder for unlinked starts.
+var (
+	legacyLocalTabSlugShape = lazyre.New(`^[a-z0-9]+(-[a-z0-9]+)*$`)
+	legacyLocalTabSlugWord  = lazyre.New(`(?:^|-)[a-z]{3,}(?:-|$)`)
+)
+
+// isLegacyLocalTabPlaceholder reports whether s could have been produced as a local placeholder by an N-1 manager's
+// titlelang.LocalTabName or default tab label fallback.
+func isLegacyLocalTabPlaceholder(s string) bool {
+	if defaultTabPlaceholder.MatchString(s) {
+		return true
+	}
+	return len(s) <= 24 && legacyLocalTabSlugShape.MatchString(s) && legacyLocalTabSlugWord.MatchString(s)
+}
+
+// ExplicitRuntimeTitle returns the caller-supplied title to forward to a runtime on session.start, or "" when no
+// explicit title was given (including when title carries only a placeholder tab label).
+//
+// Rolling-upgrade contract for placeholder:
+//   - *placeholder == true: explicit placeholder from a new manager -> drop ("").
+//   - *placeholder == false: explicit title from a new manager -> preserve even if it matches tab_name or slug shape.
+//   - placeholder == nil: N-1 manager or caller that does not send title_placeholder -> when title equals tab_name and
+//     matches a default tab placeholder or a legacy LocalTabName ASCII slug, treat it as a placeholder so runtimes keep
+//     automatic naming.
+func ExplicitRuntimeTitle(title, tab *string, placeholder *bool) string {
+	if title == nil {
+		return ""
+	}
+	trimmed := strings.TrimSpace(*title)
+	if trimmed == "" {
+		return ""
+	}
+	if placeholder != nil {
+		if *placeholder {
+			return ""
+		}
+		return trimmed
+	}
+	if trimmed == strings.TrimSpace(DerefString(tab)) && isLegacyLocalTabPlaceholder(trimmed) {
+		return ""
+	}
+	return trimmed
+}
+
+// DerefString returns *s, or "" when s is nil.
+func DerefString(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
 // BuildRuntimeStartParams assembles the generic session.start parameters, omitting empty optional fields.
-func BuildRuntimeStartParams(cwd, prompt, launcher, model, permissionMode, effort, workspaceID, resume,
+func BuildRuntimeStartParams(cwd, prompt, launcher, model, permissionMode, effort, title, workspaceID, resume,
 	sessionID, agentType, clientMsgID string, images []proto.Image,
 	shell, openElsewhere, deferMCP, enforceRO bool,
 ) map[string]any {
 	params := map[string]any{"cwd": cwd, "prompt": prompt}
 	for k, v := range map[string]string{
 		"launcher": launcher, "model": model, "permission_mode": permissionMode,
-		"effort": effort, "workspace_id": workspaceID, "resume": resume,
+		"effort": effort, "title": title, "workspace_id": workspaceID, "resume": resume,
 		"session_id": sessionID, "agent_type": agentType, "client_msg_id": clientMsgID,
 	} {
 		if v != "" {
@@ -951,4 +1014,52 @@ func CommandGateOutcomeResolution(
 		return CommandGateDenyResolution(pending, dismiss, userDenied, approvalID, reasonCode, reason, userNote, writeBoundaryReason), true
 	}
 	return CommandGateBypassDecision(continueApprovalID, isInbox, nonGuest, nodeMode, rowMode, requestMode)
+}
+
+// Independent-turn evidence is part of the runtime session-row projection.
+type observedTurns map[string]int
+
+// IndependentTurns captures evidence before normalization compacts the list in place.
+// Only a local runtime supporting a native probe can make this assertion.
+func IndependentTurns(list []proto.Session, eligible bool) observedTurns {
+	if !eligible {
+		return nil
+	}
+	var ids observedTurns
+	for i := range list {
+		s := &list[i]
+		if s.Capabilities != nil && s.Capabilities.IndependentTurn && s.Status == proto.StatusWorking &&
+			!s.StartedByPersona && !s.Assistant && s.SessionID != "" {
+			if ids == nil {
+				ids = make(observedTurns)
+			}
+			ids[s.SessionID] = 0
+		}
+	}
+	// Never let a duplicate id transfer evidence to a different row.
+	if len(ids) > 0 {
+		for i := range list {
+			id := list[i].SessionID
+			if _, ok := ids[id]; ok {
+				ids[id]++
+			}
+		}
+	}
+	return ids
+}
+
+// Apply restores evidence to the normalized rows without mutating shared capabilities.
+func (ids observedTurns) Apply(out *[]proto.Session) {
+	if len(ids) == 0 {
+		return
+	}
+	rows := *out
+	for i := range rows {
+		s := &rows[i]
+		if ids[s.SessionID] == 1 && s.Capabilities != nil && s.Status == proto.StatusWorking && !s.StartedByPersona && !s.Assistant {
+			caps := *s.Capabilities
+			caps.IndependentTurn = true
+			s.Capabilities = &caps
+		}
+	}
 }

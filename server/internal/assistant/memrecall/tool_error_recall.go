@@ -2,10 +2,12 @@ package memrecall
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -41,7 +43,10 @@ func NewToolErrorInput(enabled bool, sessionID wire.MemoryBriefSessionID, toolSc
 	}
 }
 
-func (in ToolErrorInput) WithProjects(v []string) ToolErrorInput     { in.projects = v; return in }
+func (in ToolErrorInput) WithProjects(v []string) ToolErrorInput {
+	in.projects = slices.Clone(v)
+	return in
+}
 func (in ToolErrorInput) WithTimeout(v time.Duration) ToolErrorInput { in.timeout = v; return in }
 
 // ExecuteToolErrorRecall invokes O(1) memory.recall(trigger="tool_error"),
@@ -57,22 +62,32 @@ func ExecuteToolErrorRecall(
 	if !in.enabled || caller == nil {
 		return assistantwire.ToolErrorRecallReply{}
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	session := strings.TrimSpace(string(in.sessionID))
 	scope := strings.TrimSpace(in.toolScope)
 	sig := strings.TrimSpace(in.errorSig)
 	if session == "" || scope == "" || sig == "" {
 		return assistantwire.ToolErrorRecallReply{}
 	}
-	ownership := in.ownership.withProjects(in.projects)
+	projects := MergeRecallProjects(in.projects, "")
+	ownership := in.ownership.withProjects(projects)
 	domain, ok := ResolveRecallDomainFor(ownership)
 	if !ok {
 		return assistantwire.ToolErrorRecallReply{}
 	}
+	callerScene := ResolveCallerScene(ownership)
+	authTiers := sceneuse.NormalizeAuthorizedTiers(callerScene, ownership.authorizedTiers)
 	isPrivate := IsOwnerPrivateSpace(ownership)
 
 	timeout := ToolErrorRecallTimeout
 	if in.timeout > 0 {
 		timeout = in.timeout
+	}
+	budgetMS := int(timeout / time.Millisecond)
+	if budgetMS < 1 {
+		budgetMS = 1
 	}
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -84,12 +99,14 @@ func ExecuteToolErrorRecall(
 		Domain:              domain,
 		Space:               strings.TrimSpace(in.ownership.space),
 		IsOwnerPrivateSpace: isPrivate,
-		Projects:            in.projects,
+		CallerScene:         callerScene,
+		AuthorizedTiers:     authTiers,
+		Projects:            projects,
 		ToolScopes:          []string{scope},
 		ErrorSig:            sig,
 		ExcludeIds:          excludeIDs,
 		MaxBytes:            ToolErrorAntidoteMaxBytes,
-		BudgetMs:            int(timeout / time.Millisecond),
+		BudgetMs:            budgetMS,
 	}
 
 	res, err := caller.MemoryRecall(callCtx, "", params)
@@ -97,7 +114,7 @@ func ExecuteToolErrorRecall(
 		return assistantwire.ToolErrorRecallReply{}
 	}
 	for _, it := range res.Items {
-		if !recallItemAllowed(it, isPrivate) {
+		if !recallItemAllowedForScene(it, callerScene, string(domain), authTiers) {
 			continue
 		}
 		antidote := collapseSingleLine(it.DoInstead)
@@ -108,7 +125,7 @@ func ExecuteToolErrorRecall(
 		if antidote == "" {
 			continue
 		}
-		itemID := it.ID
+		itemID := wire.MemoryRecallItemID(strings.TrimSpace(string(it.ID)))
 		if itemID == "" {
 			itemID = wire.MemoryRecallItemID(scope + ":" + sig)
 		}

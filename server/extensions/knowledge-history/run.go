@@ -102,8 +102,8 @@ func (d *historyDriver) step(ctx context.Context, work *historyWork, anchors *hi
 
 var errCheckpointOwner = errors.New("history: checkpoint belongs to another conversation")
 
-func (d *historyDriver) matchesCheckpoint(st history.HistoryState, chat planChat) bool {
-	return st.Source == chat.FiledAs && (st.Connector == "" || st.Connector == d.source) && (st.SourceID == "" || string(st.SourceID) == chat.ID)
+func matchesCheckpoint(source string, st history.HistoryState, chat planChat) bool {
+	return st.Source == chat.FiledAs && (st.Connector == "" || st.Connector == source) && (st.SourceID == "" || string(st.SourceID) == chat.ID)
 }
 
 // loadState is the chat's state for what it reads now: a new one when there is none, or when the selection reads more
@@ -121,7 +121,7 @@ func (d *historyDriver) loadCheckpoint(e Assets, w historyWork) (history.History
 	if err != nil {
 		return history.HistoryState{}, false, err
 	}
-	if ok && !d.matchesCheckpoint(st, w.chat) {
+	if ok && !matchesCheckpoint(d.source, st, w.chat) {
 		return history.HistoryState{}, false, errCheckpointOwner
 	}
 	interrupted := ok && historyInterrupted(st)
@@ -151,7 +151,7 @@ func (d *historyDriver) saveState(ctx context.Context, e Assets, w historyWork, 
 	if err := e.PutHistoryState(w.id, *st); err != nil {
 		return failed(ctx, "state_save_failed", err)
 	}
-	d.recordChatProgress(w.chat.FiledAs, w.chat.ID, *st)
+	recordChatProgress(d.data, d.source, d.key, w.chat.FiledAs, w.chat.ID, *st)
 	return nil
 }
 
@@ -225,12 +225,13 @@ func (d *historyDriver) pick(w historyWork, mineSpan, mentionSpan int, mentionPr
 	if w.need.Mine || whole && mineSpan > 0 {
 		f.Anchor = historyMine
 	}
+	allowMentions := !(w.chat.Bot && w.need.IgnoreBotSenders)
 	switch {
-	case w.need.Mentions && !whole && mentionSpan == 0:
+	case w.need.Mentions && allowMentions && !whole && mentionSpan == 0:
 		// Mention anchors without a context window: the mentioned message alone, kept by Keep (the filter tells no
 		// near callback for it, so WriteHistory judges it by its own facts through the same selection predicate).
 		f.Keep = mentionPred
-	case mentionSpan > 0 && (w.need.Mentions || whole):
+	case mentionSpan > 0 && allowMentions && (w.need.Mentions || whole):
 		// Mention anchors with their own ±context window, as first-class window anchors.
 		f.MentionAnchor = mentionPred
 		f.MentionSpan = mentionSpan
@@ -398,7 +399,7 @@ func (d *historyDriver) answered(ctx context.Context, e Assets, w historyWork, s
 	if c.err != nil && ctx.Err() != nil {
 		return true, false, ctx.Err()
 	}
-	if c.err == errPageRescheduled {
+	if errors.Is(c.err, errPageRescheduled) {
 		return true, false, d.after(ctx, c)
 	}
 	if _, halted := c.err.(*Halt); halted {
@@ -589,6 +590,7 @@ func (d *historyDriver) write(ctx context.Context, e Assets, w historyWork, msgs
 	added, err := e.WriteHistory(ctx, d.read(w), msgs, opt)
 	writeOK = err == nil
 	if errors.Is(err, history.ErrHistoryNotApproved) || errors.Is(err, errPageRescheduled) {
+		d.halted = nil
 		return 0, halt(false, "not_approved")
 	}
 	if errors.Is(err, history.ErrDownloadAborted) {
@@ -598,6 +600,7 @@ func (d *historyDriver) write(ctx context.Context, e Assets, w historyWork, msgs
 		return 0, halt(false, "image_aborted")
 	}
 	if err != nil {
+		d.halted = nil
 		return added, failed(ctx, "write_failed", err)
 	}
 	return added, nil
@@ -722,6 +725,9 @@ func (d *historyDriver) download(ctx context.Context, w historyWork, page *media
 				return abort(err)
 			}
 			if c.err != nil {
+				if ctx.Err() != nil {
+					return abort(ctx.Err())
+				}
 				o, code := c.Classify()
 				switch {
 				case c.stop != nil:
@@ -730,6 +736,9 @@ func (d *historyDriver) download(ctx context.Context, w historyWork, page *media
 					return abort(HaltWhy(true, c.stopWhy(code)))
 				case o == historyPauseIt:
 					if err := d.pause(ctx, d.pauseWait(code), pauseFor(code)); err != nil {
+						return abort(err)
+					}
+					if err := d.after(ctx, c); err != nil {
 						return abort(err)
 					}
 					continue // the same image again
@@ -745,7 +754,7 @@ func (d *historyDriver) download(ctx context.Context, w historyWork, page *media
 				// Persist the fetched bytes before the page write can abort on a later image: the resume (or a
 				// restarted driver) reuses them via the staging cache instead of re-reading the source (#26616).
 				if stageErr := storeMediaStaging(d.data, filing, w.chat.ID, ref, m, d.now()); stageErr != nil {
-					d.logf("kbhistory: stage media %s: %v", ref, stageErr)
+					d.logf("kbhistory: stage media for %s: %s", historyHash(d.key, filing, w.chat.ID), errClass(stageErr))
 				}
 			}
 			if err := d.after(ctx, c); err != nil {

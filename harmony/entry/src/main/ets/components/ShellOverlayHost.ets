@@ -32,6 +32,10 @@ import type { FoldOverlayClearance } from '../core/FoldPostureStress';
 import { ShellBannerMetrics, shellBannerMetrics } from '../models/ShellBannerMetrics';
 import { ShortcutCheatSheetHud } from './ShortcutCheatSheetHud';
 import { UrgentCallScreen } from './UrgentCallScreen';
+import { PhoneChatsController } from '../models/PhoneChatsController';
+import type { PhoneBarCard } from '../core/PhoneChats';
+import { ConversationGroupActions } from '../models/AllChatActions';
+import { SidebarTaskHistory } from '../models/AssistantRecentChats';
 import type { AgentConsoleTab } from '../core/NativeTemplates';
 
 @ComponentV2
@@ -52,7 +56,28 @@ export struct ShellOverlayHost {
   @Param hideHubCompatBanner: boolean = false;
   @Param consoleMainBadge: number = 0;
   @Param consoleAgentsBadge: number = 0;
+  @Param phoneChatsController: PhoneChatsController | undefined = undefined;
+  @Param phoneChatsTaskHistory: SidebarTaskHistory | undefined = undefined;
+  @Param phoneChatsGroupActions: ConversationGroupActions | undefined = undefined;
+  @Param phoneChatsActive: boolean = false;
+  @Param phoneChatsShowBar: boolean = false;
+  @Param phoneChatsShowHistory: boolean = false;
+  @Param phoneChatsHistoryProgress: number = 0;
+  @Param phoneChatsActiveChoiceId: string = 'assistant';
+  @Param phoneChatsSelectedKey: string = '';
+  @Param phoneChatsBottomRoomVp: number = 0;
   @Event onSelectConsoleTab: (tab: AgentConsoleTab) => void = () => {};
+  @Event onPhoneChatsSelectTab: (card: PhoneBarCard) => void = () => {};
+  @Event onPhoneChatsBeginDragFromBar: (card: PhoneBarCard) => void = () => {};
+  @Event onPhoneChatsUnpinQuick: (card: PhoneBarCard) => void = () => {};
+  @Event onPhoneChatsOpenHistory: () => void = () => {};
+  @Event onPhoneChatsCloseHistory: () => void = () => {};
+  @Event onPhoneChatsOpenChat: (row: ResourceRow) => void = () => {};
+  @Event onPhoneChatsOpenMain: () => void = () => {};
+  @Event onPhoneChatsNewChat: () => void = () => {};
+  @Event onPhoneChatsOpenSettings: () => void = () => {};
+  @Event onPhoneChatsOpenAllChats: () => void = () => {};
+  @Event onPhoneChatsConfirmEdit: () => void = () => {};
   @Event onClipboardSend: () => void = () => {};
   @Event onClipboardInsert: () => void = () => {};
   @Event onRestorePip: (row: ResourceRow) => void = () => {};
@@ -231,7 +256,30 @@ export struct ShellOverlayHost {
     this.model.dismissHubCompatNotice();
   }
 
+  @Builder private hubCompatMessage(appTooOld: boolean) {
+    Text(this.model.hubCompatDetail || tr(appTooOld ? 'hub_compat_app_too_old' : 'hub_compat_hub_too_old'))
+      .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+      .minFontScale(Tokens.typeMinScale('secondary'))
+      .maxFontScale(Tokens.typeMaxScale('secondary'))
+      .fontColor(Colors.ink)
+      .width('100%')
+      .id('shell.hub_compat.message')
+  }
+
+  @Builder private hubCompatRecheckButton() {
+    Button(tr('hub_compat_recheck'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+      .constraintSize({ minHeight: Tokens.controlBar })
+      .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+      .minFontScale(Tokens.typeMinScale('label'))
+      .maxFontScale(Tokens.typeMaxScale('label'))
+      .fontColor(Colors.link)
+      .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+      .onClick(() => this.retry())
+      .id('shell.hub_compat.recheck')
+  }
+
   @Builder private hubCompatBanner() {
+    Column() {
     if (this.model.hubCompat === 'appTooOld') {
       Column({ space: Tokens.spaceXs }) {
         Row({ space: Tokens.spaceS }) {
@@ -252,13 +300,7 @@ export struct ShellOverlayHost {
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
-        Text(this.model.hubCompatDetail || tr('hub_compat_app_too_old'))
-          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('secondary'))
-          .maxFontScale(Tokens.typeMaxScale('secondary'))
-          .fontColor(Colors.ink)
-          .width('100%')
-          .id('shell.hub_compat.message')
+        this.hubCompatMessage(true)
         Text(tr('hub_compat_app_too_old_guidance'))
           .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('caption'))
@@ -276,15 +318,7 @@ export struct ShellOverlayHost {
             .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
             .onClick(() => this.recover())
             .id('shell.hub_compat.guide')
-          Button(tr('hub_compat_recheck'), { buttonStyle: ButtonStyleMode.TEXTUAL })
-            .constraintSize({ minHeight: Tokens.controlBar })
-            .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('label'))
-            .maxFontScale(Tokens.typeMaxScale('label'))
-            .fontColor(Colors.link)
-            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-            .onClick(() => this.retry())
-            .id('shell.hub_compat.recheck')
+          this.hubCompatRecheckButton()
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
@@ -296,7 +330,6 @@ export struct ShellOverlayHost {
       .borderRadius(Tokens.radiusCard)
       .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.danger, radius: Tokens.radiusCard })
       .shadow(PhoneStyle.floatingElevation(this.environment.dark))
-      .id('shell.hub_compat.banner')
     } else {
       Column({ space: Tokens.spaceXxs }) {
         Row({ space: Tokens.spaceS }) {
@@ -304,13 +337,9 @@ export struct ShellOverlayHost {
             .fontSize('15vp')
             .fontColor([Colors.working])
             .accessibilityLevel('no')
-          Text(this.model.hubCompatDetail || tr('hub_compat_hub_too_old'))
-            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('secondary'))
-            .maxFontScale(Tokens.typeMaxScale('secondary'))
-            .fontColor(Colors.ink)
-            .layoutWeight(1)
-            .id('shell.hub_compat.message')
+          Row() {
+            this.hubCompatMessage(false)
+          }.layoutWeight(1)
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
@@ -324,15 +353,7 @@ export struct ShellOverlayHost {
             .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
             .onClick(() => this.openSettings())
             .id('shell.hub_compat.update')
-          Button(tr('hub_compat_recheck'), { buttonStyle: ButtonStyleMode.TEXTUAL })
-            .constraintSize({ minHeight: Tokens.controlBar })
-            .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('label'))
-            .maxFontScale(Tokens.typeMaxScale('label'))
-            .fontColor(Colors.link)
-            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-            .onClick(() => this.retry())
-            .id('shell.hub_compat.recheck')
+          this.hubCompatRecheckButton()
           Button(tr('hub_compat_dismiss'), { buttonStyle: ButtonStyleMode.TEXTUAL })
             .constraintSize({ minHeight: Tokens.controlBar })
             .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
@@ -353,8 +374,8 @@ export struct ShellOverlayHost {
       .borderRadius(Tokens.radiusCard)
       .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.working, radius: Tokens.radiusCard })
       .shadow(PhoneStyle.floatingElevation(this.environment.dark))
-      .id('shell.hub_compat.banner')
     }
+    }.width('100%').id('shell.hub_compat.banner')
   }
 
   build() {
@@ -384,7 +405,31 @@ export struct ShellOverlayHost {
           consoleSection: this.model.section,
           consoleMainBadge: this.consoleMainBadge,
           consoleAgentsBadge: this.consoleAgentsBadge,
-          onSelectConsoleTab: (tab: AgentConsoleTab) => this.onSelectConsoleTab(tab)
+          onSelectConsoleTab: (tab: AgentConsoleTab) => this.onSelectConsoleTab(tab),
+          phoneChatsModel: this.model,
+          phoneChatsLook: this.look,
+          phoneChatsController: this.phoneChatsController,
+          phoneChatsTaskHistory: this.phoneChatsTaskHistory,
+          phoneChatsGroupActions: this.phoneChatsGroupActions,
+          phoneChatsActive: this.phoneChatsActive,
+          phoneChatsShowBar: this.phoneChatsShowBar,
+          phoneChatsShowHistory: this.phoneChatsShowHistory,
+          phoneChatsHistoryProgress: this.phoneChatsHistoryProgress,
+          phoneChatsActiveChoiceId: this.phoneChatsActiveChoiceId,
+          phoneChatsSelectedKey: this.phoneChatsSelectedKey,
+          phoneChatsBottomRoomVp: this.phoneChatsBottomRoomVp,
+          phoneChatsCompactInset: this.compactNavInset,
+          onPhoneChatsSelectTab: (card: PhoneBarCard) => this.onPhoneChatsSelectTab(card),
+          onPhoneChatsBeginDragFromBar: (card: PhoneBarCard) => this.onPhoneChatsBeginDragFromBar(card),
+          onPhoneChatsUnpinQuick: (card: PhoneBarCard) => this.onPhoneChatsUnpinQuick(card),
+          onPhoneChatsOpenHistory: () => this.onPhoneChatsOpenHistory(),
+          onPhoneChatsCloseHistory: () => this.onPhoneChatsCloseHistory(),
+          onPhoneChatsOpenChat: (row: ResourceRow) => this.onPhoneChatsOpenChat(row),
+          onPhoneChatsOpenMain: () => this.onPhoneChatsOpenMain(),
+          onPhoneChatsNewChat: () => this.onPhoneChatsNewChat(),
+          onPhoneChatsOpenSettings: () => this.onPhoneChatsOpenSettings(),
+          onPhoneChatsOpenAllChats: () => this.onPhoneChatsOpenAllChats(),
+          onPhoneChatsConfirmEdit: () => this.onPhoneChatsConfirmEdit()
         })
       }
       .width('100%')

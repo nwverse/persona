@@ -236,11 +236,26 @@ export function devicePrefReceiver(setters: DevicePrefSetters, send: (receipt: D
     "device.labs.selection_autofocus": preference(ON_OFF, "off", flagOn1("persona.labs.selection_autofocus", { explicitOff: "0" })),
     "device.labs.direction_outline": preference(ON_OFF, "off", flagOn1("persona.labs.direction_outline")),
     "device.labs.session_insights": preference(ON_OFF, "off", flagOn1("persona.labs.session_insights")),
-    "device.labs.health_workspace": preference(ON_OFF, "off", flagOn1("persona.labs.health_workspace")),
-    "device.labs.health_dashboard": preference(ON_OFF, "off", flagOn1("persona.labs.health_dashboard", {
-      explicitOff: "0",
-      extraEvents: ["persona:health-dashboard"],
-    })),
+    // Withdrawn browser-local Health Labs kept on the wire for A6 rolling-upgrade compatibility (#41609).
+    // Always reports "off" (default "off") without touching localStorage so older hubs/CLIs never receive invalid.
+    "device.labs.health_workspace": (change: unknown): DevicePrefResult => {
+      if (change === undefined) return { status: "ok", value: "off", default: "off" };
+      if (!record(change) || !ON_OFF.some((v) => v === change.before) || !ON_OFF.some((v) => v === change.after)) {
+        return { status: "invalid" };
+      }
+      if (change.before !== "off") return { status: "conflict" };
+      if (change.after === "off") return { status: "ok", value: "off" };
+      return { status: "unconfirmed" };
+    },
+    "device.labs.health_dashboard": (change: unknown): DevicePrefResult => {
+      if (change === undefined) return { status: "ok", value: "off", default: "off" };
+      if (!record(change) || !ON_OFF.some((v) => v === change.before) || !ON_OFF.some((v) => v === change.after)) {
+        return { status: "invalid" };
+      }
+      if (change.before !== "off") return { status: "conflict" };
+      if (change.after === "off") return { status: "ok", value: "off" };
+      return { status: "unconfirmed" };
+    },
 
     // Appearance, layout, and typography local preferences.
     "device.settings_focus_mode": preference(ON_OFF, "off", flagOn1("persona.settings.focus_mode")),
@@ -340,7 +355,7 @@ export function devicePrefReceiver(setters: DevicePrefSetters, send: (receipt: D
     "device.terminal_watch": preference(ON_OFF, "off", flagOn1("persona.terminal.watch")),
     "device.terminal_mouse": preference(["local", "program"] as const, "local", localEnum("persona.terminal.mouse", ["local", "program"] as const, "local")),
     "device.sidebar_terminals": preference(ON_OFF, "off", flagOn1("sidebar.terminals")),
-    "device.sidebar_shell": preference(ON_OFF, "on", flagDefaultOn("sidebar.shell")),
+    "device.sidebar_shell": preference(ON_OFF, "off", flagOn1("sidebar.shell")),
     "device.put_in_terminal": preference(ON_OFF, "on", flagDefaultOn("chat.putInTerminal")),
     "device.agent_details": preference(ON_OFF, "off", flagOn1("agent.details")),
     "device.botmux_transcript_mode": preference(["decode", "all"] as const, "decode", localEnum("persona.agentBotmuxMode", ["decode", "all"] as const, "decode", {

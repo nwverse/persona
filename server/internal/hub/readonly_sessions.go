@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"slices"
 
 	"github.com/coder/websocket"
 
@@ -197,39 +196,6 @@ func (h *Hub) hiddenFromReadOnly(ix proto.Interaction) bool {
 	return h.hiddenFromExtensions(ix)
 }
 
-// readOnlyAllowedSocketEvents is the default-deny allowlist of core WebSocket event types
-// forwarded unchanged to roleReadOnly clients. Event types that require scope, space-session,
-// or private-card filtering are handled explicitly in readOnlySocketFrame; every unlisted
-// event type (including custom third-party extension events and non-core manager broadcasts)
-// is dropped by default.
-var readOnlyAllowedSocketEvents = map[string]bool{
-	// Transport / protocol
-	"hello":            true,
-	"client_hello_ack": true,
-	"pong":             true,
-	"error":            true,
-	"hub_restarting":   true,
-
-	// Shell bootstrap (Group A)
-	"machines":   true,
-	"managers":   true,
-	"endpoints":  true,
-	"navigation": true,
-	"fleet":      true,
-	"desktops":   true,
-
-	// Core views (Group B)
-	"directions":           true,
-	"todos":                true,
-	"inbox":                true,
-	"agents":               true,
-	"agents.prefs":         true,
-	"agents.triage":        true,
-	"mutes":                true,
-	"pins":                 true,
-	"interaction_resolved": true,
-}
-
 // readOnlySocketFrame filters outbound WS frames for roleReadOnly clients using a strict
 // default-deny allowlist before writing to the socket. Returning nil drops the frame completely.
 func (c *client) readOnlySocketFrame(data []byte) []byte {
@@ -241,8 +207,11 @@ func (c *client) readOnlySocketFrame(data []byte) []byte {
 	if json.Unmarshal(frame["type"], &typ) != nil || typ == "" {
 		return nil
 	}
-	if readOnlyAllowedSocketEvents[typ] {
-		return data
+	if allowed, scoped := httpauth.ReadOnlySocketEventAccess(typ, c.scopes); allowed || scoped {
+		if allowed {
+			return data
+		}
+		return nil
 	}
 	switch typ {
 	case "sessions_list":
@@ -258,11 +227,6 @@ func (c *client) readOnlySocketFrame(data []byte) []byte {
 			return nil
 		}
 		return out
-	case "health_intake", "health_items", "health_strength":
-		if !slices.Contains(c.scopes, readOnlyScopeHealth) {
-			return nil
-		}
-		return data
 	case "interaction":
 		var ix proto.Interaction
 		if json.Unmarshal(frame["interaction"], &ix) != nil {

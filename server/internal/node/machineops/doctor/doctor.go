@@ -97,15 +97,14 @@ type options struct {
 	// SessionRoutes reports sessions reachable through more than one Persona-side route on this computer
 	// (session_routes.go, #12604); nil or returning ok=false leaves the session-routes check out.
 	SessionRoutes func(context.Context, i18n.Lang) (Check, bool)
+	// MemoryProtection reports Linux systemd cgroup/OOM memory protection status (read-only); nil omits it.
+	MemoryProtection func(context.Context, i18n.Lang) (Check, bool)
 	// CodexHooks checks async observation hooks in discovered homes and connected app-servers; nil omits it.
 	CodexHooks func(context.Context, i18n.Lang) (Check, bool)
 	// CodexHooksFix repairs Persona's async-only observation hooks in discovered Codex homes; nil skips fixing.
 	CodexHooksFix func(context.Context) (bool, error)
 	// ClaudePlugin returns the check, whether to include it, and whether --fix repaired it; nil omits it.
 	ClaudePlugin func(context.Context, i18n.Lang, bool) (Check, bool, bool)
-	// MCPContracts is the in-node doctor's snapshot of whether the hub announced persona_contracts_v1.
-	// Standalone doctor leaves it nil, accepting either generated mcp.json and using dual registration for repairs.
-	MCPContracts *bool
 	// Fix repairs the Claude plugin and stale or missing generated files, and (outside the node) disables legacy
 	// Antigravity agents and writes ProcessType=Interactive into the LaunchAgent and loads it again.
 	Fix bool
@@ -115,9 +114,7 @@ type options struct {
 	// never imports the node kernel.
 	//
 	// GenerateFiles builds the generated-file set the binary would write.
-	GenerateFiles func(bin, dir string, legacy bool) ([]GeneratedFile, error)
-	// AlternateMCP builds the standalone doctor's other valid mcp.json policy.
-	AlternateMCP func(bin, dir string) (GeneratedFile, error)
+	GenerateFiles func(bin, dir string) ([]GeneratedFile, error)
 	// WriteFiles writes the repair set under dir.
 	WriteFiles func(dir string, files []GeneratedFile) error
 	// ExtensionOwner names the installed extension whose package the hook program belongs to ("" when it is not one).
@@ -271,6 +268,11 @@ func doctorChecks(ctx context.Context, opts Options) Report {
 	}
 	if opts.SessionRoutes != nil {
 		if c, ok := opts.SessionRoutes(ctx, opts.Lang); ok {
+			add(c)
+		}
+	}
+	if opts.MemoryProtection != nil {
+		if c, ok := opts.MemoryProtection(ctx, opts.Lang); ok {
 			add(c)
 		}
 	}

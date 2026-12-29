@@ -18,7 +18,7 @@ try {
   } else {
     await page.route('**/api/v1/**', async route => {
       const headers = await route.request().allHeaders();
-      await route.continue({ headers: { ...headers, 'x-persona-client-protocol': '1' } });
+      await route.continue({ headers: { ...headers, 'x-persona-client-protocol': process.env.DRILL_CLIENT_PROTOCOL } });
     });
     await page.evaluate(token => window.probe.prepare(token), process.env.CUTOVER_DRILL_TOKEN);
     writeFileSync('tab-ready', '');

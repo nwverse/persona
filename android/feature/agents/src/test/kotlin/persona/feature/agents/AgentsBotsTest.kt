@@ -491,44 +491,119 @@ class AgentsBotsTest {
         val waitingBot = bot("Research bot", AgentBotStatus.NeedsYou, needsYou = 1, ask = "Approve?")
         val workingBot = bot("mybot", AgentBotStatus.Working)
         val idleBot = bot("Release bot", AgentBotStatus.Idle)
+        val boxBot = bot("Garden", AgentBotStatus.Working, machine = "box")
         val waitingHome = Session("laptop", "chat-Research bot", title = "Research bot", state = "needs_you", paneId = "herdr:1:1",
+            cwd = "/home/example/bots/research", repoRoot = "/home/example/bots/research", spaceId = "sp-bot",
             bot = SessionBot("b-research", "Research bot", home = true))
         val workingHome = Session("laptop", "chat-mybot", title = "mybot", state = "working", paneId = "herdr:1:2",
+            cwd = "/home/example/bots/mybot", repoRoot = "/home/example/bots/mybot", spaceId = "sp-bot", lastText = "unique-needle",
             bot = SessionBot("b-mybot", "mybot", home = true))
         val idleHome = Session("laptop", "chat-Release bot", title = "Release bot", state = "idle",
+            cwd = "/home/example/site", repoRoot = "/home/example/site", spaceId = "sp-bot",
             bot = SessionBot("b-release", "Release bot", home = true))
-        val ordinaryWorking = Session("laptop", "work-1", title = "Fix login", state = "working", paneId = "herdr:1:3")
-        val ordinaryWaiting = Session("laptop", "ask-1", title = "Approve deploy", state = "needs_you")
-        val hubCounts = persona.core.contracts.api.SessionListCounts(
-            total = 5,
-            state = mapOf("needs_you" to 2, "working" to 2, "idle" to 1),
-            machine = mapOf("laptop" to 5),
-        )
-        val status = kotlinx.coroutines.flow.MutableStateFlow(
-            persona.core.contracts.api.SessionListStatus(paged = true, loaded = true, total = 5, counts = hubCounts, machineCounts = hubCounts),
-        )
-        val sessionsRepo = object : persona.core.contracts.api.SessionsRepository {
-            override val machines = kotlinx.coroutines.flow.MutableStateFlow(listOf(Machine("laptop", "Laptop", online = true)))
-            override val sessions = kotlinx.coroutines.flow.MutableStateFlow(listOf(waitingHome, workingHome, idleHome, ordinaryWorking, ordinaryWaiting))
-            override val listStatus = status
-            override suspend fun refresh() = Unit
+        val boxHome = Session("box", "chat-Garden", title = "Garden", state = "working",
+            cwd = "/home/example/bots/garden", repoRoot = "/home/example/bots/garden", spaceId = "sp-garden",
+            bot = SessionBot("b-garden", "Garden", home = true))
+        val ordinaryWorking = Session("laptop", "work-1", title = "Fix login", state = "working", paneId = "herdr:1:3",
+            cwd = "/home/example/site", repoRoot = "/home/example/site", spaceId = "sp-site")
+        val ordinaryWaiting = Session("laptop", "ask-1", title = "Approve deploy", state = "needs_you",
+            cwd = "/home/example/site", repoRoot = "/home/example/site", spaceId = "sp-site")
+        val ordinaryBg = Session("laptop", "bg-1", title = "Watch build", state = "working", backgroundWaiting = true,
+            cwd = "/home/example/site", repoRoot = "/home/example/site", spaceId = "sp-site")
+        val ordinaryUnread = Session("laptop", "done-1", title = "Tests done", state = "unread",
+            cwd = "/home/example/site", repoRoot = "/home/example/site", spaceId = "sp-site")
+        val ordinaryBox = Session("box", "box-1", title = "Sync assets", state = "idle",
+            cwd = "/home/example/assets", repoRoot = "/home/example/assets", spaceId = "sp-assets")
+        val allHubRows = listOf(ordinaryWorking, ordinaryWaiting, waitingHome, workingHome, idleHome, boxHome, ordinaryBg, ordinaryUnread, ordinaryBox)
+        val allMachines = listOf(Machine("laptop", "Laptop", online = true), Machine("box", "Build server", online = true))
+
+        fun paneSourceOf(s: Session): String = when {
+            s.paneId.isNullOrEmpty() -> "unknown"
+            s.paneId!!.startsWith("botmux:") -> "feishu"
+            else -> "terminal"
         }
-        val deps = agentsDependencies(sessionsRepo.sessions.value, sessionsRepo.machines.value)
-        val model = AgentsViewModel(sessionsRepo, deps.interactions(), deps.connection(), deps.sender(), deps.preferences(),
-            botService = FakeBots(listOf(waitingBot, workingBot, idleBot)), initialBotsShown = true)
+        fun matchesQuery(s: Session, q: String): Boolean =
+            q.isEmpty() || listOfNotNull(s.title, s.cwd, s.lastText).any { it.contains(q, ignoreCase = true) }
+        fun countRows(rows: List<Session>, includeBotHomes: Boolean, revision: String = "rev-1"): persona.core.contracts.api.SessionListCounts {
+            fun raw(items: List<Session>, rev: String): persona.core.contracts.api.SessionListCounts =
+                persona.core.contracts.api.SessionListCounts(
+                    total = items.size,
+                    machine = items.groupingBy { it.machineId }.eachCount(),
+                    project = items.groupingBy { it.repoRoot ?: it.cwd.orEmpty() }.eachCount(),
+                    group = items.groupingBy { it.spaceId.orEmpty() }.eachCount(),
+                    state = items.groupingBy { it.state.orEmpty() }.eachCount(),
+                    paneSource = items.groupingBy(::paneSourceOf).eachCount(),
+                    backgroundWaiting = items.count { it.state == "working" && it.backgroundWaiting },
+                    revision = rev,
+                )
+            val base = raw(rows, revision)
+            if (!includeBotHomes) return base
+            val homes = rows.filter { it.bot?.home == true }
+            return if (homes.isEmpty()) base else base.copy(botHomes = raw(homes, ""))
+        }
+
+        fun makePagedRepo(includeBotHomes: Boolean): persona.core.contracts.api.SessionsRepository {
+            val loadedRows = kotlinx.coroutines.flow.MutableStateFlow(listOf(ordinaryWorking, ordinaryWaiting))
+            val initialCounts = countRows(allHubRows, includeBotHomes)
+            val status = kotlinx.coroutines.flow.MutableStateFlow(
+                persona.core.contracts.api.SessionListStatus(paged = true, loaded = true, hasMore = true, total = allHubRows.size,
+                    counts = initialCounts, machineCounts = initialCounts),
+            )
+            return object : persona.core.contracts.api.SessionsRepository {
+                override val machines = kotlinx.coroutines.flow.MutableStateFlow(allMachines)
+                override val sessions = loadedRows
+                override val listStatus = status
+                override suspend fun refresh() = Unit
+                override suspend fun setListFilter(filter: persona.core.contracts.api.SessionListFilter) {
+                    val scoped = allHubRows.filter { s ->
+                        (filter.machineId == null || s.machineId == filter.machineId) && matchesQuery(s, filter.query)
+                    }
+                    val acrossMachines = allHubRows.filter { s -> matchesQuery(s, filter.query) }
+                    val pageRows = scoped.filter { s -> filter.state == null || s.state == filter.state }
+                    // Simulate a partial loaded window containing only the selected state's rows (never every bot Home Chat).
+                    loadedRows.value = pageRows.take(2)
+                    status.value = persona.core.contracts.api.SessionListStatus(
+                        paged = true, loaded = true, hasMore = pageRows.size > 2, total = pageRows.size,
+                        counts = countRows(scoped, includeBotHomes),
+                        machineCounts = countRows(acrossMachines, includeBotHomes),
+                        filter = filter,
+                    )
+                }
+                override suspend fun listCounts(filter: persona.core.contracts.api.SessionListFilter): persona.core.contracts.api.SessionListCounts {
+                    val matching = allHubRows.filter { s ->
+                        (filter.machineId == null || s.machineId == filter.machineId) &&
+                            (filter.project == null || (s.repoRoot ?: s.cwd) == filter.project) &&
+                            (filter.group == null || s.spaceId == filter.group) &&
+                            (filter.state == null || s.state == filter.state) &&
+                            matchesQuery(s, filter.query)
+                    }
+                    return countRows(matching, includeBotHomes)
+                }
+            }
+        }
+
+        val repo = makePagedRepo(includeBotHomes = true)
+        val deps = agentsDependencies(allHubRows, allMachines)
+        val model = AgentsViewModel(repo, deps.interactions(), deps.connection(), deps.sender(), deps.preferences(),
+            botService = FakeBots(listOf(waitingBot, workingBot, idleBot, boxBot)), initialBotsShown = true)
         models += model
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { model.page.collect {} }
         runCurrent()
 
         val onAll = model.page.value
-        assertEquals(2, onAll.allCount)
-        assertEquals(1, onAll.list.counts[AgentQuickFilter.Working])
+        assertEquals(5, onAll.allCount)
         assertEquals(1, onAll.list.counts[AgentQuickFilter.NeedsYou])
+        assertEquals(1, onAll.list.counts[AgentQuickFilter.Working])
+        assertEquals(1, onAll.list.counts[AgentQuickFilter.BackgroundWaiting])
+        assertEquals(1, onAll.list.counts[AgentQuickFilter.Unread])
         assertEquals(1, onAll.list.counts[AgentQuickFilter.Terminal])
-        assertEquals(2, onAll.machineTotal)
-        assertEquals(mapOf("laptop" to 2), onAll.machineCounts.associate { it.machine.id to it.count })
+        assertEquals(0, onAll.list.counts[AgentQuickFilter.Feishu])
+        assertEquals(5, onAll.machineTotal)
+        assertEquals(mapOf("laptop" to 4, "box" to 1), onAll.machineCounts.associate { it.machine.id to it.count })
+        assertEquals(mapOf(null to 5), onAll.groupCounts)
 
-        for (filter in listOf(AgentQuickFilter.NeedsYou, AgentQuickFilter.Working, AgentQuickFilter.Terminal)) {
+        // Switching across every quick filter reloads a different partial page from the hub; every number stays identical.
+        for (filter in AgentQuickFilter.entries) {
             model.filter(filter)
             runCurrent()
             val page = model.page.value
@@ -536,7 +611,70 @@ class AgentsBotsTest {
             assertEquals("${filter.name}: paged allCount stays equal", onAll.allCount, page.allCount)
             assertEquals("${filter.name}: paged machineTotal stays equal", onAll.machineTotal, page.machineTotal)
             assertEquals("${filter.name}: paged machineCounts stay equal", onAll.machineCounts, page.machineCounts)
+            assertEquals("${filter.name}: paged groupCounts stay equal", onAll.groupCounts, page.groupCounts)
         }
+
+        // Per-group and per-machine hub counts subtract bot_homes (and exclude bot-only folders/spaces from repoCount/spaceCount).
+        model.filter(AgentQuickFilter.All)
+        model.grouping(AgentGrouping.Repo)
+        runCurrent()
+        val siteGroup = model.page.value.list.groups.first { group -> group.rows.any { it.session.repoRoot == "/home/example/site" } }
+        model.countGroup(siteGroup)
+        runCurrent()
+        val countedSite = model.page.value.list.groups.first { it.id == siteGroup.id }
+        assertEquals(4, countedSite.totalCount)
+        assertEquals(0, countedSite.stateCounts?.get(persona.core.contracts.AgentState.Idle))
+
+        val laptopGroup = model.page.value.list.machines.first { it.machine.id == "laptop" }
+        model.countMachine(laptopGroup)
+        runCurrent()
+        val countedLaptop = model.page.value.list.machines.first { it.machine.id == "laptop" }
+        assertEquals(4, countedLaptop.sessionCount)
+        assertEquals(1, countedLaptop.repoCount)
+        assertEquals(1, countedLaptop.spaceCount)
+
+        // Computer filter: box's bot Home Chat is subtracted on box; machine chips stay stable across all computers.
+        model.machine("box")
+        runCurrent()
+        assertEquals(1, model.page.value.allCount)
+        assertEquals(mapOf("laptop" to 4, "box" to 1), model.page.value.machineCounts.associate { it.machine.id to it.count })
+
+        // Name search that leaves every bot out of the Bots section: matching bot Home Chat stays counted.
+        model.machine("")
+        model.query("unique-needle")
+        runCurrent()
+        assertNull(model.page.value.bots)
+        assertEquals(1, model.page.value.allCount)
+        assertEquals(1, model.page.value.list.counts[AgentQuickFilter.Working])
+        assertEquals(1, model.page.value.machineTotal)
+        assertEquals(mapOf("laptop" to 1, "box" to 0), model.page.value.machineCounts.associate { it.machine.id to it.count })
+
+        // Hiding the Bots section restores every bot Home Chat in every count.
+        model.query("")
+        model.setBotsShown(false)
+        runCurrent()
+        assertEquals(9, model.page.value.allCount)
+        assertEquals(2, model.page.value.list.counts[AgentQuickFilter.NeedsYou])
+        assertEquals(3, model.page.value.list.counts[AgentQuickFilter.Working])
+        assertEquals(3, model.page.value.list.counts[AgentQuickFilter.Terminal])
+        assertEquals(9, model.page.value.machineTotal)
+        assertEquals(mapOf("laptop" to 7, "box" to 2), model.page.value.machineCounts.associate { it.machine.id to it.count })
+
+        // Hub without bot_homes: numbers stay the hub's numbers across every filter (no loaded-page scanning).
+        val legacyRepo = makePagedRepo(includeBotHomes = false)
+        val legacyModel = AgentsViewModel(legacyRepo, deps.interactions(), deps.connection(), deps.sender(), deps.preferences(),
+            botService = FakeBots(listOf(waitingBot, workingBot, idleBot, boxBot)), initialBotsShown = true)
+        models += legacyModel
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { legacyModel.page.collect {} }
+        runCurrent()
+        val legacyAll = legacyModel.page.value
+        assertEquals(9, legacyAll.allCount)
+        assertEquals(2, legacyAll.list.counts[AgentQuickFilter.NeedsYou])
+        assertEquals(3, legacyAll.list.counts[AgentQuickFilter.Working])
+        legacyModel.filter(AgentQuickFilter.NeedsYou)
+        runCurrent()
+        assertEquals(legacyAll.list.counts, legacyModel.page.value.list.counts)
+        assertEquals(legacyAll.allCount, legacyModel.page.value.allCount)
     }
 
     @Test fun needsYouRowsAndSidebarExclusionStayEqualAcrossFiltersWhenNonWaitingBotHasPendingCard() = runTest {

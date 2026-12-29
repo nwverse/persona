@@ -100,8 +100,7 @@ func nodeHostsFor(c proto.EngineChoice, botmux bool, logf func(format string, ar
 // setting). Until one of them, botmux is not a host, so a machine turned off never runs botmux at all, not even while
 // the node starts (and no list goes to the hub meanwhile: botmuxPending). Off, botmux is no host: no new `botmux
 // observe`, no `botmux dashboard current` (one observe under way finishes, its answer dropped), and its sessions are
-// out of the next list pushed, within a second; on, they come with the next refresh. A fallback never overrides the
-// hub's word.
+// out of the next list pushed, within a second; on, they come with the next refresh. The hub's word beats a fallback.
 func (n *Node) useBotmux(on, fallback bool) {
 	n.eng.mu.Lock()
 	if n.eng.botmux != nil && (fallback || *n.eng.botmux == on) {
@@ -130,17 +129,9 @@ func (n *Node) useBotmux(on, fallback bool) {
 	}
 	// Its sessions go now, not when the hosts next answer: a refresh nobody answers (herdr not running) keeps the
 	// agents as they were. A refresh still asking botmux drops its answer (refreshHosts), so they do not come back.
-	n.mu.Lock()
-	n.engEpoch++
-	delete(n.hostAgents, host.Botmux)
-	for id, a := range n.agents {
-		if host.ParsePane(a.PaneID).Kind == host.Botmux {
-			delete(n.agents, id)
-			delete(n.onAgentsList, id)
-		}
-	}
-	n.revokeExitedReadonlyReportsLocked()
-	n.mu.Unlock()
+	resolved := n.resolveCodexRows(nil)
+	n.panes.RemoveBotmux(n.sweepingGrants(resolved))
+	n.outsideListGen.Add(1)
 }
 
 // botmuxPending: botmux is installed and the hub has not said yet whether its sessions are listed. No list goes to
@@ -294,13 +285,12 @@ func (n *Node) botmuxCodexHomes() []string {
 
 // botmuxSessionID identifies a BotMux transcript and reports whether its session can be refreshed.
 func (n *Node) botmuxSessionID(sessionID string) (id string, live bool) {
-	n.mu.Lock()
-	agent, listed := n.agents[sessionID]
+	v := n.panes.View()
+	agent, listed := v.AgentOK(sessionID)
 	pane := agent.PaneID
 	if !listed {
-		pane = n.lastPanes[sessionID]
+		pane = v.LastPane(sessionID)
 	}
-	n.mu.Unlock()
 	if ref := host.ParsePane(pane); ref.Kind == host.Botmux {
 		return ref.ID, listed && agent.AgentStatus != proto.StatusOffline
 	}

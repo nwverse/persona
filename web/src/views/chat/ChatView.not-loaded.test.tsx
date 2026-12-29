@@ -24,6 +24,8 @@ const { setToken, READ_TIMEOUT_MS } = await import("../../lib/api");
 const { t } = await import("../../i18n");
 const { ChatView } = await import("../shell/chat/ChatView");
 const { resetStalePullsForTests } = await import("./useTranscript");
+// The load-error notice comes in a chunk app-after-render.ts asks for right after the first render (views/after-paint.tsx).
+await (await import("../after-paint")).preloadAfterPaint();
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const MID = "computer-a";
@@ -134,6 +136,10 @@ async function open(refuse = NOT_LOADED) {
 
 const text = () => host.textContent ?? "";
 const loading = () => text().includes(t("chat-chatview.loading_chat"));
+// #45036 replaces the spinner with the slow-server notice after 5s of a pending first page; both are the same
+// pre-refusal "still waiting for the watch's backlog" state, so either counts as loading for this contract.
+const slowNotice = () => Boolean(host.querySelector('[data-testid="chat-slow-load-notice"], [data-testid="chat-slow-load-empty"]'));
+const waiting = () => loading() || slowNotice();
 const retry = () => [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(t("chat-chatview.retry")));
 
 describe("ChatView: a first page refused as not_loaded", () => {
@@ -163,7 +169,7 @@ describe("ChatView: a first page refused as not_loaded", () => {
     // the hub's own failure for the session, which this page does not read: the wait runs its course
     await act(async () => hub.failBacklog("Paseo could not load this agent."));
     await settle(READ_TIMEOUT_MS - 2_000);
-    expect(loading()).toBe(true);
+    expect(waiting()).toBe(true);
     expect(text()).not.toContain(REFUSAL);
     await settle(1_000);
     expect(text()).toContain(REFUSAL);
@@ -174,7 +180,7 @@ describe("ChatView: a first page refused as not_loaded", () => {
   it("shows the refusal with Retry when nothing comes within a read's time, and the history if it comes later", async () => {
     await open();
     await settle(READ_TIMEOUT_MS - 1_000);
-    expect(loading()).toBe(true);
+    expect(waiting()).toBe(true);
     expect(text()).not.toContain(REFUSAL);
     await settle(1_000);
     expect(text()).toContain(REFUSAL);

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -31,6 +32,12 @@ func manifestFor(t *testing.T, module string) modapi.Info {
 		return modapi.Info{ID: "mail", API: modapi.API, Origin: modapi.OriginBuiltin, Feature: "module.mail",
 			Title: "Mail", Categories: []string{"data"}, Tier: modapi.TierFeatured,
 			HostTarget: &modapi.HostTarget{Kind: modapi.HostTargetService, ID: "mail"}}
+	}
+	if module == "recording" {
+		// Recording now supplies its metadata in internal/modules/all/recording.go.
+		return modapi.Info{ID: "recording", API: modapi.API, Origin: modapi.OriginBuiltin, Feature: "module.recording",
+			Default: modapi.DefaultOff, Title: "Meeting recording", Categories: []string{"apps", "voice_media"}, Tier: modapi.TierFeatured,
+			HostTarget: &modapi.HostTarget{Kind: modapi.HostTargetExtension, ID: "recording"}}
 	}
 	raw, err := os.ReadFile(filepath.Join("..", "..", "modules", module, "module.json"))
 	if err != nil {
@@ -62,6 +69,11 @@ func assertEffective(t *testing.T, item assistantwire.CapabilityCatalogItem, sta
 	}
 }
 
+func builtinExtension(id assistantwire.IntegrationResourceID, module assistantwire.CapabilityModuleID) assistantwire.IntegrationExtensionRead {
+	return assistantwire.IntegrationExtensionRead{ID: id, Origin: assistantwire.IntegrationOriginBuiltinExtension,
+		Availability: integrationAvailable(), Provider: assistantwire.IntegrationModuleProvider{Module: module}}
+}
+
 func TestCapabilityEffectiveModuleAdmission(t *testing.T) {
 	cold := manifestFor(t, "recording")
 	hot := cold
@@ -82,8 +94,12 @@ func TestCapabilityEffectiveModuleAdmission(t *testing.T) {
 		{"rejected", NewModuleState(cold, true, false, false, true), "unavailable", "module_load_failed", "inspect_error"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			catalog := NewCapabilities("assistant", Input{}, []ModuleState{test.module}, nil, i18n.En)
-			item := capabilityDetail(t, catalog, builtinModuleKind, "recording").Item
+			var input Input
+			if test.module.loaded {
+				input.extensions = Read([]assistantwire.IntegrationExtensionRead{builtinExtension("recording", "recording")}, nil)
+			}
+			catalog := NewCapabilities("assistant", input, []ModuleState{test.module}, nil, i18n.En)
+			item := capabilityDetail(t, catalog, "extension", "recording").Item
 			assertEffective(t, item, test.state, test.code, test.action)
 			if test.module.manifest.HotReload && item.ModuleLifecycle.RestartRequired {
 				t.Fatal("a live switch requires a restart")
@@ -190,12 +206,9 @@ func TestCapabilityEffectiveRegisteredConnection(t *testing.T) {
 }
 
 func TestCapabilityCatalogProjectHosts(t *testing.T) {
-	ext := func(id assistantwire.IntegrationResourceID, module assistantwire.CapabilityModuleID) assistantwire.IntegrationExtensionRead {
-		return assistantwire.IntegrationExtensionRead{ID: id, Origin: assistantwire.IntegrationOriginBuiltinExtension,
-			Availability: integrationAvailable(), Provider: assistantwire.IntegrationModuleProvider{Module: module}}
-	}
 	input := NewInput(Read([]assistantwire.IntegrationExtensionRead{
-		ext("imessage", "imessage"), ext("iphone", "phone-extra"), ext("custom-voice", "voice"),
+		builtinExtension("imessage", "imessage"), builtinExtension("iphone", "phone-extra"),
+		builtinExtension("custom-voice", "voice"), builtinExtension("recording", "recording"),
 	}, nil), Read([]channel.View{{ID: "voice", Source: channel.SourcePlugin, Plugin: "custom-voice", State: channel.StateConnected}}, nil),
 		Read([]assistantwire.IntegrationConnectorRead{
 			{ID: "imessage", OwnerExtension: "imessage", Availability: integrationAvailable()},
@@ -215,7 +228,7 @@ func TestCapabilityCatalogProjectHosts(t *testing.T) {
 	}{
 		{"lark", "service", "feishu-bot"}, {"imessage", "extension", "imessage"}, {"mail", "service", "mail"},
 		{"github", "connector", "github"}, {"phone-extra", "extension", "iphone"}, {"voice", "extension", "custom-voice"},
-		{"recording", builtinModuleKind, "recording"},
+		{"recording", "extension", "recording"},
 	}
 	var modules []ModuleState
 	for _, host := range hosts {
@@ -272,7 +285,70 @@ func TestCapabilityCatalogProjectHosts(t *testing.T) {
 	}
 }
 
-func TestCapabilityCatalogVoiceFollowsTheRegisteredChannel(t *testing.T) {
+// One module can own several of the computers' built-in programs: computer-use has the computer (cua) and the browser
+// (ego), phone-extra the iPhone. Its card lists them, and nothing a released client shows for them changes.
+func TestCapabilityCatalogGroupsBuiltinPrograms(t *testing.T) {
+	build := func(grouped, loaded bool) *Capabilities {
+		ext := func(id assistantwire.IntegrationResourceID, module assistantwire.CapabilityModuleID, point string) assistantwire.IntegrationExtensionRead {
+			row := assistantwire.IntegrationExtensionRead{ID: id, Name: "Example " + id.String(), Description: "About " + id.String(),
+				Origin: assistantwire.IntegrationOriginBuiltinExtension, Availability: integrationAvailable(),
+				Contributions: map[string][]string{point: {id.String()}}}
+			if grouped {
+				row.Provider.Module = module
+			}
+			return row
+		}
+		phone := ext("iphone", "phone-extra", "iphone")
+		phone.Provider.Module = "phone-extra" // it had its module before the others did
+		return NewCapabilities("assistant", Input{extensions: Read([]assistantwire.IntegrationExtensionRead{
+			ext("cua", "computer-use", "computer"), ext("ego", "computer-use", "browser"), phone,
+		}, nil)}, []ModuleState{
+			NewModuleState(manifestFor(t, "computer-use"), loaded, loaded, !loaded, false),
+			NewModuleState(manifestFor(t, "phone-extra"), true, true, false, false),
+		}, nil, i18n.En)
+	}
+	before, after, off := build(false, true), build(true, true), build(true, false)
+
+	card := capabilityDetail(t, after, builtinModuleKind, "computer-use")
+	want := []assistantwire.CapabilityContribution{
+		{Point: "browser", Count: 1, Names: []string{"ego"}}, {Point: "computer", Count: 1, Names: []string{"cua"}},
+	}
+	if !reflect.DeepEqual(card.Item.Contributions, want) || len(card.Sections) != 0 {
+		t.Fatalf("the module's card does not list its programs: %+v", card)
+	}
+	card.Item.Contributions = nil
+	if old := capabilityDetail(t, before, builtinModuleKind, "computer-use"); !reflect.DeepEqual(card, old) {
+		t.Errorf("the module's card changed beyond its programs: %+v, was %+v", card, old)
+	}
+	for _, id := range []assistantwire.IntegrationResourceID{"cua", "ego", "iphone"} {
+		if now, old := capabilityDetail(t, after, "extension", id), capabilityDetail(t, before, "extension", id); !reflect.DeepEqual(now, old) {
+			t.Errorf("released clients draw %s differently: %+v, was %+v", id, now, old)
+		}
+	}
+	switches := map[assistantwire.CapabilityModuleID][]assistantwire.CapabilityRef{}
+	for _, item := range after.Catalog().Items {
+		if item.ModuleLifecycle != nil {
+			switches[item.ModuleLifecycle.ModuleID] = append(switches[item.ModuleLifecycle.ModuleID], item.Ref)
+		}
+	}
+	if !reflect.DeepEqual(switches, map[assistantwire.CapabilityModuleID][]assistantwire.CapabilityRef{
+		"computer-use": {{Manager: "assistant", Kind: "builtin_module", ID: "computer-use"}},
+		"phone-extra":  {{Manager: "assistant", Kind: "extension", ID: "iphone"}},
+	}) || after.Catalog().Total != before.Catalog().Total {
+		t.Errorf("each module has one switch and no entry is added: %+v", switches)
+	}
+
+	for _, id := range []assistantwire.IntegrationResourceID{"cua", "ego"} {
+		item := capabilityDetail(t, off, "extension", id).Item
+		assertEffective(t, item, "disabled", "disabled", "enable")
+		if item.Availability.State != assistantwire.CapabilityStateAvailable || item.Name != "Example "+id.String() {
+			t.Errorf("%s lost its own state with the module off: %+v", id, item)
+		}
+	}
+	assertEffective(t, capabilityDetail(t, off, "extension", "iphone").Item, "ready", "", "none")
+}
+
+func TestCapabilityCatalogUsesTheActiveProvider(t *testing.T) {
 	input := Input{
 		extensions: Read([]assistantwire.IntegrationExtensionRead{
 			{ID: "talk", Origin: assistantwire.IntegrationOriginBuiltinExtension, Availability: integrationAvailable(),
@@ -283,6 +359,7 @@ func TestCapabilityCatalogVoiceFollowsTheRegisteredChannel(t *testing.T) {
 	}
 	modules := []ModuleState{NewModuleState(manifestFor(t, "voice"), true, true, false, false)}
 	for _, owner := range []string{"talk", "voice"} {
+		input.extensions.values[1].Provider.Loaded = owner == "voice"
 		input.channels = Read([]channel.View{{ID: "voice", Source: channel.SourcePlugin, Plugin: owner, State: channel.StateConnected}}, nil)
 		c := NewCapabilities("assistant", input, modules, nil, i18n.En)
 		alias := capabilityDetail(t, c, "channel", "voice").Item
@@ -382,7 +459,7 @@ func TestCapabilityCatalogDormantAndUncompiled(t *testing.T) {
 	failed := NewCapabilities("assistant", input, []ModuleState{
 		NewModuleState(manifestFor(t, "recording"), true, false, false, true),
 	}, nil, i18n.En)
-	if item := capabilityDetail(t, failed, builtinModuleKind, "recording").Item; item.ModuleLifecycle == nil ||
+	if item := capabilityDetail(t, failed, "extension", "recording").Item; item.ModuleLifecycle == nil ||
 		item.ModuleLifecycle.RestartRequired || item.ModuleLifecycle.Reason == "" || item.Availability.State != "unavailable" {
 		t.Fatalf("a failed registration was treated as a pending switch: %+v", item)
 	}

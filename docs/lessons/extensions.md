@@ -1,7 +1,442 @@
 # Lessons: extension settings lifecycle
 
+- A Monday overnight interval still includes Tuesday's early hours when
+  Tuesday is a day off (#45078). Assign the shift by its start weekday
+  and the message count by its actual date. Test the first morning of a
+  review, a partial last hour and a missing end week. Reuse the archive's
+  alignment rules for medians and never sum overlapping snapshots.
+
+- A shallow copy of a template shares its editable fields across spaces
+  (#44871). Test a change with a sibling already open, create a third space
+  and check that the catalog still matches. For nested tool inputs, compare
+  the description and schema from the packaged manifest with the actual
+  standard input discovery reply. An empty request cannot exercise a menu.
+
+- A bookmark file can contain multiple labels for one URL (#45050).
+  Match escaped paths, ordered query strings and fragments conservatively.
+  Test nested folders, duplicate attributes and an interrupted reply after
+  the storage update. Keep the full URL out of the preview and receipt.
+
+- Spaces storage supplies a UTC write timestamp while calendar previews
+  use the server's local day (#44935). Read the local clock again inside
+  the write transaction, then store the edit timestamp in UTC. Test a
+  dependency cycle with a downstream task and a separate runnable task.
+
+- Two goals can each fit by Friday while their combined work does not
+  (#45243). Give an early deadline to a task with a prerequisite in a
+  second goal. Charge the shared prerequisite once at the first deadline
+  and check that the last available minute changes the result. An unknown
+  capacity beyond the calendar window must not appear as a zero shortfall.
+
+- A monthly renewal on the 31st can skip February if advanced with an
+  unrestricted month addition (#44831). Derive every date from the saved
+  day and the target month's first day. Test the March rebound, a yearly
+  leap-day renewal and a charge already entered on the next renewal date.
+
+- GitHub search identifies a pull request by its issue database ID, while
+  the pull detail has a different database ID (#44926). Match the repository,
+  number, author and opening instant across endpoints. Recheck each ID on
+  its own endpoint and deduplicate original commits across pull requests
+  before counting authors. A committer alone cannot establish authorship.
+
+- Treat a two-album read as one operation for connection status (#45060).
+  A successful first page must not erase a later denial or throttle.
+  Test a failure at each request boundary and verify that a canceled or
+  superseded client cannot publish its previous result.
+
+- Recheck a source album after the comparison album finishes loading
+  (#45035). Their individual scans can both be stable while the first
+  changes during the second. Withhold differences on partial scans and
+  test two assets with identical filenames and times but different IDs.
+  Ship the named time-zone fallback for hosts without system zoneinfo.
+
+- A WebDAV search can skip one failed response, but doing the same in
+  a folder comparison invents a missing path (#45261). Require both
+  directory identities and direct children under the configured web
+  root. Keep absent checksums distinct from a positive match. A shared
+  file identity can survive a path change.
+
+- The manager matches connector rules before invoking an action and
+  records sent text from the top-level arguments on success (#45353).
+  Keep the original action, destination and full text on every proposed
+  creation. An incomplete approval must not signal a successful write.
+  A canceled upload can have an uncertain receipt and a healthy connection.
+
+- A Nextcloud note can fit the 30,000-byte file limit but exceed the
+  connector card's 16,000-character display (#45329). Count the destination
+  and localized instructions too. Verify that the exact displayed portions
+  reconstruct the original text, including final whitespace. Intermediate
+  approvals must not upload anything or store draft text in a receipt.
+
+- An arXiv ID without a version can resolve to a newer entry (#45364).
+  Reconcile the Atom ID before reading citation fields. Keep the first
+  submission date separate from the requested version's date and test
+  reordered, missing and repeated entries. Preserve full author names
+  literally when no family-name boundary is available.
+
+- Count recurring documents by the stored date, preserving the written
+  calendar day of older offset timestamps (#45084). Rebuild every page
+  request from the original filters and verify the returned fields.
+  An unchanged total can hide a replaced record. Compare both lists,
+  including modification times, before publishing empty periods.
+
+- Open-Meteo reports hourly gust maxima and precipitation probabilities
+  at the end of each interval (#45132). Include the right boundary even
+  for a partial hour. Test different values on either side of the start,
+  a missing interior hour and a repeated local hour with two offsets.
+  Recheck elapsed time on a cache hit.
+
+- A sensor can report many updates during a short period (#45391).
+  Weight valid readings by elapsed time. Carry neither the current
+  value into a missing past interval nor a different measurement unit
+  into an average. A fan changing state splits the overlap calculation
+  but leaves an uninterrupted excursion intact.
+
+- The driest opening at one stop can prevent every feasible arrival at
+  the next (#45300). Retain the best prefix for each possible arrival,
+  check transfers on the absolute timeline and preserve both local
+  calendar dates. Compare short trips with full enumeration. A failed
+  city must not vanish when a later weather read succeeds.
+
+- An album cursor can repeat an asset while the album size stays constant
+  (#44989). Count unique IDs, reject conflicting repeats, and separate
+  visible dates from missing timestamps and excluded assets. Test a clock
+  change where a later photo has an earlier local time and an edit on a
+  different report page. An incomplete scan cannot establish a missing day.
+
+- The base on a GitHub pull can differ from the live target ref (#45182).
+  Resolve the exact branch before comparing and check it again afterward.
+  A single-parent integration commit can be the last commit of a rebase.
+  Keep that scope distinct even if the reported totals happen to agree.
+
+- A GitHub job name alone cannot identify a comparable run (#45267).
+  Keep the publishing application and check name together. Two workflows
+  can still have the same name and publisher, so leave those entries
+  unpaired. Commit status contexts have their own case-insensitive identity.
+  A cancellation, an empty context list and a failed check are distinct.
+
+- The GitHub comparison endpoint returns a diff from the common ancestor
+  (#42487). Check that ancestor against the submitted review before using the
+  files. Test a force push with a convincing patch, a renamed path reused by
+  another file and a credential refresh between the review and the comparison.
+
+- Tool text and client views have separate privacy boundaries (#42467). Check the
+  serialized `no_cache` field and the generic fallback on every view with private
+  labels. Test both an explicit request and the same call on a text-only host.
+  For a capped effort page, generate more projects than bars and compare the
+  result to the original tasks. A grouped project must never become a false zero.
+
+- A budget ratio of 1 can still leave one token unspent (#45414). Subtract
+  whole counts before rounding and test both sides of local Monday midnight.
+  A model limit and the global limit can cover the same usage.
+
+- Checking alerts can rewrite the budget file even when nobody edits a limit (#42279).
+  Reject unknown fields and duplicate model and span pairs before selecting reminders.
+  Verify the original bytes survive a failed check and a corrected file works on the next read.
+
+- A Jellyfin entry can span several episode numbers (#45381). Keep the
+  file's runtime once and check the entire overlapping range before
+  proposing a sequence. An absent playback position is unknown. Test
+  a late resume point beside an earlier unfinished entry and keep both
+  account checks on the same connection.
+
+- A Reader metadata item can have no progress value (#45229). A zero
+  fraction is different from missing progress. Check the remaining word
+  ceiling before rounding minutes and charge a transition only when the
+  next document enters the plan.
+
+- An archive keyed by ISO week can hold overlapping rolling reviews (#42429).
+  Compare their actual local start dates and end times before taking differences.
+  Test a year with week 53, the same local cutoff across a clock change and a
+  replacement between index reads. Do not match task identities by title alone.
+
+- A card practiced today can become due again before an exam (#44868).
+  Keep distinct coverage separate from attempts and outstanding reviews.
+  Compare each day of the ordinary schedule against the existing forecast
+  and test a review due exactly at the start of the exam date.
+
+- Study table size is measured after JSON decoding (#45173). An ampersand
+  can take six bytes in the host envelope. Send the exact decoded boundary
+  through the SDK and try one extra byte. Copy selected CSV cells before
+  caching them because they can share storage with unselected columns.
+
+- A Readwise client built directly around a test server can miss an
+  extra API prefix supplied by initialization (#45223). Intercept the
+  first initialized request. Check that a changed book page cannot export
+  a selected row, even when the number of highlights stays the same.
+
+- A saved Study review records the next due instant after grading
+  (#45347). Compare the first grade on a local date with the previous
+  grade's due date, even if that grade predates the reporting window.
+  Count rated practice only through the review log. A first miss, a
+  successful retry and another miss end the day with no recovery.
+
+- Identical questions in Study can have different answers, including
+  on a paused card (#45273). Check every answer in the effective topic
+  before offering to pause any copy. Rebuild the exact reviewed page
+  under the save lock and clear outstanding tickets after a change.
+  A pause followed by a resume can restore the same revision.
+
+- An edit in the original Study page can retire an Assistant approval
+  (#45307). Invalidate after the common save succeeds and before replacing
+  the old state. Check both sides of a topic move and a removed grade at
+  the review history limit. Reversing the edit must never revive the
+  original approval, while a failed write must keep it available.
+
+- A quoted Study answer can span lines (#45116). Keep record numbers separate
+  from source lines. If a later answer disagrees with the first one, block every
+  copy of that question. Recheck the selection under the save lock and validate
+  duplicate argument keys before looking up an earlier action receipt.
+
+- A new flashcard answered exactly at midnight consumes the next day's
+  allowance (#42613). Stop forecast sessions before that grade. Compare
+  generated traces against the real review queue, including short learning
+  steps, skipped local times, rest days and a nearly finished day.
+
+- A pending household purchase can offset an addition only on or after
+  its assumed arrival date (#45369). Separate earlier gaps before adding
+  a final reserve and rounding to full packs. Test a partly filled list,
+  expiry on the shopping date and a rejected oversized selection in both
+  the description and the actual storage transaction.
+
+- The Household manifest already has sixteen native tools (#45003). Keep
+  alternative planning inputs separate from ordinary record edits. Check
+  both the packaged schema and the approval boundary, including a duplicate
+  nested field replayed under an existing request ID. Existing work of
+  unknown duration cannot imply free time for a new chore.
+
+- A grocery checklist can be continued with an explicit single batch
+  after the first page omitted that default (#45217). Normalize effective
+  quantities before computing the revision. Number the complete list before
+  paging so a pantry observation on the second page keeps its identity.
+
+- A Mealie ingredient's display text can already contain a rounded
+  quantity (#45190). Use the saved quantity and serving count, keep
+  different unit IDs separate and leave linked or unmeasured lines for
+  review. Include repeated names with different IDs in the test table.
+
+- Protect the stock actually allocated to future meals, including meals
+  that already have a shortage (#44840). A meal using no stock after
+  expiry has nothing to reserve. Test a scarce ingredient, daily use,
+  two meals sharing stock and one occupied slot before saving the menu.
+
+- Compare a physical count to today's estimate before recording it
+  (#45195). A missing quantity and a counted zero are different. A matching
+  estimate from an older count can still need a fresh date. Test the
+  external decimal receipt separately from internal thousandths and reject
+  ambiguous amounts before reading an earlier request receipt.
+
+- For a partial shopping delivery, keep the original pending record
+  for the outstanding amount and record the actual receipt separately
+  (#45288). Aggregate received quantities before replacing expired stock.
+  Check two deliveries against one pending ID and replay the first
+  request after a restart. The remainder must not be stocked twice.
+
+- An MCP write description can fit its 2,000-character protocol field
+  while the Assistant only shows 500 characters (#45321). Check the
+  final localized text with quoted names and all warnings. Reject any
+  detailed batch that would lose its last effect. A shorter suggestion
+  needs its own preview and revision.
+
+- A household preview copied through JSON loses the typed relation slices
+  until `Base.Check` restores them (#42513). Check the copy before simulating
+  a write. Test the same approval against a reopened store. A pending purchase
+  can reduce the shopping gap without increasing the stock available to cook.
+
+- A checked Memos item can contain unfinished descendants (#45294).
+  Walk the Markdown tree and retain the nearest checkbox ancestor through
+  ordinary list items. Count descendants bottom up. A quoted example or
+  fenced sample must not appear as a task. Keep note paging separate
+  from result paging and reject a changed owner or repeated note.
+
+- A Markdown heading can be part of the current slide when a deck has
+  explicit separators (#45159). Use the renderer's split for the speaker
+  template. Bind local images too and verify the full script after writing
+  the package, including text beyond the ordinary inspection preview.
+
+- A speaker notes part can carry just a slide number (#45101). Follow typed links
+  in presentation order, check the return link when present and count placeholder
+  text separately. Test a hidden page whose file number differs from its position,
+  plus a detached notes part. Never attach detached text to a nearby slide.
+
+- In PowerPoint the slide root controls whether the default show skips a page (#44806).
+  A nested element or a namespaced attribute can also say `show="0"`. Check both cases
+  and preserve file order so the reported positions still point to the right pages.
+
+- Excel stores sheet visibility on the workbook entry (#44288). Two entries pointing at the
+  same worksheet part can have different states. Test both hidden states next to a visible
+  entry and a namespaced lookalike attribute. The first row can still contain private data.
+
+- A Word run can become a hidden-text finding when its first text node
+  is already inside a deletion (#45009). Registration order is then the
+  reverse of XML nesting. Close captures by owning depth and check both
+  excerpts against unrelated later text. Keep field marker stacks separate
+  across notes, comments and nested text boxes.
+
+- A deleted Word row can still contain ordinary runs (#45357). Read
+  current row and cell properties before their paragraphs, skip prior
+  property snapshots and keep source coordinates separate from the
+  surviving comparison columns. A deletion on a paragraph mark alone
+  does not remove the paragraph's words.
+
+- A Word paragraph may keep its text across a change in run boundaries
+  (#45335). Join its runs before matching and number empty paragraphs
+  before excluding them. A tab stop in paragraph properties is not a
+  text tab. Test repeated paragraphs with a small alignment budget and
+  expose unpaired ranges when there is no reliable anchor.
+
+- Turning off Word revision tracking leaves old edit markup in the file
+  (#44956). Check the setting and the stored elements separately. Count
+  comment bodies, references and range marks by ID. Include an unreferenced
+  reply and a nonstandard internal part, then check that default output
+  includes neither document text nor the part's filename.
+
+- The same saved number can survive replacing a formula with a constant
+  (#44910). Compare formula presence and text before cached values. Include
+  a change at the far corner of a sparse sheet and two integers beyond
+  exact binary floating-point precision. Verify that a replaced workbook
+  invalidates the next page even when the visible sample is unchanged.
+
+- Sorting can move a changed record and move its columns independently
+  (#45239). Resolve key columns by header before comparing typed key
+  components. Keep the original and revised coordinates, including a
+  blank field that gains a value. Test duplicate keys on both sides and
+  a key change that must stay a removal plus an addition.
+
+- An Excel error and a string can both display `#DIV/0!` (#43990). Check the saved type and value.
+  Put an unrelated cell inside an XML extension between a real error and the next implicit address.
+  Verify that both error locations survive and that a text lookalike adds no warning.
+
+- A model with unchanged usage can still lead yesterday's ranking (#48705).
+  Select the previous local date before counting. Check a query just after
+  a 23-hour day and one late on a 25-hour day.
+
+- A day with a request and zero tokens can tie a gap in the daily chart
+  (#48963). Keep the presence of matching records when summing each day.
+  Test the ranking with a missing date and a date excluded by a filter.
+
+- Subtracting one month from March 31 can land in March again (#45147). Find the last
+  date of the previous month using day zero in the reporting time zone. Test both sides
+  of local midnight and count a date with records from two computers only once.
+
+- Vikunja returns shallow copies of linked tasks (#45342). Follow only
+  incoming `blocked` IDs and read each task before using its current
+  status. A missing relation map and an explicitly empty map have
+  different meanings. Include two roots sharing a prerequisite and a
+  missing sibling when testing hypothetical completions.
+
+- A Todoist project page can exceed 1 MiB even when the useful rows
+  are small (#45214). Read the page incrementally under the transport's
+  byte limit and check the response tail. Deduct the envelope and array
+  from the nesting budget when checking each task.
+
+- A Todoist parent and its last active child can appear on separate
+  pages (#45165). Link the complete project before selecting a branch
+  or counting leaf estimates. Test a moved task with a stable item count
+  and keep minute and day durations separate.
+
+- An omitted model selects the global budget (#42229). Check tool arguments against the advertised
+  field names before decoding into a struct. A typo or a null value can otherwise look like omission.
+  Test the saved limits after a rejected call and a corrected retry in the same session.
+
+- A rolling ranking can name the wrong leader this month (#43020). Put a large usage record just
+  before the first day in the reporting time zone and a different model on the first day.
+  Check both rankings and keep the requested dates separate from what actually synced.
+
+- Meeting Times searches actual minutes and applies each person's local
+  calendar to that same interval (#45202). A working shift starting on
+  Monday can extend into Tuesday, but a Tuesday day off still excludes
+  those minutes. Compare the indexed result with a minute-by-minute day
+  and check a repeated hour on both sides of an offset transition.
+
+- A weekly call can shift twice for a participant while its organizer
+  still sees the same time (#45234). Advance civil dates and resolve
+  each one separately. A repeated local minute can have two valid UTC
+  starts for the same date. Validate the full set of chosen instants
+  before writing any events and reject two choices for one date.
+
+- A handoff can state the same working hours explicitly after the
+  initial search omitted them (#45374). Validate before materializing
+  defaults and normalize only fields whose order does not matter. A
+  fixed appointment can sit off the regular search grid. Test that it
+  still constrains every alternative and cannot be moved by a priority.
+
+- The first open slot for a flexible interview can be another guest's
+  only option (#45345). Keep a best plan per exact subset of guests so
+  the same calculation can explain the cost of including someone else.
+  Test one extra minute between sessions, both occurrences of a repeated
+  hour, and a trade-off that moves a retained appointment.
+
+- A published free/busy range can be shorter than the dates someone
+  wants to check (#45279). Count the union of publication windows
+  separately from the time occupied. A local calendar day can differ
+  from 24 elapsed hours. Never return a truncated participant after the
+  merged interval count exceeds the planner limit.
+
+- An all-day event has a date, even if that date has no midnight
+  (#45313). Intersect each date with the intervals over which its UTC
+  offset applies. Check both midnights of a repeated hour, a skipped
+  date and a rollback into yesterday. Gap joining must stay inside the
+  selected dates. Keep exact busy intervals separate from the compacted
+  list when calculating daily totals.
+
+- An itinerary delay must follow elapsed time in the original sequence
+  (#45386). Keep the latest outstanding finish on both timelines and
+  distinguish an already short transfer from additional pressure. Each
+  later shift is bounded separately. Test a one-minute overrun and an
+  arrival with the same clock reading after the offset changes.
+
+- A trip plan just outside a search date can still consume transfer time (#45124).
+  Apply the connection allowance on the timeline before clipping to local hours.
+  Merge nested bookings before measuring gaps and preserve both offsets when a
+  one-hour activity starts and ends at the same clock reading.
+
+- A packing item can appear twice on one reference trip (#45318).
+  Count distinct trips for each exact title and category. Check possible
+  destination duplicates separately from the proposed spelling. A new
+  record must start unchecked without inherited notes or custom fields.
+  Test a failed second insertion and verify the original sequence counter.
+
+- A saved trip can make an old preview's proposed date equal to the current departure
+  (#42281). Show the stale-preview message before treating it as a new request for
+  the same day. Test a redraw and a second save from the same old page state, and
+  check the write guard again from a separate storage handle.
+
+- A canceled booking can reverse a group balance after a reimbursement (#42547).
+  Preserve the actual receipt when excluding the canceled price. Test recovery,
+  voiding a receipt, and two writers submitting the same preview. Divide refunds
+  by magnitude and negate the result so rounding reverses the original charge.
+
+- A group-wide equal split with an omitted participant list changes meaning when
+  someone joins (#42638). Pin earlier participants before expanding a roster and
+  recheck canceled plans too. Test a renamed schema after deleting the last group.
+  Editable field labels are unsuitable for identifying a previous installation.
+
+- Deriving a plan also copies compatible fields (#42377). A copied calendar link
+  makes the next update ambiguous. Keep the duplicate as an independent plan,
+  then test that an import still finds only the original booking. Validate the
+  reverse label in every field language. It has a shorter limit than a field name.
+
+- Homebox entity summaries omit warranty fields (#45149). Request details
+  only for the chosen IDs. A missing lifetime flag cannot establish that a
+  dated record is eligible. Verify the same selection on export and test a
+  connection replacement during a read, a leap day and a multiline label.
+
 - Keep hub calls outside the usage store lock (#42218). A pending notification or quota lookup
   can otherwise block a local card. In tests, have the fake hub wait for a local read before replying.
+
+- The leading model on one computer can trail in the overall ranking
+  (#45417). Select matching records before truncating and use the same
+  filter for the preceding period. An explicit empty launcher selects
+  terminal sessions, while an absent one includes every launcher.
+
+- A model can lead in requests yet fall outside a short list by tokens
+  (#48706). Sort the complete matching breakdown before limiting the list.
+  Use equal request counts with different token totals to test the name tie-break.
+
+- Rank changes over the union of model names in both periods (#45095). A model missing
+  from the recent records can explain the largest decline. Keep both signs even when they cancel.
+  Count distinct dates after applying filters so unrelated computers cannot fill gaps.
 
 - A successful first sync does not guarantee continuous coverage (#41996). Token Usage records when
   the last successful read started for each computer. The hub's 24-hour series includes a partial
@@ -342,7 +777,7 @@ already rang. Do not infer ownership of an old call without a receipt from a mat
   owner's alone, refuse it where the card's class is known, in the manager, for every route that reaches the same answer
   (`resolve`, `/choose` forwarded as a resolve, `/reanswer`), and keep the "no" (decline, dismiss) open so the extension can still
   stop work. Check the answer's shape by what it would do, not by one flag: a deny that also carries field values, keys or an
-  "Always" is not only a deny (`answerOnlyDeclines` in `server/internal/assistant/owner_only_cards.go`). Say it on the install
+  "Always" is not only a deny (`ownercard.AnswerOnlyDeclines`, `server/internal/assistant/ownercard`). Say it on the install
   page too: consent covers the scope's wording, so a scope that cannot do something must say so.
 - Checking the card being answered is not enough: look for what the answer leaves behind and who else holds the scope. An
   "Always allow in this session" on an ordinary card becomes a standing grant that later allows the conversation's owner-only
@@ -379,3 +814,10 @@ certificate validation. Verify that a wrong pin fails and that the correct pin d
 - A GitHub secondary limit can arrive as HTTP 403 with only a message in the response body.
   Classify the response locally, keep the thread eligible for retry and pass the retry delay through
   the snapshot error. Never forward the upstream message, which may echo credentials.
+
+## What the assistant hands out before the extensions are attached
+
+`assistant.New` runs first, `SetExtensions` after it (`main.go`). A port made during `New`, such as the recording
+bridge, that copies `s.trans` or another field `SetExtensions` fills keeps the empty value for good: the settings said
+the speech extension was ready while every meeting fell back to the device. Pass a function that reads the field at each
+use, and test in that order: make the service, take the port, then attach the extensions.

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -28,7 +29,7 @@ func doneTaskStartup(t *testing.T, done time.Time, row proto.Session, cards ...p
 	}
 	s.fleet.mu.Lock()
 	for _, ix := range cards {
-		s.ixMapLocked()[ix.ID] = &pending{ix: ix}
+		pendCard(s, cardbooktest.Card{Ix: ix})
 	}
 	s.fleet.mu.Unlock()
 	return s, f
@@ -182,7 +183,7 @@ func TestDoneTaskStartupStopKeepsNewPermissionCard(t *testing.T) {
 	f.answerNode(deviceSessionStop, func(_ string, _ json.RawMessage) (any, error) {
 		s.fleet.mu.Lock()
 		defer s.fleet.mu.Unlock()
-		s.ixMapLocked()["permission"] = &pending{ix: proto.Interaction{ID: "permission", MachineID: "box", SessionID: "s1", Kind: proto.IxPermission}}
+		pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "permission", MachineID: "box", SessionID: "s1", Kind: proto.IxPermission}})
 		return map[string]bool{"stopped": true}, nil
 	})
 	s.closeDoneTaskAgents(t.Context(), taskCloseRefused{}, doneSeen{})
@@ -228,9 +229,7 @@ func TestDoneTaskAgentIsClosed(t *testing.T) {
 	if got := f.retires(); len(got) != 0 {
 		t.Fatalf("closed at once: %v", got)
 	}
-	old := taskCloseIdle
-	taskCloseIdle = 0
-	t.Cleanup(func() { taskCloseIdle = old })
+	shorten(t, &taskCloseIdle, 0)
 	s.closeDoneTaskAgents(ctx, refused, seen)
 	if got := f.retires(); len(got) != 1 || got[0] != "s1" {
 		t.Fatalf("retired %v", got)
@@ -261,9 +260,7 @@ func TestRefusedRetireIsNotRepeated(t *testing.T) {
 	ctx := context.Background()
 	s, f := newTaskService(t)
 	todo := startedTask(t, s, f)
-	old := taskCloseIdle
-	taskCloseIdle = 0
-	t.Cleanup(func() { taskCloseIdle = old })
+	shorten(t, &taskCloseIdle, 0)
 	f.mu.Lock()
 	f.retireErr = &rpc.Error{Code: "not_retirable", Message: "this session belongs to another tool"}
 	f.mu.Unlock()
@@ -304,9 +301,7 @@ func TestRefusedRetireIsNotRepeated(t *testing.T) {
 	if asked = count(); asked != 2 {
 		t.Fatalf("asked again at once: %d", asked)
 	}
-	oldRetry := taskCloseRetry
-	taskCloseRetry = 0
-	t.Cleanup(func() { taskCloseRetry = oldRetry })
+	shorten(t, &taskCloseRetry, 0)
 	s.closeDoneTaskAgents(ctx, refused, seen)
 	if got := f.retires(); count() != 3 || len(got) != 1 {
 		t.Fatalf("not asked again after a while: %d (%v closed)", count(), got)
@@ -330,9 +325,7 @@ func doneTaskAgentClosed(t *testing.T) (*Service, *fakeHub, Todo, taskCloseRefus
 	ctx := context.Background()
 	s, f := newTaskService(t)
 	todo := startedTask(t, s, f)
-	old := taskCloseIdle
-	taskCloseIdle = 0
-	t.Cleanup(func() { taskCloseIdle = old })
+	shorten(t, &taskCloseIdle, 0)
 	f.setSessions("box", idleAgent(time.Now().Add(-time.Hour)))
 	if ok, err := s.autoDoneTodo(ctx, todo.ID, "做完了", time.Time{}); err != nil || !ok {
 		t.Fatalf("auto done: %v %v", ok, err)
@@ -438,9 +431,7 @@ func TestLaunchingAgentOfDoneTaskIsNoResume(t *testing.T) {
 	ctx := context.Background()
 	s, f := newTaskService(t)
 	todo := startedTask(t, s, f)
-	old := taskCloseIdle
-	taskCloseIdle = 0
-	t.Cleanup(func() { taskCloseIdle = old })
+	shorten(t, &taskCloseIdle, 0)
 	at := time.Now().Add(-time.Hour)
 	launching := idleAgent(at)
 	launching.Starting, launching.PaneID = true, ""
@@ -476,9 +467,7 @@ func TestFirstSightHoldsOffTheStop(t *testing.T) {
 	if got := f.retires(); len(got) != 0 {
 		t.Fatalf("stopped on first sight: %v", got)
 	}
-	old := taskCloseIdle
-	taskCloseIdle = 0
-	t.Cleanup(func() { taskCloseIdle = old })
+	shorten(t, &taskCloseIdle, 0)
 	s.closeDoneTaskAgents(ctx, refused, seen)
 	if got := f.retires(); len(got) != 1 {
 		t.Fatalf("not stopped once still since first sight: %v", got)

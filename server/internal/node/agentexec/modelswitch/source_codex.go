@@ -2,6 +2,7 @@ package modelswitch
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
 	"os"
 	"slices"
@@ -75,7 +76,7 @@ func AssistantModelSource(isMain, strict bool, origin string) modelhttp.Source {
 	role := "main"
 	switch {
 	case isMain:
-	case origin == originInbox:
+	case origin == OriginInbox:
 		role = "background"
 	case strict:
 		role = "routine"
@@ -85,15 +86,12 @@ func AssistantModelSource(isMain, strict bool, origin string) modelhttp.Source {
 	return modelhttp.Source{Role: role}
 }
 
-// originInbox is the inbox origin class whose tools differ from ordinary chat.
-const originInbox = "inbox"
-
-// OriginInbox is the inbox origin class used by assistant-package callers.
-const OriginInbox = originInbox
+// OriginInbox is the inbox origin class whose tools differ from ordinary chat.
+const OriginInbox = "inbox"
 
 // AssistantOriginToolPolicy is the only origin distinction that changes a process's built-in tools.
 func AssistantOriginToolPolicy(origin string) string {
-	if origin == originInbox {
+	if origin == OriginInbox {
 		return origin
 	}
 	return ""
@@ -118,20 +116,20 @@ func CodexModelSource(argv, env []string, cwd, home string) ([]string, []string)
 		return argv, env
 	}
 	bindings := map[string]string{}
-	for name, variable := range provider.EnvHTTPHeaders {
+	for _, name := range slices.Sorted(maps.Keys(provider.EnvHTTPHeaders)) {
 		if !modelhttp.SourceHeader(name) {
-			bindings[http.CanonicalHeaderKey(name)] = variable
+			bindings[http.CanonicalHeaderKey(name)] = provider.EnvHTTPHeaders[name]
 		}
 	}
 	values := map[string]string{}
-	for name, text := range provider.HTTPHeaders {
+	for _, name := range slices.Sorted(maps.Keys(provider.HTTPHeaders)) {
 		if modelhttp.SourceHeader(name) {
 			continue
 		}
 		if variable := bindings[http.CanonicalHeaderKey(name)]; variable != "" && envValue(env, variable) != "" {
 			continue
 		}
-		values[http.CanonicalHeaderKey(name)] = text
+		values[http.CanonicalHeaderKey(name)] = provider.HTTPHeaders[name]
 	}
 	source = source.Safe()
 	values[modelhttp.RoleHeader] = source.Role
@@ -152,11 +150,22 @@ func CodexModelSource(argv, env []string, cwd, home string) ([]string, []string)
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	reserved := make(map[string]bool, len(env)+len(bindings)+len(names))
+	for _, existing := range envNames(env) {
+		reserved[existing] = true
+	}
+	for _, bound := range bindings {
+		if bound != "" {
+			reserved[bound] = true
+		}
+	}
+	env = slices.Clone(env)
 	for i, name := range names {
 		variable := "PERSONA_SOURCE_HEADER_" + strconv.Itoa(i)
-		for slices.Contains(envNames(env), variable) {
+		for reserved[variable] {
 			variable += "_"
 		}
+		reserved[variable] = true
 		env = append(env, variable+"="+values[name])
 		bindings[http.CanonicalHeaderKey(name)] = variable
 	}

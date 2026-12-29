@@ -1,6 +1,7 @@
 package proto
 
 import (
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -226,6 +227,23 @@ type SessionHierarchy struct {
 	// the bot's open Home Chat (docs/protocol/protocol.md, #42034). Absent on every non-bot session. Stored here so
 	// ordinary Session rows stay inside their 1,536-byte allocation size class; encoded as top-level "bot".
 	Bot *BotRef `json:"bot,omitempty"`
+	// ReportedModels maps configured provider model IDs (and tier aliases pointing at them) on this session's launcher
+	// to their known upstream echoed model ID (ProviderModel.ReportedModel), only for entries where one is configured
+	// (#43195). Stored here so ordinary Session rows stay inside their 1,536-byte allocation size class; encoded as
+	// top-level "reported_models" only when non-empty. Use Session.ReportedModels / SetReportedModels.
+	ReportedModels map[string]string `json:"reported_models,omitempty"`
+	// SnoozedUntil is the future UTC deadline until which the owner deferred this Agent session (#44352). Omitted when
+	// unset or expired; older clients safely ignore it. Stored here so ordinary Session rows stay inside their
+	// 1,536-byte allocation size class; encoded as top-level "snoozed_until" only when non-zero. Use Session.SnoozedUntil
+	// / SetSnoozedUntil.
+	SnoozedUntil time.Time `json:"snoozed_until,omitzero"`
+	// RestartGone is computed fresh by the node on each sessions.list (never persisted to node state) to prove that
+	// this StatusInterrupted session has no live pane or process remaining after the restart, verified only after the
+	// session's terminal host answered and a complete Claude process scan succeeded (#47641). The hub passes it through
+	// unchanged; non-restart-interrupted sources (such as runtimes) must keep it false. Stored here so ordinary Session
+	// rows stay inside their 1,536-byte allocation size class; encoded as top-level "restart_gone" only when true.
+	// Use Session.RestartGone / SetRestartGone.
+	RestartGone bool `json:"restart_gone,omitempty"`
 }
 
 // BotID is the opaque identifier a host runtime gives one of its bots (SessionHierarchy.Bot).
@@ -373,8 +391,9 @@ func SameEngineHistory(a, b []EngineLeg) bool {
 	})
 }
 
-// FoldedAsWorker is SessionHierarchy.FoldedAs for a worker of a tab team: another running Agent in the tab whose first
-// pane runs the lead it folds under (docs/protocol/protocol.md "Session hierarchy", #5180).
+// FoldedAsWorker is SessionHierarchy.FoldedAs for a worker of a tab team: another running Agent, one an Agent or Persona
+// introduced, in the tab whose first pane runs the lead it folds under (docs/protocol/protocol.md "Session hierarchy",
+// #5180, #42305).
 const FoldedAsWorker = "worker"
 
 // FoldedAsSide is SessionHierarchy.FoldedAs for a side session (a Claude desktop app's side chat, /btw question or
@@ -416,7 +435,7 @@ func (h *SessionHierarchy) empty() bool {
 		h.BotmuxExternalTriggerReason == "" && h.PromptCache == nil && h.ContextSampleAt.IsZero() && len(h.Routes) == 0 && h.RouteLease == nil && !h.ExternalTurn && !h.GoalTurn && h.ArchiveSource == nil && !h.AgentIntroduced && !h.ListedInAgents && !h.HiddenInAgents && !h.ScheduledRun && !h.RuntimeDispatch && !h.RuntimeFollowup && !h.QuietEnd && h.SaidAt.IsZero() && h.BackgroundUnread == BoolUnset && h.TopicSummary == nil && h.ExecutionMachineID == "" &&
 		h.ActivitySummary == "" && h.ActivityOriginal == "" &&
 		h.CurrentCwd == "" && h.CurrentWorktree == "" && h.CurrentBranch == "" &&
-		h.Bot == nil
+		h.Bot == nil && len(h.ReportedModels) == 0 && h.SnoozedUntil.IsZero() && !h.RestartGone
 }
 
 // OutputTokensValue is the cumulative generated output recorded for the row.
@@ -629,6 +648,19 @@ func (s *Session) SetDeleted(deleted bool) {
 	}
 	h := s.hierarchy()
 	h.Deleted = deleted
+	s.setHierarchy(h)
+}
+
+// RestartGone reports whether the node explicitly proved no pane or process remains for a restart-interrupted session.
+func (s Session) RestartGone() bool { return s.Hierarchy != nil && s.Hierarchy.RestartGone }
+
+// SetRestartGone uses copy-on-write so ordinary rows allocate no lifecycle metadata and shared copies stay isolated.
+func (s *Session) SetRestartGone(gone bool) {
+	if s.RestartGone() == gone {
+		return
+	}
+	h := s.hierarchy()
+	h.RestartGone = gone
 	s.setHierarchy(h)
 }
 
@@ -1025,6 +1057,40 @@ func (s *Session) SetContextSampleTime(at time.Time) {
 	s.setHierarchy(h)
 }
 
+// SnoozedUntil returns the session's active snooze deadline (zero when unset or expired).
+func (s *Session) SnoozedUntil() time.Time {
+	if s == nil || s.Hierarchy == nil {
+		return time.Time{}
+	}
+	return s.Hierarchy.SnoozedUntil
+}
+
+// IsSnoozedAt reports whether the session is actively snoozed at now.
+func (s *Session) IsSnoozedAt(now time.Time) bool {
+	until := s.SnoozedUntil()
+	return !until.IsZero() && until.After(now)
+}
+
+// SetSnoozedUntil replaces the session's snooze deadline without mutating shared row copies.
+func (s *Session) SetSnoozedUntil(until time.Time) {
+	if until.IsZero() {
+		if s.SnoozedUntil().IsZero() {
+			return
+		}
+		h := s.hierarchy()
+		h.SnoozedUntil = time.Time{}
+		s.setHierarchy(h)
+		return
+	}
+	until = until.UTC().Round(0)
+	if s.SnoozedUntil().Equal(until) {
+		return
+	}
+	h := s.hierarchy()
+	h.SnoozedUntil = until
+	s.setHierarchy(h)
+}
+
 func (s *Session) AgentIntroduced() bool { return s.Hierarchy != nil && s.Hierarchy.AgentIntroduced }
 
 func (s *Session) SetAgentIntroduced(introduced bool) {
@@ -1201,6 +1267,12 @@ func (s *Session) Bot() *BotRef {
 // IsBot reports whether s belongs to a bot (Session.Bot() != nil).
 func (s *Session) IsBot() bool { return s.Bot() != nil }
 
+// IsBotHome reports whether s is a bot's open Home Chat (Session.Bot() != nil && Session.Bot().Home).
+func (s *Session) IsBotHome() bool {
+	b := s.Bot()
+	return b != nil && b.Home
+}
+
 // SetBot replaces the sparse bot mark copy-on-write (nil or empty id+name clears it and releases an empty Hierarchy).
 func (s *Session) SetBot(bot *BotRef) {
 	clean := bot.Sanitized()
@@ -1213,5 +1285,34 @@ func (s *Session) SetBot(bot *BotRef) {
 	}
 	h := s.hierarchy()
 	h.Bot = clean
+	s.setHierarchy(h)
+}
+
+// ReportedModels returns the launcher's configured pick -> expected upstream echoed model map for reply-model
+// comparison (#43195), or nil when none is configured. Shared with other copies of the row: do not mutate in place.
+func (s *Session) ReportedModels() map[string]string {
+	if s == nil || s.Hierarchy == nil || len(s.Hierarchy.ReportedModels) == 0 {
+		return nil
+	}
+	return s.Hierarchy.ReportedModels
+}
+
+// SetReportedModels replaces the sparse reported_models map copy-on-write (nil or empty clears it and releases an empty
+// Hierarchy).
+func (s *Session) SetReportedModels(m map[string]string) {
+	if len(m) == 0 {
+		if s.Hierarchy == nil || len(s.Hierarchy.ReportedModels) == 0 {
+			return
+		}
+		h := s.hierarchy()
+		h.ReportedModels = nil
+		s.setHierarchy(h)
+		return
+	}
+	if s.Hierarchy != nil && maps.Equal(s.Hierarchy.ReportedModels, m) {
+		return
+	}
+	h := s.hierarchy()
+	h.ReportedModels = maps.Clone(m)
 	s.setHierarchy(h)
 }

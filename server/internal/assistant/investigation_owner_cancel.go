@@ -29,10 +29,10 @@ func (s *Service) ownerCancellationDecision(ctx context.Context, t Todo, id stri
 	if d, ok := taskapp.FindOwnerCancellationDecision(rows, t.ID, id, askDecisionPrefix, timeKeyLayout, t.CreatedAt, t.ReopenedAt,
 		func(d db.TodoDecisionRow) bool { return s.verifiedChatCancellation(ctx, t, d) },
 		func(d db.TodoDecisionRow) bool {
-			ask, ok := s.askCopy(t.ID)
+			ask, ok := s.accept.Ask(t.ID)
 			return ok && taskapp.OwnerCancelAskMatches(ask.Conclusion, ask.Outcome, ask.AskedAt, ask.AcceptedAt,
 				ask.ByDefault, ask.ByAssistant, ask.BySupervisor, ask.Superseded,
-				ask.Chosen, ask.Response, string(ask.TextDelivery), ask.Recommend, ask.Reason, acceptAskStale(&ask, t), d)
+				ask.Chosen, ask.Response, string(ask.TextDelivery), ask.Recommend, ask.Reason, ask.Stale(taskFacts(t)), d)
 		}); ok {
 		return d, nil
 	}
@@ -65,7 +65,7 @@ func setDeletedFollowUpAbandonmentsLocked(ctx context.Context, s *Service, child
 			var mutated bool
 			for i := range v.Investigation.Items {
 				if f := &v.Investigation.Items[i]; slices.Contains(f.Disposition.followUpIDs(), child.ID) {
-					did, aerr := taskapp.UpdateDeletedOwnerAbandonment(&f.DeletedAbandonments, child.ID, mark, f.OwnerAbandonments[child.ID], f.ReportedAt, child.ReopenedAt, findingActionMet(child.Supervision, f.Next) || followUpFact(parentTodo, child).CompletedMet(f.Next), load)
+					did, aerr := taskapp.UpdateDeletedOwnerAbandonment(&f.DeletedAbandonments, child.ID, mark, f.OwnerAbandonments[child.ID], f.ReportedAt, child.ReopenedAt, findingActionMet(child.Supervision, f.Next) || followUpFact(s, parentTodo, child).CompletedMet(f.Next), load)
 					if aerr != nil {
 						verifyErr = aerr
 						return false
@@ -192,7 +192,7 @@ func recoverOwnerCancelTodo(ctx context.Context, s *Service, id, reason string, 
 			if err != nil {
 				return db.TodoRow{}, nil, nil, nil, nil, err
 			}
-			ask, askOK := s.askCopy(id)
+			ask, askOK := s.accept.Ask(id)
 			askRaw, err := lifecycleapi.MarshalOptionalJSON(ask, askOK)
 			if err != nil {
 				return db.TodoRow{}, nil, nil, nil, nil, err

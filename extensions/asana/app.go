@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,29 +23,102 @@ type app struct {
 	receipts *writeStore
 	lastOK   time.Time
 	lastErr  error
+	now      func() time.Time
 }
 
 type hubNotifier interface{ Invalidate(string) error }
 
 func newApp() *app { return &app{client: newClient("", ""), receipts: newWriteStore("")} }
 
+func (a *app) snapshot() (*client, hubNotifier, *writeStore) {
+	if a == nil {
+		return nil, nil, nil
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.client, a.hub, a.receipts
+}
+
+func (a *app) install(cli *client, hub *ext.Hub, receipts *writeStore) {
+	if a == nil {
+		return
+	}
+	if cli == nil {
+		cli = newClient("", "")
+	}
+	if receipts == nil {
+		receipts = newWriteStore("")
+	}
+	var notifier hubNotifier
+	if hub != nil {
+		notifier = hub
+	}
+	a.mu.Lock()
+	prev := a.client
+	a.client = cli
+	a.hub = notifier
+	a.receipts = receipts
+	a.lastOK = time.Time{}
+	a.lastErr = nil
+	a.mu.Unlock()
+	if prev != nil && prev != cli && prev.http != nil {
+		prev.http.CloseIdleConnections()
+	}
+}
+
 func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]any, error) {
-	if strings.TrimSpace(in.Secrets["access_token"]) == "" {
+	if a == nil {
+		return nil, errors.New("Asana initialization parameters are missing")
+	}
+	clearState := func() {
+		a.install(newClient("", ""), nil, newWriteStore(""))
+	}
+	if in == nil {
+		clearState()
+		return nil, errors.New("Asana initialization parameters are missing")
+	}
+	if len(bytes.TrimSpace(in.InitializeParams.Config)) > 0 {
+		var cfg struct{}
+		if err := decodeStrictJSONObject(in.InitializeParams.Config, &cfg, strictJSONOptions{
+			allowUnknown:    true,
+			exactStructKeys: true,
+		}); err != nil {
+			clearState()
+			return nil, errors.New("invalid Asana configuration")
+		}
+	}
+	token := strings.TrimSpace(in.Secrets["access_token"])
+	if token == "" {
+		store, err := openWriteStore(in.Info().DataDir)
+		if err != nil {
+			clearState()
+			return nil, err
+		}
+		a.install(newClient("", ""), hub, store)
 		return nil, nil
+	}
+	if err := validateToken(token); err != nil {
+		clearState()
+		return nil, err
 	}
 	store, err := openWriteStore(in.Info().DataDir)
 	if err != nil {
+		clearState()
 		return nil, err
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.client, a.hub, a.receipts = newClient("https://app.asana.com/api/1.0", in.Secrets["access_token"]), hub, store
+	a.install(newClient(defaultAPIBase, token), hub, store)
 	return nil, nil
 }
 
-func (a *app) record(err error) {
+func (a *app) record(c *client, err error) {
+	if a == nil || c == nil || errors.Is(err, context.Canceled) {
+		return
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.client != c {
+		return
+	}
 	if err == nil {
 		a.lastOK, a.lastErr = time.Now(), nil
 	} else {
@@ -53,21 +127,32 @@ func (a *app) record(err error) {
 }
 
 func (a *app) status() map[string]any {
+	out := map[string]any{"state": "not_configured", "account": "Asana 我的任务"}
+	if a == nil {
+		return out
+	}
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	state := "ok"
-	if a.client.token == "" {
-		state = "not_configured"
+	if a.client == nil {
+		return out
 	}
-	out := map[string]any{"state": state, "account": "Asana 我的任务"}
+	if a.client.tokenInvalid {
+		out["state"] = "not_signed_in"
+		out["error"] = errInvalidToken.Error()
+		return out
+	}
+	if !a.client.configured() {
+		return out
+	}
+	out["state"] = "ok"
 	if a.lastErr != nil {
-		out["error"] = clipText(a.lastErr.Error(), 200)
+		out["error"] = clipText(sanitizeSingleLine(redactSensitiveText(a.lastErr.Error(), a.client.token)), 200)
 		switch {
 		case errors.Is(a.lastErr, errToken):
 			out["state"] = "not_signed_in"
 		case errors.Is(a.lastErr, errRateLimited):
 			out["state"] = "rate_limited"
-		case state == "ok":
+		default:
 			out["state"] = "error"
 		}
 	}
@@ -78,14 +163,20 @@ func (a *app) status() map[string]any {
 }
 
 func (a *app) connector(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	if a == nil {
+		return nil, errors.New("Asana connector is unavailable")
+	}
 	var in struct {
 		Contribution string          `json:"contribution"`
 		Name         string          `json:"name"`
 		Args         json.RawMessage `json:"args"`
 		RequestID    string          `json:"request_id"`
 	}
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &in); err != nil {
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if err := decodeStrictJSONObject(raw, &in, strictJSONOptions{
+			allowUnknown:    true,
+			exactStructKeys: true,
+		}); err != nil {
 			return nil, &ext.Error{Code: "invalid", Message: "invalid connector parameters"}
 		}
 	}
@@ -96,7 +187,7 @@ func (a *app) connector(ctx context.Context, method string, raw json.RawMessage)
 	case "status":
 		return a.status(), nil
 	case "tools.list":
-		return map[string]any{"tools": readTools}, nil
+		return toolsResult{Tools: readTools}, nil
 	case "tools.call":
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
@@ -104,13 +195,18 @@ func (a *app) connector(ctx context.Context, method string, raw json.RawMessage)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"text": text}, nil
+		return textResult{Text: text}, nil
 	case "actions.list":
-		return map[string]any{"tools": actionTools}, nil
+		return toolsResult{Tools: actionTools}, nil
 	case "actions.describe":
-		return describeAction(in.Name, in.Args)
+		c, _, _ := a.snapshot()
+		token := ""
+		if c != nil {
+			token = c.token
+		}
+		return describeActionWithToken(in.Name, in.Args, token)
 	case "actions.do":
-		if len(in.RequestID) == 0 || len(in.RequestID) > 128 || strings.TrimSpace(in.RequestID) == "" {
+		if !validRequestID(in.RequestID) {
 			return nil, errors.New("actions.do needs a nonempty request_id of at most 128 characters")
 		}
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -125,8 +221,28 @@ func main() {
 	ext.Main(program(newApp()))
 }
 
-var about = func() (out struct{ ID, Version string }) {
-	if err := json.Unmarshal(manifest, &out); err != nil {
+type manifestMeta struct {
+	ID      string `json:"id"`
+	Version string `json:"version"`
+}
+
+func parseManifestMeta(raw []byte) (manifestMeta, error) {
+	var out manifestMeta
+	if err := decodeStrictJSONObject(raw, &out, strictJSONOptions{
+		allowUnknown:    true,
+		exactStructKeys: true,
+	}); err != nil {
+		return manifestMeta{}, err
+	}
+	if out.ID != connectorID || strings.TrimSpace(out.Version) == "" {
+		return manifestMeta{}, errors.New("embedded Asana manifest identity mismatch")
+	}
+	return out, nil
+}
+
+var about = func() manifestMeta {
+	out, err := parseManifestMeta(manifest)
+	if err != nil {
 		panic(err)
 	}
 	return out

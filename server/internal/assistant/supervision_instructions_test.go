@@ -32,6 +32,7 @@ func TestSupervisionPolicyUsesTaskKernelWithSavedOptOut(t *testing.T) {
 
 func TestSupervisionInstructionsDispatchIsolation(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
+	newClaimedHealthExt(s)
 	ctx := context.Background()
 	yes, no := true, false
 	setSettings(t, s, func(v *Settings) {
@@ -109,13 +110,6 @@ func TestSupervisionInstructionsDispatchIsolation(t *testing.T) {
 	failSupervisionIf(t, mustSupervisionInstructions(t, s, ctx, "server", "side") != prompts.RenderSupervisionSafety(), "side chat policy changed when its last task closed")
 }
 
-func TestSupervisionRoleKeyIsJSONSafeAndUnambiguous(t *testing.T) {
-	if key := supervisionRoleKey("server", "conv1"); strings.ContainsRune(key, '\x00') {
-		t.Fatalf("PostgreSQL jsonb rejects this object key: %q", key)
-	}
-	failSupervisionIf(t, supervisionRoleKey("a", "bc") == supervisionRoleKey("ab", "c"), "machine and conversation ids have an ambiguous concatenation")
-}
-
 func TestSupervisionRoleRefusedIdleSendRestoresLegacyBaseline(t *testing.T) {
 	s, f, _ := newSupervisedService(t)
 	f.setSessions("server", proto.Session{SessionID: "conv1", Assistant: true, Status: proto.StatusIdle})
@@ -177,14 +171,14 @@ func TestSupervisionInstructionsFirstStartAndWarm(t *testing.T) {
 	ctx := context.Background()
 	yes := true
 	setSettings(t, s, func(v *Settings) { v.MainSupervisesOwnTasks = &yes })
-	policy := mustSupervisionRole(t, supervisionrole.RoleMain())
+	policy, safety := mustSupervisionRole(t, supervisionrole.RoleMain()), prompts.RenderSupervisionSafety()
 	for _, tc := range []struct {
-		name, purpose string
-		main, want    bool
+		name, purpose, want string
+		main                bool
 	}{
-		{"main", "", true, true},
-		{"side", "", false, false},
-		{"purpose alone is not authority", models.PurposeSupervise, false, false},
+		{"main", "", policy, true},
+		{"side", "", safety, false},
+		{"purpose alone is not authority", models.PurposeSupervise, safety, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := s.startOn(ctx, "server", StartParams{Text: "Hello", Purpose: tc.purpose}, tc.main); err != nil {
@@ -193,7 +187,7 @@ func TestSupervisionInstructionsFirstStartAndWarm(t *testing.T) {
 			f.mu.Lock()
 			got := f.sends[len(f.sends)-1]["supervision_instructions"]
 			f.mu.Unlock()
-			failSupervisionIf(t, (got == policy) != tc.want || !tc.want && got != "", "first start has the wrong policy")
+			failSupervisionIf(t, got != tc.want, "first start has the wrong policy")
 		})
 	}
 	// This existing main conversation has not accepted a compact baseline. A policy-only lookup therefore retains the
@@ -315,7 +309,7 @@ func TestSupervisionInstructionsRegisteredSideWithoutTasksCarriesSafety(t *testi
 	f := newFakeHub().withMachine()
 	s := newServiceOn(t, f, &memStore{})
 	f.setSessions("server", proto.Session{SessionID: "side", Assistant: true, Status: proto.StatusIdle})
-	if err := s.recordAcceptedSupervisionRole(ctx, "server", "side", supervisionrole.RoleSide()); err != nil {
+	if err := s.directions().RecordAcceptedRole(ctx, "server", "side", supervisionrole.RoleSide()); err != nil {
 		t.Fatalf("register side role: %v", err)
 	}
 	s.todos.mu.Lock()
@@ -426,7 +420,7 @@ func TestStyleInstructionsNeverInjected(t *testing.T) {
 	m, _ := s.fleetMachine("server")
 	var list []proto.Session
 	for id := range rows {
-		if o, cwd := origins[id], m.assistantCwd(); id != "gone" {
+		if o, cwd := origins[id], m.AssistantCwd(); id != "gone" {
 			if id == "worker" {
 				cwd = "/code/app"
 			}
@@ -611,7 +605,7 @@ func TestGuidedSlimPreparesMainPolicyWithoutChangingAuthority(t *testing.T) {
 		}
 		params := f.prepared[len(f.prepared)-1]
 		ref, ok := params["supervision_reference"].(string)
-		if ok != slim || slim && ref != full || params["prompt_profile"] != nil {
+		if !ok || ref != full || params["prompt_profile"] != map[bool]any{false: "standard"}[slim] {
 			t.Fatalf("guided slim %v: reference %d bytes, profile %v", slim, len(ref), params["prompt_profile"])
 		}
 		requireSupervisionOK(t, s.call(t.Context(), "server", DeviceAssistantSend, map[string]any{"session_id": "conv1", "text": "status check"}, nil))

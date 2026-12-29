@@ -23,6 +23,22 @@ func ValidOpenID(id string) bool {
 	return true
 }
 
+// ValidChatID reports whether id is a valid Feishu Open Platform chat_id
+// ("oc_" followed by 1..125 ASCII letters, digits, underscores, or hyphens,
+// with no leading or trailing whitespace).
+func ValidChatID(id string) bool {
+	if !strings.HasPrefix(id, "oc_") || len(id) < 4 || len(id) > 128 || strings.TrimSpace(id) != id {
+		return false
+	}
+	for i := 3; i < len(id); i++ {
+		ch := id[i]
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 type byteSpan struct {
 	start int
 	end   int

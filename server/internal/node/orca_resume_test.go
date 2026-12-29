@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/testkit"
 	"os"
 	"path/filepath"
@@ -49,12 +50,7 @@ func orcaCodexNode(t *testing.T, launcher string) (*Node, *orcarttest.Fake, *fak
 	// (notRunningRefusal); the node has no record of opening it, so the resume opens a new terminal (keptPane).
 	o.SetTerminals(orcarttest.Terminal("term_old", "tabOld", "leafOld", "wt-proj", cwd, "refs/heads/main", "zsh", ""))
 	n.state.put(startThread, sessionState{Launcher: launcher, Cwd: cwd, Pane: "orca:tabOld:leafOld", StartedAt: time.Now().Add(-time.Hour)})
-	n.mu.Lock()
-	if n.lastPanes == nil {
-		n.lastPanes = map[string]string{}
-	}
-	n.lastPanes[startThread] = "orca:tabOld:leafOld"
-	n.mu.Unlock()
+	seedLastPanes(n, map[string]string{startThread: "orca:tabOld:leafOld"})
 	return n, o, procs, cwd
 }
 
@@ -89,7 +85,7 @@ func orcaStartFiles(t *testing.T, o *orcarttest.Fake, procs *fakeProcs) func() [
 		files = append(files, f)
 		mu.Unlock()
 		if pane := orcaFakePane(handle); pane != "" {
-			procs.set(pane, orcaProc{pid: 4747, agent: "codex", start: time.Now()})
+			procs.set(pane, orca.NewProc(4747, "codex", "", time.Now(), ""))
 		}
 		return reply
 	})

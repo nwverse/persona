@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -231,6 +232,21 @@ type BuildWith func(init Init, secrets connector.Secrets) (connector.Connector, 
 var (
 	watchFirst = 5 * time.Second
 	watchLast  = 5 * time.Minute
+
+	errWritePanicked        = errors.New("write action aborted unexpectedly")
+	errWriteRequestMismatch = errors.New("request_id already used with different action arguments")
+
+	loginEnvelopeFields    = makeKnownFields("contribution", "step", "values")
+	changesEnvelopeFields  = makeKnownFields("contribution", "cursor", "limit")
+	replyEnvelopeFields    = makeKnownFields("contribution", "thread", "item_id", "last", "text", "client_id", "changes")
+	callEnvelopeFields     = makeKnownFields("contribution", "name", "args")
+	catalogEnvelopeFields  = makeKnownFields("contribution", "source", "tool", "args")
+	threadEnvelopeFields   = makeKnownFields("contribution", "thread", "before", "limit")
+	snapshotEnvelopeFields = makeKnownFields("contribution", "tz")
+	docTitleEnvelopeFields = makeKnownFields("contribution", "url")
+	mediaEnvelopeFields    = makeKnownFields("contribution", "ref")
+	doEnvelopeFields       = makeKnownFields("contribution", "name", "args", "request_id")
+	settingsEnvelopeFields = makeKnownFields("contribution", "config")
 )
 
 // Program is build's connector as an extension program; id, version and manifest are the extension's
@@ -297,7 +313,7 @@ func (s *server) handle(ctx context.Context, method string, params json.RawMessa
 			return nil, noCapability(c, "login")
 		}
 		var p LoginParams
-		if err := json.Unmarshal(params, &p); err != nil {
+		if err := decodeEnvelope(params, loginEnvelopeFields, true, &p); err != nil {
 			return nil, err
 		}
 		return l.LoginStep(ctx, p.Step, p.Values)
@@ -313,7 +329,7 @@ func (s *server) handle(ctx context.Context, method string, params json.RawMessa
 			return nil, noCapability(c, "archive")
 		}
 		var p ChangesParams
-		if err := json.Unmarshal(params, &p); err != nil {
+		if err := decodeEnvelope(params, changesEnvelopeFields, true, &p); err != nil {
 			return nil, err
 		}
 		b, next, more, err := a.Changes(ctx, p.Cursor, p.Limit)
@@ -331,7 +347,7 @@ func (s *server) handle(ctx context.Context, method string, params json.RawMessa
 			return nil, noCapability(c, "inbox")
 		}
 		var p ReplyParams
-		if err := json.Unmarshal(params, &p); err != nil {
+		if err := decodeEnvelope(params, replyEnvelopeFields, false, &p); err != nil {
 			return nil, err
 		}
 		return struct{}{}, in.Reply(ctx, p)
@@ -347,7 +363,7 @@ func (s *server) handle(ctx context.Context, method string, params json.RawMessa
 			return nil, noCapability(c, "tools")
 		}
 		var p CallParams
-		if err := json.Unmarshal(params, &p); err != nil {
+		if err := decodeEnvelope(params, callEnvelopeFields, false, &p); err != nil {
 			return nil, err
 		}
 		text, err := t.Call(ctx, p.Name, p.Args)
@@ -372,7 +388,7 @@ func (s *server) handle(ctx context.Context, method string, params json.RawMessa
 			return nil, noCapability(c, "catalog")
 		}
 		var p connector.CatalogQuery
-		if err := json.Unmarshal(params, &p); err != nil {
+		if err := decodeEnvelope(params, catalogEnvelopeFields, false, &p); err != nil {
 			return nil, err
 		}
 		// The same admission as the hub's: only a tool the current catalog lists as read-only is run.
@@ -400,7 +416,7 @@ func (s *server) handle(ctx context.Context, method string, params json.RawMessa
 			return nil, noCapability(c, "actions")
 		}
 		var p CallParams
-		if err := json.Unmarshal(params, &p); err != nil {
+		if err := decodeEnvelope(params, callEnvelopeFields, false, &p); err != nil {
 			return nil, err
 		}
 		act, summary, err := a.Describe(ctx, p.Name, p.Args)
@@ -411,7 +427,7 @@ func (s *server) handle(ctx context.Context, method string, params json.RawMessa
 			return nil, noCapability(c, "threads")
 		}
 		var p ThreadParams
-		if err := json.Unmarshal(params, &p); err != nil {
+		if err := decodeEnvelope(params, threadEnvelopeFields, false, &p); err != nil {
 			return nil, err
 		}
 		return th.Thread(ctx, p.Thread, p.Before, min(max(p.Limit, 1), connector.ThreadMost))
@@ -421,7 +437,7 @@ func (s *server) handle(ctx context.Context, method string, params json.RawMessa
 			return nil, noCapability(c, "snapshot")
 		}
 		var p SnapshotParams
-		if err := json.Unmarshal(params, &p); err != nil {
+		if err := decodeEnvelope(params, snapshotEnvelopeFields, true, &p); err != nil {
 			return nil, err
 		}
 		return sn.Snapshot(ctx, p.TZ)
@@ -441,7 +457,7 @@ func (s *server) handle(ctx context.Context, method string, params json.RawMessa
 			return nil, noCapability(c, "items")
 		}
 		var p DocTitleParams
-		if err := json.Unmarshal(params, &p); err != nil {
+		if err := decodeEnvelope(params, docTitleEnvelopeFields, false, &p); err != nil {
 			return nil, err
 		}
 		return DocTitleResult{Title: is.ItemSource().DocTitle(ctx, p.URL)}, nil
@@ -451,7 +467,7 @@ func (s *server) handle(ctx context.Context, method string, params json.RawMessa
 			return nil, noCapability(c, "archive")
 		}
 		var p MediaParams
-		if err := json.Unmarshal(params, &p); err != nil {
+		if err := decodeEnvelope(params, mediaEnvelopeFields, false, &p); err != nil {
 			return nil, err
 		}
 		m, err := am.ArchiveMedia(ctx, p.Ref)
@@ -465,7 +481,7 @@ func (s *server) handle(ctx context.Context, method string, params json.RawMessa
 			return nil, noCapability(c, "threads")
 		}
 		var p MediaParams
-		if err := json.Unmarshal(params, &p); err != nil {
+		if err := decodeEnvelope(params, mediaEnvelopeFields, false, &p); err != nil {
 			return nil, err
 		}
 		m, err := th.Media(ctx, p.Ref)
@@ -479,14 +495,18 @@ func (s *server) handle(ctx context.Context, method string, params json.RawMessa
 			return nil, noCapability(c, "actions")
 		}
 		var p DoParams
-		if err := json.Unmarshal(params, &p); err != nil {
+		if err := decodeEnvelope(params, doEnvelopeFields, false, &p); err != nil {
 			return nil, err
 		}
-		if p.RequestID == "" {
-			return nil, errors.New("actions.do without a request_id")
+		if err := validRequestID(p.RequestID); err != nil {
+			return nil, err
 		}
-		return s.once.do(p.RequestID, func() (CallResult, error) {
-			text, err := a.Do(ctx, p.Name, p.Args)
+		fp, err := actionFingerprint(p.Name, p.Args)
+		if err != nil {
+			return nil, err
+		}
+		return s.once.doDetached(ctx, p.RequestID, fp, func(writeCtx context.Context) (CallResult, error) {
+			text, err := a.Do(writeCtx, p.Name, p.Args)
 			return CallResult{Text: text}, err
 		})
 	}
@@ -499,10 +519,8 @@ func (s *server) handleSettings(_ context.Context, method string, params json.Ra
 		return nil, ext.UnknownMethod("settings." + method)
 	}
 	var p wire.SettingsCheckParams
-	if len(params) > 0 {
-		if err := json.Unmarshal(params, &p); err != nil {
-			return nil, err
-		}
+	if err := decodeEnvelope(params, settingsEnvelopeFields, true, &p); err != nil {
+		return nil, err
 	}
 	s.mu.Lock()
 	c := s.c
@@ -564,6 +582,9 @@ func (s *server) init(init Init) (Manifest, error) {
 	if err != nil {
 		return Manifest{}, err
 	}
+	if isNilConnector(c) {
+		return Manifest{}, errors.New("connector builder returned nil connector")
+	}
 	if err := connector.Check(c); err != nil {
 		return Manifest{}, err
 	}
@@ -592,17 +613,35 @@ func (s *server) watch(e connector.Events) {
 			wait = watchFirst
 		}
 		log.Printf("watch stopped (%v), again in %s", err, wait)
+		timer := time.NewTimer(wait)
 		select {
 		case <-s.ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(wait):
+		case <-timer.C:
 		}
 		wait = min(wait*2, watchLast)
 	}
 }
 
+func isNilConnector(c connector.Connector) bool {
+	if c == nil {
+		return true
+	}
+	v := reflect.ValueOf(c)
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
+
 // doneMost is how many completed write results the program remembers by request id.
 const doneMost = 256
+
+// actionWriteTimeout bounds detached in-flight action writes after the initiating caller detaches.
+var actionWriteTimeout = 60 * time.Second
 
 // writes runs each write (actions.do) once by its request id: the same id again answers what the first run did,
 // waiting for it if it is still running. Running writes stay pinned; only completed results use the bounded LRU.
@@ -611,22 +650,51 @@ type writes struct {
 	running map[string]*write
 	done    map[string]*write
 	order   []string // completed request ids, least recently used first
+	onWait  func()   // optional test hook fired right before waiting on an in-flight write
 }
 
 type write struct {
-	done chan struct{}
-	res  CallResult
-	err  error
+	done        chan struct{}
+	fingerprint string
+	res         CallResult
+	err         error
+	panicked    bool
 }
 
 func (w *writes) do(id string, run func() (CallResult, error)) (CallResult, error) {
+	return w.doContext(context.Background(), id, "", run)
+}
+
+func (w *writes) doContext(ctx context.Context, id, fingerprint string, run func() (CallResult, error)) (CallResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	w.mu.Lock()
 	if prev, ok := w.running[id]; ok {
+		if fingerprint != "" && prev.fingerprint != "" && prev.fingerprint != fingerprint {
+			w.mu.Unlock()
+			return CallResult{}, errWriteRequestMismatch
+		}
+		onWait := w.onWait
 		w.mu.Unlock()
-		<-prev.done
+		if onWait != nil {
+			onWait()
+		}
+		select {
+		case <-ctx.Done():
+			return CallResult{}, ctx.Err()
+		case <-prev.done:
+		}
+		if prev.panicked {
+			return CallResult{}, errWritePanicked
+		}
 		return prev.res, prev.err
 	}
 	if prev, ok := w.done[id]; ok {
+		if fingerprint != "" && prev.fingerprint != "" && prev.fingerprint != fingerprint {
+			w.mu.Unlock()
+			return CallResult{}, errWriteRequestMismatch
+		}
 		for i, cached := range w.order {
 			if cached == id {
 				copy(w.order[i:], w.order[i+1:])
@@ -637,16 +705,39 @@ func (w *writes) do(id string, run func() (CallResult, error)) (CallResult, erro
 		w.mu.Unlock()
 		return prev.res, prev.err
 	}
+	if err := ctx.Err(); err != nil {
+		w.mu.Unlock()
+		return CallResult{}, err
+	}
 	if w.running == nil {
 		w.running = map[string]*write{}
 	}
-	cur := &write{done: make(chan struct{})}
+	cur := &write{done: make(chan struct{}), fingerprint: fingerprint}
 	w.running[id] = cur
 	w.mu.Unlock()
+
+	completed := false
+	defer func() {
+		if !completed {
+			w.mu.Lock()
+			cur.panicked = true
+			cur.err = errWritePanicked
+			if w.running[id] == cur {
+				delete(w.running, id)
+			}
+			close(cur.done)
+			w.mu.Unlock()
+		}
+	}()
+
 	res, err := run()
+	completed = true
+
 	w.mu.Lock()
 	cur.res, cur.err = res, err
-	delete(w.running, id)
+	if w.running[id] == cur {
+		delete(w.running, id)
+	}
 	if w.done == nil {
 		w.done = map[string]*write{}
 	}
@@ -660,6 +751,115 @@ func (w *writes) do(id string, run func() (CallResult, error)) (CallResult, erro
 	close(cur.done)
 	w.mu.Unlock()
 	return res, err
+}
+
+// doDetached runs an irreversible action write in a bounded detached goroutine so canceling
+// the initiating caller neither aborts coalesced live waiters nor poisons the request_id cache
+// with context.Canceled.
+func (w *writes) doDetached(ctx context.Context, id, fingerprint string, run func(context.Context) (CallResult, error)) (CallResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	wait := func(cur *write) (CallResult, error) {
+		select {
+		case <-cur.done:
+			if cur.panicked {
+				return CallResult{}, errWritePanicked
+			}
+			return cur.res, cur.err
+		default:
+		}
+		select {
+		case <-ctx.Done():
+			return CallResult{}, ctx.Err()
+		case <-cur.done:
+		}
+		if cur.panicked {
+			return CallResult{}, errWritePanicked
+		}
+		return cur.res, cur.err
+	}
+
+	w.mu.Lock()
+	if prev, ok := w.running[id]; ok {
+		if fingerprint != "" && prev.fingerprint != "" && prev.fingerprint != fingerprint {
+			w.mu.Unlock()
+			return CallResult{}, errWriteRequestMismatch
+		}
+		onWait := w.onWait
+		w.mu.Unlock()
+		if onWait != nil {
+			onWait()
+		}
+		return wait(prev)
+	}
+	if prev, ok := w.done[id]; ok {
+		if fingerprint != "" && prev.fingerprint != "" && prev.fingerprint != fingerprint {
+			w.mu.Unlock()
+			return CallResult{}, errWriteRequestMismatch
+		}
+		for i, cached := range w.order {
+			if cached == id {
+				copy(w.order[i:], w.order[i+1:])
+				w.order[len(w.order)-1] = id
+				break
+			}
+		}
+		w.mu.Unlock()
+		return prev.res, prev.err
+	}
+	if err := ctx.Err(); err != nil {
+		w.mu.Unlock()
+		return CallResult{}, err
+	}
+	if w.running == nil {
+		w.running = map[string]*write{}
+	}
+	cur := &write{done: make(chan struct{}), fingerprint: fingerprint}
+	w.running[id] = cur
+	w.mu.Unlock()
+
+	go func() {
+		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), actionWriteTimeout)
+		defer cancel()
+		completed := false
+		defer func() {
+			if !completed {
+				_ = recover()
+				w.mu.Lock()
+				cur.panicked = true
+				cur.err = errWritePanicked
+				if w.running[id] == cur {
+					delete(w.running, id)
+				}
+				close(cur.done)
+				w.mu.Unlock()
+			}
+		}()
+
+		res, err := run(writeCtx)
+		completed = true
+
+		w.mu.Lock()
+		cur.res, cur.err = res, err
+		if w.running[id] == cur {
+			delete(w.running, id)
+		}
+		if w.done == nil {
+			w.done = map[string]*write{}
+		}
+		w.done[id] = cur
+		w.order = append(w.order, id)
+		if len(w.order) > doneMost {
+			delete(w.done, w.order[0])
+			w.order[0] = ""
+			w.order = w.order[1:]
+		}
+		close(cur.done)
+		w.mu.Unlock()
+	}()
+
+	return wait(cur)
 }
 
 // ManifestOf is c's manifest on the wire.

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexresume"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 )
 
 // Headless Codex Assistant conversation rewind (#18238).
@@ -105,6 +106,12 @@ func (n *Node) rewindCodexAssistant(ctx context.Context, id string, o rewindOpts
 			OriginKnown:             st.OriginKnown,
 			FollowsSetting:          st.FollowsSetting,
 			PersistedModel:          st.Model != "",
+		}
+		if st.Opening.Frozen() {
+			execution.FixedInstructions, execution.SupervisionInstructions, execution.SupervisionRole, execution.StyleInstructions, execution.SystemPrompt = st.Opening.Inputs().Parts()
+			execution.OpeningFrozen = true
+		} else if fixed, ok := nodeassistant.ReadPreparedInstructions(st.Cwd, true); ok {
+			execution.FixedInstructions = fixed
 		}
 		if execution.PersistedModel && execution.Model != "" {
 			n.sanitizePersistedModel(rctx, id, launcher, st, &execution, false, st.IsMain || st.FollowsSetting, "")

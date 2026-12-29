@@ -33,6 +33,15 @@ const (
 	ReadonlyPluginName = "persona-readonly-hooks"
 )
 
+// EnforcedReadonlyMode selects the wire mode for both starts and follow-up sends.
+// Antigravity and launchers without plan use a separate gate in default mode.
+func EnforcedReadonlyMode(agent string, modes proto.PermissionModeSet) string {
+	if agent != "agy" && modes.Has(proto.ModePlan) {
+		return proto.ModePlan
+	}
+	return proto.ModeDefault
+}
+
 // IsAllowedReadonlyBuiltin reports whether toolName is a known non-mutating Claude Code built-in
 // that a readonly dispatch may run without command inspection.
 // Tools omitted here — including delegating tools (Skill, Task, Agent), local task-state tools
@@ -401,15 +410,15 @@ func PlanThenFlags(mode, then string, allowed []string) string {
 
 // GateUsageAllowed trusts a known local query or the usage wrapper in the
 // original launch directory. Never use a hook-supplied working directory.
-func GateUsageAllowed(valid, local bool, launch, fallback string, hasWrapper func(string) bool) bool {
+func GateUsageAllowed(valid, local bool, launch string, fallback func() string, hasWrapper func(string) bool) bool {
 	if !valid {
 		return false
 	}
 	if local {
 		return true
 	}
-	if launch == "" {
-		launch = fallback
+	if launch == "" && fallback != nil {
+		launch = fallback()
 	}
 	return launch != "" && hasWrapper(launch)
 }

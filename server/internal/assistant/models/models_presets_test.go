@@ -226,3 +226,47 @@ func TestProviderModelEffortBackfill(t *testing.T) {
 		})
 	}
 }
+
+func TestProviderModelNameBackfill(t *testing.T) {
+	l := StoredLauncher{
+		DisplayName: "FakeGateway",
+		ManagedLauncher: proto.ManagedLauncher{
+			Name: "fakegateway",
+			Models: []proto.ProviderModel{
+				{ID: "deepseek-v4-flash", Name: "DeepSeek V4.1 Flash"},
+				{ID: "claude-opus-5-5", Name: "Claude Opus 5.5"},
+				{ID: "raw-only"},
+			},
+		},
+	}
+	res := withProviderModels(proto.LauncherModels{
+		Agent: "claude",
+		Models: []proto.AgentModel{
+			{ID: "default", Name: "Default (recommended)", Description: "Use the default model", Resolved: "claude-opus-5-5", Default: true},
+			{ID: "opus", Name: "Opus 5.5", Description: "Custom Opus model (claude-opus-5-5)", Resolved: "claude-opus-5-5"},
+			{ID: "haiku", Name: "deepseek-v4-flash", Description: "Custom Haiku model", Resolved: "deepseek-v4-flash"},
+			{ID: "sonnet", Name: "deepseek-v4-flash[1m]", Description: "Custom Sonnet model (1M context)", Resolved: "deepseek-v4-flash[1m]"},
+			{ID: "raw-only", Name: "raw-only", Description: "Custom model"},
+			{ID: "deepseek-v4-flash", Name: "deepseek-v4-flash", Custom: true},
+		},
+	}, l)
+
+	if got := res.Models[0].Name; got != "Default (recommended)" {
+		t.Errorf("default row name changed: %q", got)
+	}
+	if got := res.Models[1].Name; got != "Opus 5.5" {
+		t.Errorf("existing CLI display name overwritten: %q", got)
+	}
+	if got := res.Models[2].Name; got != "DeepSeek V4.1 Flash" {
+		t.Errorf("haiku raw ID row name = %q, want %q", got, "DeepSeek V4.1 Flash")
+	}
+	if got := res.Models[3].Name; got != "DeepSeek V4.1 Flash" {
+		t.Errorf("sonnet [1m] raw ID row name = %q, want %q", got, "DeepSeek V4.1 Flash")
+	}
+	if got := res.Models[4].Name; got != "raw-only" {
+		t.Errorf("unnamed provider model changed: %q", got)
+	}
+	if got := res.Models[5].Name; got != "deepseek-v4-flash" {
+		t.Errorf("user-typed custom row name changed: %q", got)
+	}
+}

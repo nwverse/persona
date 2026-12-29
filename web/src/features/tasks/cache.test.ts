@@ -92,6 +92,10 @@ describe("setCachedTaskDetail list cache synchronization", () => {
     const detail = makeDetail({
       title: "Refreshed title",
       phase: "needs_you",
+      freshness: "recheck",
+      freshness_reason: "source_unknown",
+      freshness_checked_at: "2026-12-05T09:30:00Z",
+      story_progress: { at: "2026-12-05T08:00:00Z", criterion: "Drafted the update", verification: "verified" },
       updated_at: "2026-12-01T09:30:00Z",
       effective_direction_id: conversationID("dir_1"),
       effective_direction_name: "Release Ops",
@@ -120,6 +124,10 @@ describe("setCachedTaskDetail list cache synchronization", () => {
     expect(synced).toEqual({
       ...existing,
       title: "Refreshed title",
+      freshness: "recheck",
+      freshness_reason: "source_unknown",
+      freshness_checked_at: "2026-12-05T09:30:00Z",
+      story_progress: { at: "2026-12-05T08:00:00Z", criterion: "Drafted the update", verification: "verified" },
       updated_at: "2026-12-01T09:30:00Z",
     });
     expect(Object.prototype.hasOwnProperty.call(synced, "notes")).toBe(false);
@@ -596,5 +604,69 @@ describe("setCachedTaskDetail list cache synchronization", () => {
       needs: { kind: "tool", since: "2026-12-01T07:55:00Z" },
     });
     expect(getCachedTaskList("m2", "active")?.tasks[0]).toEqual(m2Row);
+  });
+
+  it("projects done_by, done_reason, cancelled_reason, and reopened_at from detail.task and clears them on reopen", () => {
+    setCachedTaskList(
+      "m1",
+      {
+        tasks: [
+          {
+            id: taskID("todo_1"),
+            manager: taskManagerID("m1"),
+            title: "Close task",
+            phase: "working",
+            updated_at: "2026-12-01T08:00:00Z",
+          },
+        ],
+        counts: { open: 1, closed: 0, needs_you: 0 },
+        fetchedAt: 100,
+      },
+      "replace",
+      "active",
+    );
+
+    setCachedTaskDetail(
+      "m1",
+      "todo_1",
+      makeDetail({
+        title: "Close task",
+        phase: "cancelled",
+        updated_at: "2026-12-01T08:30:00Z",
+        done_at: "2026-12-01T08:30:00Z",
+        cancelled_at: "2026-12-01T08:30:00Z",
+        done_by: "cancelled",
+        done_reason: "Superseded",
+        cancelled_reason: "Superseded",
+        reopened_at: "2026-12-01T07:30:00Z",
+      }),
+    );
+
+    let row = getCachedTaskList("m1", "active")?.tasks[0];
+    expect(row).toMatchObject({
+      done_by: "cancelled",
+      done_reason: "Superseded",
+      cancelled_reason: "Superseded",
+      reopened_at: "2026-12-01T07:30:00Z",
+    });
+
+    setCachedTaskDetail(
+      "m1",
+      "todo_1",
+      makeDetail({
+        title: "Close task",
+        phase: "working",
+        updated_at: "2026-12-01T09:00:00Z",
+        done_at: null,
+        cancelled_at: null,
+        reopened_at: "2026-12-01T09:00:00Z",
+      }),
+    );
+
+    row = getCachedTaskList("m1", "active")?.tasks[0];
+    expect(row?.done_by).toBeUndefined();
+    expect(row?.done_reason).toBeUndefined();
+    expect(row?.cancelled_reason).toBeUndefined();
+    expect(row?.reopened_at).toBe("2026-12-01T09:00:00Z");
   });
 });

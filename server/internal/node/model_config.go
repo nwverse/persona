@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -22,6 +23,7 @@ type modelExecution struct {
 	modelswitch.Execution
 	startEcho       *echoRecord
 	taskSpace       *taskSpace
+	opening         *record.OpeningRecord
 	launcherGuessed bool
 	supervision     bool // the turn is the manager's supervision delivery identity (message_source "supervision"); protects recovery and cancellation
 }
@@ -29,12 +31,17 @@ type modelExecution struct {
 // supervisionDeliveryKey marks a send that is the manager's own supervision message (message_source "supervision").
 type supervisionDeliveryKey struct{}
 
-// withSupervisionDelivery marks ctx for a send from message source src when that is a supervision message.
+type messageSourceKindKey struct{}
+
+// Carry the source kind for recall without granting other sources supervision privileges.
 func withSupervisionDelivery(ctx context.Context, src *proto.MessageSource) context.Context {
-	if src != nil && src.Kind == proto.SourceSupervision {
+	if src == nil {
+		return ctx
+	}
+	if src.Kind == proto.SourceSupervision {
 		return context.WithValue(ctx, supervisionDeliveryKey{}, true)
 	}
-	return ctx
+	return context.WithValue(ctx, messageSourceKindKey{}, src.Kind)
 }
 
 // runtimePolicyDropped decides what a runtime conversation does with a supervision policy it cannot carry: a runtime has no
@@ -153,9 +160,11 @@ func (n *Node) assistantModel(ctx context.Context, id string) (string, modelExec
 	return launcher, execution
 }
 
-// assistantModelDecision also re-attests origin for background-task recovery. Its boolean says whether the hub answered
-// at all. Only the manager's explicit origin_known attests an ordinary empty origin: a successful empty response, an older
-// hub and an unavailable answer all leave a pre-upgrade record unknown and must not start it with ordinary tools.
+// assistantModelDecision also re-attests origin and information categories for background-task recovery and cold starts.
+// Its boolean says whether the hub answered at all. Only the manager's explicit origin_known attests an ordinary empty
+// origin: a successful empty response, an older hub and an unavailable answer all leave a pre-upgrade record unknown and
+// must not start it with ordinary tools. When the reply carries categories or categories_unknown, the node syncs them
+// into assistantCategories immediately so any resumed process inherits the attested PERSONA_CATEGORIES.
 func (n *Node) assistantModelDecision(ctx context.Context, id string) (string, modelExecution, bool) {
 	var raw json.RawMessage
 	if n.peer == nil || n.peer.Call(ctx, "assistant.model", map[string]any{"session_id": id}, &raw) != nil {
@@ -165,6 +174,7 @@ func (n *Node) assistantModelDecision(ctx context.Context, id string) (string, m
 	if err != nil {
 		return "", modelExecution{}, false
 	}
+	n.setSessionCategories(id, exec.Categories, exec.CategoriesUnknown)
 	return launcher, modelExecution{Execution: exec}, true
 }
 

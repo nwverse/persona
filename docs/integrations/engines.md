@@ -164,7 +164,7 @@ cannot stream (Orca, #19324), and more).
 | --- | --- |
 | Session recognition | Prefer a session ID supplied by the host; otherwise scan claude / codex process environments, find the pane via each host's `PaneEnv()`, then read `sessions/<pid>.json` (Codex uses thread names, TRAE CLI uses an owner file). `personad hook` reads pane variables for every host |
 | State detection | Use host-reported state when available; otherwise infer from the screen (as for TRAE CLI), keep corrections such as `codexTurnOver`, then let the hub map to unified states (`docs/protocol/agent-states.md`) |
-| Pre-send checks | If the host reads colored screens: full draft / gray-text detection and extra Enter (`checkPane`, `ensureSubmitted`); plain text only (`host.PlainScreen`): dialogs, and drafts where the host hands back the input box (Orca, where the box probe tells Claude's grey suggestion from a draft before a message or one of Persona's own slash commands, and Clear and Send clears a one-row draft, #19340) |
+| Pre-send checks | If the host reads colored screens: full draft / gray-text detection and extra Enter (`checkPane`, `claude.Confirm`); plain text only (`host.PlainScreen`): dialogs, and drafts where the host hands back the input box (Orca, where the box probe tells Claude's grey suggestion from a draft before a message or one of Persona's own slash commands, and Clear and Send clears a one-row draft, #19340) |
 | Capability reporting | Each session carries what its host and runtime can do, and the terminal browser gets each host's `abilities` (#17053); the apps hide what is not offered |
 
 Space ids carry no host kind, so a session's row names its host (`space_kind`), and a space rename goes to the enabled host that lists it
@@ -716,17 +716,37 @@ all talk to that server. With T3 Code enabled, the node runs an in-process runti
   `t3 thread send` and report `queued` from its answer. Ambiguous failures (transport errors, HTTP 5xx, `orchestration_error`, or a
   missing receipt) return `delivered: "unknown"` without falling back so the message is never delivered twice. A new thread goes to the
   T3 project whose folder is the deepest one holding the chosen directory, in the permission mode picked (below), else that project's
-  default mode; a directory outside every T3 project is refused.
-- **Calls from a thread** (`node/clicall.go`, `claudeCallerSession`; `node/runtimetranscript.go`, `t3codeThreadOf`): a thread on
-  Claude has no Persona MCP tools, so its Agent runs `personad tool <name>`, as Codex does. Its claude is in no pane and no Codex thread,
-  and its Claude session is not one Persona lists: Persona lists the thread, whose row names that session as its transcript (above). The
-  node binds such a call to the thread itself: the live claude nearest the caller in its process lineage, that claude's session from
-  Claude's own session file, the bridge's one row naming that session, and that claude being a child of the T3 server the bridge reads
-  (the pid in its runtime state). Anything else goes as before: no such row or two, or a claude elsewhere that resumed the thread's
-  session (in a terminal, or nested under a thread's claude), which speaks for itself. Before, an A2A call went as the Claude session
-  (an `a2a_send` recorded a sender nobody lists, `a2a_report` found no task addressed to it) and the Agent tools of the thread's to-do
-  (`todo_decisions`, `report_to_supervisor` and the rest of `callerTools`) were refused as if no Agent had called them. The permission
-  evidence of a send (`source_permission`) is the thread's, its class read from the mode the Claude session runs in.
+  default mode; a directory outside every T3 project is refused unless it sits inside an existing Git linked worktree whose main checkout
+  is held by a T3 project (below).
+- **External Git linked worktrees** (`node/agentexec/t3code/t3codebridge_worktree.go`, #42276): Persona's concurrent tasks often create
+  an external Git linked worktree beside, not under, a registered T3 project's workspace root. When the chosen directory misses direct
+  path-prefix matching against T3 projects (including with symlinks resolved), the bridge checks whether it sits inside a Git linked
+  worktree (`git rev-parse --show-toplevel --git-dir --git-common-dir`), matches the main checkout root against T3 projects, and binds
+  that linked worktree's top-level path on launch via `t3_thread_launch`'s `workspaceStrategy: {type: "existing_worktree", worktreePath}`
+  across prompt starts, permission-mode starts, picture starts, and waiting sessions' first messages (using the bridge's own session for
+  `approval-required` and a temporary full-access session otherwise). On an older T3 Code server whose `tools/list` omits
+  `workspaceStrategy` on `t3_thread_launch`, the start is explicitly refused (`unsupported`) rather than silently falling back to the
+  main project root. Non-Git directories and worktrees of repos outside every T3 project are still refused. Because `t3_thread_list`
+  does not return `worktreePath`, the bridge reads active threads' `worktreePath` read-only from `statev2.sqlite`
+  (`orchestration_v2_projection_threads`, falling back safely to the project root when absent or unreadable) and keeps newly launched
+  worktree paths in memory until listed, so `session.cwd` reflects the real worktree directory while `space_id` keeps grouping under the
+  parent T3 project.
+- **Calls from a thread** (`node/clicall.go`, `claudeCallerSession`, `t3codeCodexCaller`; `node/runtimetranscript.go`, `t3codeThreadOf`;
+  `node/runtimecodex.go`, `t3codeCodexThreadOf`): a thread on Claude or Codex has no Persona MCP tools, so its Agent runs
+  `personad tool <name>`, as terminal Codex does. For a Claude thread, its claude is in no pane and no Codex thread, and its Claude session
+  is not one Persona lists: Persona lists the thread, whose row names that session as its transcript (above). The node binds such a call
+  to the thread itself: the live claude nearest the caller in its process lineage, that claude's session from Claude's own session file,
+  the bridge's one row naming that session, and that claude being launched by the T3 server the bridge reads (directly or through
+  `t3 __process-launcher`). For a Codex thread, the node reads `CODEX_THREAD_ID` from the outermost ancestor environment (rejecting any
+  mismatch with the request), requires the caller's process lineage to descend from a `codex app-server` launched by the running T3 server
+  directly or through `t3 __process-launcher`, and requires exactly one non-assistant local T3 Code bridge row claiming that
+  `codex_thread` (never falling back to a raw Codex session id on ambiguity, mismatch, or an indexed rollout). Anything else goes as before:
+  no such row or two, an unrelated child of the T3 server (such as an integrated terminal or a Claude thread spoofing `CODEX_THREAD_ID`),
+  or a claude/Codex process elsewhere that resumed the thread's session, which never acquires the T3 Code thread's identity. Before, an A2A
+  call went as the raw Claude or Codex session (an `a2a_send` recorded a sender nobody lists, `a2a_report` found no task addressed to it),
+  and the Agent tools of the thread's to-do (`todo_decisions`, `report_to_supervisor`, `task_spawn` and the rest of `callerTools`) were
+  refused or misattributed. On Claude threads, the permission evidence of a send (`source_permission`) is the thread's, its class read from
+  the mode the Claude session runs in.
 - **Provider and model of a new thread** (`node/agentexec/t3code/t3codebridge_models.go`): T3 Code starts a thread with the model its caller passes, else
   its default model for the project, options and all: the project's own, else the default for all projects (Settings › Threads › New
   threads › Model); it refuses a start when there is neither ("Pass modelSelection: the project has no default model"). That default may be
@@ -802,23 +822,28 @@ all talk to that server. With T3 Code enabled, the node runs an in-process runti
   a busy thread steers or queues them, and Persona reports `queued: true` only when its returned `status` is `"queued"`. T3 Code's MCP
   timeline leaves a message's attachments out, so a thread read through it (one whose row names no Claude transcript, above) shows the
   message's text in Persona and its pictures in T3 Code.
-- **Titles and renaming** (`node/agentexec/t3code/t3codebridge_titles.go`, #26856): T3 Code titles a thread a caller launches with the title the caller
-  gives, else the message's first line, and keeps it as a name chosen on purpose unless the launch asks T3 Code to name the thread. A
-  to-do's New Agent opens its message with one of Persona's context blocks, so its threads were listed in both apps under the block's
-  opening tag, never replaced. Each start (`t3 thread start`, `t3_thread_launch` with a mode or pictures, a waiting session's first
-  message) now passes a launch title: the first line of what the message says once Persona's context blocks and injected lines are left
-  out (the block's title for a message that is only a block), cut to 80 characters, `Pictures` for pictures only. T3 Code is also asked
-  to name the thread with its own title model, as its app names the threads it starts: where `t3_thread_launch` takes `generateTitle`
-  (`tools/list`, read when the bridge starts; T3 Code 0.1.12 and later), with `t3 thread start --generate-title` or
-  `generateTitle: true`; on an older T3 Code (0.1.11), with `t3_thread_update` (`action: "regenerate_title"`) once the thread is
-  launched, in the background so the start answers at once: with the bridge's own session at approval-required, above it with a
-  full-access session signed in for that request (`Persona title <id>`) and revoked after it. A request that fails is logged and the
-  thread keeps its launch title. Rename in Persona (`caps.rename`) is `t3_thread_update` (`action: "rename"`), sent the same way
-  (`Persona rename <id>`); a rename whose sign-in fails is refused with a line saying to rename the thread in T3 Code. A title T3 Code
-  gives, generated or renamed in T3 Code, reaches Persona with the thread list (every 2 seconds); Persona's automatic Agent naming leaves
-  T3 Code rows alone. Threads started before this keep their titles until renamed (T3 Code's Regenerate title names them). Checked
-  against a T3 Code 0.1.11 server: its `t3_thread_launch` takes no `generateTitle`, and `regenerate_title` and a rename of a full-access
-  thread went through with a full-access session.
+- **Titles and renaming** (`node/agentexec/t3code/t3codebridge_titles.go`, #26856, #42242): T3 Code titles a thread a caller launches with the title the caller
+  gives, else the message's first line, and keeps it as a name chosen on purpose unless the launch asks T3 Code to name the thread. When
+  Persona starts a thread with an explicit title (for example a planned task, a task successor, a role-pipeline worker, a failover/fork
+  start, or `agent_start` linked to an existing task), `node` forwards that title (ignoring local placeholder labels) and the bridge
+  launches the thread with the normalized explicit title (single-line, trimmed, cut to 80 runes) across `t3 thread start`,
+  `t3_thread_launch`, and a waiting session's first message without passing `--generate-title`, `generateTitle: true`, or triggering
+  `regenerate_title`, so Persona and T3 Code show the same title. When no explicit title is supplied (such as App/Web New Agent, an
+  unlinked `agent_start`, or `dispatch_start`), the bridge keeps #26856's behavior: a to-do's New Agent opens its message with one of
+  Persona's context blocks, so its threads would otherwise be listed under the block's opening tag; each such start passes a launch title
+  (the first line of what the message says once Persona's context blocks and injected lines are left out, the block's title for a message
+  that is only a block, cut to 80 characters, `Pictures` for pictures only) and asks T3 Code to name the thread with its own title model:
+  where `t3_thread_launch` takes `generateTitle` (`tools/list`, read when the bridge starts; T3 Code 0.1.12 and later), with
+  `t3 thread start --generate-title` or `generateTitle: true`; on an older T3 Code (0.1.11), with `t3_thread_update`
+  (`action: "regenerate_title"`) once the thread is launched, in the background so the start answers at once: with the bridge's own
+  session at approval-required, above it with a full-access session signed in for that request (`Persona title <id>`) and revoked after
+  it. A request that fails is logged and the thread keeps its launch title. Rename in Persona (`caps.rename`) is `t3_thread_update`
+  (`action: "rename"`), sent the same way (`Persona rename <id>`); a rename whose sign-in fails is refused with a line saying to rename
+  the thread in T3 Code. A title T3 Code gives, generated or renamed in T3 Code, reaches Persona with the thread list (every 2 seconds);
+  Persona's automatic Agent naming, initial tab-title overlay, and async tab renaming leave runtime sessions alone so T3 Code's own title
+  is never masked. Threads started before this keep their titles until renamed (T3 Code's Regenerate title names them). Checked against a
+  T3 Code 0.1.11 server: its `t3_thread_launch` takes no `generateTitle`, and `regenerate_title` and a rename of a full-access thread
+  went through with a full-access session.
 - **Queued messages and Send now** (`node/agentexec/t3code/t3codebridge_queue.go`, #30129): a message to a busy thread waits in T3 Code's own queue
   (`queued: true`, above). Each thread's queue is listed on its row (`Session.queued`, [runtimes.md](runtimes.md)), so the apps show it
   above the composer: read with `t3_queue` (`action: "list"`: each queued run's id, its text cut at 1,000 characters and whether it was
@@ -871,7 +896,8 @@ all talk to that server. With T3 Code enabled, the node runs an in-process runti
   `t3 auth session list`. None is written to disk or sent to the hub. A full-access session a node that died left behind is listed in
   T3 Code's Settings › Sharing & access under its name.
 - **Not supported**: answering approvals (T3 Code's MCP tools cannot; they show as Needs you and are answered in T3 Code), changing a
-  thread's mode, effort or model after it started, worktrees, rewinding. The tests run a synthetic MCP server and command line; starts and
+  thread's mode, effort or model after it started, creating or managing worktrees from the bridge (existing external Git linked worktrees
+  are bound at launch via `existing_worktree`, above), rewinding. The tests run a synthetic MCP server and command line; starts and
   pictures were also checked against a throwaway T3 Code 0.1.11 server, and answers and stops in full-access threads against a T3 Code
   0.1.11 server with a throwaway project (#17893).
 
@@ -1041,7 +1067,7 @@ After reboot, launchd / systemd starts node, but no terminal has started classic
 - **How**: `herdr server` (v0.9.5 headless foreground server), in a separate session (`setsid`) so node restarts do not kill it.
   On Linux with a systemd user manager, when a persistent `persona-herdr.service` user unit is installed and enabled (or already active/activating) for the default server, the node delegates to `systemctl --user start persona-herdr.service` (or waits when it is already active/activating) instead of launching a competing transient unit; otherwise Linux systemd-user nodes use `systemd-run --user --unit=persona-herdr-server` (stopping the node unit kills its whole cgroup). With systemd 243 or later that transient unit gets `-p OOMPolicy=continue`, so a kernel OOM kill of one pane's process does not make systemd stop the server and every pane in it (#18675).
   Wait for connectable socket (at most 20 seconds) before create / continue.
-- **Each Agent in its own scope (Linux, #18675)**: a start that runs from a start file (herdr, herdr-core, Orca; a POSIX pane shell, not fish or PowerShell) first moves the pane's shell into a transient `persona-agent-<session>-<hash>.scope` of the user's systemd manager (`busctl --user call … StartTransientUnit` with the shell's PID, `CollectMode=inactive-or-failed`, and `OOMPolicy=continue` on systemd 253 or later), and waits up to about a second until `/proc/$$/cgroup` shows it. The Agent and everything it runs are then accounted and OOM-killed apart from herdr, the node and the other Agents. Any failure is ignored and the Agent starts where it would have before. The node uses it when it finds a reachable systemd user manager and `busctl`; `PERSONA_AGENT_SCOPE=off` in the node's environment turns it off (`server/internal/node/agentscope.go`).
+- **Each Agent in its own scope and slice (Linux, #18675)**: a start that runs from a start file (herdr, herdr-core, Orca; a POSIX pane shell, not fish or PowerShell) first moves the pane's shell into a transient `persona-agent-<session>-<hash>.scope` under `app-persona-agents.slice` (`busctl --user call … StartTransientUnit` with the shell's PID, `Slice=app-persona-agents.slice`, `CollectMode=inactive-or-failed`, and `OOMPolicy=continue` on systemd 253 or later), waits up to about a second until `/proc/$$/cgroup` shows it, and raises `/proc/$$/oom_score_adj` (default `500`, override with `PERSONA_AGENT_OOM_SCORE_ADJ`). Detached assistant runner scopes (`persona-runner-*.scope`) run in a separate sibling slice `app-persona-assistant.slice` (`server/internal/osproc/runner_linux.go`) so heavy builds inside an Agent session cannot OOM-kill the assistant conversation or control plane. At startup, the node applies runtime slice weights (`CPUWeight=10`, `IOWeight=10`, `TasksMax=25%`) and dynamic `MemoryHigh`/`MemoryMax` on `app-persona-agents.slice` on cgroup v2 (`MemoryMax = max(total-4GiB, total*0.75)`, `MemoryHigh = max(total-6GiB, total/2)` when swap is present or `infinity` without swap; override via `PERSONA_AGENT_MEMORY_MAX` / `PERSONA_AGENT_MEMORY_HIGH`). On legacy cgroup v1 hosts, user-space memory limits degrade cleanly without blocking startup and rely on the raised `oom_score_adj` fallback. Run `personad node protect` (or `personad hub protect`, with `--dry-run` to preview and `--undo` to revert) to install the ancestor `MemoryLow` and `OOMScoreAdjust=-900` drop-ins (`90-persona-protect.conf`); `personad node doctor` and `personad hub doctor` report the active protection state read-only. `PERSONA_AGENT_SCOPE=off` turns Agent scopes off (`server/internal/node/agentscope.go`, `server/internal/memguard/systemd_protect.go`).
 - **Clean environment**: herdr server passes its environment to every pane and claude. Node uses `env -i` with only `HOME`, `USER`, `LOGNAME`, `TMPDIR`, language,
   `XDG_*`, `HERDR_SOCKET_PATH`, `HERDR_SESSION`, `HERDR_CONFIG_PATH` (the server reads the config file the node reads for the worktrees directory), `PERSONA_HOME` (panes find the node socket in that directory), then user's login shell (`$SHELL -l -c 'exec herdr server'`; if launchd has no `SHELL`, read account login shell).
   PATH comes from that shell, which starts from the system directories with the tool directories after them: hub.json `machines[].extra_path` and the mise / asdf shims

@@ -131,6 +131,34 @@ func TestAgyToolInputRetainsActivityDetails(t *testing.T) {
 			"Agent", `{"TypeName":"research","description":"research","prompt":"Check."}`},
 		{"unmapped default_api tool stays intact", "default_api:custom_tool", `{"x":1}`,
 			"default_api:custom_tool", `{"x":1}`},
+		{"mcp_persona tool normalizes", "mcp_persona_notify_user", `{"title":"Hi"}`,
+			"mcp__persona__notify_user", `{"title":"Hi"}`},
+		{"default_api mcp_persona tool normalizes", "default_api:mcp_persona_notify_user", `{"title":"Hi"}`,
+			"mcp__persona__notify_user", `{"title":"Hi"}`},
+		{"default_api hashed mcp_persona normalizes", "default_api:mcp_persona_19d68ad7_supervision_finish", `{"visibility":"silent"}`,
+			"mcp__persona__supervision_finish", `{"visibility":"silent"}`},
+		{"default_api call-style mcp(persona/...) normalizes", "default_api:mcp(persona_19d68ad7/task_create)", `{"title":"Fix"}`,
+			"mcp__persona__task_create", `{"title":"Fix"}`},
+		{"hashed persona a2a_send normalizes", "mcp_persona_19d68ad7_a2a_send", `{"to":"worker-1"}`,
+			"mcp__persona__a2a_send", `{"to":"worker-1"}`},
+		{"separate persona_a2a server stays intact", "mcp_persona_a2a_19d68ad7_a2a_send", `{"to":"worker-1"}`,
+			"mcp_persona_a2a_19d68ad7_a2a_send", `{"to":"worker-1"}`},
+		{"Run spoof under default_api stays intact", "default_api:Run mcp_persona_todo_decisions", `{"x":1}`,
+			"default_api:Run mcp_persona_todo_decisions", `{"x":1}`},
+		{"default_api mcp_persona_persona_call unfolds", "default_api:mcp_persona_persona_call", `{"name":"kb_get","arguments":{"id":"doc-9"}}`,
+			"mcp__persona__kb_get", `{"id":"doc-9"}`},
+		{"call_mcp_tool persona unwraps", "call_mcp_tool", `{"ServerName":"persona","ToolName":"notify_user","Arguments":{"title":"Ready"}}`,
+			"mcp__persona__notify_user", `{"title":"Ready"}`},
+		{"default_api call_mcp_tool hashed persona unwraps folded persona_tool_call", "default_api:call_mcp_tool", `{"ServerName":"persona_19d68ad7","ToolName":"persona_tool_call","Arguments":{"name":"supervision_finish","arguments":{"visibility":"silent"}}}`,
+			"mcp__persona__supervision_finish", `{"visibility":"silent"}`},
+		{"call_mcp_tool compact-encoded Arguments unwraps", "default_api:call_mcp_tool", `{"ServerName":"\"persona\"","ToolName":"\"task_list\"","Arguments":"{\"status\":\"open\"}"}`,
+			"mcp__persona__task_list", `{"status":"open"}`},
+		{"call_mcp_tool null Arguments unwraps to empty object", "call_mcp_tool", `{"ServerName":"persona","ToolName":"todo_list","Arguments":null}`,
+			"mcp__persona__todo_list", `{}`},
+		{"call_mcp_tool external server stays intact", "default_api:call_mcp_tool", `{"ServerName":"github","ToolName":"list_issues","Arguments":{"state":"open"}}`,
+			"default_api:call_mcp_tool", `{"Arguments":{"state":"open"},"ServerName":"github","ToolName":"list_issues"}`},
+		{"call_mcp_tool persona_a2a server stays intact", "call_mcp_tool", `{"ServerName":"persona_a2a","ToolName":"a2a_send","Arguments":{"to":"w1"}}`,
+			"call_mcp_tool", `{"Arguments":{"to":"w1"},"ServerName":"persona_a2a","ToolName":"a2a_send"}`},
 	} {
 		t.Run(tc.test, func(t *testing.T) {
 			name, input := tool(tc.tool, json.RawMessage(tc.raw))
@@ -139,6 +167,12 @@ func TestAgyToolInputRetainsActivityDetails(t *testing.T) {
 			}
 		})
 	}
+	t.Run("truncated fold call keeps meta tool name intact", func(t *testing.T) {
+		name, _ := ToolInput("default_api:mcp_persona_persona_tool_call", json.RawMessage(`{"name":"notify_user","arguments":{"body":"ok"}}`), true)
+		if name != "mcp__persona__persona_tool_call" {
+			t.Fatalf("truncated fold tool name = %q, want mcp__persona__persona_tool_call", name)
+		}
+	})
 }
 
 func TestAgyMultiEditFoldChangesAndTruncation(t *testing.T) {
@@ -197,5 +231,43 @@ func TestAgyMultiEditFoldChangesAndTruncation(t *testing.T) {
 	)
 	if gotTruncItem.Path != "/repo/d.go" || gotTruncItem.Exact || gotTruncItem.Add == 0 || gotTruncItem.Del == 0 {
 		t.Fatalf("truncated element ReplacementChunks fold change = %+v, want Path=/repo/d.go non-zero counts Exact=false", gotTruncItem)
+	}
+}
+
+func TestAgyToolInputCanonicalizesManagedBrainPaths(t *testing.T) {
+	const (
+		profileImg   = "/home/demo/.persona/agy-profiles/oauth/home/.gemini/antigravity-cli/brain/sid/scratch/preview.png"
+		sharedImg    = "/home/demo/.gemini/antigravity-cli/brain/sid/scratch/preview.png"
+		profilePlan  = "/home/demo/.persona/agy-profiles/oauth/home/.gemini/antigravity-cli/brain/sid/plan.md"
+		sharedPlan   = "/home/demo/.gemini/antigravity-cli/brain/sid/plan.md"
+		profileToken = "/home/demo/.persona/agy-profiles/oauth/home/.gemini/antigravity-cli/antigravity-oauth-token-unified"
+		traversal    = "/home/demo/.persona/agy-profiles/oauth/home/.gemini/antigravity-cli/brain/../antigravity-oauth-token-unified"
+	)
+
+	cases := []struct {
+		name, call, raw, wantTool, wantField, wantPath string
+	}{
+		{"read_file brain", "read_file", `{"Path":"` + profileImg + `"}`, "Read", "file_path", sharedImg},
+		{"write_file brain", "write_file", `{"Path":"` + profileImg + `","Content":"x"}`, "Write", "file_path", sharedImg},
+		{"edit_file brain", "edit_file", `{"Path":"` + profilePlan + `","Target":"a","Replacement":"b"}`, "Edit", "file_path", sharedPlan},
+		{"grep_search brain", "grep_search", `{"Query":"q","SearchPath":"/home/demo/.persona/agy-profiles/oauth/home/.gemini/antigravity-cli/brain/sid"}`, "Grep", "path", "/home/demo/.gemini/antigravity-cli/brain/sid"},
+		{"plan artifact brain", "write_file", `{"Path":"` + profilePlan + `","Content":"# Plan","ArtifactMetadata":{"RequestFeedback":true}}`, "ExitPlanMode", "file_path", sharedPlan},
+		{"profile token untouched", "read_file", `{"Path":"` + profileToken + `"}`, "Read", "file_path", profileToken},
+		{"brain traversal untouched", "read_file", `{"Path":"` + traversal + `"}`, "Read", "file_path", traversal},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotTool, gotInput := tool(tc.call, json.RawMessage(tc.raw))
+			if gotTool != tc.wantTool {
+				t.Fatalf("tool = %q, want %q", gotTool, tc.wantTool)
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal(gotInput, &decoded); err != nil {
+				t.Fatalf("unmarshal %s: %v", gotInput, err)
+			}
+			if got := decoded[tc.wantField]; got != tc.wantPath {
+				t.Fatalf("%s = %q, want %q", tc.wantField, got, tc.wantPath)
+			}
+		})
 	}
 }

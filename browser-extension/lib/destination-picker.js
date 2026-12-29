@@ -123,9 +123,27 @@
     .destination-feedback:empty { display: none; }
   `;
 
+  function createRelativeFormatter(locale) {
+    const tag = typeof locale === "string" ? locale.trim().replace(/_/g, "-") : "";
+    if (tag) {
+      try {
+        return {
+          locale: tag,
+          formatter: new Intl.RelativeTimeFormat(tag, { style: "narrow", numeric: "auto" }),
+        };
+      } catch {
+        // Fall back to the runtime default locale when a malformed tag is supplied.
+      }
+    }
+    return {
+      locale: undefined,
+      formatter: new Intl.RelativeTimeFormat(undefined, { style: "narrow", numeric: "auto" }),
+    };
+  }
+
   function create({ text, loadTargets, onSelect, selected = null, locale, doc = document }) {
     const id = `destination-picker-${++instance}`;
-    const formatter = new Intl.RelativeTimeFormat(locale, { style: "narrow", numeric: "auto" });
+    const { locale: intlLocale, formatter } = createRelativeFormatter(locale);
     const node = (tag, cls, content) => {
       const el = doc.createElement(tag);
       el.className = cls;
@@ -173,7 +191,7 @@
     section.append(label, trigger, panel, error);
 
     let targets = [], rows = [], active = -1;
-    let loading = false, selecting = false, disposed = false, version = 0;
+    let loading = false, selecting = false, disposed = false, version = 0, selectionVersion = 0;
     let refreshError = "";
     const view = doc.defaultView;
 
@@ -185,7 +203,7 @@
 
     function activate(index, scroll = false) {
       rows[active]?.element.removeAttribute("data-active");
-      active = index;
+      active = index >= 0 && index < rows.length ? index : -1;
       const current = rows[active]?.element;
       if (current) {
         current.setAttribute("data-active", "");
@@ -238,7 +256,7 @@
           if (age) {
             const time = node("time", "destination-time", age);
             time.dateTime = row.updatedAt;
-            time.title = new Date(row.updatedAt).toLocaleString(locale);
+            time.title = new Date(row.updatedAt).toLocaleString(intlLocale);
             item.append(time);
           }
           if (key === selectedKey) item.append(node("span", "destination-check", "✓"));
@@ -276,12 +294,14 @@
 
     function close(restoreFocus = false) {
       if (panel.hidden) return;
+      ++version;
+      loading = false;
       panel.hidden = true;
       activate(-1);
       trigger.setAttribute("aria-expanded", "false");
       search.setAttribute("aria-expanded", "false");
-      view.removeEventListener("resize", placePanel);
-      view.removeEventListener("scroll", placePanel, true);
+      view?.removeEventListener("resize", placePanel);
+      view?.removeEventListener("scroll", placePanel, true);
       if (restoreFocus) trigger.focus({ preventScroll: true });
     }
 
@@ -296,8 +316,8 @@
       search.setAttribute("aria-expanded", "true");
       placePanel();
       renderResults(true);
-      view.addEventListener("resize", placePanel);
-      view.addEventListener("scroll", placePanel, true);
+      view?.addEventListener("resize", placePanel);
+      view?.addEventListener("scroll", placePanel, true);
       search.focus({ preventScroll: true });
       let reply;
       try { reply = await loadTargets(); } catch { /* Show the local fallback below. */ }
@@ -311,17 +331,18 @@
 
     async function choose(target) {
       if (panel.hidden || trigger.disabled || selecting || disposed) return;
+      const pick = ++selectionVersion;
       selecting = true;
       close(true);
       trigger.setAttribute("aria-disabled", "true");
       error.textContent = "";
       let reply;
       try { reply = await onSelect(target); } catch { /* Keep the current destination. */ }
-      if (disposed) return;
-      if (reply?.ok) selected = reply.target;
-      else error.textContent = reply?.error || text("errorTargetUnavailable");
+      if (disposed || pick !== selectionVersion) return;
       selecting = false;
       trigger.removeAttribute("aria-disabled");
+      if (reply?.ok) selected = reply.target;
+      else error.textContent = reply?.error || text("errorTargetUnavailable");
       renderValue();
     }
 
@@ -369,16 +390,32 @@
     return {
       section,
       setSelected(target) {
+        if (disposed) return;
+        ++selectionVersion;
+        selecting = false;
+        trigger.removeAttribute("aria-disabled");
         selected = target;
+        error.textContent = "";
         renderValue();
         if (!panel.hidden) renderResults();
       },
       setDisabled(disabled) {
-        if (disabled) close();
-        trigger.disabled = disabled;
+        const next = Boolean(disabled);
+        if (next) {
+          close();
+          ++selectionVersion;
+          selecting = false;
+          trigger.removeAttribute("aria-disabled");
+          error.textContent = "";
+        }
+        trigger.disabled = next;
       },
       dispose() {
         close();
+        ++version;
+        ++selectionVersion;
+        selecting = false;
+        trigger.removeAttribute("aria-disabled");
         disposed = true;
       },
     };

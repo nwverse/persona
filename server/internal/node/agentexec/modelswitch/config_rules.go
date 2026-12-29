@@ -134,6 +134,7 @@ func SameCacheWarmExecution(current, stored Execution) bool {
 		current.IsMain != stored.IsMain ||
 		current.Interactive != stored.Interactive ||
 		current.Visitor != stored.Visitor ||
+		current.FixedInstructions != stored.FixedInstructions ||
 		current.SupervisionInstructions != stored.SupervisionInstructions ||
 		current.SessionProfile != stored.SessionProfile ||
 		AssistantOriginToolPolicy(current.Origin) != AssistantOriginToolPolicy(stored.Origin) {
@@ -213,10 +214,13 @@ func (m Execution) IsRouter() bool {
 	return m.SessionProfile.IsRouter()
 }
 
-// SystemLayer is the joined supervision policy, style card, and optional router system prompt.
+// SystemLayer is the joined fixed instructions, supervision policy, style card, and optional router system prompt.
 func (m Execution) SystemLayer() string {
 	return joinInstructionRemainderAndPolicy(
-		joinInstructionRemainderAndPolicy(m.SupervisionInstructions, m.StyleInstructions),
+		joinInstructionRemainderAndPolicy(
+			joinInstructionRemainderAndPolicy(m.FixedInstructions, m.SupervisionInstructions),
+			m.StyleInstructions,
+		),
 		m.SystemPrompt,
 	)
 }
@@ -307,6 +311,8 @@ func DecodeAssistantModel(raw json.RawMessage, resolveRuntime func(launcher, run
 		SystemPrompt            *string                        `json:"system_prompt"`
 		ClaudeInteractive       bool                           `json:"claude_interactive"`
 		TUISubmitConfirm        *bool                          `json:"tui_submit_confirm"`
+		Categories              *[]string                      `json:"categories"`
+		CategoriesUnknown       bool                           `json:"categories_unknown"`
 	}
 	if err := json.Unmarshal(raw, &res); err != nil {
 		return "", Execution{}, err
@@ -328,6 +334,7 @@ func DecodeAssistantModel(raw json.RawMessage, resolveRuntime func(launcher, run
 		InboxPermissionMode: res.InboxPermissionMode, DefaultPermissionMode: res.DefaultPermissionMode,
 		PermissionModeExplicit: res.PermissionModeExplicit, Interactive: res.ClaudeInteractive,
 		TUISubmitConfirm: res.TUISubmitConfirm,
+		Categories:       res.Categories, CategoriesUnknown: res.CategoriesUnknown,
 	}.WithSupervision(res.SupervisionInstructions).WithSupervisionRole(res.SupervisionRole).WithDirectLeader(res.DirectLeader).WithStyle(res.StyleInstructions).WithSessionProfile(res.SessionProfile).WithSystemPrompt(res.SystemPrompt)
 	return res.Launcher, exec, nil
 }

@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -60,6 +61,7 @@ type PublishAmbient struct {
 	repRev           uint64
 	seenRev          uint64
 	todosGen         uint64
+	snoozeRev        uint64
 	lang             string
 	justFinished     time.Duration
 	hideDispatched   bool
@@ -79,6 +81,12 @@ func NewPublishAmbient() PublishAmbient { return PublishAmbient{} }
 // WithRevisions records monotonic store/cache revision counters.
 func (a PublishAmbient) WithRevisions(archiveMark, repRev, seenRev, todosGen uint64) PublishAmbient {
 	a.archiveMark, a.repRev, a.seenRev, a.todosGen = archiveMark, repRev, seenRev, todosGen
+	return a
+}
+
+// WithSnoozeRev records the monotonic snooze revision counter so snooze mutations invalidate incremental caches.
+func (a PublishAmbient) WithSnoozeRev(snoozeRev uint64) PublishAmbient {
+	a.snoozeRev = snoozeRev
 	return a
 }
 
@@ -139,15 +147,10 @@ func InteractionDigestFromProto(ix, disp proto.Interaction) InteractionDigestIte
 }
 
 // HashPendingInteractions returns a stable digest over one machine's pending interaction map.
-func HashPendingInteractions[P any](
-	machine string, pending map[string]P, unpack func(P) (ix, disp proto.Interaction),
-) uint64 {
-	var items []InteractionDigestItem
-	for _, p := range pending {
-		ix, disp := unpack(p)
-		if ix.MachineID == machine {
-			items = append(items, InteractionDigestFromProto(ix, disp))
-		}
+func HashPendingInteractions(pending []fleetstate.ActiveCardView) uint64 {
+	items := make([]InteractionDigestItem, 0, len(pending))
+	for _, v := range pending {
+		items = append(items, InteractionDigestFromProto(v.Ix(), v.Display()))
 	}
 	return HashInteractions(items)
 }
@@ -251,27 +254,49 @@ func HashHeldRows(held map[string]proto.Session) uint64 {
 	return h.Sum64()
 }
 
+// hashReportedModels returns a stable content digest over a session's configured pick -> reported_model map
+// so editing or clearing a provider's reported_model marks settled rows dirty without needing a raw node delta.
+func hashReportedModels(m map[string]string) uint64 {
+	if len(m) == 0 {
+		return 0
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	h := fnv.New64a()
+	for _, k := range keys {
+		_, _ = h.Write([]byte(k))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(m[k]))
+		_, _ = h.Write([]byte{0})
+	}
+	return h.Sum64()
+}
+
 // rowProjectionSig captures every server-projected field that can change on an otherwise
 // settled row outside a raw device delta: all Fold.Apply outputs, unified state/quiet/unread/
-// archive/attention flags, computed AgentView (phase/counted/rank/reason), and full
-// Undelivered message content (state/text/error/retry).
+// archive/attention flags, computed AgentView (phase/counted/rank/reason), full
+// Undelivered message content (state/text/error/retry), and configured ReportedModels.
 type rowProjectionSig struct {
-	underMachine    string
-	under           string
-	as              string
-	side            string
-	hasChildren     bool
-	children        proto.SessionChildren
-	state           string
-	quiet           bool
-	unseenResult    bool
-	archived        bool
-	attentionReason string
-	viewPhase       string
-	viewCounted     bool
-	viewRank        int
-	viewReasonKind  string
-	undeliveredHash uint64
+	underMachine       string
+	under              string
+	as                 string
+	side               string
+	hasChildren        bool
+	children           proto.SessionChildren
+	state              string
+	quiet              bool
+	unseenResult       bool
+	archived           bool
+	attentionReason    string
+	viewPhase          string
+	viewCounted        bool
+	viewRank           int
+	viewReasonKind     string
+	undeliveredHash    uint64
+	reportedModelsHash uint64
 }
 
 func rowProjectionSigOf(r *proto.Session) rowProjectionSig {
@@ -301,6 +326,9 @@ func rowProjectionSigOf(r *proto.Session) rowProjectionSig {
 			if r.Hierarchy.View.Reason != nil {
 				sig.viewReasonKind = string(r.Hierarchy.View.Reason.Kind)
 			}
+		}
+		if len(r.Hierarchy.ReportedModels) > 0 {
+			sig.reportedModelsHash = hashReportedModels(r.Hierarchy.ReportedModels)
 		}
 	}
 	return sig
@@ -339,10 +367,22 @@ type DirtyBook struct {
 
 // ConsumeDelta fetches machine's incremental delta since the last consumed revision and advances the cursor.
 func (d *DirtyBook) ConsumeDelta(machine string, fetch func(sinceRev uint64) (devices.SessionDelta, bool)) devices.SessionDelta {
+	return d.consumeDelta(machine, 0, func(sinceRev, _ uint64) (devices.SessionDelta, bool) {
+		return fetch(sinceRev)
+	})
+}
+
+// ConsumeDeltaUntil fetches the delta bounded by untilRev, the revision captured with the event's list snapshot.
+// It advances the cursor only to the returned revision, so a slower projection cannot consume a newer event's delta.
+func (d *DirtyBook) ConsumeDeltaUntil(machine string, untilRev uint64, fetch func(sinceRev, untilRev uint64) (devices.SessionDelta, bool)) devices.SessionDelta {
+	return d.consumeDelta(machine, untilRev, fetch)
+}
+
+func (d *DirtyBook) consumeDelta(machine string, untilRev uint64, fetch func(sinceRev, untilRev uint64) (devices.SessionDelta, bool)) devices.SessionDelta {
 	d.mu.Lock()
 	prevRev := d.lastDeltaRev[machine]
 	d.mu.Unlock()
-	delta, found := fetch(prevRev)
+	delta, found := fetch(prevRev, untilRev)
 	if !found {
 		return devices.NewFullSessionDelta(0)
 	}
@@ -350,7 +390,9 @@ func (d *DirtyBook) ConsumeDelta(machine string, fetch func(sinceRev uint64) (de
 	if d.lastDeltaRev == nil {
 		d.lastDeltaRev = map[string]uint64{}
 	}
-	d.lastDeltaRev[machine] = delta.Revision()
+	if delta.Revision() > d.lastDeltaRev[machine] {
+		d.lastDeltaRev[machine] = delta.Revision()
+	}
 	d.mu.Unlock()
 	return delta
 }

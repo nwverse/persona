@@ -3,18 +3,19 @@ import type { PublicPlacements } from "./ui-placements-client";
 import {
   releasedSpecFromDefaults,
   resolveRegionPlacements,
-  type PlacementsWithResolved,
-  type ResolvedUIPlacementRegion,
 } from "./ui-placements-resolve";
 import {
   uIPlacementEntryVariantID,
   uIPlacementID,
   uIPlacementManagerID,
+  uIPlacementMountID,
   uIPlacementRegionID,
   uIPlacementRevision,
   uIPlacementScope,
   uIPlacementSlotID,
+  uIPlacementVariantID,
   type UIPlacementBucket,
+  type UIPlacementResolvedBucket,
   type UIPlacementVisibility,
 } from "./ui-placements-wire";
 
@@ -38,8 +39,8 @@ function makeSnapshot(opts?: {
   baseline?: UIPlacementBucket[];
   overrides?: UIPlacementBucket[];
   effective?: UIPlacementBucket[];
-  resolved?: ResolvedUIPlacementRegion[];
-}): PlacementsWithResolved {
+  resolved?: UIPlacementResolvedBucket[];
+}): PublicPlacements {
   const baseline = opts?.baseline ?? [];
   return {
     layout: {
@@ -79,17 +80,23 @@ describe("resolveRegionPlacements", () => {
       ],
       resolved: [
         {
-          scope: "web:regular",
-          region_id: REGION,
-          mount: "context",
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(REGION),
+          mount: uIPlacementMountID("context"),
           count_rule: "overflow",
           limit: 2,
-          variant: "compact",
+          variant: uIPlacementVariantID("compact"),
           entries: [
-            { id: "core/test.c", visibility: "pinned", slot: "left", variant: "icon-label", source: "override" },
-            { id: "core/test.a", visibility: "pinned", source: "adopted" },
-            { id: "core/test.b", visibility: "pinned", source: "released" },
-            { id: "core/test.d", visibility: "hidden", source: "released" },
+            {
+              id: uIPlacementID("core/test.c"),
+              visibility: "pinned",
+              slot: uIPlacementSlotID("left"),
+              variant: uIPlacementEntryVariantID("icon-label"),
+              source: "override",
+            },
+            { id: uIPlacementID("core/test.a"), visibility: "pinned", source: "adopted" },
+            { id: uIPlacementID("core/test.b"), visibility: "pinned", source: "released" },
+            { id: uIPlacementID("core/test.d"), visibility: "hidden", source: "released" },
           ],
         },
       ],
@@ -217,5 +224,28 @@ describe("resolveRegionPlacements", () => {
       { protectedCount: 3 },
     );
     expect(unlimitedRes.pinned).toEqual(["core/test.a", "core/test.b"]);
+  });
+
+  it("permutes disjoint co-orderable groups independently when orderGroups is specified", () => {
+    const groupA = ["core/test.a", "core/test.b"] as const;
+    const groupB = ["core/test.c", "core/test.d"] as const;
+    const bucket: UIPlacementBucket = {
+      scope: uIPlacementScope("web:regular"),
+      region_id: uIPlacementRegionID(REGION),
+      // Entry from groupB appears before a single entry from groupA while groupA's second item is unadopted.
+      entries: [
+        { id: uIPlacementID("core/test.d"), visibility: "pinned", binding: { hosts: ["web"] } },
+        { id: uIPlacementID("core/test.a"), visibility: "pinned", binding: { hosts: ["web"] } },
+        { id: uIPlacementID("core/test.c"), visibility: "pinned", binding: { hosts: ["web"] } },
+      ],
+    };
+    const snapshot = makeSnapshot({ effective: [bucket] });
+    const spec = {
+      ...releasedSpecFromDefaults(REGION, "none", IDS, DEFAULTS),
+      orderGroups: [groupA, groupB],
+    };
+    const applied = resolveRegionPlacements(snapshot, "regular", spec);
+    // Group A keeps [a, b] in slots 0..1; Group B permutes to [d, c] in slots 2..3.
+    expect(applied.order).toEqual(["core/test.a", "core/test.b", "core/test.d", "core/test.c"]);
   });
 });

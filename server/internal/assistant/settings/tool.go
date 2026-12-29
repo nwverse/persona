@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -65,6 +66,9 @@ func RunTool(ctx context.Context, h toolHost, call assistantwire.ToolCall, args 
 	var a ToolInput
 	if err := json.Unmarshal(args, &a); err != nil {
 		return proto.TextResult(fmt.Sprintf("invalid arguments: %v", err), true)
+	}
+	if a.Action != "" && a.Action != "list" && ManagerKey(a.Key) == RetiredCompactSummaryMaxBytesKey {
+		return proto.TextResult(i18n.T(h.Lang(ctx), "assistant-settings_tool.retired_compact_summary_max_bytes"), false)
 	}
 	if a.Action == "remove" && len(a.Value) == 0 && a.ID != "" {
 		a.Value, _ = json.Marshal(a.ID)

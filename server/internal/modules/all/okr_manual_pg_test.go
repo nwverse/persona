@@ -1,4 +1,4 @@
-//go:build !persona_without_health && !persona_core_only
+//go:build !persona_without_task_workspace && !persona_core_only
 
 package all
 
@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -18,11 +19,53 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/modules/task-workspace"
 	"github.com/nwverse/persona/server/internal/modules/task-workspace/okr"
 	"github.com/nwverse/persona/server/internal/modules/task-workspace/okr/okrwire"
 )
+
+var pgOkrTemplate = sync.OnceValues(func() (string, error) {
+	ctx := context.Background()
+	u, err := dbtest.Template(ctx, os.Getenv(dbtest.Env))
+	if err != nil {
+		return "", err
+	}
+	d, err := db.Open(ctx, u, db.ManagerSet)
+	if err != nil {
+		return "", err
+	}
+	d.Close()
+	return db.DatabaseName(u), nil
+})
+
+func pgOkrDB(t *testing.T) *db.DB {
+	t.Helper()
+	base := os.Getenv(dbtest.Env)
+	if base == "" {
+		t.Skip("PERSONA_TEST_DATABASE_URL not set")
+	}
+	template, err := pgOkrTemplate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := dbtest.Copy(t.Context(), base, template)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := dbtest.Return(dbtest.ForTest(context.Background(), t.Name()), base, u); err != nil {
+			t.Logf("dbtest: database not reused: %v", err)
+		}
+	})
+	d, err := db.Open(t.Context(), u, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.Close)
+	return d
+}
 
 // pgOkrSpaceRecords binds the kernel record engine to the task-workspace
 // module space, exactly as the manager host does for a loaded module.
@@ -43,12 +86,8 @@ func (r pgOkrSpaceRecords) Commit(ctx context.Context, b modapi.RecordCommitRequ
 
 type pgOkrConfig struct {
 	modapi.WorkspaceConfigPort
-	mu           sync.Mutex
-	dirs         []modapi.WorkspaceDirection
-	mergeMissing bool
-	mergeProof   *modapi.WorkspaceMergeProof
-	mergeLineage []modapi.WorkspaceMergeLineage
-	confirmCalls int
+	mu   sync.Mutex
+	dirs []modapi.WorkspaceDirection
 }
 
 func (c *pgOkrConfig) CheckTarget(http.ResponseWriter, *http.Request) bool { return true }
@@ -65,45 +104,6 @@ func (c *pgOkrConfig) Direction(_ context.Context, id modapi.WorkspaceDirectionI
 }
 func (c *pgOkrConfig) Directions(context.Context) ([]modapi.WorkspaceDirection, error) {
 	return c.dirs, nil
-}
-
-// ConfirmWorkspaceMerge is the test adapter: it echoes the persisted proof
-// with the single seeded lineage. Tests mutate dirs or the merge knobs to
-// simulate an ended tenure, a missing proof, a conflicting landing revision
-// or a changed lineage.
-func (c *pgOkrConfig) ConfirmWorkspaceMerge(_ context.Context, todoID modapi.WorkspaceTaskID, proof modapi.WorkspaceMergeProof) (modapi.WorkspaceMergeDelivery, bool, error) {
-	c.mu.Lock()
-	c.confirmCalls++
-	missing := c.mergeMissing
-	proofOverride := c.mergeProof
-	lineageOverride := c.mergeLineage
-	dirs := c.dirs
-	c.mu.Unlock()
-	if missing || len(dirs) != 1 || dirs[0].TenureID == "" {
-		return modapi.WorkspaceMergeDelivery{}, false, nil
-	}
-	returned := proof
-	if proofOverride != nil {
-		returned = *proofOverride
-	}
-	lineage := []modapi.WorkspaceMergeLineage{{
-		Direction: dirs[0].ID,
-		Tenure:    dirs[0].TenureID,
-	}}
-	if lineageOverride != nil {
-		lineage = lineageOverride
-	}
-	return modapi.WorkspaceMergeDelivery{
-		TodoID:  todoID,
-		Proof:   returned,
-		Lineage: lineage,
-	}, true, nil
-}
-
-func (c *pgOkrConfig) mergeConfirmCalls() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.confirmCalls
 }
 
 type pgOkrTodos struct {
@@ -129,7 +129,7 @@ func (pgOkrPrompts) ToolPrompt(name string) (string, modapi.ToolSchema) {
 func (pgOkrPrompts) Translate(_, key string, _ map[string]any) string { return key }
 
 type pgOkrRun struct {
-	key, requestID, eventKey, eventName, runID string
+	key, requestID, runID string
 }
 
 // pgOkrSchedules is a concurrency-safe owned-schedule double. It drives the
@@ -143,13 +143,6 @@ type pgOkrSchedules struct {
 	runs      []pgOkrRun
 
 	inspectCalls int
-	eventCalls   int
-	// running holds the owned tasks with an occurrence under way: as the scheduler's one occurrence per task
-	// (schedule.ErrTaskBusy), another event run of the same task answers modapi.ErrOwnedRunBusy without running.
-	running map[string]bool
-	// eventUnknown makes RunOwnedEvent report a lost node outcome after the
-	// module admission entered execution, without delivering an artifact.
-	eventUnknown bool
 
 	entered chan struct{}
 	release chan struct{}
@@ -266,6 +259,7 @@ func (p *pgOkrSchedules) AuthorizeCollector(_ context.Context, key string, spec 
 	}
 	cur.Collector = modapi.CollectorGrant{
 		Approved: true, AllowManual: spec.AllowManual, Consumer: pgOkrSlot, Generation: cur.Generation,
+		Manifest: spec.Manifest,
 	}
 	p.tasks[key] = cur
 	return cur, nil
@@ -321,82 +315,10 @@ func hashOkrRequest(key, requestID string) uint64 {
 	return h
 }
 
-// RunOwnedEvent drives the same consumer and artifact path as the real core
-// event slot, using the stable event key as the run identity.
-func (p *pgOkrSchedules) RunOwnedEvent(ctx context.Context, key, eventKey, eventName string, _ time.Time) (modapi.OwnedEventRun, error) {
-	p.mu.Lock()
-	if p.running[key] {
-		p.mu.Unlock()
-		return modapi.OwnedEventRun{RunID: modapi.ScheduleRunID("run_" + fmt.Sprintf("%016x", hashOkrRequest(key, eventKey)))}, modapi.ErrOwnedRunBusy
-	}
-	if p.running == nil {
-		p.running = map[string]bool{}
-	}
-	p.running[key] = true
-	defer func() { p.mu.Lock(); delete(p.running, key); p.mu.Unlock() }()
-	p.eventCalls++
-	cur := p.tasks[key]
-	consumer := p.consumers[pgOkrSlot]
-	entered, release := p.entered, p.release
-	payload := p.payload
-	unknown := p.eventUnknown
-	p.mu.Unlock()
-
-	runID := "run_" + fmt.Sprintf("%016x", hashOkrRequest(key, eventKey))
-	occ := modapi.ScheduleOccurrence{
-		OwnerKey: key, TaskID: cur.TaskID,
-		RunID: modapi.ScheduleRunID(runID), EventKey: eventKey,
-	}
-	if err := consumer.DispatchSchedule(ctx, occ); err != nil {
-		return modapi.OwnedEventRun{RunID: occ.RunID}, err
-	}
-	p.mu.Lock()
-	p.runs = append(p.runs, pgOkrRun{key: key, eventKey: eventKey, eventName: eventName, runID: runID})
-	p.mu.Unlock()
-
-	if unknown {
-		// The node outcome was lost after the execution admission was
-		// recorded; the module must terminalize unknown and never replay.
-		return modapi.OwnedEventRun{RunID: occ.RunID, Unknown: true},
-			errors.New("scheduled script completion unknown")
-	}
-
-	if entered != nil {
-		close(entered)
-		select {
-		case <-release:
-		case <-ctx.Done():
-			return modapi.OwnedEventRun{RunID: occ.RunID}, ctx.Err()
-		}
-	}
-	if payload != nil {
-		artifact, ok := consumer.(modapi.ScheduleArtifactConsumer)
-		if !ok {
-			return modapi.OwnedEventRun{RunID: occ.RunID}, modapi.ErrScheduleUnavailable
-		}
-		if err := artifact.DispatchArtifact(ctx, occ, payload); err != nil {
-			return modapi.OwnedEventRun{RunID: occ.RunID}, err
-		}
-	}
-	return modapi.OwnedEventRun{RunID: occ.RunID}, nil
-}
-
-type pgOkrEvents struct {
-	mu        sync.Mutex
-	consumers map[string]modapi.EventConsumer
-}
-
-func (e *pgOkrEvents) RegisterEventConsumer(name string, consumer modapi.EventConsumer) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.consumers[name] = consumer
-	return nil
-}
-
-func (e *pgOkrEvents) consumer(name string) modapi.EventConsumer {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.consumers[name]
+// RunOwnedEvent is required by modapi.SchedulePort. Event-triggered OKR collection was removed; the module no
+// longer registers an event consumer, so the test double rejects every event run.
+func (p *pgOkrSchedules) RunOwnedEvent(context.Context, string, string, string, time.Time) (modapi.OwnedEventRun, error) {
+	return modapi.OwnedEventRun{}, modapi.ErrScheduleNotEligible
 }
 
 type pgOkrHost struct {
@@ -405,7 +327,6 @@ type pgOkrHost struct {
 	records   modapi.RecordsPort
 	schedules *pgOkrSchedules
 	todos     modapi.TodoPort
-	events    *pgOkrEvents
 	jobs      map[string]func(context.Context) error
 }
 
@@ -429,7 +350,7 @@ func (h *pgOkrHost) Tasks() modapi.TaskPort                     { return nil }
 func (h *pgOkrHost) Todos() modapi.TodoPort                     { return h.todos }
 func (h *pgOkrHost) Records() modapi.RecordsPort                { return h.records }
 func (h *pgOkrHost) Schedules() modapi.SchedulePort             { return h.schedules }
-func (h *pgOkrHost) Events() modapi.EventPort                   { return h.events }
+func (h *pgOkrHost) Events() modapi.EventPort                   { return nil }
 
 type pgOkrEnv struct {
 	t         *testing.T
@@ -440,16 +361,11 @@ type pgOkrEnv struct {
 	tenure    string
 	key       string
 	db        *db.DB
-
-	// periodStart/periodEnd override the fixed cycle window so event tests can
-	// anchor the merge time to the real clock without sleeping.
-	periodStart time.Time
-	periodEnd   time.Time
 }
 
 func newPgOkrEnv(t *testing.T, name string) *pgOkrEnv {
 	t.Helper()
-	database := healthDB(t)
+	database := pgOkrDB(t)
 
 	direction := "pg-" + name
 	tenure := "term"
@@ -466,13 +382,11 @@ func newPgOkrEnv(t *testing.T, name string) *pgOkrEnv {
 		},
 		backend: backend,
 	}
-	events := &pgOkrEvents{consumers: map[string]modapi.EventConsumer{}}
 	host := &pgOkrHost{
 		mux:       http.NewServeMux(),
 		records:   records,
 		schedules: schedules,
 		todos:     &pgOkrTodos{config: config},
-		events:    events,
 	}
 	if err := (taskworkspace.Module{}).Register(host); err != nil {
 		t.Fatalf("register module: %v", err)
@@ -520,14 +434,8 @@ func (e *pgOkrEnv) raw(method, path string, body any) (int, map[string]any) {
 
 func (e *pgOkrEnv) setupCycleAndArm() {
 	e.t.Helper()
-	periodStart := e.periodStart
-	periodEnd := e.periodEnd
-	if periodStart.IsZero() {
-		periodStart = time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
-	}
-	if periodEnd.IsZero() {
-		periodEnd = time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC)
-	}
+	periodStart := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	periodEnd := time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC)
 	// The cycle save runs the same reconcile sweep inline, so the arm signal
 	// must be installed before the authoritative writes.
 	armed := make(chan struct{})
@@ -559,6 +467,24 @@ func (e *pgOkrEnv) setupCycleAndArm() {
 		Series: []okrwire.MetricSeries{{
 			ID: "primary", MetricID: "latency", EnvFingerprint: "linux-amd64", Role: okr.SeriesPrimary, ExpectedCadence: 24 * time.Hour,
 		}},
+		Measurement: &okrwire.MeasurementDefinition{
+			Version:           "pg-v1",
+			ExpectedCadence:   24 * time.Hour,
+			DeclaredReadScope: []string{"testdata/sample.json"},
+			Script: okrwire.MeasurementScript{
+				Interpreter:    "/bin/sh",
+				Source:         "#!/bin/sh\nprintf '{\"version\":1,\"payload\":{}}'\n",
+				Directory:      "/",
+				TimeoutSeconds: 60,
+			},
+			FactSpec: okrwire.FactSpec{
+				Version:      "pg-v1",
+				RowKey:       "item_id",
+				PopulationID: "sample_items",
+				Columns:      []okrwire.FactColumn{{ID: "item_id", Type: okrwire.FactColumnTypeID, Required: true}},
+				Reductions:   []okrwire.MetricReduction{{ID: "latency", Op: okrwire.MetricReductionCount}},
+			},
+		},
 	}
 	if status, body := e.raw(http.MethodPost, "/cycles", cycle); status != http.StatusOK {
 		e.t.Fatalf("cycle status %d body=%v", status, body)
@@ -679,49 +605,6 @@ func (e *pgOkrEnv) coreRuns() int {
 	e.schedules.mu.Lock()
 	defer e.schedules.mu.Unlock()
 	return len(e.schedules.runs)
-}
-
-// enableEventGrant arms the separately approved event source on the fake
-// schedule exactly as the manager projection would after owner review.
-func (e *pgOkrEnv) enableEventGrant(since time.Time) {
-	e.schedules.mu.Lock()
-	defer e.schedules.mu.Unlock()
-	cur := e.schedules.tasks[e.key]
-	cur.GrantedEvent = modapi.WorkspaceDeliveryMergedEvent
-	cur.EventSince = since
-	e.schedules.tasks[e.key] = cur
-}
-
-func (e *pgOkrEnv) mergeProof(mergedAt time.Time) modapi.WorkspaceMergeProof {
-	var proof modapi.WorkspaceMergeProof
-	proof.Repository.Provider = "github"
-	proof.Repository.InstanceURL = "https://github.com"
-	proof.Repository.Path = "example/project"
-	proof.Repository.CanonicalURL = proof.Repository.InstanceURL + "/" + proof.Repository.Path
-	proof.PRURL = proof.Repository.CanonicalURL + "/pull/42"
-	proof.HeadOID = "1111111111111111111111111111111111111111"
-	proof.ResultOID = "2222222222222222222222222222222222222222"
-	proof.MergedAt = mergedAt
-	return proof
-}
-
-func (e *pgOkrEnv) sendMergeEvent(proof modapi.WorkspaceMergeProof) error {
-	consumer := e.host.events.consumer(modapi.WorkspaceDeliveryMergedEvent)
-	if consumer == nil {
-		e.t.Fatal("workspace delivery event consumer was not registered")
-	}
-	delivery := modapi.WorkspaceMergeDelivery{
-		TodoID: modapi.WorkspaceTaskID("todo-" + e.direction),
-		Proof:  proof,
-		Lineage: []modapi.WorkspaceMergeLineage{{
-			Direction: modapi.WorkspaceDirectionID(e.direction),
-			Tenure:    modapi.WorkspaceTenureID(e.tenure),
-		}},
-	}
-	return consumer.HandleEvent(context.Background(), modapi.Event{
-		Name:           modapi.WorkspaceDeliveryMergedEvent,
-		WorkspaceMerge: &delivery,
-	})
 }
 
 func TestPostgresOkrManualCommitReplayAndBoard(t *testing.T) {

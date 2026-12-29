@@ -84,20 +84,25 @@ func dedupeCandidates(projects []*Project) []dedupeCandidate {
 			parents[p.Parent] = true
 		}
 	}
-	var live []*Project
+	type indexedProject struct {
+		*Project
+		people, chats, items, words kblexicon.TermSet
+	}
+	var live []indexedProject
 	for _, p := range projects {
 		if p.Live() && p.Status != "ignored" && !protectedProject(p) && !parents[p.Slug] {
-			live = append(live, p)
+			live = append(live, indexedProject{p, kblexicon.NewTermSet(p.People), kblexicon.NewTermSet(p.Chats),
+				kblexicon.NewTermSet(p.Items), kblexicon.NewTermSet(nameWords(p))})
 		}
 	}
 	var out []dedupeCandidate
 	for i := 0; i < len(live); i++ {
 		for j := i + 1; j < len(live); j++ {
 			a, b := live[i], live[j]
-			shared := overlap(a.People, b.People)
-			chats := overlap(a.Chats, b.Chats)
-			items := overlap(a.Items, b.Items)
-			words := overlap(nameWords(a), nameWords(b))
+			shared := a.people.Overlap(b.people)
+			chats := a.chats.Overlap(b.chats)
+			items := a.items.Overlap(b.items)
+			words := a.words.Overlap(b.words)
 			smaller := min(len(a.People), len(b.People))
 			// Everyone is in a few big groups: people alone count only when it is a good part of the smaller side.
 			byPeople := shared >= dedupeMinShared && smaller > 0 && float64(shared)/float64(smaller) >= 0.3
@@ -108,7 +113,7 @@ func dedupeCandidates(projects []*Project) []dedupeCandidate {
 			if smaller > 0 {
 				score += 5 * float64(shared) / float64(smaller)
 			}
-			out = append(out, dedupeCandidate{a: a, b: b, shared: shared, score: score})
+			out = append(out, dedupeCandidate{a: a.Project, b: b.Project, shared: shared, score: score})
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool {
@@ -118,22 +123,6 @@ func dedupeCandidates(projects []*Project) []dedupeCandidate {
 		return pairKey(out[i].a.Slug, out[i].b.Slug) < pairKey(out[j].a.Slug, out[j].b.Slug)
 	})
 	return out
-}
-
-func overlap(a, b []string) int {
-	set := map[string]bool{}
-	for _, x := range a {
-		set[x] = true
-	}
-	n := 0
-	seen := map[string]bool{}
-	for _, x := range b {
-		if set[x] && !seen[x] {
-			seen[x] = true
-			n++
-		}
-	}
-	return n
 }
 
 // nameWords are the words of a project's name and aliases, lowercased, two characters or more: "Acme codex plan" →
@@ -624,21 +613,36 @@ func rank(p string) int {
 	return 4
 }
 
-// mergeLogs rewrites keep's timeline with drop's lines in it, by time (the lines start with "- 2006-01-02 15:04").
+// mergeLogs rewrites keep's active log.md with drop's lines not already present in keep's archive shards or active
+// log.md, by time (the lines start with "- 2006-01-02 15:04"). Archive shards under keep/logs/*.md stay untouched so
+// historical entries are never duplicated into log.md.
 func (e *Engine) mergeLogs(keepSlug, dropSlug string) error {
-	lines := e.Store.projectLog(keepSlug, math.MaxInt) // both in the archive's zone
-	other := e.Store.projectLog(dropSlug, math.MaxInt)
+	other := e.Store.projectLog(dropSlug, math.MaxInt) // both in the archive's zone
 	if len(other) == 0 {
 		return nil
 	}
-	seen := map[string]bool{}
+	shards, err := e.Store.projectShardLog(keepSlug)
+	if err != nil {
+		return err
+	}
+	lines := e.Store.projectActiveLog(keepSlug)
+	seen := make(map[string]bool, len(shards)+len(lines))
+	for _, l := range shards {
+		seen[l] = true
+	}
 	for _, l := range lines {
 		seen[l] = true
 	}
+	added := false
 	for _, l := range other {
 		if !seen[l] {
+			seen[l] = true
 			lines = append(lines, l)
+			added = true
 		}
+	}
+	if !added {
+		return nil
 	}
 	sort.SliceStable(lines, func(i, j int) bool { return logTime(lines[i]) < logTime(lines[j]) })
 	return e.Store.WriteLog(keepSlug, lines)

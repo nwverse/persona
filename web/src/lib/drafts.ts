@@ -8,7 +8,7 @@ import { canonicalStorageKey, storedKeyAlias, storedValue, storeValue, removeSto
 // picked words or on lines of code (lib/comments.ts, #2437) is one more entry of that list: the message quote is
 // at most one (a new one replaces it), comments pile up, each its own block after it.
 import { useSyncExternalStore } from "react";
-import { clampComment, commentBlock, isCommentHead, parseCommentBlock, type QuoteComment } from "./comments";
+import { commentBlock, isCommentHead, parseCommentBlock, type QuoteComment } from "./comments";
 import { uuid } from "./format";
 import type { EditedImage } from "./image-edit";
 import { draftText, joinInline, readInlineDraft, writeInlineDraft } from "./inline-mentions";
@@ -20,6 +20,12 @@ export interface DraftImage {
   name: string;
   mime: string;
   data: string; // base64
+  /** True when `data` is already the untouched original file, so no separate machine upload is needed. */
+  originalPreserved?: boolean;
+  /** Absolute path on `originalMachineId` where the untouched full-resolution original was uploaded. */
+  originalPath?: string;
+  /** Machine id that `originalPath` belongs to (ignored if the draft moves to a different machine). */
+  originalMachineId?: string;
 }
 
 export interface CommentImage extends DraftImage {
@@ -80,8 +86,8 @@ export type DraftEvent =
   /** A link's prefilled text (lib/link-text.ts): it fills an empty box and goes under a draft, never over it. */
   | { type: "link"; text: string }
   /** `edited`: the picture came out of the image editor; its source, edits and history, so the composer's tile opens
-   *  it where the editor stopped (#4991). */
-  | { type: "image"; image: DraftImage; edited?: EditedImage };
+   *  it where the editor stopped (#4991). `editedOriginal`: full-resolution edited blob when rendered at high DPI. */
+  | { type: "image"; image: DraftImage; edited?: EditedImage; editedOriginal?: Blob };
 
 /** "> " in front of every line, then a blank line, then what was already typed (ChatView.swift bindMenu). */
 export function withQuote(draft: string, text: string): string {
@@ -304,7 +310,7 @@ export function resetDraftStoresForTests() {
   explicitlyClearedImages.clear();
 }
 
-function putQuotes(key: string, st: QuoteState) {
+export function putQuotes(key: string, st: QuoteState) {
   if (conversationKeyDeleted(key)) st = EMPTY;
   const previous = quoteStates.get(key)?.list ?? [];
   quoteStates.delete(key); // insertion order is the memory LRU
@@ -362,39 +368,16 @@ export function moveQuotes(from: string, to: string) {
   putQuotes(to, { list: merged, editing: target.editing ?? source.editing, fresh: target.editing ? target.fresh : source.fresh });
 }
 
-export function setCommentImages(key: string, id: string, update: (images: readonly CommentImage[]) => readonly CommentImage[]) {
-  const st = getQuotes(key);
-  const list = st.list.map((q) => q.id === id && q.comment ? { ...q, images: update(q.images ?? []) } : q);
-  putQuotes(key, { ...st, list });
-}
-
 export function removeQuote(key: string, id: string) {
   const st = getQuotes(key);
   const list = st.list.filter((q) => q.id !== id);
   putQuotes(key, { list, editing: st.editing === id ? null : st.editing, fresh: st.editing === id ? false : st.fresh });
 }
 
-/** The note of a comment card; `done` closes it for writing. */
-export function setNote(key: string, id: string, body: string, done = false) {
-  const st = getQuotes(key);
-  const list = st.list.map((q) => (q.id === id && q.comment ? { ...q, comment: { ...q.comment, body: clampComment(body) } } : q));
-  putQuotes(key, done ? { list, editing: null, fresh: false } : { ...st, list });
-}
-
 /** Opens a card's note for writing again (a click on "Comment"). */
 export function editNote(key: string, id: string) {
   const st = getQuotes(key);
   if (st.editing !== id) putQuotes(key, { ...st, editing: id, fresh: false });
-}
-
-/** Esc in a note: a new card goes, an older one goes back to the start of this edit. */
-export function cancelNote(key: string, id: string, previous: string, images?: readonly CommentImage[]) {
-  const st = getQuotes(key);
-  if (st.fresh && st.editing === id) removeQuote(key, id);
-  else {
-    const list = st.list.map((q) => q.id === id && q.comment ? { ...q, images, comment: { ...q.comment, body: clampComment(previous) } } : q);
-    putQuotes(key, { list, editing: null, fresh: false });
-  }
 }
 
 /** A pulled-back queued message goes under what is typed, on its own line (AppModel.editQueued). */

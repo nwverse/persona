@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 )
 
@@ -112,10 +113,10 @@ func TestLiveHerdrResumesThroughTheLauncher(t *testing.T) {
 		a.pane = tab.RootPane.ID
 	}
 	own := n.agentMCPConfig()
-	n.panes = map[string]string{}
+	n.panes = boundPanes(nil)
 	for _, a := range agents {
 		a.id = newUUID()
-		line := n.agentCommand(withHerdrAgent("claude", n.claudeCommandLine(a.spec, "--session-id "+a.id, shellQuote)), shellQuote, herdrPaneShell())
+		line := n.agentCommand(withHerdrAgent("claude", termherdr.ClaudeCommandLine(resumeBuildDeps{n: n}, a.spec, "--session-id "+a.id, shellQuote)), shellQuote, herdrPaneShell())
 		t.Logf("LIVE start %s in %s: %s", a.name, a.pane, line)
 		if err := c.PaneRun(ctx, a.pane, line); err != nil {
 			t.Fatal(err)
@@ -156,7 +157,7 @@ func TestLiveHerdrResumesThroughTheLauncher(t *testing.T) {
 		if err := attach.Start(); err != nil {
 			t.Fatal(err)
 		}
-		dropped := herdrDropsResume(c.ServerVersion(ctx)) // herdr resumes bare: what to expect, not what to accept
+		dropped := termherdr.DropsResume(c.ServerVersion(ctx)) // herdr resumes bare: what to expect, not what to accept
 		waitWithin(t, 90*time.Second, "every agent resumed on the new server", func() bool {
 			for _, a := range agents {
 				g, err := c.AgentGet(ctx, a.pane)
@@ -218,7 +219,7 @@ func TestLiveHerdrResumesThroughTheLauncher(t *testing.T) {
 		list := make([]host.Agent, len(agents))
 		n.mu.Lock()
 		for i, a := range agents {
-			n.panes[a.pane] = a.id
+			n.panes.Bind(n.paneGrants(), a.pane, a.id)
 			list[i] = host.Agent{Agent: "claude", PaneID: a.pane}
 		}
 		n.mu.Unlock()

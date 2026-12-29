@@ -720,6 +720,7 @@ test('a /compact that answers at its checkpoint still runs a queued message as i
   flag('.checkpoint')
   await until('queued message ran', () => prompts().length === 1)
   assert.deepEqual(prompts()[0], { text: 'next turn', compactOpen: false })
+  await until('compaction settled event emitted', () => node.all('session.compaction.settled').length > 0)
   assert.deepEqual(node.all('session.compaction.settled'), [{ session_id: SESSION }])
   const page = await node.peer.call('session.items', { session_id: SESSION, limit: 20 })
   const delivered = page.items.find(item => item.client_msg_id === 'after-compact')
@@ -1047,4 +1048,32 @@ test('even a higher export index must have a creation time from this prompt', as
   appendFileSync(path, JSON.stringify({ type: 'CHECKPOINT', step_index: 4, status: 'DONE', created_at: AT }) + '\n')
   writeFileSync(join(home, 'release'), '')
   await settled('old', false)
+})
+
+test('a send that must find the conversation idle is not sent later when Send now cut it, as its sender heard that it was not sent', async t => {
+  const { compact, settled, calls, idle, node, row } = await idleTask(t, [checkpointPlan, { reply: 'One.', export: true }, { reply: 'Two.', export: true }], true)
+  await compact('first')
+  await settled('first', true)
+  const original = AgyAcpClient.prototype.ensureSessionLoaded
+  const gate = Promise.withResolvers()
+  let loads = 0
+  t.mock.method(AgyAcpClient.prototype, 'ensureSessionLoaded', async function (...args) {
+    const loaded = await original.apply(this, args)
+    if (++loads === 1) await gate.promise
+    return loaded
+  })
+  const pinned = node.peer.call('session.send', { session_id: SESSION, text: 'next', client_msg_id: 'n1', require_idle: true, require_compaction_generation: 'first' })
+    .then(() => 'sent', error => error.data?.delivered)
+  await until('it is being prepared', () => loads === 1)
+  assert.equal((await node.peer.call('session.send', { session_id: SESSION, text: 'M', client_msg_id: 'm1' })).queued, true)
+  const pressed = node.peer.call('session.queue.send_now', { session_id: SESSION })
+  await new Promise(resolve => setTimeout(resolve, 50))
+  gate.resolve()
+  await pressed
+  assert.equal(await pinned, 'none')
+  const prompts = () => calls().filter(call => call.method === 'session/prompt').map(call => call.params.prompt[0].text)
+  await until('the other one is answered', () => prompts().at(-1) === 'M' && idle())
+  await new Promise(resolve => setTimeout(resolve, 300))
+  assert.equal(prompts().includes('next'), false)
+  assert.equal(row().queued, undefined)
 })

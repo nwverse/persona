@@ -85,6 +85,12 @@ final class HubLink: Identifiable {
         uiPlacements.recommendationChanged()
     }
 
+    /// Active read-only timeline policy for this hub's public layout owner under contract §2.3.
+    func activeTimelinePolicy(historySupportsFoldClasses: Bool) -> UIPlacementTimelinePolicy? {
+        guard placementsCredential == config.token else { return nil }
+        return uiPlacements.activeTimelinePolicy(historySupportsFoldClasses: historySupportsFoldClasses)
+    }
+
     func uiPlacementProjection(in region: UIPlacementRegionID) -> UIPlacementProjection? {
         guard placementsCredential == config.token else { return nil }
         return uiPlacements.currentProjection(in: region)
@@ -124,7 +130,7 @@ final class HubLink: Identifiable {
         return uiPlacements
     }
 
-    private func receiveUIPlacementsHello(_ hello: HubHello) {
+    private func receiveUIPlacementsHello(_ hello: HubHello, reconnected: Bool) {
         // Separate credentials even when a replacement pairing reuses this HubLink's group.
         if placementsCredential != config.token {
             placementsCredential = config.token
@@ -132,9 +138,11 @@ final class HubLink: Identifiable {
         }
         // Bind edits to the authenticated route that supplied the owner and revision.
         let client = placementAPI
+        let host = Self.placementScope.wireHost
         let placements = UIPlacementHello(features: hello.features, owner: hello.readOnly ? nil : hello.uiPlacementsOwner)
-        uiPlacements.hello(placements, write: { try await client.requestUIPlacements($0, hello: placements) }) {
-            try await client.requestUIPlacements(hello: placements)
+        uiPlacements.hello(placements, reconnected: reconnected, write: { try await client.requestUIPlacements($0, hello: placements) },
+                           readPlan: { try await client.requestUIPlacementPlan(scope: $0, source: $1, hello: placements) }) {
+            try await client.requestUIPlacements(hello: placements, resolvedHost: host)
         }
     }
 
@@ -221,7 +229,6 @@ final class HubLink: Identifiable {
         var c = APIClient(config: config, group: group)
         c.requestRoute = { [weak live] in try await live?.waitForRoute() }
         c.extensionsAPI = hello.features.isEmpty ? Self.remembersExtensions(group) : features.contains("extensions")
-        c.personaNaming = live.personaContracts
         let helloRoutes = TaskRouteFeatures(features)
         c.helloTaskRouteFeatures = helloRoutes
         if let roster = managerRoster() {
@@ -246,9 +253,8 @@ final class HubLink: Identifiable {
         return c
     }
 
-    /// Whether the group's hub had the extension routes at its last hello (#1859): what requests made before this launch's
-    /// hello use, so a hub from #1844 on is not asked on its old /api/v1/plugins (counted there until nobody calls it).
-    /// Written only when it changes, so rarely.
+    /// Whether the group's hub advertised extension routes at its last hello (#1859): keeps extension UI state stable
+    /// before this launch's hello. Written only when it changes, so rarely.
     private static func remembersExtensions(_ group: String) -> Bool {
         UserDefaults.standard.bool(forKey: "hubExtensionsAPI." + group)
     }
@@ -309,12 +315,31 @@ final class HubLink: Identifiable {
         awaitingHello = false
         self.hello = hello
         if surfaceCapabilitiesConfig != config { surfaceCapabilitiesConfig = config }
+        readFeatures(reconnected: true)
+    }
+
+    /// `features_changed`: what this connection's hello said of the features and the layout owner, replaced. False before
+    /// that hello.
+    func featuresChanged(_ features: [String], uiPlacementsOwner: UIPlacementOwnerRef?) -> Bool {
+        guard !awaitingHello else { return false }
+        hello.features = features
+        hello.uiPlacementsOwner = uiPlacementsOwner
+        readFeatures(reconnected: false)
+        return true
+    }
+
+    /// The one step for the features of a hello and of the `features_changed` that replaces them.
+    private func readFeatures(reconnected: Bool) {
         let f = Set(hello.features)
         let changed = f != features
         if changed { features = f }
-        receiveUIPlacementsHello(hello)
+        receiveUIPlacementsHello(hello, reconnected: reconnected)
         #if os(iOS)
-        reactionSessions.reconnect(self)
+        if reconnected {
+            reactionSessions.reconnect(self)
+        } else if changed, hello.readOnly {
+            reactionSessions.refreshPlacement(self)
+        }
         #endif
         // The sources are read again when the hub's features change (a source coming or going changes `messaging`), or
         // while none is known; not on every reconnect.
@@ -420,12 +445,26 @@ private nonisolated final class HealthRelaySocketBox: @unchecked Sendable {
 
 extension APIClient {
     func requestUIPlacements(_ patch: UIPlacementPatch? = nil, hello: UIPlacementHello? = nil,
-                             privateManager: UIPlacementManagerID? = nil) async throws -> Data {
+                             privateManager: UIPlacementManagerID? = nil,
+                             resolvedHost: UIPlacementHost? = nil) async throws -> Data {
         do {
             let path = try privateManager.map(UIPlacementHello.privatePath) ?? UIPlacementHello.path
-            let view = privateManager == nil ? hello?.publicView : nil
-            return try await request(patch == nil ? "GET" : "PATCH", path, query: view.map { ["view": $0] } ?? [:],
+            let query = privateManager == nil
+                ? UIPlacementHello.publicQuery(hello: hello, resolvedHost: resolvedHost, isPatch: patch != nil)
+                : [:]
+            return try await request(patch == nil ? "GET" : "PATCH", path, query: query,
                                      body: patch, followRedirects: false)
+        } catch let error as APIError {
+            throw UIPlacementReader.HTTPFailure(status: error.status, code: error.code)
+        }
+    }
+
+    func requestUIPlacementPlan(scope: AppleUIPlacementScope, source: UIPlacementPlanSource,
+                                hello: UIPlacementHello?) async throws -> Data {
+        do {
+            return try await request("GET", UIPlacementHello.planPath,
+                                     query: UIPlacementHello.planQuery(scope: scope, source: source, hello: hello),
+                                     followRedirects: false)
         } catch let error as APIError {
             throw UIPlacementReader.HTTPFailure(status: error.status, code: error.code)
         }
@@ -485,12 +524,22 @@ extension AppModel {
     func resumeLinks() {
         backgroundWakeLeases.removeAll()
         routesInForeground = true
+        let clearBackoff = RouteBackoffResumePolicy().shouldClear(
+            suspendedAt: linksSuspendedAt,
+            suspendedPathGeneration: linksSuspendedPathGeneration,
+            now: .now,
+            currentPathGeneration: connection.pathGeneration
+        )
+        linksSuspendedAt = nil
+        linksSuspendedPathGeneration = nil
         addressBoard.cameToFront(at: .now) // probes from now on say what they came to (#11390)
         TodoStore.shared.cameToFront() // the first conversation opening reads the task list (#41256)
         reportGroups() // a period in front begins for Developing Persona's connection tally
         for link in links {
             link.live.suspended = false
-            link.routeBackoff.clear() // back in the app: every address may answer again (#41143)
+            if clearBackoff {
+                link.routeBackoff.clear() // long absence or network switch: every address may answer again (#41143)
+            }
             link.live.ensureConnected()
             watchRoutes(link)
         }
@@ -499,6 +548,8 @@ extension AppModel {
     /// In the background: every socket closes (the hubs wake the phone with a silent push when they need it).
     func suspendLinks() {
         routesInForeground = false
+        linksSuspendedAt = .now
+        linksSuspendedPathGeneration = connection.pathGeneration
         addressBoard.wentToBackground(at: .now) // probes still running are cut short (#11390)
         for link in links {
             link.stopHealthRelay(notifyHub: true, forgetConsent: false)
@@ -558,6 +609,30 @@ extension AppModel {
     /// Picks the group hub-level pages show.
     func selectHub(_ group: String) {
         guard group != hub?.group, link(group) != nil else { return }
+        rememberHubGroup(group)
+        hubChanged()
+        refreshHealthRelays()
+    }
+
+    /// Atomically switches to `group` and its `managerID` assistant in one step (passing `nil` resets a multi-assistant
+    /// hub to its default assistant, matching `selectAssistantManager(nil)`; use `selectHub(_:)` to keep the hub's
+    /// remembered assistant). Updating `assistantPicks[group]` before `rememberHubGroup`/`hubChanged` ensures the
+    /// initial refresh hits the destination hub and assistant directly without a second request or flicker.
+    func selectHub(_ group: String, assistant managerID: String?) {
+        if group == hub?.group {
+            selectAssistantManager(managerID)
+            return
+        }
+        guard link(group) != nil else { return }
+        if let roster = managerRosters[group], roster.isMulti {
+            if let managerID {
+                if roster.canPick(managerID) {
+                    assistantPicks[group] = managerID
+                }
+            } else {
+                assistantPicks[group] = nil
+            }
+        }
         rememberHubGroup(group)
         hubChanged()
         refreshHealthRelays()
@@ -1040,6 +1115,7 @@ extension AppModel {
         HealthSummaryObserver.shared.sync()
         HealthSampleWatcher.shared.start()
         workoutReports.forgetGroups([hub.group], model: self, removing: hub)
+        keptTodos.forget(groups: [hub.group])
         #endif
         closeTunnels(id)
         updateHeldRetryReceipts { receipts in receipts.filter { $0.target.pairing != id } }
@@ -1118,10 +1194,11 @@ extension AppModel {
     }
 
     private func quietless(_ fleet: FleetState, group: String) -> FleetState {
-        fleet.leavingOut { item in
+        let blocked = Set(pendingInteractions.filter { $0.group == group && $0.requiresInput }.map(\.id))
+        return fleet.leavingOut { item in
             guard let k = item.key else { return false }
             return isQuiet(SessionKey(group: group, machineID: k.machine, sessionID: k.session))
-        }
+        }.hidingQuickApprove(for: blocked)
     }
 
     // MARK: Watch
@@ -1212,5 +1289,23 @@ nonisolated enum FleetMerge {
     static func split(_ id: String) -> (group: String?, id: String) {
         guard let bar = id.firstIndex(of: "|") else { return (nil, id) }
         return (String(id[..<bar]), String(id[id.index(after: bar)...]))
+    }
+}
+
+/// Decides whether foregrounding the app should reset `HubRoute.Backoff`.
+/// Preserves existing route backoff across short same-network app switches (< `preserveWindow`), while still
+/// clearing immediately when the network path changed or after a longer background pause.
+nonisolated struct RouteBackoffResumePolicy: Sendable {
+    var preserveWindow: Duration = .seconds(60)
+
+    func shouldClear(
+        suspendedAt: ContinuousClock.Instant?,
+        suspendedPathGeneration: Int?,
+        now: ContinuousClock.Instant,
+        currentPathGeneration: Int
+    ) -> Bool {
+        guard let suspendedAt, let suspendedPathGeneration else { return true }
+        if suspendedPathGeneration != currentPathGeneration { return true }
+        return suspendedAt.duration(to: now) >= preserveWindow
     }
 }

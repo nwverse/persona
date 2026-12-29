@@ -40,6 +40,19 @@ class CoreOnlySmokeDiscoveryTests(unittest.TestCase):
                              smoke.module_connectors(), smoke.module_extensions())
                 http.assert_called_once_with("/api/v1/mail/accounts", "token")
 
+    def test_unclaimed_health_must_not_announce_its_flag(self):
+        def expect(features, loaded, present, absent):
+            with patch.object(smoke, "observe", return_value=(features, [], [])):
+                smoke.expect("", "token", loaded, present, absent, {}, {}, {})
+
+        ids = ["captures", "health"]
+        expect({"modules", "module.captures"}, ids, ids, [])
+        expect({"modules", "module.captures"}, ["captures"], ["captures"], ["health"])
+        with self.assertRaisesRegex(smoke.Failed, "module.health present"):
+            expect({"modules", "module.captures", "module.health"}, ids, ids, [])
+        with self.assertRaisesRegex(smoke.Failed, "module.captures missing"):
+            expect({"modules"}, ids, ids, [])
+
     def test_module_ids_match_all_builtin_kernel_modules(self):
         ids = set(smoke.module_ids())
         self.assertIn("imessage", ids)
@@ -105,6 +118,10 @@ class CoreOnlySmokeDiscoveryTests(unittest.TestCase):
         compiled = [*smoke.module_ids(), *(name for name, row in module_e2e.SERVER.items() if row.get("hot_alias"))]
         self.assertIn("imessage", compiled)
         self.assertIn("volc", compiled)
+
+    def test_module_e2e_health_reflects_retired_builtin_module(self):
+        self.assertEqual(module_e2e.SERVER["health"], {})
+        self.assertNotIn("health", module_e2e.WEB)
 
     def test_standard_modules_rejects_unparsed_register_standard_call(self):
         with tempfile.TemporaryDirectory() as work:

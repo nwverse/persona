@@ -15,6 +15,7 @@ import persona.core.contracts.ModelPick
 import persona.core.contracts.ModelRefusal
 import persona.core.contracts.ModelRestore
 import persona.core.contracts.PendingSwitch
+import persona.core.contracts.QueuedModel
 import persona.core.contracts.ServiceTier
 import persona.core.contracts.Session
 import persona.core.contracts.SessionCompaction
@@ -92,6 +93,19 @@ class SummaryRowsTest {
         val summary = complete.copy(waiting = true)
         assertSame(summary, summary.keepingDetails(null))
         assertSame(summary, summary.keepingDetails(full.copy(sessionId = "other")))
+    }
+
+    @Test fun aSummaryKeepsTheQueuedModelAndItsErrorButANewPickOverridesIt() {
+        val old = full.copy(pendingModel = QueuedModel("sonnet", "low", "2026-12-29T10:00:00Z", error = "model unavailable"))
+        val summary = Session(machineId = "mac", sessionId = "c1", assistant = true, waiting = false)
+        assertEquals(old.pendingModel, summary.keepingDetails(old).pendingModel)
+
+        val replacement = QueuedModel("haiku", "high", "2026-12-29T10:01:00Z")
+        val updated = summary.copy(pendingModel = replacement).keepingDetails(old)
+        assertEquals(replacement, updated.pendingModel)
+
+        val complete = Session(machineId = "mac", sessionId = "c1", assistant = true)
+        assertNull(complete.keepingDetails(old).pendingModel)
     }
 
     @Test fun aSummaryKeepsUndeliveredButACompleteEmptyListClearsIt() {
@@ -275,6 +289,15 @@ class SummaryRowsTest {
         assertFalse(summary.keepingDetails(full.copy(runtimeMarkedUnread = true)).runtimeMarkedUnread)
     }
 
+    @Test fun aSummaryUpdatesAndClearsTheReportedModelMapping() {
+        val old = full.copy(reportedModels = mapOf("gateway/alias" to "model-a"))
+        val summary = Session("mac", "c1", waiting = false)
+
+        val updated = mapOf("gateway/alias" to "model-b")
+        assertEquals(updated, summary.copy(reportedModels = updated).keepingDetails(old).reportedModels)
+        assertNull(summary.keepingDetails(old).reportedModels)
+    }
+
     @Test fun everySessionFieldIsExplicitlyClassifiedForKeepingDetails() {
         // Every instance field on Session must be explicitly classified as either preserved from the held row when
         // omitted on a summary row, or taken directly from the summary row (preventing silent field drops, #38511).
@@ -306,6 +329,7 @@ class SummaryRowsTest {
             "compaction",
             "asks",
             "pendingSwitch",
+            "pendingModel",
             "startErrorCode",
             "startErrorArgs",
             "undelivered",
@@ -340,6 +364,8 @@ class SummaryRowsTest {
             // Model, context, and bounded task summaries
             "model", "modelPick", "contextTokens", "contextWindow",
             "work", "todo", "plan", "goal", "loop",
+            // The launcher's configured model aliases: summary rows carry the current map, absent once it is cleared
+            "reportedModels",
             // Summary-only scalar fields
             "waiting", "backgroundCountHint", "runningSubagents", "runningWorkflowsCount",
             "backgroundTasksCount", "workflowProgress",
@@ -396,6 +422,7 @@ class SummaryRowsTest {
             compaction = SessionCompaction(state = "done"),
             asks = "Proceed?",
             pendingSwitch = PendingSwitch(launcher = "work"),
+            pendingModel = QueuedModel("sonnet", "low", "2026-12-29T10:00:00Z", error = "model unavailable"),
             startError = "Launcher missing",
             startErrorCode = "launcher_missing",
             startErrorArgs = mapOf("launcher" to "team"),

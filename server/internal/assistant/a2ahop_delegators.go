@@ -39,9 +39,6 @@ func (s *Service) a2aAllowed(ctx context.Context, cfg assistantwire.A2AConfig, r
 func (s *Service) a2aEndpointAllowed(ctx context.Context, cfg assistantwire.A2AConfig, ref a2aRef, allowSubagent bool) bool {
 	return s.a2aHop.A2AEndpointAllowed(ctx, cfg, ref, allowSubagent)
 }
-func (s *Service) a2aTaskEndpointAllowed(ctx context.Context, cfg assistantwire.A2AConfig, ref a2aRef, t *a2aTask) bool {
-	return s.a2aHop.A2ATaskEndpointAllowed(ctx, cfg, ref, t)
-}
 func (s *Service) a2aToolAllowed(ctx context.Context, cfg assistantwire.A2AConfig, ref a2aRef) bool {
 	return s.a2aHop.A2AToolAllowed(ctx, cfg, ref)
 }
@@ -75,9 +72,6 @@ func (s *Service) a2aTaskVisible(ctx context.Context, cfg assistantwire.A2AConfi
 }
 func (s *Service) a2aMutate(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, c a2aCaller, id string, change func(*a2aTask) (bool, error)) (*a2aTask, error) {
 	return s.a2aHop.A2AMutate(ctx, st, cfg, c, id, change)
-}
-func (s *Service) a2aContinueWithPlan(ctx context.Context, t *a2aTask, id string, text string) (bool, error) {
-	return s.a2aHop.A2AContinueWithPlan(ctx, t, id, text)
 }
 func (s *Service) a2aContinueTask(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, c a2aCaller, taskID, id, text string, opts a2ahop.ContinueOpts) (*a2aTask, error) {
 	return s.a2aHop.A2AContinueTask(ctx, st, cfg, c, taskID, id, text, opts)
@@ -157,14 +151,13 @@ type (
 )
 
 var (
-	errA2AUnavailable    = a2ahop.ErrA2AUnavailable
-	errA2ANotFound       = a2ahop.ErrA2ANotFound
-	errA2AConflict       = a2ahop.ErrA2AConflict
-	errA2ACancel         = a2ahop.ErrA2ACancel
-	errA2AInvalid        = a2ahop.ErrA2AInvalid
-	errA2ADuplicate      = a2ahop.ErrA2ADuplicate
-	errA2ATrackDir       = a2ahop.ErrA2ATrackDir
-	errA2ALaunchDisabled = a2ahop.ErrA2ALaunchDisabled
+	errA2AUnavailable = a2ahop.ErrA2AUnavailable
+	errA2ANotFound    = a2ahop.ErrA2ANotFound
+	errA2AConflict    = a2ahop.ErrA2AConflict
+	errA2ACancel      = a2ahop.ErrA2ACancel
+	errA2AInvalid     = a2ahop.ErrA2AInvalid
+	errA2ADuplicate   = a2ahop.ErrA2ADuplicate
+	errA2ATrackDir    = a2ahop.ErrA2ATrackDir
 )
 
 const (
@@ -403,10 +396,6 @@ func a2aResumeAllowed(sess proto.Session, allowSubagent bool) bool {
 	return a2ahop.ResumeAllowed(sess, allowSubagent)
 }
 
-func a2aCheckRetry(t *a2aTask, err error, to a2aRef, contextID, text string, wake bool, launch *a2aLaunch, sendOpts ...a2aSendOpts) (*a2aTask, error) {
-	return a2ahop.CheckRetry(t, err, to, contextID, text, wake, launch, sendOpts...)
-}
-
 func a2aAppendOnce(t *a2aTask, ev a2aEvent) (bool, error) { return a2ahop.AppendOnce(t, ev) }
 
 func a2aReturn(t *a2aTask, ev a2aEvent) a2aEvent { return a2ahop.Return(t, ev) }
@@ -440,7 +429,7 @@ func newA2AHopPorts(s *Service) assembly.A2AHopPorts {
 		},
 		TrackPolicy: func(ctx context.Context, space string) a2ahop.TrackPolicyView {
 			p := s.trackPolicy(ctx, space)
-			return a2ahop.TrackPolicyView{ConfirmOutbound: p.ConfirmOutbound, DenyMainRead: p.DenyMainRead}
+			return a2ahop.TrackPolicyView{ConfirmOutbound: p.ConfirmsOutbound(), DenyMainRead: p.DeniesMainRead()}
 		},
 		SpaceTrack: func(ctx context.Context, slug string) (a2ahop.TrackInfo, bool) {
 			te, ok := s.spaceTrack(ctx, slug)
@@ -504,7 +493,7 @@ func newA2AHopPorts(s *Service) assembly.A2AHopPorts {
 		HiddenByDirectory: func(machine string, sess proto.Session) bool {
 			return s.hiddenByDirectory(machine, sess)
 		},
-		IsArchived: func(id string) bool { return s.isArchived(id) },
+		IsArchived: func(id string) bool { return s.archive().Has(id) },
 		IsBackground: func(ctx context.Context, id string) bool {
 			return s.isBackground(ctx, id)
 		},
@@ -553,13 +542,13 @@ func newA2AHopPorts(s *Service) assembly.A2AHopPorts {
 			return relayText(fromHopConv(m), w)
 		},
 		CardShownInTurnWithPrev: func(to, id string, at time.Time, forWake bool) (time.Time, time.Time, bool) {
-			return s.cardShownInTurnWithPrev(to, id, at, forWake)
+			return s.fleet.cards.ShowInTurn(to, id, at, time.Now(), forWake)
 		},
 		CommitCardShownInTurnWake: func(to, id string, at time.Time) {
-			s.commitCardShownInTurnWake(to, id, at)
+			s.fleet.cards.KeepShown(to, id, at)
 		},
 		UndoCardShownInTurn: func(to, id string, at, prevSince, prevInTurn time.Time) bool {
-			return s.undoCardShownInTurn(to, id, at, prevSince, prevInTurn)
+			return s.fleet.cards.UndoShown(to, id, at, prevSince, prevInTurn, time.Now())
 		},
 		RelayCanExpandEvent: func(ctx context.Context, machine, session string) bool {
 			return s.relayCanExpandEvent(ctx, machine, session)
@@ -782,7 +771,13 @@ func newA2AHopPorts(s *Service) assembly.A2AHopPorts {
 			s.saveRelayBestEffortLocked()
 		},
 		TakeQueued: func(conversation string, durable, reserve bool, drop func(a2ahop.Conv) bool) []a2ahop.Conv {
-			msgs := s.takeQueued(conversation, durable, reserve, func(m relayMsg) bool {
+			take := s.delivery().Take
+			if reserve {
+				take = s.delivery().Look
+			} else if durable {
+				take = s.delivery().TakeSaved
+			}
+			msgs := take(context.Background(), conversation, func(m relayMsg) bool {
 				return drop(toHopConv(m))
 			})
 			out := make([]a2ahop.Conv, len(msgs))
@@ -796,7 +791,9 @@ func newA2AHopPorts(s *Service) assembly.A2AHopPorts {
 			for i, c := range msgs {
 				root[i] = fromHopConv(c)
 			}
-			return s.restoreQueued(conversation, root)
+			return conversation != "" && s.delivery().PutBack(context.Background(), conversation, root, func(a, b relayMsg) bool {
+				return a.CardRouted == b.CardRouted && a.Card == b.Card && a.At.Equal(b.At)
+			})
 		},
 		QueuedFor: func(id string) int { return s.queuedFor(id) },
 		RelayDelivered: func(ctx context.Context, to string, m a2ahop.Conv) {

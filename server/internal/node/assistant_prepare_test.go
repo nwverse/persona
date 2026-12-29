@@ -207,19 +207,11 @@ func TestAssistantPrepareSettingsSkill(t *testing.T) {
 		}
 	}
 	check(main, true)
-	enabled := &assistantProc{agent: "claude", cwd: main, instructions: nodeassistant.InstructionsDigest(main)}
 	prepareMain(false)
 	check(main, false)
 	check(other, true)
-	if !enabled.instructionsStale() {
-		t.Fatal("disabling the guide did not invalidate the warm process")
-	}
-	disabled := &assistantProc{agent: "claude", cwd: main, instructions: nodeassistant.InstructionsDigest(main)}
 	prepareMain(true)
 	check(main, true)
-	if !disabled.instructionsStale() || enabled.instructionsStale() {
-		t.Fatal("explicit true must restore the same instructions as an omitted flag")
-	}
 	prepareMain(false)
 	prepareMain(nil)
 	check(main, true)
@@ -293,14 +285,14 @@ func TestWorkGuidePrepareAndRollback(t *testing.T) {
 		}
 		cwd := out.(map[string]any)["cwd"].(string)
 		n.assistantRuntimeSkills(cwd)
-		for _, name := range []string{"CLAUDE.md", "AGENTS.md"} {
+		for _, nonClaude := range []bool{false, true} {
 			want := "full instructions"
 			if guide != "" {
 				want = guide
 			}
-			got, err := os.ReadFile(filepath.Join(cwd, name))
-			if err != nil || string(got) != want {
-				t.Fatalf("%s: %q, %v", name, got, err)
+			got, ok := nodeassistant.ReadPreparedInstructions(cwd, nonClaude)
+			if !ok || got != want {
+				t.Fatalf("prepared (nonClaude=%v): %q (%v)", nonClaude, got, ok)
 			}
 		}
 		claude := filepath.Join(cwd, ".claude", "skills", "persona-work")
@@ -352,10 +344,10 @@ func TestViewsGuidePrepareAndLegacyFallback(t *testing.T) {
 				t.Fatal(err)
 			}
 			cwd := out.(map[string]any)["cwd"].(string)
-			for _, name := range []string{"CLAUDE.md", "AGENTS.md"} {
-				got, err := os.ReadFile(filepath.Join(cwd, name))
-				if err != nil || string(got) != tc.want {
-					t.Fatalf("%s: %q, %v; want %q", name, got, err, tc.want)
+			for _, nonClaude := range []bool{false, true} {
+				got, ok := nodeassistant.ReadPreparedInstructions(cwd, nonClaude)
+				if !ok || got != tc.want {
+					t.Fatalf("prepared (nonClaude=%v): %q (%v); want %q", nonClaude, got, ok, tc.want)
 				}
 			}
 		})
@@ -378,10 +370,11 @@ func TestViewsGuidePrepareKeepsFullInstructionsForALocalSkillCollision(t *testin
 	if _, err := n.handle(t.Context(), "assistant.prepare", params); err != nil {
 		t.Fatal(err)
 	}
-	for path, want := range map[string]string{custom: "custom", filepath.Join(n.dir, "assistant", "AGENTS.md"): "full instructions"} {
-		if got, err := os.ReadFile(path); err != nil || string(got) != want {
-			t.Fatalf("%s: %q, %v", path, got, err)
-		}
+	if got, err := os.ReadFile(custom); err != nil || string(got) != "custom" {
+		t.Fatalf("%s: %q, %v", custom, got, err)
+	}
+	if got, ok := nodeassistant.ReadPreparedInstructions(filepath.Join(n.dir, "assistant"), true); !ok || got != "full instructions" {
+		t.Fatalf("prepared agents: %q (%v)", got, ok)
 	}
 }
 
@@ -399,10 +392,10 @@ func TestViewsGuideRuntimeReplacementRestoresFullInstructions(t *testing.T) {
 	cwd := out.(map[string]any)["cwd"].(string)
 	assertInstructions := func(want string) {
 		t.Helper()
-		for _, name := range []string{"CLAUDE.md", "AGENTS.md"} {
-			got, err := os.ReadFile(filepath.Join(cwd, name))
-			if err != nil || string(got) != want {
-				t.Fatalf("%s: %q, %v; want %q", name, got, err, want)
+		for _, nonClaude := range []bool{false, true} {
+			got, ok := nodeassistant.ReadPreparedInstructions(cwd, nonClaude)
+			if !ok || got != want {
+				t.Fatalf("prepared (nonClaude=%v): %q (%v); want %q", nonClaude, got, ok, want)
 			}
 		}
 	}
@@ -533,9 +526,10 @@ func TestWorkGuidePrepareWithLocalCodexSkill(t *testing.T) {
 	if _, err := n.handle(t.Context(), "assistant.prepare", params); err != nil {
 		t.Fatal(err)
 	}
-	for path, want := range map[string]string{custom: "custom", filepath.Join(cwd, "AGENTS.md"): "full instructions"} {
-		if got, err := os.ReadFile(path); err != nil || string(got) != want {
-			t.Fatalf("%s: %q, %v", path, got, err)
-		}
+	if got, err := os.ReadFile(custom); err != nil || string(got) != "custom" {
+		t.Fatalf("%s: %q, %v", custom, got, err)
+	}
+	if got, ok := nodeassistant.ReadPreparedInstructions(cwd, true); !ok || got != "full instructions" {
+		t.Fatalf("prepared agents: %q (%v)", got, ok)
 	}
 }

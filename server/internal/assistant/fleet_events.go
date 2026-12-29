@@ -10,10 +10,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -42,7 +45,7 @@ func (s *Service) InputQueued(raw json.RawMessage) { s.nodeEvent(assistantwire.Q
 func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool {
 	if event == "launchers.changed" {
 		s.models().LaunchersChanged(machine)
-		s.resumeSetupRelays(context.Background(), machine, "", false)
+		s.resumeSetupRelays(context.Background(), machine, "")
 		return false
 	}
 	if event == proto.EventTaintPivot {
@@ -71,6 +74,10 @@ func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool 
 		s.topics().ItemsChanged(machine, params)
 		s.observeToolItems(machine, params, SessionItems{})
 	}
+	if event == nodeproto.EventCompactDelivery {
+		handleCompactDeliveryEvent(s, machine, params)
+		return false
+	}
 	if !s.fleetOn() {
 		return true
 	}
@@ -79,7 +86,7 @@ func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool 
 		// Reuse devices' decoded list instead of re-decoding the payload; nested slices are read-only.
 		if s.devs != nil {
 			if list, ok := s.devs.Sessions(machine); ok {
-				s.setSessionsFromNode(machine, list)
+				s.setSessionsFromNode(machine, list, logicalhistory.Projection{})
 				return false
 			}
 		}
@@ -137,10 +144,41 @@ func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool 
 	return true
 }
 
+func handleCompactDeliveryEvent(s *Service, machine string, params json.RawMessage) {
+	ev, ok := agentdelivery.ParseCompactDeliveryEvent(params)
+	if !ok {
+		return
+	}
+	sid, msgID, now := string(ev.SessionID), string(ev.ClientMsgID), time.Now()
+	if ev.Delivered {
+		s.progressMade(machine, sid, now)
+		return
+	}
+	detail, ctx := agentdelivery.CompactDeliveryFailureDetail(ev.Error), context.Background()
+	matched := false
+	for _, origin := range matchingParkedHandoffs(s, ctx, machine, sid, msgID) {
+		s.tasks.reviews.acquire(origin.ID)
+		cur, exists := s.todoNow(origin.ID)
+		p := cur.Supervision.parking()
+		if exists && p != nil && p.Handoff != nil {
+			changed, _ := s.finishTaskHandoff(ctx, origin.ID, p.Handoff.ID, "failed", detail, now, true)
+			matched = matched || changed
+		}
+		s.tasks.reviews.release(origin.ID)
+	}
+	if !matched && msgID != "" {
+		s.tasks.compactFailures.Remember(machine, sid, msgID, detail)
+	}
+	if t, ok := s.taskOf(ctx, machine, sid); ok && t.DoneAt == nil && t.Supervision != nil {
+		s.signal(superviseSignal{Todo: t.ID, Kind: sigIdle, Handoff: true, Machine: machine, Session: sid,
+			Key: agentdelivery.CompactDeliveryFailureKey(msgID, sid), Detail: detail, At: now})
+	}
+}
+
 type nodeInteractionEnd struct {
-	ID        string    `json:"id"`
-	CreatedAt time.Time `json:"created_at"`
-	target    *pending  // exact live occurrence pinned before admission, including legacy zero timestamps
+	ID        string         `json:"id"`
+	CreatedAt time.Time      `json:"created_at"`
+	target    *cardbook.Card // exact live occurrence pinned before admission, including legacy zero timestamps
 }
 
 // endNodeInteraction applies a node's cancellation only to the occurrence that node was waiting on (occurrence-less
@@ -161,18 +199,18 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 	}
 	// Serialize the absent-card check and its durable end with installation
 	// of this ID. Once installed, only the live coordinator may decide it.
-	release := s.acquireInteractionAdmission(p.ID, p.target != nil || !p.CreatedAt.IsZero())
+	var release func()
+	if p.target != nil || !p.CreatedAt.IsZero() {
+		release = s.fleet.admissions.Lock(p.ID)
+	} else {
+		release = s.fleet.admissions.TryLock(p.ID)
+	}
 	if release == nil {
 		// A legacy event has no occurrence yet. Pin the card already visible
 		// in history before waiting behind a same-ID registration.
-		s.fleet.mu.Lock()
-		live := s.fleet.interactions[p.ID]
-		if live != nil {
-			p.target = live
-			p.CreatedAt = live.ix.CreatedAt
-		}
-		s.fleet.mu.Unlock()
-		if live == nil {
+		if live, at := s.fleet.cards.PinNamed(p.ID); live != nil {
+			p.target, p.CreatedAt = live, at
+		} else {
 			if recorder, ok := s.store().(interactionRecorder); ok {
 				ctx, cancel := context.WithTimeout(runCtx, historyTimeout)
 				rec, err := recorder.InteractionRecord(ctx, p.ID)
@@ -192,46 +230,32 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 		return
 	}
 	defer release()
-	s.fleet.mu.Lock()
-	live := s.fleet.interactions[p.ID]
-	if p.target != nil && live != p.target {
-		s.fleet.mu.Unlock()
+	inTerminal := resolution != nil && resolution.AnsweredBy == proto.AnsweredByTerminal
+	end, live, ix := s.fleet.cards.EndedAtNode(p.ID, p.target, p.CreatedAt, inTerminal)
+	switch end {
+	case cardbook.NodeEndOther: // never wait for a clarification send on the node's event reader
 		return
-	}
-	if live != nil {
-		ix := live.ix
-		prepared := live.prepared != nil
-		released := prepared && ix.Detachable && live.prepared.Waiting
-		s.fleet.mu.Unlock()
-		if released {
-			return // never wait for a clarification send on the node's event reader
+	case cardbook.NodeEndApproval:
+		by := ""
+		if resolution != nil {
+			by = resolution.AnsweredBy
 		}
-		if !p.CreatedAt.IsZero() && !p.CreatedAt.Equal(ix.CreatedAt) {
-			return
-		}
-		if prepared {
-			by := ""
-			if resolution != nil {
-				by = resolution.AnsweredBy
-			}
-			// Once the hook has released its turn, transport cancellation and
-			// terminal dismissal cannot take the decision away from the owner.
-			resolveFlow.EndPreparedIfBy(resolvePortFor(s), live, status, "", preparedText, func(a *approvaldurable.Prepared) bool {
-				return !ix.Detachable || !a.Waiting
-			}, by)
-			return
-		}
+		// Once the hook has released its turn, transport cancellation and terminal dismissal cannot take the decision
+		// away from the owner.
+		resolveFlow.End(resolvePortFor(s), live, cardbook.NewEnding(status, "", preparedText).UnlessKept().By(by))
+		return
+	case cardbook.NodeEndCard:
 		if p.CreatedAt.IsZero() {
 			s.recordEnd(p.ID, status, resolution)
 			s.finishInteraction(p.ID)
 			return
-		} else if err := s.recordEndOccurrenceStrict(ix, status, resolution); err != nil {
+		}
+		if err := s.recordEndOccurrenceStrict(ix, status, resolution); err != nil {
 			s.logf("record node interaction occurrence outcome: %v", err)
 		}
 		s.finishPending(live)
 		return
 	}
-	s.fleet.mu.Unlock()
 
 	// Legacy nodes send only an ID. Preserve their direct terminal write for
 	// unjournaled cards; no occurrence read or delayed ID-only write is needed.
@@ -352,12 +376,12 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		}
 		var in struct {
 			ID string `json:"id"`
-			directionProgressInput
+			assistantwire.LeaderProgressInput
 		}
 		if err := json.Unmarshal(params, &in); err != nil {
 			return directionNodeReply(nil, directionInvalidf("arguments: %v", err)), true, nil
 		}
-		view, err := s.writeDirectionProgress(ctx, strings.TrimSpace(in.ID), in.directionProgressInput)
+		view, err := s.writeDirectionProgress(ctx, strings.TrimSpace(in.ID), in.LeaderProgressInput)
 		return directionNodeReply(view, err), true, nil
 	case assistantwire.MethodConversationQuietSend:
 		if !s.fleetOn() {
@@ -398,7 +422,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			}
 			e, ok := s.directionEntries(records)[k]
 			return e.Direction, ok && e.live(), nil
-		}, func(id string) string { d, _, _ := s.directionSnapshot(ctx, id); return d.Project }), true, nil
+		}, func(id string) string { d, _, _ := s.directions().Snapshot(ctx, id); return d.Project }), true, nil
 	}
 	if err := s.conversationParamsAvailable(ctx, machine, params); err != nil {
 		return nil, true, err
@@ -423,9 +447,11 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		return out, true, err
 	case "interaction.create":
 		var p struct {
-			Interaction proto.Interaction `json:"interaction"`
-			Origin      string            `json:"origin"`
-			CodexParent string            `json:"codex_parent_session_id"`
+			Interaction       proto.Interaction `json:"interaction"`
+			Origin            string            `json:"origin"`
+			CodexParent       string            `json:"codex_parent_session_id"`
+			SupervisorAnswers bool              `json:"codex_supervisor_answers"`
+			SupervisorDecline *bool             `json:"codex_supervisor_decline"`
 		}
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, true, err
@@ -433,22 +459,21 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		p.Interaction.MachineID = machine
 		s.resetIdleObservation(machine, p.Interaction.SessionID)
 		s.placeCard(&p.Interaction)
-		// A write through a skill's gated command (node/larkgate.go): its plugin names what the ids are.
 		if sum, ok := s.assistantSummary(ctx, p.Interaction.ToolName, p.Interaction.Summary); ok {
 			p.Interaction.Summary = sum
 		}
 		if p.Origin != "" {
 			ctx = withInteractionOrigin(ctx, p.Origin)
 		}
-		var native *nativeCodexCard
-		if p.CodexParent != "" && p.CodexParent != p.Interaction.SessionID && p.Interaction.Agent == "codex" &&
-			p.Interaction.Kind == proto.IxPermission && strings.HasPrefix(p.Interaction.ID, "codex-") {
-			native = &nativeCodexCard{parent: p.CodexParent}
+		var native *cardbook.NativeRequest
+		if (p.CodexParent != "" && p.CodexParent != p.Interaction.SessionID || p.SupervisorAnswers) &&
+			p.Interaction.Agent == "codex" && p.Interaction.Kind == proto.IxPermission && strings.HasPrefix(p.Interaction.ID, "codex-") {
+			native = cardbook.NewNativeRequest(p.CodexParent, p.SupervisorAnswers, p.SupervisorDecline == nil || *p.SupervisorDecline)
 			ctx = context.WithValue(ctx, nativeCodexCardKey{}, native)
 		}
 		r, err := s.nodeInteraction(ctx, p.Interaction)
 		cardreceipt.StampDenyResolution(s.lang(ctx), p.Interaction.Kind, &r, err)
-		if native != nil && native.supervised.Load() {
+		if native != nil && native.Supervised() {
 			return struct {
 				proto.Resolution
 				SupervisorDecision bool `json:"supervisor_decision"`
@@ -542,12 +567,12 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			return out, true, nil
 		}
 		cfg := s.settings(ctx)
-		tools, full, guest := exttools.DiscoveryToolsWithLevel(out, out["tools"], s.ext, exttools.CodeModeLevel(string(cfg.CodeModeLevel), cfg.CodeMode),
+		tools, full, guest := exttools.DiscoveryToolsWithLevel(out, out["tools"], s.ext, cfg.Tools.CodeMode(),
 			p.Assistant && s.assistantDiscovery(ctx, machine, session), p.Guest || s.isGuest(ctx, machine, session), toolSetOf(ctx), exttools.WorkerCodeModeCheck(ctx, machine, session, s.conversationAgyRestriction, s.conversationOriginOf, s.session))
 		if p.ToolSet == assistantwire.ToolSetDesktop || p.ToolSet == assistantwire.ReadonlyReportsToolSet {
 			return out, true, nil
 		}
-		folding := s.ToolFoldingOn(ctx)
+		folding := cfg.Tools.Folds()
 		// A side chat lists its source's tools, so it is folded as its source too (#33555).
 		listCtx, listed, side := s.toolListingSource(ctx, machine, session, p.Assistant && !guest)
 		effectiveAssistant := p.Assistant && s.assistantDiscovery(listCtx, machine, listed)
@@ -571,7 +596,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 					if !effectiveAssistant && !guest && session != "" {
 						mid := s.canonical(machine)
 						task, _ := s.taskOf(ctx, mid, session)
-						if policy := s.todoPolicy(ctx, task); !policy.HideFromExtensions && !policy.DenyMainRead {
+						if policy := s.todoPolicy(ctx, task); !policy.HidesFromExtensions() && !policy.DeniesMainRead() {
 							out["read_hints"] = readAccess(s).Hints(ctx, mid, session, tools, visibility)
 						}
 					}
@@ -759,7 +784,7 @@ func (s *Service) fleetUpReset(ctx context.Context, resetSent bool) {
 	s.reconcilePhoneAsks(reviewInteractions, func(id string) bool { return complete && s.sessionReviewPossible(id) })
 	s.pubMu.Unlock()
 	s.seedFleetSessionViews(ctx)
-	for _, m := range s.fleetMachines() {
+	for _, m := range s.listFleetMachines(true) {
 		s.publishSessions(m.ID)
 	}
 	s.fleetLive().LiveChanged(true)
@@ -803,7 +828,7 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 			return true // not the mutes (a hub from before they came with the event): the ones handed over last stay
 		}
 		s.setMutes(*p.Mutes)
-		for _, m := range s.fleetMachines() {
+		for _, m := range s.listFleetMachines(true) {
 			s.publishSessions(m.ID)
 		}
 		s.fleetLive().LiveChanged(false)
@@ -817,7 +842,7 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 		// A pinned session counts for no space (spaceorder): each list is told again with its spaces in the new order
 		// (only the ones that changed go out), so a pin or unpin moves spaces at once. Pinned spaces order nothing.
 		if !slices.Equal(before, s.pinsNow().Sessions) {
-			for _, m := range s.fleetMachines() {
+			for _, m := range s.listFleetMachines(true) {
 				s.publishSessions(m.ID)
 			}
 		}
@@ -827,9 +852,10 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 			return true // an older hub's or empty: the ones handed over last stay
 		}
 		if s.setHubDeleted(*p.Deleted) {
-			for _, m := range s.fleetMachines() {
+			for _, m := range s.listFleetMachines(true) {
 				s.publishSessions(m.ID)
 			}
+			s.refreshDirectionTree(false)
 		}
 	case assistantwire.EventSeen:
 		var p assistantwire.FleetSeen

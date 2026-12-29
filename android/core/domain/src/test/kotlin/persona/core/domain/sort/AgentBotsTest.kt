@@ -19,6 +19,7 @@ import persona.core.contracts.Todo
 import persona.core.contracts.TodoAgent
 import persona.core.contracts.api.AgentBot
 import persona.core.contracts.api.AgentBotStatus
+import persona.core.contracts.api.SessionListCounts
 
 /** The Bots section's rows and words (#41195), the same rules as the web's and iOS's. */
 class AgentBotsTest {
@@ -422,5 +423,70 @@ class AgentBotsTest {
                 )
             }
         }
+    }
+
+    @Test fun coveredBotMachinesAndHubBotHomesSubtraction() {
+        val noChat = bot("Ghost", machine = "studio").copy(sessionId = null)
+        val bots = listOf(asking, working, paused, away, noChat)
+
+        // Unfiltered and every quick filter cover the exact same computers (based on All).
+        val allCovered = coveredBotMachinesForCounts(bots, AgentListSettings(now = now))
+        assertEquals(setOf("studio", "laptop"), allCovered)
+        for (filter in AgentQuickFilter.entries) {
+            assertEquals(filter.name, allCovered, coveredBotMachinesForCounts(bots, AgentListSettings(quick = filter, now = now)))
+        }
+
+        // Computer filter excludes the filtered-out computer.
+        assertEquals(setOf("laptop"), coveredBotMachinesForCounts(bots, AgentListSettings(machineFilter = "laptop", now = now)))
+
+        // Name search matching no bot covers no computer; matching only 1 of 2 bots on studio leaves studio uncovered.
+        assertEquals(emptySet<String>(), coveredBotMachinesForCounts(bots, AgentListSettings(query = "deploy", now = now)))
+        assertEquals(emptySet<String>(), coveredBotMachinesForCounts(bots, AgentListSettings(query = "mybot", now = now)))
+        assertEquals(setOf("studio"), coveredBotMachinesForCounts(listOf(working, noChat), AgentListSettings(query = "mybot", now = now)))
+
+        // Hub counts with bot_homes subtract every dimension when all machines with bot homes are covered.
+        val botHomes = SessionListCounts(
+            total = 2,
+            machine = mapOf("studio" to 2),
+            project = mapOf("/bots/a" to 1, "/shared" to 1),
+            group = mapOf("sp-bot" to 1, "sp-shared" to 1),
+            state = mapOf("needs_you" to 1, "working" to 1),
+            paneSource = mapOf("terminal" to 2),
+            backgroundWaiting = 0,
+            agentIntroducedUnread = 0,
+        )
+        val counts = SessionListCounts(
+            total = 5,
+            machine = mapOf("studio" to 5),
+            project = mapOf("/bots/a" to 1, "/shared" to 4),
+            group = mapOf("sp-bot" to 1, "sp-shared" to 4),
+            state = mapOf("needs_you" to 2, "working" to 2, "unread" to 1),
+            paneSource = mapOf("terminal" to 3, "feishu" to 1),
+            backgroundWaiting = 1,
+            agentIntroducedUnread = 1,
+            revision = "r1",
+            botHomes = botHomes,
+        )
+        val subtracted = counts.withoutCoveredBotHomes(setOf("studio"))
+        assertEquals(3, subtracted.total)
+        assertEquals(mapOf("studio" to 3), subtracted.machine)
+        assertEquals(mapOf("/shared" to 3), subtracted.project)
+        assertEquals(mapOf("sp-shared" to 3), subtracted.group)
+        assertEquals(mapOf("needs_you" to 1, "working" to 1, "unread" to 1), subtracted.state)
+        assertEquals(mapOf("terminal" to 1, "feishu" to 1), subtracted.paneSource)
+        assertEquals(1, subtracted.backgroundWaiting)
+        assertEquals(1, subtracted.agentIntroducedUnread)
+        assertNull(subtracted.botHomes)
+
+        // Uncovered computer or hub without bot_homes leaves counts untouched.
+        assertEquals(counts, counts.withoutCoveredBotHomes(emptySet()))
+        assertEquals(counts, counts.withoutCoveredBotHomes(setOf("laptop")))
+        val legacy = counts.copy(botHomes = null)
+        assertEquals(legacy, legacy.withoutCoveredBotHomes(setOf("studio")))
+
+        // Per-machine subtraction checks each computer independently.
+        assertEquals(2, counts.coveredMachineBotHomes("studio", setOf("studio")))
+        assertEquals(0, counts.coveredMachineBotHomes("studio", setOf("laptop")))
+        assertEquals(0, legacy.coveredMachineBotHomes("studio", setOf("studio")))
     }
 }

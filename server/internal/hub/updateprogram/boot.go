@@ -2,6 +2,7 @@ package updateprogram
 
 import (
 	"context"
+	"errors"
 	"os"
 
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -18,6 +19,7 @@ const MaxStarts = 3
 type bootOptions struct {
 	Dir               string
 	Build             int64
+	Standby           bool // the previous Hub still serves while this one starts
 	ConfigDir         string
 	Lang              func() i18n.Lang
 	Logf              func(string, ...any)
@@ -35,6 +37,7 @@ type BootOptions = bootOptions
 type Boot struct {
 	dir            string
 	build          int64
+	standby        bool
 	lang           func() i18n.Lang
 	rollback       RollbackDeps
 	mustConfirm    func()
@@ -44,9 +47,10 @@ type Boot struct {
 // NewBoot constructs a startup update lifecycle controller for one process boot.
 func NewBoot(opts BootOptions) *Boot {
 	return &Boot{
-		dir:   opts.Dir,
-		build: opts.Build,
-		lang:  opts.Lang,
+		dir:     opts.Dir,
+		build:   opts.Build,
+		standby: opts.Standby,
+		lang:    opts.Lang,
 		rollback: RollbackDeps{
 			Dir:               opts.Dir,
 			ConfigDir:         opts.ConfigDir,
@@ -77,125 +81,97 @@ func (b *Boot) text(name string, args ...i18n.Args) string {
 
 // Recover runs once, first thing when the hub starts, before config or database work. It says whether this
 // process has an update of its own to confirm. Recovery failures stop startup before config/database work.
+// decideRecovery picks the step; this reads the records and carries the step out.
 func (b *Boot) Recover() (bool, error) {
 	b.controlledBoot = nil
 	logf := b.rollback.logf()
-	store := InstallState(b.dir)
-	status, err := store.Inspect()
+	status, err := InstallState(b.dir).Inspect()
 	if err != nil {
 		return false, err
 	}
-	phase := status.Phase()
-	// Restore a watchdog-claimed pending.json.watch before the Committed branch: a power loss can leave the claim
-	// behind after Committed, and that branch needs pending.json to resume confirmation.
+	// Restore a claimed pending.json.watch before reading the records: a power loss can leave the claim behind, also
+	// after Committed, and resuming confirmation needs pending.json.
 	if err := update.Unclaim(update.PendingPath(b.dir)); err != nil {
-		logf("update: put back the watchdog's claim on the pending marker: %v", err)
+		logf("update: put back the claim on the pending marker: %v", err)
 	}
-	if phase == installupgrade.Committed() {
-		if p, ok := CommittedHubCandidate(b.dir, status); ok && p.ToBuild == b.build {
-			if b.mustConfirm != nil {
-				b.mustConfirm()
-			}
-			return true, nil // the committed candidate resumes at confirmation
-		}
-		return false, installupgrade.ErrInstallState
+	f, loadErr := readRecoveryFacts(b.dir, status)
+	f.event, f.build = hubStarted, b.build
+	if b.standby {
+		f.role = standbyRole
 	}
-	adoption, adopting := LoadAdoption(b.dir)
-	if adopting && adoption.InstallComplete && adoption.ToBuild == b.build {
-		id, _ := installupgrade.ParseAttemptID(adoption.ControlledAttempt)
-		switch {
-		case status.Resolved(id), adoption.ControlledAttempt == "" && phase == installupgrade.NoAttempt():
-			return false, nil
-		default:
-			return false, installupgrade.ErrInstallState
-		}
-	}
-	switch phase {
-	case installupgrade.NoAttempt(), installupgrade.Prepared(), installupgrade.Quiesced(), installupgrade.RollingBack():
-	default:
-		return false, installupgrade.ErrInstallState
-	}
-	var p update.Pending
-	ok, err := update.Load(update.PendingPath(b.dir), &p)
-	if !status.Intent().Cutover().Empty() {
-		if err != nil || !ok || !MatchesCutoverCandidate(status, p) {
-			return false, installupgrade.ErrInstallState
-		}
-		if b.build == p.FromBuild {
-			return false, FinishPreCutoverRollback(b.rollback, p, b.text("reason_went_back"))
-		}
-		if b.build != p.ToBuild {
-			return false, installupgrade.ErrInstallState
-		}
-		if phase == installupgrade.RollingBack() || !p.ControlledReady {
-			return true, Rollback(b.rollback, p, b.text("reason_went_back"))
-		}
-		b.controlledBoot = &p
-	} else if handled, reconcileErr := installupgrade.ReconcileNoAttemptPending(status, b.dir, p, err, b.build); handled {
-		// Retired pre-commit rollback (strict evidence) or the historical unpublished reserve.
-		return false, reconcileErr
-	}
-	if phase != installupgrade.NoAttempt() || p.ControlledAttempt != "" {
-		if err != nil || !ok || !MatchesAttempt(status, p) || p.ToBuild != b.build {
-			return false, installupgrade.ErrInstallState
-		}
-		if phase == installupgrade.RollingBack() {
-			return true, Rollback(b.rollback, p, b.text("reason_went_back"))
-		}
-	}
-	if err != nil {
+	d := decideRecovery(f)
+	p, wentBack := d.record, b.text("reason_went_back")
+	switch d.step {
+	case stepContinue:
 		return false, nil
-	}
-	if !ok {
-		// The adoption journal is durable before the first replacement. A
-		// crash before pending.json must restore the whole transaction too.
-		if adopting && adoption.RecoveryReady && !adoption.InstallComplete &&
-			(b.build == adoption.FromBuild || b.build == adoption.ToBuild) {
-			if adoption.ControlledAttempt != "" && phase == installupgrade.NoAttempt() && b.build == adoption.FromBuild {
-				// An unpublished intent or a completed pre-commit rollback left only its adoption record.
-				update.ClearDevelopmentAdoption(b.dir, adoption)
-				return false, nil
-			}
-			return RecoverInterruptedInstall(b.rollback, b.build, adoption, b.text("reason_went_back"))
-		}
+	case stepConfirm:
+		b.awaitConfirmation()
+		return true, nil // the committed candidate resumes at confirmation
+	case stepCleanResidue:
+		_, err := installupgrade.ReconcileNoAttemptPending(status, b.dir, p, loadErr, b.build)
+		return false, err
+	case stepDropReserve:
+		update.ClearDevelopmentAdoption(b.dir, p)
 		return false, nil
-	}
-	if p.Development == nil && p.ControlledAttempt == "" && p.RecoveryReady && !p.InstallComplete &&
-		(b.build == p.FromBuild || b.build == p.ToBuild) {
-		return RecoverInterruptedInstall(b.rollback, b.build, p, b.text("reason_went_back"))
-	}
-	if p.ToBuild != b.build {
-		if b.build == p.FromBuild {
-			if p.RecoveryReady || p.Development != nil {
-				if err := RestorePrograms(b.rollback, p); err != nil {
-					logf("update: restore failed, recovery retained: %v", err)
-					return false, err
-				}
-				update.ClearDevelopmentAdoption(b.dir, p)
+	case stepRollBack:
+		return true, Rollback(b.rollback, p, wentBack)
+	case stepRecoverInstall:
+		return RecoverInterruptedInstall(b.rollback, b.build, p, wentBack)
+	case stepFinishRollback:
+		return false, FinishPreCutoverRollback(b.rollback, p, wentBack)
+	case stepRecordRollback:
+		if p.RecoveryReady || p.Development != nil {
+			if err := RestorePrograms(b.rollback, p); err != nil {
+				logf("update: restore failed, recovery retained: %v", err)
+				return false, err
 			}
-			MarkRolledBack(b.dir, p, b.text("reason_went_back"), logf)
-		} else {
-			_ = os.Remove(update.PendingPath(b.dir)) // replaced by a build deployed straight from master: not a failure
+			update.ClearDevelopmentAdoption(b.dir, p)
 		}
+		MarkRolledBack(b.dir, p, wentBack, logf)
 		return false, nil
+	case stepSupersede:
+		_ = os.Remove(update.PendingPath(b.dir)) // replaced by a build deployed straight from master: not a failure
+		return false, nil
+	case stepWait, stepActivate, stepTry, stepGiveUp:
+		if !status.Intent().Cutover().Empty() {
+			b.controlledBoot = &p
+		}
+		b.awaitConfirmation()
+		return b.countStart(&p, d.step == stepGiveUp)
 	}
+	return false, installupgrade.ErrInstallState
+}
+
+func (b *Boot) awaitConfirmation() {
 	if b.mustConfirm != nil {
 		b.mustConfirm()
 	}
+}
+
+// countStart records this start of the candidate and goes back when it was one too many.
+func (b *Boot) countStart(p *update.Pending, tooMany bool) (bool, error) {
+	logf := b.rollback.logf()
 	// A fully installed marker written by an older Hub also gains the confirmation receipt upon claiming it.
 	p.InstallComplete = true
 	p.Starts++
-	if err := update.Save(update.PendingPath(b.dir), p); err != nil {
+	err := update.SaveExisting(update.PendingPath(b.dir), *p)
+	if errors.Is(err, os.ErrNotExist) {
+		// A supervisor claimed the marker after it was read and is going back. Writing the count would bring the marker
+		// back and let this build confirm what is being undone. Without the marker it stays unconfirmed until replaced.
+		logf("update: the pending marker was claimed for going back: this start is not counted")
+		return true, nil
+	}
+	if err != nil {
 		// Without the count on disk every restart reads the same Starts, so a build that keeps crashing would never
 		// reach MaxStarts: go back to the version that ran before while this process still can.
 		logf("update: save start count: %v", err)
-		if err := Rollback(b.rollback, p, b.text("reason_marker_unsaved")); err != nil {
+		if err := Rollback(b.rollback, *p, b.text("reason_marker_unsaved")); err != nil {
 			return false, err
 		}
 		return true, nil
 	}
-	if p.Starts > MaxStarts {
-		if err := Rollback(b.rollback, p, b.text("reason_no_start", i18n.Args{"count": p.Starts - 1})); err != nil {
+	if tooMany {
+		if err := Rollback(b.rollback, *p, b.text("reason_no_start", i18n.Args{"count": p.Starts - 1})); err != nil {
 			return false, err
 		}
 	}

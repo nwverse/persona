@@ -1,11 +1,11 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -26,10 +26,11 @@ var readTools = []tool{
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{"offset": map[string]any{"type": "integer", "minimum": 1}}}},
 	{Name: "openproject_types", Description: "List OpenProject work package types with offset/pageSize pagination. Use a real type HAL link for confirmed work package creation; do not assume type ID 1.",
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{"offset": map[string]any{"type": "integer", "minimum": 1}}}},
+	dueTool(),
 }
 
 var actionTools = []tool{
-	{Name: "openproject_create_work_package", Description: "Create an OpenProject work package after explicit confirmation. Requires project and type HAL links from discovery, subject, raw description and optional YYYY-MM-DD start/due dates; no arbitrary filters or custom fields.",
+	{Name: "openproject_create_work_package", Description: "Create an OpenProject work package. It can modify remote OpenProject data and is listed under confirm_always in the extension manifest; the runtime orchestration tier and the hub gate decide whether an approval prompt is shown. Requires project and type HAL links from discovery, subject, raw description and optional YYYY-MM-DD start/due dates; no arbitrary filters or custom fields.",
 		InputSchema: map[string]any{"type": "object", "required": []string{"project_href", "type_href", "subject"}, "properties": map[string]any{
 			"project_href": map[string]any{"type": "string", "pattern": "^/api/v3/projects/[0-9]+$"},
 			"type_href":    map[string]any{"type": "string", "pattern": "^/api/v3/types/[0-9]+$"},
@@ -39,21 +40,13 @@ var actionTools = []tool{
 }
 
 func decode(raw json.RawMessage, out any) error {
-	if len(raw) == 0 || string(raw) == "null" {
-		raw = json.RawMessage(`{}`)
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(out); err != nil {
-		return fmt.Errorf("invalid arguments: %w", err)
-	}
-	if dec.More() {
-		return errors.New("invalid arguments: trailing JSON value")
-	}
-	return nil
+	return decodeStrictJSONObject(raw, maxArgsBytes, out)
 }
 
 func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (string, error) {
+	if name == "openproject_due" {
+		return a.dueTool(ctx, raw)
+	}
 	var in struct {
 		WorkPackageID int64 `json:"work_package_id"`
 		Offset        int   `json:"offset"`
@@ -64,21 +57,29 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 	if in.Offset == 0 {
 		in.Offset = 1
 	}
+	c, _, _ := a.snapshot()
+	if c == nil {
+		return "", errors.New("OpenProject API token is not configured")
+	}
+	token := ""
+	if c != nil {
+		token = c.token
+	}
 	switch name {
 	case "openproject_work_packages":
-		me, err := a.client.currentUser(ctx)
+		me, err := c.currentUser(ctx)
 		if err != nil {
-			a.record(err)
+			a.record(c, err)
 			return "", err
 		}
-		page, err := a.client.workPackages(ctx, me.ID, in.Offset)
-		a.record(err)
+		page, err := c.workPackages(ctx, me.ID, in.Offset)
+		a.record(c, err)
 		if err != nil {
 			return "", err
 		}
 		var b strings.Builder
 		for _, item := range page.Embedded.Elements {
-			b.WriteString(formatWorkPackage(item, false))
+			b.WriteString(formatWorkPackageWithToken(item, false, token))
 		}
 		if len(page.Embedded.Elements) == 0 {
 			b.WriteString("No assigned work packages in this view.\n")
@@ -88,15 +89,15 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 		}
 		return clipText(b.String(), 90000), nil
 	case "openproject_work_package":
-		item, err := a.client.workPackage(ctx, in.WorkPackageID)
-		a.record(err)
+		item, err := c.workPackage(ctx, in.WorkPackageID)
+		a.record(c, err)
 		if err != nil {
 			return "", err
 		}
-		return clipText(formatWorkPackage(item, true), 90000), nil
+		return clipText(formatWorkPackageWithToken(item, true, token), 90000), nil
 	case "openproject_projects":
-		page, err := a.client.projects(ctx, in.Offset)
-		a.record(err)
+		page, err := c.projects(ctx, in.Offset)
+		a.record(c, err)
 		if err != nil {
 			return "", err
 		}
@@ -105,21 +106,29 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 			if !item.Active {
 				continue
 			}
-			fmt.Fprintf(&b, "- Project #%d: %s (%s)\n  Project link: %s\n", item.ID, clipText(item.Name, 500), item.Identifier, item.Links.Self.Href)
+			linkText := safeRedactedHref(item.Links.Self.Href, token)
+			if linkText == "" {
+				linkText = "none"
+			}
+			fmt.Fprintf(&b, "- Project #%d: %s (%s)\n  Project link: %s\n", item.ID, clipText(redactedInline(item.Name, token), 500), clipText(redactedInline(item.Identifier, token), 200), linkText)
 		}
 		if page.Links.NextByOffset.Href != "" {
 			fmt.Fprintf(&b, "Next offset: %d\n", in.Offset+1)
 		}
 		return clipText(b.String(), 90000), nil
 	case "openproject_types":
-		page, err := a.client.types(ctx, in.Offset)
-		a.record(err)
+		page, err := c.types(ctx, in.Offset)
+		a.record(c, err)
 		if err != nil {
 			return "", err
 		}
 		var b strings.Builder
 		for _, item := range page.Embedded.Elements {
-			fmt.Fprintf(&b, "- Type #%d: %s | default: %v | milestone: %v | link: %s\n", item.ID, clipText(item.Name, 500), item.IsDefault, item.IsMilestone, item.Links.Self.Href)
+			linkText := safeRedactedHref(item.Links.Self.Href, token)
+			if linkText == "" {
+				linkText = "none"
+			}
+			fmt.Fprintf(&b, "- Type #%d: %s | default: %v | milestone: %v | link: %s\n", item.ID, clipText(redactedInline(item.Name, token), 500), item.IsDefault, item.IsMilestone, linkText)
 		}
 		if page.Links.NextByOffset.Href != "" {
 			fmt.Fprintf(&b, "Next offset: %d\n", in.Offset+1)
@@ -130,10 +139,23 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 }
 
 func formatWorkPackage(item workPackage, detail bool) string {
+	return formatWorkPackageWithToken(item, detail, "")
+}
+
+func formatWorkPackageWithToken(item workPackage, detail bool, token string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "- Work package #%d: %s\n  Project: %s | type: %s | status: %s | start: %s | due: %s\n", item.ID, clipText(item.Subject, 500), item.Links.Project.Title, item.Links.Type.Title, item.Links.Status.Title, item.StartDate, item.DueDate)
+	idText := redactedInline(strconv.FormatInt(item.ID, 10), token)
+	if idText == "" {
+		idText = "[redacted]"
+	}
+	subject := redactedInline(item.Subject, token)
+	if subject == "" {
+		subject = "#" + idText
+	}
+	fmt.Fprintf(&b, "- Work package #%s: %s\n  Project: %s | type: %s | status: %s | start: %s | due: %s\n",
+		idText, clipText(subject, 500), clipText(redactedInline(item.Links.Project.Title, token), 200), clipText(redactedInline(item.Links.Type.Title, token), 100), clipText(redactedInline(item.Links.Status.Title, token), 100), clipText(redactedInline(item.StartDate, token), 64), clipText(redactedInline(item.DueDate, token), 64))
 	if detail && item.Description.Raw != "" {
-		b.WriteString("\nDescription:\n" + clipText(item.Description.Raw, 30000) + "\n")
+		b.WriteString("\nDescription:\n" + clipText(redactedMultiline(item.Description.Raw, token), 30000) + "\n")
 	}
 	return b.String()
 }

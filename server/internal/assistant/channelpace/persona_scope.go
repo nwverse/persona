@@ -181,5 +181,5 @@ func PendingQuestion(ix proto.Interaction, questionSummary func(proto.Interactio
 	case proto.IxPermission:
 		return strings.TrimSpace(toolName(ix) + " " + oneLine(ix.Summary))
 	}
-	return ""
+	return strings.TrimSpace(oneLine(ix.Summary))
 }

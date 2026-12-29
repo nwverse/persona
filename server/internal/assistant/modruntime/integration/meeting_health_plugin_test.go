@@ -11,14 +11,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
-	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/modapi"
-	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -87,9 +85,6 @@ func newPluginLifecycleStore() *pluginLifecycleStore {
 }
 
 func TestMeetingAndHealthPluginsDefaultOffUpgradeAndLifecycle(t *testing.T) {
-	if !meetingbook.RecordingInBuild(moduleswitch.Set{}) || !healthhost.InBuild(moduleswitch.Set{}) {
-		t.Skip("recording and health modules must both be compiled in")
-	}
 	ctx := t.Context()
 	now := time.Now().Truncate(time.Second)
 	st := newPluginLifecycleStore()
@@ -216,21 +211,23 @@ func TestMeetingAndHealthPluginsDefaultOffUpgradeAndLifecycle(t *testing.T) {
 		t.Fatalf("health/tell while recording-only = %d, want 404", w.Code)
 	}
 
-	// 3. Switch to health-only -> health active after restart, recording off, existing Health chat SendParams & health/tell restored.
+	// 3. Switch to health-only -> health metadata loads, recording off; live Health writes require a claimed standalone extensions/health provider.
 	_ = modulesReq(recOnly, http.MethodPut, `{"module":"recording","state":"disabled"}`)
 	_ = modulesReq(recOnly, http.MethodPut, `{"module":"health","state":"enabled"}`)
 	healthOnly := newMgr()
 	if !slices.Contains(modulesReq(healthOnly, http.MethodGet, "").Loaded, "health") || slices.Contains(modulesReq(healthOnly, http.MethodGet, "").Loaded, "recording") {
 		t.Fatalf("health-only loaded = %+v", modulesReq(healthOnly, http.MethodGet, "").Loaded)
 	}
-	if w := callHTTP(healthOnly, http.MethodPost, "/api/v1/assistant/health/tell", `{"client_id":"health-only-1","text":"note"}`); w.Code != http.StatusAccepted {
-		t.Fatalf("health/tell while health-only = %d %s", w.Code, w.Body)
+	// Unclaimed Health stays read-only even with metadata enabled; claimed provider restores Health writes.
+	if w := callHTTP(healthOnly, http.MethodPost, "/api/v1/assistant/health/tell", `{"client_id":"health-only-1","text":"note"}`); w.Code != http.StatusNotFound {
+		t.Fatalf("unclaimed health/tell = %d %s, want 404", w.Code, w.Body)
 	}
+	healthOnly.SetExtensions(platformtest.ClaimedHealthProvider{})
 	if _, err := healthOnly.SendParams(ctx, assistant.SendParams{
 		MachineID: "server", SessionID: "sleep-000-0000",
 		Params: map[string]any{"session_id": "sleep-000-0000", "text": "health enabled", "client_msg_id": "h-2"},
 	}); err != nil {
-		t.Fatalf("SendParams on Health chat when enabled = %v", err)
+		t.Fatalf("SendParams on Health chat when claimed = %v", err)
 	}
 
 	// 4. Dual-enable, then disable both -> restart_required while running, both off after restart, data & explicit choices kept.
@@ -250,7 +247,7 @@ func TestMeetingAndHealthPluginsDefaultOffUpgradeAndLifecycle(t *testing.T) {
 	if slices.Contains(afterView.Loaded, "recording") || slices.Contains(afterView.Loaded, "health") || !slices.Contains(afterView.Disabled, "lark") {
 		t.Fatalf("after disable+restart view = %+v", afterView)
 	}
-	if pending, err := st.HealthTellsPending(ctx, 10); err != nil || len(pending) < 2 {
+	if pending, err := st.HealthTellsPending(ctx, 10); err != nil || len(pending) < 1 {
 		t.Fatalf("pending health tells lost: err=%v rows=%+v", err, pending)
 	}
 }

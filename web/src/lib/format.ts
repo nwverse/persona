@@ -249,7 +249,7 @@ export function externalLink(s?: Pick<Session, "external_url">): string | undefi
   return safeWebURL(s?.external_url, true);
 }
 
-type SessionNameFields = Pick<Session, "title" | "cwd" | "assistant" | "slot_name" | "slot_id" | "tab_id" | "space_kind" | "host">;
+type SessionNameFields = Pick<Session, "title" | "cwd" | "assistant" | "slot_name" | "slot_id" | "tab_id" | "space_kind" | "host"> & Partial<Pick<Session, "pane_index">>;
 
 export function herdrTabName(s: SessionNameFields): string {
   const kind = s.space_kind || s.host;
@@ -265,7 +265,11 @@ export function sessionDisplayTab(s: SessionNameFields, preferTab = false): stri
   return preferTab || !title || SHELL_PROMPT_TITLE.test(title) ? herdrTabName(s) : "";
 }
 
+/** With the tab's name as the session name, an Agent outside its tab's first pane adds its own title: the Agents of one
+ *  tab would all read the same (#42321). */
 export function sessionTitle(s: SessionNameFields, preferTab = false): string {
+  const own = preferTab && (s.pane_index ?? 0) > 0 ? sessionTitleDetail(s, true) : "";
+  if (own && !SHELL_PROMPT_TITLE.test(own)) return `${herdrTabName(s)} · ${own}`;
   return sessionDisplayTab(s, preferTab) || s.title?.trim() || baseName(s.cwd) || t("lib-format.untitled_session");
 }
 
@@ -330,24 +334,6 @@ function calendarDays(from: number, to: number): number {
     return d.getTime();
   };
   return Math.round((midnight(to) - midnight(from)) / 86400_000);
-}
-
-export function duration(ms: number): string {
-  const s = Math.max(0, Math.round(ms / 1000));
-  if (s < 60) return t("lib-format.seconds", { s });
-  const m = Math.floor(s / 60);
-  if (m < 60) return s % 60 ? t("lib-format.minutes_seconds", { m, s: s % 60 }) : t("lib-format.minutes", { m });
-  const h = Math.floor(m / 60);
-  return m % 60 ? t("lib-format.hours_minutes", { h, m: m % 60 }) : t("lib-format.hours", { h });
-}
-
-// For a running timer in a list: minutes are enough once past one.
-export function shortDuration(ms: number): string {
-  const s = Math.max(0, Math.round(ms / 1000));
-  if (s < 60) return t("lib-format.seconds", { s });
-  const m = Math.floor(s / 60);
-  if (m < 60) return t("lib-format.minutes", { m });
-  return m % 60 ? t("lib-format.hours_minutes", { h: Math.floor(m / 60), m: m % 60 }) : t("lib-format.hours", { h: m / 60 });
 }
 
 export function clock(iso?: string): string {
@@ -456,12 +442,4 @@ export function uuid(): string {
 /** Whether s is a UUID as the hub checks op ids. */
 export function isUUID(s: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
-}
-
-/**
- * Drops template spaces between adjacent Chinese characters. Spaces around Latin product names remain;
- * other scripts are left alone.
- */
-export function tightCJK(text: string): string {
-  return text.replace(/(?<=\p{Script=Han}) (?=\p{Script=Han})/gu, "");
 }

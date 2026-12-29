@@ -8,7 +8,7 @@ import { resolve } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PlanSnapshot } from "../../lib/plan-snapshot-wire";
 import type { Item, PlanInfo } from "../../lib/types";
 import { segments, type Segment, type UserMessage } from "../../lib/turns";
@@ -43,8 +43,11 @@ vi.mock("../../lib/ui-placements-client", async (importOriginal) => {
   };
 });
 import { SegmentView } from "./SegmentView";
+import { preloadWorkDetails } from "./WorkGroup";
 import { initI18n, t } from "../../i18n";
 import startupNamespaces from "../../i18n/startup-namespaces.json";
+
+beforeAll(() => preloadWorkDetails());
 
 /** The plans the hub sends with Claude Code's task calls (spec/fixtures/plan-snapshot, #29553), by case and call. */
 const fixture = JSON.parse(readFileSync(resolve(import.meta.dirname, "../../../../spec/fixtures/plan-snapshot/cases.json"), "utf8")) as {
@@ -91,31 +94,61 @@ const press = (el: Element) => act(() => el.dispatchEvent(new Event("pointerdown
 const key = (k: string, at: Element = document.body) => act(() => at.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true })));
 
 const PROCESS_BLOCKS_REGION = "core/message.process-blocks";
+const THINKING_BLOCK = "core/message.thinking-block";
 const WORK_STEPS_BLOCK = "core/message.work-steps";
+const TURN_SOURCES_BLOCK = "core/message.turn-sources";
 const PROCESS_BLOCK_IDS = [
-  "core/message.thinking-block",
+  THINKING_BLOCK,
   WORK_STEPS_BLOCK,
   "core/message.answer-body",
-  "core/message.turn-sources",
+  TURN_SOURCES_BLOCK,
   "core/message.turn-changes",
 ];
-/** Governs `core/message.work-steps` hidden while the other blocks keep their default pinned visibility. */
-const setWorkStepsHiddenPlacements = () => {
-  const baselineEntries = PROCESS_BLOCK_IDS.map((id) => ({ id, visibility: "pinned" as const, binding: { hosts: ["web"] } }));
+/** Governs `core/message.process-blocks` with optional baseline entries, web:regular overrides, and server resolved entries. */
+const setProcessBlocksPlacements = (opts: {
+  baselineEntries?: Array<{ id: string; visibility: "pinned" | "hidden" }>;
+  overrideEntries?: Array<{ id: string; visibility: "pinned" | "hidden" }>;
+  resolvedEntries?: Array<{ id: string; visibility: "pinned" | "hidden"; source: "released" | "adopted" | "override" }>;
+} = {}) => {
+  const toWire = (list: Array<{ id: string; visibility: "pinned" | "hidden" }>) =>
+    list.map((entry) => ({ ...entry, binding: { hosts: ["web"] } }));
+  const baseline = opts.baselineEntries
+    ? [{ scope: "global", region_id: PROCESS_BLOCKS_REGION, entries: toWire(opts.baselineEntries) }]
+    : [];
+  const overrides = opts.overrideEntries?.length
+    ? [{
+        scope: "web:regular",
+        region_id: PROCESS_BLOCKS_REGION,
+        entries: toWire(opts.overrideEntries),
+        order: PROCESS_BLOCK_IDS,
+      }]
+    : [];
   placementState.value = {
     layout: {
       owner: { kind: "hub_public", hub_scope: "test", manager_id: "assistant" },
       revision: "rev-test",
-      baseline: [{ scope: "global", region_id: PROCESS_BLOCKS_REGION, entries: baselineEntries }],
-      overrides: [{
-        scope: "web:regular",
-        region_id: PROCESS_BLOCKS_REGION,
-        entries: [{ id: WORK_STEPS_BLOCK, visibility: "hidden" as const, binding: { hosts: ["web"] } }],
-        order: PROCESS_BLOCK_IDS,
-      }],
+      baseline,
+      overrides,
     },
-    recommendation: { digest: "digest-test", baseline: [{ scope: "global", region_id: PROCESS_BLOCKS_REGION, entries: baselineEntries }] },
+    recommendation: { digest: "digest-test", baseline },
+    ...(opts.resolvedEntries
+      ? {
+          resolved: [{
+            scope: "web:regular",
+            region_id: PROCESS_BLOCKS_REGION,
+            count_rule: "none",
+            entries: opts.resolvedEntries,
+          }],
+        }
+      : {}),
   };
+};
+/** Governs `core/message.work-steps` hidden while the other blocks keep their default pinned visibility. */
+const setWorkStepsHiddenPlacements = () => {
+  setProcessBlocksPlacements({
+    baselineEntries: PROCESS_BLOCK_IDS.map((id) => ({ id, visibility: "pinned" })),
+    overrideEntries: [{ id: WORK_STEPS_BLOCK, visibility: "hidden" }],
+  });
 };
 
 describe("the plan chip", () => {
@@ -492,6 +525,15 @@ describe("latestPlan", () => {
       kind: "tool", id, use: { id, seq: 1, role: "assistant", kind: "tool_use", tool_name: name, tool_input: {} } as Item,
       result: { id: `${id}-r`, seq: 2, role: "user", kind: "tool_result", text, ...(plan ? { plan_snapshot: plan } : {}) } as Item, images: [],
     });
+    const hubTask = (id: string, planSnapshot: PlanSnapshot, ts?: string): Segment["steps"][number] => {
+      const step = task(id, "TaskUpdate", planSnapshot);
+      if (step.kind !== "tool") throw new Error("expected a tool step");
+      const result: Item = {
+        id: `${id}-r`, seq: 2, role: "user", kind: "tool_result", tool_use_id: id,
+        text: "ok", ...(ts ? { ts } : {}), plan_snapshot: planSnapshot,
+      };
+      return { ...step, result };
+    };
     const item = (id: string, subject: string, status: PlanSnapshot["items"][number]["status"]) => ({ id: `task:${id}`, subject, status }) as PlanSnapshot["items"][number];
     const plan = (...items: PlanSnapshot["items"]): PlanSnapshot => ({ items, done: items.filter((it) => it.status === "completed").length, total: items.length });
     const stepsSeg = (id: string, steps: Segment["steps"], u?: UserMessage): Segment => ({ id, user: u, steps, tools: steps.length, thoughts: 0, replies: 0, folds: [] });
@@ -589,6 +631,206 @@ describe("latestPlan", () => {
       expect(withSessionPlan(sup, undefined, { working: true })?.superseded).toBe(false);
       expect(withSessionPlan(sup, undefined, { working: false })?.superseded).toBe(true);
 
+      // 6a. A plan snapshot from a previous segment or before a compaction boundary must not be revived by the new
+      // owner turn while the new segment is already working.
+      const oldPlanStep = {
+        ...task("old-plan", "TaskUpdate", plan(item("1", "A", "completed"), item("2", "B", "in_progress"))),
+        result: {
+          id: "old-plan-r#0", seq: 2, role: "user" as const, kind: "tool_result" as const,
+          tool_use_id: "old-plan", text: "ok", ts: "2026-12-22T11:50:30Z",
+        },
+      };
+      const oldPlanSeg = (extra: Partial<UserMessage> = {}) =>
+        stepsSeg("old", [oldPlanStep], user("u1", { ts: "2026-12-22T11:50:00Z", ...extra }));
+      const agedHubSegs = [
+        oldPlanSeg(),
+        plain("u2", user("u2", { ts: "2026-12-22T18:05:00Z" })),
+      ];
+      const agedHubInfo: PlanInfo = { ...info, at: "2026-12-22T11:50:00Z" };
+      expect(withSessionPlan(latestPlan(agedHubSegs), agedHubInfo, { segs: agedHubSegs, working: true, pendingOwner: true })?.superseded).toBe(true);
+
+      const twoLaterTurnsHubSegs = [
+        oldPlanSeg(),
+        plain("u2", user("u2", { ts: "2026-12-22T11:53:00Z" })),
+        plain("u3", user("u3", { ts: "2026-12-22T11:56:00Z" })),
+      ];
+      expect(withSessionPlan(latestPlan(twoLaterTurnsHubSegs), agedHubInfo, { segs: twoLaterTurnsHubSegs, working: true, pendingOwner: true })?.superseded).toBe(true);
+
+      const supervisionHubSegs = [
+        oldPlanSeg(),
+        plain("sup", user("s1", { source: { kind: "supervision" }, ts: "2026-12-22T12:00:00Z" })),
+      ];
+      expect(withSessionPlan(latestPlan(supervisionHubSegs), agedHubInfo, { segs: supervisionHubSegs, working: true, pendingOwner: true })?.superseded).toBe(true);
+
+      const beforeCompactHubSegs = [
+        oldPlanSeg({ beforeCompact: true }),
+        plain("u2", user("u2", { ts: "2026-12-22T11:55:00Z" })),
+      ];
+      expect(withSessionPlan(latestPlan(beforeCompactHubSegs), agedHubInfo, { segs: beforeCompactHubSegs, working: true, pendingOwner: true })?.superseded).toBe(true);
+
+      const retiredHubSegs = [
+        oldPlanSeg({ retiredSegment: true }),
+        plain("u2", user("u2", { ts: "2026-12-22T11:55:00Z" })),
+      ];
+      expect(withSessionPlan(latestPlan(retiredHubSegs), agedHubInfo, { segs: retiredHubSegs, working: true, pendingOwner: true })?.superseded).toBe(true);
+
+      const oldRetiredInfo: PlanInfo = { ...info, at: "2026-12-22T12:00:00Z" };
+      const oldRetiredTail = [
+        stepsSeg("old-retired", [], user("u1", { ts: "2026-12-22T11:50:00Z", retiredSegment: true })),
+        plain("u2", user("u2", { ts: "2026-12-22T12:00:00Z" })),
+      ];
+      expect(withSessionPlan(undefined, oldRetiredInfo, {
+        segs: oldRetiredTail,
+        hasMore: true,
+        working: true,
+        pendingOwner: true,
+      })).toMatchObject({ id: "session-plan", superseded: false });
+      const newRetiredTail = [
+        stepsSeg("new-retired", [], user("u1", { ts: "2026-12-22T12:05:00Z", retiredSegment: true })),
+      ];
+      expect(withSessionPlan(undefined, oldRetiredInfo, {
+        segs: newRetiredTail,
+        hasMore: true,
+        working: true,
+        pendingOwner: true,
+      })).toMatchObject({ id: "session-plan", superseded: true });
+
+      const compactedHubSegs = [
+        stepsSeg("old", [
+          oldPlanStep,
+          {
+            kind: "notice" as const,
+            id: "compact#0",
+            item: { id: "compact#0", seq: 2, role: "system", kind: "notice", compact: { trigger: "auto" } } as Item,
+          },
+        ], user("u1", { ts: "2026-12-22T11:50:00Z" })),
+        plain("u2", user("u2", { ts: "2026-12-22T11:55:00Z" })),
+      ];
+      expect(withSessionPlan(latestPlan(compactedHubSegs), agedHubInfo, { segs: compactedHubSegs, working: true, pendingOwner: true })?.superseded).toBe(true);
+
+      const compactedInfo: PlanInfo = { ...info, at: "2026-12-22T11:55:00Z" };
+      const compactedItems: Item[] = [
+        { id: "u1#0", seq: 1, ts: "2026-12-22T11:50:00Z", role: "user", kind: "text", text: "旧任务", before_compact: true },
+        { id: "pre-plan#0", seq: 2, ts: "2026-12-22T11:50:30Z", role: "assistant", kind: "tool_use", tool_use_id: "pre-plan", tool_name: "TaskUpdate", tool_input: {} },
+        { id: "pre-plan-r#0", seq: 3, ts: "2026-12-22T11:50:31Z", role: "user", kind: "tool_result", tool_use_id: "pre-plan", text: "ok", plan_snapshot: plan(item("1", "A", "completed"), item("2", "B", "in_progress")) },
+        { id: "compact#0", seq: 4, ts: "2026-12-22T11:52:00Z", role: "system", kind: "notice", text: "上下文已压缩", compact: { trigger: "auto" } },
+        { id: "post-plan#0", seq: 5, ts: "2026-12-22T11:55:00Z", role: "assistant", kind: "tool_use", tool_use_id: "post-plan", tool_name: "TaskUpdate", tool_input: {} },
+        { id: "post-plan-r#0", seq: 6, ts: "2026-12-22T11:55:01Z", role: "user", kind: "tool_result", tool_use_id: "post-plan", text: "ok", plan_snapshot: plan(item("1", "A", "completed"), item("2", "B", "in_progress")) },
+      ];
+      const compactedRealSegs = segments(compactedItems);
+      expect(compactedRealSegs).toHaveLength(1);
+      expect(compactedRealSegs[0]?.user?.beforeCompact).toBe(true);
+      const compactedRealPlan = latestPlan(compactedRealSegs);
+      expect(compactedRealPlan).toMatchObject({ id: "post-plan#0", superseded: false });
+      expect(withSessionPlan(compactedRealPlan, compactedInfo, { segs: compactedRealSegs, working: true, pendingOwner: true })).toBe(compactedRealPlan);
+
+      const preCompactItems: Item[] = [
+        { id: "u1#0", seq: 1, ts: "2026-12-22T11:50:00Z", role: "user", kind: "text", text: "旧任务", before_compact: true },
+        { id: "pre-plan#0", seq: 2, ts: "2026-12-22T11:50:30Z", role: "assistant", kind: "tool_use", tool_use_id: "pre-plan", tool_name: "TaskUpdate", tool_input: {} },
+        { id: "pre-plan-r#0", seq: 3, ts: "2026-12-22T11:50:31Z", role: "user", kind: "tool_result", tool_use_id: "pre-plan", text: "ok", plan_snapshot: plan(item("1", "A", "completed"), item("2", "B", "in_progress")) },
+        { id: "compact#0", seq: 4, ts: "2026-12-22T11:52:00Z", role: "system", kind: "notice", text: "上下文已压缩", compact: { trigger: "auto" } },
+      ];
+      const preCompactRealSegs = segments(preCompactItems);
+      const preCompactRealPlan = latestPlan(preCompactRealSegs);
+      expect(preCompactRealPlan).toMatchObject({ id: "pre-plan#0" });
+      expect(withSessionPlan(preCompactRealPlan, agedHubInfo, { segs: preCompactRealSegs, working: true, pendingOwner: true })?.superseded).toBe(true);
+
+      const doubleCompactionItems: Item[] = [
+        { id: "u1#0", seq: 1, ts: "2026-12-22T11:49:00Z", role: "user", kind: "text", text: "旧任务", before_compact: true },
+        { id: "old-compact#0", seq: 2, ts: "2026-12-22T11:50:30Z", role: "system", kind: "notice", text: "上下文已压缩", compact: { trigger: "auto" } },
+        { id: "thinking#0", seq: 3, ts: "2026-12-22T12:01:00Z", role: "assistant", kind: "thinking", text: "继续", },
+        { id: "new-compact#0", seq: 4, ts: "2026-12-22T12:05:00Z", role: "system", kind: "notice", text: "上下文已压缩", compact: { trigger: "auto" } },
+      ];
+      const doubleCompactionSegs = segments(doubleCompactionItems);
+      expect(doubleCompactionSegs).toHaveLength(1);
+      expect(doubleCompactionSegs[0]?.user?.beforeCompact).toBe(true);
+      expect(withSessionPlan(undefined, { ...info, at: "2026-12-22T12:00:00Z" }, {
+        segs: doubleCompactionSegs,
+        hasMore: true,
+        working: true,
+        pendingOwner: true,
+      })).toMatchObject({ id: "session-plan", superseded: true });
+
+      // 6b. One short follow-up in the same segment keeps the floating plan during active work.
+      const sameTurnSteps: Segment["steps"] = [
+        hubTask("same-turn-plan", plan(item("1", "A", "completed"), item("2", "B", "in_progress")), "2026-12-22T11:50:30Z"),
+      ];
+      const sameTurnPlanSegs = [stepsSeg("same-turn", sameTurnSteps, user("u1", { ts: "2026-12-22T11:50:00Z" }))];
+      const sameTurnPlan = latestPlan(sameTurnPlanSegs);
+      expect(withSessionPlan(sameTurnPlan, undefined, {
+        segs: sameTurnPlanSegs,
+        working: true,
+        pendingOwner: true,
+      })).toBe(sameTurnPlan);
+      const sameSegmentSteps: Segment["steps"] = [
+        hubTask("same-plan", plan(item("1", "A", "completed"), item("2", "B", "in_progress")), "2026-12-22T11:50:30Z"),
+        {
+          kind: "thinking" as const,
+          id: "same-thinking#0",
+          item: { id: "same-thinking#0", seq: 3, role: "assistant" as const, kind: "thinking", text: "继续执行", ts: "2026-12-22T11:55:00Z" } as Item,
+        }];
+      const sameSegmentFollowUp = [
+        stepsSeg("same", sameSegmentSteps, user("u1", { ts: "2026-12-22T11:50:00Z" })),
+      ];
+      const sameSegmentPlan = latestPlan(sameSegmentFollowUp);
+      const sameSegmentResult = withSessionPlan(sameSegmentPlan, { ...info, at: "2026-12-22T11:50:00Z" }, {
+        segs: sameSegmentFollowUp,
+        working: true,
+        pendingOwner: true,
+      });
+      expect(sameSegmentResult?.superseded).toBe(false);
+
+      const foldedPlanSeg: Segment = {
+        id: "folded",
+        user: user("u1", { ts: "2026-12-22T11:50:00Z" }),
+        steps: [{
+          kind: "fold" as const,
+          id: "fold#0",
+          item: {
+            id: "fold#0", seq: 2, role: "assistant" as const, kind: "fold" as const, ts: "2026-12-22T11:50:30Z",
+            fold: {
+              items: 1, tools: 1, thoughts: 0, through_seq: 3, until: "2026-12-22T11:50:31Z",
+              tasks: [{
+                replace: "todo" as const,
+                entries: [
+                  { id: "task:1", subject: "A", status: "completed" as const },
+                  { id: "task:2", subject: "B", status: "in_progress" as const },
+                ],
+                source_item_id: "folded-plan#0", source_tool_use_id: "folded-plan", source_seq: 2,
+              }],
+            },
+          } as Item,
+        }],
+        tools: 1, thoughts: 0, replies: 0, folds: [],
+      };
+      const foldedLater = [
+        plain("u2", user("u2", { ts: "2026-12-22T11:50:00Z" })),
+        plain("u3", user("u3", { ts: "2026-12-22T11:50:00Z" })),
+      ];
+      const foldedPlan = latestPlan([foldedPlanSeg, ...foldedLater]);
+      expect(foldedPlan).toMatchObject({ id: "folded-plan#0" });
+      const foldedResult = withSessionPlan(foldedPlan, agedHubInfo, {
+        segs: [foldedPlanSeg, ...foldedLater],
+        working: true,
+        pendingOwner: true,
+      });
+      expect(foldedResult?.superseded).toBe(true);
+      expect(foldedResult?.id).toBe("folded-plan#0");
+
+      const sameTimestampSteps: Segment["steps"] = [
+        hubTask("same-time-plan", plan(item("1", "A", "completed"), item("2", "B", "in_progress"))),
+      ];
+      const sameTimestampHubSegs = [
+        stepsSeg("same-time", sameTimestampSteps, user("u1", { ts: "2026-12-22T11:50:00Z" })),
+        plain("u2", user("u2", { ts: "2026-12-22T11:50:00Z" })),
+        plain("u3", user("u3", { ts: "2026-12-22T11:50:00Z" })),
+      ];
+      expect(withSessionPlan(latestPlan(sameTimestampHubSegs), agedHubInfo, {
+        segs: sameTimestampHubSegs,
+        working: true,
+        pendingOwner: true,
+      })?.superseded).toBe(true);
+
       // 7. Supervision rounds filling the loaded tail window must keep an old off-window Session.plan superseded both at rest,
       //    while waking, and when the owner sends a subsequent status question (`pendingOwner` or echoed follow-up turn).
       const supTail = [plain("sup", user("s1", { source: { kind: "supervision" }, ts: "2026-12-21T05:53:00Z" }))];
@@ -611,6 +853,24 @@ describe("latestPlan", () => {
       ];
       expect(withSessionPlan(latestPlan(staleTwoTurns), timedInfo, { segs: staleTwoTurns, hasMore: true, working: true }))
         .toMatchObject({ id: "session-plan", superseded: true });
+
+      const olderBoundaryInfo: PlanInfo = { ...info, at: "2026-12-22T12:00:00Z" };
+      const olderBoundaryTail = [
+        stepsSeg("old-boundary", [
+          {
+            kind: "notice" as const,
+            id: "old-compact#0",
+            item: { id: "old-compact#0", seq: 1, ts: "2026-12-22T11:50:00Z", role: "system", kind: "notice", compact: { trigger: "auto" } } as Item,
+          },
+        ], user("u1", { ts: "2026-12-22T11:50:00Z", beforeCompact: true })),
+        plain("u2", user("u2", { ts: "2026-12-22T12:00:00Z" })),
+      ];
+      expect(withSessionPlan(latestPlan(olderBoundaryTail), olderBoundaryInfo, {
+        segs: olderBoundaryTail,
+        hasMore: true,
+        working: true,
+        pendingOwner: true,
+      })).toMatchObject({ id: "session-plan", superseded: false });
 
       // 8. Genuine wake/owner-answer and non-notice sourced rounds newer than info.at also supersede the scrolled-off Session.plan.
       const laterRelayTail = [plain("relay", user("r1", { source: { kind: "conversation" }, ts: "2026-12-21T04:20:25Z" }))];
@@ -665,6 +925,159 @@ describe("latestPlan", () => {
       ];
       expect(withSessionPlan(latestPlan(placeholderOneFollowUp), info, { segs: placeholderOneFollowUp, working: true }))
         .toMatchObject({ id: "c1", session: true, superseded: false, done: 1, total: 3 });
+
+      // 12. A session placeholder's old transcript boundaries must not override the newer live Session.plan time.
+      const livePlaceholderInfo: PlanInfo = { ...info, at: "2026-12-22T12:00:00Z" };
+      const oldPlaceholderCompact = {
+        kind: "notice" as const,
+        id: "old-placeholder-compact#0",
+        item: {
+          id: "old-placeholder-compact#0", seq: 2, role: "system" as const, kind: "notice" as const,
+          ts: "2026-12-22T11:55:00Z", compact: { trigger: "auto" },
+        } as Item,
+      };
+      const oldPlaceholderBoundaries = [
+        stepsSeg("a", [task("c1", "TaskCreate"), oldPlaceholderCompact], user("u1", {
+          ts: "2026-12-22T11:50:00Z", beforeCompact: true, retiredSegment: true,
+        })),
+        plain("u2", user("u2", { ts: "2026-12-22T11:51:00Z" })),
+        plain("u3", user("u3", { ts: "2026-12-22T11:52:00Z" })),
+        plain("sup", user("s1", { source: { kind: "supervision" }, ts: "2026-12-22T11:53:00Z" })),
+      ];
+      expect(withSessionPlan(latestPlan(oldPlaceholderBoundaries), livePlaceholderInfo, {
+        segs: oldPlaceholderBoundaries,
+        working: true,
+        pendingOwner: true,
+      })).toMatchObject({ id: "c1", session: true, superseded: false, done: 1, total: 3 });
+      expect(withSessionPlan(latestPlan(oldPlaceholderBoundaries), livePlaceholderInfo, {
+        segs: oldPlaceholderBoundaries,
+        working: true,
+        pendingOwner: false,
+      })).toMatchObject({ id: "c1", session: true, superseded: false, done: 1, total: 3 });
+
+      const missingTimestampSourced = [
+        stepsSeg("a", [task("c1", "TaskCreate")], user("u1", { ts: "2026-12-22T11:50:00Z" })),
+        plain("relay", user("r1", { source: { kind: "conversation" } })),
+      ];
+      expect(withSessionPlan(latestPlan(missingTimestampSourced), livePlaceholderInfo, {
+        segs: missingTimestampSourced,
+        working: true,
+        pendingOwner: true,
+      })).toMatchObject({ id: "c1", session: true, superseded: true, done: 1, total: 3 });
+
+      const sameTimestampTwoTurns = [
+        stepsSeg("a", [task("c1", "TaskCreate")], user("u1", { ts: "2026-12-22T11:50:00Z" })),
+        plain("u2", user("u2", { ts: "2026-12-22T12:00:00Z" })),
+        plain("u3", user("u3", { ts: "2026-12-22T12:00:00Z" })),
+      ];
+      expect(withSessionPlan(latestPlan(sameTimestampTwoTurns), livePlaceholderInfo, {
+        segs: sameTimestampTwoTurns,
+        working: true,
+        pendingOwner: true,
+      })).toMatchObject({ id: "c1", session: true, superseded: true, done: 1, total: 3 });
+
+      const sameTimestampSupervision = [
+        stepsSeg("a", [task("c1", "TaskCreate")], user("u1", { ts: "2026-12-22T11:50:00Z" })),
+        plain("sup", user("s1", { source: { kind: "supervision" }, ts: "2026-12-22T12:00:00Z" })),
+      ];
+      expect(withSessionPlan(latestPlan(sameTimestampSupervision), livePlaceholderInfo, {
+        segs: sameTimestampSupervision,
+        working: true,
+        pendingOwner: false,
+      })).toMatchObject({ id: "c1", session: true, superseded: true, done: 1, total: 3 });
+
+      const sameTimestampSourced = [
+        stepsSeg("a", [task("c1", "TaskCreate")], user("u1", { ts: "2026-12-22T11:50:00Z" })),
+        plain("relay", user("r1", { source: { kind: "conversation" }, ts: "2026-12-22T12:00:00Z" })),
+      ];
+      expect(withSessionPlan(latestPlan(sameTimestampSourced), livePlaceholderInfo, {
+        segs: sameTimestampSourced,
+        working: true,
+        pendingOwner: true,
+      })).toMatchObject({ id: "c1", session: true, superseded: true, done: 1, total: 3 });
+
+      const laterPlaceholderCompact = {
+        ...oldPlaceholderCompact,
+        id: "new-placeholder-compact#0",
+        item: { ...oldPlaceholderCompact.item, id: "new-placeholder-compact#0", ts: "2026-12-22T12:05:00Z" },
+      };
+      const laterSameSegmentCompact = [
+        stepsSeg("a", [task("c1", "TaskCreate"), laterPlaceholderCompact], user("u1", { ts: "2026-12-22T11:50:00Z" })),
+      ];
+      expect(withSessionPlan(latestPlan(laterSameSegmentCompact), livePlaceholderInfo, {
+        segs: laterSameSegmentCompact,
+        working: true,
+        pendingOwner: true,
+      })).toMatchObject({ id: "c1", session: true, superseded: true, done: 1, total: 3 });
+
+      const laterPlaceholderTurns = [
+        stepsSeg("a", [task("c1", "TaskCreate")], user("u1", { ts: "2026-12-22T11:50:00Z" })),
+        plain("u2", user("u2", { ts: "2026-12-22T12:05:00Z" })),
+        plain("u3", user("u3", { ts: "2026-12-22T12:06:00Z" })),
+      ];
+      expect(withSessionPlan(latestPlan(laterPlaceholderTurns), livePlaceholderInfo, {
+        segs: laterPlaceholderTurns,
+        working: true,
+        pendingOwner: true,
+      })).toMatchObject({ id: "c1", session: true, superseded: true, done: 1, total: 3 });
+
+      const laterPlaceholderSupervision = [
+        stepsSeg("a", [task("c1", "TaskCreate")], user("u1", { ts: "2026-12-22T11:50:00Z" })),
+        plain("sup", user("s1", { source: { kind: "supervision" }, ts: "2026-12-22T12:05:00Z" })),
+      ];
+      expect(withSessionPlan(latestPlan(laterPlaceholderSupervision), livePlaceholderInfo, {
+        segs: laterPlaceholderSupervision,
+        working: true,
+        pendingOwner: true,
+      })).toMatchObject({ id: "c1", session: true, superseded: true, done: 1, total: 3 });
+
+      const laterPlaceholderCompactionTail = [
+        stepsSeg("a", [task("c1", "TaskCreate")], user("u1", { ts: "2026-12-22T11:50:00Z" })),
+        stepsSeg("compact", [laterPlaceholderCompact], user("u2", { ts: "2026-12-22T12:05:00Z" })),
+      ];
+      expect(withSessionPlan(latestPlan(laterPlaceholderCompactionTail), livePlaceholderInfo, {
+        segs: laterPlaceholderCompactionTail,
+        working: true,
+        pendingOwner: true,
+      })).toMatchObject({ id: "c1", session: true, superseded: true, done: 1, total: 3 });
+
+      const laterPlaceholderRetired = [
+        stepsSeg("a", [task("c1", "TaskCreate")], user("u1", { ts: "2026-12-22T11:50:00Z" })),
+        stepsSeg("retired", [], user("u1", { ts: "2026-12-22T12:05:00Z", retiredSegment: true })),
+      ];
+      expect(withSessionPlan(latestPlan(laterPlaceholderRetired), livePlaceholderInfo, {
+        segs: laterPlaceholderRetired,
+        working: true,
+        pendingOwner: true,
+      })).toMatchObject({ id: "c1", session: true, superseded: true, done: 1, total: 3 });
+
+      // Without info.at, the placeholder path keeps the original order-based conservative boundary behavior.
+      const missingAtPlaceholderCompact = [
+        stepsSeg("a", [task("c1", "TaskCreate"), oldPlaceholderCompact], user("u1", { ts: "2026-12-22T11:50:00Z" })),
+      ];
+      expect(withSessionPlan(latestPlan(missingAtPlaceholderCompact), info, {
+        segs: missingAtPlaceholderCompact,
+        working: true,
+      })).toMatchObject({ id: "c1", session: true, superseded: true, done: 1, total: 3 });
+
+      const missingAtPlaceholderTwoTurns = [
+        stepsSeg("a", [task("c1", "TaskCreate")], user("u1", { ts: "2026-12-18T20:50:00Z" })),
+        plain("u2", user("u2", { ts: "2026-12-22T08:00:00Z" })),
+        plain("u3", user("u3", { ts: "2026-12-22T08:05:00Z" })),
+      ];
+      expect(withSessionPlan(latestPlan(missingAtPlaceholderTwoTurns), info, {
+        segs: missingAtPlaceholderTwoTurns,
+        working: true,
+      })).toMatchObject({ id: "c1", session: true, superseded: true, done: 1, total: 3 });
+
+      const missingAtPlaceholderSupervision = [
+        stepsSeg("a", [task("c1", "TaskCreate")], user("u1", { ts: "2026-12-18T20:50:00Z" })),
+        plain("sup", user("s1", { source: { kind: "supervision" }, ts: "2026-12-21T05:53:00Z" })),
+      ];
+      expect(withSessionPlan(latestPlan(missingAtPlaceholderSupervision), info, {
+        segs: missingAtPlaceholderSupervision,
+        working: true,
+      })).toMatchObject({ id: "c1", session: true, superseded: true, done: 1, total: 3 });
     });
   });
 });
@@ -1245,6 +1658,253 @@ describe("PlanReveal step jumping", () => {
     await click(rows[1]!);
     // The planId jump is accepted by the chip surface; focus stays on the trigger as the target is the chip itself.
     expect(flyout()).toBeNull();
+  });
+
+  it("keeps plan entry visibility and jump targets unchanged across missing, unadopted, partially adopted, and explicitly hidden process-block layouts", async () => {
+    const buildTurn = (withThinking: boolean) => {
+      const items: Item[] = [
+        { id: "u1#0", seq: 1, role: "user", kind: "text", text: "按计划改", ts: "2026-12-26T00:00:00Z" },
+        ...(withThinking ? [{ id: "th#0", seq: 2, role: "assistant" as const, kind: "thinking" as const, text: "先理清步骤", ts: "2026-12-26T00:00:01Z" }] : []),
+        {
+          id: "tw#0", seq: 3, role: "assistant", kind: "tool_use", tool_name: "TodoWrite", tool_use_id: "c-tw",
+          tool_input: { todos }, ts: "2026-12-26T00:00:02Z",
+        },
+        { id: "tw-r#0", seq: 4, role: "user", kind: "tool_result", tool_use_id: "c-tw", text: "ok", ts: "2026-12-26T00:00:03Z" },
+      ];
+      const seg = segments(items)[0]!;
+      const derived = latestPlan([seg])!;
+      const pillTodos: Todo[] = [
+        { content: "打开工具调用", status: "completed", anchor: { call: "c-tw" } },
+        { content: "回到计划", status: "in_progress", anchor: { planId: derived.id } },
+        { content: "还没开始", status: "pending" },
+      ];
+      return { seg, derived, pillTodos };
+    };
+
+    const verifyCase = async (opts: {
+      scope: string;
+      withThinking: boolean;
+      expectWorkBlock: boolean;
+      expectChip: boolean;
+      expectCallJump: boolean;
+      expectPlanJump: boolean;
+    }) => {
+      const { seg, derived, pillTodos } = buildTurn(opts.withThinking);
+      const onJumpCall = vi.fn();
+      const onJumpPlan = vi.fn();
+      const ctx: ChatContextValue = { tasks: emptyTaskIndex(), subagents: [], scope: opts.scope, lineStyle: "agents" };
+      await render(
+        <div data-chat-scroll>
+          <ChatContext.Provider value={ctx}>
+            <SegmentView seg={seg} live mid="m" sid="s" expandFold={async () => {}} plan={derived} />
+            <PlanPill
+              todos={pillTodos}
+              planId={derived.id}
+              segs={[seg]}
+              hasPlanChip
+              onJumpCall={onJumpCall}
+              onJumpPlan={onJumpPlan}
+            />
+          </ChatContext.Provider>
+        </div>,
+      );
+      await act(async () => { await vi.dynamicImportSettled(); });
+
+      expect(Boolean(host.querySelector(`[data-ui-placement="${WORK_STEPS_BLOCK}"]`))).toBe(opts.expectWorkBlock);
+      expect(Boolean(chip())).toBe(opts.expectChip);
+      expect(pill()).not.toBeNull();
+
+      await click(pill()!);
+      const rows = [...flyout()!.querySelectorAll("[data-todo]")];
+      expect(rows.map((r) => r.tagName)).toEqual([
+        opts.expectCallJump ? "BUTTON" : "DIV",
+        opts.expectPlanJump ? "BUTTON" : "DIV",
+        "DIV",
+      ]);
+
+      await click(rows[0]!);
+      if (opts.expectCallJump) {
+        expect(onJumpCall).toHaveBeenCalledWith("c-tw");
+        await click(pill()!);
+      } else {
+        expect(onJumpCall).not.toHaveBeenCalled();
+      }
+
+      const rowsAfterCall = [...flyout()!.querySelectorAll("[data-todo]")];
+      await click(rowsAfterCall[1]!);
+      if (opts.expectPlanJump) {
+        expect(onJumpPlan).toHaveBeenCalledWith(derived.id);
+      } else {
+        expect(onJumpPlan).not.toHaveBeenCalled();
+        await click(pill()!);
+      }
+    };
+
+    // 1. No layout data
+    placementState.value = undefined;
+    await verifyCase({ scope: "plan-case-none:", withThinking: true, expectWorkBlock: true, expectChip: true, expectCallJump: true, expectPlanJump: true });
+
+    // 2. Unadopted layout (empty baseline/overrides)
+    setProcessBlocksPlacements({});
+    await verifyCase({ scope: "plan-case-unadopted:", withThinking: true, expectWorkBlock: true, expectChip: true, expectCallJump: true, expectPlanJump: true });
+
+    // 3. Partial adoption: only turn-sources adopted hidden; work-steps & thinking-block remain released pinned
+    setProcessBlocksPlacements({ baselineEntries: [{ id: TURN_SOURCES_BLOCK, visibility: "hidden" }] });
+    await verifyCase({ scope: "plan-case-partial-unrelated:", withThinking: true, expectWorkBlock: true, expectChip: true, expectCallJump: true, expectPlanJump: true });
+
+    // 4. Partial adoption: only work-steps adopted hidden while thinking-block stays unadopted (with thinking)
+    setProcessBlocksPlacements({ baselineEntries: [{ id: WORK_STEPS_BLOCK, visibility: "hidden" }] });
+    await verifyCase({ scope: "plan-case-partial-work-hidden:", withThinking: true, expectWorkBlock: false, expectChip: true, expectCallJump: false, expectPlanJump: true });
+
+    // 5. Partial adoption: only thinking-block adopted hidden while work-steps stays unadopted
+    setProcessBlocksPlacements({ baselineEntries: [{ id: THINKING_BLOCK, visibility: "hidden" }] });
+    await verifyCase({ scope: "plan-case-partial-thinking-hidden:", withThinking: true, expectWorkBlock: true, expectChip: true, expectCallJump: true, expectPlanJump: true });
+
+    // 6. Explicit hide of work-steps on a turn without thinking: no chip surface, neither jump active
+    setWorkStepsHiddenPlacements();
+    await verifyCase({ scope: "plan-case-work-hidden-no-thinking:", withThinking: false, expectWorkBlock: false, expectChip: false, expectCallJump: false, expectPlanJump: false });
+
+    // 7. Explicit hide of both work-steps and thinking-block even when turn has thinking: no chip surface, neither jump active
+    setProcessBlocksPlacements({
+      baselineEntries: PROCESS_BLOCK_IDS.map((id) => ({ id, visibility: "pinned" })),
+      overrideEntries: [
+        { id: WORK_STEPS_BLOCK, visibility: "hidden" },
+        { id: THINKING_BLOCK, visibility: "hidden" },
+      ],
+    });
+    await verifyCase({ scope: "plan-case-both-hidden:", withThinking: true, expectWorkBlock: false, expectChip: false, expectCallJump: false, expectPlanJump: false });
+  });
+
+  it("keeps PlanCard and SegmentView consistent when server resolved hides work-steps or thinking-block", async () => {
+    const items: Item[] = [
+      { id: "u1#0", seq: 1, role: "user", kind: "text", text: "按计划改", ts: "2026-12-26T00:00:00Z" },
+      { id: "th#0", seq: 2, role: "assistant", kind: "thinking", text: "先理清步骤", ts: "2026-12-26T00:00:01Z" },
+      {
+        id: "tw#0", seq: 3, role: "assistant", kind: "tool_use", tool_name: "TodoWrite", tool_use_id: "c-tw",
+        tool_input: { todos }, ts: "2026-12-26T00:00:02Z",
+      },
+      { id: "tw-r#0", seq: 4, role: "user", kind: "tool_result", tool_use_id: "c-tw", text: "ok", ts: "2026-12-26T00:00:03Z" },
+    ];
+    const seg = segments(items)[0]!;
+    const derived = latestPlan([seg])!;
+    const plan = {
+      ...derived,
+      todos: derived.todos.map((todo, i) => {
+        if (i === 0) return { ...todo, anchor: { call: "c-tw" } };
+        if (i === 1) return { ...todo, anchor: { planId: derived.id } };
+        return todo;
+      }),
+    };
+    const pillTodos: Todo[] = [
+      { content: "打开工具调用", status: "completed", anchor: { call: "c-tw" } },
+      { content: "回到计划", status: "in_progress", anchor: { planId: derived.id } },
+      { content: "还没开始", status: "pending" },
+    ];
+
+    // Server `resolved` hides work-steps while raw layout has no overrides.
+    setProcessBlocksPlacements({
+      resolvedEntries: PROCESS_BLOCK_IDS.map((id) => ({
+        id,
+        visibility: id === WORK_STEPS_BLOCK ? "hidden" : "pinned",
+        source: id === WORK_STEPS_BLOCK ? "override" : "released",
+      })),
+    });
+    const onJumpCall1 = vi.fn();
+    const onJumpPlan1 = vi.fn();
+    await render(
+      <div data-chat-scroll>
+        <ChatContext.Provider value={{ tasks: emptyTaskIndex(), subagents: [], scope: "plan-resolved-work:", lineStyle: "agents" }}>
+          <SegmentView seg={seg} live mid="m" sid="s" expandFold={async () => {}} plan={plan} />
+          <PlanPill todos={pillTodos} planId={derived.id} segs={[seg]} hasPlanChip onJumpCall={onJumpCall1} onJumpPlan={onJumpPlan1} />
+        </ChatContext.Provider>
+      </div>,
+    );
+    await act(async () => { await vi.dynamicImportSettled(); });
+
+    expect(host.querySelector(`[data-ui-placement="${WORK_STEPS_BLOCK}"]`)).toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${THINKING_BLOCK}"]`)).not.toBeNull();
+    expect(chip()).not.toBeNull();
+
+    // PlanChip disables call jump and keeps planId jump.
+    await click(chip()!);
+    expect([...flyout()!.querySelectorAll("[data-todo]")].slice(0, 3).map((r) => r.tagName)).toEqual(["DIV", "BUTTON", "DIV"]);
+    await click(chip()!);
+
+    // PlanPill disables call jump and keeps planId jump.
+    await click(pill()!);
+    const pillRows1 = [...flyout()!.querySelectorAll("[data-todo]")];
+    expect(pillRows1.map((r) => r.tagName)).toEqual(["DIV", "BUTTON", "DIV"]);
+    await click(pillRows1[0]!);
+    expect(onJumpCall1).not.toHaveBeenCalled();
+    await click(pillRows1[1]!);
+    expect(onJumpPlan1).toHaveBeenCalledWith(derived.id);
+
+    // Server `resolved` hides both work-steps and thinking-block while raw layout has no overrides.
+    setProcessBlocksPlacements({
+      resolvedEntries: PROCESS_BLOCK_IDS.map((id) => ({
+        id,
+        visibility: id === WORK_STEPS_BLOCK || id === THINKING_BLOCK ? "hidden" : "pinned",
+        source: id === WORK_STEPS_BLOCK || id === THINKING_BLOCK ? "override" : "released",
+      })),
+    });
+    const onJumpCall2 = vi.fn();
+    const onJumpPlan2 = vi.fn();
+    await render(
+      <div data-chat-scroll>
+        <ChatContext.Provider value={{ tasks: emptyTaskIndex(), subagents: [], scope: "plan-resolved-both:", lineStyle: "agents" }}>
+          <SegmentView seg={seg} live mid="m" sid="s" expandFold={async () => {}} plan={plan} />
+          <PlanPill todos={pillTodos} planId={derived.id} segs={[seg]} hasPlanChip onJumpCall={onJumpCall2} onJumpPlan={onJumpPlan2} />
+        </ChatContext.Provider>
+      </div>,
+    );
+    await act(async () => { await vi.dynamicImportSettled(); });
+
+    expect(host.querySelector(`[data-ui-placement="${WORK_STEPS_BLOCK}"]`)).toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${THINKING_BLOCK}"]`)).toBeNull();
+    expect(chip()).toBeNull();
+
+    await click(pill()!);
+    const pillRows2 = [...flyout()!.querySelectorAll("[data-todo]")];
+    expect(pillRows2.map((r) => r.tagName)).toEqual(["DIV", "DIV", "DIV"]);
+    await click(pillRows2[0]!);
+    await click(pillRows2[1]!);
+    expect(onJumpCall2).not.toHaveBeenCalled();
+    expect(onJumpPlan2).not.toHaveBeenCalled();
+    await click(pill()!);
+    expect(flyout()).toBeNull();
+
+    // Server `resolved` hides only thinking-block while work-steps stays pinned.
+    setProcessBlocksPlacements({
+      resolvedEntries: PROCESS_BLOCK_IDS.map((id) => ({
+        id,
+        visibility: id === THINKING_BLOCK ? "hidden" : "pinned",
+        source: id === THINKING_BLOCK ? "override" : "released",
+      })),
+    });
+    const onJumpCall3 = vi.fn();
+    const onJumpPlan3 = vi.fn();
+    await render(
+      <div data-chat-scroll>
+        <ChatContext.Provider value={{ tasks: emptyTaskIndex(), subagents: [], scope: "plan-resolved-thinking:", lineStyle: "agents" }}>
+          <SegmentView seg={seg} live mid="m" sid="s" expandFold={async () => {}} plan={plan} />
+          <PlanPill todos={pillTodos} planId={derived.id} segs={[seg]} hasPlanChip onJumpCall={onJumpCall3} onJumpPlan={onJumpPlan3} />
+        </ChatContext.Provider>
+      </div>,
+    );
+    await act(async () => { await vi.dynamicImportSettled(); });
+
+    expect(host.querySelector(`[data-ui-placement="${WORK_STEPS_BLOCK}"]`)).not.toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${THINKING_BLOCK}"]`)).toBeNull();
+    expect(chip()).not.toBeNull();
+
+    await click(pill()!);
+    const pillRows3 = [...flyout()!.querySelectorAll("[data-todo]")];
+    expect(pillRows3.map((r) => r.tagName)).toEqual(["BUTTON", "BUTTON", "DIV"]);
+    await click(pillRows3[0]!);
+    expect(onJumpCall3).toHaveBeenCalledWith("c-tw");
+    await click(pill()!);
+    await click(flyout()!.querySelectorAll("[data-todo]")[1]!);
+    expect(onJumpPlan3).toHaveBeenCalledWith(derived.id);
   });
 
   it("provides concise jump_step copy in en, zh-Hans, and ja without touching startup-namespaces.json", async () => {

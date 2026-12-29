@@ -2,12 +2,14 @@ import {
   chmodSync,
   existsSync,
   lstatSync,
+  mkdtempSync,
   readdirSync,
   realpathSync,
+  rmSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { createRuntime, interactionId, RpcError, defaultSocketPath } from '../../../runtime-sdk/index.js'
 import { extractShellGates, matchShellGate } from '../../../runtime-sdk/lib/shell-gates.js'
@@ -397,6 +399,11 @@ function resolveModel(catalog, raw, envModule = null, providerConfig = null) {
   }
 }
 
+function compatibleEffort(previous, spec) {
+  if (previous && (!spec?.efforts?.length || spec.efforts.includes(previous))) return previous
+  return spec?.defaultEffort || ''
+}
+
 function splitModel(fullId) {
   const sep = String(fullId).indexOf('/')
   if (sep <= 0) return { provider: '', modelId: fullId }
@@ -468,6 +475,8 @@ export function createPiCompanion(config = {}, deps = {}) {
   const sessionTools = new Map() // id -> cached gate tool catalog
   const pendingSessions = new Map() // id -> latest uncommitted meta
   const pendingByEpoch = new Map() // `${id}:${epoch}` -> epoch-scoped meta
+  const checks = new Set()
+  const stopChecks = new AbortController()
   let stopping = false
   let stopPromise = null
   let workerEpochSeq = 0
@@ -707,13 +716,26 @@ export function createPiCompanion(config = {}, deps = {}) {
     if (!proxyEnabled()) return Promise.resolve(null)
     if (llmProxy) return Promise.resolve(llmProxy)
     if (proxyPromise) return proxyPromise
-    proxyPromise = (async () => {
+    const pending = (async () => {
       const factory = typeof deps.createLlmProxy === 'function' ? deps.createLlmProxy : createLlmProxy
-      llmProxy = factory({ resolveUpstream: resolveProxyUpstream, log })
-      await llmProxy.start()
+      const instance = factory({ resolveUpstream: resolveProxyUpstream, log })
+      try {
+        await instance.start()
+      } catch (err) {
+        if (proxyPromise === pending) proxyPromise = null
+        try { await instance.close?.() } catch {}
+        throw err
+      }
+      if (stopping) {
+        if (proxyPromise === pending) proxyPromise = null
+        try { await instance.close?.() } catch {}
+        throw new RpcError('runtime is stopping', 'runtime_away')
+      }
+      llmProxy = instance
       return llmProxy
     })()
-    return proxyPromise
+    proxyPromise = pending
+    return pending
   }
 
   // Revoke exactly the credentials issued for one worker epoch in both the
@@ -835,9 +857,10 @@ export function createPiCompanion(config = {}, deps = {}) {
         onEvent: (typeOrEvent, maybeEvent) => handleClientEvent(
           state.id,
           (maybeEvent && typeof maybeEvent === 'object') ? maybeEvent : typeOrEvent,
+          state,
         ),
-        onUiRequest: (request) => handleUiRequest(state.id, request),
-        onExit: (info) => handleExit(state.id, info),
+        onUiRequest: (request) => handleUiRequest(state.id, request, { state }),
+        onExit: (info) => handleExit(state.id, info, state),
         requestTimeoutMs: config.requestTimeoutMs ?? 30_000,
         log,
       })
@@ -886,29 +909,35 @@ export function createPiCompanion(config = {}, deps = {}) {
   function ensurePool() {
     if (pool) return Promise.resolve(pool)
     if (poolPromise) return poolPromise
-    poolPromise = (async () => {
-      const options = {
-        limit: config.workerLimit ?? 8,
-        idleMs: config.workerIdleMs ?? 300_000,
-        busy: poolBusy,
-        retiring: handleWorkerRetire,
-        create: (worker, seed) => createClientForState(seed),
-      }
-      if (Number.isFinite(config.workerReapIntervalMs)) {
-        options.reapIntervalMs = config.workerReapIntervalMs
-      }
-      if (typeof deps.createWorkerPool === 'function') {
-        pool = deps.createWorkerPool(options)
+    const pending = (async () => {
+      try {
+        const options = {
+          limit: config.workerLimit ?? 8,
+          idleMs: config.workerIdleMs ?? 300_000,
+          busy: poolBusy,
+          retiring: handleWorkerRetire,
+          create: (worker, seed) => createClientForState(seed),
+        }
+        if (Number.isFinite(config.workerReapIntervalMs)) {
+          options.reapIntervalMs = config.workerReapIntervalMs
+        }
+        if (typeof deps.createWorkerPool === 'function') {
+          pool = deps.createWorkerPool(options)
+          return pool
+        }
+        const pkg = await loadBridgePkg()
+        if (typeof pkg.createWorkerPool !== 'function') {
+          throw new RpcError('worker pool is not available', 'not_implemented')
+        }
+        pool = pkg.createWorkerPool(options)
         return pool
+      } catch (err) {
+        if (poolPromise === pending) poolPromise = null
+        throw err
       }
-      const pkg = await loadBridgePkg()
-      if (typeof pkg.createWorkerPool !== 'function') {
-        throw new RpcError('worker pool is not available', 'not_implemented')
-      }
-      pool = pkg.createWorkerPool(options)
-      return pool
     })()
-    return poolPromise
+    poolPromise = pending
+    return pending
   }
 
   function toBusyRpcError(err) {
@@ -993,6 +1022,7 @@ export function createPiCompanion(config = {}, deps = {}) {
   async function buildSpawnForSession({
     id,
     cwd,
+    check = false,
     modelFullId,
     effort = '',
     permissionMode = 'default',
@@ -1019,19 +1049,23 @@ export function createPiCompanion(config = {}, deps = {}) {
       throw new RpcError(`agent directory setup failed: ${err?.message || err}`, 'start_failed')
     }
 
-    const bridge = await ensureBridge()
-    const bridgeToken = typeof bridge.issueToken === 'function'
-      ? bridge.issueToken(id, { epoch })
-      : (deps.bridgeToken || `token-${id}`)
-    const bridgeSocketPath = bridge.socketPath || config.bridgeSocketPath
-      || join(dataDir, 'bridge', 'bridge.sock')
+    // A launcher check needs provider bootstrap only. Never give its worker
+    // a session, a bridge credential or access to the hub's tools.
+    let bridgeToken = '', bridgeSocketPath = ''
+    if (!check) {
+      const bridge = await ensureBridge()
+      bridgeToken = typeof bridge.issueToken === 'function'
+        ? bridge.issueToken(id, { epoch })
+        : (deps.bridgeToken || `token-${id}`)
+      bridgeSocketPath = bridge.socketPath || config.bridgeSocketPath || join(dataDir, 'bridge', 'bridge.sock')
+    }
 
     const env = await safeEnv()
 
     // Per-session agent directory (0700) holding models.json and the 0600
     // bridge token bootstrap. Every path component is lstat-checked so a
     // pre-planted symlink cannot redirect the directory.
-    const agentDir = join(dataDir, 'agents', id)
+    const agentDir = check ? join(cwd, 'agent') : join(dataDir, 'agents', id)
     ensureSafeDir(agentDir)
 
     // Bare model ids have no provider prefix; resolve the catalog match so
@@ -1123,7 +1157,8 @@ export function createPiCompanion(config = {}, deps = {}) {
     }
     const spawnInput = {
       cwd,
-      sessionDir: store.sessionDir(id),
+      check,
+      sessionDir: check ? cwd : store.sessionDir(id),
       sessionId: id,
       sessionFile: sessionFile || undefined,
       agentDir,
@@ -1136,7 +1171,7 @@ export function createPiCompanion(config = {}, deps = {}) {
       enforceReadonly,
       bridgeSocketPath,
       bridgeToken: bridgeToken,
-      personaSessionId: id,
+      personaSessionId: check ? undefined : id,
       nodeBin: config.nodeBin,
       piCli: config.piCli,
       bwrapBin: config.bwrapBin,
@@ -1195,6 +1230,12 @@ export function createPiCompanion(config = {}, deps = {}) {
       // provider in memory with that key. It must not be exported into the
       // child environment either (verified against real Pi 1.6.0).
       delete spec.env.PERSONA_PI_PROXY_KEY
+      if (check) {
+        spec.env.HOME = cwd
+        delete spec.env.PERSONA_PI_BRIDGE_SOCK
+        delete spec.env.PERSONA_PI_BRIDGE_TOKEN
+        delete spec.env.PERSONA_PI_SESSION_ID
+      }
     }
 
     return {
@@ -1429,8 +1470,10 @@ export function createPiCompanion(config = {}, deps = {}) {
         revokeEpochCredentials(row.id, epoch)
         removeTokenFile(tokenFilePath)
       }
-      live.delete(row.id)
-      try { rt.assistantPid?.(row.id, 0) } catch {}
+      if (!live.has(row.id) || (state && live.get(row.id) === state)) {
+        live.delete(row.id)
+        try { rt.assistantPid?.(row.id, 0) } catch {}
+      }
       throw err instanceof RpcError ? err : new RpcError(`session recovery failed: ${err?.message || err}`, 'start_failed')
     } finally {
       if (worker) releaseWorker(worker)
@@ -1570,17 +1613,20 @@ export function createPiCompanion(config = {}, deps = {}) {
 
     // Derive and validate the id BEFORE any directory/chmod/token/mount side
     // effect.
-    const id = typeof params.session_id === 'string' && params.session_id ? params.session_id : randomId()
+    // The node sends resume instead of session_id when continuing an existing
+    // session. Lock that row so its permission and sandbox bindings still apply.
+    const resuming = params.resume !== undefined
+    if (resuming && params.session_id && params.session_id !== params.resume) {
+      throw new RpcError('resume and session_id disagree', 'bad_request')
+    }
+    const id = resuming ? params.resume
+      : (typeof params.session_id === 'string' && params.session_id ? params.session_id : randomId())
     assertValidSessionId(id)
 
     return withSessionLock(id, async () => {
       assertNotStopping()
       throwIfAborted()
       const myGen = generationOf(id)
-
-      const cwd = typeof params.cwd === 'string' && params.cwd.trim()
-        ? resolve(params.cwd)
-        : (config.cwd ? resolve(config.cwd) : process.cwd())
 
       const explicitMode = normalizeMode(params)
       const planRequested = explicitMode === 'plan' || params.mode === 'plan'
@@ -1602,13 +1648,22 @@ export function createPiCompanion(config = {}, deps = {}) {
       throwIfAborted()
 
       const cat = catalog()
-      const requestedModel = params.model || config.defaultModel
-        || cat.find((m) => m?.default)?.id || cat[0]?.id || ''
       const env = await safeEnv()
       // Always normalize, including an explicit embedded config.providerConfig;
       // never short-circuit the validation with `config.providerConfig || ...`.
       const providerConfig = await resolveProviderConfig()
       throwIfAborted()
+      const existing = store.get(id)
+      if (resuming && !existing) throw new RpcError('session not found', 'not_found')
+      if (existing?.closed) {
+        throw new RpcError('conversation retired; start a new session', 'conversation_retired')
+      }
+      const saved = resuming ? existing : undefined
+      const cwd = typeof params.cwd === 'string' && params.cwd.trim()
+        ? resolve(params.cwd)
+        : resolve(saved?.cwd || config.cwd || process.cwd())
+      const requestedModel = params.model || saved?.model || config.defaultModel
+        || cat.find((m) => m?.default)?.id || cat[0]?.id || ''
       let modelSpec = requestedModel ? resolveModel(cat, requestedModel, env, providerConfig) : null
       if (params.model && !modelSpec) {
         throw new RpcError(`unknown model: ${params.model}`, 'bad_request')
@@ -1630,13 +1685,9 @@ export function createPiCompanion(config = {}, deps = {}) {
         }
         effort = params.effort
       } else {
-        effort = modelSpec?.defaultEffort || ''
+        effort = compatibleEffort(saved?.effort, modelSpec)
       }
 
-      const existing = store.get(id)
-      if (existing?.closed) {
-        throw new RpcError('conversation retired; start a new session', 'conversation_retired')
-      }
       onEarlyId?.(id)
 
       // Single identity/normalization path shared with idle send.
@@ -2597,14 +2648,7 @@ export function createPiCompanion(config = {}, deps = {}) {
     } else if (nextModelRaw) {
       // Model switched without an explicit effort: keep the old effort only if
       // the new model supports it; otherwise reset to the model default/empty.
-      const oldEffort = row.effort || ''
-      if (oldEffort && effectiveSpec?.efforts?.length && !effectiveSpec.efforts.includes(oldEffort)) {
-        resolvedEffort = effectiveSpec.defaultEffort || ''
-      } else if (oldEffort) {
-        resolvedEffort = oldEffort
-      } else {
-        resolvedEffort = effectiveSpec?.defaultEffort || ''
-      }
+      resolvedEffort = compatibleEffort(row.effort, effectiveSpec)
     }
 
     const patch = {}
@@ -2835,7 +2879,7 @@ export function createPiCompanion(config = {}, deps = {}) {
   async function ensureBridge() {
     if (bridgeServer) return bridgeServer
     if (bridgePromise) return bridgePromise
-    bridgePromise = (async () => {
+    const pending = (async () => {
       // The IPC layer authenticates the token and derives the session id from
       // the token record; never let params.session_id spoof another session.
       // The token record's epoch is forwarded so every handler can resolve the
@@ -2859,25 +2903,39 @@ export function createPiCompanion(config = {}, deps = {}) {
         'bridge.authorize': withAuth((p, ctx) => authorize(p, ctx)),
         'bridge.ask': withAuth((p, ctx) => askBridge(p, ctx)),
       }
-      if (typeof deps.createBridgeIpcServer === 'function') {
-        bridgeServer = deps.createBridgeIpcServer({
-          socketDir: join(dataDir, 'bridge'),
-          handlers,
-          log,
-        })
-      } else {
-        const pkg = await loadBridgePkg()
-        bridgePkg = pkg
-        bridgeServer = pkg.createBridgeIpcServer({
-          socketDir: join(dataDir, 'bridge'),
-          handlers,
-          log,
-        })
+      let instance
+      try {
+        if (typeof deps.createBridgeIpcServer === 'function') {
+          instance = deps.createBridgeIpcServer({
+            socketDir: join(dataDir, 'bridge'),
+            handlers,
+            log,
+          })
+        } else {
+          const pkg = await loadBridgePkg()
+          bridgePkg = pkg
+          instance = pkg.createBridgeIpcServer({
+            socketDir: join(dataDir, 'bridge'),
+            handlers,
+            log,
+          })
+        }
+        await instance.start?.()
+      } catch (err) {
+        if (bridgePromise === pending) bridgePromise = null
+        try { await instance?.close?.() } catch {}
+        throw err
       }
-      await bridgeServer.start?.()
+      if (stopping) {
+        if (bridgePromise === pending) bridgePromise = null
+        try { await instance?.close?.() } catch {}
+        throw new RpcError('runtime is stopping', 'runtime_away')
+      }
+      bridgeServer = instance
       return bridgeServer
     })()
-    return bridgePromise
+    bridgePromise = pending
+    return pending
   }
 
   function normalizeInteraction(params = {}) {
@@ -3210,8 +3268,9 @@ export function createPiCompanion(config = {}, deps = {}) {
   ])
 
   async function handleUiRequest(id, request = {}, ctx = {}) {
-    const state = live.get(id)
-    if (!state || !request?.id) return null
+    const current = live.get(id)
+    const state = ctx?.state ?? current
+    if (!state || current !== state || state.closed || !request?.id) return null
     if (state.ui.has(request.id)) return state.ui.get(request.id)
     const rawMethod = String(request.method || request.kind || 'confirm')
     const methodKey = rawMethod.toLowerCase().replace(/[-\s]/g, '_')
@@ -3259,10 +3318,12 @@ export function createPiCompanion(config = {}, deps = {}) {
         response = { dismiss: true, unavailable: true }
       }
       const payload = mapUiResponse(responseMethod, response)
-      try {
-        await state.client?.respondUi?.(request.id, payload)
-      } catch (err) {
-        log(`pi-companion: respondUi failed: ${err?.message || err}`)
+      if (!state.closed && !state.retired && live.get(id) === state) {
+        try {
+          await state.client?.respondUi?.(request.id, payload)
+        } catch (err) {
+          log(`pi-companion: respondUi failed: ${err?.message || err}`)
+        }
       }
       return payload
     })()
@@ -3270,8 +3331,24 @@ export function createPiCompanion(config = {}, deps = {}) {
     return promise
   }
 
-  function handleExit(id, info = {}) {
-    const state = live.get(id)
+  function handleExit(id, info = {}, expectedState = null) {
+    const current = live.get(id)
+    if (expectedState && current !== expectedState) {
+      // Stale generation exited after a replacement took over (or after
+      // retirement): tear down only the exiting generation's own resources and
+      // never mutate or discard the replacement live slot.
+      expectedState.running = false
+      if (expectedState.client) expectedState.client.running = false
+      if (expectedState.worker && pool) {
+        pool.discard(expectedState.worker).catch((err) => {
+          log(`pi-companion: stale worker discard after exit failed for ${id}: ${err?.message || err}`)
+        })
+      }
+      revokeEpochCredentials(id, expectedState.epoch)
+      removeTokenFile(expectedState.tokenFile)
+      return
+    }
+    const state = current
     // A process death settles any in-flight compaction as failed.
     settleCompactionFailed(id, 'process_exited')
     if (!state) return
@@ -3297,10 +3374,15 @@ export function createPiCompanion(config = {}, deps = {}) {
     removeTokenFile(state.tokenFile)
   }
 
-  function handleClientEvent(id, event) {
+  function handleClientEvent(id, event, expectedState = null) {
+    if (!event || typeof event.type !== 'string') return
+    if (event.type === 'exit' || event.type === 'process_exit') {
+      handleExit(id, event, expectedState)
+      return
+    }
     const state = live.get(id)
     if (!state || state.closed) return
-    if (!event || typeof event.type !== 'string') return
+    if (expectedState && state !== expectedState) return
 
     switch (event.type) {
       case 'agent_start':
@@ -3334,11 +3416,7 @@ export function createPiCompanion(config = {}, deps = {}) {
         break
       }
       case 'extension_ui_request':
-        void handleUiRequest(id, event)
-        return
-      case 'exit':
-      case 'process_exit':
-        handleExit(id, event)
+        void handleUiRequest(id, event, expectedState ? { state: expectedState } : undefined)
         return
       default:
         break
@@ -3346,7 +3424,77 @@ export function createPiCompanion(config = {}, deps = {}) {
     projector.handleEvent(id, event)
   }
 
+  // Use a disposable RPC process outside the session store, worker pool and
+  // transcript projector. A prompt acknowledgement precedes the model's answer.
+  async function checkLauncher(params, caller) {
+    if (params.launcher !== launcherId || typeof params.prompt !== 'string' || !params.prompt.trim()) {
+      throw new RpcError('Pi check requires a known launcher and prompt', 'bad_request')
+    }
+    const timeout = Number.isFinite(params.timeout_ms) && params.timeout_ms > 0
+      ? Math.min(params.timeout_ms, 120_000) : 120_000
+    const deadline = AbortSignal.timeout(Math.ceil(timeout))
+    const signal = AbortSignal.any([deadline, stopChecks.signal, ...(caller ? [caller] : [])])
+    const id = randomId()
+    const epoch = nextWorkerEpoch()
+    let cwd, client, model, reply
+    try {
+      signal.throwIfAborted()
+      const cat = catalog()
+      const requested = params.model || config.defaultModel || cat.find((m) => m.default)?.id || cat[0]?.id
+      model = resolveModel(cat, requested, await safeEnv(), await resolveProviderConfig())?.fullId
+      if (!model) return { ok: false, error: 'Unknown Pi model' }
+      signal.throwIfAborted()
+      cwd = realpathSync(mkdtempSync(join(tmpdir(), 'pi-check-')))
+      const { spec, tokenFile } = await buildSpawnForSession({ id, epoch, cwd, modelFullId: model, check: true })
+      signal.throwIfAborted()
+      const factory = clientFactory() || createPiRpcClient
+      client = await factory({
+        spawnSpec: spec,
+        spawnFn: deps.spawnFn,
+        onEvent(type, event) {
+          if (type === 'message_end' && event.message?.role === 'assistant') reply = event.message
+        },
+        onUiRequest(request) { void client.respondUi(request.id, { cancelled: true }) },
+      })
+      signal.throwIfAborted()
+      const cancelled = new Promise((_, reject) => { signal.onabort = () => reject(signal.reason) })
+      await Promise.race([client.start(), cancelled])
+      if (existsSync(tokenFile)) return { ok: false, model, error: 'Pi check failed to load provider settings' }
+      await Promise.race([client.prompt(params.prompt, { signal }), cancelled])
+      await Promise.race([client.waitSettled(), cancelled])
+      signal.throwIfAborted()
+      if (reply?.stopReason !== 'stop' || reply.errorMessage) {
+        return { ok: false, model, error: 'Pi provider did not complete the check' }
+      }
+      if (`${reply.provider}/${reply.model}` !== model) {
+        return { ok: false, model, error: 'Pi answered with a different model' }
+      }
+      const answer = reply.content.filter((part) => part.type === 'text' && typeof part.text === 'string')
+        .map((part) => part.text).join('').trim()
+      return answer ? { ok: true, model, answer: answer.slice(0, 400) } : { ok: false, model, error: 'Pi returned no text' }
+    } catch {
+      // Provider errors and worker stderr can contain secrets.
+      const error = deadline.aborted ? 'Pi check timed out' : signal.aborted ? 'Pi check cancelled' : 'Pi check failed'
+      return { ok: false, model, error }
+    } finally {
+      signal.onabort = null
+      revokeEpochCredentials(id, epoch)
+      try { await client?.stop(250) } finally {
+        if (cwd) rmSync(cwd, { recursive: true, force: true })
+      }
+    }
+  }
+
+  function check(params, signal) {
+    assertNotStopping()
+    const pending = checkLauncher(params, signal)
+    checks.add(pending)
+    return pending.finally(() => checks.delete(pending))
+  }
+
   const driver = {
+    check,
+    checkIdle: () => checks.size === 0,
     listSessions,
     listHistory,
     items,
@@ -3409,6 +3557,8 @@ export function createPiCompanion(config = {}, deps = {}) {
     // with runtime_away instead of spawning into a shutting-down runtime.
     stopping = true
     stopPromise = (async () => {
+      stopChecks.abort()
+      await Promise.allSettled(checks)
       // Drain in-flight per-session lifecycle chains before tearing the pool
       // down. Two passes cover tails registered while the first drain awaited.
       for (let pass = 0; pass < 2; pass += 1) {

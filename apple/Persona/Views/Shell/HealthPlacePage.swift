@@ -45,10 +45,11 @@ struct HealthPlacePage: View {
 
     var body: some View {
         content
+            .devScreen("health")
             .tabActiveTask(id: probeScope) {
                 await extensionProbe.probe(scope: probeScope)
             }
-            .onChange(of: ExtensionSlots.shared.pages) { _, _ in
+            .onChange(of: ExtensionSlots.shared.loadedCatalog) { _, _ in
                 extensionProbe.syncFromSharedSlots(scope: probeScope)
             }
             .onChange(of: routeMode) { _, mode in

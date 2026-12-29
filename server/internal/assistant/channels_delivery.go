@@ -2,10 +2,10 @@ package assistant
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -13,16 +13,17 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type channelDelivery struct {
+	loop       *channelpace.DeliveryLoop
 	store      channelAdmissionStore
 	sequence   int64
 	key        channelpace.BindingKey
@@ -30,12 +31,16 @@ type channelDelivery struct {
 	checkpoint channelDeliveryCheckpoint
 	result     *channelDeliveryResult
 	notice     string
+	observedAt time.Time
 }
 
 type channelDeliveryCheckpoint struct {
-	RouteChanged bool                 `json:"route_changed,omitempty"`
-	SingleUse    bool                 `json:"single_use,omitempty"`
-	Turn         *preparedChannelTurn `json:"turn,omitempty"`
+	CheckSince    time.Time            `json:"check_since,omitzero"`
+	RenewStart    bool                 `json:"renew_start,omitempty"`
+	LeaseIssuedAt time.Time            `json:"lease_issued_at,omitzero"`
+	RouteChanged  bool                 `json:"route_changed,omitempty"`
+	SingleUse     bool                 `json:"single_use,omitempty"`
+	Turn          *preparedChannelTurn `json:"turn,omitempty"`
 }
 
 type channelDeliveryResult struct {
@@ -46,7 +51,7 @@ type channelDeliveryResult struct {
 
 type channelDeliveryRetry struct{ error }
 
-var errChannelExecutionUnconfirmed = errors.New("channel delivery could not be confirmed")
+const channelDispatchEchoSeen = proto.EchoSeen
 
 func (s *Service) deliverChannelAdmission(ctx context.Context, d *channelDelivery) error {
 	read, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -112,8 +117,10 @@ func (s *Service) deliverChannelAdmission(ctx context.Context, d *channelDeliver
 		if ctx.Err() != nil {
 			return ctx.Err() // shutdown leaves the last committed checkpoint for the next process
 		}
-		var retry channelDeliveryRetry
-		if errors.As(err, &retry) {
+		if retry, ok := errors.AsType[*channelpace.Retry](err); ok {
+			return retry.Cause()
+		}
+		if retry, ok := errors.AsType[channelDeliveryRetry](err); ok {
 			return retry.error
 		}
 		if errors.Is(err, errChannelAdmissionChanged) {
@@ -124,7 +131,7 @@ func (s *Service) deliverChannelAdmission(ctx context.Context, d *channelDeliver
 			s.logf("channels: admission %d: %v", d.sequence, err)
 			d.result.state = assistantwire.ChannelFailed
 			if d.result.notice == "" {
-				if errors.Is(err, errChannelExecutionUnconfirmed) {
+				if errors.Is(err, channelpace.Unconfirmed{}) {
 					d.result.notice = i18n.T(s.botLang(ctx), "hub-assistant_channels.send_in_doubt")
 				} else {
 					d.result.notice = channelFailureNotice(s.botLang(ctx), err)
@@ -139,17 +146,26 @@ func (s *Service) deliverChannelAdmission(ctx context.Context, d *channelDeliver
 
 func (s *Service) executeChannelAdmission(ctx context.Context, binding threadBindingRef, d *channelDelivery) (*channel.Run, error) {
 	if turn := d.checkpoint.Turn; turn != nil {
-		return s.dispatchChannelTurn(ctx, binding, turn, true)
+		if start := turn.Start; start != nil && start.Owner {
+			// Older checkpoints assumed an omitted owner flag meant true.
+			var payload channelAdmissionPayload
+			start.Owner = json.Unmarshal(d.row.Payload, &payload) == nil && payload.Message.VerifiedOwner()
+		}
+		return s.dispatchChannelTurn(ctx, binding, turn, d, true)
 	}
 	if d.checkpoint.SingleUse {
 		// An old node or a single-use owner action has no replayable receipt.
-		return nil, errChannelExecutionUnconfirmed
+		return nil, channelpace.Unconfirmed{}
 	}
 	var payload channelAdmissionPayload
 	if err := json.Unmarshal(d.row.Payload, &payload); err != nil {
 		return nil, err
 	}
-	return s.receiveChannelMessage(ctx, binding, payload.Message, payload.Action, d)
+	run, err := s.receiveChannelMessage(ctx, binding, payload.Message, payload.Action, d)
+	if d.checkpoint.Turn == nil && !d.checkpoint.SingleUse {
+		err = channelpace.RetryPreparation(err, channelpace.ObserveSince(&d.observedAt, payload.AcceptedAt))
+	}
+	return run, err
 }
 
 func (s *Service) checkpointChannelDelivery(ctx context.Context, binding threadBindingRef, d *channelDelivery, checkpoint channelDeliveryCheckpoint) error {
@@ -205,12 +221,12 @@ func writeChannelAdmission(ctx context.Context, d *channelDelivery, next db.Chan
 
 // applyChannelRouteCommand commits the preference and the consumed command
 // together. The same input can resume its trailing text after a crash.
-func (s *Service) applyChannelRouteCommand(ctx context.Context, r *threadBindingRef, d *channelDelivery, target string) error {
+func (s *Service) applyChannelRouteCommand(ctx context.Context, r *threadBindingRef, d *channelDelivery, target channel.Target) error {
 	if d.checkpoint.RouteChanged {
 		return nil
 	}
 	c := &s.chans
-	if !r.isThread() || target != channel.TargetNew {
+	if !r.movesThread(target) {
 		c.routingMu.Lock()
 		defer c.routingMu.Unlock()
 	}
@@ -220,18 +236,9 @@ func (s *Service) applyChannelRouteCommand(ctx context.Context, r *threadBinding
 	if !c.loaded {
 		return channelDeliveryRetry{errChannelsUnread}
 	}
-	if !c.bindingCurrent(*r) {
+	p, generation, ok := c.routedPrefs(*r, target)
+	if !ok {
 		return errChannelAdmissionChanged
-	}
-	p, generation := c.prefsForUpdate(r.channel), r.generation
-	if r.isThread() && target == channel.TargetNew {
-		var ok bool
-		p, generation, ok = c.resetThreadPrefs(*r)
-		if !ok {
-			return errChannelAdmissionChanged
-		}
-	} else {
-		p.Target = &channel.Target{Kind: target}
 	}
 	prefs := c.prefsWith(r.channel, p)
 	checkpoint := d.checkpoint
@@ -315,7 +322,7 @@ func (s *Service) commitChannelAdmission(ctx context.Context, binding threadBind
 		if turn != nil {
 			state.ChannelAnchor = state.ChannelAnchor.With(s.canonical(run.MachineID), run.SessionID, assistantwire.ChannelAnchor{
 				Contribution: run.Channel, ReplyTo: turn.Run.ReplyTo, ChatID: assistantwire.ChannelChatID(turn.Run.Ext["chat_id"]),
-				TopicID: assistantwire.ChannelTopicID(turn.Run.Ext["topic_id"]), Sequence: next.Seq,
+				TopicID: assistantwire.ChannelTopicID(turn.Run.Ext["topic_id"]), Private: channel.PrivateReply(turn.Run.Ext), Sequence: next.Seq,
 			})
 		}
 		values = map[string]any{channelsStateKey: state}
@@ -407,6 +414,7 @@ type channelFirstTurn struct {
 	Images        []proto.Image         `json:"images,omitempty"`
 	Main          bool                  `json:"main,omitempty"`
 	Public        bool                  `json:"public,omitempty"`
+	Owner         bool                  `json:"owner,omitempty"`
 	Purpose       string                `json:"purpose,omitempty"`
 	DefaultTags   []string              `json:"default_tags,omitempty"`
 	Pick          *models.TierCandidate `json:"pick,omitempty"`
@@ -457,18 +465,10 @@ func (s *Service) startChannelConversation(ctx context.Context, channelID, machi
 			selected.Launcher = ov.Launcher
 			selected.RequireLauncher = true
 		}
-		if ov.Runtime != "" {
-			selected.Runtime = ov.Runtime
-		}
-		if ov.Model != "" {
-			selected.Model = ov.Model
-		}
-		if ov.Effort != "" {
-			selected.Effort = ov.Effort
-		}
-		if ov.Channel != "" {
-			selected.Channel = ov.Channel
-		}
+		selected.Runtime = cmp.Or(ov.Runtime, selected.Runtime)
+		selected.Model = cmp.Or(ov.Model, selected.Model)
+		selected.Effort = cmp.Or(ov.Effort, selected.Effort)
+		selected.Channel = cmp.Or(ov.Channel, selected.Channel)
 		sess, err := s.Start(ctx, selected)
 		if err == nil && sess.SessionID != "" {
 			if _, saved, readErr := s.models().ReadModelPick(ctx, sess.MachineID, sess.SessionID); !saved && readErr == nil && (selected.Launcher != "" || selected.Model != "" || selected.Effort != "") {
@@ -505,7 +505,7 @@ func (s *Service) prepareChannelFirstTurn(ctx context.Context, machine string, t
 	var re *rpc.Error
 	if err != nil && (errors.As(err, &re) && re.Code == "unknown_method" ||
 		err.Error() == "unknown method "+assistantwire.DeviceChannelStart) {
-		turn.ID = assistantwire.ChannelStartID(newGuestSessionID())
+		turn.Epoch, turn.ID = "", assistantwire.ChannelStartID(newGuestSessionID())
 		return nil
 	}
 	if err != nil {
@@ -518,54 +518,50 @@ func (s *Service) prepareChannelFirstTurn(ctx context.Context, machine string, t
 	return nil
 }
 
-func (s *Service) dispatchChannelTurn(ctx context.Context, binding threadBindingRef, turn *preparedChannelTurn, replay bool) (*channel.Run, error) {
+func (s *Service) dispatchChannelTurn(ctx context.Context, binding threadBindingRef, turn *preparedChannelTurn, d *channelDelivery, replay bool) (*channel.Run, error) {
 	run := turn.Run
 	if !s.threadBindingCurrent(binding) {
 		return nil, errChannelAdmissionChanged
 	}
+	var state channelpace.DispatchState
+	if d != nil {
+		state = channelpace.WatchDispatch(d.loop, run.MachineID, d.checkpoint.CheckSince, d.checkpoint.RenewStart, d.checkpoint.LeaseIssuedAt)
+	}
+	save := func(st channelpace.DispatchState) error { return s.saveChannelDispatch(binding, d, st) }
 	if start := turn.Start; start != nil {
-		if replay && start.Epoch == "" {
-			return nil, errChannelExecutionUnconfirmed
-		}
-		sess, err := s.startChannelConversation(ctx, binding.channel, run.MachineID, start)
+		sess, err := state.DispatchStart(run.Started, start.Epoch != "", replay,
+			func() (bool, error) {
+				err := s.prepareChannelFirstTurn(ctx, run.MachineID, start)
+				return start.Epoch != "", err
+			},
+			func() (proto.Session, error) {
+				return s.startChannelConversation(ctx, binding.channel, run.MachineID, start)
+			},
+			save, func() i18n.Lang { return s.botLang(s.runCtx()) })
 		if err != nil {
-			if start.Epoch != "" && startResultUnknown(err) && time.Since(run.Started) < channel.QueuedMost {
-				return nil, channelDeliveryRetry{err}
-			}
-			if channelDispatchUncertain(err) {
-				return nil, fmt.Errorf("%w: %w", errChannelExecutionUnconfirmed, err)
-			}
-			return nil, fmt.Errorf("%s%w", i18n.T(s.botLang(ctx), "assistant-channels_plugin.not_started"), err)
+			return nil, err
 		}
-		if sess.SessionID == "" {
-			return nil, errChannelExecutionUnconfirmed
+		if start.Owner {
+			sharedelegation.RecordAssistantOwnerText(ctx, s.store(), sess.MachineID, sess.SessionID, "", start.Text)
 		}
-		run.MachineID, run.SessionID, run.Probe, run.Head = s.turnResumeComponent().AdoptChannelStart(sess.MachineID, sess.SessionID, run.Channel, run.ReplyTo, start.Text)
-	} else {
-		err := s.sendOnce(ctx, run.MachineID, turn.Send)
-		if err != nil {
-			uncertain := channelDispatchUncertain(err)
-			if !uncertain && !replay {
-				return nil, err
-			}
+		run.MachineID, run.SessionID, run.Probe, run.Head = s.turnResumeComponent().AdoptChannelStart(sess.MachineID, sess.SessionID, run.Channel, run.ReplyTo, start.Text, start.Owner)
+	} else if err := state.DispatchSend(run, replay, func() error { return s.sendOnce(ctx, run.MachineID, turn.Send) }, save,
+		channelpace.EchoProbe(s.runCtx(), func(pctx context.Context, echo proto.SessionEchoParams) bool {
 			var receipt proto.SessionEchoStatus
-			echo := proto.SessionEchoParams{SessionID: wireids.SessionID(run.SessionID), ClientMsgID: wireids.ClientMsgID(run.MsgIDs[0])}
-			if probe := s.call(ctx, run.MachineID, proto.MethodSessionEchoStatus, echo, &receipt); probe != nil || receipt.State != proto.EchoSeen {
-				if uncertain && time.Since(run.Started) < channel.QueuedMost {
-					return nil, channelDeliveryRetry{err}
-				}
-				if uncertain {
-					return nil, fmt.Errorf("%w: %w", errChannelExecutionUnconfirmed, err)
-				}
-				return nil, err
-			}
-		}
+			return s.call(pctx, run.MachineID, proto.MethodSessionEchoStatus, echo, &receipt) == nil && receipt.State == channelDispatchEchoSeen
+		})); err != nil {
+		return nil, err
 	}
 	return &run, nil
 }
 
-func channelDispatchUncertain(err error) bool {
-	var re *rpc.Error
-	return sendUnknown(err) || startResultUnknown(err) ||
-		errors.As(err, &re) && (re.Code == assistantwire.CodeChannelStartEpoch || re.Code == assistantwire.CodeChannelSendInDoubt)
+func (s *Service) saveChannelDispatch(binding threadBindingRef, d *channelDelivery, state channelpace.DispatchState) error {
+	if d == nil {
+		return nil
+	}
+	return channelpace.WithTimeout(s.runCtx(), func(sctx context.Context) error {
+		cp := d.checkpoint
+		cp.CheckSince, cp.RenewStart, cp.LeaseIssuedAt = state.Checkpoint()
+		return s.checkpointChannelDelivery(sctx, binding, d, cp)
+	})
 }

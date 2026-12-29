@@ -76,6 +76,7 @@ func TestAppExitQuarantineEndToEndLifecycleAndNoRebuild(t *testing.T) {
 	t.Cleanup(a.Close)
 	a.dataDir = dir
 	a.c = c
+	a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
 	a.exitQuarantineLoader().CheckInterval = 0
 
 	callEntries := func() []byte {
@@ -228,7 +229,10 @@ func TestAppExitQuarantineLiveRecallTopNBackfill(t *testing.T) {
 	a.dataDir = dir
 	a.c = c
 	a.exitQuarantineLoader().CheckInterval = 0
-	a.recallIndex.Store(memsrc.BuildRecallIndex(nil, memsrc.RecallIndexOptions{NowDay: day, IncludesSidecars: true}))
+	a.recallIndex.Store(&recallIndexBundle{
+		hot:  memsrc.BuildRecallIndex(nil, memsrc.RecallIndexOptions{NowDay: day, IncludesSidecars: true}),
+		live: buildRecallLiveIndexCtx(nil, c.Live.Snapshot().State, nil, nil, 0, 0, 0),
+	})
 
 	payload, _ := json.Marshal(map[string]any{"version": 1, "ids": qIDs})
 	if err := os.WriteFile(filepath.Join(dir, entry.ExitQuarantineFilename), payload, 0o600); err != nil {
@@ -262,6 +266,7 @@ func TestAppExitQuarantineConcurrentSwapRace(t *testing.T) {
 	t.Cleanup(a.Close)
 	a.dataDir = dir
 	a.c = c
+	a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
 	a.exitQuarantineLoader().CheckInterval = 0
 
 	qPath := filepath.Join(dir, entry.ExitQuarantineFilename)

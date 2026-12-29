@@ -59,6 +59,9 @@ func (s *server) channelCall(ctx context.Context, method string, params json.Raw
 		if errors.Is(err, channel.ErrCannotSend) {
 			return &rpc.Error{Code: channel.CodeCannotSend, Message: err.Error()}
 		}
+		if errors.Is(err, channel.ErrNoButtons) {
+			return &rpc.Error{Code: channel.CodeNoButtons, Message: err.Error()}
+		}
 		return err
 	}
 	switch method {
@@ -124,6 +127,19 @@ func (r *sentRefs) do(ref string, send func() (channel.SendResult, error)) (chan
 	cur := &sentRef{done: make(chan struct{})}
 	r.sent[ref] = cur
 	r.mu.Unlock()
+
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		cur.err = errors.New("channel send panicked")
+		r.mu.Lock()
+		delete(r.sent, ref)
+		r.mu.Unlock()
+		close(cur.done)
+	}()
+
 	cur.res, cur.err = send()
 	r.mu.Lock()
 	if cur.err != nil {
@@ -137,6 +153,7 @@ func (r *sentRefs) do(ref string, send func() (channel.SendResult, error)) (chan
 		}
 	}
 	r.mu.Unlock()
+	completed = true
 	close(cur.done)
 	return cur.res, cur.err
 }

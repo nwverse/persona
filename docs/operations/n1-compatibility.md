@@ -62,7 +62,8 @@ or trigger created outside the migrations (no server code creates one today).
 
 `scripts/ci/n1_compat.py` runs in the `build` lane of `scripts/ci/server.sh`:
 
-1. Picks the previous stable release (`N1_PREVIOUS_TAG`, else the newest `vX.Y.Z` tag not at HEAD). Tags must be fetched.
+1. Picks the previous stable release (`N1_PREVIOUS_TAG`, else the newest `vX.Y.Z` tag not at HEAD). Tags must be fetched;
+   the `build` shards of `.github/workflows/server-test.yml` fetch the two newest.
 2. Starts a disposable Postgres (or uses `PERSONA_N1_DATABASE_URL`).
 3. Replays the frozen wire corpora on this checkout. For `v0.16.0`, it also records the typed messages and node
    handshake in the tag's worktree and compares them with the frozen entries. Live app captures are separate:
@@ -74,7 +75,8 @@ or trigger created outside the migrations (no server code creates one today).
 
 Not covered: the previous release's full `server/internal/db` test suite against this schema (its test runner creates its own
 database), the running Hub and Managers, or business writes. On a checkout whose Hub still accepts every client, use the opt-in `client-compat` scenario in
-`docs/operations/testing.md`, "Controlled upgrade cutover drill", for the live upgrade and rollback checks.
+`docs/operations/testing.md`, "Controlled upgrade cutover drill", for the live upgrade and rollback checks. To rehearse raising
+the client minimum from 2 to 3, use `client-protocol-3` in the same section.
 
 ## 3. Settings shapes
 

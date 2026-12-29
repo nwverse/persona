@@ -109,7 +109,7 @@ export function Flyout({ rowEl, panelEl, row, setup, mode, starred, disabled, fo
   const name = localizeModelName(model.name, model.id);
   const realId = row.kind === "typed" || row.kind === "preset" ? "" : model.providerDefault ? (model.resolved ?? "") : model.id;
   const distinctId = realId && realId.toLowerCase() !== name.toLowerCase() ? realId : "";
-  const star = mode === "favorite" ? t("ui-modelpanel.remove_favorite") : t("ui-modelpanel.save_favorite");
+  const star = starred ? t("ui-modelpanel.remove_favorite") : t("ui-modelpanel.save_favorite");
 
   return createPortal(
     <div
@@ -127,7 +127,7 @@ export function Flyout({ rowEl, panelEl, row, setup, mode, starred, disabled, fo
           disabled={disabled}
           title={star}
           aria-label={star}
-          aria-pressed={mode === "favorite"}
+          aria-pressed={starred}
           onClick={onStar}
           className={cx("mt-px flex size-5 shrink-0 items-center justify-center rounded-[6px] transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50", starred ? "text-favorite-star" : "text-ink-3 enabled:hover:text-favorite-star")}
         >

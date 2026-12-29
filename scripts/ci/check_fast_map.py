@@ -53,8 +53,8 @@ CHECKS = {
     "sdk-ts": "bun test in sdk/ts (a SKIP line when bun is absent)",
     "deno-adapter": "go test ./internal/extension/denohost/...: the trusted Deno adapter bundles sdk/ts/src, and "
                     "TestTrustedAdapterMatchesOfficialSDK fails while the committed one is stale (#4221; needs bun)",
-    "go-package": "go test ./<top>/<name>/... in server/ for server/internal/<name>, server/cmd/<name>, "
-                  "server/plugins/<name> or server/scripts/<name>, the path's package group",
+    "go-package": "go test ./<top>/<name>/... in server/ for server/internal/<name>, server/cmd/<name> "
+                  "or server/scripts/<name>, the path's package group",
     "server-build": "go build ./... in server/: a server change no package group covers",
     "go-guards": "the server's repo-wide guard and contract tests (GO_GUARD_PKGS, GO_GUARD_TEST_PKGS, GO_GUARD_TESTS "
                  "in check-fast.sh): they read other packages' source, go list output, the migrations or sdk/go "
@@ -79,9 +79,9 @@ CHECKS = {
 
 def _vet_group(parts):
     """The server package group go vet checks a path's change in for Windows: <top>/<name> for a path under
-    server/{internal,cmd,plugins,scripts}/<name> (go-package's groups), and . (the whole module) for other server paths,
-    such as go.mod or a file directly in server/plugins/, and for sdk/go, which the server module imports."""
-    if len(parts) > 3 and parts[0] == "server" and parts[1] in ("internal", "cmd", "plugins", "scripts"):
+    server/{internal,cmd,scripts}/<name> (go-package's groups), and . (the whole module) for other server paths,
+    such as go.mod, and for sdk/go, which the server module imports."""
+    if len(parts) > 3 and parts[0] == "server" and parts[1] in ("internal", "cmd", "scripts"):
         return parts[1] + "/" + parts[2]
     return "."
 
@@ -115,9 +115,7 @@ TABLE = (
         (("spec/tokens/*", "spec/icons/*"), ()),
         # test_cross_client_tracking.py, in the suites below.
         (("spec/cross-client-tracking.yaml",), ()),
-        (("server/internal/*/*", "server/cmd/*/*", "server/plugins/*/*", "server/scripts/*/*"), ("go-package",)),
-        # A file directly in server/plugins/ is the plugins package, which the repo-wide guards run.
-        (("server/plugins/*",), ()),
+        (("server/internal/*/*", "server/cmd/*/*", "server/scripts/*/*"), ("go-package",)),
         (("server/*",), ("server-build",)),
         # sdk/go is its own module: its tests run there, not server's build.
         (("sdk/go/*",), ("sdk-go",)),
@@ -293,12 +291,15 @@ TABLE = (
           "scripts/ci/test_web_font_ratchet.py", "scripts/ci/test_everyday_copy_ratchet.py",
           "scripts/test/test_prompt_language_ratchet.py",
           "scripts/ci/test_web_module_boundary_ratchet.py", "scripts/ci/test_wire_types_ratchet.py",
-          "scripts/ci/test_web_token_ratchet.py",
+          "scripts/ci/test_web_token_ratchet.py", "scripts/ci/test_extension_name_ratchet.py",
           "scripts/ci/test_migration_enum_check.py", "scripts/ci/test_docs_english_ratchet.py",
           "scripts/ci/test_claude_md_size_ratchet.py", "scripts/test/test_prompt_english_ratchet.py")),
         (("scripts/ci/prompt_language_ratchet.py",), ("scripts/test/test_prompt_language_ratchet.py",)),
-        (("scripts/ci/prompt_english_ratchet.py",), ("scripts/test/test_prompt_english_ratchet.py",)),
+        (("scripts/ci/prompt_english_ratchet.py",),
+         ("scripts/test/test_prompt_english_ratchet.py", "scripts/ci/test_changed_ratchets.py",
+          "scripts/test/test_merge_pr_sh.py")),
         (("scripts/ci/web_module_boundary_ratchet.py",), ("scripts/ci/test_web_module_boundary_ratchet.py",)),
+        (("scripts/ci/extension_name_ratchet.py",), ("scripts/ci/test_extension_name_ratchet.py",)),
         (("scripts/ci/web_token_ratchet.py", "scripts/ci/web_e2e_wait_ratchet.py"),
          ("scripts/ci/test_web_token_ratchet.py",)),
         (("scripts/ci/wire_types_ratchet.py", "scripts/ci/merge_wire_types.py", "scripts/ci/wire_types_baseline.json",
@@ -316,7 +317,8 @@ TABLE = (
          ("scripts/test/test_check_fast_guards.py", "scripts/test/test_check_fast_inputs.py",
           "scripts/test/test_check_fast_base.py", "scripts/test/test_check_fast_reports.py",
           "scripts/test/test_check_fast_callers.py")),
-        (("scripts/ci/check_fast_compare.py", "scripts/test/go_test_partitioned.py", "scripts/test/go_partitions.py"),
+        (("scripts/ci/check_fast_compare.py", "scripts/ci/base_results.py", "scripts/test/go_test_partitioned.py",
+          "scripts/test/go_partitions.py"),
          ("scripts/test/test_check_fast.py", "scripts/test/test_check_fast_guards.py",
           "scripts/test/test_check_fast_inputs.py", "scripts/test/test_check_fast_base.py",
           "scripts/test/test_check_fast_reports.py", "scripts/test/test_check_fast_callers.py")),
@@ -378,6 +380,10 @@ TABLE = (
         (("schema/wire/*", "spec/fixtures/*", "scripts/gen/extension_schema.py", "scripts/gen/wiregen/*",
           "scripts/test/test_extension_schema.py"), ("scripts/test/test_wire_schema.py",)),
     ),
+    # The U1 outbound preview contract fixtures: the stdlib validator reads schema.json and cases.json.
+    (
+        (("spec/fixtures/outbound-preview/*",), ("scripts/test/test_outbound_preview_u1_fixtures.py",)),
+    ),
     # test_todo_fixtures.py holds the to-do page and window fixtures to their READMEs' rules; it also reads the view
     # schema, the todo-view line keys, the agent names and the row fields of the hub's Todo and listedTodo, and imports
     # the wire and extension schema tests.
@@ -394,6 +400,16 @@ TABLE = (
          ("scripts/test/test_counts_surfaces.py", "scripts/test/test_counts_agreement.py")),
         (("docs/plans/plan-derived-counts.md", "schema/wire/counts.schema.json", *_counts_table_files()),
          ("scripts/test/test_counts_surfaces.py",)),
+    ),
+    # Cross-client contract validators for U7/U8/U1 (W0 drift ratchets): a fixture or validator change runs its
+    # pure-Python validator in check-fast.
+    (
+        (("spec/fixtures/needs-you/u8/*", "scripts/test/test_needs_you_u8_fixtures.py"),
+         ("scripts/test/test_needs_you_u8_fixtures.py",)),
+        (("spec/fixtures/chat-timeline/*", "scripts/test/test_chat_timeline_fixtures.py"),
+         ("scripts/test/test_chat_timeline_fixtures.py",)),
+        (("spec/fixtures/counterexamples/*", "scripts/test/test_counterexample_fixtures.py"),
+         ("scripts/test/test_counterexample_fixtures.py",)),
     ),
     # Cross-client tracking matrix (#21633): validates spec/cross-client-tracking.yaml and byte-exact generation of
     # docs/cross-client-tracking.md without binding unrelated Web files.

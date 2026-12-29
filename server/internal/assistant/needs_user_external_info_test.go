@@ -81,7 +81,7 @@ func newNeedsUserTaskWithLark(t *testing.T, st Store) (*Service, *fakeHub, Todo,
 	if got := todoNow(s, todo.ID); got.Supervision == nil || got.Supervision.State != reviewNeedsUser {
 		t.Fatalf("expected reviewNeedsUser, got %+v", got.Supervision)
 	}
-	if a := askOf(s, todo.ID); a == nil || !decideAsk(a) || !a.AcceptedAt.IsZero() {
+	if a := askOf(s, todo.ID); a == nil || !a.IsDecision() || !a.AcceptedAt.IsZero() {
 		t.Fatalf("expected open decision ask, got %+v", a)
 	}
 	return s, f, todoNow(s, todo.ID), posts, updates
@@ -359,9 +359,9 @@ func TestInboxAndThreadAndPrereqSignalsWakeDuringNeedsUser(t *testing.T) {
 		turnInboxSignalsOn(t, s)
 		holdDigest(s)
 		it := linkedItem(s, "github:pr12", todo.ID, "c1", "Please rebase onto main.", 1)
-		s.inbox.mu.Lock()
+		s.inbox.Hold()
 		it.Source, it.Connector = "github", &InboxConnector{Thread: "example/app#12", URL: "https://github.com/example/app/pull/12"}
-		s.inbox.mu.Unlock()
+		s.inbox.Release()
 		s.superviseInbox(context.Background(), []*InboxItem{it}, map[*InboxItem]bool{it: true})
 		if got := pendingKinds(s, todo.ID); slices.ContainsFunc(got, func(k string) bool { return strings.HasPrefix(k, sigNeedsUserExternalInfo) }) {
 			t.Fatalf("a comment on another task's PR woke the needs_user supervisor: %v", got)

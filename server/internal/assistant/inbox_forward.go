@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/coalesce"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
@@ -60,20 +60,6 @@ func isTerminalTodoForwardStatus(status string) bool {
 	default:
 		return false
 	}
-}
-
-// InboxTodoForward is persisted on an InboxItem after deterministic PR/Issue auto-forwarding (#12492).
-type InboxTodoForward struct {
-	TodoID       string    `json:"todo_id"`
-	TodoTitle    string    `json:"todo_title,omitempty"`
-	CanonicalURL string    `json:"canonical_url,omitempty"`
-	MatchKind    string    `json:"match_kind,omitempty"` // pull_request | issue | link
-	Status       string    `json:"status"`               // forwarded | queued | resumed | fallback | failed
-	MachineID    string    `json:"machine_id,omitempty"`
-	SessionID    string    `json:"session_id,omitempty"`
-	Reason       string    `json:"reason,omitempty"`
-	ForwardedAt  time.Time `json:"forwarded_at"`
-	Last         string    `json:"last,omitempty"` // internal bookkeeping, omitted from listed()
 }
 
 // inboxTodoForwardRecord is one persisted idempotency entry keyed by (inbox_item_id, todo_id).
@@ -411,7 +397,7 @@ func (idx *inboxForwardTodoIndex) match(it *InboxItem) (todoForwardMatch, bool) 
 			return m, true
 		}
 		return todoForwardMatch{}, false
-	} else if ambiguous || !inboxTaskLinkEligible(it) {
+	} else if ambiguous || !it.TaskLinkEligible() {
 		return todoForwardMatch{}, false
 	}
 	if m, decided := idx.matchChat(it); decided {
@@ -869,21 +855,21 @@ func (s *Service) forwardInboxToTodos(ctx context.Context) {
 	b := &s.inbox
 	var candidates []candidate
 	var ownEmails []string
-	b.mu.Lock()
-	for _, it := range b.items {
+	b.Hold()
+	for _, it := range b.Held().Items() {
 		if it.Mail != nil && strings.Contains(it.AccountName, "@") && !slices.Contains(ownEmails, it.AccountName) {
 			ownEmails = append(ownEmails, it.AccountName)
 		}
 	}
-	for _, it := range b.items {
-		if it.VisibilityExcluded || (!it.open() && it.nowKey() != NowDoneMuted) || it.externallyRouted() || it.commandFYI() {
+	for _, it := range b.Held().Items() {
+		if it.VisibilityExcluded || (!it.Open() && it.NowKey() != NowDoneMuted) || it.ExternallyRouted() || it.CommandFYI() {
 			continue
 		}
 		if isSelfAuthoredInboxItem(it, owner, ownEmails) {
 			continue
 		}
 		m, ok := idx.match(it)
-		if !it.open() {
+		if !it.Open() {
 			// A mute still files the ordinary notification. Only its exact current wait may notify supervision.
 			var ambiguous bool
 			m, ok, ambiguous = idx.matchWait(it)
@@ -902,7 +888,7 @@ func (s *Service) forwardInboxToTodos(ctx context.Context) {
 		}
 		candidates = append(candidates, candidate{it: it, snapshot: *it, match: m})
 	}
-	b.mu.Unlock()
+	b.Release()
 
 	for _, c := range candidates {
 		if c.match.matchKind == todoForwardMatchJudge {
@@ -957,10 +943,10 @@ type todoForwardDelivery struct {
 
 func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, it *InboxItem, snap InboxItem, m todoForwardMatch) {
 	b := &s.inbox
-	b.mu.Lock()
-	stillLegacy := b.items[snap.ID] == it && it.Last == snap.Last && !it.externallyRouted() && !it.commandFYI() &&
-		(snap.nowKey() != NowDoneMuted || m.wait && it.nowKey() == NowDoneMuted)
-	b.mu.Unlock()
+	b.Hold()
+	stillLegacy := b.Held().Items()[snap.ID] == it && it.Last == snap.Last && !it.ExternallyRouted() && !it.CommandFYI() &&
+		(snap.NowKey() != NowDoneMuted || m.wait && it.NowKey() == NowDoneMuted)
+	b.Release()
 	if !stillLegacy {
 		return
 	}
@@ -1052,17 +1038,17 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, it *InboxItem, 
 	}
 
 	// Persist forwarding metadata on the Inbox item without dropping it.
-	var w *inboxWrite
+	var w *ledger.Write
 	recordAudit := res.commitLedger
-	b.mu.Lock()
-	if b.items[snap.ID] == it {
+	b.Hold()
+	if b.Held().Items()[snap.ID] == it {
 		unchangedFailure := !res.commitLedger && it.TodoForward != nil &&
 			it.TodoForward.TodoID == curTodo.ID &&
 			it.TodoForward.Status == res.status &&
 			it.TodoForward.Reason == res.reason &&
 			it.TodoForward.Last == snap.Last
 		if !unchangedFailure {
-			w = beginWrite(it)
+			w = ledger.BeginWrite(it)
 			it.TodoForward = &InboxTodoForward{
 				TodoID:       curTodo.ID,
 				TodoTitle:    clip(oneLine(curTodo.Title), 120),
@@ -1087,16 +1073,15 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, it *InboxItem, 
 			}
 			// Avoid duplicate supervision signal if assistant.inbox_signals is also enabled for this committed delivery.
 			if res.commitLedger && it.Agent.TodoID == curTodo.ID && snap.Last != "" {
-				it.Agent.signaledOf = snap.Last
-				it.Agent.signaled = it.Count
+				it.Agent.SignalUpTo(it.Count, snap.Last)
 			}
-			b.settle(w)
+			b.Settle(w)
 			recordAudit = true
 		}
 	}
-	b.mu.Unlock()
+	b.Release()
 	if w != nil {
-		s.saveWrites(ctx, []*inboxWrite{w}, "its deterministic todo forward")
+		s.saveWrites(ctx, []*ledger.Write{w}, "its deterministic todo forward")
 	}
 	if res.commitLedger {
 		src, title, rawURL, prov := inboxItemLinkMeta(&snap)
@@ -1130,9 +1115,9 @@ func (s *Service) inboxForwardWakeEntry(ctx context.Context, g superviseSignal, 
 	if err := s.inboxReady(ctx); err != nil {
 		return prompts.SuperviseEntry{}, false, true
 	}
-	s.inbox.mu.Lock()
-	it := s.inbox.items[g.Inbox.Item]
-	s.inbox.mu.Unlock()
+	s.inbox.Hold()
+	it := s.inbox.Held().Items()[g.Inbox.Item]
+	s.inbox.Release()
 	if prs := taskapp.PRKeys(s.inboxItemLinksNow(g.Inbox.Item, g.Inbox.URL, g.Inbox.PRs...)); it == nil {
 		return prompts.SuperviseEntry{}, false, false
 	} else if foreign, err := s.inboxForeignPRChecked(ctx, t, g.Inbox.Item, prs); foreign || err != nil { // another task's PR: only one this task waits on now holds
@@ -1255,7 +1240,7 @@ func (s *Service) deliverInboxForwardToTodo(ctx context.Context, it *InboxItem, 
 		return s.retryUncertainInboxForward(ctx, it, t, canonicalURL, envelope, *pending, clientMsgID)
 	}
 
-	if it.Source == inboxPostSource && it.Kind == inboxcontext.DeploymentSkipKind && it.nowKey() != NowDoneMuted {
+	if it.Source == inboxPostSource && it.Kind == inboxcontext.DeploymentSkipKind && it.NowKey() != NowDoneMuted {
 		delivery, handled := s.forwardDeploymentSkipToWait(ctx, it, t, canonicalURL)
 		if handled {
 			return delivery
@@ -1263,21 +1248,18 @@ func (s *Service) deliverInboxForwardToTodo(ctx context.Context, it *InboxItem, 
 	}
 
 	// An event is evidence for the supervisor to verify, not authorization to restart a parked worker.
-	if it.nowKey() == NowDoneMuted || t.Supervision != nil && t.Supervision.parking() != nil {
-		// Peek without recording: commit the claim only after the supervisor accepts the relay, so a failed
-		// fallback's churn cannot suppress its own retry (#34981). A cross-channel echo still coalesces.
-		obs := s.inboxPRObservation(t, canonicalURL)
-		if s.prFeedback.prWindow.Peek(obs) != coalesce.VerdictEmit {
+	if it.NowKey() == NowDoneMuted || t.Supervision != nil && t.Supervision.parking() != nil {
+		var delivery todoForwardDelivery
+		if !s.prFeedback.announceDelivered(s.inboxPRObservation(t, canonicalURL), func() bool {
+			delivery = s.fallbackInboxForwardToSupervisor(ctx, it, t, canonicalURL, envelope, reviewParked)
+			return delivery.status == TodoForwardFallback
+		}) {
 			return todoForwardDelivery{
 				status:       TodoForwardFallback,
 				reason:       "coalesced with the PR-status route",
 				commitLedger: true,
 				coalesced:    true,
 			}
-		}
-		delivery := s.fallbackInboxForwardToSupervisor(ctx, it, t, canonicalURL, envelope, reviewParked)
-		if delivery.status == TodoForwardFallback {
-			s.prFeedback.prWindow.Commit(obs)
 		}
 		return delivery
 	}

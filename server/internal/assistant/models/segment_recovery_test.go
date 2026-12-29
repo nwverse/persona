@@ -23,6 +23,15 @@ type segmentHost struct {
 	resetHost
 	conv *db.LogicalConversation
 	ran  string // the launcher the conversation last ran on
+	task bool   // a task's own conversation
+}
+
+func (h segmentHost) TaskViews(ctx context.Context) []assistantwire.TaskView {
+	tasks := h.resetHost.TaskViews(ctx)
+	if h.task {
+		tasks = append(tasks, assistantwire.TaskView{ID: "report", RunMachineID: "server", RunSessionID: "chat"})
+	}
+	return tasks
 }
 
 func (h segmentHost) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
@@ -410,7 +419,7 @@ func TestSwitchedConversationTakesABackupInItsPrivateProfile(t *testing.T) {
 }
 
 // Whatever the computer lists, the owner configured and the conversation follows: it runs on its own launcher while that
-// is there or can't be judged, on the first substitute that can go on with it, or on the default it follows or that
+// is there and fit or can't be judged, on the first substitute that can go on with it, or on the default it follows or that
 // one's backup. Otherwise nothing is sent. Never on a launcher the owner configured for none of them.
 func TestSwitchedConversationRunsOnlyOnWhatTheOwnerChose(t *testing.T) {
 	fastSegmentWaits(t)

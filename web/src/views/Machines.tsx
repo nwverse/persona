@@ -20,7 +20,8 @@ import { ENGINE_SECTION_ID } from "./machines/engine-anchor";
 import { openNewAgent } from "../lib/new-agent";
 import { stateCount } from "../lib/state-labels";
 import { activityOf } from "../lib/format";
-import { hubLabel, routeText } from "../lib/mesh";
+import { hubLabel } from "../lib/mesh";
+import { routeText } from "../lib/hub-route";
 import { machineDeployment } from "../lib/machine-deploy";
 import { classifyConnection } from "../lib/node-health";
 import { href, navigate, onLinkClick, useRoute, type Route } from "../lib/router";
@@ -38,7 +39,7 @@ import { Button, cx, EASE, IconButton, Loading, Menu, Pill, toast, useMenu } fro
 import { askConfirm } from "../ui/confirm";
 import { Icon } from "../ui/icons";
 import { NARROW, useMedia } from "../ui/media-query";
-import { Empty } from "./assistant/parts";
+import { Empty } from "./assistant/empty";
 import { lazyDialog, lazyOverlay } from "./LazyOverlay";
 import type { PendingComputer } from "./machines/AddComputer";
 import {
@@ -56,6 +57,7 @@ import { Segmented } from "./assistant/parts";
 export { Spark } from "./machines/MachineMetricsSummary";
 import { useScopedMachines, useScopedTodos } from "../lib/current-assistant";
 import { t } from "../i18n";
+import { connectionTimedOut } from "../lib/connection-failure";
 import { ResourcesSummary, type ResourcesSection } from "./machines/ResourcesSummary";
 import { TokenSkeleton } from "./machines/TokenSkeleton";
 import { scrollBehavior } from "../ui/stream/motion";
@@ -241,12 +243,12 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
               className="block rounded-control px-3 py-2 text-label hover:bg-hover aria-[current=page]:bg-field">
               <span className="block truncate font-medium text-ink">{m.name}</span>
               <span className="flex items-center gap-1.5 text-submeta text-ink-2">
-                <span aria-hidden className={cx("size-2 rounded-full", m.online ? "bg-green" : "bg-ink-3")} />
-                {t(m.online ? "machines.online" : "machines.offline")}
+                <span aria-hidden className={cx("size-2 rounded-full", m.online ? "bg-green" : connectionTimedOut(m) ? "bg-orange" : "bg-ink-3")} />
+                {t(m.online ? "machines.online" : connectionTimedOut(m) ? "node-health.timeout_title" : "machines.offline")}
               </span>
               {known === "yes" && !!counts?.needsYou && <span className="block text-submeta text-orange">{stateCount("needs_you", counts.needsYou)}</span>}
               {known === "yes" && !!counts?.working && <span className="block text-submeta text-ink-2">{stateCount("working", counts.working)}</span>}
-              {alert && alert.kind !== "offline" && <span className="block text-submeta text-orange">{alertLabel(alert)}</span>}
+              {alert && alert.kind !== "offline" && alert.kind !== "timeout" && <span className="block text-submeta text-orange">{alertLabel(alert)}</span>}
             </a>;
           })}
         </nav>}
@@ -474,7 +476,8 @@ const MachineCard = memo(function MachineCard({ m, onlyComputer, index, metrics:
   const { expectedDisconnect } = deployment;
   const pending = isPending(m);
   // why it is offline: the hub's error_code in our words, else from the error text, and what to do
-  const coded = pending ? "" : machineErrorText(m.error_code);
+  const timedOut = connectionTimedOut(m);
+  const coded = pending || timedOut ? "" : machineErrorText(m.error_code);
   const connFailure = expectedDisconnect || pending || coded || managerOffline ? null : classifyConnection(m);
   // what is wrong, as chips (#8037); the deployment strip below says the version's and a failed update's itself
   const alerts = machineAlerts({ machine: m, metrics: mm, launchers: launcherIssues, managerOffline: !!managerOffline }).filter((a) => a.kind !== "mismatch" && a.kind !== "deploy_failed");
@@ -497,7 +500,8 @@ const MachineCard = memo(function MachineCard({ m, onlyComputer, index, metrics:
               )}
               <MachineStatusBadgeAtom
                 online={m.online}
-                label={m.online ? t("machines.online") : neverConnected(m) ? t("machines.not_connected_yet") : t("machines.offline")}
+                tone={timedOut ? "timeout" : undefined}
+                label={m.online ? t("machines.online") : timedOut ? t("node-health.timeout_title") : neverConnected(m) ? t("machines.not_connected_yet") : t("machines.offline")}
               />
               {cloud && (
                 <span title={[cloud.provider_name, cloud.display_name || cloud.instance].filter(Boolean).join(" · ")} data-testid="cloud-badge" data-cloud-state={cloud.state}
@@ -608,7 +612,7 @@ const MachineCard = memo(function MachineCard({ m, onlyComputer, index, metrics:
         </p>
       )}
       {connFailure && (
-        <p className="mx-4 mt-2 break-words rounded-[8px] bg-red-tint px-2.5 py-1.5 text-[12px] text-red" data-failure={connFailure.kind}>
+        <p className={cx("mx-4 mt-2 break-words rounded-[8px] px-2.5 py-1.5 text-[12px]", timedOut ? "bg-orange-tint text-orange" : "bg-red-tint text-red")} data-failure={connFailure.kind}>
           <span className="font-medium">{tr("node-health.failure_title", { title: connFailure.title })}</span>
           {connFailure.next}
         </p>

@@ -178,6 +178,20 @@ func TestCloseableTiersAndProtections(t *testing.T) {
 			want: Decision{close: true, tier: TierDone, quiet: 13 * time.Hour},
 		},
 		{
+			name: "released session without active open todo uses completed tier even after view clears done status",
+			edit: func(s *proto.Session) { s.Status = proto.StatusIdle },
+			idle: idle, done: doneDelay,
+			task: TaskProtection{}.WithReleased(true),
+			want: Decision{close: true, tier: TierDone, quiet: 13 * time.Hour},
+		},
+		{
+			name: "released marker never bypasses an active open todo",
+			edit: func(s *proto.Session) { s.Status = proto.StatusIdle },
+			idle: idle, done: doneDelay,
+			task: NewTaskProtection(true, now.Add(-time.Hour), false).WithReleased(true),
+			want: Decision{},
+		},
+		{
 			name: "ordinary idle keeps recent open task protection",
 			edit: func(*proto.Session) {},
 			idle: idle, done: 0,
@@ -266,28 +280,28 @@ func TestEvaluateTodoGate(t *testing.T) {
 }
 
 func TestSettingsDefaultsAndValidation(t *testing.T) {
-	if got := DoneAfter(nil); got != 30*time.Minute {
+	if got := doneAfter(nil); got != 30*time.Minute {
 		t.Fatalf("unset done_close_minutes = %s, want 30m", got)
 	}
 	zero, seven, negative := 0, 7, -1
-	if got := DoneAfter(&zero); got != 0 {
+	if got := doneAfter(&zero); got != 0 {
 		t.Fatalf("zero = %s, want off", got)
 	}
-	if got := DoneAfter(&seven); got != 7*time.Minute {
+	if got := doneAfter(&seven); got != 7*time.Minute {
 		t.Fatalf("seven minutes = %s", got)
 	}
-	if got := DoneAfter(&negative); got != 30*time.Minute {
+	if got := doneAfter(&negative); got != 30*time.Minute {
 		t.Fatalf("negative stored value = %s, want the default", got)
 	}
-	if got := IdleAfter(nil); got != 12*time.Hour {
+	if got := idleAfter(nil); got != 12*time.Hour {
 		t.Fatalf("unset idle_close_hours = %s, want 12h", got)
 	}
 	for _, valid := range []int{0, 30, MaxDoneCloseMinutes} {
-		if !ValidDoneMinutes(valid) {
+		if !validDoneMinutes(valid) {
 			t.Fatalf("%d should be accepted", valid)
 		}
 	}
-	if ValidDoneMinutes(-1) || ValidDoneMinutes(MaxDoneCloseMinutes+1) {
+	if validDoneMinutes(-1) || validDoneMinutes(MaxDoneCloseMinutes+1) {
 		t.Fatal("invalid done_close_minutes was accepted")
 	}
 }
