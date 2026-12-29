@@ -188,7 +188,7 @@ func (s *Service) machineFallbackConversations(ctx context.Context) [][2]string 
 	}
 	add(cfg.mainRouteMachine(), cfg.Main)
 	for _, leader := range s.supervisors(ctx).ActiveIDs(ctx) {
-		if d := s.directionOf(leader); d != nil && d.Outside != nil {
+		if d := s.directions().Of(leader); d != nil && d.Outside != nil {
 			continue
 		}
 		add(s.directionMachine(ctx, cfg, leader), leader)
@@ -211,7 +211,7 @@ func (s *Service) compatibleFallbackLauncher(ctx context.Context, machine string
 		if name == "" || proto.IsExternalLauncher(name) || newSpace && s.models().ModelPickRefusal(ctx, machine, name, s.lang(ctx), true) != nil {
 			continue
 		}
-		if h, found := s.models().LauncherHealth(ctx, machine, name); found && h.Unusable() {
+		if h, found := s.models().LauncherHealth(ctx, machine, name); found && h.Unusable() && (!h.AgyQuota() || len(h.LimitFamilies()) == 0 || s.models().AgyDefaultModelExhausted(ctx, machine, name, h.Agent)) {
 			skipped = append(skipped, name+": "+cmp.Or(h.Kind, h.State))
 			continue
 		}

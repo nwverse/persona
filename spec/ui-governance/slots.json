@@ -532,6 +532,11 @@
       "surface": "settings-navigation",
       "adapter": "swiftui",
       "binding": {
+        "apple/Persona/Views/Assistant/AssistantProfileComputers.swift": {"containers": ["AssistantProfileComputers"], "bindings": ["AssistantMigrationPlacement", "AssistantProfileLink", "assistantMigration"]},
+        "apple/Persona/Views/Assistant/AssistantProfileHub.swift": {"containers": ["AssistantProfileLink"], "bindings": ["NavigationLink"]},
+        "apple/Persona/Views/Assistant/AssistantProfileView.swift": {"builders": ["AssistantProfileRoute"], "bindings": ["assistantMigration", "AssistantMigrationSheet"]},
+        "apple/Persona/Views/Settings/ConversationLayoutSettingsPage.swift": {"containers": ["ConversationLayoutSettingsPage"], "bindings": ["assistantMigration", "LayoutPlacementRow"]},
+        "apple/Persona/Views/Settings/SecondaryLayoutSettings.swift": {"builders": ["rows"], "bindings": ["AssistantMigrationPlacement"]},
         "apple/Persona/Views/Settings/SettingsV2View.swift": {
           "containers": ["SettingsV2Home", "SettingsHomeToolbar"],
           "builders": ["phoneLabsAndAbout", "homeSections", "visibleSearchResults"],
@@ -759,9 +764,18 @@
       "binding": {
         "android/app/src/main/java/persona/android/ui/ShellSidebarNavigation.kt": {"builders": ["shellSidebarOrganizerPages"]},
         "android/app/src/main/java/persona/android/ui/Root.kt": {"containers": ["ShellTopNavigationPages"], "builders": ["navigationItems"]},
+        "android/app/src/main/java/persona/android/ui/PhoneChatsShell.kt": {
+          "containers": ["PhoneChatsShellHost", "PhoneChatsBottomBar", "PhoneMoreScreen"],
+          "builders": ["rememberPhoneChatsShellRuntime", "buildPhoneBarCatalog", "matchingPhoneMoreCards"],
+          "bindings": ["PhoneMoreTileCard"]
+        },
         "android/feature/assistant/src/main/kotlin/persona/feature/assistant/AssistantScreen.kt": {
           "containers": ["AssistantDrawer"],
           "bindings": ["ConversationRow"]
+        },
+        "android/feature/assistant/src/main/kotlin/persona/feature/assistant/PhoneChatsHistory.kt": {
+          "containers": ["PhoneChatsHistoryContent"],
+          "builders": ["buildPhoneHistoryProjection", "resolvePhoneHistorySwipe"]
         },
         "android/feature/assistant/src/main/kotlin/persona/feature/assistant/SidebarPageSections.kt": {"builders": ["buildSidebarPageEntries"], "bindings": ["sidebarPageSections"]},
         "android/feature/assistant/src/main/kotlin/persona/feature/assistant/SidebarDrawerHeader.kt": {
@@ -1045,6 +1059,17 @@
       "adapter": "arkui",
       "binding": {
         "harmony/entry/src/main/ets/components/ShellHoverDeck.ets": {"containers": ["build"], "bindings": ["hoverDeckPill", "hoverPendingApprovalCard"]}
+      }
+    },
+    {
+      "client": "harmony",
+      "surface": "settings-navigation",
+      "adapter": "arkui",
+      "binding": {
+        "harmony/entry/src/main/ets/components/SettingsV2View.ets": {
+          "containers": ["SettingsV2Home"],
+          "bindings": ["categoryRow"]
+        }
       }
     },
     {

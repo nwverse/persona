@@ -51,6 +51,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/outboundscan"
+	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
@@ -220,8 +221,9 @@ func (s *Service) tool(ctx context.Context, call ToolCall) (ret proto.ToolResult
 			return proto.TextResult(err.Error(), true)
 		}
 	}
-	// A model's call says which conversation asked (task_brief.go callerOrigin); the hub's own runTool calls do not.
-	ctx = kbtools.WithMemoryPersonal(withToolCaller(ctx, call.MachineID, call.SessionID), s.canReadPersonalMemory(ctx, call.MachineID, call.SessionID))
+	// A model's call says which conversation asked (task_brief.go callerOrigin), and its cards follow the message its turn
+	// answers; the hub's own runTool calls do neither.
+	ctx = kbtools.WithMemoryPersonal(s.schedule().WithTurnAnchor(withToolCaller(ctx, call.MachineID, call.SessionID), call.MachineID, call.SessionID), s.canReadPersonalMemory(ctx, call.MachineID, call.SessionID))
 	outward := s.outwardReader(ctx, call.MachineID, call.SessionID)
 	if outward {
 		ctx = requestrole.WithVisitor(withOutwardReader(ctx), s.visitor(ctx, call.MachineID, call.SessionID)) // and a visitor's, whose tree
@@ -2326,7 +2328,7 @@ func (s *Service) pendingQuestions() []proto.Interaction {
 	s.questions.mu.Unlock()
 	// Prepared assistant approvals use the interaction queue so clarification
 	// can release the original tool without resolving the card.
-	for _, v := range s.fleet.activeCardViews() {
+	for _, v := range s.fleet.cards.Views() {
 		if v.HasPrepared() {
 			out = append(out, v.Ix())
 		}
@@ -2357,11 +2359,11 @@ func (s *Service) Action(ctx context.Context, a Action) (ActionResult, error) {
 	if mine, err := s.workAnswer(ctx, a.InteractionID, r); mine {
 		return ActionResult{OK: err == nil}, err
 	}
-	if card, ok := s.fleet.cardView(a.InteractionID); ok && card.HasPrepared() {
+	if card, ok := s.fleet.cards.View(a.InteractionID); ok && card.HasPrepared() {
 		if !r.Cancel {
 			s.ownerHeard(card.SessionID())
 		}
-		err := s.resolveAnswer(ctx, a.InteractionID, r, true, nil, nil)
+		err := s.resolveAnswerAt(ctx, a.InteractionID, r, true, nil, nil, nil)
 		return ActionResult{OK: err == nil}, err
 	}
 	s.questions.mu.Lock()
@@ -2375,10 +2377,10 @@ func (s *Service) Action(ctx context.Context, a Action) (ActionResult, error) {
 	if r.Cancel && (ix.Kind != proto.IxQuestion || !ix.CanCancel || !r.IsQuestionCancel()) {
 		return ActionResult{}, cardanswer.ErrInvalidQuestionCancel
 	}
-	if !editedAnswerAllowed(ix, r) {
-		return ActionResult{}, errInvalidEditedAnswer
+	if !cardanswer.EditedAnswerAllowed(ix, r, outboundtext.MaxMessageBytes) {
+		return ActionResult{}, cardanswer.ErrInvalidEditedAnswer
 	}
-	if err := validateSenderSelection(ix, r); err != nil {
+	if err := cardanswer.ValidateSenderSelection(ix, r); err != nil {
 		return ActionResult{}, err
 	}
 	if err := outboundvoice.ValidateVoiceGateResolution(ix, r, sourceFacts); err != nil {
@@ -2469,7 +2471,7 @@ func (s *Service) noticePrivate(ctx context.Context, slug, lead string) bool {
 		return s.privateSupervisor(ctx, slug)
 	}
 	machine, id := s.directionMachineNow(ctx, lead), lead
-	if d := s.directionOf(lead); d != nil && d.Outside != nil { // no conversation: its outside session's, main with none
+	if d := s.directions().Of(lead); d != nil && d.Outside != nil { // no conversation: its outside session's, main with none
 		if machine, id = d.Outside.MachineID, d.Outside.SessionID; id == "" {
 			return false
 		}

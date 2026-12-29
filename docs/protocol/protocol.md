@@ -483,7 +483,7 @@ approval. Older nodes keep their ordinary per-command confirmations. No approval
   - `health_items` only while the default manager names it in its hello: ordered health items and revisions (see "Health items"). Extension reports cannot enable it.
   - `navigation_tabs` only while the default manager names it in its `manager.hello` capabilities (an extension's report cannot add it): navigation's `tabs`, the pages pinned to a phone's tab bar (see "Navigation", #24479). Without it a client keeps its pins on the device.
   - `navigation_sidebar_visibility_v1` only while the default manager names it in its `manager.hello` capabilities (an extension's report cannot add it): atomic `PATCH /api/v1/navigation` (`omit_page` / `restore_page`) and `sidebar_omitted` on `GET` / `PUT /api/v1/navigation` (#28869).
-  - `navigation_sidebar_visibility_v2` only while the default manager names it in its `manager.hello` capabilities (an extension's report cannot add it): opt-in visibility for built-in sidebar pages (including the sidebar `settings` row) via `sidebar_enabled` on `GET` / `PUT /api/v1/navigation` and `enable_page` / `disable_page` on `PATCH /api/v1/navigation` (#44362). Without `sidebar_enabled` entries, all built-in pages stay hidden from the sidebar and More by default on both fresh and upgraded accounts while direct routes, quick search, and host Settings entry points stay reachable.
+  - `navigation_sidebar_visibility_v2` only while the default manager names it in its `manager.hello` capabilities (an extension's report cannot add it): opt-in visibility for all sidebar pages (built-in pages including the sidebar `settings` row, as well as `p:<extension>/<page>` extension pages) via `sidebar_enabled` on `GET` / `PUT /api/v1/navigation` and `enable_page` / `disable_page` on `PATCH /api/v1/navigation` (#44362). Without `sidebar_enabled` entries, all sidebar pages (built-in and extension) stay hidden from the sidebar and More by default on both fresh and upgraded accounts while direct routes, quick search, and host Settings entry points stay reachable.
   - `ui_placements_v1` when the Hub can route placement edits and the connected public layout owner supports them.
     The full-access WebSocket hello supplies `ui_placements_owner` even when the owner is away. The capability
     comes and goes with the owner: follow `features_changed` instead of keeping the hello's answer. Each connected
@@ -8580,10 +8580,54 @@ resume replays the stored frame unchanged, and non-resume catch-up rereads the s
 duplicates, pagination and reconnect converge on one server-assigned sequence and one epoch for every feed ID.
 `after_item_id` anchors a card to the turn or item that caused it; a card anchored to the turn's user item renders
 after the assistant reply of that turn and before the next user item (`U7-CAUSAL-PRECEDENCE`). Cards whose anchor is
-not in the loaded transcript window stay held until the page that contains it arrives (`U7-ANCHOR-RESOLUTION`);
-unanchored or legacy cards use the deterministic settled fallback (`U7-SETTLED-LIVENESS`). A card the hub writes to
-another conversation than the one its turn ran in, such as a task's "paused automatic retries" notice in the chat the
-task came from, carries no `turn_id` or `after_item_id`: that conversation has no row of the turn to wait for.
+not in the loaded transcript window stay held until the page that contains it arrives (`U7-ANCHOR-RESOLUTION`). Once
+no page can bring the anchor, the deterministic settled fallback applies (`U7-SETTLED-LIVENESS`).
+
+A card a conversation's own tool call writes, such as a plan, a dispatched task, a routed message, a view, a dashboard
+preview, a claimed draft or an owner result notice, is anchored to the message its turn answers. `turn_id` is the item
+that opened the turn and `after_item_id` is the owner's newest message in it. The hub sets both only when one read of
+the transcript shows a turn the owner started with that call still running. A scheduled, woken or supervised turn, a
+partial read and a read behind the call leave the card unanchored. A card the hub writes to another conversation than
+the one its turn ran in, such as a delegated task's card in the main conversation or a task's "paused automatic retries"
+notice in the chat the task came from, carries no `turn_id` or `after_item_id`: that conversation has no row of the turn
+to wait for.
+
+#### Exchanges
+
+A card without `after_item_id`, stamped or legacy, is placed by its time alone and is never held for a settled turn. It
+goes to the end of the exchange that was open at its time, above the next one.
+
+An exchange opens at:
+
+- a user or automated message;
+- any `wake: true` item, including a wake that arrives inside an owner's still-unanswered turn (even if a client keeps
+  that turn visually grouped as one block, the wake opens an exchange for feed placement);
+- a server background fold (`kind: "fold"`, `fold.scope: "background"`), which is an exchange of its own and closes the
+  exchange before it;
+- the first work after an exchange boundary: a `recap`, a `model_switch`, a server background fold, or a compaction that
+  ends the exchange above it; and
+- the first row of a complete transcript (`has_more` is false), whatever it is.
+
+Work is every row that is neither a boundary nor a late record. An error notice, a refusal (`model_refusal`) or an
+interruption is work even when it is all there is of the exchange: the exchange opens at its time, and work that follows
+it stays in that exchange, also where a client draws the notice below that work.
+
+A late record belongs to earlier work wherever it lands: a `tool_result` or an `image` with a `tool_use_id` belongs to
+its call, and a `turn_duration` record to its turn. It is neither work nor a boundary. It never splits an exchange, never
+counts as the first work after a boundary or as the first row of a transcript, and does not change what a later
+compaction ends. A result with `wake: true` is a wake and opens an exchange. Where a client draws a result under its call,
+the call's row stays in the exchange of the call.
+
+A standalone compaction (trigger `manual` or `idle`, an idle compaction note, or the `/compact` command notice) ends the
+exchange above it so the work after it starts a new exchange. An automatic compaction inside ongoing work that the
+loaded window already shows does not split that exchange; when a compaction has no shown work above it (for example, a
+window opening with a compaction), it stands alone and ends before the work below it.
+
+While `has_more` says an earlier page exists, a card older than the oldest loaded item waits for that page and is not
+drawn at the window's edge. That holds for a card whose anchor is missing too, even after a failed turn. A window that
+opens inside an exchange does not show when that exchange began, so its first row bounds nothing until the earlier page
+arrives unless that row itself opens an exchange (a message, a wake or a server background fold).
+`spec/fixtures/chat-timeline/time_placement.json` pins these places for Web, Apple and HarmonyOS.
 
 #### Clear floor and branch rewind for the feed
 
@@ -9988,9 +10032,9 @@ every device of theirs follows it.
   and keeps only the fields it knows, so a field inside it would be dropped by the next reorder anywhere. An app that kept pins
   of its own while the hub had no `navigation_tabs` PUTs them once the hub has it and the answer has none.
 - `sidebar_omitted` (`navigation_sidebar_visibility_v1`) and `sidebar_enabled` (`navigation_sidebar_visibility_v2`, #44362) are stored independently from `pages` under `navigation.sidebar_omitted` and `navigation.sidebar_enabled`, so legacy `PUT /api/v1/navigation` writes of `pages` never overwrite visibility choices.
-  - Under `navigation_sidebar_visibility_v2`, **all built-in sidebar pages — including the sidebar `settings` row — are hidden from the sidebar and More by default** on both fresh and upgraded accounts. A built-in page is shown in the sidebar / More only when explicitly listed in `sidebar_enabled` (and not listed in `sidebar_omitted`). Extension pages (`p:<extension>/<page>`) remain shown by default unless listed in `sidebar_omitted`.
+  - Under `navigation_sidebar_visibility_v2`, **all sidebar pages — built-in pages (including the sidebar `settings` row) and extension pages (`p:<extension>/<page>`) — are hidden from the sidebar and More by default** on both fresh and upgraded accounts. Any sidebar page is shown in the sidebar / More only when explicitly listed in `sidebar_enabled` (and not listed in `sidebar_omitted`).
   - `PATCH /api/v1/navigation` accepts `{"op":"enable_page"|"disable_page","page":"<key>"}` (updating `sidebar_enabled`) and `{"op":"omit_page"|"restore_page","page":"<key>"}` (updating `sidebar_omitted`). Canonical aliases (`knowledge` -> `kb`, `schedules` -> `routines`) are normalized on both read and write. `settings` is accepted as an ordinary page key on both fields; clients must keep Settings reachable outside the sidebar (assistant switcher menu, `⌘,` / `⌘K`, mobile tab bar).
-  - Resetting visibility writes `PUT /api/v1/navigation {"sidebar_enabled": [], "sidebar_omitted": []}` (or omits unchanged fields), returning to all built-in pages hidden and extension pages shown. Shared cross-client contract fixtures live in `spec/fixtures/navigation/sidebar-default-hidden.json` and `spec/fixtures/ui-placements/behavior.json`.
+  - Resetting visibility writes `PUT /api/v1/navigation {"sidebar_enabled": [], "sidebar_omitted": []}` (or omits unchanged fields), returning to all sidebar pages (built-in and extension) hidden. Shared cross-client contract fixtures live in `spec/fixtures/navigation/sidebar-default-hidden.json` and `spec/fixtures/ui-placements/behavior.json`.
 - While the Manager serves Personal To-dos, the split sidebar uses `personal-todos`. Earlier Android drawers and
   organizers used `todos` for that same shortcut (#48633). Navigation reads and pushes carry both spellings for a
   saved opt-in or omission. An omission wins. A visibility PATCH edits both in one operation, so disabling the
@@ -10722,6 +10766,11 @@ per-turn fallback** — while `text` always keeps the transcript's words so clie
    Only display names leave the node; `openId` and `messageId` are never forwarded.
 2. **Wrapper parsing fallback (`server/internal/transcript/botmux.go`)**: used whenever `GET /api/sessions/:id/turns` returns `404` (older botmux) or a
    specific turn has no structured record (e.g., turns recorded before a botmux upgrade). Cases for both layers live in `spec/fixtures/botmux/cases.json`.
+
+A Cursor session's user lines get the wrapper layer only, once Cursor's own `<user_query>` envelope is off. Its transcript records no tool results, so
+nothing confirms a `botmux send`: those calls carry no `botmux`.
+Once botmux takes up a conversation that was read as stored history, its `history` is another one. The node pushes an empty batch with `from_seq` equal to `to_seq`,
+so a client that has it open reads its latest page again, now with the senders. The web app keeps the older lines it had loaded, without senders, until the page is reloaded.
 
 ```json
 {"role":"user","kind":"text","text":"<botmux_reminder>…</botmux_reminder>\n\n<user_message>\nship it\n</user_message>\n\n<sender … />",
