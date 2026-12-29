@@ -298,6 +298,9 @@ func readFetchPart(fetch fetchPartStream, uid imap.UID, index int, dst io.Writer
 				got = item.UID
 			case imapclient.FetchItemDataBodySection:
 				if got != 0 && got != uid {
+					if item.Literal != nil {
+						_, _ = io.Copy(io.Discard, item.Literal)
+					}
 					continue
 				}
 				if sawBody || item.Literal == nil {
