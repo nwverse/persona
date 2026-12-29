@@ -9,7 +9,10 @@ import (
 )
 
 // Match is the one open task an item's links or numbers name, by the address that named it.
-type Match struct{ TodoID, URL, Kind string }
+type Match struct{ todoID, url, kind string }
+
+// Named are the task, the address that named it and the kind of that address.
+func (m Match) Named() (todoID, url, kind string) { return m.todoID, m.url, m.kind }
 
 // RepoNumber is a repository's number an item names (owner/repo#N), with the address it came from when one is known.
 type RepoNumber struct{ repoNum, url, kind string }
@@ -42,14 +45,14 @@ func ByLink(urls []string, table map[string][]string, kind string) (m Match, fou
 	for _, u := range urls {
 		for _, id := range table[u] {
 			if _, ok := matches[id]; !ok {
-				matches[id] = Match{TodoID: id, URL: u, Kind: kind}
+				matches[id] = Match{todoID: id, url: u, kind: kind}
 			}
 		}
 	}
 	m, found, ambiguous = only(matches)
 	if found && kind == "link" {
-		if _, of, ok := taskapp.NormalizeTaskLinkURL(m.URL); ok {
-			m.Kind = of
+		if _, of, ok := taskapp.NormalizeTaskLinkURL(m.url); ok {
+			m.kind = of
 		}
 	}
 	return m, found, ambiguous
@@ -77,7 +80,7 @@ func ByNumber(numbers []RepoNumber, table map[string][]string, kind string) (m M
 		}
 		for _, id := range table[n.repoNum] {
 			if _, ok := matches[id]; !ok {
-				matches[id] = Match{TodoID: id, URL: n.url, Kind: n.kind}
+				matches[id] = Match{todoID: id, url: n.url, kind: n.kind}
 			}
 		}
 	}

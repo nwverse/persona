@@ -387,14 +387,19 @@ func (idx *inboxForwardTodoIndex) match(it inboxlink.Subject) (todoForwardMatch,
 	return idx.matchJudge(it)
 }
 
+func (idx *inboxForwardTodoIndex) named(m inboxlink.Match) todoForwardMatch {
+	id, url, kind := m.Named()
+	return todoForwardMatch{todo: idx.open[id], canonicalURL: url, matchKind: kind}
+}
+
 func (idx *inboxForwardTodoIndex) matchCandidates(urls []string, table map[string][]string, kind string) (todoForwardMatch, bool, bool) {
 	m, found, ambiguous := inboxlink.ByLink(urls, table, kind)
-	return todoForwardMatch{todo: idx.open[m.TodoID], canonicalURL: m.URL, matchKind: m.Kind}, found, ambiguous
+	return idx.named(m), found, ambiguous
 }
 
 func (idx *inboxForwardTodoIndex) matchRepoNumCandidates(numbers []inboxlink.RepoNumber, table map[string][]string, kind string) (todoForwardMatch, bool, bool) {
 	m, found, ambiguous := inboxlink.ByNumber(numbers, table, kind)
-	return todoForwardMatch{todo: idx.open[m.TodoID], canonicalURL: m.URL, matchKind: m.Kind}, found, ambiguous
+	return idx.named(m), found, ambiguous
 }
 
 func inboxTodoForwardKey(itemID, todoID string) string {
