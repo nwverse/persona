@@ -553,11 +553,7 @@ func (a *app) undoDispositionLocked(h *ledger.Holder, id string) (string, error)
 			kept = append(kept, v)
 		}
 		e.Verdicts = kept
-		if written, ok := op.Disposition.LedgerRefWrites[cid]; ok && e.LedgerRef == written {
-			if previous, ok := op.Disposition.LedgerRefs[cid]; ok {
-				e.LedgerRef = previous
-			}
-		}
+		e.LedgerRef = ledger.RestoredDispositionRef(op.Disposition, cid, e.LedgerRef)
 		if !hadFast && pendingDay != "" {
 			entry.SetFastHot(e, pendingDay)
 		}

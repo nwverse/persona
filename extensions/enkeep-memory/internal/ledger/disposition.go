@@ -185,6 +185,20 @@ func resolveReplayEvidence(st *store.State, id, rel string) (replayEvidence, err
 	return replayEvidence{entry: e, ev: &ev, quote: quote, rel: rel, day: day}, nil
 }
 
+// RestoredDispositionRef applies the same conditional LedgerRef restoration as
+// the correction registration layer. Current values changed outside the batch win.
+func RestoredDispositionRef(d *DispositionState, cid, current string) string {
+	if d == nil {
+		return current
+	}
+	if written, ok := d.LedgerRefWrites[cid]; ok && current == written {
+		if previous, ok := d.LedgerRefs[cid]; ok {
+			return previous
+		}
+	}
+	return current
+}
+
 func dispositionSet(values []string) map[string]struct{} {
 	out := make(map[string]struct{}, len(values))
 	for _, value := range values {
@@ -300,8 +314,9 @@ func (s *State) UndoDisposition(id, at string, st *store.State) ([]string, error
 			}
 			item.targetRuleID = obj.ID
 			item.storedID = id.id
-			if ref := strings.TrimSpace(item.entry.LedgerRef); ref != "" {
-				if target := futureRule(ref); target != nil && target.Status != StatusRetired && target.MergedInto == "" {
+			effectiveRef := RestoredDispositionRef(op.Disposition, item.entry.ID, item.entry.LedgerRef)
+			if effectiveRef != "" {
+				if target := futureRule(effectiveRef); target != nil && target.Status != StatusRetired && target.MergedInto == "" {
 					item.targetRuleID = target.ID
 				}
 			}

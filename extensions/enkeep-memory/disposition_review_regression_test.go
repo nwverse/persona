@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -152,5 +153,74 @@ func TestRunLedgerMapRefusesToOverwriteConcurrentDisposition(t *testing.T) {
 	}
 	if got := a.ledgerSnapshot().Rules[r.ID]; got.ConfirmedBy != ledger.ConfirmedBySupervisor {
 		t.Fatalf("concurrent disposition was lost: %+v", got)
+	}
+}
+
+func TestDispositionUndoReplayUsesRestoredRef(t *testing.T) {
+	for _, mode := range []string{"original-r1", "original-empty", "external-r3"} {
+		t.Run(mode, func(t *testing.T) {
+			r1, r2, r3 := dispRule("rule-r1", ledger.StatusActive), dispRule("rule-r2", ledger.StatusActive), dispRule("rule-r3", ledger.StatusActive)
+			e := dispEntry("entry-a", "2026-12-28")
+			original := r1.ID
+			if mode == "original-empty" {
+				original = ""
+			}
+			e.LedgerRef = original
+			a, st := newDispositionApp(t, map[string]*entry.Entry{e.ID: e}, r1, r2, r3)
+			before := a.ledgerSnapshot().Clone().Rules
+			d := dispositionDecision{Action: "harden", RuleID: r2.ID, CorrectionIDs: []string{e.ID},
+				ExpectedRevision: dispRev(a.ledgerSnapshot().Rules[r2.ID].Revision)}
+			if original == r1.ID {
+				d.DropIDs = []string{r1.ID}
+			}
+			out, err := callDecide(a, d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			currentTarget := r2.ID
+			if mode == "external-r3" {
+				st.MutateEntry(e.ID).LedgerRef = r3.ID
+				currentTarget = r3.ID
+			}
+			day := "2026-12-29"
+			st.MutateEntry(e.ID).Evidence = append(st.S.Entries[e.ID].Evidence, entry.Evidence{
+				Ref: "chats/synth-day-two", Day: day, Who: entry.WhoSelf, Role: "user", Quote: "Synthetic day-two quote"})
+			st.MutateEntry(e.ID).Last = day
+			if err := a.ledgerHolder().Update(func(ls *ledger.State) (bool, error) {
+				ledger.AccountEntryToRuleWithPolicy(ls, st.S, st.S.Entries[e.ID], "reinforce", day, ledger.DefaultPolicy(), currentTarget)
+				return true, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			want := ledger.NewState()
+			want.Rules = map[string]*ledger.LedgerRule{}
+			for id, rule := range before {
+				want.Rules[id] = rule
+			}
+			wantTarget := r1.ID
+			if mode == "original-empty" {
+				wantTarget = r2.ID
+			} else if mode == "external-r3" {
+				wantTarget = r3.ID
+			}
+			ledger.AccountEntryToRuleWithPolicy(want, st.S, st.S.Entries[e.ID], "reinforce", day, ledger.DefaultPolicy(), wantTarget)
+			if err := callUndo(a, out["op_id"].(string)); err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range []string{r1.ID, r2.ID, r3.ID} {
+				got, expected := a.ledgerSnapshot().Rules[id], want.Rules[id]
+				if !reflect.DeepEqual(got.EvidenceIDs, expected.EvidenceIDs) ||
+					!reflect.DeepEqual(got.DistinctDays, expected.DistinctDays) || got.EvidenceCount != expected.EvidenceCount {
+					t.Fatalf("%s rule %s evidence=%v want=%v days=%v/%v count=%d/%d", mode, id,
+						got.EvidenceIDs, expected.EvidenceIDs, got.DistinctDays, expected.DistinctDays,
+						got.EvidenceCount, expected.EvidenceCount)
+				}
+			}
+			if got := st.S.Entries[e.ID].LedgerRef; got != original && mode != "external-r3" {
+				t.Fatalf("restored ref=%q want %q", got, original)
+			} else if mode == "external-r3" && got != r3.ID {
+				t.Fatalf("external ref was overwritten: %q", got)
+			}
+		})
 	}
 }
