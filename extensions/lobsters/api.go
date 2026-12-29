@@ -571,27 +571,45 @@ func canOpenHeaderQuote(s string, pos, start int) bool {
 	}
 }
 
-// hasSpacedHTTPHeaderPrefix reports whether s[pos:] begins a header line whose
-// colon is followed by whitespace or end-of-line (e.g. "Host: example.com",
-// "X-Keep: ok", or "Empty:").
-func hasSpacedHTTPHeaderPrefix(s string, pos int) bool {
-	if pos >= len(s) {
+func isHTTPHeaderNameByte(b byte) bool {
+	if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+		return true
+	}
+	switch b {
+	case '-', '_', '.', '!', '#', '$', '%', '&', '*', '+', '^', '`', '|', '~':
+		return true
+	default:
 		return false
+	}
+}
+
+// scanHTTPHeaderNameColon scans an RFC 9110 HTTP header field name starting at
+// pos (beginning with an ASCII letter or '_') and returns the index of the
+// terminating ':', or -1 if s[pos:] does not begin with a valid header name.
+func scanHTTPHeaderNameColon(s string, pos int) int {
+	if pos >= len(s) {
+		return -1
 	}
 	c := s[pos]
-	if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
-		return false
+	if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') {
+		return -1
 	}
 	k := pos + 1
-	for k < len(s) {
-		b := s[k]
-		if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' {
-			k++
-			continue
-		}
-		break
+	for k < len(s) && isHTTPHeaderNameByte(s[k]) {
+		k++
 	}
 	if k >= len(s) || s[k] != ':' {
+		return -1
+	}
+	return k
+}
+
+// hasSpacedHTTPHeaderPrefix reports whether s[pos:] begins a header line whose
+// colon is followed by whitespace or end-of-line (e.g. "Host: example.com",
+// "X_Request_ID: abc123", or "Empty:").
+func hasSpacedHTTPHeaderPrefix(s string, pos int) bool {
+	k := scanHTTPHeaderNameColon(s, pos)
+	if k < 0 {
 		return false
 	}
 	return k+1 == len(s) || s[k+1] == ' ' || s[k+1] == '\t' || s[k+1] == '\r' || s[k+1] == '\n'
@@ -600,7 +618,8 @@ func hasSpacedHTTPHeaderPrefix(s string, pos int) bool {
 // hasUnmatchedClosingQuoteAhead scans line-by-line from pos (stopping before a
 // blank line, auth header, or spaced HTTP header) to detect whether openQuote
 // has an unmatched closing quote on the current line or a subsequent
-// continuation line (for example "user:secret_tok_99\n\"").
+// continuation line (for example "user:secret_tok_99\n\""). Embedded word
+// apostrophes (e.g. "don't") are ignored when openQuote is '\”.
 func hasUnmatchedClosingQuoteAhead(s string, pos int, openQuote byte) bool {
 	for lineStart := pos; lineStart < len(s); {
 		if s[lineStart] == '\r' || s[lineStart] == '\n' {
@@ -622,6 +641,9 @@ func hasUnmatchedClosingQuoteAhead(s string, pos int, openQuote byte) bool {
 				continue
 			}
 			if s[j] == openQuote {
+				if openQuote == '\'' && j > lineStart && j+1 < len(s) && isASCIIWordByte(s[j-1]) && isASCIIWordByte(s[j+1]) {
+					continue
+				}
 				quotes++
 			}
 		}
@@ -642,8 +664,8 @@ func hasUnmatchedClosingQuoteAhead(s string, pos int, openQuote byte) bool {
 }
 
 // looksLikeHTTPHeaderLine reports whether s[pos:] begins an independent HTTP
-// header or labeled diagnostic line (such as "X-Keep: ok", compact
-// "Host:example.com", or a quoted auth header marker) rather than a
+// header or labeled diagnostic line (such as "X-Keep: ok", "X_Request_ID: abc",
+// compact "Host:example.com", or a quoted auth header marker) rather than a
 // continuation of an unclosed quoted auth value.
 func looksLikeHTTPHeaderLine(s string, pos int, openQuote byte) bool {
 	if pos >= len(s) {
@@ -652,20 +674,8 @@ func looksLikeHTTPHeaderLine(s string, pos int, openQuote byte) bool {
 	if startsAuthHeaderAt(s, pos) {
 		return true
 	}
-	c := s[pos]
-	if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
-		return false
-	}
-	k := pos + 1
-	for k < len(s) {
-		b := s[k]
-		if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' {
-			k++
-			continue
-		}
-		break
-	}
-	if k >= len(s) || s[k] != ':' {
+	k := scanHTTPHeaderNameColon(s, pos)
+	if k < 0 {
 		return false
 	}
 	if k+1 == len(s) || s[k+1] == ' ' || s[k+1] == '\t' || s[k+1] == '\r' || s[k+1] == '\n' {

@@ -911,6 +911,18 @@ func TestRedactNetworkErrorCompositeAndEscapedJSON(t *testing.T) {
 			mustKeep: []string{"Authorization: [REDACTED]\r\nHost:example.com\r\nX-Note: \"later"},
 		},
 		{
+			name:     "unclosed single-quoted auth followed by compact headers containing apostrophe preserves headers",
+			in:       "Authorization: Bearer 'unfinished\r\nHost:example.com\r\nX-Note:don't retry\r\nX-Keep: ok",
+			forbid:   []string{"unfinished"},
+			mustKeep: []string{"Authorization: [REDACTED]\r\nHost:example.com\r\nX-Note:don't retry\r\nX-Keep: ok"},
+		},
+		{
+			name:     "unclosed quoted auth followed by underscore HTTP field name preserves header",
+			in:       "Authorization: Bearer \"unfinished\r\nX_Request_ID: abc123\r\nX_Trace_ID:trace-9",
+			forbid:   []string{"unfinished"},
+			mustKeep: []string{"Authorization: [REDACTED]\r\nX_Request_ID: abc123\r\nX_Trace_ID:trace-9"},
+		},
+		{
 			name:     "multiline quoted auth containing URL scheme on continuation line stays redacted",
 			in:       "Authorization: Bearer \"prefix_tok\nhttps://internal.secret/path\"\r\nHost:example.com",
 			forbid:   []string{"prefix_tok", "internal.secret"},
