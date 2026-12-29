@@ -1168,7 +1168,7 @@ final class AppModel {
             initialUnreadable = false
         }
         #endif
-        let initialHubGroup = hubSelectionDefaults.pref(.hubGroup)
+        let initialHubGroup = hubSelectionDefaults.pref(.hubGroup) ?? ""
         hubPairing = HubPairingCoordinator(
             registry: initialRegistry,
             hubGroup: initialHubGroup,
