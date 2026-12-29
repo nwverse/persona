@@ -297,12 +297,12 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 			if t.Reason == db.TurnResumeLastTry {
 				previous-- // the refused first dispatch left no prompt
 			}
-			return transcript.AssessClaimedContinuation(items, t.ClientMsgID, int(t.CheckpointSeq), t.OwnerTextHash, transcript.AutoResumeClientIDPrefix+t.ClaimToken, cause, previous)
+			return transcript.AssessClaimedContinuation(items, t.ClientMsgID, int(t.CheckpointSeq), t.OwnerTextHash, transcript.AutoResumeClientIDPrefix+t.ClaimToken, cause, previous, t.CreatedAt)
 		}
 		// An ordinary missing-reply prompt before restart belongs to the
 		// same owner input. System turns require a fresh opening.
 		settled := !transcript.IsSystemTurnID(t.ClientMsgID)
-		return transcript.AssessTurnResumeWithCause(items, t.ClientMsgID, t.OwnerTextHash, cause, settled)
+		return transcript.AssessTurnResumeWithCause(items, t.ClientMsgID, t.OwnerTextHash, cause, settled, t.CreatedAt)
 	}
 	boundary, reason := assess(pageItems)
 	if reason == transcript.TurnResumeNoOwner && len(t.OwnerTextHash) == 32 && c.hydrateTruncatedUserItems(ctx, active.MachineID, active.SessionID, pageItems, !transcript.IsSystemTurnID(t.ClientMsgID)) {
