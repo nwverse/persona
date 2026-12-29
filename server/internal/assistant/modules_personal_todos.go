@@ -34,6 +34,17 @@ func (p personalTodoPort) load(ctx context.Context) error {
 	return nil
 }
 
+// ListRevision returns a cheap validator for owner-scoped personal to-do lists without hydrating rows.
+// Extension reads return ("", false) so HideFromExtensions verdicts and fail-closed store checks stay live.
+func (p personalTodoPort) ListRevision(ctx context.Context) (string, bool) {
+	if modapi.PersonalTodoExtensionScope(ctx) || !p.s.todosLoaded() {
+		return "", false
+	}
+	rev := p.s.revision.ListRevision()
+	cfg, _ := p.s.settingsLastGood(ctx)
+	return taskapp.PersonalTodoListRevision(p.s.revision.Instance(), rev.Rows(), rev.Categories(), p.s.todos.gen.Load(), p.s.viewBook.Gen(), cfg.Timezone, todoReadMetadataOf(cfg).SettingsRevision), true
+}
+
 func (p personalTodoPort) List(ctx context.Context) ([]modapi.PersonalTodo, error) {
 	if err := p.load(ctx); err != nil {
 		return nil, err
@@ -207,8 +218,11 @@ func (p personalTodoPort) projectOne(ctx context.Context, t Todo, snapshot map[s
 }
 
 func personalTodoItem(t Todo) modapi.PersonalTodo {
-	return modapi.PersonalTodo{ID: modapi.PersonalTodoID(t.ID), StateRevision: t.StateRevision, Title: t.Title, Notes: t.Notes, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt, DoneAt: modapi.PersonalTodoTimeOf(t.DoneAt), DueAt: modapi.PersonalTodoTimeOf(t.DueAt), DueDate: t.DueDate, RemindAt: modapi.PersonalTodoTimeOf(t.RemindAt),
-		RemindedAt: modapi.PersonalTodoTimeOf(t.RemindedAt), Priority: t.Priority, SomedayUntil: modapi.PersonalTodoTimeOf(t.SomedayUntil), RestoredAt: modapi.PersonalTodoTimeOf(t.RestoredAt)}
+	// Formatting derives cancelled_at/reason and keeps the legacy wire's done_by value for a
+	// cancelled row, exactly as GET /api/v1/todos did for the same ledger row.
+	view := formatOwnedTodo(t)
+	return modapi.PersonalTodo{ID: modapi.PersonalTodoID(view.ID), StateRevision: view.StateRevision, Title: view.Title, Notes: view.Notes, CreatedAt: view.CreatedAt, UpdatedAt: view.UpdatedAt, DoneAt: modapi.PersonalTodoTimeOf(view.DoneAt), DoneBy: view.DoneBy, DoneReason: view.DoneReason, CancelledAt: modapi.PersonalTodoTimeOf(view.CancelledAt), CancelledReason: view.CancelledReason, ReopenedAt: modapi.PersonalTodoTimeOf(view.ReopenedAt), Project: view.Project, DueAt: modapi.PersonalTodoTimeOf(view.DueAt), DueDate: view.DueDate, RemindAt: modapi.PersonalTodoTimeOf(view.RemindAt),
+		RemindedAt: modapi.PersonalTodoTimeOf(view.RemindedAt), Priority: view.Priority, SomedayUntil: modapi.PersonalTodoTimeOf(view.SomedayUntil), RestoredAt: modapi.PersonalTodoTimeOf(view.RestoredAt)}
 }
 
 func personalTodoPlan(plan modapi.PersonalTodoPlan, e *db.TodoEdit) error {

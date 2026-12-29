@@ -705,6 +705,17 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       managed("module/personal-todos/page", "settings-labs.personal_todos_module_title",
         { category: "integrations", integrationSub: "builtin_module:personal-todos" }, "source_manager"),
     ] },
+    {
+      ...items("core/navigation.page-pin", "core/navigation.pin-to-sidebar"),
+      migratedHosts: [
+        "web/src/views/PinPageButton.tsx",
+        "web/src/views/assistant/Routines.tsx",
+        "web/src/views/knowledge/KBList.tsx",
+        "web/src/views/inbox/Inbox.tsx",
+        "web/src/views/tasks/TasksBasicPage.tsx",
+        "web/src/views/Machines.tsx",
+      ],
+    },
   ],
   "overview.cards-and-sections": [
     { id: "core/overview.cards-and-sections", kind: "ordered_items", access: "editable", owner: "navigation", field: "overview", entries: [
@@ -887,7 +898,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/tasks.story-reported-claim", "core/tasks.story-summary-change", "core/tasks.story-scene-change",
         "core/tasks.story-event-evidence", "core/tasks.story-history-events",
         "core/tasks.story-origin-event", "core/tasks.story-prior-decisions", "core/tasks.story-journey-body",
-        "core/tasks.story-scene-journey", "core/tasks.story-shared-journey"),
+        "core/tasks.story-scene-journey", "core/tasks.story-shared-journey", "core/tasks.agent-steps"),
       migratedHosts: [
         "web/src/views/tasks/TaskDetailView.tsx",
         "web/src/views/tasks/TaskStoryDiagram.tsx",

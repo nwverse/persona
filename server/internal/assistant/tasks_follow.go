@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
+	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -206,19 +207,16 @@ func (s *Service) taskWorking(ctx context.Context, mid, sid string, row startRow
 func (s *Service) taskWorks(ctx context.Context, t Todo, nativeLoop, keepReportedWait bool, recoveredEndAt time.Time, reserved ...time.Time) {
 	keepAuto := !recoveredEndAt.IsZero()
 	if !keepAuto {
+		mid, sid := codereview.TurnStartSourceFrom(ctx)
+		if !todolist.StartTodoWork(ctx, s.store(), t.ID, mid, sid, s.canonical, func(e error) bool { return errors.Is(e, db.ErrTodoAgentNotLinked) }, s.logf) {
+			return
+		}
 		_ = s.reopenTodo(ctx, t.ID) // #28527 a new turn leaves user_check; no-op otherwise
 		// A new turn means the terminal/session may have been reopened: lift any terminal goal-sync
 		// suppression so the next wait sync can probe the restored session instead of staying muted.
 		for _, a := range t.Agents {
 			if a.SessionID != "" {
 				s.goalSync.terminal.Clear(ctx, s.store(), s.logf, codexgoal.Key(s.canonical(a.MachineID), a.SessionID))
-			}
-		}
-		if st, ok := s.store().(interface {
-			StartTodoWork(context.Context, string) error
-		}); ok {
-			if err := st.StartTodoWork(ctx, t.ID); err != nil {
-				s.logf("task %s: record Agent work: %v", t.ID, err)
 			}
 		}
 	}

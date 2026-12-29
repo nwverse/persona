@@ -74,19 +74,9 @@ type Manifest struct {
 	Permissions   *Permissions `json:"permissions,omitempty"`
 	// Command-line programs the hub installs into the extension's own directory and puts first on its PATH (docs
 	// "Command-line programs (tools)", #4507). Installing them is a permission. Hubs before them refuse the manifest.
-	Tools []ToolSpec `json:"tools,omitempty"`
-	Auth  *AuthSpec  `json:"auth,omitempty"`
-	// Configured host CLI integrations the program may use through a bounded, read-only typed RPC. IDs never name an
-	// executable; writes and arbitrary command lines are not part of this contract.
-	HostIntegrations []HostIntegrationSpec `json:"host_integrations,omitempty"`
-	Upgrade          *UpgradeSpec          `json:"upgrade,omitempty"`
-}
-
-// HostIntegrationSpec: A configured CLI integration, selected by a closed ID rather than by an extension-provided
-// executable.
-type HostIntegrationSpec struct {
-	ID      string `json:"id"`
-	Version string `json:"version"`
+	Tools   []ToolSpec   `json:"tools,omitempty"`
+	Auth    *AuthSpec    `json:"auth,omitempty"`
+	Upgrade *UpgradeSpec `json:"upgrade,omitempty"`
 }
 
 // ToolSpec: one command-line program. Exactly one of archive and npm.
@@ -7092,6 +7082,8 @@ type ConnectorAction struct {
 	// "markdown": the card draws the text as Markdown, strictly (a link shows its address, a picture never loads). Empty
 	// or any other value: the text as written.
 	Format string `json:"format,omitempty"`
+	// Optional canonical outbound message preview for the approval card.
+	Preview *ApprovalMessagePreview `json:"preview,omitempty"`
 }
 
 // ConnectorDescribeResult: actions.describe: the card's action and its full content. No network; an error refuses the
@@ -7099,9 +7091,69 @@ type ConnectorAction struct {
 type ConnectorDescribeResult struct {
 	Action  ConnectorAction `json:"action"`
 	Summary string          `json:"summary"`
+	// Optional canonical outbound message preview for the approval card.
+	Preview *ApprovalMessagePreview `json:"preview,omitempty"`
 	// Optional short-lived single-use credential returned only when approval_protocol was negotiated and the extension's
 	// own guard checks passed. Ignored unless the hub also authorizes guarded auto-confirm for this call.
 	AutoConfirm *ConnectorAutoConfirm `json:"auto_confirm,omitempty"`
+}
+
+// ApprovalMessagePreview: canonical preview of the message an outward write sends; all fields are optional and an
+// older hub ignores them.
+type ApprovalMessagePreview struct {
+	Channel   string `json:"channel,omitempty"`
+	Operation string `json:"operation,omitempty"`
+	// Resolved chat, group or DM name when available.
+	TargetName   string                    `json:"target_name,omitempty"`
+	TargetID     ApprovalMessageTargetID   `json:"target_id,omitempty"`
+	TargetKind   ApprovalMessageTargetKind `json:"target_kind,omitempty"`
+	Subject      string                    `json:"subject,omitempty"`
+	ReplyTo      string                    `json:"reply_to,omitempty"`
+	ReplyPreview string                    `json:"reply_preview,omitempty"`
+	Mentions     []string                  `json:"mentions,omitempty"`
+	// Attachment names when present.
+	Attachments    []string `json:"attachments,omitempty"`
+	SenderKey      string   `json:"sender_key,omitempty"`
+	SenderLabel    string   `json:"sender_label,omitempty"`
+	SenderIdentity string   `json:"sender_identity,omitempty"`
+	BodyFormat     string   `json:"body_format,omitempty"`
+	// Message body preserving newlines.
+	Body       string `json:"body,omitempty"`
+	BodySha256 string `json:"body_sha256,omitempty"`
+	Editable   bool   `json:"editable,omitempty"`
+	// True only if body exceeded the transport cap.
+	Truncated        bool   `json:"truncated,omitempty"`
+	TruncationReason string `json:"truncation_reason,omitempty"`
+	OriginalRunes    int    `json:"original_runes,omitempty"`
+}
+
+// ApprovalMessageTargetID: the chat an outward approval message goes to: a conversation_id or a receive_id.
+type ApprovalMessageTargetID string
+
+// String returns the ID as it is on the wire.
+func (v ApprovalMessageTargetID) String() string { return string(v) }
+
+// ApprovalMessageTargetKind: what kind of chat an outward approval message goes to. Empty or unrecognized values
+// decode as unknown and never reject the whole preview.
+// A value this side does not know keeps its raw string and is not Valid.
+type ApprovalMessageTargetKind string
+
+const (
+	ApprovalMessageTargetKindGroup ApprovalMessageTargetKind = "group"
+	ApprovalMessageTargetKindDm    ApprovalMessageTargetKind = "dm"
+	ApprovalMessageTargetKindTopic ApprovalMessageTargetKind = "topic"
+)
+
+// ApprovalMessageTargetKinds are the values of ApprovalMessageTargetKind, in order.
+var ApprovalMessageTargetKinds = []ApprovalMessageTargetKind{ApprovalMessageTargetKindGroup, ApprovalMessageTargetKindDm, ApprovalMessageTargetKindTopic}
+
+// Valid reports whether v is one of ApprovalMessageTargetKinds.
+func (v ApprovalMessageTargetKind) Valid() bool {
+	switch v {
+	case ApprovalMessageTargetKindGroup, ApprovalMessageTargetKindDm, ApprovalMessageTargetKindTopic:
+		return true
+	}
+	return false
 }
 
 // ConnectorDoParams: actions.do, only once the hub's gate let the write through: the very args of the card, and the
@@ -8823,6 +8875,8 @@ type ChannelSendParams struct {
 	Kind         string `json:"kind"`
 	// The owner's message it answers (ChannelMessage.id).
 	ReplyTo string `json:"reply_to,omitempty"`
+	// Experimental. This answer reports progress while the conversation still supervises open work.
+	WorkPending bool `json:"work_pending,omitempty"`
 	// Pictures to send after text, in order, to a channel with capabilities.images_out only: JPEG or PNG of at most 3 MB
 	// each. text may then be empty. They belong to this ref: sent once with it, like the text.
 	Images []ChannelBlob `json:"images,omitempty"`
@@ -8843,6 +8897,9 @@ type ChannelAsk struct {
 // ChannelSendResult: channel.send's answer: the chat app's id of what was sent, for channel.edit.
 type ChannelSendResult struct {
 	MessageID string `json:"message_id,omitempty"`
+	// Experimental. Return this opaque, account-scoped receipt for a pending answer to opt into a receipt-only
+	// channel.edit. Reuse it for retries and split pieces of the same reply.
+	WorkReceipt string `json:"work_receipt,omitempty"`
 }
 
 // ChannelPressStatus: what became of a press. answered: it counted. processing: it was taken and its result is not
@@ -8908,13 +8965,15 @@ type ChannelTypingParams struct {
 	On           bool   `json:"on"`
 }
 
-// ChannelEditParams: channel.edit (capabilities.progress, or capabilities.asks buttons): replace the text of a
-// message sent before. On a message sent with ask it also removes the buttons: the question is over and text says how
-// it ended.
+// ChannelEditParams: channel.edit replaces the text of a previous message (progress or asks buttons) and removes any
+// question buttons. A program that issued a work receipt also accepts a receipt-only edit to finish the original
+// indicator without changing message content.
 type ChannelEditParams struct {
 	Contribution string `json:"contribution"`
-	MessageID    string `json:"message_id"`
-	Text         string `json:"text"`
+	MessageID    string `json:"message_id,omitempty"`
+	Text         string `json:"text,omitempty"`
+	// Only the opaque receipt issued by this channel. Retrying the same receipt has no further effect.
+	WorkReceipt string `json:"work_receipt,omitempty"`
 }
 
 // KBImportCheckpointParams: the host selects the provider, source, account and chat for this import.
@@ -9279,6 +9338,8 @@ type KBDetail struct {
 	ProjectMode string              `json:"project_mode,omitempty"`
 	Freshness   *KBProjectFreshness `json:"freshness,omitempty"`
 	Sources     []KBProjectSource   `json:"sources,omitempty"`
+	// How project summaries update; omitted when they update automatically.
+	SummaryPolicy string `json:"summary_policy,omitempty"`
 }
 
 // KBSpeakerState: speaker separation state of a hub-transcribed meeting.
@@ -17273,7 +17334,6 @@ func (v requiredJSONView) MarshalJSON() ([]byte, error) {
 // newDef makes a value of each definition, for tests that read examples by definition name.
 var newDef = map[string]func() any{
 	"Manifest":                            func() any { return new(Manifest) },
-	"HostIntegrationSpec":                 func() any { return new(HostIntegrationSpec) },
 	"ToolSpec":                            func() any { return new(ToolSpec) },
 	"ToolCheck":                           func() any { return new(ToolCheck) },
 	"ToolArchive":                         func() any { return new(ToolArchive) },
@@ -17648,6 +17708,7 @@ var newDef = map[string]func() any{
 	"ConnectorToolImage":                  func() any { return new(ConnectorToolImage) },
 	"ConnectorAction":                     func() any { return new(ConnectorAction) },
 	"ConnectorDescribeResult":             func() any { return new(ConnectorDescribeResult) },
+	"ApprovalMessagePreview":              func() any { return new(ApprovalMessagePreview) },
 	"ConnectorDoParams":                   func() any { return new(ConnectorDoParams) },
 	"ConnectorRecallParams":               func() any { return new(ConnectorRecallParams) },
 	"ConnectorRecallResult":               func() any { return new(ConnectorRecallResult) },

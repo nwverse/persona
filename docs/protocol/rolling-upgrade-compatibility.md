@@ -1489,6 +1489,28 @@ A new manager sends the structured handoff inline with the start and an optional
 
 The owner handoff POST also accepts optional `rerun: true` with a role. Its artifact uses `strategy: "rerun_original_request"` and `summary` holds the verified opening request. Reruns use the ordinary fresh start on both old and new nodes. Older managers reject the extra request field, and clients surface that response rather than resending as a continuation.
 
+## Extension look bundles (#49279)
+
+`assistantwire.Hello.look_bundles` is an additive Hub capability flag. When present and `true`, `extmgr` replaces
+inline `extwire.Report.looks` file maps with lightweight `extwire.Report.look_refs` descriptors (metadata, SHA-256
+content digest, and `tiered` marker). The Hub fetches a look's validated files on demand via `extwire.HubLookBundle`
+(`look.bundle`), verifies the returned digest, and caches the opened persona package in memory keyed by digest.
+
+| Pair | Behavior |
+| --- | --- |
+| New Hub and new manager | Hub advertises `Hello.look_bundles: true`. Manager sends `Report.look_refs` without inline files; Hub pulls bundles on demand over `look.bundle`, caches by digest, and persists lightweight `look_refs` in `hub.extensions_report`. |
+| New Hub and older manager | Older manager sends legacy inline `Report.looks` with `files`. Hub continues serving those looks in memory and strips `looks[].files` before writing `hub.extensions_report` to Postgres settings so large binary blobs are not persisted. |
+| Older Hub and new manager | Older Hub omits `Hello.look_bundles`. Manager keeps sending legacy inline `Report.looks` with `files` so the older Hub keeps serving extension looks without losing avatars. |
+
+### Slim manager snapshots and incremental archived session patches (#49395)
+
+Two additive Hub `manager.hello` capability flags reduce redundant bus traffic without raising protocol minimums:
+
+| Capability | New Manager + New Hub | New Manager + Old Hub | Old Manager + New Hub |
+| --- | --- | --- | --- |
+| `slim_snapshot` | Hub advertises `Hello.slim_snapshot: true`. Manager trims `manager.snapshot` down to the fields `keepSnapshot` reads (`sessions.{machine_id,session_id,opened_by}`, `profile`, `todos.links`, `tasks_kernel`, `partial`, envelope fields) and deduplicates identical canonical payloads via SHA-256 while still forcing delivery on `Resync`. | Flag absent: Manager sends full `manager.snapshot` payloads unchanged. | Old Manager sends full `manager.snapshot` payloads; Hub reads the same subset and ignores extra fields as before. |
+| `archived_patch` | Hub advertises `Hello.archived_patch: true`. Manager sends one complete `fleet.archived` baseline per machine on connect, `ResetArchived()`, or recovery from an incomplete snapshot, then sends compact `fleet.archived_patch` upserts/removals. On any epoch or base mismatch, Hub emits `fleet.archived_resync` and Manager forgets that machine's archived baseline and resends a full `fleet.archived`. | Flag absent: Manager sends full `fleet.archived` snapshots as before and never emits `fleet.archived_patch`. | Old Manager sends full `fleet.archived` snapshots; Hub accepts them identically and resets any prior patch baseline. |
+
 ## Wire corpus
 
 `TestWireCorpusReplay` (`server/internal/compatprobe/wire_replay_test.go`) runs with the server's ordinary Go tests,

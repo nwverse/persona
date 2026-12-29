@@ -467,9 +467,12 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.push.userLoc = h.userLocation
 	h.defaultOwnerForBroadcast(ctx) // whose time zone that is: read once now, for two seconds at most, afterwards only in the background (lastDefaultOwner)
 	h.push.attention = h.attentionMode
-	h.push.privateOnly = cfg.Security.PrivateNetworkOnly          // own APNs key only, sealed (push.go relayed, push_send.go)
-	h.push.devicesChanged = func() { go h.fleetClientsChanged() } // a phone that takes MCP forms by push (fleet_link.go)
-	h.push.onZeroAccepted = h.pushZeroAccepted                    // zero-acceptance alert push report to originating manager
+	h.push.privateOnly = cfg.Security.PrivateNetworkOnly // own APNs key only, sealed (push.go relayed, push_send.go)
+	h.push.devicesChanged = func() {
+		go h.fleetClientsChanged()
+		h.phoneToolsChanged()
+	} // a phone that takes MCP forms by push (fleet_link.go)
+	h.push.onZeroAccepted = h.pushZeroAccepted // zero-acceptance alert push report to originating manager
 	h.push.drQuarantined = h.drQuarantined
 	go h.projectReviewOwnerLoop(ctx)
 	go h.push.maintenanceLoop(ctx)
@@ -487,7 +490,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	go h.live.run(ctx)
 	// A deploy's one-shot SIGHUP can land while this slot is still accepting the
 	// resident. Ask again, throttled, while that process is still the previous executable.
-	startResidentHandoverWatch(ctx, h.version, h.build.Number, h.logf)
+	startResidentHandoverWatch(ctx, h.build, h.logf)
 	h.sayMovedSections()
 	h.sayRetiredKeys()
 	h.slot.ExpectManager(h.cfg.Assistant.StartsBuiltin()) // before serveHTTP listens: clients' first requests wait for it
@@ -566,6 +569,7 @@ func (h *Hub) broadcastMachines() {
 	h.machineEventsMu.Unlock()
 	h.peerComponent().MeshTouch() // a member's record says which of its computers the center can reach through it
 	h.assistantUpdated()
+	h.devicesChanged()
 }
 
 // sessionsChanged sends the apps the machine's list as the hub has it (the manager's last, fleet_link.go).
@@ -675,17 +679,16 @@ func (h *Hub) writePhoneTools(registration db.PhoneToolRegistration) {
 		}
 	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	// Revoked while the rows were written: revoked() already cleared this device under h.mu, so it must not come back.
 	if registration.CredentialID != "" && h.isDeviceRevoked(registration.CredentialID) {
+		h.mu.Unlock()
 		return
 	}
-	if h.phoneTools == nil {
-		h.phoneTools = map[string]db.PhoneToolRegistration{}
-	}
 	registration.UpdatedAt = time.Now()
-	h.phoneTools[registration.DeviceID] = registration
+	putEntry(&h.phoneTools, registration.DeviceID, registration)
 	taskcaps.DropReplacedRegistrations(h.phoneTools, registration)
+	h.mu.Unlock()
+	h.phoneToolsChanged()
 }
 
 // phoneToolList is the phones' tools, one of each name (the longest description wins): what the manager lists
@@ -694,37 +697,10 @@ func (h *Hub) phoneToolList() []proto.Tool {
 	hints := h.phoneDeviceHints()
 	access := h.defaultModuleState()
 	h.mu.Lock()
-	ids := make([]string, 0, len(h.phoneTools))
-	for id := range h.phoneTools {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	var tools []proto.Tool
-	byName := map[string]int{}
-	for _, id := range ids {
-		reg := h.phoneTools[id]
-		isIPad := h.isRegIPadLocked(reg, hints)
-		for _, tool := range reg.Tools {
-			if policy, declared := taskcaps.PhoneToolPolicyFor(tool.Name); declared {
-				if isIPad && policy.SkipIPad() || !access.Allowed(policy) {
-					continue
-				}
-			}
-			if i, ok := byName[tool.Name]; ok {
-				if len([]rune(tool.Description)) > len([]rune(tools[i].Description)) ||
-					(tool.Description == tools[i].Description && len(tool.InputSchema) > len(tools[i].InputSchema)) {
-					tools[i] = tool
-				}
-			} else {
-				byName[tool.Name] = len(tools)
-				tools = append(tools, tool)
-			}
-		}
-	}
+	tools := taskcaps.PhoneToolList(h.phoneTools, access, func(reg db.PhoneToolRegistration) bool {
+		return h.isRegIPadLocked(reg, hints)
+	})
 	h.mu.Unlock()
-	if tools == nil {
-		tools = []proto.Tool{}
-	}
 	return h.withPhoneWriteTools(tools)
 }
 
@@ -1092,8 +1068,8 @@ type residentHandover struct {
 
 // SyncLocalNode requests an idle handover from the managed resident node of
 // this state root, after the Hub has started serving the verified build.
-func SyncLocalNode(ctx context.Context, version string, build int64) error {
-	return syncLocalNode(ctx, identity.HomeDir(), systemServices(), &update.Manifest{Version: version, Build: build})
+func SyncLocalNode(ctx context.Context, build update.Build) error {
+	return syncLocalNode(ctx, identity.HomeDir(), systemServices(), build)
 }
 
 // residentHandoverWatchAllowed is false for a test binary. runHub is called
@@ -1105,11 +1081,11 @@ func residentHandoverWatchAllowed() bool {
 
 // startResidentHandoverWatch repeats an idle restart while the managed resident
 // is still the previous executable. sync-local-node itself stays one signal.
-func startResidentHandoverWatch(ctx context.Context, version string, build int64, logf func(string, ...any)) {
-	if version == "" || build <= 0 || !residentHandoverWatchAllowed() {
+func startResidentHandoverWatch(ctx context.Context, build update.Build, logf func(string, ...any)) {
+	if build.Version == "" || build.Number <= 0 || !residentHandoverWatchAllowed() {
 		return
 	}
-	startResidentHandoverWatchLoop(ctx, version, build, logf)
+	startResidentHandoverWatchLoop(ctx, build, logf)
 }
 
 func residentProgram(binDir, path string) (string, string) {
@@ -1139,8 +1115,8 @@ func residentProgram(binDir, path string) (string, string) {
 
 // Only a package whose own checks match the confirmed build can replace a
 // local split node. The install never changes a service's program or wrapper.
-func prepareResidentTarget(ctx context.Context, path, program string, want *update.Manifest) error {
-	if err := verifyResident(ctx, path, program, want); err != nil {
+func prepareResidentTarget(ctx context.Context, path, program string, want update.Build) error {
+	if err := update.CheckResidentBinary(ctx, path, program, want); err != nil {
 		if !update.IsDeviceFile(path) {
 			return err
 		}
@@ -1154,17 +1130,10 @@ func prepareResidentTarget(ctx context.Context, path, program string, want *upda
 		if readErr != nil || strings.TrimSpace(string(version)) != want.Version {
 			return err
 		}
-		if err := verifyResident(ctx, pkg, program, want); err != nil {
+		if err := update.CheckResidentBinary(ctx, pkg, program, want); err != nil {
 			return err
 		}
 		return update.InstallPrepared(path, pkg)
 	}
 	return nil
-}
-
-func verifyResident(ctx context.Context, path, program string, want *update.Manifest) error {
-	if update.ProgramOf(path) != program {
-		return errors.New("replacement does not match the resident node's program")
-	}
-	return update.CheckBinary(ctx, path, want)
 }
