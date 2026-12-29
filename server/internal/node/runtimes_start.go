@@ -261,6 +261,11 @@ func (n *Node) readonlyStartIDsBlocked(h *runtimeConn, protected bool, ids ...st
 	})
 }
 
+func (h *runtimeConn) enforcedReadonlyMode(launcher string) string {
+	l, _ := h.launcherNamed(cmp.Or(launcher, h.helloLauncher()))
+	return secgate.EnforcedReadonlyMode(h.agent(), l.PermissionModes)
+}
+
 // runtimeStartOn starts a session in runtime h (session.start): the directory, the first message, the launcher picked
 // and what the form chose with it (model, permission mode, effort), the kind of agent a launcher it does not have
 // starts (agent_type, caps.same_kind), the session to continue. Fields are sent only when set: a runtime that knows
@@ -312,8 +317,7 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 		return nil, nil, readonlyStartUnsupported()
 	}
 	if enforceRO {
-		l, _ := h.launcherNamed(cmp.Or(p.Launcher, h.helloLauncher()))
-		p.EnforceReadonly, p.PermissionMode = true, secgate.EnforcedReadonlyMode(h.agent(), l.PermissionModes)
+		p.EnforceReadonly, p.PermissionMode = true, h.enforcedReadonlyMode(p.Launcher)
 	} else if wantEnforceRO && isEngineRuntime && !h.isDaemon() {
 		p.PermissionMode, p.EnforceReadonly = proto.ModePlan, true
 	}

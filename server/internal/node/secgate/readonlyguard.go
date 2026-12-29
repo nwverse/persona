@@ -42,6 +42,12 @@ func EnforcedReadonlyMode(agent string, modes proto.PermissionModeSet) string {
 	return proto.ModeDefault
 }
 
+// A continuation may echo the mode selected for its enforced launcher. A
+// session.modes request still cannot set a mode, even to the current value.
+func ReadonlyModeAllowed(requested, enforced string, modesCall bool) bool {
+	return requested == "" || !modesCall && requested == enforced && (enforced == proto.ModeDefault || enforced == proto.ModePlan)
+}
+
 // IsAllowedReadonlyBuiltin reports whether toolName is a known non-mutating Claude Code built-in
 // that a readonly dispatch may run without command inspection.
 // Tools omitted here — including delegating tools (Skill, Task, Agent), local task-state tools

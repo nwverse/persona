@@ -46,6 +46,30 @@ func TestEnforcedReadonlyPlanLauncher(t *testing.T) {
 		if send := rt.lastSend(); err != nil || send["mode"] != proto.ModePlan || send["enforce_readonly"] != true || send["session_id"] != sid {
 			t.Fatalf("follow-up: %v %s request=%v", err, raw, send)
 		}
+		// The hub forwards session.send_once as session.send with the original
+		// client message ID and the active segment's explicit permission mode.
+		const continuationID = "turn-resume:read-only"
+		continuation := map[string]any{"session_id": sid, "text": "Resume", "client_msg_id": continuationID,
+			"permission_mode": started.PermissionMode, "launcher": launcher}
+		for range 2 {
+			if raw, err := h.call("session.send", continuation); err != nil {
+				t.Fatalf("resume with active mode: %v %s", err, raw)
+			}
+		}
+		if send := rt.lastSend(); send["mode"] != proto.ModePlan || send["enforce_readonly"] != true ||
+			send["client_msg_id"] != continuationID || rt.callCount("session.send") != 2 {
+			t.Fatalf("expected one enforced continuation: %v", rt.sendPayloads())
+		}
+		for _, mode := range []string{proto.ModeDefault, proto.ModeBypass, "auto", "unknown"} {
+			raw, err := h.call("session.send", map[string]any{"session_id": sid, "text": "Change",
+				"client_msg_id": "blocked-" + mode, "permission_mode": mode})
+			assertROCode(t, err, raw, proto.CodeModesUnsupported)
+		}
+		raw, err = h.call("session.modes", map[string]any{"session_id": sid, "permission_mode": proto.ModePlan})
+		assertROCode(t, err, raw, proto.CodeModesUnsupported)
+		if rt.callCount("session.send") != 2 || rt.callCount("session.modes") != 0 {
+			t.Fatal("a permission change reached the runtime")
+		}
 	})
 	for _, mode := range []string{proto.ModeDefault, proto.ModeBypass, "unknown"} {
 		t.Run("reject reply "+mode, func(t *testing.T) {
