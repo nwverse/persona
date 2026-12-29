@@ -111,8 +111,7 @@ func authPackage(t *testing.T, archive []byte) string {
 	_ = os.MkdirAll(filepath.Join(dir, "bin"), 0o755)
 	_ = os.WriteFile(filepath.Join(dir, "bin", "auth"), []byte("#!/bin/sh\nPERSONA_TEST_PLUGIN=auth exec "+self+" \"$@\"\n"), 0o755)
 	sum, platform := sha256.Sum256(archive), runtime.GOOS+"-"+runtime.GOARCH
-	manifest := fmt.Sprintf(`{"manifest_version": 1, "id": "example-auth", "name": "Example Auth", "version": "1.0.0", "engines": {"plugin_protocol": 1}, "runtime": {"command": {%q: "bin/auth"}}, "activation_events": ["on_startup"], "contributes": {"ui": [{"id": "login", "title": "登录", "placement": "plugin_page"}]}, "tools": [{"name": "hello-tool", "title": "Hello", "version": "3.1.0", "check": {"min_version": "3.0.0"}, "archive": {%q: {"url": "https://dl.example.com/hello-3.1.0.tar.gz", "sha256": %q, "path": "hello/bin/hello-tool"}}}], "auth": {"title": "示例登录", "description": "用示例账号登录", "page": "login"}}`, platform, platform, hex.EncodeToString(sum[:]))
-	_ = os.WriteFile(filepath.Join(dir, extension.ManifestFile), []byte(manifest), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, extension.ManifestFile), []byte(fmt.Sprintf(`{"manifest_version": 1, "id": "example-auth", "name": "Example Auth", "version": "1.0.0", "engines": {"plugin_protocol": 1}, "runtime": {"command": {%q: "bin/auth"}}, "activation_events": ["on_startup"], "contributes": {"ui": [{"id": "login", "title": "登录", "placement": "plugin_page"}]}, "tools": [{"name": "hello-tool", "title": "Hello", "version": "3.1.0", "check": {"min_version": "3.0.0"}, "archive": {%q: {"url": "https://dl.example.com/hello-3.1.0.tar.gz", "sha256": %q, "path": "hello/bin/hello-tool"}}}], "auth": {"title": "示例登录", "description": "用示例账号登录", "page": "login"}}`, platform, platform, hex.EncodeToString(sum[:]))), 0o644)
 	return dir
 }
 
@@ -186,7 +185,7 @@ func TestExtensionToolsAndAuth(t *testing.T) {
 func TestExtensionAuthCommandSecretInput(t *testing.T) {
 	oldTerm, oldRead := authIsTerminal, authReadPassword
 	t.Cleanup(func() { authIsTerminal, authReadPassword = oldTerm, oldRead })
-	var got map[string]string
+	gotCh := make(chan map[string]string, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Step   string            `json:"step"`
@@ -194,10 +193,9 @@ func TestExtensionAuthCommandSecretInput(t *testing.T) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		if req.Step == "" {
-			got = nil
 			_, _ = w.Write([]byte(`{"step":"creds","fields":[{"name":"token","label":"Token","secret":true}]}`))
 		} else {
-			got = req.Values
+			gotCh <- req.Values
 			_, _ = w.Write([]byte(`{"done":true,"account":"me@example.com"}`))
 		}
 	}))
@@ -230,7 +228,10 @@ func TestExtensionAuthCommandSecretInput(t *testing.T) {
 			err := extensionAuthCommand(context.Background(), &extensionClient{cfg: &Config{Listen: srv.Listener.Addr().String(), Token: "t"}, lang: i18n.En}, []string{"demo", "login"}, in, &bytes.Buffer{})
 			assertAuth(t, errors.Is(err, tc.readErr), "err = %v, want %v", err, tc.readErr)
 			assertAuth(t, (calls == 1) == tc.tty && (calls == 0 || calls == 1), "ReadPassword calls = %d, tty = %v", calls, tc.tty)
-			assertAuth(t, tc.readErr != nil || (got["token"] == tc.wantVal && len(got) == 1), "submitted = %v, want token=%q", got, tc.wantVal)
+			if tc.readErr == nil {
+				got := <-gotCh
+				assertAuth(t, got["token"] == tc.wantVal && len(got) == 1, "submitted = %v, want token=%q", got, tc.wantVal)
+			}
 			left, _ := io.ReadAll(in)
 			assertAuth(t, string(left) == tc.wantLeft, "unread stdin = %q, want %q", string(left), tc.wantLeft)
 		})
