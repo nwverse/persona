@@ -490,14 +490,7 @@ func (a *app) undoDispositionLocked(h *ledger.Holder, id string) (string, error)
 	if !ok {
 		return "", errors.New("disposition operation not found")
 	}
-	restoreRef := map[string]bool{}
 	if op.UndoneAt == "" {
-		if op.Disposition != nil {
-			snapshot := h.Snapshot()
-			for cid := range op.Disposition.LedgerRefWrites {
-				restoreRef[cid] = snapshot.LatestActiveDispositionRefWriter(cid) == id
-			}
-		}
 		st := a.c.St.S
 		if err := h.Update(func(ls *ledger.State) (bool, error) {
 			_, err := ls.UndoDisposition(id, a.localNow().Format(time.RFC3339Nano), st)
@@ -523,7 +516,7 @@ func (a *app) undoDispositionLocked(h *ledger.Holder, id string) (string, error)
 			kept = append(kept, v)
 		}
 		e.Verdicts = kept
-		if restoreRef[cid] {
+		if written, ok := op.Disposition.LedgerRefWrites[cid]; ok && e.LedgerRef == written {
 			if previous, ok := op.Disposition.LedgerRefs[cid]; ok {
 				e.LedgerRef = previous
 			}

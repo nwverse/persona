@@ -174,55 +174,61 @@ func resolveReplayEvidence(st *store.State, id, rel string) (replayEvidence, err
 	return replayEvidence{}, fmt.Errorf("backing evidence row for %s not found", id)
 }
 
-// LatestActiveDispositionRefWriter returns the newest un-undone batch that wrote cid's ref.
-func (s *State) LatestActiveDispositionRefWriter(cid string) string {
-	latest := ""
-	for _, op := range s.RetirementOps {
-		if op.Kind != DispositionKind || op.Disposition == nil || op.UndoneAt != "" {
-			continue
-		}
-		if _, ok := op.Disposition.LedgerRefWrites[cid]; ok {
-			latest = op.ID
+func dispositionSet(values []string) map[string]struct{} {
+	out := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		if value != "" {
+			out[value] = struct{}{}
 		}
 	}
-	return latest
+	return out
 }
 
-// detachDispositionRefChain removes the undone batch from each correction's live
-// link chain. A later active operation inherits the undone batch's previous ref;
-// the entry itself stays at the later batch's current target.
-func (s *State) detachDispositionRefChain(idx int) {
-	if idx < 0 || idx >= len(s.RetirementOps) {
-		return
+func dispositionRuleSet(d *DispositionState) map[string]struct{} {
+	ids := make([]string, 0, len(d.Rules))
+	for _, r := range d.Rules {
+		ids = append(ids, r.ID)
 	}
-	op := &s.RetirementOps[idx]
-	for cid := range op.Disposition.LedgerRefWrites {
-		nextIdx := -1
-		for j := idx + 1; j < len(s.RetirementOps); j++ {
-			later := &s.RetirementOps[j]
-			if later.Kind != DispositionKind || later.Disposition == nil || later.UndoneAt != "" {
-				continue
-			}
-			if _, linked := later.Disposition.LedgerRefWrites[cid]; !linked {
-				continue
-			}
-			nextIdx = j
-			break
-		}
-		if nextIdx < 0 {
-			continue
-		}
-		next := &s.RetirementOps[nextIdx]
-		previous, hadPrevious := op.Disposition.LedgerRefs[cid]
-		if hadPrevious {
-			if next.Disposition.LedgerRefs == nil {
-				next.Disposition.LedgerRefs = map[string]string{}
-			}
-			next.Disposition.LedgerRefs[cid] = previous
-		} else {
-			delete(next.Disposition.LedgerRefs, cid)
+	return dispositionSet(ids)
+}
+
+func dispositionRefTargetSet(d *DispositionState) map[string]struct{} {
+	out := make(map[string]struct{}, len(d.LedgerRefWrites))
+	for _, target := range d.LedgerRefWrites {
+		if target != "" {
+			out[target] = struct{}{}
 		}
 	}
+	return out
+}
+
+func dispositionSetsIntersect(a, b map[string]struct{}) bool {
+	for value := range a {
+		if _, ok := b[value]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func dispositionsIntersect(a, b *DispositionState) bool {
+	ar, br := dispositionRuleSet(a), dispositionRuleSet(b)
+	if dispositionSetsIntersect(ar, br) ||
+		dispositionSetsIntersect(dispositionSet(a.CorrectionIDs), dispositionSet(b.CorrectionIDs)) ||
+		dispositionSetsIntersect(dispositionRefTargetSet(a), dispositionRefTargetSet(b)) {
+		return true
+	}
+	for target := range dispositionRefTargetSet(a) {
+		if _, ok := br[target]; ok {
+			return true
+		}
+	}
+	for target := range dispositionRefTargetSet(b) {
+		if _, ok := ar[target]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // UndoDisposition restores whole before-images only after every rule's decided
@@ -236,6 +242,19 @@ func (s *State) UndoDisposition(id, at string, st *store.State) ([]string, error
 	op := &s.RetirementOps[idx]
 	if op.UndoneAt != "" {
 		return nil, nil
+	}
+	var blockers []string
+	for j := len(s.RetirementOps) - 1; j > idx; j-- {
+		later := &s.RetirementOps[j]
+		if later.Kind != DispositionKind || later.Disposition == nil || later.UndoneAt != "" {
+			continue
+		}
+		if dispositionsIntersect(op.Disposition, later.Disposition) {
+			blockers = append(blockers, fmt.Sprintf("%s (%s)", later.ID, later.At))
+		}
+	}
+	if len(blockers) > 0 {
+		return nil, fmt.Errorf("undo blocked: undo later batches first: %s", strings.Join(blockers, ", "))
 	}
 	for _, obj := range op.Disposition.Rules {
 		current := s.Rules[obj.ID]
@@ -294,7 +313,6 @@ func (s *State) UndoDisposition(id, at string, st *store.State) ([]string, error
 			}
 		}
 	}
-	s.detachDispositionRefChain(idx)
 	op.LedgerUndoneAt = at
 	op.UndoneAt = at
 	op.UndoResult = &UndoSummary{OperationID: op.ID, UndoneAt: at, RestoredRules: restored}
