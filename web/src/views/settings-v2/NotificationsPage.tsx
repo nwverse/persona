@@ -38,6 +38,7 @@ import {
   WebPushError,
   webPushFlag,
   webPushSupport,
+  type WebPushState,
 } from "../../lib/web-push";
 import { Button, cx, Loading, Spinner, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
@@ -121,12 +122,17 @@ function pushFailure(e: unknown): string {
 }
 
 export function NotificationsPage() {
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const prefs = useNotifyPrefs();
   const generation = useNotifyPrefsGeneration();
   const system = useSystemNotify();
   const sound = useAttentionSoundSetting();
   const [pushSupport] = useState(webPushSupport);
-  const push = useWebPush();
+  const rawPush = useWebPush();
+  const push: WebPushState =
+    rawPush.owner === undefined || rawPush.owner === owner
+      ? rawPush
+      : { loaded: false, owner, working: rawPush.working };
   const [loaded, setLoaded] = useState<{
     generation: typeof generation;
     state: "loading" | "ready" | { error: string };
@@ -138,16 +144,17 @@ export function NotificationsPage() {
   const reconciled = useRef(false);
   const mountedRef = useRef(true);
   const askingRef = useRef(false);
-  const activeGenRef = useRef(generation);
+  const scopeKey = JSON.stringify([generation ?? null, owner]);
+  const activeScopeRef = useRef(scopeKey);
 
   useLayoutEffect(() => {
-    if (activeGenRef.current !== generation) {
-      activeGenRef.current = generation;
+    if (activeScopeRef.current !== scopeKey) {
+      activeScopeRef.current = scopeKey;
       askingRef.current = false;
       reconciled.current = false;
       setAsking(false);
     }
-  }, [generation]);
+  }, [scopeKey]);
 
   useLayoutEffect(() => {
     mountedRef.current = true;
@@ -174,11 +181,12 @@ export function NotificationsPage() {
   useEffect(load, [load]);
 
   useEffect(() => {
-    if (pushSupport === "ok") void loadWebPush();
-  }, [pushSupport, generation]);
+    if (pushSupport !== "ok" || credentialOwner() !== owner) return;
+    void loadWebPush();
+  }, [pushSupport, generation, owner]);
 
   useEffect(() => {
-    if (reconciled.current || asking || system.permission !== "granted") return;
+    if (reconciled.current || asking || system.permission !== "granted" || credentialOwner() !== owner) return;
     const pushOptIn = !!push.status?.subscribed || webPushFlag();
     if (pushSupport === "ok" && !push.loaded) return;
     if (!system.on && !pushOptIn) {
@@ -191,7 +199,11 @@ export function NotificationsPage() {
     }
     reconciled.current = true;
     const targetGen = generation;
-    const isCurrent = () => mountedRef.current && notifyPrefsGeneration() === targetGen;
+    const targetOwner = owner;
+    const isCurrent = () =>
+      mountedRef.current &&
+      notifyPrefsGeneration() === targetGen &&
+      credentialOwner() === targetOwner;
     if (!system.on && pushOptIn) {
       void setSystemNotify(true).catch((e) => {
         if (isCurrent()) toast(t("settings-notifications.system_toggle_failed", { error: plainErrorText(e) }), "error");
@@ -205,6 +217,7 @@ export function NotificationsPage() {
   }, [
     asking,
     generation,
+    owner,
     system.on,
     system.permission,
     push.loaded,
@@ -223,12 +236,15 @@ export function NotificationsPage() {
   };
 
   const toggleSystem = async (on: boolean) => {
-    if (!mountedRef.current || askingRef.current) return;
+    if (!mountedRef.current || askingRef.current || credentialOwner() !== owner) return;
+    const targetScope = scopeKey;
     const targetGen = generation;
+    const targetOwner = owner;
     const isCurrent = () =>
       mountedRef.current &&
-      activeGenRef.current === targetGen &&
-      notifyPrefsGeneration() === targetGen;
+      activeScopeRef.current === targetScope &&
+      notifyPrefsGeneration() === targetGen &&
+      credentialOwner() === targetOwner;
     reconciled.current = true;
     askingRef.current = true;
     setAsking(true);
@@ -242,8 +258,9 @@ export function NotificationsPage() {
         }
         if (p !== "granted" || pushSupport !== "ok" || push.status?.subscribed) return;
         try {
-          const current = push.loaded ? push : await loadWebPush();
+          const current = push.loaded && (!push.owner || push.owner === targetOwner) ? push : await loadWebPush();
           if (!isCurrent()) return;
+          if (current.owner && current.owner !== targetOwner) return;
           if (!current.hubMissing && !current.status?.subscribed) await turnOnWebPush();
         } catch (e) {
           if (isCurrent()) toast(pushFailure(e), "error");
@@ -265,7 +282,7 @@ export function NotificationsPage() {
         toast(t("settings-notifications.system_toggle_failed", { error: plainErrorText(e) }), "error");
       }
     } finally {
-      if (activeGenRef.current === targetGen) {
+      if (activeScopeRef.current === targetScope) {
         askingRef.current = false;
         if (mountedRef.current) setAsking(false);
       }
