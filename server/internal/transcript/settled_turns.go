@@ -115,13 +115,81 @@ func WithoutEarlierTurnEnds(items []proto.Item) []proto.Item {
 	return out
 }
 
+type turnParentAnchor struct {
+	segment string
+	id      string
+}
+
+func splitTurnParentID(id string) (segment, source string, ok bool) {
+	if !strings.HasPrefix(id, "segment:") {
+		return "", id, id != ""
+	}
+	segment, source, ok = proto.ParseSegmentItemID(id)
+	return segment, source, ok && !strings.HasPrefix(source, "segment:")
+}
+
+func observeTurnParent(seen map[turnParentAnchor]bool, it proto.Item) map[turnParentAnchor]bool {
+	if it.RetiredSegment {
+		return seen
+	}
+	record := func(id string) {
+		seg, src, ok := splitTurnParentID(id)
+		if !ok {
+			return
+		}
+		if seen == nil {
+			seen = map[turnParentAnchor]bool{}
+		}
+		seen[turnParentAnchor{segment: seg, id: src}] = true
+		if line, _, cut := strings.Cut(src, "#"); cut && line != "" {
+			seen[turnParentAnchor{segment: seg, id: line}] = true
+		}
+	}
+	record(it.ID)
+	if it.Fold != nil && it.Fold.ThroughID != "" {
+		record(it.Fold.ThroughID)
+	}
+	return seen
+}
+
+// turnEndMatchesSeenParent reports whether a named turn_duration on a page without an opening
+// turn input is proven to close the current turn by anchoring its ParentUUID to a prior active
+// item on the same page and segment (for example Antigravity's agy_turn_end).
+func turnEndMatchesSeenParent(it proto.Item, seen map[turnParentAnchor]bool) bool {
+	if it.Kind != "turn_duration" || it.TurnDuration == nil || it.TurnDuration.ParentUUID == "" || len(seen) == 0 {
+		return false
+	}
+	seg := ""
+	if it.ID != "" {
+		var ok bool
+		seg, _, ok = splitTurnParentID(it.ID)
+		if !ok {
+			return false
+		}
+	}
+	parentSeg, parentID, ok := splitTurnParentID(it.TurnDuration.ParentUUID)
+	if !ok {
+		return false
+	}
+	if parentSeg != "" && seg != "" && parentSeg != seg {
+		return false
+	}
+	if parentSeg == "" {
+		parentSeg = seg
+	}
+	return seen[turnParentAnchor{segment: parentSeg, id: parentID}]
+}
+
 // TurnsBegunBy is items (one page, in order) without the turns begun after at, and whether there were any. A page of a
 // session's last turn can hold more than that: it starts at the user's last message (pagePrompt), and a turn may begin
 // without one, by a notice that woke the agent, or by the agent going on by itself. So a turn begins with its input
-// (isSettledTurnInput), or, once one has ended, with whatever comes next. As in WithoutEarlierTurnEnds, an end counts on
-// a page that shows no turn input yet, whichever input it names.
+// (isSettledTurnInput), or, once one has ended, with whatever comes next. On a page that shows no turn input yet, a
+// named turn_duration closes the turn only when proven to belong to it (matching a mid-turn queued input on the page,
+// or anchoring ParentUUID to a prior active item on the page); an unproven named end could be a stale late end from the
+// previous turn and must not hide continued activity of the current turn.
 func TurnsBegunBy(items []proto.Item, at time.Time) (begun []proto.Item, later bool) {
 	var input settledInputGroup
+	var seenParents map[turnParentAnchor]bool
 	opened, ended := false, false
 	for i, it := range items {
 		starts := isSettledTurnInput(it)
@@ -131,12 +199,22 @@ func TurnsBegunBy(items []proto.Item, at time.Time) (begun []proto.Item, later b
 		switch {
 		case starts:
 			input.observe(it)
+			seenParents = nil
 			opened, ended = true, false
 			continue
-		case it.Compact == nil && (isSettledTurnClose(it, &input) || it.Kind == "turn_duration" && !opened):
+		case it.Compact == nil && (isSettledTurnClose(it, &input) || !opened && turnEndMatchesSeenParent(it, seenParents)):
 			ended = true
 		case isActiveTurnContent(it):
-			ended = false
+			if ended {
+				ended = false
+				if !opened {
+					seenParents = nil
+					input.ids = input.ids[:0]
+				}
+			}
+			if !opened {
+				seenParents = observeTurnParent(seenParents, it)
+			}
 		}
 		input.active = false
 		input.observeQueued(it)
