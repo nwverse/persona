@@ -7,6 +7,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 const (
@@ -20,20 +22,7 @@ type ForwardStore interface {
 	PutSetting(context.Context, string, any) error
 }
 
-// ForwardRecord is one persisted idempotency entry keyed by (inbox_item_id, todo_id).
-type ForwardRecord struct {
-	InboxItemID  string    `json:"inbox_item_id"`
-	TodoID       string    `json:"todo_id"`
-	Last         string    `json:"last,omitempty"`
-	CanonicalURL string    `json:"canonical_url,omitempty"`
-	Status       string    `json:"status"`
-	MachineID    string    `json:"machine_id,omitempty"`
-	SessionID    string    `json:"session_id,omitempty"`
-	ClientMsgID  string    `json:"client_msg_id,omitempty"`
-	WasResume    bool      `json:"was_resume,omitempty"`
-	Reason       string    `json:"reason,omitempty"`
-	ForwardedAt  time.Time `json:"forwarded_at"`
-}
+type ForwardRecord = assistantwire.InboxForwardReceipt
 
 // ForwardLedger serializes changes to two settings. The bounded receipt history
 // can be pruned. An outstanding intent must survive until the receipt commits.
